@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -132,8 +133,18 @@ func TestWebhookPayloadAndSignature(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if hdrs.Get("X-Jita-Signature-256") != Sign([]byte("s3cret"), got) {
-		t.Fatal("signature doesn't match the body")
+	ts := hdrs.Get("X-Jita-Timestamp")
+	if hdrs.Get("X-Jita-Signature-256") != Sign([]byte("s3cret"), ts, got) {
+		t.Fatal("signature doesn't match the timestamp and body")
+	}
+	if n, err := strconv.ParseInt(ts, 10, 64); err != nil || time.Since(time.Unix(n, 0)) > time.Minute {
+		t.Fatalf("X-Jita-Timestamp = %q", ts)
+	}
+	if len(hdrs.Get("X-Jita-Delivery")) != 32 {
+		t.Fatalf("X-Jita-Delivery = %q", hdrs.Get("X-Jita-Delivery"))
+	}
+	if Sign([]byte("s3cret"), "1", got) == hdrs.Get("X-Jita-Signature-256") {
+		t.Fatal("the signature doesn't depend on the timestamp")
 	}
 	if strings.Contains(string(got), "s3cret") {
 		t.Fatal("payload contains the signing secret")

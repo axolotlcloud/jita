@@ -213,7 +213,7 @@ The `ValidatingAdmissionPolicy` identifies the interface by its `webServiceAccou
 | `session.maxAge` | `1h` | Session length. Group membership and email are read at sign-in, so changes at the identity provider apply within this time. |
 | `stepUpMaxAge` | `5m` | How recent a sign-in must be to approve a high-impact grant. |
 | `clientIPHeader`, `trustedProxies` | none | The header your reverse proxy sets with the client address (such as `X-Forwarded-For`) and the CIDRs of the proxies allowed to set it. jita-web limits failed sign-ins per client address (IPv6 per /64); without these, behind a proxy, every client shares the proxy's address. |
-| `notifications[]` | none | `type: discord` or `type: webhook`, `urlFile`, and for webhooks an optional `secretFile` for an HMAC-SHA256 signature in `X-Jita-Signature-256`. |
+| `notifications[]` | none | `type: discord` or `type: webhook`, `urlFile`, and for webhooks an optional `secretFile`. Webhooks carry `X-Jita-Event`, `X-Jita-Delivery` (a random ID), and `X-Jita-Timestamp` (Unix seconds); with a secret, `X-Jita-Signature-256` is `sha256=` and the hex HMAC-SHA256 of `<timestamp>.<body>`. Receivers should check the signature, reject timestamps more than a few minutes old, and ignore repeated delivery IDs. |
 
 Flags: `--config`, `--listen-address` (`:8080`, the interface plus `/healthz` and `/readyz`), `--metrics-address` (`:9090`, Prometheus metrics), and `--log-level`. Logs are JSON, and every decision is logged with the approver's identity.
 

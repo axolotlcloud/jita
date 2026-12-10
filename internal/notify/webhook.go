@@ -3,15 +3,19 @@ package notify
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"time"
 )
 
-// Webhook posts events as JSON. When a secret is set, it signs the body with
-// HMAC-SHA256 in the X-Jita-Signature-256 header as sha256=<hex>.
+// Webhook posts events as JSON with X-Jita-Event, X-Jita-Delivery (a random
+// ID), and X-Jita-Timestamp (Unix seconds) headers. When a secret is set, it
+// signs "<timestamp>.<body>" with HMAC-SHA256 in X-Jita-Signature-256 as
+// sha256=<hex>, so receivers can reject old or replayed deliveries.
 type Webhook struct {
 	name     string
 	endpoint string
@@ -79,9 +83,11 @@ func WebhookBody(ev Event) ([]byte, error) {
 	return json.Marshal(p)
 }
 
-// Sign returns the X-Jita-Signature-256 value for body.
-func Sign(secret, body []byte) string {
+// Sign returns the X-Jita-Signature-256 value for a delivery sent at
+// timestamp (Unix seconds) with body.
+func Sign(secret []byte, timestamp string, body []byte) string {
 	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(timestamp + "."))
 	mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
@@ -91,12 +97,17 @@ func (w *Webhook) Notify(ctx context.Context, ev Event) error {
 	if err != nil {
 		return err
 	}
+	id := make([]byte, 16)
+	_, _ = rand.Read(id)
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	h := http.Header{
-		"Content-Type": {"application/json"},
-		"X-Jita-Event": {string(ev.Kind)},
+		"Content-Type":     {"application/json"},
+		"X-Jita-Event":     {string(ev.Kind)},
+		"X-Jita-Delivery":  {hex.EncodeToString(id)},
+		"X-Jita-Timestamp": {ts},
 	}
 	if len(w.secret) > 0 {
-		h.Set("X-Jita-Signature-256", Sign(w.secret, body))
+		h.Set("X-Jita-Signature-256", Sign(w.secret, ts, body))
 	}
 	return post(ctx, w.client, w.endpoint, body, h)
 }
