@@ -133,6 +133,11 @@ func MatchKubernetesApprover(ac *v1alpha1.AccessCatalog, username string, groups
 }
 
 func kubernetesApproverMatches(k v1alpha1.KubernetesApprover, approvedBy string, details *v1alpha1.ApproverDetails) bool {
+	// Web identities never match Kubernetes entries; the admission policy
+	// lets only the web interface record them.
+	if IsOIDCApprovedBy(approvedBy) {
+		return false
+	}
 	switch {
 	case k.Username != "":
 		return k.Username == approvedBy
@@ -140,6 +145,17 @@ func kubernetesApproverMatches(k v1alpha1.KubernetesApprover, approvedBy string,
 		return !isServiceAccount(approvedBy) && details != nil && details.Group == k.Group
 	}
 	return false
+}
+
+// IsOIDCApprovedBy reports whether s has the form the web interface records,
+// oidc:<issuer URL>#<subject>.
+func IsOIDCApprovedBy(s string) bool {
+	rest, ok := strings.CutPrefix(s, OIDCApprovedByPrefix)
+	if !ok {
+		return false
+	}
+	issuer, _, ok := strings.Cut(rest, "#")
+	return ok && (strings.HasPrefix(issuer, "https://") || strings.HasPrefix(issuer, "http://"))
 }
 
 func isServiceAccount(username string) bool {

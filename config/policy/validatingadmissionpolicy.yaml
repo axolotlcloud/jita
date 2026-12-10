@@ -230,6 +230,14 @@ spec:
         !variables.isTransitionToApproved || variables.isWeb ||
         variables.approvalRecordsKubernetesApprover
       message: "only approvers in the default AccessCatalog may approve requests"
+    # oidc:<issuer URL>#<subject> identities come only from the web
+    # interface, even if a Kubernetes username has that form.
+    - expression: >-
+        variables.isWeb || variables.isController || !(
+          (variables.isTransitionToApproved && variables.approvedBy.matches('^oidc:https?://[^#]*#')) ||
+          (variables.isDecision && object.?status.?decidedBy.orValue('').matches('^oidc:https?://[^#]*#'))
+        )
+      message: "only the web interface may record oidc:<issuer>#<subject> identities"
     # A display name or email from the identity provider only comes from the
     # web interface.
     - expression: >-

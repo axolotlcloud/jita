@@ -93,6 +93,23 @@ func TestIsApprover(t *testing.T) {
 	}
 }
 
+func TestKubernetesEntriesNeverMatchWebIdentities(t *testing.T) {
+	ac := &v1alpha1.AccessCatalog{Spec: v1alpha1.AccessCatalogSpec{Approvers: []v1alpha1.Approver{
+		{Kubernetes: &v1alpha1.KubernetesApprover{Group: "platform"}},
+		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "oidc:https://login.example.com#sub-x"}},
+		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "oidc:alice@example.com"}},
+	}}}
+	if IsApprover(ac, "oidc:https://attacker.example#anyone", &v1alpha1.ApproverDetails{Group: "platform"}) {
+		t.Fatal("a web identity from an unlisted issuer matched a Kubernetes group approver")
+	}
+	if IsApprover(ac, "oidc:https://login.example.com#sub-x", nil) {
+		t.Fatal("a web identity matched a Kubernetes username approver")
+	}
+	if !IsApprover(ac, "oidc:alice@example.com", nil) {
+		t.Fatal("a Kubernetes username with an oidc: prefix but no issuer should still match")
+	}
+}
+
 func TestApproverGroups(t *testing.T) {
 	got := ApproverGroups(approverCatalog(), testIssuer)
 	if len(got) != 1 || got[0] != "approvers" {

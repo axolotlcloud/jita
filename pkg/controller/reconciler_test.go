@@ -59,6 +59,9 @@ func testApprovers() []v1alpha1.Approver {
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Subject: "sub-erin"}},
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Group: "approvers"}},
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Email: "Grace@Example.com"}},
+		// A Kubernetes username in the web identity form, which only the web
+		// interface may record.
+		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "oidc:" + testIssuer + "#sub-kube"}},
 	}
 }
 
@@ -851,6 +854,14 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			}
 			expectDenied(t, webClient.Status().Update(ctx, approveAs(ar, webID, &v1alpha1.ApproverDetails{Name: "Erin", Email: "mallory@example.com"})), "OIDC approver")
 			expectDenied(t, webClient.Status().Update(ctx, approveAs(ar, webID, &v1alpha1.ApproverDetails{Group: "approvers", Email: "x@example.com"})), "OIDC approver")
+		})
+
+		t.Run("Kubernetes users can't record web identities", func(t *testing.T) {
+			lookalike := "oidc:" + testIssuer + "#sub-kube"
+			kubeClient := impersonatedClient(t, cfg, scheme, lookalike, "system:masters")
+			ar := newRequest(t, v1alpha1.PhasePending)
+			expectDenied(t, kubeClient.Status().Update(ctx, approveAs(ar, lookalike, nil)), "only the web interface may record")
+			expectDenied(t, kubeClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, lookalike)), "only the web interface may record")
 		})
 
 		t.Run("CLI approvers must be listed and can't claim an OIDC identity", func(t *testing.T) {
