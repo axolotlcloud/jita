@@ -1,11 +1,12 @@
 name: release
 
-# axolotlcloud/releases creates the GitHub release and its tag with the
-# axolotl-release app; the tag push builds and publishes the release assets.
+# axolotlcloud/releases publishes the GitHub release and its tag with the
+# axolotl-release app, which triggers this workflow to build and attach the
+# release assets.
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types:
+      - published
 
 permissions: {}
 
