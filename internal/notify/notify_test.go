@@ -1,0 +1,215 @@
+package notify
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const hostileReason = "<script>alert(1)</script> @everyone **bold** [click](https://evil.example) ```\n@here `x` ‮gnp.exe"
+
+func testEvent(kind EventKind) Event {
+	return Event{
+		Kind:       kind,
+		Name:       "cluster-admin-abc12",
+		Requester:  "agents/build-agent",
+		Grant:      "cluster-admin",
+		Target:     "",
+		Duration:   15 * time.Minute,
+		Reason:     hostileReason,
+		HighImpact: true,
+		Outcome:    "Approved",
+		DecidedBy:  "Erin <erin@example.com>",
+		URL:        "https://jita.example.com/requests/cluster-admin-abc12",
+		Time:       time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
+}
+
+func TestDiscordPayloadEscapesRequesterText(t *testing.T) {
+	body, err := DiscordPayload(testEvent(EventCreated))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Content         string `json:"content"`
+		AllowedMentions struct {
+			Parse []string `json:"parse"`
+		} `json:"allowed_mentions"`
+		Embeds []struct {
+			Title       string `json:"title"`
+			URL         string `json:"url"`
+			Description string `json:"description"`
+			Fields      []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"fields"`
+		} `json:"embeds"`
+	}
+	if err := json.Unmarshal(body, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.AllowedMentions.Parse == nil || len(p.AllowedMentions.Parse) != 0 {
+		t.Fatalf("allowed_mentions.parse = %v, want an empty list", p.AllowedMentions.Parse)
+	}
+	if !strings.Contains(string(body), `"parse":[]`) {
+		t.Fatalf("allowed_mentions must serialize as an empty list: %s", body)
+	}
+	if p.Content != "" {
+		t.Fatalf("content = %q, want empty", p.Content)
+	}
+	e := p.Embeds[0]
+	if e.URL != "https://jita.example.com/requests/cluster-admin-abc12" {
+		t.Fatalf("url = %q", e.URL)
+	}
+	if !strings.Contains(e.Title, "high-impact") {
+		t.Fatalf("title = %q, want it to flag a high-impact request", e.Title)
+	}
+	// The reason must sit in exactly one fenced block that it can't close.
+	desc := e.Description
+	start := strings.Index(desc, "```\n")
+	if start < 0 || !strings.HasSuffix(desc, "\n```") {
+		t.Fatalf("reason isn't in a code block: %q", desc)
+	}
+	inner := desc[start+4 : len(desc)-4]
+	if strings.Contains(inner, "`") {
+		t.Fatalf("reason can break out of its code block: %q", inner)
+	}
+	for _, want := range []string{"<script>alert(1)</script>", "@everyone", "[click](https://evil.example)"} {
+		if !strings.Contains(inner, want) {
+			t.Fatalf("reason should be shown literally inside the block; missing %q in %q", want, inner)
+		}
+	}
+	if strings.ContainsRune(inner, '‮') {
+		t.Fatal("bidirectional override survived")
+	}
+	for _, f := range e.Fields {
+		v := f.Value
+		if !strings.HasPrefix(v, "`") || !strings.HasSuffix(v, "`") || strings.Count(v, "`") != 2 {
+			t.Fatalf("field %s isn't a single code span: %q", f.Name, v)
+		}
+	}
+}
+
+func TestDiscordDecisionPayload(t *testing.T) {
+	body, err := DiscordPayload(testEvent(EventDecided))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(body)
+	if !strings.Contains(s, "Request approved") || !strings.Contains(s, "erin@example.com") {
+		t.Fatalf("decision payload missing outcome or approver: %s", s)
+	}
+	if strings.Contains(s, "script") {
+		t.Fatalf("decision payload shouldn't include the reason: %s", s)
+	}
+}
+
+func TestWebhookPayloadAndSignature(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		got  []byte
+		hdrs http.Header
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		got, hdrs = b, r.Header.Clone()
+		mu.Unlock()
+	}))
+	defer srv.Close()
+
+	w := NewWebhook("ops", srv.URL, []byte("s3cret"))
+	if err := w.Notify(context.Background(), testEvent(EventCreated)); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hdrs.Get("X-Jita-Signature-256") != Sign([]byte("s3cret"), got) {
+		t.Fatal("signature doesn't match the body")
+	}
+	if strings.Contains(string(got), "s3cret") {
+		t.Fatal("payload contains the signing secret")
+	}
+	var p WebhookPayload
+	if err := json.Unmarshal(got, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Event != EventCreated || p.Request.Grant != "cluster-admin" || p.Request.DurationSeconds != 900 || !p.Request.HighImpact {
+		t.Fatalf("unexpected payload: %+v", p)
+	}
+	if !strings.Contains(p.Request.Reason, "<script>") || strings.ContainsRune(p.Request.Reason, '‮') {
+		t.Fatalf("reason should be raw JSON text without bidi controls: %q", p.Request.Reason)
+	}
+	if p.Decision != nil {
+		t.Fatal("created event shouldn't carry a decision")
+	}
+}
+
+func TestErrorsDontLeakWebhookURL(t *testing.T) {
+	secretURL := "http://127.0.0.1:1/api/webhooks/123/very-secret-token"
+	d := NewDiscord("discord", secretURL)
+	err := d.Notify(context.Background(), testEvent(EventCreated))
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.Contains(err.Error(), "very-secret-token") {
+		t.Fatalf("error leaks the webhook URL: %v", err)
+	}
+}
+
+type recordingNotifier struct {
+	mu     sync.Mutex
+	events []Event
+	fail   int
+}
+
+func (r *recordingNotifier) Name() string { return "recorder" }
+
+func (r *recordingNotifier) Notify(_ context.Context, ev Event) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fail > 0 {
+		r.fail--
+		return &retryableError{err: io.ErrUnexpectedEOF}
+	}
+	r.events = append(r.events, ev)
+	return nil
+}
+
+func TestDispatcherRetriesAndDrains(t *testing.T) {
+	rec := &recordingNotifier{fail: 1}
+	var results []error
+	var mu sync.Mutex
+	d := NewDispatcher(slog.New(slog.DiscardHandler), func(_ string, _ EventKind, err error) {
+		mu.Lock()
+		results = append(results, err)
+		mu.Unlock()
+	}, rec)
+	d.backoff = time.Millisecond
+	d.Send(testEvent(EventCreated))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d.Close(ctx)
+	if len(rec.events) != 1 {
+		t.Fatalf("delivered %d events, want 1", len(rec.events))
+	}
+	if len(results) != 1 || results[0] != nil {
+		t.Fatalf("results = %v, want one success", results)
+	}
+}
+
+func TestClean(t *testing.T) {
+	if got := Clean("a‮b\x00c\r\nd", 100); got != "a�bc\nd" {
+		t.Fatalf("Clean = %q", got)
+	}
+	if got := Clean("abcdef", 3); got != "abc…" {
+		t.Fatalf("Clean truncation = %q", got)
+	}
+}
