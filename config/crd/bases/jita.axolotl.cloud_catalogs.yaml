@@ -1,0 +1,112 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: catalogs.jita.axolotl.cloud
+spec:
+  group: jita.axolotl.cloud
+  names:
+    kind: Catalog
+    listKind: CatalogList
+    plural: catalogs
+    singular: catalog
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Catalog is the cluster-wide list of grantable roles. jita reads only the
+          Catalog named default.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: CatalogSpec lists the roles agents can request.
+            properties:
+              forbiddenNamespaces:
+                description: ForbiddenNamespaces are namespaces in which no role is
+                  granted.
+                items:
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
+              roles:
+                description: Roles are the roles agents can request.
+                items:
+                  description: CatalogRole is a role agents can request.
+                  properties:
+                    clusterRole:
+                      description: ClusterRole is the ClusterRole the binding refers
+                        to.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    defaultDuration:
+                      description: DefaultDuration applies when a request has no duration.
+                      type: string
+                    maxDuration:
+                      description: MaxDuration is the longest duration a request can
+                        have.
+                      type: string
+                    name:
+                      description: Name is what agents request, for example pod-exec.
+                      maxLength: 40
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    scope:
+                      description: |-
+                        Scope is Namespace for a RoleBinding or Cluster for a
+                        ClusterRoleBinding.
+                      enum:
+                      - Namespace
+                      - Cluster
+                      type: string
+                  required:
+                  - clusterRole
+                  - defaultDuration
+                  - maxDuration
+                  - name
+                  - scope
+                  type: object
+                  x-kubernetes-validations:
+                  - message: defaultDuration must be positive and at most maxDuration
+                    rule: duration(self.defaultDuration) > duration('0s') && duration(self.defaultDuration)
+                      <= duration(self.maxDuration)
+                  - message: maxDuration must be at most 24h
+                    rule: duration(self.maxDuration) <= duration('24h')
+                maxItems: 32
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+            required:
+            - roles
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: the Catalog must be named default
+          rule: self.metadata.name == 'default'
+    served: true
+    storage: true
