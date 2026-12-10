@@ -250,6 +250,13 @@ spec:
                 - Revoked
                 - Expired
                 type: string
+              provider:
+                description: |-
+                  Provider is the provider that provisions the grant. Only the controller
+                  sets it, together with GrantRef, and it routes revocation and expiry by
+                  it rather than by the current AccessCatalog.
+                maxLength: 63
+                type: string
             type: object
         required:
         - spec

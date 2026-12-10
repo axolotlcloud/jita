@@ -1332,6 +1332,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		fixedExp := metav1.NewTime(time.Now().UTC().Add(10 * time.Minute).Truncate(time.Second))
 		cur.Status.Phase = v1alpha1.PhaseApproved
 		cur.Status.ApprovedBy = "alice"
+		cur.Status.Provider = k8sprovider.ProviderName
 		cur.Status.GrantRef = fixedRef
 		cur.Status.GrantedAt = &grantedAt
 		cur.Status.ExpiresAt = &fixedExp
@@ -1384,6 +1385,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		past := metav1.NewTime(time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
 		cur.Status.Phase = v1alpha1.PhaseApproved
 		cur.Status.ApprovedBy = "alice"
+		cur.Status.Provider = k8sprovider.ProviderName
 		cur.Status.GrantRef = "jita-pod-exec-00000001"
 		cur.Status.GrantedAt = &grantedAt
 		cur.Status.ExpiresAt = &past
@@ -1685,6 +1687,9 @@ func TestMultiProviderIsolation(t *testing.T) {
 	wantMockRef := "mock-cloud-" + mockReq.Name
 	if grantedMock.Status.GrantRef != wantMockRef {
 		t.Fatalf("mock grantRef = %q, want %q", grantedMock.Status.GrantRef, wantMockRef)
+	}
+	if grantedMock.Status.Provider != "mock-cloud" {
+		t.Fatalf("mock status.provider = %q, want mock-cloud", grantedMock.Status.Provider)
 	}
 	activeCount, grantedRefs, _ := mockProv.snapshot()
 	if activeCount != 1 || len(grantedRefs) != 1 || grantedRefs[0] != wantMockRef {

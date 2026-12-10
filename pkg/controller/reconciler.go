@@ -136,10 +136,20 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	// Ending a grant needs no catalog, so a missing or unreadable catalog
-	// can't keep one alive.
-	if res, done, err := r.enforceEnd(ctx, &ar); done {
-		return res, err
+	// A grant the controller started provisioning belongs to the provider
+	// recorded in status, whatever the catalog says now.
+	if ar.Status.Provider != "" {
+		p, owned := r.lookupProvider(ar.Status.Provider)
+		if !owned {
+			return ctrl.Result{}, nil
+		}
+		return r.reconcileProvisioned(ctx, &ar, p)
+	}
+	if ar.Status.Phase == v1alpha1.PhaseGranted {
+		if err := r.revokeAll(ctx, &ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, &ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantMissing", "status.provider is empty")
 	}
 
 	ac, err := r.readCatalog(ctx)
@@ -168,18 +178,13 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return r.reconcilePending(ctx, &ar)
 	case v1alpha1.PhaseApproved:
 		return r.reconcileApproved(ctx, &ar, ac, p)
-	case v1alpha1.PhaseGranted:
-		return r.reconcileGranted(ctx, &ar, ac, p)
-	case v1alpha1.PhaseDenied, v1alpha1.PhaseReleased, v1alpha1.PhaseRevoked, v1alpha1.PhaseExpired:
-		return r.reconcileTerminal(ctx, &ar, p)
 	default:
-		log.FromContext(ctx).Info("revoking AccessRequest with unrecognized phase", "phase", ar.Status.Phase)
-		return ctrl.Result{}, p.Revoke(ctx, &ar, ar.Status.GrantRef)
+		return r.reconcileTerminal(ctx, &ar, p)
 	}
 }
 
 // catalogRetryInterval is how soon to retry after failing to read the
-// catalog. Expiry doesn't wait for it, since enforceEnd runs first.
+// catalog. Expiry doesn't wait for it, since it's enforced first.
 const catalogRetryInterval = 10 * time.Second
 
 // readCatalog reads the default AccessCatalog from the API server, so stale
@@ -198,13 +203,20 @@ func (r *AccessRequestReconciler) readCatalog(ctx context.Context) (*v1alpha1.Ac
 	return &ac, nil
 }
 
-// enforceEnd releases or expires a grant the controller started provisioning,
-// without reading the catalog. It reports whether it handled the request.
-func (r *AccessRequestReconciler) enforceEnd(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, bool, error) {
-	provisioned := ar.Status.Phase == v1alpha1.PhaseGranted ||
-		(ar.Status.Phase == v1alpha1.PhaseApproved && ar.Status.GrantedAt != nil)
-	if !provisioned {
-		return ctrl.Result{}, false, nil
+// reconcileProvisioned handles a request whose grant p started provisioning.
+// Ending the grant needs no catalog, so a missing or unreadable catalog can't
+// keep one alive.
+func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
+	switch ar.Status.Phase {
+	case v1alpha1.PhaseApproved, v1alpha1.PhaseGranted:
+	case v1alpha1.PhaseDenied, v1alpha1.PhaseReleased, v1alpha1.PhaseRevoked, v1alpha1.PhaseExpired:
+		return r.reconcileTerminal(ctx, ar, p)
+	default:
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "InvalidStatus",
+			fmt.Sprintf("status.provider is set on a request in phase %q", ar.Status.Phase))
 	}
 
 	var phase v1alpha1.Phase
@@ -215,20 +227,39 @@ func (r *AccessRequestReconciler) enforceEnd(ctx context.Context, ar *v1alpha1.A
 		phase, reason, msg = v1alpha1.PhaseExpired, "Expired", "grant expired"
 	} else if m, ok := r.checkExpiry(ar, catalog.MaxDuration); !ok {
 		phase, reason, msg = v1alpha1.PhaseRevoked, ReasonMaxDurationExceeded, m
-	} else {
-		return ctrl.Result{}, false, nil
+	}
+	if phase != "" {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, phase, metav1.ConditionFalse, reason, msg)
 	}
 
-	if err := r.revokeAll(ctx, ar); err != nil {
-		return ctrl.Result{}, true, err
+	ac, err := r.readCatalog(ctx)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "read default AccessCatalog")
+		return ctrl.Result{RequeueAfter: min(catalogRetryInterval, ar.Status.ExpiresAt.Sub(r.now()))}, nil
 	}
-	res, err := r.setPhase(ctx, ar, phase, metav1.ConditionFalse, reason, msg)
-	return res, true, err
+	if ac == nil {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		end := v1alpha1.PhaseRevoked
+		if ar.Status.Phase == v1alpha1.PhaseApproved {
+			end = v1alpha1.PhaseDenied
+		}
+		return r.setPhase(ctx, ar, end, metav1.ConditionFalse, ReasonCatalogMissing, "the default AccessCatalog doesn't exist")
+	}
+	if ar.Status.Phase == v1alpha1.PhaseApproved {
+		return r.reconcileApproved(ctx, ar, ac, p)
+	}
+	return r.reconcileGranted(ctx, ar, ac, p)
 }
 
-// reconcileWithoutOwner handles a request with no provider to route it to,
-// because the catalog (ac is nil) or its grant is missing. Every controller
-// handles such requests, and fails closed.
+// reconcileWithoutOwner handles a request that no provider has started
+// provisioning and that has no provider to route it to, because the catalog
+// (ac is nil) or its grant is missing. Every controller handles such
+// requests, and fails closed.
 func (r *AccessRequestReconciler) reconcileWithoutOwner(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog) (ctrl.Result, error) {
 	reason, msg := ReasonCatalogMissing, "the default AccessCatalog doesn't exist"
 	if ac != nil {
@@ -244,20 +275,6 @@ func (r *AccessRequestReconciler) reconcileWithoutOwner(ctx context.Context, ar 
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, reason, msg)
-	case v1alpha1.PhaseGranted:
-		if ac == nil {
-			if err := r.revokeAll(ctx, ar); err != nil {
-				return ctrl.Result{}, err
-			}
-			return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, reason, msg)
-		}
-		if !catalog.IsSubject(ac, ar.Spec.Requester) {
-			if err := r.revokeAll(ctx, ar); err != nil {
-				return ctrl.Result{}, err
-			}
-			return r.setSubjectRemoved(ctx, ar)
-		}
-		return ctrl.Result{RequeueAfter: ar.Status.ExpiresAt.Sub(r.now())}, nil
 	default:
 		if err := r.revokeAll(ctx, ar); err != nil {
 			return ctrl.Result{}, err
@@ -416,9 +433,10 @@ func (r *AccessRequestReconciler) reconcileApproved(
 func (r *AccessRequestReconciler) prepareGrant(ar *v1alpha1.AccessRequest, p provider.Provider, validated *catalog.ValidatedRequest) bool {
 	now := r.now().UTC().Truncate(time.Second)
 	st := &ar.Status
-	if st.GrantedAt == nil || st.GrantRef == "" || st.ExpiresAt == nil {
+	if st.Provider != p.Name() || st.GrantedAt == nil || st.GrantRef == "" || st.ExpiresAt == nil {
 		grantedAt := metav1.NewTime(now)
 		expiresAt := metav1.NewTime(now.Add(validated.Duration).Truncate(time.Second))
+		st.Provider = p.Name()
 		st.GrantRef = p.NewGrantRef(ar, validated.Grant)
 		st.GrantedAt = &grantedAt
 		st.ExpiresAt = &expiresAt
@@ -441,8 +459,8 @@ func (r *AccessRequestReconciler) prepareGrant(ar *v1alpha1.AccessRequest, p pro
 	return false
 }
 
-// reconcileGranted runs after enforceEnd, so the grant isn't released and
-// hasn't expired.
+// reconcileGranted runs after reconcileProvisioned has checked that the grant
+// isn't released and hasn't expired.
 func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, p provider.Provider) (ctrl.Result, error) {
 	if !catalog.IsSubject(ac, ar.Spec.Requester) {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
@@ -523,7 +541,11 @@ func (r *AccessRequestReconciler) setSubjectRemoved(ctx context.Context, ar *v1a
 }
 
 func (r *AccessRequestReconciler) reconcileTerminal(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
-	if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+	grantRef := ""
+	if ar.Status.Provider == p.Name() {
+		grantRef = ar.Status.GrantRef
+	}
+	if err := p.Revoke(ctx, ar, grantRef); err != nil {
 		return ctrl.Result{}, err
 	}
 	if ar.Status.Phase == v1alpha1.PhaseDenied || ar.Status.Phase == v1alpha1.PhaseRevoked {

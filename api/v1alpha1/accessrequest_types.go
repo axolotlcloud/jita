@@ -97,6 +97,13 @@ type AccessRequestStatus struct {
 	// +kubebuilder:validation:MaxLength=1024
 	DecisionReason string `json:"decisionReason,omitempty"`
 
+	// Provider is the provider that provisions the grant. Only the controller
+	// sets it, together with GrantRef, and it routes revocation and expiry by
+	// it rather than by the current AccessCatalog.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	Provider string `json:"provider,omitempty"`
+
 	// GrantRef is the provider-assigned reference for the provisioned grant.
 	// Only the controller sets it, before calling the provider.
 	// +optional

@@ -65,6 +65,7 @@ spec:
     # which are always UPDATEs.
     - name: controllerFieldsChanged
       expression: >-
+        object.?status.?provider != oldObject.?status.?provider ||
         object.?status.?grantRef != oldObject.?status.?grantRef ||
         object.?status.?grantedAt != oldObject.?status.?grantedAt ||
         object.?status.?expiresAt != oldObject.?status.?expiresAt ||
@@ -157,7 +158,7 @@ spec:
       message: "status.approvedBy must match the approving user on transition to Approved"
     - expression: >-
         !variables.isStatus || variables.isController || !variables.controllerFieldsChanged
-      message: "only the jita controller can set status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
+      message: "only the jita controller can set status.provider, status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
     - expression: >-
         !variables.isStatus || variables.isController ||
         variables.oldPhase == variables.newPhase ||

@@ -93,6 +93,21 @@ func (e *catalogEnv) wait(t *testing.T, key types.NamespacedName, phase v1alpha1
 	return ar
 }
 
+func (e *catalogEnv) editCatalog(t *testing.T, mutate func(*v1alpha1.AccessCatalog)) {
+	t.Helper()
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var ac v1alpha1.AccessCatalog
+		if err := e.c.Get(e.ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+			return err
+		}
+		mutate(&ac)
+		return e.c.Update(e.ctx, &ac)
+	})
+	if err != nil {
+		t.Fatalf("edit AccessCatalog: %v", err)
+	}
+}
+
 func (e *catalogEnv) waitBindingGone(t *testing.T, ar v1alpha1.AccessRequest) {
 	t.Helper()
 	key := types.NamespacedName{Namespace: ar.Spec.Target, Name: ar.Status.GrantRef}
@@ -125,5 +140,25 @@ func TestCatalogDeletion(t *testing.T) {
 
 		e.approve(t, pending)
 		e.wait(t, pending, v1alpha1.PhaseDenied, ReasonCatalogMissing)
+	})
+}
+
+func TestCatalogChanges(t *testing.T) {
+	e := startCatalogEnv(t)
+
+	t.Run("a grant stays with the provider that granted it when the catalog names another", func(t *testing.T) {
+		granted := e.grant(t, "pod-operator", "app", 3*time.Second)
+		if granted.Status.Provider != k8sprovider.ProviderName {
+			t.Fatalf("status.provider = %q, want %q", granted.Status.Provider, k8sprovider.ProviderName)
+		}
+		e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+			for i := range ac.Spec.Grants {
+				if ac.Spec.Grants[i].Name == "pod-operator" {
+					ac.Spec.Grants[i].Provider = "another-provider"
+				}
+			}
+		})
+		e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseExpired, "Expired")
+		e.waitBindingGone(t, granted)
 	})
 }
