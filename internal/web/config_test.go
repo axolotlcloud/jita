@@ -32,7 +32,7 @@ func TestLoadConfig(t *testing.T) {
 	if cfg.OIDC.ClientID != "jita-from-secret" {
 		t.Fatalf("clientID = %q, want it read from the file", cfg.OIDC.ClientID)
 	}
-	if cfg.BaseURL != "https://jita.example.com" || cfg.Namespace != "jita" || cfg.Session.MaxAge.Hours() != 8 ||
+	if cfg.BaseURL != "https://jita.example.com" || cfg.Namespace != "jita" || cfg.Session.MaxAge.Hours() != 1 ||
 		cfg.StepUpMaxAge.Minutes() != 5 || !*cfg.OIDC.RequireVerifiedEmail || cfg.OIDC.Scopes[0] != "openid" {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}

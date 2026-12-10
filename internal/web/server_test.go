@@ -173,8 +173,9 @@ func (e *testEnv) session(sub string, authAge time.Duration) *session {
 		Subject:   sub,
 		Name:      "Erin Example",
 		Email:     "erin@example.com",
+		ID:        "session-" + sub,
 		AuthTime:  testNow.Add(-authAge).Unix(),
-		CreatedAt: testNow.Add(-authAge).Unix(),
+		CreatedAt: testNow.Add(-time.Minute).Unix(),
 		ExpiresAt: testNow.Add(time.Hour).Unix(),
 		CSRF:      "csrf-" + sub,
 	}
@@ -262,6 +263,40 @@ func TestAuthRequired(t *testing.T) {
 	}
 	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
 		t.Fatalf("phase = %s, want Pending", got)
+	}
+}
+
+func TestSessionEnds(t *testing.T) {
+	e := newTestEnv(t)
+
+	// A session cookie stops working once its session signs out.
+	erin := e.session("sub-erin", time.Minute)
+	if rr := e.post("/logout", erin, url.Values{"csrf": {erin.CSRF}}); rr.Code != http.StatusSeeOther {
+		t.Fatalf("logout = %d", rr.Code)
+	}
+	if rr := e.post("/requests/pod-exec-a1/approve", erin, confirmed(erin)); rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/signin") {
+		t.Fatalf("approve with a signed-out session = %d %q, want a redirect to sign in", rr.Code, rr.Header().Get("Location"))
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("a signed-out session approved a request (phase %s)", got)
+	}
+	// Other sessions of the same person are unaffected.
+	other := e.session("sub-erin", time.Minute)
+	other.ID = "another-session"
+	if rr := e.get("/", other); rr.Code != http.StatusOK {
+		t.Fatalf("another session = %d, want 200", rr.Code)
+	}
+
+	// Group membership is read at sign-in, so a session can't outlive maxAge
+	// even if its cookie claims a later expiry.
+	bob := e.session("sub-bob", time.Hour)
+	bob.Groups = []string{"approvers"}
+	bob.CreatedAt = testNow.Add(-time.Hour).Unix()
+	if rr := e.post("/requests/pod-exec-a1/approve", bob, confirmed(bob)); rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/signin") {
+		t.Fatalf("approve with a session older than maxAge = %d %q", rr.Code, rr.Header().Get("Location"))
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("a session older than maxAge approved a request (phase %s)", got)
 	}
 }
 
@@ -481,7 +516,7 @@ func TestSignInCallback(t *testing.T) {
 			sc = ck
 		}
 	}
-	if sc == nil || !sc.HttpOnly || !sc.Secure || sc.SameSite != http.SameSiteLaxMode || sc.MaxAge != int((8*time.Hour).Seconds()) {
+	if sc == nil || !sc.HttpOnly || !sc.Secure || sc.SameSite != http.SameSiteLaxMode || sc.MaxAge != int(time.Hour.Seconds()) {
 		t.Fatalf("session cookie = %+v", sc)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/active", nil)

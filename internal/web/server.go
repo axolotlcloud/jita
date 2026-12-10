@@ -74,6 +74,8 @@ type Server struct {
 	now      func() time.Time
 	origin   string
 
+	revoked *revocations
+
 	callbackLimiter *limiter
 	actionLimiter   *limiter
 }
@@ -102,6 +104,7 @@ func New(opts Options) (*Server, error) {
 		auth:            opts.Authenticator,
 		notifier:        opts.Notifier,
 		hub:             newHub(),
+		revoked:         newRevocations(),
 		sessions:        sessions,
 		logins:          logins,
 		ready:           opts.Ready,

@@ -23,7 +23,7 @@ session:
   # One or more keys, one per line, each at least 32 bytes. The first seals
   # new sessions; the others still open existing ones during a rotation.
   keyFile: /var/run/secrets/jita-web/session-keys
-  maxAge: 8h
+  maxAge: 1h
 stepUpMaxAge: 5m
 # Behind a reverse proxy, name the header it sets with the client address
 # and the CIDRs of the proxy pods, so failed sign-ins are limited per client.

@@ -89,7 +89,9 @@ type SessionConfig struct {
 	// The first key seals new cookies; all keys open existing ones, so keys
 	// can be rotated without signing everyone out.
 	KeyFile string `json:"keyFile"`
-	// MaxAge is how long a session lasts. Defaults to 8h.
+	// MaxAge is how long a session lasts. Defaults to 1h. Group membership
+	// and email are read at sign-in, so changes at the identity provider
+	// apply within MaxAge.
 	MaxAge metav1.Duration `json:"maxAge,omitempty"`
 }
 
@@ -107,7 +109,7 @@ type NotifierConfig struct {
 
 const (
 	defaultStepUpMaxAge  = 5 * time.Minute
-	defaultSessionMaxAge = 8 * time.Hour
+	defaultSessionMaxAge = time.Hour
 )
 
 // LoadConfig reads and validates the configuration file at path.

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/axolotlcloud/jita/internal/catalog"
@@ -27,7 +28,9 @@ type session struct {
 	Groups        []string `json:"groups,omitempty"`
 	// AuthTime is when the identity provider last authenticated the user,
 	// in Unix seconds, or 0 when it didn't say.
-	AuthTime  int64  `json:"at,omitempty"`
+	AuthTime int64 `json:"at,omitempty"`
+	// ID identifies the session so sign-out can revoke it.
+	ID        string `json:"id"`
 	CreatedAt int64  `json:"ct"`
 	ExpiresAt int64  `json:"exp"`
 	CSRF      string `json:"csrf"`
@@ -130,10 +133,41 @@ func (s *Server) currentSession(r *http.Request) *session {
 		return nil
 	}
 	now := s.now().Unix()
-	if sess.Subject == "" || sess.Issuer != s.cfg.OIDC.Issuer || sess.ExpiresAt <= now || sess.CSRF == "" {
+	// The creation time bounds the session too, so lowering maxAge also
+	// shortens sessions that already exist.
+	if sess.Subject == "" || sess.Issuer != s.cfg.OIDC.Issuer || sess.ExpiresAt <= now || sess.CSRF == "" || sess.ID == "" ||
+		sess.CreatedAt+int64(s.cfg.Session.MaxAge.Seconds()) <= now || s.revoked.has(sess.ID) {
 		return nil
 	}
 	return &sess
+}
+
+// revocations holds the IDs of signed-out sessions until they'd have
+// expired anyway. It lives in memory, so it covers one replica and doesn't
+// survive a restart; rotating the session keys ends every session.
+type revocations struct {
+	mu  sync.Mutex
+	ids map[string]int64
+}
+
+func newRevocations() *revocations { return &revocations{ids: map[string]int64{}} }
+
+func (rv *revocations) add(id string, expiresAt, now int64) {
+	rv.mu.Lock()
+	defer rv.mu.Unlock()
+	for k, exp := range rv.ids {
+		if exp <= now {
+			delete(rv.ids, k)
+		}
+	}
+	rv.ids[id] = expiresAt
+}
+
+func (rv *revocations) has(id string) bool {
+	rv.mu.Lock()
+	defer rv.mu.Unlock()
+	_, ok := rv.ids[id]
+	return ok
 }
 
 func (s *Server) saveSession(w http.ResponseWriter, sess *session) {

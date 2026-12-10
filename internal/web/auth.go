@@ -348,6 +348,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		Email:         notify.Clean(claims.Email, 320),
 		EmailVerified: claims.EmailVerified,
 		AuthTime:      claims.AuthTime,
+		ID:            randomToken(),
 		CreatedAt:     now.Unix(),
 		ExpiresAt:     now.Add(s.cfg.Session.MaxAge.Duration).Unix(),
 		CSRF:          randomToken(),
@@ -375,6 +376,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if sess := s.currentSession(r); sess != nil {
+		s.revoked.add(sess.ID, sess.ExpiresAt, s.now().Unix())
 		s.log.Info("signed out", "approvedBy", sess.approvedBy())
 	}
 	clearCookie(w, sessionCookie)
