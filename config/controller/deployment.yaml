@@ -27,7 +27,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: manager
-          image: ghcr.io/axolotlcloud/jita:latest
+          image: ghcr.io/axolotlcloud/jita
           args:
             - --provider=kubernetes
             - --namespace=jita

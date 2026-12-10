@@ -218,6 +218,22 @@ The controller doesn't rely on the policy alone: it computes `grantRef`, `grante
 2. **Admission control:** The `ValidatingAdmissionPolicy` denies any `status` subresource write from a subject or from a request's requester, and requires `status.approvedBy == request.userInfo.username` on any transition to `Approved`.
 3. **Controller enforcement:** The controller refuses to grant any `Approved` request whose `status.approvedBy` is empty or is one of the catalog's subjects, and re-checks the uncached `AccessCatalog` and provider validation before provisioning access.
 
+## Releases
+
+[release-please](https://github.com/googleapis/release-please) cuts releases from the Conventional Commits on `main`. After each push to `main` it opens or updates a release pull request that bumps the version, updates `CHANGELOG.md`, and updates the version in `flake.nix` and the image tag in `config/controller/kustomization.yaml`. While jita is below 1.0.0, `feat` commits bump the minor version and `fix` commits the patch version. Merging the release pull request tags `vX.Y.Z` and publishes a GitHub release.
+
+Each release publishes:
+
+- The container image `ghcr.io/axolotlcloud/jita:X.Y.Z` (also tagged `X.Y`) for `linux/amd64` and `linux/arm64`. The release notes list its digest; pin `ghcr.io/axolotlcloud/jita@sha256:...` for an immutable reference.
+- The `jita` CLI for Linux and macOS on amd64 and arm64 (`jita-<os>-<arch>`), with SHA-256 checksums in `checksums.txt`, attached to the [GitHub release](https://github.com/axolotlcloud/jita/releases).
+
+```sh
+curl -fsSLO https://github.com/axolotlcloud/jita/releases/latest/download/jita-linux-amd64
+curl -fsSLO https://github.com/axolotlcloud/jita/releases/latest/download/checksums.txt
+sha256sum --check --ignore-missing checksums.txt
+install -m 0755 jita-linux-amd64 ~/.local/bin/jita
+```
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
