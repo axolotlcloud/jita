@@ -740,11 +740,13 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		}
 		if rb.Labels[k8sprovider.LabelManagedBy] != "jita" ||
 			rb.Labels[k8sprovider.LabelRole] != "secrets-reader" ||
-			rb.Labels[k8sprovider.LabelRequest] != cur.Name {
+			rb.Labels[k8sprovider.LabelRequest] != cur.Name ||
+			rb.Labels[k8sprovider.LabelRequestNamespace] != "jita" ||
+			rb.Labels[k8sprovider.LabelRequestUID] != string(cur.UID) {
 			t.Fatalf("unexpected RoleBinding labels: %v", rb.Labels)
 		}
-		if len(rb.Labels) != 3 {
-			t.Fatalf("expected exactly 3 labels on RoleBinding, got %v", rb.Labels)
+		if len(rb.Labels) != 5 {
+			t.Fatalf("expected exactly 5 labels on RoleBinding, got %v", rb.Labels)
 		}
 		if rb.Annotations[k8sprovider.AnnotationReason] != "check app secret" {
 			t.Fatalf("unexpected reason annotation: %v", rb.Annotations)
@@ -1102,13 +1104,33 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "app", Name: grantRef}, &rb))
 		})
 
+		// Another jita install with its requests in namespace other-install.
+		foreign := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "jita-cluster-admin-0ther1n5",
+				Labels: map[string]string{
+					k8sprovider.LabelManagedBy:        k8sprovider.ManagedByValue,
+					k8sprovider.LabelRole:             "cluster-admin",
+					k8sprovider.LabelRequest:          "does-not-exist",
+					k8sprovider.LabelRequestNamespace: "other-install",
+					k8sprovider.LabelRequestUID:       "11111111-1111-1111-1111-111111111111",
+				},
+			},
+			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+			Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: "someone", Namespace: "other-install"}},
+		}
+		if err := c.Create(ctx, foreign); err != nil {
+			t.Fatalf("create another install's binding: %v", err)
+		}
 		orphan := &rbacv1.ClusterRoleBinding{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "jita-cluster-admin-deadbeef",
 				Labels: map[string]string{
-					k8sprovider.LabelManagedBy: k8sprovider.ManagedByValue,
-					k8sprovider.LabelRole:      "cluster-admin",
-					k8sprovider.LabelRequest:   "does-not-exist",
+					k8sprovider.LabelManagedBy:        k8sprovider.ManagedByValue,
+					k8sprovider.LabelRole:             "cluster-admin",
+					k8sprovider.LabelRequest:          "does-not-exist",
+					k8sprovider.LabelRequestNamespace: "jita",
+					k8sprovider.LabelRequestUID:       "00000000-0000-0000-0000-000000000000",
 				},
 			},
 			RoleRef: rbacv1.RoleRef{
@@ -1125,6 +1147,10 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			var crb rbacv1.ClusterRoleBinding
 			return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Name: orphan.Name}, &crb))
 		})
+		var crb rbacv1.ClusterRoleBinding
+		if err := c.Get(ctx, types.NamespacedName{Name: foreign.Name}, &crb); err != nil {
+			t.Fatalf("another install's binding must be left alone: %v", err)
+		}
 	})
 
 	t.Run("defense-in-depth rejects hardcoded forbidden namespaces, unknown grant, bad provider config, missing approver, approval by a subject, and missing namespace", func(t *testing.T) {
@@ -1427,6 +1453,65 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			return cond != nil && cond.Reason == ReasonMaxDurationExceeded &&
 				apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "app", Name: granted.Status.GrantRef}, &rb))
 		})
+	})
+
+	t.Run("revoke and expiry delete only bindings created for the request", func(t *testing.T) {
+		victimCRB := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "unrelated-crb"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+			Subjects:   []rbacv1.Subject{{Kind: "User", Name: "someone", APIGroup: rbacv1.GroupName}},
+		}
+		victimRB := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "unrelated-rb", Namespace: "app"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+			Subjects:   []rbacv1.Subject{{Kind: "User", Name: "someone", APIGroup: rbacv1.GroupName}},
+		}
+		for _, obj := range []client.Object{victimCRB, victimRB} {
+			if err := c.Create(ctx, obj); err != nil {
+				t.Fatalf("create %s: %v", obj.GetName(), err)
+			}
+		}
+
+		for _, tc := range []struct {
+			grant, target, grantRef string
+			phase                   v1alpha1.Phase
+			want                    v1alpha1.Phase
+		}{
+			{"cluster-admin", "", victimCRB.Name, v1alpha1.PhaseRevoked, v1alpha1.PhaseRevoked},
+			{"pod-exec", "app", victimRB.Name, v1alpha1.PhaseGranted, v1alpha1.PhaseExpired},
+		} {
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "foreign-ref-", Namespace: "jita"},
+				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: tc.grant, Target: tc.target, Reason: "test"},
+			}
+			if err := c.Create(ctx, ar); err != nil {
+				t.Fatalf("create request: %v", err)
+			}
+			key := client.ObjectKeyFromObject(ar)
+			var cur v1alpha1.AccessRequest
+			waitUntil(t, 10*time.Second, "phase Pending", func() bool {
+				return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
+			})
+			cur.Status.Phase = tc.phase
+			cur.Status.GrantRef = tc.grantRef
+			if err := c.Status().Update(ctx, &cur); err != nil {
+				t.Fatalf("write status: %v", err)
+			}
+			waitUntil(t, 10*time.Second, "the controller ends the request", func() bool {
+				if c.Get(ctx, key, &cur) != nil || cur.Status.Phase != tc.want {
+					return false
+				}
+				cond := meta.FindStatusCondition(cur.Status.Conditions, v1alpha1.ConditionGranted)
+				return cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason != "PendingApproval"
+			})
+		}
+
+		if err := c.Get(ctx, client.ObjectKeyFromObject(victimCRB), &rbacv1.ClusterRoleBinding{}); err != nil {
+			t.Fatalf("unrelated ClusterRoleBinding must survive: %v", err)
+		}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(victimRB), &rbacv1.RoleBinding{}); err != nil {
+			t.Fatalf("unrelated RoleBinding must survive: %v", err)
+		}
 	})
 }
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -170,6 +171,30 @@ func TestStatusIntegrity(t *testing.T) {
 		}
 		if window := granted.Status.ExpiresAt.Sub(granted.Status.GrantedAt.Time); window != 15*time.Minute {
 			t.Fatalf("grant window = %s, want the default duration 15m", window)
+		}
+	})
+
+	t.Run("approvers can't point a revoke at another binding", func(t *testing.T) {
+		victim := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "victim-crb"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+			Subjects:   []rbacv1.Subject{{Kind: "User", Name: "someone", APIGroup: rbacv1.GroupName}},
+		}
+		if err := e.admin.Create(e.ctx, victim); err != nil {
+			t.Fatalf("create ClusterRoleBinding: %v", err)
+		}
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "cluster-admin"})
+		e.waitPhase(t, key, v1alpha1.PhasePending)
+		if err := e.writeStatus(t, e.alice, key, approveAs("alice")); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		e.waitPhase(t, key, v1alpha1.PhaseGranted)
+		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
+			decideAs("alice", v1alpha1.PhaseRevoked, "")(ar)
+			ar.Status.GrantRef = victim.Name
+		}), "only the jita controller can set")
+		if err := e.admin.Get(e.ctx, client.ObjectKeyFromObject(victim), &rbacv1.ClusterRoleBinding{}); err != nil {
+			t.Fatalf("victim ClusterRoleBinding must survive: %v", err)
 		}
 	})
 

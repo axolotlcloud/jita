@@ -56,7 +56,7 @@ spec:
         clusterRole: cluster-admin
 ```
 
-For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded with unknown fields rejected). A non-empty `spec.target` creates a `RoleBinding` in that namespace; an empty `spec.target` creates a `ClusterRoleBinding`. Either binding has a single subject: the request's `spec.requester`.
+For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded with unknown fields rejected). A non-empty `spec.target` creates a `RoleBinding` in that namespace; an empty `spec.target` creates a `ClusterRoleBinding`. Either binding has a single subject: the request's `spec.requester`. Each binding is labeled with the request's namespace, name, and UID (`jita.axolotl.cloud/request-namespace`, `jita.axolotl.cloud/request`, and `jita.axolotl.cloud/request-uid`), and the provider only ever revokes, or reports as active, a binding whose labels match the request exactly. It deletes with a UID precondition, so it never touches a binding it didn't create for that request, including one belonging to another jita install.
 
 The catalog only describes what may be requested. Listing a subject doesn't give it any access: each grant still needs an approved `AccessRequest` from that subject, and is bound to that subject alone.
 

@@ -127,7 +127,7 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	var ar v1alpha1.AccessRequest
 	if err := r.reader().Get(ctx, req.NamespacedName, &ar); err != nil {
 		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, r.cleanupOrphansAll(ctx, req.Name)
+			return ctrl.Result{}, r.cleanupOrphansAll(ctx, req.NamespacedName, "")
 		}
 		return ctrl.Result{}, err
 	}
@@ -242,7 +242,7 @@ func (r *AccessRequestReconciler) reconcileNew(ctx context.Context, ar *v1alpha1
 
 func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
 	// Clean up any stale grant from a deleted request that reused this name.
-	if err := p.Revoke(ctx, ar, ""); err != nil {
+	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -498,19 +498,22 @@ func (r *AccessRequestReconciler) reconcileTerminal(ctx context.Context, ar *v1a
 	return ctrl.Result{}, nil
 }
 
+// revokeAll revokes ar through every provider in this process without a
+// grantRef, since grantRef was minted by one provider and means nothing to
+// the others.
 func (r *AccessRequestReconciler) revokeAll(ctx context.Context, ar *v1alpha1.AccessRequest) error {
 	for _, p := range r.Providers {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		if err := p.Revoke(ctx, ar, ""); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *AccessRequestReconciler) cleanupOrphansAll(ctx context.Context, requestName string) error {
+func (r *AccessRequestReconciler) cleanupOrphansAll(ctx context.Context, request types.NamespacedName, keep types.UID) error {
 	for _, p := range r.Providers {
 		if oc, ok := p.(provider.OrphanCleaner); ok {
-			if err := oc.CleanupOrphans(ctx, requestName); err != nil {
+			if err := oc.CleanupOrphans(ctx, request, keep); err != nil {
 				return err
 			}
 		}
@@ -584,13 +587,8 @@ func (r *AccessRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Named("accessrequest-"+strings.Join(names, "-")).
 		For(&v1alpha1.AccessRequest{}).
 		Watches(&v1alpha1.AccessCatalog{}, handler.EnqueueRequestsFromMapFunc(r.requestsForCatalog))
-	enqueue := func(requestName string) reconcile.Request {
-		return reconcile.Request{
-			NamespacedName: types.NamespacedName{
-				Namespace: r.namespace(),
-				Name:      requestName,
-			},
-		}
+	enqueue := func(request types.NamespacedName) reconcile.Request {
+		return reconcile.Request{NamespacedName: request}
 	}
 	for _, p := range r.Providers {
 		if wr, ok := p.(provider.WatchRegistrar); ok {

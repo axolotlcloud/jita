@@ -34,10 +34,12 @@ import (
 const (
 	ProviderName = "kubernetes"
 
-	LabelManagedBy = "app.kubernetes.io/managed-by"
-	ManagedByValue = "jita"
-	LabelRole      = "jita.axolotl.cloud/role"
-	LabelRequest   = "jita.axolotl.cloud/request"
+	LabelManagedBy        = "app.kubernetes.io/managed-by"
+	ManagedByValue        = "jita"
+	LabelRole             = "jita.axolotl.cloud/role"
+	LabelRequest          = "jita.axolotl.cloud/request"
+	LabelRequestNamespace = "jita.axolotl.cloud/request-namespace"
+	LabelRequestUID       = "jita.axolotl.cloud/request-uid"
 
 	AnnotationReason = "jita.axolotl.cloud/reason"
 )
@@ -140,55 +142,85 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 	return p.ensureClusterRoleBinding(ctx, gctx, cfg.ClusterRole)
 }
 
+// Revoke deletes only bindings this provider created for req: the one named
+// grantRef, if its labels name req's UID, and any other binding labeled with
+// req's UID.
 func (p *Provider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) error {
 	if grantRef != "" {
-		if req.Spec.Target != "" {
-			rb := &rbacv1.RoleBinding{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      grantRef,
-					Namespace: req.Spec.Target,
-				},
-			}
-			if err := client.IgnoreNotFound(p.Client.Delete(ctx, rb)); err != nil {
-				return err
-			}
-		} else {
-			crb := &rbacv1.ClusterRoleBinding{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: grantRef,
-				},
-			}
-			if err := client.IgnoreNotFound(p.Client.Delete(ctx, crb)); err != nil {
+		obj, err := p.getOwnedBinding(ctx, req, grantRef)
+		if err != nil {
+			return err
+		}
+		if obj != nil {
+			if err := p.deleteBinding(ctx, obj); err != nil {
 				return err
 			}
 		}
 	}
-	// Also clean up any stale bindings matching this request name from the filtered cache.
-	return p.cleanupBindings(ctx, p.Client, req.Name)
+	return p.cleanupBindings(ctx, p.Client, requestSelector(req.Namespace, req.Name, req.UID), "")
 }
 
 func (p *Provider) IsActive(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) (bool, error) {
 	if grantRef == "" {
 		return false, nil
 	}
-	if req.Spec.Target != "" {
-		var rb rbacv1.RoleBinding
-		err := p.reader().Get(ctx, types.NamespacedName{Namespace: req.Spec.Target, Name: grantRef}, &rb)
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		return err == nil, err
-	}
-	var crb rbacv1.ClusterRoleBinding
-	err := p.reader().Get(ctx, types.NamespacedName{Name: grantRef}, &crb)
-	if apierrors.IsNotFound(err) {
-		return false, nil
-	}
-	return err == nil, err
+	obj, err := p.getOwnedBinding(ctx, req, grantRef)
+	return obj != nil, err
 }
 
-func (p *Provider) CleanupOrphans(ctx context.Context, requestName string) error {
-	return p.cleanupBindings(ctx, p.reader(), requestName)
+// CleanupOrphans deletes bindings labeled for the request namespace and name
+// whose request UID isn't keep, such as bindings of a deleted request.
+func (p *Provider) CleanupOrphans(ctx context.Context, request types.NamespacedName, keep types.UID) error {
+	return p.cleanupBindings(ctx, p.reader(), requestSelector(request.Namespace, request.Name, ""), keep)
+}
+
+// getOwnedBinding reads the binding named grantRef uncached and returns it only
+// if its labels show this provider created it for req.
+func (p *Provider) getOwnedBinding(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) (client.Object, error) {
+	var obj client.Object
+	key := types.NamespacedName{Name: grantRef}
+	if req.Spec.Target != "" {
+		obj = &rbacv1.RoleBinding{}
+		key.Namespace = req.Spec.Target
+	} else {
+		obj = &rbacv1.ClusterRoleBinding{}
+	}
+	if err := p.reader().Get(ctx, key, obj); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if !ownedBy(obj.GetLabels(), req) {
+		return nil, nil
+	}
+	return obj, nil
+}
+
+func ownedBy(lbls map[string]string, req *v1alpha1.AccessRequest) bool {
+	return lbls[LabelManagedBy] == ManagedByValue &&
+		lbls[LabelRequest] == req.Name &&
+		lbls[LabelRequestNamespace] == req.Namespace &&
+		req.UID != "" && lbls[LabelRequestUID] == string(req.UID)
+}
+
+func requestSelector(namespace, name string, uid types.UID) labels.Selector {
+	set := labels.Set{
+		LabelManagedBy:        ManagedByValue,
+		LabelRequest:          name,
+		LabelRequestNamespace: namespace,
+	}
+	if uid != "" {
+		set[LabelRequestUID] = string(uid)
+	}
+	return labels.SelectorFromSet(set)
+}
+
+// deleteBinding deletes obj only if it is still the object that was read.
+func (p *Provider) deleteBinding(ctx context.Context, obj client.Object) error {
+	uid := obj.GetUID()
+	err := p.Client.Delete(ctx, obj, client.Preconditions{UID: &uid})
+	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+		return nil
+	}
+	return err
 }
 
 func (p *Provider) ConfigureCache(opts *cache.Options) {
@@ -202,7 +234,7 @@ func (p *Provider) ConfigureCache(opts *cache.Options) {
 	opts.ByObject[&rbacv1.ClusterRoleBinding{}] = cache.ByObject{Label: managedSelector}
 }
 
-func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(requestName string) reconcile.Request) error {
+func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(request types.NamespacedName) reconcile.Request) error {
 	if p.Client == nil {
 		p.Client = mgr.GetClient()
 	}
@@ -219,7 +251,7 @@ func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func
 		if reqName == "" {
 			return nil
 		}
-		return []reconcile.Request{enqueue(reqName)}
+		return []reconcile.Request{enqueue(types.NamespacedName{Namespace: lbls[LabelRequestNamespace], Name: reqName})}
 	}
 	managed := predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		return obj.GetLabels()[LabelManagedBy] == ManagedByValue
@@ -234,9 +266,11 @@ func bindingMetadata(gctx provider.GrantContext) metav1.ObjectMeta {
 	return metav1.ObjectMeta{
 		Name: gctx.GrantRef,
 		Labels: map[string]string{
-			LabelManagedBy: ManagedByValue,
-			LabelRole:      gctx.Request.Spec.Grant,
-			LabelRequest:   gctx.Request.Name,
+			LabelManagedBy:        ManagedByValue,
+			LabelRole:             gctx.Request.Spec.Grant,
+			LabelRequest:          gctx.Request.Name,
+			LabelRequestNamespace: gctx.Request.Namespace,
+			LabelRequestUID:       string(gctx.Request.UID),
 		},
 		Annotations: map[string]string{
 			AnnotationReason: gctx.Request.Spec.Reason,
@@ -269,7 +303,7 @@ func matchesExistingBinding(
 	roleRef rbacv1.RoleRef,
 	subjects []rbacv1.Subject,
 ) bool {
-	if lbls[LabelManagedBy] != ManagedByValue || lbls[LabelRequest] != gctx.Request.Name {
+	if !ownedBy(lbls, gctx.Request) {
 		return false
 	}
 	if roleRef != bindingRoleRef(clusterRole) {
@@ -357,28 +391,27 @@ func (p *Provider) ensureClusterRoleBinding(ctx context.Context, gctx provider.G
 	return nil
 }
 
-func (p *Provider) cleanupBindings(ctx context.Context, listReader client.Reader, requestName string) error {
-	selector := labels.SelectorFromSet(labels.Set{
-		LabelManagedBy: ManagedByValue,
-		LabelRequest:   requestName,
-	})
-
+func (p *Provider) cleanupBindings(ctx context.Context, listReader client.Reader, selector labels.Selector, keep types.UID) error {
 	var rbList rbacv1.RoleBindingList
 	if err := listReader.List(ctx, &rbList, &client.ListOptions{LabelSelector: selector}); err != nil {
 		return err
 	}
-	for i := range rbList.Items {
-		if err := client.IgnoreNotFound(p.Client.Delete(ctx, &rbList.Items[i])); err != nil {
-			return err
-		}
-	}
-
 	var crbList rbacv1.ClusterRoleBindingList
 	if err := listReader.List(ctx, &crbList, &client.ListOptions{LabelSelector: selector}); err != nil {
 		return err
 	}
+	objs := make([]client.Object, 0, len(rbList.Items)+len(crbList.Items))
+	for i := range rbList.Items {
+		objs = append(objs, &rbList.Items[i])
+	}
 	for i := range crbList.Items {
-		if err := client.IgnoreNotFound(p.Client.Delete(ctx, &crbList.Items[i])); err != nil {
+		objs = append(objs, &crbList.Items[i])
+	}
+	for _, obj := range objs {
+		if keep != "" && obj.GetLabels()[LabelRequestUID] == string(keep) {
+			continue
+		}
+		if err := p.deleteBinding(ctx, obj); err != nil {
 			return err
 		}
 	}
