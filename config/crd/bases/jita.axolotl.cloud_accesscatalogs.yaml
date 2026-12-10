@@ -44,6 +44,77 @@ spec:
             description: AccessCatalogSpec defines who may request access and the
               grants they may request.
             properties:
+              approvers:
+                description: |-
+                  Approvers may approve, deny, and revoke requests. The admission policy
+                  and the controllers refuse approvals from anyone else.
+                items:
+                  description: |-
+                    Approver identifies who may approve, deny, and revoke requests. Set exactly
+                    one of oidc or kubernetes.
+                  properties:
+                    kubernetes:
+                      description: Kubernetes matches a Kubernetes user or group that
+                        approves with the CLI.
+                      properties:
+                        group:
+                          description: Group is a Kubernetes group whose members are
+                            approvers.
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                        username:
+                          description: Username is the approver's Kubernetes username.
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                      type: object
+                      x-kubernetes-validations:
+                      - message: set exactly one of username or group
+                        rule: has(self.username) != has(self.group)
+                    oidc:
+                      description: OIDC matches identities that sign in to the web
+                        interface.
+                      properties:
+                        email:
+                          description: Email matches a verified email claim, ignoring
+                            ASCII case.
+                          maxLength: 320
+                          pattern: ^[^@\s]+@[^@\s]+$
+                          type: string
+                        group:
+                          description: Group matches one value of the groups claim.
+                          maxLength: 256
+                          minLength: 1
+                          type: string
+                        issuer:
+                          description: |-
+                            Issuer is the identity provider's issuer URL, exactly as it appears in
+                            the iss claim.
+                          maxLength: 512
+                          minLength: 1
+                          pattern: ^https?://[^\s#?]+$
+                          type: string
+                        subject:
+                          description: Subject matches the sub claim.
+                          maxLength: 256
+                          minLength: 1
+                          type: string
+                      required:
+                      - issuer
+                      type: object
+                      x-kubernetes-validations:
+                      - message: set exactly one of subject, email, or group
+                        rule: '(has(self.subject) ? 1 : 0) + (has(self.email) ? 1
+                          : 0) + (has(self.group) ? 1 : 0) == 1'
+                  type: object
+                  x-kubernetes-validations:
+                  - message: set exactly one of oidc or kubernetes
+                    rule: has(self.oidc) != has(self.kubernetes)
+                maxItems: 64
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: atomic
               grants:
                 description: Grants are the capabilities subjects can ask for.
                 items:
@@ -74,6 +145,12 @@ spec:
                       minLength: 1
                       pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
                       type: string
+                    requireRecentAuth:
+                      description: |-
+                        RequireRecentAuth makes web approvers sign in again before approving
+                        this grant unless they signed in within the last few minutes. Requests
+                        without a target always require it.
+                      type: boolean
                     scope:
                       description: |-
                         Scope is Namespace when each request names a target (a namespace for
@@ -159,6 +236,7 @@ spec:
                 - name
                 x-kubernetes-list-type: map
             required:
+            - approvers
             - grants
             - subjects
             type: object

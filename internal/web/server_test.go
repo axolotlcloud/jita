@@ -1,0 +1,917 @@
+package web
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"html"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"golang.org/x/time/rate"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/notify"
+)
+
+const (
+	testIssuer  = "https://idp.example.com"
+	testBaseURL = "https://jita.example.com"
+	hostile     = "<script>alert(1)</script> **@everyone** [x](javascript:alert(1)) \u202Eevil"
+)
+
+var testNow = time.Date(2026, 3, 4, 12, 0, 0, 0, time.UTC)
+
+type fakeAuth struct {
+	mu       sync.Mutex
+	claims   idClaims
+	nonce    string
+	verifier string
+	stepUp   bool
+}
+
+func (f *fakeAuth) Ready() bool { return true }
+
+func (f *fakeAuth) AuthCodeURL(state, nonce, verifier string, stepUp bool) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nonce, f.verifier, f.stepUp = nonce, verifier, stepUp
+	return "https://idp.example.com/authorize?state=" + url.QueryEscape(state), nil
+}
+
+func (f *fakeAuth) Exchange(_ context.Context, code, verifier string) (*idClaims, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.claims
+	if c.Nonce == "" {
+		c.Nonce = f.nonce
+	}
+	if verifier != f.verifier || code != "good-code" {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return &c, nil
+}
+
+type recorder struct {
+	mu     sync.Mutex
+	events []notify.Event
+}
+
+func (r *recorder) Name() string { return "recorder" }
+func (r *recorder) Notify(_ context.Context, ev notify.Event) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, ev)
+	return nil
+}
+
+type testEnv struct {
+	srv  *Server
+	h    http.Handler
+	c    client.Client
+	auth *fakeAuth
+	rec  *recorder
+	disp *notify.Dispatcher
+}
+
+func testCatalog() *v1alpha1.AccessCatalog {
+	return &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: "default"},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects: []v1alpha1.ServiceAccountReference{{Namespace: "agents", Name: "build-agent"}},
+			Approvers: []v1alpha1.Approver{
+				{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Subject: "sub-erin"}},
+				{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Group: "approvers"}},
+			},
+			Grants: []v1alpha1.CatalogGrant{
+				{Name: "pod-exec", Provider: "kubernetes", Scope: v1alpha1.GrantScopeNamespace, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
+				{Name: "cluster-admin", Provider: "kubernetes", Scope: v1alpha1.GrantScopeCluster, DefaultDuration: metav1.Duration{Duration: 15 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
+				{Name: "namespace-admin", Provider: "kubernetes", Scope: v1alpha1.GrantScopeNamespace, RequireRecentAuth: true, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
+			},
+		},
+	}
+}
+
+func testRequest(name, grant, target string, phase v1alpha1.Phase, reason string) *v1alpha1.AccessRequest {
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "jita", CreationTimestamp: metav1.NewTime(testNow.Add(-5 * time.Minute))},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester: v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			Grant:     grant,
+			Target:    target,
+			Reason:    reason,
+		},
+		Status: v1alpha1.AccessRequestStatus{Phase: phase},
+	}
+	if phase == v1alpha1.PhaseGranted {
+		approved := metav1.NewTime(testNow.Add(-10 * time.Minute))
+		expires := metav1.NewTime(testNow.Add(20 * time.Minute))
+		ar.Status.ApprovedBy = "alice"
+		ar.Status.ApprovedAt = &approved
+		ar.Status.ExpiresAt = &expires
+	}
+	return ar
+}
+
+func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if objs == nil {
+		objs = []client.Object{
+			testCatalog(),
+			testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug the failing pod"),
+			testRequest("cluster-admin-b2", "cluster-admin", "", v1alpha1.PhasePending, hostile),
+			testRequest("pod-exec-c3", "pod-exec", "web", v1alpha1.PhaseGranted, "rotate a secret"),
+		}
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&v1alpha1.AccessRequest{}).Build()
+	cfg := &Config{
+		BaseURL:       testBaseURL,
+		OIDC:          OIDCConfig{Issuer: testIssuer, ClientID: "jita", ProviderName: "Example"},
+		Session:       SessionConfig{KeyFile: "unused"},
+		Notifications: nil,
+	}
+	if err := cfg.setDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{}
+	disp := notify.NewDispatcher(slog.New(slog.DiscardHandler), nil, rec)
+	auth := &fakeAuth{}
+	srv, err := New(Options{
+		Config:        cfg,
+		Store:         Store{Cache: c, API: c, Writer: c},
+		Authenticator: auth,
+		Notifier:      disp,
+		SessionKeys:   []byte("0123456789abcdef0123456789abcdef-test-key"),
+		Now:           func() time.Time { return testNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testEnv{srv: srv, h: srv.Handler(), c: c, auth: auth, rec: rec, disp: disp}
+}
+
+func (e *testEnv) session(sub string, authAge time.Duration) *session {
+	return &session{
+		Issuer:    testIssuer,
+		Subject:   sub,
+		Name:      "Erin Example",
+		Email:     "erin@example.com",
+		ID:        "session-" + sub,
+		AuthTime:  testNow.Add(-authAge).Unix(),
+		CreatedAt: testNow.Add(-time.Minute).Unix(),
+		ExpiresAt: testNow.Add(time.Hour).Unix(),
+		CSRF:      "csrf-" + sub,
+	}
+}
+
+func (e *testEnv) cookie(sess *session) *http.Cookie {
+	data, _ := json.Marshal(sess)
+	return &http.Cookie{Name: sessionCookie, Value: e.srv.sessions.seal(sessionCookie, data)}
+}
+
+func (e *testEnv) do(req *http.Request) *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	e.h.ServeHTTP(rr, req)
+	return rr
+}
+
+func (e *testEnv) get(path string, sess *session) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	if sess != nil {
+		req.AddCookie(e.cookie(sess))
+	}
+	return e.do(req)
+}
+
+func (e *testEnv) post(path string, sess *session, form url.Values) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", testBaseURL)
+	if sess != nil {
+		req.AddCookie(e.cookie(sess))
+	}
+	return e.do(req)
+}
+
+func (e *testEnv) request(t *testing.T, name string) *v1alpha1.AccessRequest {
+	t.Helper()
+	var ar v1alpha1.AccessRequest
+	if err := e.c.Get(context.Background(), types.NamespacedName{Namespace: "jita", Name: name}, &ar); err != nil {
+		t.Fatal(err)
+	}
+	return &ar
+}
+
+func confirmed(sess *session, extra ...string) url.Values {
+	v := url.Values{"csrf": {sess.CSRF}, "confirm": {"1"}}
+	for i := 0; i+1 < len(extra); i += 2 {
+		v.Set(extra[i], extra[i+1])
+	}
+	return v
+}
+
+func TestAuthRequired(t *testing.T) {
+	e := newTestEnv(t)
+	for path, want := range map[string]string{
+		"/":                     "/signin",
+		"/active":               "/signin?next=%2Factive",
+		"/requests/pod-exec-a1": "/signin?next=%2Frequests%2Fpod-exec-a1",
+	} {
+		rr := e.get(path, nil)
+		if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != want {
+			t.Errorf("GET %s = %d %q, want redirect to %s", path, rr.Code, rr.Header().Get("Location"), want)
+		}
+	}
+	if rr := e.get("/events", nil); rr.Code != http.StatusUnauthorized {
+		t.Errorf("GET /events = %d, want 401", rr.Code)
+	}
+	rr := e.post("/requests/pod-exec-a1/approve", nil, url.Values{"confirm": {"1"}})
+	if rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/signin") {
+		t.Errorf("POST without a session = %d %q, want redirect to sign in", rr.Code, rr.Header().Get("Location"))
+	}
+	expired := e.session("sub-erin", time.Minute)
+	expired.ExpiresAt = testNow.Add(-time.Second).Unix()
+	if rr := e.get("/", expired); rr.Code != http.StatusSeeOther {
+		t.Errorf("expired session = %d, want redirect", rr.Code)
+	}
+	tampered := e.cookie(e.session("sub-erin", time.Minute))
+	tampered.Value = tampered.Value[:len(tampered.Value)-4] + "AAAA"
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(tampered)
+	if rr := e.do(req); rr.Code != http.StatusSeeOther {
+		t.Errorf("tampered session = %d, want redirect", rr.Code)
+	}
+	if rr := e.get("/signin", nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Sign in with Example") {
+		t.Errorf("sign-in page = %d", rr.Code)
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("phase = %s, want Pending", got)
+	}
+}
+
+func TestSessionEnds(t *testing.T) {
+	e := newTestEnv(t)
+
+	// A session cookie stops working once its session signs out.
+	erin := e.session("sub-erin", time.Minute)
+	if rr := e.post("/logout", erin, url.Values{"csrf": {erin.CSRF}}); rr.Code != http.StatusSeeOther {
+		t.Fatalf("logout = %d", rr.Code)
+	}
+	if rr := e.post("/requests/pod-exec-a1/approve", erin, confirmed(erin)); rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/signin") {
+		t.Fatalf("approve with a signed-out session = %d %q, want a redirect to sign in", rr.Code, rr.Header().Get("Location"))
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("a signed-out session approved a request (phase %s)", got)
+	}
+	// Other sessions of the same person are unaffected.
+	other := e.session("sub-erin", time.Minute)
+	other.ID = "another-session"
+	if rr := e.get("/", other); rr.Code != http.StatusOK {
+		t.Fatalf("another session = %d, want 200", rr.Code)
+	}
+
+	// Group membership is read at sign-in, so a session can't outlive maxAge
+	// even if its cookie claims a later expiry.
+	bob := e.session("sub-bob", time.Hour)
+	bob.Groups = []string{"approvers"}
+	bob.CreatedAt = testNow.Add(-time.Hour).Unix()
+	if rr := e.post("/requests/pod-exec-a1/approve", bob, confirmed(bob)); rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/signin") {
+		t.Fatalf("approve with a session older than maxAge = %d %q", rr.Code, rr.Header().Get("Location"))
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("a session older than maxAge approved a request (phase %s)", got)
+	}
+}
+
+func TestNonApproverForbidden(t *testing.T) {
+	e := newTestEnv(t)
+	mallory := e.session("sub-mallory", time.Minute)
+	rr := e.get("/", mallory)
+	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "You aren't an approver") {
+		t.Fatalf("GET / as a non-approver = %d", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), "oidc:https://idp.example.com#sub-mallory") {
+		t.Error("forbidden page should show the identity to add")
+	}
+	if got := approverSnippet(&session{Issuer: "https://idp.example.com", Subject: "a\"b: c\n#d"}); !strings.Contains(got, `issuer: "https://idp.example.com"`) || !strings.Contains(got, `subject: "a\"b: c\n#d"`) {
+		t.Errorf("approverSnippet doesn't quote its values: %s", got)
+	}
+	if strings.Contains(rr.Body.String(), "debug the failing pod") {
+		t.Error("forbidden page leaks request data")
+	}
+	rr = e.post("/requests/pod-exec-a1/approve", mallory, confirmed(mallory))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("approve as a non-approver = %d, want 403", rr.Code)
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("phase = %s, want Pending", got)
+	}
+	if rr := e.get("/events", mallory); rr.Code != http.StatusForbidden {
+		t.Errorf("GET /events as a non-approver = %d, want 403", rr.Code)
+	}
+
+	overage := e.session("sub-mallory", time.Minute)
+	overage.GroupsOverage = true
+	if body := e.get("/", overage).Body.String(); !strings.Contains(body, "left your groups out") {
+		t.Error("the not-an-approver page doesn't explain a groups overage")
+	}
+
+	// Group membership makes an approver.
+	grouped := e.session("sub-frank", time.Minute)
+	grouped.Groups = []string{"approvers"}
+	if rr := e.get("/", grouped); rr.Code != http.StatusOK {
+		t.Fatalf("GET / as a group approver = %d", rr.Code)
+	}
+}
+
+func TestCSRFAndOrigin(t *testing.T) {
+	e := newTestEnv(t)
+	erin := e.session("sub-erin", time.Minute)
+	cases := []struct {
+		name   string
+		form   url.Values
+		header map[string]string
+	}{
+		{name: "missing token", form: url.Values{"confirm": {"1"}}},
+		{name: "wrong token", form: url.Values{"confirm": {"1"}, "csrf": {"csrf-someone-else"}}},
+		{name: "cross-origin", form: confirmed(erin), header: map[string]string{"Origin": "https://evil.example.com"}},
+		{name: "null origin", form: confirmed(erin), header: map[string]string{"Origin": "null"}},
+		{name: "no origin or referer", form: confirmed(erin), header: map[string]string{"Origin": ""}},
+		{name: "cross-site referer", form: confirmed(erin), header: map[string]string{"Origin": "", "Referer": "https://evil.example.com/x"}},
+		{name: "cross-site fetch metadata", form: confirmed(erin), header: map[string]string{"Sec-Fetch-Site": "cross-site"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/requests/pod-exec-a1/approve", strings.NewReader(tc.form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Origin", testBaseURL)
+			for k, v := range tc.header {
+				if v == "" {
+					req.Header.Del(k)
+				} else {
+					req.Header.Set(k, v)
+				}
+			}
+			req.AddCookie(e.cookie(erin))
+			if rr := e.do(req); rr.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403", rr.Code)
+			}
+			if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+				t.Fatalf("phase = %s, want Pending", got)
+			}
+		})
+	}
+	// A same-origin Referer without Origin is accepted.
+	req := httptest.NewRequest(http.MethodPost, "/requests/pod-exec-a1/approve", strings.NewReader(confirmed(erin).Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", testBaseURL+"/")
+	req.AddCookie(e.cookie(erin))
+	if rr := e.do(req); rr.Code != http.StatusSeeOther {
+		t.Fatalf("same-origin referer = %d, want 303", rr.Code)
+	}
+}
+
+func TestApproveDenyRevoke(t *testing.T) {
+	e := newTestEnv(t)
+	erin := e.session("sub-erin", time.Hour)
+
+	rr := e.post("/requests/pod-exec-a1/approve", erin, url.Values{"csrf": {erin.CSRF}})
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Approve pod-exec?") {
+		t.Fatalf("approve without confirm = %d, want the confirmation page", rr.Code)
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("unconfirmed approve changed the phase to %s", got)
+	}
+
+	rr = e.post("/requests/pod-exec-a1/approve", erin, confirmed(erin))
+	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/?done=approve&r=pod-exec-a1" {
+		t.Fatalf("approve = %d %q", rr.Code, rr.Header().Get("Location"))
+	}
+	ar := e.request(t, "pod-exec-a1")
+	if ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.ApprovedBy != "oidc:https://idp.example.com#sub-erin" ||
+		ar.Status.Approver == nil || ar.Status.Approver.Name != "Erin Example" || ar.Status.ApprovedAt == nil {
+		t.Fatalf("status after approve = %+v", ar.Status)
+	}
+	if body := e.get("/?done=approve&r=pod-exec-a1", erin).Body.String(); !strings.Contains(body, "Approved pod-exec for agents/build-agent.") {
+		t.Error("missing confirmation message after approving")
+	}
+	if rr := e.post("/requests/pod-exec-a1/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approving twice = %d, want 409", rr.Code)
+	}
+
+	rr = e.post("/requests/cluster-admin-b2/deny", erin, confirmed(erin, "note", "not now", "return", "detail"))
+	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/requests/cluster-admin-b2?done=deny&r=cluster-admin-b2" {
+		t.Fatalf("deny = %d %q", rr.Code, rr.Header().Get("Location"))
+	}
+	ar = e.request(t, "cluster-admin-b2")
+	if ar.Status.Phase != v1alpha1.PhaseDenied || ar.Status.DecidedBy != "oidc:https://idp.example.com#sub-erin" ||
+		ar.Status.DecisionReason != "not now" || ar.Status.ApprovedBy != "" {
+		t.Fatalf("status after deny = %+v", ar.Status)
+	}
+
+	if rr := e.post("/requests/pod-exec-c3/revoke", erin, confirmed(erin, "return", "active")); rr.Code != http.StatusSeeOther {
+		t.Fatalf("revoke = %d", rr.Code)
+	}
+	if ar := e.request(t, "pod-exec-c3"); ar.Status.Phase != v1alpha1.PhaseRevoked || ar.Status.DecidedBy == "" || ar.Status.ApprovedBy != "alice" {
+		t.Fatalf("status after revoke = %+v", ar.Status)
+	}
+	if rr := e.post("/requests/pod-exec-a1/revoke", erin, confirmed(erin, "note", "changed my mind")); rr.Code != http.StatusSeeOther {
+		t.Fatalf("revoke an Approved request = %d", rr.Code)
+	}
+	if ar := e.request(t, "pod-exec-a1"); ar.Status.Phase != v1alpha1.PhaseRevoked {
+		t.Fatalf("phase after revoking an Approved request = %s", ar.Status.Phase)
+	}
+	if rr := e.post("/requests/pod-exec-c3/delete", erin, confirmed(erin)); rr.Code != http.StatusNotFound {
+		t.Fatalf("unknown action = %d, want 404", rr.Code)
+	}
+}
+
+func TestStepUp(t *testing.T) {
+	e := newTestEnv(t)
+	stale := e.session("sub-erin", time.Hour)
+
+	rr := e.post("/requests/cluster-admin-b2/approve", stale, confirmed(stale))
+	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "Check the box") {
+		t.Fatalf("high-impact approve without ack = %d", rr.Code)
+	}
+	rr = e.post("/requests/cluster-admin-b2/approve", stale, confirmed(stale, "ack", "1"))
+	loc := stepUpLink(rr.Body.String())
+	if rr.Code != http.StatusOK || !strings.HasPrefix(loc, "/login?stepup=1&next=") {
+		t.Fatalf("stale high-impact approve = %d, link %q, want a page linking to a step-up sign-in", rr.Code, loc)
+	}
+	u, _ := url.Parse(loc)
+	if next := u.Query().Get("next"); next != "/requests/cluster-admin-b2?reauth=1" {
+		t.Fatalf("step-up next = %q", next)
+	}
+	if got := e.request(t, "cluster-admin-b2").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("step-up redirect changed the phase to %s", got)
+	}
+
+	// requireRecentAuth marks a namespaced grant high impact too.
+	if err := e.c.Create(context.Background(), testRequest("namespace-admin-d4", "namespace-admin", "app", v1alpha1.PhasePending, "x")); err != nil {
+		t.Fatal(err)
+	}
+	if rr := e.post("/requests/namespace-admin-d4/approve", stale, confirmed(stale, "ack", "1")); !strings.HasPrefix(stepUpLink(rr.Body.String()), "/login?stepup=1") {
+		t.Fatalf("requireRecentAuth approve = %d, want a step-up page", rr.Code)
+	}
+	if got := e.request(t, "namespace-admin-d4").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("step-up page changed the phase to %s", got)
+	}
+	// An ordinary grant doesn't need a fresh sign-in.
+	if rr := e.post("/requests/pod-exec-a1/approve", stale, confirmed(stale)); rr.Code != http.StatusSeeOther || strings.HasPrefix(rr.Header().Get("Location"), "/login") {
+		t.Fatalf("ordinary approve = %d %q", rr.Code, rr.Header().Get("Location"))
+	}
+
+	// The sign-in redirect asks the provider to authenticate again.
+	rr = e.get("/login?stepup=1&next=%2Frequests%2Fcluster-admin-b2%3Freauth%3D1", nil)
+	if rr.Code != http.StatusFound || !e.auth.stepUp {
+		t.Fatalf("step-up login = %d, stepUp = %v", rr.Code, e.auth.stepUp)
+	}
+
+	fresh := e.session("sub-erin", time.Minute)
+	rr = e.post("/requests/cluster-admin-b2/approve", fresh, confirmed(fresh, "ack", "1"))
+	if rr.Code != http.StatusSeeOther || strings.HasPrefix(rr.Header().Get("Location"), "/login") {
+		t.Fatalf("fresh high-impact approve = %d %q", rr.Code, rr.Header().Get("Location"))
+	}
+	if got := e.request(t, "cluster-admin-b2").Status.Phase; got != v1alpha1.PhaseApproved {
+		t.Fatalf("phase = %s, want Approved", got)
+	}
+}
+
+// stepUpLink returns the sign-in link on a step-up page.
+func stepUpLink(body string) string {
+	const marker = `<a class="btn btn-primary" href="`
+	i := strings.Index(body, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := body[i+len(marker):]
+	return html.UnescapeString(rest[:strings.Index(rest, `"`)])
+}
+
+func TestSignInCallback(t *testing.T) {
+	e := newTestEnv(t)
+	login := func(query string) (*http.Cookie, string) {
+		rr := e.get("/login"+query, nil)
+		if rr.Code != http.StatusFound {
+			t.Fatalf("login = %d", rr.Code)
+		}
+		u, _ := url.Parse(rr.Header().Get("Location"))
+		for _, c := range rr.Result().Cookies() {
+			if c.Name == loginCookie {
+				if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.Path != "/" {
+					t.Fatalf("login cookie attributes: %+v", c)
+				}
+				return c, u.Query().Get("state")
+			}
+		}
+		t.Fatal("no login cookie")
+		return nil, ""
+	}
+	callback := func(c *http.Cookie, query string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/callback"+query, nil)
+		if c != nil {
+			req.AddCookie(c)
+		}
+		return e.do(req)
+	}
+
+	e.auth.claims = idClaims{Issuer: testIssuer, Subject: "sub-frank", Name: "Frank", Groups: []string{"approvers", "unrelated"}, AuthTime: testNow.Unix()}
+	c, state := login("?next=%2Factive")
+	rr := callback(c, "?code=good-code&state="+url.QueryEscape(state))
+	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/active" {
+		t.Fatalf("callback = %d %q", rr.Code, rr.Header().Get("Location"))
+	}
+	var sc *http.Cookie
+	for _, ck := range rr.Result().Cookies() {
+		if ck.Name == sessionCookie {
+			sc = ck
+		}
+	}
+	if sc == nil || !sc.HttpOnly || !sc.Secure || sc.SameSite != http.SameSiteLaxMode || sc.MaxAge != int(time.Hour.Seconds()) {
+		t.Fatalf("session cookie = %+v", sc)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/active", nil)
+	req.AddCookie(sc)
+	if rr := e.do(req); rr.Code != http.StatusOK {
+		t.Fatalf("GET /active with the new session = %d", rr.Code)
+	}
+	var sess session
+	if !readCookie(req, e.srv.sessions, sessionCookie, &sess) || len(sess.Groups) != 1 || sess.Groups[0] != "approvers" {
+		t.Fatalf("session groups = %v, want only the catalog's approver groups", sess.Groups)
+	}
+
+	c, state = login("")
+	if rr := callback(c, "?code=good-code&state=wrong"); rr.Code != http.StatusBadRequest {
+		t.Errorf("bad state = %d, want 400", rr.Code)
+	}
+	if rr := callback(nil, "?code=good-code&state="+url.QueryEscape(state)); rr.Code != http.StatusBadRequest {
+		t.Errorf("missing login cookie = %d, want 400", rr.Code)
+	}
+	c, state = login("")
+	e.auth.claims.Nonce = "replayed"
+	if rr := callback(c, "?code=good-code&state="+url.QueryEscape(state)); rr.Code != http.StatusBadRequest {
+		t.Errorf("bad nonce = %d, want 400", rr.Code)
+	}
+	e.auth.claims.Nonce = ""
+
+	// An open redirect in next falls back to /.
+	c, state = login("?next=%2F%2Fevil.example.com")
+	if rr := callback(c, "?code=good-code&state="+url.QueryEscape(state)); rr.Header().Get("Location") != "/" {
+		t.Errorf("open redirect: Location = %q", rr.Header().Get("Location"))
+	}
+
+	// A step-up sign-in without a recent auth_time is refused.
+	e.auth.claims.AuthTime = testNow.Add(-time.Hour).Unix()
+	c, state = login("?stepup=1")
+	if rr := callback(c, "?code=good-code&state="+url.QueryEscape(state)); rr.Code != http.StatusForbidden {
+		t.Errorf("stale step-up = %d, want 403", rr.Code)
+	}
+
+	// Logout clears the session.
+	erin := e.session("sub-erin", time.Minute)
+	rr = e.post("/logout", erin, url.Values{"csrf": {erin.CSRF}})
+	if rr.Code != http.StatusSeeOther || !strings.Contains(rr.Header().Get("Set-Cookie"), sessionCookie+"=;") {
+		t.Fatalf("logout = %d %q", rr.Code, rr.Header().Get("Set-Cookie"))
+	}
+}
+
+func TestEscapesRequesterText(t *testing.T) {
+	e := newTestEnv(t)
+	erin := e.session("sub-erin", time.Minute)
+	for _, path := range []string{"/", "/requests/cluster-admin-b2", "/history?q=everyone"} {
+		body := e.get(path, erin).Body.String()
+		if strings.Contains(body, "<script>alert") {
+			t.Fatalf("%s renders the reason as markup", path)
+		}
+		if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+			t.Fatalf("%s doesn't show the reason as text", path)
+		}
+		if strings.Contains(body, "javascript:") && strings.Contains(body, `href="javascript`) {
+			t.Fatalf("%s renders a link from the reason", path)
+		}
+		if strings.ContainsRune(body, '\u202E') {
+			t.Fatalf("%s keeps a bidirectional override", path)
+		}
+	}
+	long := strings.Repeat("a", 1000)
+	if err := e.c.Create(context.Background(), testRequest("pod-exec-long", "pod-exec", "app", v1alpha1.PhasePending, long)); err != nil {
+		t.Fatal(err)
+	}
+	if body := e.get("/", erin).Body.String(); strings.Contains(body, strings.Repeat("a", cardReasonRunes+1)) {
+		t.Fatal("pending card doesn't cap the reason")
+	}
+}
+
+func TestApproverIdentityShownFirst(t *testing.T) {
+	ar := testRequest("pod-exec-d5", "pod-exec", "app", v1alpha1.PhaseGranted, "x")
+	ar.Status.ApprovedBy = "oidc:" + testIssuer + "#sub-frank"
+	ar.Status.Approver = &v1alpha1.ApproverDetails{Name: "Erin Example (Security)"}
+	e := newTestEnv(t, testCatalog(), ar)
+	body := e.get("/requests/pod-exec-d5", e.session("sub-erin", time.Minute)).Body.String()
+	want := `<span class="mono">oidc:https://idp.example.com#sub-frank</span> <span class="muted">(Erin Example (Security))</span>`
+	if !strings.Contains(body, want) {
+		t.Fatalf("detail page doesn't show the approvedBy identity before the display name")
+	}
+}
+
+func TestPagesAndHeaders(t *testing.T) {
+	e := newTestEnv(t)
+	erin := e.session("sub-erin", time.Minute)
+	for path, want := range map[string]string{
+		"/":                          "cluster-admin",
+		"/active":                    "pod-exec",
+		"/history":                   "3 requests",
+		"/history?phase=Granted":     "1 request",
+		"/history?q=nothing-matches": "No matching requests",
+		"/requests/pod-exec-a1":      "debug the failing pod",
+	} {
+		rr := e.get(path, erin)
+		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), want) {
+			t.Errorf("GET %s = %d, want %q in the body", path, rr.Code, want)
+		}
+	}
+	if rr := e.get("/requests/missing", erin); rr.Code != http.StatusNotFound {
+		t.Errorf("missing request = %d", rr.Code)
+	}
+	if rr := e.get("/nope", erin); rr.Code != http.StatusNotFound {
+		t.Errorf("unknown path = %d", rr.Code)
+	}
+	if body := e.get("/", erin).Body.String(); !strings.Contains(body, "Cluster-wide grant") {
+		t.Error("cluster-wide request isn't marked")
+	}
+
+	rr := e.get("/", erin)
+	h := rr.Header()
+	csp := h.Get("Content-Security-Policy")
+	for _, want := range []string{"default-src 'self'", "script-src 'self'", "style-src 'self'", "frame-ancestors 'none'", "form-action 'self'"} {
+		if !strings.Contains(csp, want) {
+			t.Errorf("CSP %q lacks %q", csp, want)
+		}
+	}
+	if !strings.HasSuffix(csp, "form-action 'self'") {
+		t.Errorf("CSP %q allows forms to post elsewhere", csp)
+	}
+	if strings.Contains(csp, "unsafe-inline") {
+		t.Error("CSP allows inline code")
+	}
+	for k, v := range map[string]string{
+		"Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+		"X-Content-Type-Options":    "nosniff",
+		"Referrer-Policy":           "same-origin",
+		"X-Frame-Options":           "DENY",
+		"Cache-Control":             "no-store",
+	} {
+		if h.Get(k) != v {
+			t.Errorf("%s = %q, want %q", k, h.Get(k), v)
+		}
+	}
+	body := rr.Body.String()
+	if strings.Contains(body, "<script>") || strings.Contains(body, " style=") || strings.Contains(body, "<style") || strings.Contains(body, " onclick") {
+		t.Error("page has inline script or style")
+	}
+	if strings.Contains(body, "http://") || strings.Contains(body, "https://cdn") {
+		t.Error("page references an external resource")
+	}
+
+	if rr := e.get("/static/app.css", nil); rr.Code != http.StatusOK || !strings.Contains(rr.Header().Get("Cache-Control"), "immutable") {
+		t.Errorf("static asset = %d %q", rr.Code, rr.Header().Get("Cache-Control"))
+	}
+	if rr := e.get("/healthz", nil); rr.Code != http.StatusOK {
+		t.Errorf("healthz = %d", rr.Code)
+	}
+	if rr := e.get("/readyz", nil); rr.Code != http.StatusOK {
+		t.Errorf("readyz = %d", rr.Code)
+	}
+}
+
+func TestRateLimits(t *testing.T) {
+	e := newTestEnv(t)
+
+	// Starting a sign-in is never limited, even from one shared proxy address.
+	for range 50 {
+		req := httptest.NewRequest(http.MethodGet, "/login", nil)
+		req.RemoteAddr = "10.42.0.7:51000"
+		if rr := e.do(req); rr.Code != http.StatusFound {
+			t.Fatalf("GET /login = %d, want 302", rr.Code)
+		}
+	}
+
+	// Failed code exchanges are limited per client.
+	callback := func(addr, code string) int {
+		rr := e.get("/login", nil)
+		u, _ := url.Parse(rr.Header().Get("Location"))
+		req := httptest.NewRequest(http.MethodGet, "/callback?code="+code+"&state="+url.QueryEscape(u.Query().Get("state")), nil)
+		req.RemoteAddr = addr
+		for _, c := range rr.Result().Cookies() {
+			req.AddCookie(c)
+		}
+		return e.do(req).Code
+	}
+	limited := false
+	for range 40 {
+		if callback("203.0.113.9:4000", "bad-code") == http.StatusTooManyRequests {
+			limited = true
+			break
+		}
+	}
+	if !limited {
+		t.Fatal("failed sign-ins aren't rate limited")
+	}
+	e.auth.claims = idClaims{Issuer: testIssuer, Subject: "sub-erin", AuthTime: testNow.Unix()}
+	if code := callback("198.51.100.4:4000", "good-code"); code != http.StatusSeeOther {
+		t.Fatalf("another client's sign-in = %d, want 303", code)
+	}
+
+	erin := e.session("sub-erin", time.Minute)
+	limited = false
+	for range 20 {
+		if e.post("/requests/pod-exec-a1/deny", erin, url.Values{"csrf": {erin.CSRF}}).Code == http.StatusTooManyRequests {
+			limited = true
+			break
+		}
+	}
+	if !limited {
+		t.Fatal("actions aren't rate limited")
+	}
+}
+
+func TestClientKey(t *testing.T) {
+	e := newTestEnv(t)
+	e.srv.cfg.ClientIPHeader = "X-Forwarded-For"
+	e.srv.cfg.TrustedProxies = []string{"10.0.0.0/8"}
+	if err := e.srv.cfg.setDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ remote, xff, want string }{
+		{"10.42.0.7:1", "198.51.100.4", "198.51.100.4"},
+		{"10.42.0.7:1", "1.2.3.4, 198.51.100.4, 10.1.1.1", "198.51.100.4"},
+		{"203.0.113.9:1", "198.51.100.4", "203.0.113.9"},
+		{"10.42.0.7:1", "", "10.42.0.7"},
+		{"10.42.0.7:1", "garbage", "10.42.0.7"},
+		{"[2001:db8:1:2:3:4:5:6]:1", "", "2001:db8:1:2::/64"},
+		{"10.42.0.7:1", "2001:db8:1:2:aaaa::1", "2001:db8:1:2::/64"},
+		{"[::ffff:198.51.100.4]:1", "", "198.51.100.4"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = tc.remote
+		if tc.xff != "" {
+			req.Header.Set("X-Forwarded-For", tc.xff)
+		}
+		if got := e.srv.clientKey(req); got != tc.want {
+			t.Errorf("clientKey(%s, %q) = %q, want %q", tc.remote, tc.xff, got, tc.want)
+		}
+	}
+
+	cfg := *e.srv.cfg
+	cfg.TrustedProxies = nil
+	if err := cfg.setDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "trustedProxies") {
+		t.Fatalf("clientIPHeader without trustedProxies: err = %v", err)
+	}
+}
+
+func TestLimiterEvictsOldestKey(t *testing.T) {
+	l := newLimiter(rate.Every(time.Hour), 1)
+	l.maxKeys = 3
+	if !l.allow("a") || l.allow("a") {
+		t.Fatal("a should get exactly one token")
+	}
+	for _, k := range []string{"b", "c", "d"} {
+		if !l.allow(k) {
+			t.Fatalf("new key %s was refused", k)
+		}
+	}
+	if len(l.entries) != 3 {
+		t.Fatalf("limiter holds %d keys, want 3", len(l.entries))
+	}
+	if !l.allow("a") {
+		t.Fatal("an evicted key should start with a fresh bucket")
+	}
+}
+
+func TestEventStream(t *testing.T) {
+	e := newTestEnv(t)
+	ts := httptest.NewServer(e.h)
+	defer ts.Close()
+	erin := e.session("sub-erin", time.Minute)
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/events", nil)
+	req.AddCookie(e.cookie(erin))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := http.DefaultClient.Do(req.WithContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("events = %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	r := bufio.NewReader(resp.Body)
+	line, _ := r.ReadString('\n')
+	if !strings.HasPrefix(line, "retry:") {
+		t.Fatalf("first line = %q", line)
+	}
+	_, _ = r.ReadString('\n')
+	for e.srv.hub.count() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.srv.OnRequestEvent(nil, testRequest("new-x", "pod-exec", "app", v1alpha1.PhasePending, hostile), false)
+	line, _ = r.ReadString('\n')
+	if line != "event: change\n" {
+		t.Fatalf("event line = %q", line)
+	}
+	data, _ := r.ReadString('\n')
+	if strings.Contains(data, "script") || strings.Contains(data, "new-x") {
+		t.Fatalf("event stream carries request data: %q", data)
+	}
+}
+
+func TestNotificationsFromEvents(t *testing.T) {
+	e := newTestEnv(t)
+	pending := testRequest("pod-exec-new", "pod-exec", "app", v1alpha1.PhasePending, hostile)
+	e.srv.OnRequestEvent(nil, pending, true) // initial list: no notification
+	e.srv.OnRequestEvent(nil, pending, false)
+	approved := pending.DeepCopy()
+	approved.Status.Phase = v1alpha1.PhaseApproved
+	approved.Status.ApprovedBy = "oidc:" + testIssuer + "#sub-erin"
+	approved.Status.Approver = &v1alpha1.ApproverDetails{Name: "Erin"}
+	e.srv.OnRequestEvent(pending, approved, false)
+	granted := approved.DeepCopy()
+	granted.Status.Phase = v1alpha1.PhaseGranted
+	e.srv.OnRequestEvent(approved, granted, false) // not a decision
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	e.disp.Close(ctx)
+
+	e.rec.mu.Lock()
+	defer e.rec.mu.Unlock()
+	if len(e.rec.events) != 2 {
+		t.Fatalf("got %d notifications, want 2: %+v", len(e.rec.events), e.rec.events)
+	}
+	created, decided := e.rec.events[0], e.rec.events[1]
+	if created.Kind != notify.EventCreated || created.URL != testBaseURL+"/requests/pod-exec-new" ||
+		created.Requester != "agents/build-agent" || created.Duration != 30*time.Minute || created.HighImpact {
+		t.Fatalf("created event = %+v", created)
+	}
+	if decided.Kind != notify.EventDecided || decided.Outcome != "Approved" || decided.DecidedBy != "oidc:"+testIssuer+"#sub-erin" || decided.DecidedByName != "Erin" {
+		t.Fatalf("decided event = %+v", decided)
+	}
+}
+
+func TestSealerRotationAndBinding(t *testing.T) {
+	old, err := newSealer([]byte("old-key-0123456789abcdef0123456789"), "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := newSealer([]byte("new-key-0123456789abcdef0123456789\nold-key-0123456789abcdef0123456789"), "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := old.seal(sessionCookie, []byte("hello"))
+	if got, err := rotated.open(sessionCookie, v); err != nil || string(got) != "hello" {
+		t.Fatalf("rotated sealer can't open an old cookie: %v", err)
+	}
+	if _, err := rotated.open(loginCookie, v); err == nil {
+		t.Fatal("a cookie value opened under another name")
+	}
+	login, _ := newSealer([]byte("old-key-0123456789abcdef0123456789"), "login")
+	if _, err := login.open(sessionCookie, v); err == nil {
+		t.Fatal("a cookie opened with another purpose's key")
+	}
+	if _, err := newSealer([]byte("short"), "session"); err == nil {
+		t.Fatal("accepted a short key")
+	}
+}
+
+func TestSafeNext(t *testing.T) {
+	for in, want := range map[string]string{
+		"/active":                  "/active",
+		"/requests/a?reauth=1":     "/requests/a?reauth=1",
+		"//evil.example.com":       "/",
+		"/\\evil.example.com":      "/",
+		"https://evil.example.com": "/",
+		"javascript:alert(1)":      "/",
+		"":                         "/",
+	} {
+		if got := safeNext(in); got != want {
+			t.Errorf("safeNext(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -34,11 +34,10 @@ func startCatalogEnv(t *testing.T, extraGrants ...v1alpha1.CatalogGrant) *catalo
 	ctx := context.Background()
 	var ac v1alpha1.AccessCatalog
 	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &ac)
-	if len(extraGrants) > 0 {
-		ac.Spec.Grants = append(ac.Spec.Grants, extraGrants...)
-		if err := c.Update(ctx, &ac); err != nil {
-			t.Fatalf("add grants to the AccessCatalog: %v", err)
-		}
+	ac.Spec.Grants = append(ac.Spec.Grants, extraGrants...)
+	ac.Spec.Approvers = append(ac.Spec.Approvers, testApprovers()...)
+	if err := c.Update(ctx, &ac); err != nil {
+		t.Fatalf("add grants and approvers to the AccessCatalog: %v", err)
 	}
 	startController(t, cfg, scheme, time.Hour, k8sprovider.New("jita", "jita-system"))
 	return &catalogEnv{ctx: ctx, c: c}
@@ -207,4 +206,22 @@ func TestCatalogChanges(t *testing.T) {
 		})
 		wantRevoked(t, granted)
 	})
+}
+
+func TestApproverRemoval(t *testing.T) {
+	e := startCatalogEnv(t)
+	granted := e.grant(t, "pod-exec", "app", 30*time.Minute)
+	pending := e.request(t, "pod-exec", "app", 30*time.Minute)
+
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		ac.Spec.Approvers = slices.DeleteFunc(ac.Spec.Approvers, func(a v1alpha1.Approver) bool {
+			return a.Kubernetes != nil && a.Kubernetes.Username == "alice"
+		})
+	})
+	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
+	e.waitBindingGone(t, granted)
+
+	// An approval recorded by the removed approver is denied instead of granted.
+	e.approve(t, pending)
+	e.wait(t, pending, v1alpha1.PhaseDenied, ReasonApproverNotListed)
 }

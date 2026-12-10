@@ -1,0 +1,351 @@
+package web
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+)
+
+// testIdP is an OpenID provider with discovery, JWKS, and token endpoints.
+// The token endpoint checks the PKCE verifier and returns an ID token built
+// from the test's claims and signing choice.
+type testIdP struct {
+	srv  *httptest.Server
+	rsa  *rsa.PrivateKey
+	ec   *ecdsa.PrivateKey
+	algs []string
+
+	mu        sync.Mutex
+	challenge string
+	claims    map[string]any
+	sign      func(t *testing.T, payload []byte) string
+	t         *testing.T
+}
+
+func newTestIdP(t *testing.T) *testIdP {
+	t.Helper()
+	rk, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ek, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idp := &testIdP{rsa: rk, ec: ek, algs: []string{"RS256"}, t: t}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                idp.srv.URL,
+			"authorization_endpoint":                idp.srv.URL + "/authorize",
+			"token_endpoint":                        idp.srv.URL + "/token",
+			"jwks_uri":                              idp.srv.URL + "/jwks",
+			"id_token_signing_alg_values_supported": idp.algs,
+		})
+	})
+	mux.HandleFunc("GET /jwks", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+			{Key: &rk.PublicKey, KeyID: "rsa", Algorithm: "RS256", Use: "sig"},
+			{Key: &ek.PublicKey, KeyID: "ec", Algorithm: "ES256", Use: "sig"},
+		}})
+	})
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		idp.mu.Lock()
+		defer idp.mu.Unlock()
+		sum := sha256.Sum256([]byte(r.PostFormValue("code_verifier")))
+		if r.PostFormValue("code") != "good-code" || base64.RawURLEncoding.EncodeToString(sum[:]) != idp.challenge {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		payload, _ := json.Marshal(idp.claims)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "at",
+			"token_type":   "Bearer",
+			"id_token":     idp.sign(idp.t, payload),
+		})
+	})
+	idp.srv = httptest.NewServer(mux)
+	t.Cleanup(idp.srv.Close)
+	idp.sign = idp.signWith(jose.RS256, jose.JSONWebKey{Key: rk, KeyID: "rsa"})
+	return idp
+}
+
+func (idp *testIdP) signWith(alg jose.SignatureAlgorithm, key any) func(*testing.T, []byte) string {
+	return func(t *testing.T, payload []byte) string {
+		s, err := jose.NewSigner(jose.SigningKey{Algorithm: alg, Key: key}, (&jose.SignerOptions{}).WithType("JWT"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		jws, err := s.Sign(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := jws.CompactSerialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+}
+
+func (idp *testIdP) authenticator(t *testing.T, mutate func(*Config)) *oidcAuthenticator {
+	t.Helper()
+	cfg := &Config{
+		BaseURL: testBaseURL,
+		OIDC:    OIDCConfig{Issuer: idp.srv.URL, ClientID: "jita"},
+		Session: SessionConfig{KeyFile: "unused"},
+	}
+	if mutate != nil {
+		mutate(cfg)
+	}
+	if err := cfg.setDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewOIDCAuthenticator(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.discoverOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// signIn runs the code flow and returns the verified claims. claims
+// override or, with a nil value, remove the defaults.
+func (idp *testIdP) signIn(t *testing.T, a *oidcAuthenticator, claims map[string]any) (*idClaims, error) {
+	t.Helper()
+	const nonce = "n-123"
+	verifier := "verifier-0123456789-0123456789-0123456789-0123456789"
+	authURL, err := a.AuthCodeURL("state-1", nonce, verifier, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(authURL)
+	now := time.Now()
+	c := map[string]any{
+		"iss":       idp.srv.URL,
+		"sub":       "sub-erin",
+		"aud":       "jita",
+		"exp":       now.Add(5 * time.Minute).Unix(),
+		"iat":       now.Unix(),
+		"nonce":     nonce,
+		"auth_time": now.Unix(),
+	}
+	for k, v := range claims {
+		if v == nil {
+			delete(c, k)
+		} else {
+			c[k] = v
+		}
+	}
+	idp.mu.Lock()
+	idp.challenge = u.Query().Get("code_challenge")
+	idp.claims = c
+	idp.mu.Unlock()
+	return a.Exchange(context.Background(), "good-code", verifier)
+}
+
+func TestOIDCAuthCodeURL(t *testing.T) {
+	idp := newTestIdP(t)
+	a := idp.authenticator(t, nil)
+	for _, stepUp := range []bool{false, true} {
+		raw, err := a.AuthCodeURL("st", "nn", "verifier-0123456789-0123456789-0123456789-0123456789", stepUp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, _ := url.Parse(raw)
+		q := u.Query()
+		if !strings.HasPrefix(raw, idp.srv.URL+"/authorize?") || q.Get("response_type") != "code" || q.Get("client_id") != "jita" ||
+			q.Get("redirect_uri") != testBaseURL+"/callback" || q.Get("state") != "st" || q.Get("nonce") != "nn" ||
+			q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" || !strings.Contains(q.Get("scope"), "openid") {
+			t.Fatalf("AuthCodeURL(stepUp=%v) = %s", stepUp, raw)
+		}
+		if got := q.Get("max_age") == "0" && q.Get("prompt") == "login"; got != stepUp {
+			t.Fatalf("AuthCodeURL(stepUp=%v) max_age=%q prompt=%q", stepUp, q.Get("max_age"), q.Get("prompt"))
+		}
+	}
+}
+
+func TestOIDCExchange(t *testing.T) {
+	idp := newTestIdP(t)
+	a := idp.authenticator(t, nil)
+
+	c, err := idp.signIn(t, a, map[string]any{
+		"name": "Erin Example", "email": "erin@example.com", "email_verified": true,
+		"groups": []string{"approvers", "dev"}, "auth_time": 1700000000,
+	})
+	if err != nil {
+		t.Fatalf("valid sign-in: %v", err)
+	}
+	if c.Issuer != idp.srv.URL || c.Subject != "sub-erin" || c.Nonce != "n-123" || c.Name != "Erin Example" ||
+		c.Email != "erin@example.com" || !c.EmailVerified || len(c.Groups) != 2 || c.AuthTime != 1700000000 {
+		t.Fatalf("claims = %+v", c)
+	}
+
+	for name, tc := range map[string]struct {
+		claims map[string]any
+		check  func(*idClaims) bool
+	}{
+		"string auth_time":         {map[string]any{"auth_time": "1700000001"}, func(c *idClaims) bool { return c.AuthTime == 1700000001 }},
+		"missing auth_time":        {map[string]any{"auth_time": nil}, func(c *idClaims) bool { return c.AuthTime == 0 }},
+		"string email_verified":    {map[string]any{"email": "e@example.com", "email_verified": "true"}, func(c *idClaims) bool { return c.EmailVerified }},
+		"false email_verified":     {map[string]any{"email": "e@example.com", "email_verified": false}, func(c *idClaims) bool { return !c.EmailVerified }},
+		"missing email_verified":   {map[string]any{"email": "e@example.com"}, func(c *idClaims) bool { return !c.EmailVerified }},
+		"groups as a string":       {map[string]any{"groups": "approvers"}, func(c *idClaims) bool { return len(c.Groups) == 1 && c.Groups[0] == "approvers" }},
+		"preferred_username name":  {map[string]any{"preferred_username": "erin"}, func(c *idClaims) bool { return c.Name == "erin" }},
+		"several audiences, azp":   {map[string]any{"aud": []string{"jita", "other"}, "azp": "jita"}, func(c *idClaims) bool { return true }},
+		"non-string group skipped": {map[string]any{"groups": []any{"a", 7}}, func(c *idClaims) bool { return len(c.Groups) == 1 }},
+		"groups overage":           {map[string]any{"_claim_names": map[string]any{"groups": "src1"}, "_claim_sources": map[string]any{"src1": map[string]any{"endpoint": "https://graph.example.com/groups"}}}, func(c *idClaims) bool { return c.GroupsOverage && len(c.Groups) == 0 }},
+		"hasgroups":                {map[string]any{"hasgroups": true}, func(c *idClaims) bool { return c.GroupsOverage }},
+		"no overage":               {nil, func(c *idClaims) bool { return !c.GroupsOverage }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := idp.signIn(t, a, tc.claims)
+			if err != nil {
+				t.Fatalf("sign-in failed: %v", err)
+			}
+			if !tc.check(c) {
+				t.Fatalf("claims = %+v", c)
+			}
+		})
+	}
+
+	pubDER, _ := x509.MarshalPKIXPublicKey(&idp.rsa.PublicKey)
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	otherKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	for name, tc := range map[string]struct {
+		claims map[string]any
+		sign   func(*testing.T, []byte) string
+	}{
+		"wrong audience":                {claims: map[string]any{"aud": "someone-else"}},
+		"several audiences without azp": {claims: map[string]any{"aud": []string{"jita", "other"}}},
+		"several audiences, wrong azp":  {claims: map[string]any{"aud": []string{"jita", "other"}, "azp": "other"}},
+		"wrong issuer":                  {claims: map[string]any{"iss": "https://evil.example.com"}},
+		"expired":                       {claims: map[string]any{"exp": time.Now().Add(-10 * time.Minute).Unix(), "iat": time.Now().Add(-20 * time.Minute).Unix()}},
+		"alg none": {sign: func(_ *testing.T, payload []byte) string {
+			return header + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
+		}},
+		"HS256 with the public key": {sign: idp.signWith(jose.HS256, pubPEM)},
+		"unknown signing key":       {sign: idp.signWith(jose.RS256, jose.JSONWebKey{Key: otherKey, KeyID: "rsa"})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.sign != nil {
+				defer func(orig func(*testing.T, []byte) string) { idp.sign = orig }(idp.sign)
+				idp.sign = tc.sign
+			}
+			if c, err := idp.signIn(t, a, tc.claims); err == nil {
+				t.Fatalf("accepted an ID token that should be refused: %+v", c)
+			}
+		})
+	}
+
+	t.Run("wrong PKCE verifier", func(t *testing.T) {
+		if _, err := a.AuthCodeURL("s", "n", "verifier-0123456789-0123456789-0123456789-0123456789", false); err != nil {
+			t.Fatal(err)
+		}
+		idp.mu.Lock()
+		idp.challenge = "not-the-challenge"
+		idp.mu.Unlock()
+		if _, err := a.Exchange(context.Background(), "good-code", "verifier-0123456789-0123456789-0123456789-0123456789"); err == nil {
+			t.Fatal("exchange succeeded with a verifier that doesn't match the challenge")
+		}
+	})
+}
+
+func TestOIDCEmailVerifiedAppliesToEmailOnly(t *testing.T) {
+	idp := newTestIdP(t)
+	upn := func(c *Config) { c.OIDC.Claims.Email = "upn" }
+	c, err := idp.signIn(t, idp.authenticator(t, upn), map[string]any{"upn": "erin@example.com", "email_verified": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Email != "erin@example.com" || c.EmailVerified {
+		t.Fatalf("email_verified vouched for another claim: %+v", c)
+	}
+	optOut := func(c *Config) {
+		upn(c)
+		f := false
+		c.OIDC.RequireVerifiedEmail = &f
+	}
+	if c, err := idp.signIn(t, idp.authenticator(t, optOut), map[string]any{"upn": "erin@example.com"}); err != nil || !c.EmailVerified {
+		t.Fatalf("requireVerifiedEmail: false should trust the configured claim: %+v, %v", c, err)
+	}
+}
+
+func TestOIDCSigningAlgorithms(t *testing.T) {
+	idp := newTestIdP(t)
+	idp.algs = []string{"ES256", "RS256"}
+	a := idp.authenticator(t, nil)
+	idp.sign = idp.signWith(jose.ES256, jose.JSONWebKey{Key: idp.ec, KeyID: "ec"})
+	if _, err := idp.signIn(t, a, nil); err != nil {
+		t.Fatalf("ES256 ID token from a provider that advertises ES256: %v", err)
+	}
+
+	idp2 := newTestIdP(t)
+	idp2.algs = []string{"none", "HS256"}
+	a2 := idp2.authenticator(t, nil)
+	if _, err := idp2.signIn(t, a2, nil); err != nil {
+		t.Fatalf("RS256 fallback: %v", err)
+	}
+	pubDER, _ := x509.MarshalPKIXPublicKey(&idp2.rsa.PublicKey)
+	idp2.sign = idp2.signWith(jose.HS256, pubDER)
+	if _, err := idp2.signIn(t, a2, nil); err == nil {
+		t.Fatal("accepted HS256 because the provider advertised it")
+	}
+
+	if got := signingAlgs([]string{"none", "HS512", "EdDSA", "PS256", "EdDSA"}); strings.Join(got, ",") != "EdDSA,PS256" {
+		t.Fatalf("signingAlgs = %v", got)
+	}
+}
+
+func TestOIDCSignInEndToEnd(t *testing.T) {
+	idp := newTestIdP(t)
+	a := idp.authenticator(t, nil)
+	ac := testCatalog()
+	ac.Spec.Approvers[0].OIDC.Issuer = idp.srv.URL
+	e := newTestEnv(t, ac)
+	e.srv.auth = a
+	e.srv.cfg.OIDC.Issuer = idp.srv.URL
+
+	rr := e.get("/login?next=%2Factive", nil)
+	u, _ := url.Parse(rr.Header().Get("Location"))
+	q := u.Query()
+	now := time.Now()
+	payload := map[string]any{
+		"iss": idp.srv.URL, "sub": "sub-erin", "aud": "jita", "exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(),
+		"nonce": q.Get("nonce"), "auth_time": now.Unix(), "name": "Erin Example",
+	}
+	idp.mu.Lock()
+	idp.challenge = q.Get("code_challenge")
+	idp.claims = payload
+	idp.mu.Unlock()
+	req := httptest.NewRequest(http.MethodGet, "/callback?code=good-code&state="+url.QueryEscape(q.Get("state")), nil)
+	for _, c := range rr.Result().Cookies() {
+		req.AddCookie(c)
+	}
+	rr = e.do(req)
+	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/active" {
+		t.Fatalf("callback = %d %q: %s", rr.Code, rr.Header().Get("Location"), rr.Body.String())
+	}
+}

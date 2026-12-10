@@ -40,11 +40,10 @@ func startPolicyEnv(t *testing.T, pendingTimeout time.Duration, extraGrants ...v
 
 	var ac v1alpha1.AccessCatalog
 	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &ac)
-	if len(extraGrants) > 0 {
-		ac.Spec.Grants = append(ac.Spec.Grants, extraGrants...)
-		if err := admin.Update(ctx, &ac); err != nil {
-			t.Fatalf("add grants to the AccessCatalog: %v", err)
-		}
+	ac.Spec.Grants = append(ac.Spec.Grants, extraGrants...)
+	ac.Spec.Approvers = append(ac.Spec.Approvers, testApprovers()...)
+	if err := admin.Update(ctx, &ac); err != nil {
+		t.Fatalf("add grants and approvers to the AccessCatalog: %v", err)
 	}
 	var vap admissionv1.ValidatingAdmissionPolicy
 	var vapb admissionv1.ValidatingAdmissionPolicyBinding

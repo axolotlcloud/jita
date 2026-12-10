@@ -22,10 +22,10 @@
         let
           jita = pkgs.buildGoModule {
             pname = "jita";
-            version = "0.1.0";
+            version = "0.1.0"; # x-release-please-version
             src = ./.;
             subPackages = [ "cmd/jita" ];
-            vendorHash = "sha256-shYtnakO6+rdPpaiuob0dvPHBAy4/BiL2mv3ML57tHs=";
+            vendorHash = "sha256-D+mZFZxpNglc3O+ZDWuoWoCUf8WXgtRtx+zGW3mSDjU=";
             env.CGO_ENABLED = 0;
             ldflags = [
               "-s"

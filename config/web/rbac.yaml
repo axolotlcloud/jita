@@ -1,0 +1,66 @@
+# jita-web reads requests and the catalog and writes request status. The
+# admission policy limits those writes to approving or denying Pending
+# requests and revoking Granted ones, on behalf of an OIDC approver in the
+# catalog. It has no access to RBAC objects or other Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-web
+  namespace: jita
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessrequests
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessrequests/status
+    verbs:
+      - update
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-web
+  namespace: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-web
+subjects:
+  - kind: ServiceAccount
+    name: jita-web
+    namespace: jita-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-web
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accesscatalogs
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jita-web
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jita-web
+subjects:
+  - kind: ServiceAccount
+    name: jita-web
+    namespace: jita-system

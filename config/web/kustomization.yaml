@@ -1,0 +1,18 @@
+# The optional web interface. It isn't part of the base in config/: add it
+# to your overlay after filling in config.yaml and creating the jita-web
+# Secret (see the README).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - serviceaccount.yaml
+  - rbac.yaml
+  - deployment.yaml
+  - service.yaml
+configMapGenerator:
+  - name: jita-web
+    namespace: jita-system
+    files:
+      - config.yaml
+images:
+  - name: ghcr.io/axolotlcloud/jita
+    newTag: 0.1.0 # x-release-please-version

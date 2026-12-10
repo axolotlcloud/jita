@@ -48,6 +48,25 @@ var (
 	agentB        = v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent-b"}
 )
 
+const testIssuer = "https://login.example.com"
+
+// testApprovers are the approvers the tests approve as.
+func testApprovers() []v1alpha1.Approver {
+	return []v1alpha1.Approver{
+		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "alice"}},
+		{Kubernetes: &v1alpha1.KubernetesApprover{Group: "platform-admins"}},
+		{Kubernetes: &v1alpha1.KubernetesApprover{Group: "system:serviceaccounts"}},
+		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Subject: "sub-erin"}},
+		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Group: "approvers"}},
+		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Email: "Grace@Example.com"}},
+		// A Kubernetes username in the web identity form, which only the web
+		// interface may record.
+		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "oidc:" + testIssuer + "#sub-kube"}},
+	}
+}
+
+const webUsername = "system:serviceaccount:jita-system:jita-web"
+
 const (
 	agentAUsername = "system:serviceaccount:jita:agent-a"
 	agentBUsername = "system:serviceaccount:jita:agent-b"
@@ -269,6 +288,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 
 	var accessCatalog v1alpha1.AccessCatalog
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 
 	// Add extra grants exercising allowed and forbidden lists, and a custom
 	// cluster-scoped grant.
@@ -624,6 +644,247 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
+	t.Run("restricts the web interface to approver decisions", func(t *testing.T) {
+		webClient := impersonatedClient(t, cfg, scheme, webUsername, "system:masters")
+		bobClient := impersonatedClient(t, cfg, scheme, "bob", "system:masters")
+
+		// newRequest creates a request and moves it to phase as the controller.
+		newRequest := func(t *testing.T, phase v1alpha1.Phase) *v1alpha1.AccessRequest {
+			t.Helper()
+			ar := podExecRequest("web-", testRequester)
+			if err := requesterClient.Create(ctx, ar); err != nil {
+				t.Fatalf("create request: %v", err)
+			}
+			if phase == "" {
+				return ar
+			}
+			ar.Status.Phase = phase
+			if phase == v1alpha1.PhaseGranted {
+				ar.Status.ApprovedBy = "alice"
+				ar.Status.GrantRef = "jita-pod-exec-12345678"
+				exp := metav1.NewTime(time.Now().Add(15 * time.Minute).Truncate(time.Second))
+				ar.Status.ExpiresAt = &exp
+			}
+			if err := controllerClient.Status().Update(ctx, ar); err != nil {
+				t.Fatalf("set phase %s: %v", phase, err)
+			}
+			return ar
+		}
+		decide := func(ar *v1alpha1.AccessRequest, phase v1alpha1.Phase, decidedBy string) *v1alpha1.AccessRequest {
+			out := ar.DeepCopy()
+			out.Status.Phase = phase
+			out.Status.DecidedBy = decidedBy
+			now := metav1.Now()
+			out.Status.DecidedAt = &now
+			return out
+		}
+		webID := "oidc:" + testIssuer + "#sub-erin"
+		approveAs := func(ar *v1alpha1.AccessRequest, approvedBy string, details *v1alpha1.ApproverDetails) *v1alpha1.AccessRequest {
+			out := ar.DeepCopy()
+			out.Status.Phase = v1alpha1.PhaseApproved
+			out.Status.ApprovedBy = approvedBy
+			out.Status.Approver = details
+			now := metav1.Now()
+			out.Status.ApprovedAt = &now
+			return out
+		}
+		expectDenied := func(t *testing.T, err error, msg string) {
+			t.Helper()
+			if err == nil || !strings.Contains(err.Error(), msg) {
+				t.Fatalf("expected admission to deny with %q, got %v", msg, err)
+			}
+		}
+
+		t.Run("approves a Pending request as a listed OIDC approver", func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				approvedBy string
+				details    *v1alpha1.ApproverDetails
+			}{
+				{name: "subject", approvedBy: "oidc:" + testIssuer + "#sub-erin", details: &v1alpha1.ApproverDetails{Name: "Erin"}},
+				{name: "group", approvedBy: "oidc:" + testIssuer + "#sub-frank", details: &v1alpha1.ApproverDetails{Name: "Frank", Group: "approvers"}},
+				{name: "email ignoring ASCII case", approvedBy: "oidc:" + testIssuer + "#sub-grace", details: &v1alpha1.ApproverDetails{Name: "Grace", Email: "grace@example.COM"}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ar := newRequest(t, v1alpha1.PhasePending)
+					if err := webClient.Status().Update(ctx, approveAs(ar, tc.approvedBy, tc.details)); err != nil {
+						t.Fatalf("expected web approval to be allowed: %v", err)
+					}
+				})
+			}
+		})
+
+		t.Run("rejects approvals that don't identify an OIDC approver", func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				approvedBy string
+				details    *v1alpha1.ApproverDetails
+			}{
+				{name: "own username", approvedBy: webUsername},
+				{name: "Kubernetes approver username", approvedBy: "alice"},
+				{name: "unlisted subject", approvedBy: "oidc:" + testIssuer + "#sub-mallory"},
+				{name: "empty subject", approvedBy: "oidc:" + testIssuer + "#", details: &v1alpha1.ApproverDetails{Group: "approvers"}},
+				{name: "unlisted group", approvedBy: "oidc:" + testIssuer + "#sub-mallory", details: &v1alpha1.ApproverDetails{Group: "developers"}},
+				{name: "group from another issuer", approvedBy: "oidc:https://evil.example.com#sub-erin", details: &v1alpha1.ApproverDetails{Group: "approvers"}},
+				{name: "unlisted email", approvedBy: "oidc:" + testIssuer + "#sub-mallory", details: &v1alpha1.ApproverDetails{Email: "mallory@example.com"}},
+				{name: "name that looks like a group", approvedBy: "oidc:" + testIssuer + "#sub-mallory", details: &v1alpha1.ApproverDetails{Name: "approvers"}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ar := newRequest(t, v1alpha1.PhasePending)
+					err := webClient.Status().Update(ctx, approveAs(ar, tc.approvedBy, tc.details))
+					expectDenied(t, err, "OIDC approver")
+				})
+			}
+		})
+
+		t.Run("allows only Pending to Approved or Denied and Granted to Revoked", func(t *testing.T) {
+			for _, tc := range []struct {
+				from, to v1alpha1.Phase
+				allowed  bool
+			}{
+				{from: v1alpha1.PhasePending, to: v1alpha1.PhaseDenied, allowed: true},
+				{from: v1alpha1.PhaseGranted, to: v1alpha1.PhaseRevoked, allowed: true},
+				{from: "", to: v1alpha1.PhaseApproved},
+				{from: "", to: v1alpha1.PhaseDenied},
+				{from: v1alpha1.PhasePending, to: v1alpha1.PhaseRevoked},
+				{from: v1alpha1.PhasePending, to: v1alpha1.PhaseGranted},
+				{from: v1alpha1.PhasePending, to: v1alpha1.PhaseExpired},
+				{from: v1alpha1.PhaseGranted, to: v1alpha1.PhaseExpired},
+				{from: v1alpha1.PhaseGranted, to: v1alpha1.PhaseDenied},
+				{from: v1alpha1.PhaseDenied, to: v1alpha1.PhasePending},
+				{from: v1alpha1.PhaseRevoked, to: v1alpha1.PhaseGranted},
+			} {
+				t.Run(fmt.Sprintf("%s to %s", tc.from, tc.to), func(t *testing.T) {
+					ar := newRequest(t, tc.from)
+					var next *v1alpha1.AccessRequest
+					switch tc.to {
+					case v1alpha1.PhaseApproved:
+						next = approveAs(ar, webID, nil)
+					case v1alpha1.PhaseDenied, v1alpha1.PhaseRevoked:
+						next = decide(ar, tc.to, webID)
+					default:
+						next = ar.DeepCopy()
+						next.Status.Phase = tc.to
+					}
+					err := webClient.Status().Update(ctx, next)
+					if tc.allowed && err != nil {
+						t.Fatalf("expected web transition to be allowed: %v", err)
+					}
+					if !tc.allowed && err == nil {
+						t.Fatal("expected admission to deny the transition")
+					}
+				})
+			}
+		})
+
+		t.Run("revokes an Approved request", func(t *testing.T) {
+			ar := newRequest(t, v1alpha1.PhasePending)
+			approved := approveAs(ar, "alice", nil)
+			if err := aliceClient.Status().Update(ctx, approved); err != nil {
+				t.Fatalf("approve: %v", err)
+			}
+			if err := webClient.Status().Update(ctx, decide(approved, v1alpha1.PhaseRevoked, webID)); err != nil {
+				t.Fatalf("expected the web interface to revoke an Approved request: %v", err)
+			}
+		})
+
+		t.Run("can't change approval or grant fields on deny or revoke", func(t *testing.T) {
+			ar := newRequest(t, v1alpha1.PhasePending)
+			deny := decide(ar, v1alpha1.PhaseDenied, webID)
+			deny.Status.ApprovedBy = webID
+			expectDenied(t, webClient.Status().Update(ctx, deny), "can only be set when approving")
+
+			granted := newRequest(t, v1alpha1.PhaseGranted)
+			revoke := decide(granted, v1alpha1.PhaseRevoked, webID)
+			revoke.Status.Approver = &v1alpha1.ApproverDetails{Group: "approvers"}
+			expectDenied(t, webClient.Status().Update(ctx, revoke), "can only be set when approving")
+
+			revoke = decide(granted, v1alpha1.PhaseRevoked, webID)
+			revoke.Status.GrantRef = "jita-pod-exec-other"
+			expectDenied(t, webClient.Status().Update(ctx, revoke), "only the jita controller can set")
+
+			pending := newRequest(t, v1alpha1.PhasePending)
+			approve := approveAs(pending, webID, nil)
+			exp := metav1.NewTime(time.Now().Add(24 * time.Hour).Truncate(time.Second))
+			approve.Status.ExpiresAt = &exp
+			expectDenied(t, webClient.Status().Update(ctx, approve), "only the jita controller can set")
+		})
+
+		t.Run("decisions name an approver", func(t *testing.T) {
+			ar := newRequest(t, v1alpha1.PhasePending)
+			expectDenied(t, webClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, webUsername)), "status.decidedBy must match")
+			expectDenied(t, webClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "oidc:https://evil.example.com#x")), "status.decidedBy must match")
+			expectDenied(t, bobClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "bob")), "only approvers in the default AccessCatalog may deny")
+			saClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita:intruder", "system:masters", "platform-admins")
+			expectDenied(t, saClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "system:serviceaccount:jita:intruder")), "only approvers in the default AccessCatalog may deny")
+			heidiClient := impersonatedClient(t, cfg, scheme, "heidi", "system:masters", "platform-admins")
+			if err := heidiClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "heidi")); err != nil {
+				t.Fatalf("expected a group approver to deny: %v", err)
+			}
+		})
+
+		t.Run("can't create or update requests", func(t *testing.T) {
+			expectDenied(t, webClient.Create(ctx, podExecRequest("web-create-", testRequester)), "must be the ServiceAccount creating the request")
+
+			ar := newRequest(t, v1alpha1.PhasePending)
+			relPatch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
+			expectDenied(t, webClient.Patch(ctx, ar, relPatch), "may only write AccessRequest status")
+			labelPatch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"x":"y"}}}`))
+			expectDenied(t, webClient.Patch(ctx, ar, labelPatch), "may only write AccessRequest status")
+		})
+
+		t.Run("CLI group approvers record the group, and ServiceAccounts never match by group", func(t *testing.T) {
+			heidiClient := impersonatedClient(t, cfg, scheme, "heidi", "system:masters", "platform-admins")
+			ar := newRequest(t, v1alpha1.PhasePending)
+			expectDenied(t, heidiClient.Status().Update(ctx, approveAs(ar, "heidi", nil)), "only approvers in the default AccessCatalog")
+			expectDenied(t, heidiClient.Status().Update(ctx, approveAs(ar, "heidi", &v1alpha1.ApproverDetails{Group: "developers"})), "only approvers in the default AccessCatalog")
+
+			saClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita-system:jita-controller", "system:masters", "system:serviceaccounts", "platform-admins")
+			for _, group := range []string{"system:serviceaccounts", "platform-admins"} {
+				err := saClient.Status().Update(ctx, approveAs(ar, "system:serviceaccount:jita-system:jita-controller", &v1alpha1.ApproverDetails{Group: group}))
+				expectDenied(t, err, "only approvers in the default AccessCatalog")
+			}
+
+			if err := heidiClient.Status().Update(ctx, approveAs(ar, "heidi", &v1alpha1.ApproverDetails{Group: "platform-admins"})); err != nil {
+				t.Fatalf("expected a group approver to approve: %v", err)
+			}
+		})
+
+		t.Run("approver details record only how the approver matched", func(t *testing.T) {
+			ar := newRequest(t, v1alpha1.PhasePending)
+			for _, details := range []*v1alpha1.ApproverDetails{
+				{Name: "Erin Example (Security)", Email: "erin@example.com"},
+				{Name: "Erin Example (Security)"},
+				{Email: "erin@example.com"},
+				{Group: "platform-admins"},
+			} {
+				err := aliceClient.Status().Update(ctx, approveAs(ar, "alice", details))
+				if err == nil {
+					t.Fatalf("admission accepted a CLI approval recording %+v", *details)
+				}
+			}
+			expectDenied(t, webClient.Status().Update(ctx, approveAs(ar, webID, &v1alpha1.ApproverDetails{Name: "Erin", Email: "mallory@example.com"})), "OIDC approver")
+			expectDenied(t, webClient.Status().Update(ctx, approveAs(ar, webID, &v1alpha1.ApproverDetails{Group: "approvers", Email: "x@example.com"})), "OIDC approver")
+		})
+
+		t.Run("Kubernetes users can't record web identities", func(t *testing.T) {
+			lookalike := "oidc:" + testIssuer + "#sub-kube"
+			kubeClient := impersonatedClient(t, cfg, scheme, lookalike, "system:masters")
+			ar := newRequest(t, v1alpha1.PhasePending)
+			expectDenied(t, kubeClient.Status().Update(ctx, approveAs(ar, lookalike, nil)), "only the web interface may record")
+			expectDenied(t, kubeClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, lookalike)), "only the web interface may record")
+		})
+
+		t.Run("CLI approvers must be listed and can't claim an OIDC identity", func(t *testing.T) {
+			ar := newRequest(t, v1alpha1.PhasePending)
+			expectDenied(t, bobClient.Status().Update(ctx, approveAs(ar, "bob", nil)), "only approvers in the default AccessCatalog")
+			expectDenied(t, aliceClient.Status().Update(ctx, approveAs(ar, "oidc:"+testIssuer+"#sub-erin", nil)), "must match the approving user")
+			if err := aliceClient.Status().Update(ctx, approveAs(ar, "alice", nil)); err != nil {
+				t.Fatalf("expected a listed CLI approver to approve: %v", err)
+			}
+		})
+	})
+
 	t.Run("fails closed when default AccessCatalog is deleted", func(t *testing.T) {
 		var ap v1alpha1.AccessCatalog
 		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ap); err != nil {
@@ -658,6 +919,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 
 	var accessCatalog v1alpha1.AccessCatalog
 	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 
 	// Add a kubernetes grant with no forbidden list to verify provider-level hardcoded defense-in-depth,
 	// plus a grant with bad config to verify provider config validation.
@@ -1174,6 +1436,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			name       string
 			spec       v1alpha1.AccessRequestSpec
 			approvedBy string
+			approver   *v1alpha1.ApproverDetails
+			reason     string
 		}{
 			{
 				name: "hardcoded forbidden jita even without a catalog forbidden list",
@@ -1264,6 +1528,69 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				approvedBy: agentBUsername,
 			},
 			{
+				name: "approval by a user who isn't an approver",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "approved by a stranger",
+				},
+				approvedBy: "mallory",
+				reason:     ReasonApproverNotListed,
+			},
+			{
+				name: "web approval by an unlisted OIDC subject",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "approved by a stranger",
+				},
+				approvedBy: "oidc:" + testIssuer + "#sub-mallory",
+				reason:     ReasonApproverNotListed,
+			},
+			{
+				name: "web approval claiming a group that isn't an approver",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "approved by a stranger",
+				},
+				approvedBy: "oidc:" + testIssuer + "#sub-mallory",
+				approver:   &v1alpha1.ApproverDetails{Name: "Mallory", Group: "developers"},
+				reason:     ReasonApproverNotListed,
+			},
+			{
+				name: "web approval for an approver group from another issuer",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "approved by a stranger",
+				},
+				approvedBy: "oidc:https://evil.example.com#sub-erin",
+				approver:   &v1alpha1.ApproverDetails{Group: "approvers"},
+				reason:     ReasonApproverNotListed,
+			},
+			{
+				name: "approval by a ServiceAccount through a group",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "approved by a workload",
+				},
+				approvedBy: "system:serviceaccount:jita-system:jita-controller",
+				approver:   &v1alpha1.ApproverDetails{Group: "system:serviceaccounts"},
+				reason:     ReasonApproverNotListed,
+			},
+			{
 				name: "nonexistent target namespace",
 				spec: v1alpha1.AccessRequestSpec{
 					Requester: testRequester,
@@ -1298,14 +1625,21 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				}
 				cur.Status.Phase = v1alpha1.PhaseApproved
 				cur.Status.ApprovedBy = tc.approvedBy
+				cur.Status.Approver = tc.approver
 				if err := c.Status().Update(ctx, &cur); err != nil {
 					t.Fatalf("update status: %v", err)
 				}
 
+				var latest v1alpha1.AccessRequest
 				waitUntil(t, 10*time.Second, "phase Denied", func() bool {
-					var latest v1alpha1.AccessRequest
 					return c.Get(ctx, key, &latest) == nil && latest.Status.Phase == v1alpha1.PhaseDenied
 				})
+				if tc.reason != "" {
+					cond := meta.FindStatusCondition(latest.Status.Conditions, v1alpha1.ConditionGranted)
+					if cond == nil || cond.Reason != tc.reason {
+						t.Fatalf("condition = %+v, want reason %s", cond, tc.reason)
+					}
+				}
 
 				var rbs rbacv1.RoleBindingList
 				if err := c.List(ctx, &rbs, client.MatchingLabels{k8sprovider.LabelRequest: ar.Name}); err != nil {
@@ -1313,6 +1647,42 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				}
 				if len(rbs.Items) != 0 {
 					t.Fatalf("expected no RoleBindings, found %d", len(rbs.Items))
+				}
+			})
+		}
+	})
+
+	t.Run("grants web approvals by a listed OIDC subject or group", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			approvedBy string
+			approver   *v1alpha1.ApproverDetails
+		}{
+			{name: "subject", approvedBy: "oidc:" + testIssuer + "#sub-erin", approver: &v1alpha1.ApproverDetails{Name: "Erin"}},
+			{name: "group", approvedBy: "oidc:" + testIssuer + "#sub-frank", approver: &v1alpha1.ApproverDetails{Name: "Frank", Group: "approvers"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ar := podExecRequest("oidc-ok-", testRequester)
+				if err := c.Create(ctx, ar); err != nil {
+					t.Fatalf("create request: %v", err)
+				}
+				key := client.ObjectKeyFromObject(ar)
+				var cur v1alpha1.AccessRequest
+				waitUntil(t, 10*time.Second, "phase Pending", func() bool {
+					return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
+				})
+				cur.Status.Phase = v1alpha1.PhaseApproved
+				cur.Status.ApprovedBy = tc.approvedBy
+				cur.Status.Approver = tc.approver
+				if err := c.Status().Update(ctx, &cur); err != nil {
+					t.Fatalf("approve request: %v", err)
+				}
+				waitUntil(t, 10*time.Second, "phase Granted", func() bool {
+					return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhaseGranted
+				})
+				relPatch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
+				if err := c.Patch(ctx, &cur, relPatch); err != nil {
+					t.Fatalf("release request: %v", err)
 				}
 			})
 		}
@@ -1640,6 +2010,7 @@ func TestMultiProviderIsolation(t *testing.T) {
 
 	var accessCatalog v1alpha1.AccessCatalog
 	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants, v1alpha1.CatalogGrant{
 		Name:            "mock-deploy",
 		Provider:        "mock-cloud",
@@ -1892,6 +2263,58 @@ func TestRBACManifests(t *testing.T) {
 		}
 		if err := ctrlClient.Create(ctx, otherLease); !apierrors.IsForbidden(err) {
 			t.Fatalf("expected Forbidden when controller creates Lease in %s, got %v", ns, err)
+		}
+	}
+}
+
+func TestWebRBACManifest(t *testing.T) {
+	cfg, adminClient, scheme := startTestEnv(t)
+	ctx := context.Background()
+
+	var accessCatalog v1alpha1.AccessCatalog
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	var role rbacv1.Role
+	var roleBinding rbacv1.RoleBinding
+	var clusterRole rbacv1.ClusterRole
+	var clusterRoleBinding rbacv1.ClusterRoleBinding
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "web", "rbac.yaml"), &role, &roleBinding, &clusterRole, &clusterRoleBinding)
+
+	ar := podExecRequest("web-rbac-", testRequester)
+	if err := adminClient.Create(ctx, ar); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	web := impersonatedClient(t, cfg, scheme, webUsername, "system:serviceaccounts", "system:serviceaccounts:jita-system")
+
+	var list v1alpha1.AccessRequestList
+	if err := web.List(ctx, &list, client.InNamespace("jita")); err != nil {
+		t.Fatalf("web should list AccessRequests: %v", err)
+	}
+	var ac v1alpha1.AccessCatalog
+	if err := web.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
+		t.Fatalf("web should read the AccessCatalog: %v", err)
+	}
+	var cur v1alpha1.AccessRequest
+	if err := web.Get(ctx, client.ObjectKeyFromObject(ar), &cur); err != nil {
+		t.Fatalf("web should get an AccessRequest: %v", err)
+	}
+	cur.Status.Phase = v1alpha1.PhasePending
+	if err := web.Status().Update(ctx, &cur); err != nil {
+		t.Fatalf("web should update status (no admission policy here): %v", err)
+	}
+
+	forbidden := map[string]error{
+		"update spec":           web.Update(ctx, cur.DeepCopy()),
+		"delete request":        web.Delete(ctx, cur.DeepCopy()),
+		"create request":        web.Create(ctx, podExecRequest("web-create-", testRequester)),
+		"list requests in app":  web.List(ctx, &v1alpha1.AccessRequestList{}, client.InNamespace("app")),
+		"update catalog":        web.Update(ctx, ac.DeepCopy()),
+		"list secrets":          web.List(ctx, &corev1.SecretList{}, client.InNamespace("jita-system")),
+		"create role binding":   web.Create(ctx, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "app"}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"}}),
+		"list cluster bindings": web.List(ctx, &rbacv1.ClusterRoleBindingList{}),
+	}
+	for name, err := range forbidden {
+		if !apierrors.IsForbidden(err) {
+			t.Errorf("%s: expected Forbidden, got %v", name, err)
 		}
 	}
 }

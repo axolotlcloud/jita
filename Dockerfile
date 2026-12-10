@@ -13,12 +13,16 @@ COPY cmd/ cmd/
 COPY internal/ internal/
 COPY pkg/ pkg/
 
+# Every server binary goes into the one image; list a new one here, and pick it
+# with the container's command.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/jita-controller ./cmd/jita-controller
+    go build -trimpath -ldflags="-s -w" -o /out/ \
+        ./cmd/jita-controller \
+        ./cmd/jita-web
 
 FROM gcr.io/distroless/static:nonroot
 
-COPY --from=builder /out/jita-controller /jita-controller
+COPY --from=builder /out/ /
 
 USER 65532:65532
 ENTRYPOINT ["/jita-controller"]

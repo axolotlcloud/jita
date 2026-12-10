@@ -1,0 +1,36 @@
+# Expose the jita-web Service through your own ingress or gateway with TLS,
+# at the host in config.yaml's baseURL. Metrics have their own Service for
+# in-cluster scraping; don't route it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jita-web
+  namespace: jita-system
+  labels:
+    app.kubernetes.io/name: jita-web
+    app.kubernetes.io/part-of: jita
+spec:
+  selector:
+    app.kubernetes.io/name: jita-web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jita-web-metrics
+  namespace: jita-system
+  labels:
+    app.kubernetes.io/name: jita-web
+    app.kubernetes.io/part-of: jita
+spec:
+  selector:
+    app.kubernetes.io/name: jita-web
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP

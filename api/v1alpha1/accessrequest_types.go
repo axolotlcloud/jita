@@ -78,9 +78,15 @@ type AccessRequestStatus struct {
 	// +optional
 	Phase Phase `json:"phase,omitempty"`
 
-	// ApprovedBy is the username of the approver.
+	// ApprovedBy identifies the approver: a Kubernetes username for CLI
+	// approvals, or oidc:<issuer>#<subject> for web approvals.
 	// +optional
 	ApprovedBy string `json:"approvedBy,omitempty"`
+
+	// Approver describes the approver. Name is for display only; email and
+	// group record how the approver matched the AccessCatalog's approvers.
+	// +optional
+	Approver *ApproverDetails `json:"approver,omitempty"`
 
 	// ApprovedAt is when the request was approved.
 	// +optional
@@ -128,6 +134,25 @@ type AccessRequestStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// ApproverDetails describes the identity behind status.approvedBy.
+type ApproverDetails struct {
+	// Name is the approver's display name.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	Name string `json:"name,omitempty"`
+
+	// Email is the approver's verified email, when the approver matched by email.
+	// +optional
+	// +kubebuilder:validation:MaxLength=320
+	Email string `json:"email,omitempty"`
+
+	// Group is the OIDC or Kubernetes group the approver matched by, when
+	// the approver matched by group.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	Group string `json:"group,omitempty"`
 }
 
 // AccessRequest asks for a grant from the AccessCatalog for a limited time.

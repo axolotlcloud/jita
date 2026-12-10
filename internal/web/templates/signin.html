@@ -1,0 +1,9 @@
+{{define "content"}}
+<div class="narrow center signin">
+  <div class="signin-mark">{{template "logo"}}</div>
+  <h1>Approve access requests</h1>
+  <p class="lede">Review, approve, and revoke just-in-time access. Only approvers listed in the AccessCatalog can act on requests.</p>
+  {{if .Notice}}<p class="callout" role="status">{{.Notice}}</p>{{end}}
+  <p><a class="btn btn-primary btn-large" href="/login?next={{.Next}}">{{template "i-lock"}}<span>Sign in with {{.ProviderName}}</span></a></p>
+</div>
+{{end}}
