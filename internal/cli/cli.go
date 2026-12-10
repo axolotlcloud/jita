@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 	"unicode"
@@ -445,17 +446,34 @@ func (a *App) newRunCmd() *cobra.Command {
 			sub.Stdin = a.Stdin
 			sub.Stdout = a.Stdout
 			sub.Stderr = a.Stderr
+			// On cancellation, give the command a chance to clean up before
+			// it is killed and the grant released.
+			sub.Cancel = func() error { return sub.Process.Signal(syscall.SIGTERM) }
+			sub.WaitDelay = childWaitDelay
 
 			if err := sub.Run(); err != nil {
 				var exitErr *exec.ExitError
 				if errors.As(err, &exitErr) {
-					return &ExitError{Code: exitErr.ExitCode()}
+					return &ExitError{Code: exitCode(exitErr)}
 				}
 				return err
 			}
 			return nil
 		},
 	}
+}
+
+// childWaitDelay is how long jita run waits for the command to exit after
+// SIGTERM before killing it.
+const childWaitDelay = 10 * time.Second
+
+// exitCode follows the shell convention of 128 plus the signal number for a
+// command killed by a signal.
+func exitCode(err *exec.ExitError) int {
+	if status, ok := err.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return err.ExitCode()
 }
 
 func (a *App) newLsCmd() *cobra.Command {

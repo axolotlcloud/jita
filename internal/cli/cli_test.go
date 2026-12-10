@@ -462,6 +462,47 @@ func TestCLIIntegration(t *testing.T) {
 		t.Fatal("timed out waiting for revoked binding deletion")
 	})
 
+	t.Run("run stops the command with SIGTERM and releases when cancelled", func(t *testing.T) {
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() {
+			_, _, err := runCLI(t, runCtx, requesterCfg, "run", "pod-exec", "app", "15m", "interrupted", "--", "sh", "-c", "exec sleep 30")
+			runDone <- err
+		}()
+
+		reqName := findNewestRequest(t, "pod-exec-")
+		if _, _, err := runCLI(t, ctx, approverCfg, "approve", "--yes", reqName); err != nil {
+			t.Fatalf("approve failed: %v", err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			var ar v1alpha1.AccessRequest
+			if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err == nil && ar.Status.Phase == v1alpha1.PhaseGranted {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for Granted")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		time.Sleep(500 * time.Millisecond)
+		cancel()
+
+		err := <-runDone
+		var exitErr *ExitError
+		if !errors.As(err, &exitErr) || exitErr.Code != 128+15 {
+			t.Fatalf("expected ExitError(143) for a command stopped by SIGTERM, got %v", err)
+		}
+		var ar v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		if !ar.Spec.Released {
+			t.Fatalf("expected request %s to be released after cancellation", reqName)
+		}
+	})
+
 	t.Run("run preserves command flags, propagates exit code, and always releases", func(t *testing.T) {
 		runDone := make(chan struct {
 			stdout string
