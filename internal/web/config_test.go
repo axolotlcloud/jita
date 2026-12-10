@@ -37,10 +37,22 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
 
+	for in, want := range map[string]string{
+		"https://jita.example.com:443/": "https://jita.example.com",
+		"https://jita.example.com:8443": "https://jita.example.com:8443",
+		"http://localhost:8080":         "http://localhost:8080",
+	} {
+		cfg, err := LoadConfig(writeConfig(t, t.TempDir(), "baseURL: "+in+"\noidc:\n  issuer: https://idp.example.com\n  clientID: jita\n"+session))
+		if err != nil || cfg.BaseURL != want {
+			t.Errorf("baseURL %s = %q, %v; want %s", in, cfg.BaseURL, err, want)
+		}
+	}
+
 	for name, tc := range map[string]struct{ body, want string }{
 		"both client ID sources": {base + "  clientID: jita\n  clientIDFile: " + idFile + "\n" + session, "only one of"},
 		"no client ID":           {base + session, "clientID or oidc.clientIDFile is required"},
 		"missing client ID file": {base + "  clientIDFile: " + filepath.Join(dir, "nope") + "\n" + session, "read secret file"},
+		"plain HTTP base URL":    {"baseURL: http://jita.example.com\noidc:\n  issuer: https://idp.example.com\n  clientID: jita\n" + session, "must use https"},
 		"base URL with a path":   {"baseURL: https://jita.example.com/jita\noidc:\n  issuer: https://idp.example.com\n  clientID: jita\n" + session, "must not have a path"},
 		"unknown field":          {base + "  clientID: jita\n  clientSecret: oops\n" + session, "unknown field"},
 		"bad notifier":           {base + "  clientID: jita\n" + session + "notifications:\n  - type: email\n    urlFile: /x\n", "discord or webhook"},

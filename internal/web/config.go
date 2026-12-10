@@ -151,6 +151,21 @@ func (c *Config) setDefaultsAndValidate() error {
 	case u.RawQuery != "" || u.Fragment != "" || u.User != nil:
 		errs = append(errs, errors.New("baseURL must not have a query, fragment, or user info"))
 	}
+	if err == nil && u.Host != "" {
+		// Session cookies are Secure, so they never work over plain HTTP
+		// except on localhost, which browsers treat as secure.
+		if host := u.Hostname(); u.Scheme == "http" && host != "localhost" && host != "127.0.0.1" && host != "::1" {
+			errs = append(errs, errors.New("baseURL must use https (http only works for localhost)"))
+		}
+		// Browsers leave default ports out of the Origin header.
+		if (u.Scheme == "https" && u.Port() == "443") || (u.Scheme == "http" && u.Port() == "80") {
+			u.Host = u.Hostname()
+			if strings.Contains(u.Host, ":") {
+				u.Host = "[" + u.Host + "]"
+			}
+			c.BaseURL = u.String()
+		}
+	}
 	c.BaseURL = strings.TrimSuffix(c.BaseURL, "/")
 	if c.Namespace == "" {
 		c.Namespace = catalog.DefaultNamespace
