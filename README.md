@@ -73,6 +73,17 @@ When a subject is removed from `spec.subjects`:
 
 Remove the subject from the requester `RoleBinding` too, so it can no longer create or patch `AccessRequest`s at all.
 
+### Changing the catalog under active grants
+
+The controllers re-check every `Granted` request against the current catalog whenever the catalog changes, as well as at approval. A grant is revoked right away, moving to `Revoked` with the condition reason `CatalogChanged`, when any of these is no longer true:
+
+- The grant is still in the catalog, with the same `provider`.
+- The request's target still passes the grant's target rules (`allowed`, `forbidden`, and the provider's own checks).
+- The request's duration is still within the grant's `maxDuration`.
+- The provider's grant still matches the catalog. For the `kubernetes` provider, the binding still names the grant's `config.clusterRole`.
+
+A grant whose `expiresAt` is more than the grant's current `maxDuration` after `grantedAt` is revoked with the reason `MaxDurationExceeded`. Changes that only widen a grant, such as raising `maxDuration` or allowing more targets, leave active grants alone.
+
 ### Deleting the catalog
 
 The controllers enforce release, revocation, and expiry before they read the catalog, so a missing or unreadable catalog never keeps a grant alive. If the `default` `AccessCatalog` is deleted, they fail closed: every `Granted` request is revoked and moves to `Revoked`, and every `Approved` one moves to `Denied`, both with the condition reason `CatalogMissing`. While the catalog is missing, the admission policy rejects every `AccessRequest` write, including the controllers' status updates, so the phase changes land once the catalog is back; the controllers delete the grants right away regardless.
@@ -146,7 +157,7 @@ The base manifests default to a single subject, `ServiceAccount` `jita-requester
 
 External providers run as separate Deployments in `jita-system` alongside `jita-controller` and reuse `pkg/provider` and `pkg/controller`:
 
-1. Implement `provider.Provider` (`Name`, `Validate`, `NewGrantRef`, `Grant`, `Revoke`, `IsActive`). `Grant` receives a `provider.GrantContext` whose `Requester` is the only identity the grant may be bound to. Optionally implement `provider.WatchRegistrar`, `provider.OrphanCleaner`, or `provider.CacheConfigurer` if your provider watches Kubernetes resources.
+1. Implement `provider.Provider` (`Name`, `Validate`, `NewGrantRef`, `Grant`, `Revoke`, `IsActive`). `Grant` receives a `provider.GrantContext` whose `Requester` is the only identity the grant may be bound to. `Revoke` and `IsActive` must act only on grants your provider created for that request (match the request's UID, not just `grantRef`), and `IsActive` returns an error wrapping `provider.ErrGrantChanged` when the grant no longer matches the catalog. Optionally implement `provider.WatchRegistrar`, `provider.OrphanCleaner`, or `provider.CacheConfigurer` if your provider watches Kubernetes resources.
 2. Wire your provider into `controller.AccessRequestReconciler` with `controller.CacheOptions(namespace, myProvider)`, `LeaderElectionNamespace: "jita-system"`, and a distinct `LeaderElectionID` (for example, `jita-controller-<provider>`) in your own `main.go`.
 3. Grant your provider's `ServiceAccount` (in `jita-system`) `get/list/watch` on `accessrequests` and `update` on `accessrequests/status` in `jita`, `get/list/watch` on `accesscatalogs`, namespaced `coordination.k8s.io/leases` and `events` in `jita-system` for leader election, plus only the external credentials it needs. Add its username to the `controllerUsernames` variable of the `jita-accessrequest` `ValidatingAdmissionPolicy`, so it can write the controller-owned status fields.
 4. Add grants with `provider: <your-provider-name>` to the `default` `AccessCatalog`. Each controller ignores `AccessRequest`s whose grant belongs to another provider: before granting, by the catalog's `provider`; after, by `status.provider`.
@@ -162,7 +173,7 @@ External providers run as separate Deployments in `jita-system` alongside `jita-
 - With the `kubernetes` provider, create, read, watch, and delete `RoleBinding` and `ClusterRoleBinding` objects, and `bind` only the exact `ClusterRole`s listed by `resourceNames` in its `ClusterRole`.
 - Re-validate every approved request against uncached API server state (the request, the `default` `AccessCatalog`, and provider state), including that `spec.requester` is still a subject. The `kubernetes` provider always refuses `jita`, `jita-system`, and `kube-system` even if omitted from the `AccessCatalog`.
 - Bind each grant to the request's `spec.requester` only.
-- Revoke active grants whose requester is no longer a subject.
+- Revoke active grants whose requester is no longer a subject, or that the catalog no longer allows.
 - Revoke grants itself at `status.expiresAt`, so expiration is enforced consistently across all providers.
 
 ### Who can write status

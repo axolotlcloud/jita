@@ -160,12 +160,31 @@ func (p *Provider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, gran
 	return p.cleanupBindings(ctx, p.Client, requestSelector(req.Namespace, req.Name, req.UID), "")
 }
 
-func (p *Provider) IsActive(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) (bool, error) {
-	if grantRef == "" {
+func (p *Provider) IsActive(ctx context.Context, gctx provider.GrantContext) (bool, error) {
+	if gctx.GrantRef == "" {
 		return false, nil
 	}
-	obj, err := p.getOwnedBinding(ctx, req, grantRef)
-	return obj != nil, err
+	obj, err := p.getOwnedBinding(ctx, gctx.Request, gctx.GrantRef)
+	if err != nil || obj == nil {
+		return false, err
+	}
+	cfg, err := parseConfig(gctx.Grant)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", provider.ErrGrantChanged, err)
+	}
+	var roleRef rbacv1.RoleRef
+	var subjects []rbacv1.Subject
+	switch b := obj.(type) {
+	case *rbacv1.RoleBinding:
+		roleRef, subjects = b.RoleRef, b.Subjects
+	case *rbacv1.ClusterRoleBinding:
+		roleRef, subjects = b.RoleRef, b.Subjects
+	}
+	if !matchesExistingBinding(gctx, cfg.ClusterRole, obj.GetLabels(), roleRef, subjects) {
+		return false, fmt.Errorf("%w: binding %s binds ClusterRole %s, but the grant now names %s",
+			provider.ErrGrantChanged, gctx.GrantRef, roleRef.Name, cfg.ClusterRole)
+	}
+	return true, nil
 }
 
 // CleanupOrphans deletes bindings labeled for the request namespace and name

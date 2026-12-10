@@ -3,10 +3,12 @@ package controller
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -146,19 +148,63 @@ func TestCatalogDeletion(t *testing.T) {
 func TestCatalogChanges(t *testing.T) {
 	e := startCatalogEnv(t)
 
-	t.Run("a grant stays with the provider that granted it when the catalog names another", func(t *testing.T) {
-		granted := e.grant(t, "pod-operator", "app", 3*time.Second)
-		if granted.Status.Provider != k8sprovider.ProviderName {
-			t.Fatalf("status.provider = %q, want %q", granted.Status.Provider, k8sprovider.ProviderName)
-		}
+	editGrant := func(t *testing.T, name string, mutate func(*v1alpha1.CatalogGrant)) {
+		t.Helper()
 		e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
 			for i := range ac.Spec.Grants {
-				if ac.Spec.Grants[i].Name == "pod-operator" {
-					ac.Spec.Grants[i].Provider = "another-provider"
+				if ac.Spec.Grants[i].Name == name {
+					mutate(&ac.Spec.Grants[i])
 				}
 			}
 		})
-		e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseExpired, "Expired")
+	}
+	wantRevoked := func(t *testing.T, granted v1alpha1.AccessRequest) {
+		t.Helper()
+		e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonCatalogChanged)
 		e.waitBindingGone(t, granted)
+	}
+
+	t.Run("changing a grant's provider revokes it through the provider that granted it", func(t *testing.T) {
+		granted := e.grant(t, "pod-operator", "app", 30*time.Minute)
+		if granted.Status.Provider != k8sprovider.ProviderName {
+			t.Fatalf("status.provider = %q, want %q", granted.Status.Provider, k8sprovider.ProviderName)
+		}
+		editGrant(t, "pod-operator", func(g *v1alpha1.CatalogGrant) { g.Provider = "another-provider" })
+		wantRevoked(t, granted)
+	})
+
+	t.Run("changing a grant's role revokes its active grants", func(t *testing.T) {
+		granted := e.grant(t, "namespace-admin", "app", 30*time.Minute)
+		editGrant(t, "namespace-admin", func(g *v1alpha1.CatalogGrant) {
+			g.Config = &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"view"}`)}
+		})
+		wantRevoked(t, granted)
+	})
+
+	t.Run("forbidding the target revokes active grants for it", func(t *testing.T) {
+		granted := e.grant(t, "pod-exec", "app", 30*time.Minute)
+		other := e.grant(t, "pod-exec", "other", 30*time.Minute)
+		editGrant(t, "pod-exec", func(g *v1alpha1.CatalogGrant) { g.Target.Forbidden = append(g.Target.Forbidden, "app") })
+		wantRevoked(t, granted)
+		if cur := e.wait(t, client.ObjectKeyFromObject(&other), v1alpha1.PhaseGranted, ""); cur.Status.GrantRef == "" {
+			t.Fatal("the grant for namespace other should stay Granted")
+		}
+	})
+
+	t.Run("lowering maxDuration below the requested duration revokes", func(t *testing.T) {
+		granted := e.grant(t, "secrets-reader", "app", time.Hour)
+		editGrant(t, "secrets-reader", func(g *v1alpha1.CatalogGrant) {
+			g.DefaultDuration = metav1.Duration{Duration: 10 * time.Minute}
+			g.MaxDuration = metav1.Duration{Duration: 30 * time.Minute}
+		})
+		wantRevoked(t, granted)
+	})
+
+	t.Run("removing a grant revokes its active grants", func(t *testing.T) {
+		granted := e.grant(t, "cluster-admin", "", 15*time.Minute)
+		e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+			ac.Spec.Grants = slices.DeleteFunc(ac.Spec.Grants, func(g v1alpha1.CatalogGrant) bool { return g.Name == "cluster-admin" })
+		})
+		wantRevoked(t, granted)
 	})
 }

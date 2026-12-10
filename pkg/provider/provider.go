@@ -20,6 +20,11 @@ import (
 // immediately transition the AccessRequest to Denied.
 var ErrPermanent = errors.New("permanent grant error")
 
+// ErrGrantChanged is returned by IsActive when the grant exists but no longer
+// matches the GrantContext, for example because the catalog grant now names
+// a different role. The controller then revokes it.
+var ErrGrantChanged = errors.New("grant no longer matches the AccessCatalog")
+
 // GrantContext describes one validated grant to provision.
 type GrantContext struct {
 	Request *v1alpha1.AccessRequest
@@ -52,8 +57,10 @@ type Provider interface {
 	Revoke(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) error
 
 	// IsActive checks authoritative (uncached) state to report whether the
-	// grant still exists and was created by this provider for req.
-	IsActive(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) (bool, error)
+	// grant gctx.GrantRef still exists and was created by this provider for
+	// gctx.Request. If it exists but doesn't match gctx (for example, a
+	// different role), return an error wrapping ErrGrantChanged.
+	IsActive(ctx context.Context, gctx GrantContext) (bool, error)
 }
 
 // WatchRegistrar is optionally implemented by providers that watch external

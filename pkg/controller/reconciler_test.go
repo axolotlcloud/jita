@@ -1561,10 +1561,10 @@ func (m *mockProvider) Revoke(_ context.Context, _ *v1alpha1.AccessRequest, gran
 	return nil
 }
 
-func (m *mockProvider) IsActive(_ context.Context, _ *v1alpha1.AccessRequest, grantRef string) (bool, error) {
+func (m *mockProvider) IsActive(_ context.Context, gctx provider.GrantContext) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, ok := m.active[grantRef]
+	_, ok := m.active[gctx.GrantRef]
 	return ok, nil
 }
 

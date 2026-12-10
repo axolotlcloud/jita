@@ -36,6 +36,10 @@ const (
 	// because it would outlast its grant's maxDuration.
 	ReasonMaxDurationExceeded = "MaxDurationExceeded"
 
+	// ReasonCatalogChanged is the condition reason for a grant revoked
+	// because the AccessCatalog no longer allows it.
+	ReasonCatalogChanged = "CatalogChanged"
+
 	// ReasonCatalogMissing is the condition reason for a request ended
 	// because the default AccessCatalog doesn't exist.
 	ReasonCatalogMissing = "CatalogMissing"
@@ -396,15 +400,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	}
 
 	// Step 2 of two-step grant: provision access via the provider.
-	gctx := provider.GrantContext{
-		Request:   ar,
-		Grant:     validated.Grant,
-		Requester: validated.Requester,
-		GrantRef:  ar.Status.GrantRef,
-		ExpiresAt: ar.Status.ExpiresAt.Time,
-		Remaining: remaining,
-	}
-	if err := p.Grant(ctx, gctx); err != nil {
+	if err := p.Grant(ctx, r.grantContext(ar, validated)); err != nil {
 		if errors.Is(err, provider.ErrPermanent) {
 			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "GrantFailed", err.Error())
 		}
@@ -460,7 +456,8 @@ func (r *AccessRequestReconciler) prepareGrant(ar *v1alpha1.AccessRequest, p pro
 }
 
 // reconcileGranted runs after reconcileProvisioned has checked that the grant
-// isn't released and hasn't expired.
+// isn't released and hasn't expired. It revokes the grant if the current
+// catalog no longer allows it.
 func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, p provider.Provider) (ctrl.Result, error) {
 	if !catalog.IsSubject(ac, ar.Spec.Requester) {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
@@ -470,19 +467,34 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	}
 
 	if ar.Status.GrantRef == "" {
+		if err := p.Revoke(ctx, ar, ""); err != nil {
+			return ctrl.Result{}, err
+		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantMissing", "grantRef is empty")
 	}
 
-	if grant, found := catalog.FindGrant(ac, ar.Spec.Grant); found {
-		if msg, ok := r.checkExpiry(ar, grant.MaxDuration.Duration); !ok {
-			if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
-				return ctrl.Result{}, err
-			}
-			return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonMaxDurationExceeded, msg)
-		}
+	validated, err := catalog.ValidateRequest(ar.Spec, ac)
+	if err == nil && validated.Grant.Provider != p.Name() {
+		err = fmt.Errorf("grant %q is now fulfilled by provider %q", validated.Grant.Name, validated.Grant.Provider)
+	}
+	if err == nil {
+		err = p.Validate(ctx, ar, validated.Grant)
+	}
+	if err != nil {
+		return r.revokeCatalogChanged(ctx, ar, p, err)
 	}
 
-	active, err := p.IsActive(ctx, ar, ar.Status.GrantRef)
+	if msg, ok := r.checkExpiry(ar, validated.Grant.MaxDuration.Duration); !ok {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonMaxDurationExceeded, msg)
+	}
+
+	active, err := p.IsActive(ctx, r.grantContext(ar, validated))
+	if errors.Is(err, provider.ErrGrantChanged) {
+		return r.revokeCatalogChanged(ctx, ar, p, err)
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -491,6 +503,25 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	}
 
 	return ctrl.Result{RequeueAfter: ar.Status.ExpiresAt.Sub(r.now())}, nil
+}
+
+func (r *AccessRequestReconciler) revokeCatalogChanged(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider, cause error) (ctrl.Result, error) {
+	log.FromContext(ctx).Info("revoking grant the AccessCatalog no longer allows", "reason", cause.Error())
+	if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		return ctrl.Result{}, err
+	}
+	return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged, cause.Error())
+}
+
+func (r *AccessRequestReconciler) grantContext(ar *v1alpha1.AccessRequest, validated *catalog.ValidatedRequest) provider.GrantContext {
+	return provider.GrantContext{
+		Request:   ar,
+		Grant:     validated.Grant,
+		Requester: validated.Requester,
+		GrantRef:  ar.Status.GrantRef,
+		ExpiresAt: ar.Status.ExpiresAt.Time,
+		Remaining: ar.Status.ExpiresAt.Sub(r.now()),
+	}
 }
 
 // checkExpiry reports whether the grant's window, from grantedAt to
