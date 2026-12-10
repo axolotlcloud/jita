@@ -1,0 +1,30 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-requester
+  namespace: jita
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessrequests
+    verbs:
+      - create
+      - get
+      - list
+      - watch
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-requester-devbox
+  namespace: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-requester
+subjects:
+  - kind: ServiceAccount
+    name: devbox
+    namespace: devbox

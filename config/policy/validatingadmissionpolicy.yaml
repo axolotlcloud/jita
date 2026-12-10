@@ -1,0 +1,105 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jita-accessrequest
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: jita.axolotl.cloud/v1alpha1
+    kind: Catalog
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - jita.axolotl.cloud
+        apiVersions:
+          - v1alpha1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - accessrequests
+          - accessrequests/status
+  variables:
+    - name: isDevbox
+      expression: "request.userInfo.username == 'system:serviceaccount:devbox:devbox'"
+    - name: isStatus
+      expression: "has(request.subResource) && request.subResource == 'status'"
+    - name: isTransitionToApproved
+      expression: >-
+        variables.isStatus &&
+        has(object.status) &&
+        has(object.status.phase) &&
+        object.status.phase == 'Approved' &&
+        (!has(oldObject.status) || !has(oldObject.status.phase) || oldObject.status.phase != 'Approved')
+    - name: checkCatalog
+      expression: "(request.operation == 'CREATE' && !variables.isStatus) || variables.isTransitionToApproved"
+    - name: matchingRoles
+      expression: "params.spec.roles.filter(r, r.name == object.spec.role)"
+    - name: reqNamespace
+      expression: "'namespace' in object.spec ? object.spec['namespace'] : ''"
+    - name: hardcodedForbidden
+      expression: "['jita', 'kyverno', 'kube-system']"
+  validations:
+    - expression: "!variables.checkCatalog || variables.matchingRoles.size() == 1"
+      message: "spec.role must be defined in the default Catalog"
+    - expression: >-
+        !variables.checkCatalog ||
+        variables.matchingRoles.size() != 1 ||
+        !has(object.spec.duration) ||
+        duration(object.spec.duration) <= duration(variables.matchingRoles[0].maxDuration)
+      message: "spec.duration exceeds the role's maxDuration in the default Catalog"
+    - expression: >-
+        !variables.checkCatalog ||
+        variables.matchingRoles.size() != 1 ||
+        (variables.matchingRoles[0].scope == 'Namespace' ? variables.reqNamespace != '' : variables.reqNamespace == '')
+      message: "namespace-scoped roles require spec.namespace and cluster-scoped roles forbid it"
+    - expression: >-
+        !variables.checkCatalog ||
+        variables.reqNamespace == '' ||
+        (
+          !(variables.reqNamespace in variables.hardcodedForbidden) &&
+          (!has(params.spec.forbiddenNamespaces) || !(variables.reqNamespace in params.spec.forbiddenNamespaces))
+        )
+      message: "spec.namespace is forbidden"
+    - expression: "!(variables.isDevbox && variables.isStatus)"
+      message: "the devbox service account cannot write AccessRequest status"
+    - expression: >-
+        !(variables.isDevbox && !variables.isStatus && request.operation == 'UPDATE') || (
+          (!has(oldObject.spec.released) || !oldObject.spec.released) &&
+          has(object.spec.released) && object.spec.released &&
+          object.spec.role == oldObject.spec.role &&
+          object.spec.reason == oldObject.spec.reason &&
+          variables.reqNamespace == ('namespace' in oldObject.spec ? oldObject.spec['namespace'] : '') &&
+          (has(object.spec.duration) ? object.spec.duration : '') == (has(oldObject.spec.duration) ? oldObject.spec.duration : '') &&
+          (has(object.metadata.finalizers) ? object.metadata.finalizers : []) == (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+          (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+          (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+          (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+        )
+      message: "the devbox service account may only update an AccessRequest to set spec.released from false to true"
+    - expression: >-
+        !variables.isTransitionToApproved ||
+        (has(object.status.approvedBy) && object.status.approvedBy == request.userInfo.username)
+      message: "status.approvedBy must match the approving user on transition to Approved"
+    - expression: >-
+        !(
+          variables.isStatus &&
+          has(oldObject.status) && has(oldObject.status.phase) && oldObject.status.phase == 'Approved' &&
+          has(object.status) && has(object.status.phase) && object.status.phase == 'Approved'
+        ) || (
+          (has(object.status.approvedBy) ? object.status.approvedBy : '') ==
+          (has(oldObject.status.approvedBy) ? oldObject.status.approvedBy : '')
+        )
+      message: "status.approvedBy cannot be modified once Approved"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jita-accessrequest
+spec:
+  policyName: jita-accessrequest
+  paramRef:
+    name: default
+    parameterNotFoundAction: Deny
+  validationActions:
+    - Deny

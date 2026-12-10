@@ -1,0 +1,35 @@
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: Catalog
+metadata:
+  name: default
+spec:
+  forbiddenNamespaces:
+    - jita
+    - kyverno
+    - kube-system
+  roles:
+    - name: secrets-reader
+      clusterRole: jita-secrets-reader
+      scope: Namespace
+      defaultDuration: 30m
+      maxDuration: 2h
+    - name: pod-operator
+      clusterRole: jita-pod-operator
+      scope: Namespace
+      defaultDuration: 30m
+      maxDuration: 4h
+    - name: pod-exec
+      clusterRole: jita-pod-exec
+      scope: Namespace
+      defaultDuration: 30m
+      maxDuration: 2h
+    - name: namespace-admin
+      clusterRole: admin
+      scope: Namespace
+      defaultDuration: 1h
+      maxDuration: 4h
+    - name: cluster-admin
+      clusterRole: cluster-admin
+      scope: Cluster
+      defaultDuration: 15m
+      maxDuration: 1h
