@@ -19,10 +19,14 @@ import (
 // immediately transition the AccessRequest to Denied.
 var ErrPermanent = errors.New("permanent grant error")
 
+// GrantContext describes one validated grant to provision.
 type GrantContext struct {
-	Request   *v1alpha1.AccessRequest
-	Grant     v1alpha1.CatalogGrant
-	Subject   v1alpha1.CatalogSubject
+	Request *v1alpha1.AccessRequest
+	Grant   v1alpha1.CatalogGrant
+	// Requester is the identity that created the request and the only one the
+	// grant may be bound to. The controller has checked that it is still a
+	// subject of the AccessCatalog.
+	Requester v1alpha1.ServiceAccountReference
 	GrantRef  string
 	ExpiresAt time.Time
 	Remaining time.Duration

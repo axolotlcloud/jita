@@ -13,10 +13,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -24,6 +26,10 @@ import (
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/pkg/provider"
 )
+
+// ReasonSubjectRemoved is the condition reason for a grant ended because its
+// requester was removed from the AccessCatalog's subjects.
+const ReasonSubjectRemoved = "SubjectRemoved"
 
 type AccessRequestReconciler struct {
 	client.Client
@@ -40,8 +46,8 @@ type AccessRequestReconciler struct {
 	providerMap map[string]provider.Provider
 }
 
-// CacheOptions scopes AccessRequests to namespace and applies any
-// provider-specific cache filters.
+// CacheOptions scopes AccessRequests to namespace, AccessCatalogs to the
+// default one, and applies any provider-specific cache filters.
 func CacheOptions(namespace string, providers ...provider.Provider) cache.Options {
 	if namespace == "" {
 		namespace = catalog.DefaultNamespace
@@ -52,6 +58,9 @@ func CacheOptions(namespace string, providers ...provider.Provider) cache.Option
 				Namespaces: map[string]cache.Config{
 					namespace: {},
 				},
+			},
+			&v1alpha1.AccessCatalog{}: {
+				Field: fields.OneTermEqualSelector("metadata.name", v1alpha1.DefaultAccessCatalogName),
 			},
 		},
 	}
@@ -118,15 +127,15 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// Read AccessCatalog directly from the API server so stale cache entries
-	// cannot authorize a removed grant, changed subject, or forbidden target.
-	var ap v1alpha1.AccessCatalog
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ap); err != nil {
+	// cannot authorize a removed grant, removed subject, or forbidden target.
+	var ac v1alpha1.AccessCatalog
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
 		return ctrl.Result{}, fmt.Errorf("read default AccessCatalog: %w", err)
 	}
 
-	grant, found := catalog.FindGrant(&ap, ar.Spec.Grant)
+	grant, found := catalog.FindGrant(&ac, ar.Spec.Grant)
 	if !found {
-		return r.reconcileUnknownGrant(ctx, &ar)
+		return r.reconcileUnknownGrant(ctx, &ar, &ac)
 	}
 
 	p, owned := r.lookupProvider(grant.Provider)
@@ -140,9 +149,9 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	case v1alpha1.PhasePending:
 		return r.reconcilePending(ctx, &ar, p)
 	case v1alpha1.PhaseApproved:
-		return r.reconcileApproved(ctx, &ar, &ap, p)
+		return r.reconcileApproved(ctx, &ar, &ac, p)
 	case v1alpha1.PhaseGranted:
-		return r.reconcileGranted(ctx, &ar, p)
+		return r.reconcileGranted(ctx, &ar, &ac, p)
 	case v1alpha1.PhaseRevoked:
 		return r.reconcileRevoked(ctx, &ar, p)
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseReleased, v1alpha1.PhaseExpired:
@@ -153,7 +162,7 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 }
 
-func (r *AccessRequestReconciler) reconcileUnknownGrant(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
+func (r *AccessRequestReconciler) reconcileUnknownGrant(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog) (ctrl.Result, error) {
 	switch ar.Status.Phase {
 	case "":
 		return r.reconcileNew(ctx, ar)
@@ -179,6 +188,12 @@ func (r *AccessRequestReconciler) reconcileUnknownGrant(ctx context.Context, ar 
 			}
 			return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
 		}
+		if !catalog.IsSubject(ac, ar.Spec.Requester) {
+			if err := r.revokeAll(ctx, ar); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.setSubjectRemoved(ctx, ar)
+		}
 		now := r.now()
 		if ar.Status.ExpiresAt == nil || !now.Before(ar.Status.ExpiresAt.Time) {
 			if err := r.revokeAll(ctx, ar); err != nil {
@@ -191,11 +206,7 @@ func (r *AccessRequestReconciler) reconcileUnknownGrant(ctx context.Context, ar 
 		if err := r.revokeAll(ctx, ar); err != nil {
 			return ctrl.Result{}, err
 		}
-		cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted)
-		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "Revoked" {
-			return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, "Revoked", "grant revoked")
-		}
-		return ctrl.Result{}, nil
+		return r.ensureRevokedCondition(ctx, ar)
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseReleased, v1alpha1.PhaseExpired:
 		if ar.Status.GrantRef != "" {
 			return ctrl.Result{}, r.revokeAll(ctx, ar)
@@ -244,7 +255,7 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 func (r *AccessRequestReconciler) reconcileApproved(
 	ctx context.Context,
 	ar *v1alpha1.AccessRequest,
-	ap *v1alpha1.AccessCatalog,
+	ac *v1alpha1.AccessCatalog,
 	p provider.Provider,
 ) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -263,7 +274,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approved request is missing status.approvedBy")
 	}
 
-	validated, err := catalog.ValidateRequest(ar.Spec, ap)
+	validated, err := catalog.ValidateRequest(ar.Spec, ac)
 	if err != nil {
 		logger.Info("denying approved request that failed AccessCatalog validation", "reason", err.Error())
 		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
@@ -272,11 +283,12 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
 	}
 
-	if ar.Status.ApprovedBy == catalog.SubjectUsername(validated.Subject.Namespace, validated.Subject.Name) {
+	// The requester is a subject, so this also covers self-approval.
+	if catalog.IsSubjectUsername(ac, ar.Status.ApprovedBy) {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 			return ctrl.Result{}, err
 		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "SelfApprovalForbidden", "the grant subject cannot approve its own request")
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "SubjectApprovalForbidden", "subjects of the AccessCatalog cannot approve requests")
 	}
 
 	if err := p.Validate(ctx, ar, validated.Grant); err != nil {
@@ -320,7 +332,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	gctx := provider.GrantContext{
 		Request:   ar,
 		Grant:     validated.Grant,
-		Subject:   validated.Subject,
+		Requester: validated.Requester,
 		GrantRef:  ar.Status.GrantRef,
 		ExpiresAt: ar.Status.ExpiresAt.Time,
 		Remaining: remaining,
@@ -349,12 +361,19 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	return ctrl.Result{RequeueAfter: remaining}, nil
 }
 
-func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
+func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, p provider.Provider) (ctrl.Result, error) {
 	if ar.Spec.Released {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
+	}
+
+	if !catalog.IsSubject(ac, ar.Spec.Requester) {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setSubjectRemoved(ctx, ar)
 	}
 
 	now := r.now()
@@ -384,12 +403,22 @@ func (r *AccessRequestReconciler) reconcileRevoked(ctx context.Context, ar *v1al
 	if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 		return ctrl.Result{}, err
 	}
+	return r.ensureRevokedCondition(ctx, ar)
+}
 
+func (r *AccessRequestReconciler) ensureRevokedCondition(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
 	cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted)
-	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "Revoked" {
-		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, "Revoked", "grant revoked")
+	if cond != nil && cond.Status == metav1.ConditionFalse && (cond.Reason == "Revoked" || cond.Reason == ReasonSubjectRemoved) {
+		return ctrl.Result{}, nil
 	}
-	return ctrl.Result{}, nil
+	return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, "Revoked", "grant revoked")
+}
+
+func (r *AccessRequestReconciler) setSubjectRemoved(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
+	log.FromContext(ctx).Info("revoking grant whose requester is no longer a subject of the AccessCatalog",
+		"requester", ar.Spec.Requester.Namespace+"/"+ar.Spec.Requester.Name)
+	return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonSubjectRemoved,
+		fmt.Sprintf("requester %s/%s is no longer a subject of the AccessCatalog", ar.Spec.Requester.Namespace, ar.Spec.Requester.Name))
 }
 
 func (r *AccessRequestReconciler) reconcileTerminal(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
@@ -441,6 +470,22 @@ func setGrantedCondition(ar *v1alpha1.AccessRequest, status metav1.ConditionStat
 	})
 }
 
+func (r *AccessRequestReconciler) requestsForCatalog(ctx context.Context, obj client.Object) []reconcile.Request {
+	if obj.GetName() != v1alpha1.DefaultAccessCatalogName {
+		return nil
+	}
+	var list v1alpha1.AccessRequestList
+	if err := r.List(ctx, &list, client.InNamespace(r.namespace())); err != nil {
+		log.FromContext(ctx).Error(err, "list AccessRequests after AccessCatalog change")
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+	}
+	return reqs
+}
+
 func (r *AccessRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if len(r.Providers) == 0 {
 		return errors.New("at least one provider must be configured")
@@ -460,9 +505,12 @@ func (r *AccessRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	slices.Sort(names)
 
+	// Re-reconcile every request when the catalog changes, so removing a
+	// subject ends its active grants without waiting for them to expire.
 	b := ctrl.NewControllerManagedBy(mgr).
-		Named("accessrequest-" + strings.Join(names, "-")).
-		For(&v1alpha1.AccessRequest{})
+		Named("accessrequest-"+strings.Join(names, "-")).
+		For(&v1alpha1.AccessRequest{}).
+		Watches(&v1alpha1.AccessCatalog{}, handler.EnqueueRequestsFromMapFunc(r.requestsForCatalog))
 	enqueue := func(requestName string) reconcile.Request {
 		return reconcile.Request{
 			NamespacedName: types.NamespacedName{

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
@@ -17,15 +18,42 @@ const (
 	DefaultPendingTimeout = time.Hour
 )
 
-func SubjectUsername(namespace, name string) string {
-	return fmt.Sprintf("system:serviceaccount:%s:%s", namespace, name)
+const serviceAccountUsernamePrefix = "system:serviceaccount:"
+
+// ServiceAccountUsername returns the username the API server assigns to ref.
+func ServiceAccountUsername(ref v1alpha1.ServiceAccountReference) string {
+	return serviceAccountUsernamePrefix + ref.Namespace + ":" + ref.Name
 }
 
-func FindGrant(ap *v1alpha1.AccessCatalog, name string) (v1alpha1.CatalogGrant, bool) {
-	if ap == nil {
+// ParseServiceAccountUsername parses system:serviceaccount:<namespace>:<name>.
+func ParseServiceAccountUsername(username string) (v1alpha1.ServiceAccountReference, bool) {
+	rest, ok := strings.CutPrefix(username, serviceAccountUsernamePrefix)
+	if !ok {
+		return v1alpha1.ServiceAccountReference{}, false
+	}
+	namespace, name, ok := strings.Cut(rest, ":")
+	if !ok || namespace == "" || name == "" || strings.Contains(name, ":") {
+		return v1alpha1.ServiceAccountReference{}, false
+	}
+	return v1alpha1.ServiceAccountReference{Namespace: namespace, Name: name}, true
+}
+
+// IsSubject reports whether ref is one of the catalog's subjects.
+func IsSubject(ac *v1alpha1.AccessCatalog, ref v1alpha1.ServiceAccountReference) bool {
+	return ac != nil && slices.Contains(ac.Spec.Subjects, ref)
+}
+
+// IsSubjectUsername reports whether username belongs to one of the catalog's subjects.
+func IsSubjectUsername(ac *v1alpha1.AccessCatalog, username string) bool {
+	ref, ok := ParseServiceAccountUsername(username)
+	return ok && IsSubject(ac, ref)
+}
+
+func FindGrant(ac *v1alpha1.AccessCatalog, name string) (v1alpha1.CatalogGrant, bool) {
+	if ac == nil {
 		return v1alpha1.CatalogGrant{}, false
 	}
-	for _, g := range ap.Spec.Grants {
+	for _, g := range ac.Spec.Grants {
 		if g.Name == name {
 			return g, true
 		}
@@ -43,20 +71,23 @@ func EffectiveTargetMode(grant v1alpha1.CatalogGrant) v1alpha1.TargetMode {
 }
 
 type ValidatedRequest struct {
-	Grant    v1alpha1.CatalogGrant
-	Subject  v1alpha1.CatalogSubject
-	Duration time.Duration
+	Grant     v1alpha1.CatalogGrant
+	Requester v1alpha1.ServiceAccountReference
+	Duration  time.Duration
 }
 
-func ValidateRequest(spec v1alpha1.AccessRequestSpec, ap *v1alpha1.AccessCatalog) (*ValidatedRequest, error) {
-	if ap == nil {
+func ValidateRequest(spec v1alpha1.AccessRequestSpec, ac *v1alpha1.AccessCatalog) (*ValidatedRequest, error) {
+	if ac == nil {
 		return nil, errors.New("access catalog is nil")
 	}
-	if ap.Spec.Subject.Name == "" || ap.Spec.Subject.Namespace == "" {
-		return nil, errors.New("access catalog spec.subject must specify both name and namespace")
+	if spec.Requester.Name == "" || spec.Requester.Namespace == "" {
+		return nil, errors.New("spec.requester must specify both name and namespace")
+	}
+	if !IsSubject(ac, spec.Requester) {
+		return nil, fmt.Errorf("requester %s/%s is not a subject of the AccessCatalog", spec.Requester.Namespace, spec.Requester.Name)
 	}
 
-	grant, found := FindGrant(ap, spec.Grant)
+	grant, found := FindGrant(ac, spec.Grant)
 	if !found {
 		return nil, fmt.Errorf("grant %q is not in the AccessCatalog", spec.Grant)
 	}
@@ -107,8 +138,8 @@ func ValidateRequest(spec v1alpha1.AccessRequestSpec, ap *v1alpha1.AccessCatalog
 	}
 
 	return &ValidatedRequest{
-		Grant:    grant,
-		Subject:  ap.Spec.Subject,
-		Duration: effective,
+		Grant:     grant,
+		Requester: spec.Requester,
+		Duration:  effective,
 	}, nil
 }

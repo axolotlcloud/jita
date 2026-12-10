@@ -17,6 +17,9 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
+    - jsonPath: .spec.requester.name
+      name: Requester
+      type: string
     - jsonPath: .spec.grant
       name: Grant
       type: string
@@ -88,6 +91,28 @@ spec:
                 description: Released is set to true by the requester to end the request
                   early. Cannot be set back to false.
                 type: boolean
+              requester:
+                description: |-
+                  Requester is the ServiceAccount that creates the request and receives the
+                  grant. It must be the identity creating the request and one of the
+                  AccessCatalog's subjects.
+                properties:
+                  name:
+                    description: Name is the ServiceAccount's name.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  namespace:
+                    description: Namespace is the ServiceAccount's namespace.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
               target:
                 description: Target scopes the grant (for example, a Kubernetes namespace
                   or repository).
@@ -96,8 +121,11 @@ spec:
             required:
             - grant
             - reason
+            - requester
             type: object
             x-kubernetes-validations:
+            - message: requester is immutable
+              rule: self.requester == oldSelf.requester
             - message: grant, target, duration, and reason are immutable
               rule: self.grant == oldSelf.grant && self.reason == oldSelf.reason &&
                 has(self.target) == has(oldSelf.target) && (!has(self.target) || self.target

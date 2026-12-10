@@ -1,21 +1,26 @@
 # jita
 
-jita provides just-in-time access for low-privilege workloads and coding agents using Kubernetes CRDs (`AccessCatalog` and `AccessRequest`). A requester asks for a grant from an `AccessCatalog` with an optional target, a duration, and a reason; after an approver approves the request, the provider controller that owns that grant provisions temporary access and revokes it automatically when it expires, is released, or is revoked.
+jita provides just-in-time access for low-privilege workloads and coding agents using two Kubernetes CRDs:
+
+- `AccessCatalog` lists who may request access (its subjects) and what they may request, within which limits. It doesn't grant or enforce anything by itself; the admission policy and the provider controllers read it to validate requests.
+- `AccessRequest` is one subject asking for one grant from the catalog, with an optional target, a duration, and a reason.
+
+After an approver approves a request, the provider controller that owns the grant provisions temporary access for the subject that made the request, and revokes it automatically when it expires, is released, or is revoked.
 
 jita uses a multi-provider external-reconciler architecture: multiple in-tree or out-of-tree provider controllers can coexist on the same cluster, each reconciling only the `AccessRequest`s whose resolved grant names its provider. The built-in `kubernetes` provider manages time-limited Kubernetes `RoleBinding` and `ClusterRoleBinding` grants.
 
 ## How it works
 
-1. A cluster administrator defines the requester `ServiceAccount` and grantable capabilities in a cluster-scoped `AccessCatalog` named `default`. Each grant specifies a `provider`, duration limits, an optional `target` policy (`Required`, `Optional`, or `None`, with `allowed` and `forbidden` sets), and an opaque `config` object owned by the provider.
-2. A low-privilege requester creates an `AccessRequest` in the `jita` namespace (`jita request` or `jita run`).
-3. The provider-agnostic `ValidatingAdmissionPolicy` validates the request against the `default` `AccessCatalog` and enforces requester update/status restrictions.
+1. A cluster administrator lists the subjects (`ServiceAccount`s) and grantable capabilities in a cluster-scoped `AccessCatalog` named `default`. Each grant specifies a `provider`, duration limits, an optional `target` rule (`Required`, `Optional`, or `None`, with `allowed` and `forbidden` sets), and an opaque `config` object owned by the provider.
+2. A subject creates an `AccessRequest` in the `jita` namespace (`jita request` or `jita run`), naming itself in `spec.requester`.
+3. The provider-agnostic `ValidatingAdmissionPolicy` validates the request against the `default` `AccessCatalog`: `spec.requester` must be the identity creating the request and one of the catalog's subjects, and the grant, target, and duration must fit the catalog.
 4. An approver reviews the pending request and approves or denies it through the `status` subresource (`jita approve` or `jita deny`).
-5. On approval, the controller responsible for `grant.provider` (running in `jita-system`) re-validates the request against the uncached `default` `AccessCatalog` and its provider rules, writes `status.grantRef` and `status.expiresAt` with optimistic concurrency, and calls `Provider.Grant`.
-6. Access ends when the requester sets `spec.released: true` (`jita release`), when an approver revokes it (`jita revoke`), or when `status.expiresAt` is reached. Expiration is enforced solely by the provider controller at `status.expiresAt` across all providers.
+5. On approval, the controller responsible for `grant.provider` (running in `jita-system`) re-validates the request against the uncached `default` `AccessCatalog` (including that the requester is still a subject) and its provider rules, writes `status.grantRef` and `status.expiresAt` with optimistic concurrency, and calls `Provider.Grant`. The grant is bound to `spec.requester` only, never to the other subjects.
+6. Access ends when the requester sets `spec.released: true` (`jita release`), when an approver revokes it (`jita revoke`), when the requester is removed from the catalog's subjects, or when `status.expiresAt` is reached. Expiration is enforced solely by the provider controller at `status.expiresAt` across all providers.
 
 ## AccessCatalog
 
-Each entry in `spec.grants` defines one requestable grant:
+`spec.subjects` lists the `ServiceAccount`s that may create requests (at least one). Each entry in `spec.grants` defines one requestable grant:
 
 ```yaml
 apiVersion: jita.axolotl.cloud/v1alpha1
@@ -23,9 +28,11 @@ kind: AccessCatalog
 metadata:
   name: default
 spec:
-  subject:
-    name: jita-requester
-    namespace: jita
+  subjects:
+    - namespace: jita
+      name: jita-requester
+    - namespace: agents
+      name: build-agent
   grants:
     - name: pod-exec
       provider: kubernetes
@@ -49,7 +56,42 @@ spec:
         clusterRole: cluster-admin
 ```
 
-For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded with unknown fields rejected). A non-empty `spec.target` creates a `RoleBinding` in that namespace; an empty `spec.target` creates a `ClusterRoleBinding`.
+For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded with unknown fields rejected). A non-empty `spec.target` creates a `RoleBinding` in that namespace; an empty `spec.target` creates a `ClusterRoleBinding`. Either binding has a single subject: the request's `spec.requester`.
+
+The catalog only describes what may be requested. Listing a subject doesn't give it any access: each grant still needs an approved `AccessRequest` from that subject, and is bound to that subject alone.
+
+Subjects are `ServiceAccount`s for now. Users and groups could be added later.
+
+### Removing a subject
+
+When a subject is removed from `spec.subjects`:
+
+- The admission policy rejects its new requests and rejects approving its pending ones.
+- The controllers watch the `default` `AccessCatalog` and re-reconcile every `AccessRequest` when it changes. Each `Granted` request whose requester is no longer a subject is revoked through its provider and moves to `Revoked` with the condition reason `SubjectRemoved`.
+- An `Approved` request that hasn't been granted yet moves to `Denied` with the reason `CatalogValidationFailed`.
+- The removed `ServiceAccount` can still release its own requests, and still can't write status.
+
+Remove the subject from the requester `RoleBinding` too, so it can no longer create or patch `AccessRequest`s at all.
+
+## AccessRequest
+
+```yaml
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: AccessRequest
+metadata:
+  generateName: pod-exec-
+  namespace: jita
+spec:
+  requester:
+    namespace: jita
+    name: jita-requester
+  grant: pod-exec
+  target: app
+  duration: 30m
+  reason: debug a failing pod
+```
+
+Every `spec` field except `released` is immutable. `spec.requester` must match the creating identity (`system:serviceaccount:<namespace>:<name>`) exactly. The CLI fills it in from its own identity using a `SelfSubjectReview`.
 
 ## CLI
 
@@ -72,7 +114,7 @@ jita deny <request-name>
 jita revoke <request-name>
 ```
 
-`jita run` requests a grant, waits for approval, runs the command, always releases the grant afterward, and exits with the command's exit code.
+`jita request` and `jita run` must run as a `ServiceAccount` listed in the catalog's subjects; they set `spec.requester` to that identity. `jita run` requests a grant, waits for approval, runs the command, always releases the grant afterward, and exits with the command's exit code.
 
 ## Deployment
 
@@ -89,18 +131,18 @@ jita separates the control plane from request objects across two namespaces:
 - `rbac/`: controller (`jita-system` + `jita` + cluster `bind`) and requester (`jita`) RBAC
 - `controller/`: hardened `jita-controller` Deployment in `jita-system` (`--provider=kubernetes`, `--namespace=jita`, `--leader-elect=true`, `--leader-election-namespace=jita-system`)
 
-In your cluster overlay, configure the requester `ServiceAccount` in two places:
+In your cluster overlay, configure each requester `ServiceAccount` in two places:
 
-- `spec.subject` (`name` and `namespace`) in `config/accesscatalog/accesscatalog.yaml` (read by both provider controllers and the `ValidatingAdmissionPolicy`), and
-- the requester `RoleBinding` in `config/rbac/requester_rbac.yaml`.
+- `spec.subjects` in `config/accesscatalog/accesscatalog.yaml` (read by the provider controllers and the `ValidatingAdmissionPolicy`), and
+- the subjects of the requester `RoleBinding` in `config/rbac/requester_rbac.yaml`.
 
-The base manifests default to `ServiceAccount` `jita-requester` in namespace `jita` and a single controller replica (`replicas: 1`). Leader election is enabled by default using a per-provider `Lease` (`jita-controller-<providers>`) in namespace `jita-system` with release-on-cancel, so rolling updates and multi-replica HA deployments (`replicas > 1`) work safely without separate provider Deployments colliding on the same `Lease`. Customize the `default` `AccessCatalog` and the controller's `bind` `resourceNames` list to match the exact `ClusterRole`s you want grantable in your cluster.
+The base manifests default to a single subject, `ServiceAccount` `jita-requester` in namespace `jita`, and a single controller replica (`replicas: 1`). Leader election is enabled by default using a per-provider `Lease` (`jita-controller-<providers>`) in namespace `jita-system` with release-on-cancel, so rolling updates and multi-replica HA deployments (`replicas > 1`) work safely without separate provider Deployments colliding on the same `Lease`. Customize the `default` `AccessCatalog` and the controller's `bind` `resourceNames` list to match the exact `ClusterRole`s you want grantable in your cluster.
 
 ## Writing an out-of-tree provider
 
 External providers run as separate Deployments in `jita-system` alongside `jita-controller` and reuse `pkg/provider` and `pkg/controller`:
 
-1. Implement `provider.Provider` (`Name`, `Validate`, `NewGrantRef`, `Grant`, `Revoke`, `IsActive`). Optionally implement `provider.WatchRegistrar`, `provider.OrphanCleaner`, or `provider.CacheConfigurer` if your provider watches Kubernetes resources.
+1. Implement `provider.Provider` (`Name`, `Validate`, `NewGrantRef`, `Grant`, `Revoke`, `IsActive`). `Grant` receives a `provider.GrantContext` whose `Requester` is the only identity the grant may be bound to. Optionally implement `provider.WatchRegistrar`, `provider.OrphanCleaner`, or `provider.CacheConfigurer` if your provider watches Kubernetes resources.
 2. Wire your provider into `controller.AccessRequestReconciler` with `controller.CacheOptions(namespace, myProvider)`, `LeaderElectionNamespace: "jita-system"`, and a distinct `LeaderElectionID` (for example, `jita-controller-<provider>`) in your own `main.go`.
 3. Grant your provider's `ServiceAccount` (in `jita-system`) `get/list/watch` on `accessrequests` and `update` on `accessrequests/status` in `jita`, `get/list/watch` on `accesscatalogs`, namespaced `coordination.k8s.io/leases` and `events` in `jita-system` for leader election, plus only the external credentials it needs.
 4. Add grants with `provider: <your-provider-name>` to the `default` `AccessCatalog`. Each controller ignores `AccessRequest`s whose grant belongs to another provider.
@@ -112,22 +154,25 @@ External providers run as separate Deployments in `jita-system` alongside `jita-
 - Runs in `jita-system`, isolated from `AccessRequest` objects in `jita`.
 - Read and watch `AccessRequest` objects in the `jita` namespace and update only their `status` subresource. It cannot create, update, patch, or delete `AccessRequest` specs, and it uses no finalizers.
 - Manage leader-election `Lease` objects (`coordination.k8s.io/leases`) and leader-election `events` strictly within `jita-system` (supporting safe rolling updates and HA replicas).
-- Read and watch the `default` `AccessCatalog`.
+- Read and watch the `default` `AccessCatalog`, re-reconciling every `AccessRequest` when it changes.
 - With the `kubernetes` provider, create, read, watch, and delete `RoleBinding` and `ClusterRoleBinding` objects, and `bind` only the exact `ClusterRole`s listed by `resourceNames` in its `ClusterRole`.
-- Re-validate every approved request against uncached API server state (the request, the `default` `AccessCatalog`, and provider state). The `kubernetes` provider always refuses `jita`, `jita-system`, and `kube-system` even if omitted from `AccessCatalog`.
+- Re-validate every approved request against uncached API server state (the request, the `default` `AccessCatalog`, and provider state), including that `spec.requester` is still a subject. The `kubernetes` provider always refuses `jita`, `jita-system`, and `kube-system` even if omitted from the `AccessCatalog`.
+- Bind each grant to the request's `spec.requester` only.
+- Revoke active grants whose requester is no longer a subject.
 - Revoke grants itself at `status.expiresAt`, so expiration is enforced consistently across all providers.
 
-### What the requester identity can do
+### What a subject can do
 
-- The requester `ServiceAccount` has a namespaced `RoleBinding` in the `jita` namespace granting `create`, `get`, `list`, `watch`, and `patch` on `accessrequests` only.
-- It has no access to `accessrequests/status`, no `delete` permission on `accessrequests`, no permissions in `jita-system`, and no permissions on `AccessCatalog` or RBAC resources beyond any active, approved grant.
-- CRD CEL validation and the `jita-accessrequest` `ValidatingAdmissionPolicy` restrict updates from the requester `ServiceAccount` so the only permitted change is setting `spec.released` from `false` to `true`.
+- Each subject `ServiceAccount` has a namespaced `RoleBinding` in the `jita` namespace granting `create`, `get`, `list`, `watch`, and `patch` on `accessrequests` only.
+- It has no access to `accessrequests/status`, no `delete` permission on `accessrequests`, no permissions in `jita-system`, and no permissions on `AccessCatalog` or RBAC resources beyond any active, approved grant of its own.
+- The `jita-accessrequest` `ValidatingAdmissionPolicy` only accepts a new request whose `spec.requester` is exactly the creating identity and one of the catalog's subjects, so a subject can't request access for another subject.
+- CRD CEL validation and the `ValidatingAdmissionPolicy` restrict a subject's updates to setting `spec.released` from `false` to `true` on its own requests. It can't release, or otherwise change, another subject's requests.
 
-### Why a requester cannot approve itself
+### Why a subject cannot approve requests
 
-1. **RBAC:** The requester `ServiceAccount` cannot write to `accessrequests/status`, which is the only way to set `status.phase: Approved`.
-2. **Admission control:** The `ValidatingAdmissionPolicy` explicitly denies any `status` subresource write from the requester `ServiceAccount`, and requires `status.approvedBy == request.userInfo.username` on any transition to `Approved`.
-3. **Controller enforcement:** The controller refuses to grant any `Approved` request whose `status.approvedBy` is empty or matches `AccessCatalog.spec.subject`, and re-checks the uncached `AccessCatalog` and provider validation before provisioning access.
+1. **RBAC:** Subject `ServiceAccount`s can't write to `accessrequests/status`, which is the only way to set `status.phase: Approved`.
+2. **Admission control:** The `ValidatingAdmissionPolicy` denies any `status` subresource write from a subject or from a request's requester, and requires `status.approvedBy == request.userInfo.username` on any transition to `Approved`.
+3. **Controller enforcement:** The controller refuses to grant any `Approved` request whose `status.approvedBy` is empty or is one of the catalog's subjects, and re-checks the uncached `AccessCatalog` and provider validation before provisioning access.
 
 ## License
 

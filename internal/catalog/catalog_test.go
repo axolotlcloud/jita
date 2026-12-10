@@ -13,9 +13,9 @@ func testAccessCatalog() *v1alpha1.AccessCatalog {
 	return &v1alpha1.AccessCatalog{
 		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
 		Spec: v1alpha1.AccessCatalogSpec{
-			Subject: v1alpha1.CatalogSubject{
-				Name:      "jita-requester",
-				Namespace: "jita",
+			Subjects: []v1alpha1.ServiceAccountReference{
+				{Namespace: "jita", Name: "agent-a"},
+				{Namespace: "jita", Name: "agent-b"},
 			},
 			Grants: []v1alpha1.CatalogGrant{
 				{
@@ -56,8 +56,10 @@ func durPtr(d time.Duration) *metav1.Duration {
 
 func TestValidateRequest(t *testing.T) {
 	ap := testAccessCatalog()
-	apMissingSubject := testAccessCatalog()
-	apMissingSubject.Spec.Subject = v1alpha1.CatalogSubject{}
+	agentA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent-a"}
+	agentB := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent-b"}
+	acWithoutB := testAccessCatalog()
+	acWithoutB.Spec.Subjects = acWithoutB.Spec.Subjects[:1]
 
 	tests := []struct {
 		name     string
@@ -70,157 +72,205 @@ func TestValidateRequest(t *testing.T) {
 		{
 			name: "valid required-target grant with explicit duration",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:    "secrets-reader",
-				Target:   "app",
-				Duration: durPtr(45 * time.Minute),
-				Reason:   "debug",
+				Requester: agentA,
+				Grant:     "secrets-reader",
+				Target:    "app",
+				Duration:  durPtr(45 * time.Minute),
+				Reason:    "debug",
 			},
-			catalog:   ap,
+			catalog:  ap,
 			wantDur:  45 * time.Minute,
 			wantProv: "kubernetes",
 		},
 		{
 			name: "uses default duration when omitted",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "secrets-reader",
-				Target: "app",
-				Reason: "debug",
+				Requester: agentA,
+				Grant:     "secrets-reader",
+				Target:    "app",
+				Reason:    "debug",
 			},
-			catalog:   ap,
+			catalog:  ap,
 			wantDur:  30 * time.Minute,
 			wantProv: "kubernetes",
 		},
 		{
 			name: "omitted target policy defaults to mode None",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:    "cluster-admin",
-				Duration: durPtr(time.Hour),
-				Reason:   "inspect node",
+				Requester: agentA,
+				Grant:     "cluster-admin",
+				Duration:  durPtr(time.Hour),
+				Reason:    "inspect node",
 			},
-			catalog:   ap,
+			catalog:  ap,
 			wantDur:  time.Hour,
 			wantProv: "kubernetes",
 		},
 		{
 			name: "mode None rejects non-empty target",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "cluster-admin",
-				Target: "app",
-				Reason: "unexpected target",
+				Requester: agentA,
+				Grant:     "cluster-admin",
+				Target:    "app",
+				Reason:    "unexpected target",
 			},
-			catalog:  ap,
+			catalog: ap,
 			wantErr: true,
 		},
 		{
 			name: "mode Required rejects empty target",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "secrets-reader",
-				Reason: "missing target",
+				Requester: agentA,
+				Grant:     "secrets-reader",
+				Reason:    "missing target",
 			},
-			catalog:  ap,
+			catalog: ap,
 			wantErr: true,
 		},
 		{
 			name: "mode Optional accepts empty target",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "scoped-allowlist",
-				Reason: "no target",
+				Requester: agentA,
+				Grant:     "scoped-allowlist",
+				Reason:    "no target",
 			},
-			catalog:   ap,
+			catalog:  ap,
 			wantDur:  15 * time.Minute,
 			wantProv: "custom",
 		},
 		{
 			name: "mode Optional accepts allowed target",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "scoped-allowlist",
-				Target: "staging",
-				Reason: "allowed target",
+				Requester: agentA,
+				Grant:     "scoped-allowlist",
+				Target:    "staging",
+				Reason:    "allowed target",
 			},
-			catalog:   ap,
+			catalog:  ap,
 			wantDur:  15 * time.Minute,
 			wantProv: "custom",
 		},
 		{
 			name: "target not in allowed list rejected",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "scoped-allowlist",
-				Target: "dev",
-				Reason: "not allowed",
+				Requester: agentA,
+				Grant:     "scoped-allowlist",
+				Target:    "dev",
+				Reason:    "not allowed",
 			},
-			catalog:  ap,
+			catalog: ap,
 			wantErr: true,
 		},
 		{
 			name: "forbidden takes precedence over allowed",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "scoped-allowlist",
-				Target: "prod",
-				Reason: "forbidden",
+				Requester: agentA,
+				Grant:     "scoped-allowlist",
+				Target:    "prod",
+				Reason:    "forbidden",
 			},
-			catalog:  ap,
+			catalog: ap,
 			wantErr: true,
 		},
 		{
 			name: "forbidden target rejected",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "secrets-reader",
-				Target: "kube-system",
-				Reason: "forbidden",
+				Requester: agentA,
+				Grant:     "secrets-reader",
+				Target:    "kube-system",
+				Reason:    "forbidden",
 			},
-			catalog:  ap,
+			catalog: ap,
 			wantErr: true,
 		},
 		{
 			name: "unknown grant rejected",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "unknown",
-				Target: "app",
-				Reason: "nope",
+				Requester: agentA,
+				Grant:     "unknown",
+				Target:    "app",
+				Reason:    "nope",
 			},
-			catalog:  ap,
+			catalog: ap,
 			wantErr: true,
 		},
 		{
 			name: "duration over maxDuration rejected",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:    "secrets-reader",
-				Target:   "app",
-				Duration: durPtr(2*time.Hour + time.Second),
-				Reason:   "too long",
+				Requester: agentA,
+				Grant:     "secrets-reader",
+				Target:    "app",
+				Duration:  durPtr(2*time.Hour + time.Second),
+				Reason:    "too long",
 			},
-			catalog:  ap,
+			catalog: ap,
 			wantErr: true,
 		},
 		{
 			name: "zero duration rejected",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:    "secrets-reader",
-				Target:   "app",
-				Duration: durPtr(0),
-				Reason:   "zero",
+				Requester: agentA,
+				Grant:     "secrets-reader",
+				Target:    "app",
+				Duration:  durPtr(0),
+				Reason:    "zero",
 			},
-			catalog:  ap,
+			catalog: ap,
 			wantErr: true,
 		},
 		{
-			name: "missing catalog subject rejected",
+			name: "second subject is accepted as requester",
+			spec: v1alpha1.AccessRequestSpec{
+				Requester: agentB,
+				Grant:     "secrets-reader",
+				Target:    "app",
+				Reason:    "debug",
+			},
+			catalog:  ap,
+			wantDur:  30 * time.Minute,
+			wantProv: "kubernetes",
+		},
+		{
+			name: "requester removed from subjects rejected",
+			spec: v1alpha1.AccessRequestSpec{
+				Requester: agentB,
+				Grant:     "secrets-reader",
+				Target:    "app",
+				Reason:    "removed subject",
+			},
+			catalog: acWithoutB,
+			wantErr: true,
+		},
+		{
+			name: "requester that was never a subject rejected",
+			spec: v1alpha1.AccessRequestSpec{
+				Requester: v1alpha1.ServiceAccountReference{Namespace: "other", Name: "agent-a"},
+				Grant:     "secrets-reader",
+				Target:    "app",
+				Reason:    "not a subject",
+			},
+			catalog: ap,
+			wantErr: true,
+		},
+		{
+			name: "missing requester rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Grant:  "secrets-reader",
 				Target: "app",
-				Reason: "missing subject",
+				Reason: "missing requester",
 			},
-			catalog:  apMissingSubject,
+			catalog: ap,
 			wantErr: true,
 		},
 		{
 			name: "nil access catalog rejected",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "secrets-reader",
-				Target: "app",
-				Reason: "nil",
+				Requester: agentA,
+				Grant:     "secrets-reader",
+				Target:    "app",
+				Reason:    "nil",
 			},
-			catalog:  nil,
+			catalog: nil,
 			wantErr: true,
 		},
 	}
@@ -243,15 +293,53 @@ func TestValidateRequest(t *testing.T) {
 			if got.Grant.Provider != tc.wantProv {
 				t.Errorf("Provider = %q, want %q", got.Grant.Provider, tc.wantProv)
 			}
-			if got.Subject != tc.catalog.Spec.Subject {
-				t.Errorf("Subject = %+v, want %+v", got.Subject, tc.catalog.Spec.Subject)
+			if got.Requester != tc.spec.Requester {
+				t.Errorf("Requester = %+v, want %+v", got.Requester, tc.spec.Requester)
 			}
 		})
 	}
 }
 
-func TestSubjectUsername(t *testing.T) {
-	if got := SubjectUsername("jita", "jita-requester"); got != "system:serviceaccount:jita:jita-requester" {
-		t.Fatalf("SubjectUsername = %q, want system:serviceaccount:jita:jita-requester", got)
+func TestServiceAccountUsername(t *testing.T) {
+	ref := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"}
+	if got := ServiceAccountUsername(ref); got != "system:serviceaccount:jita:jita-requester" {
+		t.Fatalf("ServiceAccountUsername = %q, want system:serviceaccount:jita:jita-requester", got)
+	}
+}
+
+func TestParseServiceAccountUsername(t *testing.T) {
+	tests := []struct {
+		username string
+		want     v1alpha1.ServiceAccountReference
+		wantOK   bool
+	}{
+		{"system:serviceaccount:jita:agent-a", v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent-a"}, true},
+		{"system:serviceaccount:jita:agent.a", v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent.a"}, true},
+		{"alice", v1alpha1.ServiceAccountReference{}, false},
+		{"system:serviceaccount:jita", v1alpha1.ServiceAccountReference{}, false},
+		{"system:serviceaccount::agent-a", v1alpha1.ServiceAccountReference{}, false},
+		{"system:serviceaccount:jita:", v1alpha1.ServiceAccountReference{}, false},
+		{"system:serviceaccount:jita:a:b", v1alpha1.ServiceAccountReference{}, false},
+	}
+	for _, tc := range tests {
+		got, ok := ParseServiceAccountUsername(tc.username)
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("ParseServiceAccountUsername(%q) = %+v, %v; want %+v, %v", tc.username, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
+func TestIsSubjectUsername(t *testing.T) {
+	ac := testAccessCatalog()
+	if !IsSubjectUsername(ac, "system:serviceaccount:jita:agent-b") {
+		t.Fatal("expected agent-b to be a subject")
+	}
+	for _, username := range []string{"alice", "system:serviceaccount:jita:agent-c", "system:serviceaccount:other:agent-a"} {
+		if IsSubjectUsername(ac, username) {
+			t.Fatalf("expected %q not to be a subject", username)
+		}
+	}
+	if IsSubjectUsername(nil, "system:serviceaccount:jita:agent-a") {
+		t.Fatal("expected nil catalog to have no subjects")
 	}
 }

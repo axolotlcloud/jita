@@ -41,11 +41,11 @@ spec:
           metadata:
             type: object
           spec:
-            description: AccessCatalogSpec defines the requester subject and grantable
-              capabilities.
+            description: AccessCatalogSpec defines who may request access and the
+              grants they may request.
             properties:
               grants:
-                description: Grants are the capabilities requesters can ask for.
+                description: Grants are the capabilities subjects can ask for.
                 items:
                   description: CatalogGrant defines a grantable capability backed
                     by a provider.
@@ -121,29 +121,40 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
-              subject:
-                description: Subject is the ServiceAccount that requests and receives
-                  granted access.
-                properties:
-                  name:
-                    description: Name is the ServiceAccount name.
-                    maxLength: 253
-                    minLength: 1
-                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
-                    type: string
-                  namespace:
-                    description: Namespace is the ServiceAccount's namespace.
-                    maxLength: 63
-                    minLength: 1
-                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                    type: string
-                required:
-                - name
+              subjects:
+                description: |-
+                  Subjects are the ServiceAccounts that may create AccessRequests. A grant
+                  is bound only to the subject that requested it.
+                items:
+                  description: ServiceAccountReference identifies a ServiceAccount
+                    by namespace and name.
+                  properties:
+                    name:
+                      description: Name is the ServiceAccount's name.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                      type: string
+                    namespace:
+                      description: Namespace is the ServiceAccount's namespace.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                  required:
+                  - name
+                  - namespace
+                  type: object
+                maxItems: 64
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
                 - namespace
-                type: object
+                - name
+                x-kubernetes-list-type: map
             required:
             - grants
-            - subject
+            - subjects
             type: object
         required:
         - spec

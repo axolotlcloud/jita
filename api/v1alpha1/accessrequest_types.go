@@ -7,9 +7,15 @@ import (
 // AccessRequestSpec is what the requester asks for. Apart from released, every
 // field is immutable once the request exists.
 //
+// +kubebuilder:validation:XValidation:rule="self.requester == oldSelf.requester",message="requester is immutable"
 // +kubebuilder:validation:XValidation:rule="self.grant == oldSelf.grant && self.reason == oldSelf.reason && has(self.target) == has(oldSelf.target) && (!has(self.target) || self.target == oldSelf.target) && has(self.duration) == has(oldSelf.duration) && (!has(self.duration) || self.duration == oldSelf.duration)",message="grant, target, duration, and reason are immutable"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.released) || !oldSelf.released || (has(self.released) && self.released)",message="released can't be set back to false"
 type AccessRequestSpec struct {
+	// Requester is the ServiceAccount that creates the request and receives the
+	// grant. It must be the identity creating the request and one of the
+	// AccessCatalog's subjects.
+	Requester ServiceAccountReference `json:"requester"`
+
 	// Grant is the name of a grant in the AccessCatalog.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=40
@@ -98,6 +104,7 @@ type AccessRequestStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,shortName=ar
+// +kubebuilder:printcolumn:name="Requester",type=string,JSONPath=`.spec.requester.name`
 // +kubebuilder:printcolumn:name="Grant",type=string,JSONPath=`.spec.grant`
 // +kubebuilder:printcolumn:name="Target",type=string,JSONPath=`.spec.target`
 // +kubebuilder:printcolumn:name="Duration",type=string,JSONPath=`.spec.duration`

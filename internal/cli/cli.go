@@ -152,6 +152,20 @@ func (a *App) whoami(ctx context.Context, cfg *rest.Config) (string, error) {
 	return username, nil
 }
 
+// requester returns the ServiceAccount the CLI is authenticated as, which the
+// admission policy requires in spec.requester.
+func (a *App) requester(ctx context.Context, cfg *rest.Config) (v1alpha1.ServiceAccountReference, error) {
+	username, err := a.whoami(ctx, cfg)
+	if err != nil {
+		return v1alpha1.ServiceAccountReference{}, err
+	}
+	ref, ok := catalog.ParseServiceAccountUsername(username)
+	if !ok {
+		return v1alpha1.ServiceAccountReference{}, fmt.Errorf("requests must be created by a ServiceAccount, but you are authenticated as %q", username)
+	}
+	return ref, nil
+}
+
 type requestParams struct {
 	Grant    string
 	Target   string
@@ -191,7 +205,11 @@ func parseRequestArgs(args []string) (requestParams, error) {
 	return p, nil
 }
 
-func (a *App) createRequest(ctx context.Context, c client.Client, p requestParams) (*v1alpha1.AccessRequest, error) {
+func (a *App) createRequest(ctx context.Context, c client.Client, cfg *rest.Config, p requestParams) (*v1alpha1.AccessRequest, error) {
+	requester, err := a.requester(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
 	dur := metav1.Duration{Duration: p.Duration}
 	ar := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{
@@ -199,10 +217,11 @@ func (a *App) createRequest(ctx context.Context, c client.Client, p requestParam
 			Namespace:    a.namespace(),
 		},
 		Spec: v1alpha1.AccessRequestSpec{
-			Grant:    p.Grant,
-			Target:   p.Target,
-			Duration: &dur,
-			Reason:   p.Reason,
+			Requester: requester,
+			Grant:     p.Grant,
+			Target:    p.Target,
+			Duration:  &dur,
+			Reason:    p.Reason,
 		},
 	}
 	if err := c.Create(ctx, ar); err != nil {
@@ -318,11 +337,11 @@ func (a *App) newRequestCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, _, err := a.kubeClient()
+			c, cfg, err := a.kubeClient()
 			if err != nil {
 				return err
 			}
-			ar, err := a.createRequest(cmd.Context(), c, params)
+			ar, err := a.createRequest(cmd.Context(), c, cfg, params)
 			if err != nil {
 				return err
 			}
@@ -380,11 +399,11 @@ func (a *App) newRunCmd() *cobra.Command {
 			}
 			command := args[dash:]
 
-			c, _, err := a.kubeClient()
+			c, cfg, err := a.kubeClient()
 			if err != nil {
 				return err
 			}
-			ar, err := a.createRequest(cmd.Context(), c, params)
+			ar, err := a.createRequest(cmd.Context(), c, cfg, params)
 			if err != nil {
 				return err
 			}
@@ -457,7 +476,7 @@ func (a *App) newLsCmd() *cobra.Command {
 
 			now := a.now()
 			tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "NAME\tGRANT\tTARGET\tDURATION\tPHASE\tAPPROVED BY\tEXPIRES\tAGE")
+			_, _ = fmt.Fprintln(tw, "NAME\tREQUESTER\tGRANT\tTARGET\tDURATION\tPHASE\tAPPROVED BY\tEXPIRES\tAGE")
 			for i := range list.Items {
 				ar := &list.Items[i]
 				target := ar.Spec.Target
@@ -486,8 +505,9 @@ func (a *App) newLsCmd() *cobra.Command {
 					}
 				}
 				age := formatShortDuration(now.Sub(ar.CreationTimestamp.Time))
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					ar.Name, ar.Spec.Grant, target, dur, phase, approvedBy, expires, age)
+				requester := ar.Spec.Requester.Namespace + "/" + ar.Spec.Requester.Name
+				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+					ar.Name, requester, ar.Spec.Grant, target, dur, phase, approvedBy, expires, age)
 			}
 			return tw.Flush()
 		},

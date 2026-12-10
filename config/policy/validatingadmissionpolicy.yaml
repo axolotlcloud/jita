@@ -20,10 +20,29 @@ spec:
           - accessrequests
           - accessrequests/status
   variables:
-    - name: isRequester
-      expression: "request.userInfo.username == 'system:serviceaccount:' + params.spec.subject['namespace'] + ':' + params.spec.subject.name"
     - name: isStatus
       expression: "has(request.subResource) && request.subResource == 'status'"
+    - name: isSubject
+      expression: >-
+        params.spec.subjects.exists(s,
+          request.userInfo.username == 'system:serviceaccount:' + s['namespace'] + ':' + s.name)
+    # On UPDATE the requester comes from the stored object, so it can't be
+    # changed to pass these checks.
+    - name: storedSpec
+      expression: "request.operation == 'UPDATE' ? oldObject.spec : object.spec"
+    - name: isRequester
+      expression: >-
+        has(variables.storedSpec.requester) &&
+        request.userInfo.username == 'system:serviceaccount:' + variables.storedSpec.requester['namespace'] + ':' + variables.storedSpec.requester.name
+    - name: requesterIsSubject
+      expression: >-
+        has(object.spec.requester) &&
+        params.spec.subjects.exists(s,
+          s['namespace'] == object.spec.requester['namespace'] && s.name == object.spec.requester.name)
+    - name: isCreate
+      expression: "request.operation == 'CREATE' && !variables.isStatus"
+    - name: isSpecUpdate
+      expression: "request.operation == 'UPDATE' && !variables.isStatus"
     - name: isTransitionToApproved
       expression: >-
         variables.isStatus &&
@@ -31,8 +50,8 @@ spec:
         has(object.status.phase) &&
         object.status.phase == 'Approved' &&
         (!has(oldObject.status) || !has(oldObject.status.phase) || oldObject.status.phase != 'Approved')
-    - name: checkPolicy
-      expression: "(request.operation == 'CREATE' && !variables.isStatus) || variables.isTransitionToApproved"
+    - name: checkCatalog
+      expression: "variables.isCreate || variables.isTransitionToApproved"
     - name: matchingGrants
       expression: "params.spec.grants.filter(g, g.name == object.spec.grant)"
     - name: reqTarget
@@ -43,22 +62,26 @@ spec:
         ? variables.matchingGrants[0].target.mode
         : 'None'
   validations:
-    - expression: "!variables.checkPolicy || variables.matchingGrants.size() == 1"
+    - expression: "!variables.isCreate || variables.isRequester"
+      message: "spec.requester must be the ServiceAccount creating the request"
+    - expression: "!variables.checkCatalog || variables.requesterIsSubject"
+      message: "spec.requester must be one of the default AccessCatalog's subjects"
+    - expression: "!variables.checkCatalog || variables.matchingGrants.size() == 1"
       message: "spec.grant must be defined in the default AccessCatalog"
     - expression: >-
-        !variables.checkPolicy ||
+        !variables.checkCatalog ||
         variables.matchingGrants.size() != 1 ||
         !has(object.spec.duration) ||
         duration(object.spec.duration) <= duration(variables.matchingGrants[0].maxDuration)
       message: "spec.duration exceeds the grant's maxDuration in the default AccessCatalog"
     - expression: >-
-        !variables.checkPolicy ||
+        !variables.checkCatalog ||
         variables.matchingGrants.size() != 1 ||
         (variables.targetMode == 'Required' ? variables.reqTarget != '' :
          variables.targetMode == 'None' ? variables.reqTarget == '' : true)
       message: "spec.target does not satisfy the grant's target.mode"
     - expression: >-
-        !variables.checkPolicy ||
+        !variables.checkCatalog ||
         variables.matchingGrants.size() != 1 ||
         variables.reqTarget == '' ||
         !has(variables.matchingGrants[0].target) ||
@@ -66,7 +89,7 @@ spec:
         !(variables.reqTarget in variables.matchingGrants[0].target.forbidden)
       message: "spec.target is forbidden by the default AccessCatalog"
     - expression: >-
-        !variables.checkPolicy ||
+        !variables.checkCatalog ||
         variables.matchingGrants.size() != 1 ||
         variables.reqTarget == '' ||
         !has(variables.matchingGrants[0].target) ||
@@ -74,12 +97,15 @@ spec:
         variables.matchingGrants[0].target.allowed.size() == 0 ||
         (variables.reqTarget in variables.matchingGrants[0].target.allowed)
       message: "spec.target is not in the grant's allowed list"
-    - expression: "!(variables.isRequester && variables.isStatus)"
-      message: "the requester service account cannot write AccessRequest status"
+    - expression: "!(variables.isStatus && (variables.isSubject || variables.isRequester))"
+      message: "subjects and requesters cannot write AccessRequest status"
+    - expression: "!(variables.isSpecUpdate && variables.isSubject) || variables.isRequester"
+      message: "a subject may only update its own AccessRequests"
     - expression: >-
-        !(variables.isRequester && !variables.isStatus && request.operation == 'UPDATE') || (
+        !(variables.isSpecUpdate && variables.isRequester) || (
           (!has(oldObject.spec.released) || !oldObject.spec.released) &&
           has(object.spec.released) && object.spec.released &&
+          object.spec.requester == oldObject.spec.requester &&
           object.spec.grant == oldObject.spec.grant &&
           object.spec.reason == oldObject.spec.reason &&
           variables.reqTarget == (has(oldObject.spec.target) ? oldObject.spec.target : '') &&
@@ -89,7 +115,7 @@ spec:
           (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
           (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
         )
-      message: "the requester service account may only update an AccessRequest to set spec.released from false to true"
+      message: "the requester may only update an AccessRequest to set spec.released from false to true"
     - expression: >-
         !variables.isTransitionToApproved ||
         (has(object.status.approvedBy) && object.status.approvedBy == request.userInfo.username)

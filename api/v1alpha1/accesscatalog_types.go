@@ -69,27 +69,33 @@ type CatalogGrant struct {
 	Config *apiextensionsv1.JSON `json:"config,omitempty"`
 }
 
-// CatalogSubject identifies the ServiceAccount that requests and receives granted access.
-type CatalogSubject struct {
-	// Name is the ServiceAccount name.
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
-	Name string `json:"name"`
-
+// ServiceAccountReference identifies a ServiceAccount by namespace and name.
+type ServiceAccountReference struct {
 	// Namespace is the ServiceAccount's namespace.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Namespace string `json:"namespace"`
+
+	// Name is the ServiceAccount's name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+	Name string `json:"name"`
 }
 
-// AccessCatalogSpec defines the requester subject and grantable capabilities.
+// AccessCatalogSpec defines who may request access and the grants they may request.
 type AccessCatalogSpec struct {
-	// Subject is the ServiceAccount that requests and receives granted access.
-	Subject CatalogSubject `json:"subject"`
+	// Subjects are the ServiceAccounts that may create AccessRequests. A grant
+	// is bound only to the subject that requested it.
+	// +listType=map
+	// +listMapKey=namespace
+	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	Subjects []ServiceAccountReference `json:"subjects"`
 
-	// Grants are the capabilities requesters can ask for.
+	// Grants are the capabilities subjects can ask for.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=32

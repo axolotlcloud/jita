@@ -252,12 +252,12 @@ func bindingRoleRef(clusterRole string) rbacv1.RoleRef {
 	}
 }
 
-func bindingSubjects(subject v1alpha1.CatalogSubject) []rbacv1.Subject {
+func bindingSubjects(requester v1alpha1.ServiceAccountReference) []rbacv1.Subject {
 	return []rbacv1.Subject{
 		{
 			Kind:      rbacv1.ServiceAccountKind,
-			Name:      subject.Name,
-			Namespace: subject.Namespace,
+			Name:      requester.Name,
+			Namespace: requester.Namespace,
 		},
 	}
 }
@@ -275,7 +275,7 @@ func matchesExistingBinding(
 	if roleRef != bindingRoleRef(clusterRole) {
 		return false
 	}
-	expected := bindingSubjects(gctx.Subject)
+	expected := bindingSubjects(gctx.Requester)
 	if len(subjects) != len(expected) {
 		return false
 	}
@@ -301,7 +301,7 @@ func (p *Provider) ensureRoleBinding(ctx context.Context, gctx provider.GrantCon
 	rb := &rbacv1.RoleBinding{
 		ObjectMeta: bindingMetadata(gctx),
 		RoleRef:    bindingRoleRef(clusterRole),
-		Subjects:   bindingSubjects(gctx.Subject),
+		Subjects:   bindingSubjects(gctx.Requester),
 	}
 	rb.Namespace = ns
 	if err := p.Client.Create(ctx, rb); err != nil {
@@ -340,7 +340,7 @@ func (p *Provider) ensureClusterRoleBinding(ctx context.Context, gctx provider.G
 	crb := &rbacv1.ClusterRoleBinding{
 		ObjectMeta: bindingMetadata(gctx),
 		RoleRef:    bindingRoleRef(clusterRole),
-		Subjects:   bindingSubjects(gctx.Subject),
+		Subjects:   bindingSubjects(gctx.Requester),
 	}
 	if err := p.Client.Create(ctx, crb); err != nil {
 		if apierrors.IsAlreadyExists(err) {

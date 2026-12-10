@@ -299,11 +299,20 @@ func TestCLIIntegration(t *testing.T) {
 			t.Fatalf("unexpected request stdout: %q", res.stdout)
 		}
 
+		var created v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &created); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		wantRequester := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"}
+		if created.Spec.Requester != wantRequester {
+			t.Fatalf("spec.requester = %+v, want %+v", created.Spec.Requester, wantRequester)
+		}
+
 		lsOut, _, err := runCLI(t, ctx, requesterCfg, "ls")
 		if err != nil {
 			t.Fatalf("jita ls failed: %v", err)
 		}
-		if !strings.Contains(lsOut, reqName) || !strings.Contains(lsOut, "Granted") || !strings.Contains(lsOut, "alice") {
+		if !strings.Contains(lsOut, reqName) || !strings.Contains(lsOut, "jita/jita-requester") || !strings.Contains(lsOut, "Granted") || !strings.Contains(lsOut, "alice") {
 			t.Fatalf("unexpected ls output:\n%s", lsOut)
 		}
 
@@ -321,6 +330,13 @@ func TestCLIIntegration(t *testing.T) {
 		}
 		if !strings.Contains(relOut2, "already released") {
 			t.Fatalf("unexpected second release output: %q", relOut2)
+		}
+	})
+
+	t.Run("request refuses identities that aren't ServiceAccounts", func(t *testing.T) {
+		_, _, err := runCLI(t, ctx, approverCfg, "request", "secrets-reader", "app", "30m", "not a service account")
+		if err == nil || !strings.Contains(err.Error(), "must be created by a ServiceAccount") {
+			t.Fatalf("expected a non-ServiceAccount request to fail, got %v", err)
 		}
 	})
 

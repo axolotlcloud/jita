@@ -3,9 +3,9 @@ kind: AccessCatalog
 metadata:
   name: default
 spec:
-  subject:
-    name: jita-requester
-    namespace: jita
+  subjects:
+    - namespace: jita
+      name: jita-requester
   grants:
     - name: secrets-reader
       provider: kubernetes
