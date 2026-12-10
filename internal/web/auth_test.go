@@ -218,6 +218,9 @@ func TestOIDCExchange(t *testing.T) {
 		"preferred_username name":  {map[string]any{"preferred_username": "erin"}, func(c *idClaims) bool { return c.Name == "erin" }},
 		"several audiences, azp":   {map[string]any{"aud": []string{"jita", "other"}, "azp": "jita"}, func(c *idClaims) bool { return true }},
 		"non-string group skipped": {map[string]any{"groups": []any{"a", 7}}, func(c *idClaims) bool { return len(c.Groups) == 1 }},
+		"groups overage":           {map[string]any{"_claim_names": map[string]any{"groups": "src1"}, "_claim_sources": map[string]any{"src1": map[string]any{"endpoint": "https://graph.example.com/groups"}}}, func(c *idClaims) bool { return c.GroupsOverage && len(c.Groups) == 0 }},
+		"hasgroups":                {map[string]any{"hasgroups": true}, func(c *idClaims) bool { return c.GroupsOverage }},
+		"no overage":               {nil, func(c *idClaims) bool { return !c.GroupsOverage }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, err := idp.signIn(t, a, tc.claims)

@@ -26,6 +26,7 @@ type session struct {
 	Email         string   `json:"email,omitempty"`
 	EmailVerified bool     `json:"ev,omitempty"`
 	Groups        []string `json:"groups,omitempty"`
+	GroupsOverage bool     `json:"go,omitempty"`
 	// AuthTime is when the identity provider last authenticated the user,
 	// in Unix seconds, or 0 when it didn't say.
 	AuthTime int64 `json:"at,omitempty"`

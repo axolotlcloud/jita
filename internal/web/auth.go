@@ -27,6 +27,9 @@ type idClaims struct {
 	Email         string
 	EmailVerified bool
 	Groups        []string
+	// GroupsOverage is set when the provider left groups out of the token
+	// because the user has too many (Microsoft Entra ID does this).
+	GroupsOverage bool
 	AuthTime      int64
 	Nonce         string
 }
@@ -198,6 +201,10 @@ func (a *oidcAuthenticator) Exchange(ctx context.Context, code, verifier string)
 		out.Name = stringClaim(claims["preferred_username"])
 	}
 	out.Groups = stringsClaim(claims[a.cfg.Claims.Groups])
+	if names, ok := claims["_claim_names"].(map[string]any); ok {
+		_, out.GroupsOverage = names[a.cfg.Claims.Groups]
+	}
+	out.GroupsOverage = out.GroupsOverage || boolClaim(claims["hasgroups"])
 	return out, nil
 }
 
@@ -373,6 +380,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		Email:         notify.Clean(claims.Email, 320),
 		EmailVerified: claims.EmailVerified,
 		AuthTime:      claims.AuthTime,
+		GroupsOverage: claims.GroupsOverage,
 		ID:            randomToken(),
 		CreatedAt:     now.Unix(),
 		ExpiresAt:     now.Add(s.cfg.Session.MaxAge.Duration).Unix(),

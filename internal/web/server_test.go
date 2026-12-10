@@ -324,6 +324,12 @@ func TestNonApproverForbidden(t *testing.T) {
 		t.Errorf("GET /events as a non-approver = %d, want 403", rr.Code)
 	}
 
+	overage := e.session("sub-mallory", time.Minute)
+	overage.GroupsOverage = true
+	if body := e.get("/", overage).Body.String(); !strings.Contains(body, "left your groups out") {
+		t.Error("the not-an-approver page doesn't explain a groups overage")
+	}
+
 	// Group membership makes an approver.
 	grouped := e.session("sub-frank", time.Minute)
 	grouped.Groups = []string{"approvers"}
