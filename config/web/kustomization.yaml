@@ -13,3 +13,6 @@ configMapGenerator:
     namespace: jita-system
     files:
       - config.yaml
+images:
+  - name: ghcr.io/axolotlcloud/jita
+    newTag: 0.1.0 # x-release-please-version

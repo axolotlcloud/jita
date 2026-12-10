@@ -19,7 +19,8 @@
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
         { "type": "generic", "path": "flake.nix" },
-        { "type": "generic", "path": "config/controller/kustomization.yaml" }
+        { "type": "generic", "path": "config/controller/kustomization.yaml" },
+        { "type": "generic", "path": "config/web/kustomization.yaml" }
       ]
     }
   }
