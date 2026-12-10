@@ -46,8 +46,10 @@ type Config struct {
 type OIDCConfig struct {
 	// Issuer is the OpenID Connect issuer URL.
 	Issuer string `json:"issuer"`
-	// ClientID is the OAuth client ID.
-	ClientID string `json:"clientID"`
+	// ClientID is the OAuth client ID. Set this or ClientIDFile.
+	ClientID string `json:"clientID,omitempty"`
+	// ClientIDFile holds the OAuth client ID, so it can come from a Secret.
+	ClientIDFile string `json:"clientIDFile,omitempty"`
 	// ClientSecretFile holds the OAuth client secret. Optional for public
 	// clients, which rely on PKCE alone.
 	ClientSecretFile string `json:"clientSecretFile,omitempty"`
@@ -111,6 +113,16 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.UnmarshalStrict(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	if cfg.OIDC.ClientIDFile != "" {
+		if cfg.OIDC.ClientID != "" {
+			return nil, errors.New("set only one of oidc.clientID and oidc.clientIDFile")
+		}
+		id, err := readSecretFile(cfg.OIDC.ClientIDFile)
+		if err != nil {
+			return nil, err
+		}
+		cfg.OIDC.ClientID = string(id)
+	}
 	if err := cfg.setDefaultsAndValidate(); err != nil {
 		return nil, err
 	}
@@ -136,7 +148,7 @@ func (c *Config) setDefaultsAndValidate() error {
 		errs = append(errs, errors.New("oidc.issuer is required"))
 	}
 	if c.OIDC.ClientID == "" {
-		errs = append(errs, errors.New("oidc.clientID is required"))
+		errs = append(errs, errors.New("oidc.clientID or oidc.clientIDFile is required"))
 	}
 	if len(c.OIDC.Scopes) == 0 {
 		c.OIDC.Scopes = []string{"openid", "profile", "email"}

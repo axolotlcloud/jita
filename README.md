@@ -188,7 +188,7 @@ Pages update live over server-sent events. Cluster-scoped grants and grants mark
      --from-file=discord-webhook-url=./discord-webhook-url
    ```
 
-3. Fill in `config/web/config.yaml` in your overlay: `baseURL`, `oidc.issuer`, `oidc.clientID`, and the claim names if your provider differs.
+3. Fill in `config/web/config.yaml` in your overlay: `baseURL`, `oidc.issuer`, `oidc.clientID` (or `oidc.clientIDFile` to read it from the `Secret`), and the claim names if your provider differs.
 4. Add OIDC approvers to the `default` `AccessCatalog`.
 5. Expose the `jita-web` `Service`'s `http` port with your own ingress or gateway, with TLS, at the host in `baseURL`. Don't expose the `metrics` port. Serve jita-web at the root of its own host: its cookies use the `__Host-` prefix.
 
@@ -200,7 +200,8 @@ The `ValidatingAdmissionPolicy` identifies the interface by its `webServiceAccou
 | --- | --- | --- |
 | `baseURL` | required | External URL, used for redirects, the `Origin` check, and links in notifications. |
 | `namespace` | `jita` | Namespace of the `AccessRequest`s. |
-| `oidc.issuer`, `oidc.clientID` | required | The OIDC provider and client. |
+| `oidc.issuer` | required | The OIDC provider. |
+| `oidc.clientID` or `oidc.clientIDFile` | required | The OAuth client ID, inline or from a file such as a mounted `Secret` key. |
 | `oidc.clientSecretFile` | none | File with the client secret. Omit it for a public client, which relies on PKCE. |
 | `oidc.scopes` | `openid`, `profile`, `email` | Scopes to request; `openid` is always added. |
 | `oidc.claims.email`, `.groups`, `.name` | `email`, `groups`, `name` | ID token claims to read. |
