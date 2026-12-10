@@ -234,6 +234,31 @@ sha256sum --check --ignore-missing checksums.txt
 install -m 0755 jita-linux-amd64 ~/.local/bin/jita
 ```
 
+### Verifying releases
+
+Release artifacts are built and attested by [`.github/workflows/build.yaml`](.github/workflows/build.yaml) using [GitHub Artifact Attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations). Each release publishes SLSA build provenance for the multi-arch container image, CLI binaries, and `checksums.txt`, plus an SPDX SBOM attestation for the container image.
+
+Verify the container image (pinned by the digest in the release notes) and its SBOM with the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify oci://ghcr.io/axolotlcloud/jita@sha256:<digest> \
+  --repo axolotlcloud/jita \
+  --signer-workflow axolotlcloud/jita/.github/workflows/build.yaml
+
+gh attestation verify oci://ghcr.io/axolotlcloud/jita@sha256:<digest> \
+  --repo axolotlcloud/jita \
+  --signer-workflow axolotlcloud/jita/.github/workflows/build.yaml \
+  --predicate-type https://spdx.dev/Document/v2.3
+```
+
+Verify a downloaded CLI binary or `checksums.txt`:
+
+```sh
+gh attestation verify jita-linux-amd64 \
+  --repo axolotlcloud/jita \
+  --signer-workflow axolotlcloud/jita/.github/workflows/build.yaml
+```
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
