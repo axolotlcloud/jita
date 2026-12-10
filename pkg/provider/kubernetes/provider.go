@@ -375,6 +375,9 @@ func (p *Provider) ensureRoleBinding(ctx context.Context, gctx provider.GrantCon
 		if apierrors.IsNotFound(err) {
 			return fmt.Errorf("%w: namespace %q does not exist", provider.ErrPermanent, ns)
 		}
+		if apierrors.IsForbidden(err) {
+			return forbiddenBind(clusterRole, err)
+		}
 		if apierrors.IsAlreadyExists(err) {
 			if getErr := p.reader().Get(ctx, key, &existing); getErr != nil {
 				return getErr
@@ -410,6 +413,9 @@ func (p *Provider) ensureClusterRoleBinding(ctx context.Context, gctx provider.G
 		Subjects:   bindingSubjects(gctx.Requester),
 	}
 	if err := p.Client.Create(ctx, crb); err != nil {
+		if apierrors.IsForbidden(err) {
+			return forbiddenBind(clusterRole, err)
+		}
 		if apierrors.IsAlreadyExists(err) {
 			if getErr := p.reader().Get(ctx, key, &existing); getErr != nil {
 				return getErr
@@ -422,6 +428,13 @@ func (p *Provider) ensureClusterRoleBinding(ctx context.Context, gctx provider.G
 		return err
 	}
 	return nil
+}
+
+// forbiddenBind reports a bind the controller's RBAC doesn't allow. Retrying
+// won't help, so the request is denied.
+func forbiddenBind(clusterRole string, err error) error {
+	return fmt.Errorf("%w: the controller may not bind ClusterRole %q; add it to the bind resourceNames of the jita-controller ClusterRole: %w",
+		provider.ErrPermanent, clusterRole, err)
 }
 
 func (p *Provider) cleanupBindings(ctx context.Context, listReader client.Reader, selector labels.Selector, keep types.UID) error {

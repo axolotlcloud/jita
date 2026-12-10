@@ -2,13 +2,22 @@ package kubernetes
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"testing"
 
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
 func rawJSON(s string) *apiextensionsv1.JSON {
@@ -232,5 +241,34 @@ func TestBindingName(t *testing.T) {
 	}
 	if !dnsLabel.MatchString(longName) {
 		t.Errorf("BindingName %q is not a valid DNS label", longName)
+	}
+}
+
+func TestGrantTreatsAForbiddenBindAsPermanent(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := rbacv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add rbac to scheme: %v", err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return apierrors.NewForbidden(rbacv1.Resource("rolebindings"), "x", errors.New("not allowed to bind"))
+		},
+	}).Build()
+	p := &Provider{Client: c, APIReader: c}
+	gctx := provider.GrantContext{
+		Request: &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "r", Namespace: "jita", UID: "uid"},
+			Spec:       v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"},
+		},
+		Grant: v1alpha1.CatalogGrant{
+			Name:   "pod-exec",
+			Scope:  v1alpha1.GrantScopeNamespace,
+			Config: rawJSON(`{"clusterRole":"unlisted"}`),
+		},
+		Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"},
+		GrantRef:  "jita-pod-exec-12345678",
+	}
+	if err := p.Grant(context.Background(), gctx); !errors.Is(err, provider.ErrPermanent) {
+		t.Fatalf("expected a permanent error, got %v", err)
 	}
 }

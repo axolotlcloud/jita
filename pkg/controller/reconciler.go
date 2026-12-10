@@ -532,7 +532,8 @@ func (r *AccessRequestReconciler) revokeCatalogChanged(ctx context.Context, ar *
 
 func (r *AccessRequestReconciler) grantContext(ar *v1alpha1.AccessRequest, validated *catalog.ValidatedRequest) provider.GrantContext {
 	return provider.GrantContext{
-		Request:   ar,
+		// A copy, so a provider can't change the status the controller writes.
+		Request:   ar.DeepCopy(),
 		Grant:     validated.Grant,
 		Requester: validated.Requester,
 		GrantRef:  ar.Status.GrantRef,
