@@ -2227,3 +2227,55 @@ func TestRBACManifests(t *testing.T) {
 		}
 	}
 }
+
+func TestWebRBACManifest(t *testing.T) {
+	cfg, adminClient, scheme := startTestEnv(t)
+	ctx := context.Background()
+
+	var accessCatalog v1alpha1.AccessCatalog
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	var role rbacv1.Role
+	var roleBinding rbacv1.RoleBinding
+	var clusterRole rbacv1.ClusterRole
+	var clusterRoleBinding rbacv1.ClusterRoleBinding
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "web", "rbac.yaml"), &role, &roleBinding, &clusterRole, &clusterRoleBinding)
+
+	ar := podExecRequest("web-rbac-", testRequester)
+	if err := adminClient.Create(ctx, ar); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	web := impersonatedClient(t, cfg, scheme, webUsername, "system:serviceaccounts", "system:serviceaccounts:jita-system")
+
+	var list v1alpha1.AccessRequestList
+	if err := web.List(ctx, &list, client.InNamespace("jita")); err != nil {
+		t.Fatalf("web should list AccessRequests: %v", err)
+	}
+	var ac v1alpha1.AccessCatalog
+	if err := web.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
+		t.Fatalf("web should read the AccessCatalog: %v", err)
+	}
+	var cur v1alpha1.AccessRequest
+	if err := web.Get(ctx, client.ObjectKeyFromObject(ar), &cur); err != nil {
+		t.Fatalf("web should get an AccessRequest: %v", err)
+	}
+	cur.Status.Phase = v1alpha1.PhasePending
+	if err := web.Status().Update(ctx, &cur); err != nil {
+		t.Fatalf("web should update status (no admission policy here): %v", err)
+	}
+
+	forbidden := map[string]error{
+		"update spec":           web.Update(ctx, cur.DeepCopy()),
+		"delete request":        web.Delete(ctx, cur.DeepCopy()),
+		"create request":        web.Create(ctx, podExecRequest("web-create-", testRequester)),
+		"list requests in app":  web.List(ctx, &v1alpha1.AccessRequestList{}, client.InNamespace("app")),
+		"update catalog":        web.Update(ctx, ac.DeepCopy()),
+		"list secrets":          web.List(ctx, &corev1.SecretList{}, client.InNamespace("jita-system")),
+		"create role binding":   web.Create(ctx, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "app"}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"}}),
+		"list cluster bindings": web.List(ctx, &rbacv1.ClusterRoleBindingList{}),
+	}
+	for name, err := range forbidden {
+		if !apierrors.IsForbidden(err) {
+			t.Errorf("%s: expected Forbidden, got %v", name, err)
+		}
+	}
+}
