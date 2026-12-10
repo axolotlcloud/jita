@@ -45,6 +45,17 @@ var (
 	agentB        = v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent-b"}
 )
 
+const testIssuer = "https://login.example.com"
+
+// testApprovers are the approvers the tests approve as.
+func testApprovers() []v1alpha1.Approver {
+	return []v1alpha1.Approver{
+		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "alice"}},
+		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Subject: "sub-erin"}},
+		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Group: "approvers"}},
+	}
+}
+
 const (
 	agentAUsername = "system:serviceaccount:jita:agent-a"
 	agentBUsername = "system:serviceaccount:jita:agent-b"
@@ -262,6 +273,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 
 	var accessCatalog v1alpha1.AccessCatalog
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 
 	// Add extra grants exercising Optional mode, omitted target (None), and allowed lists.
 	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants,
@@ -633,6 +645,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 
 	var accessCatalog v1alpha1.AccessCatalog
 	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 
 	// Add a kubernetes grant with no forbidden list to verify provider-level hardcoded defense-in-depth,
 	// plus a grant with bad config to verify provider config validation.
@@ -1123,6 +1136,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			name       string
 			spec       v1alpha1.AccessRequestSpec
 			approvedBy string
+			approver   *v1alpha1.ApproverDetails
+			reason     string
 		}{
 			{
 				name: "hardcoded forbidden jita even without a catalog forbidden list",
@@ -1213,6 +1228,56 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				approvedBy: agentBUsername,
 			},
 			{
+				name: "approval by a user who isn't an approver",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "approved by a stranger",
+				},
+				approvedBy: "mallory",
+				reason:     ReasonApproverNotListed,
+			},
+			{
+				name: "web approval by an unlisted OIDC subject",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "approved by a stranger",
+				},
+				approvedBy: "oidc:" + testIssuer + "#sub-mallory",
+				reason:     ReasonApproverNotListed,
+			},
+			{
+				name: "web approval claiming a group that isn't an approver",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "approved by a stranger",
+				},
+				approvedBy: "oidc:" + testIssuer + "#sub-mallory",
+				approver:   &v1alpha1.ApproverDetails{Name: "Mallory", Group: "developers"},
+				reason:     ReasonApproverNotListed,
+			},
+			{
+				name: "web approval for an approver group from another issuer",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "approved by a stranger",
+				},
+				approvedBy: "oidc:https://evil.example.com#sub-erin",
+				approver:   &v1alpha1.ApproverDetails{Group: "approvers"},
+				reason:     ReasonApproverNotListed,
+			},
+			{
 				name: "nonexistent target namespace",
 				spec: v1alpha1.AccessRequestSpec{
 					Requester: testRequester,
@@ -1247,14 +1312,21 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				}
 				cur.Status.Phase = v1alpha1.PhaseApproved
 				cur.Status.ApprovedBy = tc.approvedBy
+				cur.Status.Approver = tc.approver
 				if err := c.Status().Update(ctx, &cur); err != nil {
 					t.Fatalf("update status: %v", err)
 				}
 
+				var latest v1alpha1.AccessRequest
 				waitUntil(t, 10*time.Second, "phase Denied", func() bool {
-					var latest v1alpha1.AccessRequest
 					return c.Get(ctx, key, &latest) == nil && latest.Status.Phase == v1alpha1.PhaseDenied
 				})
+				if tc.reason != "" {
+					cond := meta.FindStatusCondition(latest.Status.Conditions, v1alpha1.ConditionGranted)
+					if cond == nil || cond.Reason != tc.reason {
+						t.Fatalf("condition = %+v, want reason %s", cond, tc.reason)
+					}
+				}
 
 				var rbs rbacv1.RoleBindingList
 				if err := c.List(ctx, &rbs, client.MatchingLabels{k8sprovider.LabelRequest: ar.Name}); err != nil {
@@ -1262,6 +1334,42 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				}
 				if len(rbs.Items) != 0 {
 					t.Fatalf("expected no RoleBindings, found %d", len(rbs.Items))
+				}
+			})
+		}
+	})
+
+	t.Run("grants web approvals by a listed OIDC subject or group", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			approvedBy string
+			approver   *v1alpha1.ApproverDetails
+		}{
+			{name: "subject", approvedBy: "oidc:" + testIssuer + "#sub-erin", approver: &v1alpha1.ApproverDetails{Name: "Erin"}},
+			{name: "group", approvedBy: "oidc:" + testIssuer + "#sub-frank", approver: &v1alpha1.ApproverDetails{Name: "Frank", Group: "approvers"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ar := podExecRequest("oidc-ok-", testRequester)
+				if err := c.Create(ctx, ar); err != nil {
+					t.Fatalf("create request: %v", err)
+				}
+				key := client.ObjectKeyFromObject(ar)
+				var cur v1alpha1.AccessRequest
+				waitUntil(t, 10*time.Second, "phase Pending", func() bool {
+					return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
+				})
+				cur.Status.Phase = v1alpha1.PhaseApproved
+				cur.Status.ApprovedBy = tc.approvedBy
+				cur.Status.Approver = tc.approver
+				if err := c.Status().Update(ctx, &cur); err != nil {
+					t.Fatalf("approve request: %v", err)
+				}
+				waitUntil(t, 10*time.Second, "phase Granted", func() bool {
+					return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhaseGranted
+				})
+				relPatch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
+				if err := c.Patch(ctx, &cur, relPatch); err != nil {
+					t.Fatalf("release request: %v", err)
 				}
 			})
 		}
@@ -1432,6 +1540,7 @@ func TestMultiProviderIsolation(t *testing.T) {
 
 	var accessCatalog v1alpha1.AccessCatalog
 	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants, v1alpha1.CatalogGrant{
 		Name:            "mock-deploy",
 		Provider:        "mock-cloud",

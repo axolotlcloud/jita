@@ -179,6 +179,10 @@ func TestCLIIntegration(t *testing.T) {
 
 	var accessCatalog v1alpha1.AccessCatalog
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, v1alpha1.Approver{Kubernetes: &v1alpha1.KubernetesApprover{Username: "alice"}})
+	if err := adminClient.Update(ctx, &accessCatalog); err != nil {
+		t.Fatalf("add approver to AccessCatalog: %v", err)
+	}
 	var vap admissionv1.ValidatingAdmissionPolicy
 	var vapBinding admissionv1.ValidatingAdmissionPolicyBinding
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"), &vap, &vapBinding)
