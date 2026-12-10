@@ -168,7 +168,7 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 		rv.Message = notify.Clean(c.Message, 300)
 	}
 	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && found
-	rv.CanRevoke = ar.Status.Phase == v1alpha1.PhaseGranted
+	rv.CanRevoke = ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved
 	if v != nil && rv.HighImpact {
 		rv.NeedsStepUp = !v.sess.recentAuth(s.now(), s.cfg.StepUpMaxAge.Duration)
 	}

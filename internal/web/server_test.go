@@ -429,6 +429,12 @@ func TestApproveDenyRevoke(t *testing.T) {
 	if ar := e.request(t, "pod-exec-c3"); ar.Status.Phase != v1alpha1.PhaseRevoked || ar.Status.DecidedBy == "" || ar.Status.ApprovedBy != "alice" {
 		t.Fatalf("status after revoke = %+v", ar.Status)
 	}
+	if rr := e.post("/requests/pod-exec-a1/revoke", erin, confirmed(erin, "note", "changed my mind")); rr.Code != http.StatusSeeOther {
+		t.Fatalf("revoke an Approved request = %d", rr.Code)
+	}
+	if ar := e.request(t, "pod-exec-a1"); ar.Status.Phase != v1alpha1.PhaseRevoked {
+		t.Fatalf("phase after revoking an Approved request = %s", ar.Status.Phase)
+	}
 	if rr := e.post("/requests/pod-exec-c3/delete", erin, confirmed(erin)); rr.Code != http.StatusNotFound {
 		t.Fatalf("unknown action = %d, want 404", rr.Code)
 	}

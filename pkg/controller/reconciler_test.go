@@ -777,6 +777,17 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			}
 		})
 
+		t.Run("revokes an Approved request", func(t *testing.T) {
+			ar := newRequest(t, v1alpha1.PhasePending)
+			approved := approveAs(ar, "alice", nil)
+			if err := aliceClient.Status().Update(ctx, approved); err != nil {
+				t.Fatalf("approve: %v", err)
+			}
+			if err := webClient.Status().Update(ctx, decide(approved, v1alpha1.PhaseRevoked, webID)); err != nil {
+				t.Fatalf("expected the web interface to revoke an Approved request: %v", err)
+			}
+		})
+
 		t.Run("can't change approval or grant fields on deny or revoke", func(t *testing.T) {
 			ar := newRequest(t, v1alpha1.PhasePending)
 			deny := decide(ar, v1alpha1.PhaseDenied, webID)

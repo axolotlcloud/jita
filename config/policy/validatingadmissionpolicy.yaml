@@ -255,8 +255,8 @@ spec:
     - expression: >-
         !(variables.isWeb && variables.isStatus) ||
         (variables.oldPhase == 'Pending' && variables.newPhase in ['Approved', 'Denied']) ||
-        (variables.oldPhase == 'Granted' && variables.newPhase == 'Revoked')
-      message: "the web interface may only approve or deny Pending requests and revoke Granted requests"
+        (variables.oldPhase in ['Approved', 'Granted'] && variables.newPhase == 'Revoked')
+      message: "the web interface may only approve or deny Pending requests and revoke Approved or Granted requests"
     - expression: >-
         !variables.isStatus || variables.isController || !variables.controllerFieldsChanged
       message: "only the jita controller can set status.provider, status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
