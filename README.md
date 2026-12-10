@@ -20,7 +20,7 @@ jita uses a multi-provider external-reconciler architecture: multiple in-tree or
 
 ## AccessCatalog
 
-`spec.subjects` lists the `ServiceAccount`s that may create requests (at least one). Each entry in `spec.grants` defines one requestable grant:
+`spec.subjects` lists the `ServiceAccount`s that may create requests (at least one). `spec.approvers` lists who may approve, deny, and revoke them (at least one; see [Approvers](#approvers)). Each entry in `spec.grants` defines one requestable grant:
 
 ```yaml
 apiVersion: jita.axolotl.cloud/v1alpha1
@@ -33,6 +33,12 @@ spec:
       name: jita-requester
     - namespace: agents
       name: build-agent
+  approvers:
+    - kubernetes:
+        group: platform-admins
+    - oidc:
+        issuer: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0
+        group: 11111111-1111-1111-1111-111111111111
   grants:
     - name: pod-exec
       provider: kubernetes
@@ -66,6 +72,25 @@ For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded
 The catalog only describes what may be requested. Listing a subject doesn't give it any access: each grant still needs an approved `AccessRequest` from that subject, and is bound to that subject alone.
 
 Subjects are `ServiceAccount`s for now. Users and groups could be added later.
+
+### Approvers
+
+Each entry in `spec.approvers` sets exactly one of:
+
+- `kubernetes.username` or `kubernetes.group`: a Kubernetes user, or the members of a Kubernetes group, who approve with the CLI. A `ServiceAccount` is an approver only when it's listed by username; groups such as `system:serviceaccounts` never make workloads approvers.
+- `oidc`: an identity that signs in to the [web interface](#web-interface), from one `issuer` (exactly as in the ID token's `iss` claim), matched by exactly one of `subject` (the `sub` claim), `email` (a verified `email` claim, ignoring ASCII case), or `group` (one value of the groups claim).
+
+`requireRecentAuth: true` on a grant makes web approvers sign in again before approving it unless they signed in within the last few minutes. Cluster-scoped grants always require it.
+
+How an approval names its approver:
+
+- CLI approvals set `status.approvedBy` to the Kubernetes username. When the approver is listed only through a group, `jita approve` also records that group in `status.approver.group` (it needs `get` on the `default` `AccessCatalog` to find it). CLI approvals can't set `status.approver.name` or `status.approver.email`.
+- Web approvals set `status.approvedBy` to `oidc:<issuer>#<subject>`, `status.approver.name` to the display name from the identity provider, and `status.approver.email` or `status.approver.group` only when the approver matched by email or group.
+- The web interface and notifications always show the `approvedBy` identity; the display name only appears next to it.
+- Only the web interface may record an identity of the form `oidc:<issuer URL>#<subject>`, even if a Kubernetes username has that form, and the controller never matches such an identity to a `kubernetes` entry.
+- Denials and revocations set `status.decidedBy` the same way: the username, or `oidc:<issuer>#<subject>` from the web interface.
+
+The admission policy accepts an approval only when it names an approver in the catalog this way, and accepts a denial or revocation only from an approver, the web interface, or a controller. Before granting, the controller checks the approval against the current catalog again and denies the request with the reason `ApproverNotListed` if its approver is no longer listed. Removing an approver also ends the active grants they approved, with the reason `ApproverRemoved`, so before upgrading to approvers, list everyone who approved the requests that are still active.
 
 ### Removing a subject
 
@@ -126,7 +151,7 @@ jita release <request-name>
 jita ls
 ```
 
-Approver commands (require permission to update `accessrequests/status`, for example through the shipped `jita-approver` `Role`):
+Approver commands (require an entry in the catalog's `spec.approvers` and permission to update `accessrequests/status`, for example through the shipped `jita-approver` `Role`):
 
 ```sh
 jita approve <request-name> [--yes]
@@ -138,9 +163,9 @@ jita revoke <request-name> [--reason "<reason>"]
 
 `jita request` and `jita run` must run as a `ServiceAccount` listed in the catalog's subjects; they set `spec.requester` to that identity. `jita run` requests a grant, waits for approval, runs the command, always releases the grant afterward, and exits with the command's exit code (128 plus the signal number if a signal killed it). On SIGINT, SIGTERM, SIGHUP, or SIGQUIT it sends the command SIGTERM, kills it if it hasn't exited after 10 seconds, and then releases the grant.
 
-## Controller image
+## Container image
 
-`docker-bake.hcl` defines the controller image, and the release workflow builds from the same file. Check that it builds for `linux/amd64` and `linux/arm64` with [Docker Buildx Bake](https://docs.docker.com/build/bake/) (with no output set, the result stays in the build cache):
+`docker-bake.hcl` defines the image, which holds `jita-controller` and `jita-web`, and the release workflow builds from the same file. Check that it builds for `linux/amd64` and `linux/arm64` with [Docker Buildx Bake](https://docs.docker.com/build/bake/) (with no output set, the result stays in the build cache):
 
 ```sh
 docker buildx bake
@@ -151,6 +176,86 @@ To load a single-platform image into the local Docker image store:
 ```sh
 docker buildx bake --set default.platform=linux/amd64 --set default.tags=jita:dev --load
 ```
+
+## Web interface
+
+`jita-web` is an optional web interface where approvers sign in with any OpenID Connect provider (for example Microsoft Entra ID, Google, or Dex) and approve, deny, or revoke requests from a phone or a desktop. It has four pages:
+
+- **Pending:** requests waiting for a decision, oldest first, with Approve and Deny behind a confirmation.
+- **Active:** grants in effect, with the time left and Revoke.
+- **History:** every request, searchable and filterable by phase and grant.
+- **Request:** one request in full.
+
+Pages update live over server-sent events. Cluster-scoped grants and grants marked `requireRecentAuth` stand out on every page, and approving one needs an explicit acknowledgment and a sign-in from the last five minutes. The interface follows the system's light or dark theme and works without JavaScript, falling back to a confirmation page.
+
+`jita-web` can also post to a Discord webhook or a generic JSON webhook when a request arrives and when it's approved, denied, or revoked.
+
+### Deploying
+
+`config/web/` is a separate Kustomize directory, so the base in `config/` deploys without it. It holds the `jita-web` `ServiceAccount`, RBAC, `Deployment`, `Service`, and an example `config.yaml`. jita-web ships in the same image as the controller (`/jita-web`).
+
+1. Register an OIDC client (see below) with the redirect URI `https://<your host>/callback`.
+2. Create the `jita-web` `Secret` in `jita-system` with the session keys, the client secret, and any webhook URLs:
+
+   ```sh
+   kubectl -n jita-system create secret generic jita-web \
+     --from-literal=session-keys="$(openssl rand -base64 48)" \
+     --from-file=oidc-client-secret=./client-secret \
+     --from-file=discord-webhook-url=./discord-webhook-url
+   ```
+
+3. Fill in `config/web/config.yaml` in your overlay: `baseURL`, `oidc.issuer`, `oidc.clientID` (or `oidc.clientIDFile` to read it from the `Secret`), and the claim names if your provider differs.
+4. Add OIDC approvers to the `default` `AccessCatalog`.
+5. Expose the `jita-web` `Service` with your own ingress or gateway, with TLS, at the host in `baseURL`. Metrics are on the separate `jita-web-metrics` `Service`; don't expose it. Consider a `NetworkPolicy` that admits traffic only from your ingress controller and Prometheus, and pin the image to a version or digest in your overlay. Serve jita-web at the root of its own host: its cookies use the `__Host-` prefix.
+
+The `ValidatingAdmissionPolicy` identifies the interface by its `webServiceAccount` variable, `system:serviceaccount:jita-system:jita-web` by default. Change it if you deploy jita-web under another name.
+
+### Configuration
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `baseURL` | required | External URL, used for redirects, the `Origin` check, and links in notifications. |
+| `namespace` | `jita` | Namespace of the `AccessRequest`s. |
+| `oidc.issuer` | required | The OIDC provider. |
+| `oidc.clientID` or `oidc.clientIDFile` | required | The OAuth client ID, inline or from a file such as a mounted `Secret` key. |
+| `oidc.clientSecretFile` | none | File with the client secret. Omit it for a public client, which relies on PKCE. |
+| `oidc.scopes` | `openid`, `profile`, `email` | Scopes to request; `openid` is always added. |
+| `oidc.claims.email`, `.groups`, `.name` | `email`, `groups`, `name` | ID token claims to read. |
+| `oidc.requireVerifiedEmail` | `true` | Ignore the email claim unless `email_verified` is true. `email_verified` only applies to the standard `email` claim, so if you set `oidc.claims.email` to another claim, email approvers match only with this set to `false`; do that only for a claim users can't choose. |
+| `oidc.providerName` | `your identity provider` | Shown on the sign-in button. |
+| `session.keyFile` | required | Session keys, one per line, each at least 32 bytes. The first seals new cookies; all of them open existing ones, so you can rotate keys by adding a new first line. |
+| `session.maxAge` | `1h` | Session length. Group membership and email are read at sign-in, so changes at the identity provider apply within this time. |
+| `stepUpMaxAge` | `5m` | How recent a sign-in must be to approve a high-impact grant. |
+| `clientIPHeader`, `trustedProxies` | none | The header your reverse proxy sets with the client address (such as `X-Forwarded-For`) and the CIDRs of the proxies allowed to set it. jita-web limits failed sign-ins per client address (IPv6 per /64); without these, behind a proxy, every client shares the proxy's address. |
+| `notifications[]` | none | `type: discord` or `type: webhook`, `urlFile`, and for webhooks an optional `secretFile`. Webhooks carry `X-Jita-Event`, `X-Jita-Delivery` (a random ID), and `X-Jita-Timestamp` (Unix seconds); with a secret, `X-Jita-Signature-256` is `sha256=` and the hex HMAC-SHA256 of `<timestamp>.<body>`. Receivers should check the signature, reject timestamps more than a few minutes old, and ignore repeated delivery IDs. |
+
+Flags: `--config`, `--listen-address` (`:8080`, the interface plus `/healthz` and `/readyz`), `--metrics-address` (`:9090`, Prometheus metrics), and `--log-level`. Logs are JSON. Every sign-in and decision is logged with the approver's identity, display name, and email, so treat the logs as personal data.
+
+### Setting up an OIDC client
+
+Any provider that supports the authorization code flow with PKCE works. jita-web needs the `sub` claim, `auth_time` for high-impact approvals, and whichever of `email`, `email_verified`, or a groups claim your approvers match on.
+
+**Microsoft Entra ID:**
+
+1. In **App registrations**, create a registration with the **Web** redirect URI `https://<your host>/callback`.
+2. Under **Certificates & secrets**, create a client secret and store it in the `jita-web` `Secret` as `oidc-client-secret`.
+3. Under **Token configuration**, add the optional claim `auth_time` to the ID token, and add a groups claim (security groups, or better, groups assigned to the application, emitted as group IDs).
+4. Set `oidc.issuer` to `https://login.microsoftonline.com/<tenant-id>/v2.0` and `oidc.clientID` to the application (client) ID.
+5. List approvers by group ID (`oidc.group`) or by subject (`oidc.subject`). Entra ID doesn't send `email_verified`, so email matching doesn't work with it; leave `requireVerifiedEmail` on.
+
+A user who signs in but isn't listed sees their exact `oidc:<issuer>#<subject>` identity and the catalog entry to add. Groups are read at sign-in, so an approver added through a new group signs out and in again.
+
+**Google:** create an OAuth client of type **Web application** with the same redirect URI, use the issuer `https://accounts.google.com`, and match approvers by `subject` or verified `email`. **Dex:** add a static client with the redirect URI and use Dex's issuer URL; Dex can pass through upstream groups with the `groups` scope.
+
+### Security model
+
+- **Least privilege:** jita-web's `ServiceAccount` can read `AccessRequest`s and the `AccessCatalog` and update `accessrequests/status`, nothing else: no RBAC objects, no `bind`, and no `Secret`s beyond the one mounted into its pod. All grant power stays with the controller.
+- **Admission control:** the policy lets the interface only move `Pending` requests to `Approved` or `Denied` and `Approved` or `Granted` requests to `Revoked`, never write spec or controller-owned fields, and only record approvals as `oidc:<issuer>#<subject>` for an OIDC approver in the catalog. The controller re-checks every approval against the catalog before granting.
+- **Trust in jita-web:** the policy and the controller can't verify that a person signed in, or that they signed in recently: they trust jita-web's `ServiceAccount` to attest both. Anything that holds that `ServiceAccount`'s token can approve any request the catalog allows, in the name of any listed OIDC approver and without a fresh sign-in, including cluster-scoped grants. So treat the ability to run pods as `jita-web` in `jita-system`, or to read its token, as equivalent to the most powerful grant in your catalog (often `cluster-admin`), and restrict who can create pods or read tokens there. Having jita-web pass the identity provider's signed ID token to the controller for verification is possible future work.
+- **Sign-in:** the OIDC authorization code flow with PKCE, `state`, and `nonce`, with full ID token verification. High-impact approvals ask the approver to sign in again (a link to the provider with `max_age=0` and `prompt=login`) and require an `auth_time` within `stepUpMaxAge`.
+- **Sessions:** AES-256-GCM sealed `__Host-` cookies (`HttpOnly`, `Secure`, `SameSite=Lax`), 1 hour by default. The cookie holds the identity and only the groups the catalog names, read at sign-in. Signing out revokes the session in the replica's memory, which doesn't survive a restart; to end every session at once, replace the session keys (drop the old key from the `Secret`) and restart jita-web. Removing someone from the catalog's approvers takes effect on their next request.
+- **Requests from the browser:** every change is a `POST` with a per-session CSRF token and a same-origin `Origin` (or `Referer`) check. Responses carry a strict Content Security Policy (`default-src 'self'`, no inline scripts or styles, `frame-ancestors 'none'`, `form-action 'self'`), HSTS, `X-Content-Type-Options`, and `Referrer-Policy`. All assets are embedded in the binary; there are no CDNs or third-party scripts. Sign-ins and decisions are rate-limited.
+- **Untrusted text:** the request reason and every other requester-controlled field is escaped, shown as quoted text with a capped length, and stripped of control and bidirectional formatting characters. Notifications put it in Discord code blocks with mentions disabled. Live updates carry no request data.
 
 ## Deployment
 
@@ -213,7 +318,8 @@ So treat each grant as access to everything its role can reach, for longer than 
 The `status` subresource has two kinds of writers, and the `ValidatingAdmissionPolicy` tells them apart by username:
 
 - **Controllers** are the usernames in the policy's `controllerUsernames` variable (by default `system:serviceaccount:jita-system:jita-controller`). Only they can set `status.provider`, `status.grantRef`, `status.grantedAt`, `status.expiresAt`, and `status.conditions`, and only they can move a request to `Pending`, `Granted`, `Released`, or `Expired`.
-- **Everyone else** with `update` on `accessrequests/status` (approvers) can only approve or deny a `Pending` request, or revoke an `Approved` or `Granted` one, and must leave the controller-owned fields unchanged. Approving sets `status.approvedBy` and `status.approvedAt`; denying or revoking sets `status.decidedBy`, `status.decidedAt`, and optionally `status.decisionReason`. `approvedBy` and `decidedBy` must equal the writer's username.
+- **Approvers** listed in the catalog's `spec.approvers` can only approve or deny a `Pending` request, or revoke an `Approved` or `Granted` one, and must leave the controller-owned fields unchanged. Approving sets `status.approvedBy`, `status.approvedAt`, and optionally `status.approver`; denying or revoking sets `status.decidedBy`, `status.decidedAt`, and optionally `status.decisionReason`. `approvedBy` and `decidedBy` must equal the writer's username. Anyone else with `update` on `accessrequests/status` can't approve, deny, or revoke.
+- **The web interface** (the policy's `webServiceAccount` variable) can only approve or deny a `Pending` request or revoke an `Approved` or `Granted` one, and records its approver as `oidc:<issuer>#<subject>` (see [Approvers](#approvers)).
 
 `Denied`, `Released`, `Revoked`, and `Expired` are terminal: CRD validation rejects any status write that moves a request out of them, whoever writes it. A request can only be approved from `Pending` (or before the controller has set any phase), and the approval must record `status.approvedAt` before the pending deadline (`metadata.creationTimestamp` plus the policy's `pendingTimeout` variable, which must equal the controller's `--pending-timeout`, `1h` by default). The policy has no clock, so it can only check the time the approver records; the controller also refuses to grant an approval it first sees after the deadline, and expires it with the reason `ApprovalTimedOut`.
 
@@ -230,7 +336,7 @@ The controller doesn't rely on the policy alone: it computes `grantRef`, `grante
 
 1. **RBAC:** Subject `ServiceAccount`s can't write to `accessrequests/status`, which is the only way to set `status.phase: Approved`.
 2. **Admission control:** The `ValidatingAdmissionPolicy` denies any `status` subresource write from a subject or from a request's requester, and requires `status.approvedBy == request.userInfo.username` on any transition to `Approved`.
-3. **Controller enforcement:** The controller refuses to grant any `Approved` request whose `status.approvedBy` is empty or is one of the catalog's subjects, and re-checks the uncached `AccessCatalog` and provider validation before provisioning access.
+3. **Controller enforcement:** The controller refuses to grant any `Approved` request whose `status.approvedBy` is empty, is one of the catalog's subjects, or doesn't name an approver in the current catalog, and re-checks the uncached `AccessCatalog` and provider validation before provisioning access.
 
 ## Releases
 

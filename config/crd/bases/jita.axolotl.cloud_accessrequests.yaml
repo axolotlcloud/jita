@@ -148,8 +148,31 @@ spec:
                 format: date-time
                 type: string
               approvedBy:
-                description: ApprovedBy is the username of the approver.
+                description: |-
+                  ApprovedBy identifies the approver: a Kubernetes username for CLI
+                  approvals, or oidc:<issuer>#<subject> for web approvals.
                 type: string
+              approver:
+                description: |-
+                  Approver describes the approver. Name is for display only; email and
+                  group record how the approver matched the AccessCatalog's approvers.
+                properties:
+                  email:
+                    description: Email is the approver's verified email, when the
+                      approver matched by email.
+                    maxLength: 320
+                    type: string
+                  group:
+                    description: |-
+                      Group is the OIDC or Kubernetes group the approver matched by, when
+                      the approver matched by group.
+                    maxLength: 256
+                    type: string
+                  name:
+                    description: Name is the approver's display name.
+                    maxLength: 256
+                    type: string
+                type: object
               conditions:
                 description: Conditions describe the latest observations of the request.
                 items:

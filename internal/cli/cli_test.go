@@ -198,6 +198,13 @@ func TestCLIIntegration(t *testing.T) {
 
 	var accessCatalog v1alpha1.AccessCatalog
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers,
+		v1alpha1.Approver{Kubernetes: &v1alpha1.KubernetesApprover{Username: "alice"}},
+		v1alpha1.Approver{Kubernetes: &v1alpha1.KubernetesApprover{Group: "platform-admins"}},
+	)
+	if err := adminClient.Update(ctx, &accessCatalog); err != nil {
+		t.Fatalf("add approver to AccessCatalog: %v", err)
+	}
 	var vap admissionv1.ValidatingAdmissionPolicy
 	var vapBinding admissionv1.ValidatingAdmissionPolicyBinding
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"), &vap, &vapBinding)
@@ -212,6 +219,27 @@ func TestCLIIntegration(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-alice", Namespace: "jita"},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
 		Subjects:   []rbacv1.Subject{{Kind: "User", Name: "alice", APIGroup: rbacv1.GroupName}},
+	}
+	groupApproverBinding := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-platform-admins", Namespace: "jita"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
+		Subjects:   []rbacv1.Subject{{Kind: "Group", Name: "platform-admins", APIGroup: rbacv1.GroupName}},
+	}
+	catalogReader := &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-catalog-reader"},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{"jita.axolotl.cloud"}, Resources: []string{"accesscatalogs"}, Verbs: []string{"get"}},
+		},
+	}
+	catalogReaderBinding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-catalog-reader-platform-admins"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "jita-catalog-reader"},
+		Subjects:   []rbacv1.Subject{{Kind: "Group", Name: "platform-admins", APIGroup: rbacv1.GroupName}},
+	}
+	for _, obj := range []client.Object{groupApproverBinding, catalogReader, catalogReaderBinding} {
+		if err := adminClient.Create(ctx, obj); err != nil {
+			t.Fatalf("create %T: %v", obj, err)
+		}
 	}
 	if err := adminClient.Create(ctx, approverBinding); err != nil {
 		t.Fatalf("create approver binding: %v", err)
@@ -266,6 +294,12 @@ func TestCLIIntegration(t *testing.T) {
 		Groups:   []string{"system:authenticated"},
 	}
 
+	groupApproverCfg := rest.CopyConfig(baseCfg)
+	groupApproverCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "heidi",
+		Groups:   []string{"system:authenticated", "platform-admins"},
+	}
+
 	findNewestRequest := func(t *testing.T, prefix string) string {
 		t.Helper()
 		deadline := time.Now().Add(10 * time.Second)
@@ -283,6 +317,31 @@ func TestCLIIntegration(t *testing.T) {
 		t.Fatalf("timed out waiting for pending request with prefix %q", prefix)
 		return ""
 	}
+
+	t.Run("a group approver's approval records the group", func(t *testing.T) {
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := runCLI(t, ctx, requesterCfg, "request", "pod-exec", "app", "15m", "group approval")
+			done <- err
+		}()
+		reqName := findNewestRequest(t, "pod-exec-")
+		if _, _, err := runCLI(t, ctx, groupApproverCfg, "approve", "--yes", reqName); err != nil {
+			t.Fatalf("jita approve as a group approver failed: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("jita request failed: %v", err)
+		}
+		var ar v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		if ar.Status.ApprovedBy != "heidi" || ar.Status.Approver == nil || ar.Status.Approver.Group != "platform-admins" {
+			t.Fatalf("approval = %q %+v, want heidi via platform-admins", ar.Status.ApprovedBy, ar.Status.Approver)
+		}
+		if _, _, err := runCLI(t, ctx, requesterCfg, "release", reqName); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+	})
 
 	t.Run("request, approve, ls, and release", func(t *testing.T) {
 		reqDone := make(chan struct {

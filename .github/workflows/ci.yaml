@@ -45,7 +45,9 @@ jobs:
           git diff --exit-code
 
       - name: Build manifests
-        run: kubectl kustomize config > /dev/null
+        run: |
+          kubectl kustomize config > /dev/null
+          kubectl kustomize config/web > /dev/null
 
       - name: Test
         run: |

@@ -17,7 +17,8 @@ COPY pkg/ pkg/
 # with the container's command.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/ \
-        ./cmd/jita-controller
+        ./cmd/jita-controller \
+        ./cmd/jita-web
 
 FROM gcr.io/distroless/static:nonroot
 

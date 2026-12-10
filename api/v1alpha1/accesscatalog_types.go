@@ -77,6 +77,12 @@ type CatalogGrant struct {
 	// +optional
 	// +kubebuilder:pruning:PreserveUnknownFields
 	Config *apiextensionsv1.JSON `json:"config,omitempty"`
+
+	// RequireRecentAuth makes web approvers sign in again before approving
+	// this grant unless they signed in within the last few minutes. Requests
+	// without a target always require it.
+	// +optional
+	RequireRecentAuth bool `json:"requireRecentAuth,omitempty"`
 }
 
 // ServiceAccountReference identifies a ServiceAccount by namespace and name.
@@ -94,6 +100,70 @@ type ServiceAccountReference struct {
 	Name string `json:"name"`
 }
 
+// Approver identifies who may approve, deny, and revoke requests. Set exactly
+// one of oidc or kubernetes.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.oidc) != has(self.kubernetes)",message="set exactly one of oidc or kubernetes"
+type Approver struct {
+	// OIDC matches identities that sign in to the web interface.
+	// +optional
+	OIDC *OIDCApprover `json:"oidc,omitempty"`
+
+	// Kubernetes matches a Kubernetes user or group that approves with the CLI.
+	// +optional
+	Kubernetes *KubernetesApprover `json:"kubernetes,omitempty"`
+}
+
+// OIDCApprover matches web interface identities from one issuer by their
+// subject, verified email, or group. Set exactly one of subject, email, or
+// group.
+//
+// +kubebuilder:validation:XValidation:rule="(has(self.subject) ? 1 : 0) + (has(self.email) ? 1 : 0) + (has(self.group) ? 1 : 0) == 1",message="set exactly one of subject, email, or group"
+type OIDCApprover struct {
+	// Issuer is the identity provider's issuer URL, exactly as it appears in
+	// the iss claim.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^https?://[^\s#?]+$`
+	Issuer string `json:"issuer"`
+
+	// Subject matches the sub claim.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Subject string `json:"subject,omitempty"`
+
+	// Email matches a verified email claim, ignoring ASCII case.
+	// +optional
+	// +kubebuilder:validation:MaxLength=320
+	// +kubebuilder:validation:Pattern=`^[^@\s]+@[^@\s]+$`
+	Email string `json:"email,omitempty"`
+
+	// Group matches one value of the groups claim.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Group string `json:"group,omitempty"`
+}
+
+// KubernetesApprover matches a Kubernetes user by username or group. Set
+// exactly one. A ServiceAccount is an approver only when listed by username.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.username) != has(self.group)",message="set exactly one of username or group"
+type KubernetesApprover struct {
+	// Username is the approver's Kubernetes username.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Username string `json:"username,omitempty"`
+
+	// Group is a Kubernetes group whose members are approvers.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Group string `json:"group,omitempty"`
+}
+
 // AccessCatalogSpec defines who may request access and the grants they may request.
 type AccessCatalogSpec struct {
 	// Subjects are the ServiceAccounts that may create AccessRequests. A grant
@@ -104,6 +174,13 @@ type AccessCatalogSpec struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=64
 	Subjects []ServiceAccountReference `json:"subjects"`
+
+	// Approvers may approve, deny, and revoke requests. The admission policy
+	// and the controllers refuse approvals from anyone else.
+	// +listType=atomic
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	Approvers []Approver `json:"approvers"`
 
 	// Grants are the capabilities subjects can ask for.
 	// +listType=map

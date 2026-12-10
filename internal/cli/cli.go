@@ -141,19 +141,35 @@ func (a *App) kubeClient() (client.WithWatch, *rest.Config, error) {
 }
 
 func (a *App) whoami(ctx context.Context, cfg *rest.Config) (string, error) {
+	username, _, err := a.userInfo(ctx, cfg)
+	return username, err
+}
+
+func (a *App) userInfo(ctx context.Context, cfg *rest.Config) (string, []string, error) {
 	clientset, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
-		return "", fmt.Errorf("create authentication client: %w", err)
+		return "", nil, fmt.Errorf("create authentication client: %w", err)
 	}
 	review, err := clientset.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
 	if err != nil {
-		return "", fmt.Errorf("determine authenticated user via SelfSubjectReview: %w", err)
+		return "", nil, fmt.Errorf("determine authenticated user via SelfSubjectReview: %w", err)
 	}
 	username := strings.TrimSpace(review.Status.UserInfo.Username)
 	if username == "" {
-		return "", errors.New("SelfSubjectReview returned an empty username")
+		return "", nil, errors.New("SelfSubjectReview returned an empty username")
 	}
-	return username, nil
+	return username, review.Status.UserInfo.Groups, nil
+}
+
+// approverGroup returns the catalog group the user approves through, or ""
+// when the user is listed by username or the catalog can't be read.
+func approverGroup(ctx context.Context, c client.Client, username string, groups []string) string {
+	var ac v1alpha1.AccessCatalog
+	if err := c.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+		return ""
+	}
+	k, _ := catalog.MatchKubernetesApprover(&ac, username, groups)
+	return k.Group
 }
 
 // requester returns the ServiceAccount the CLI is authenticated as, which the
@@ -551,7 +567,7 @@ func (a *App) newApproveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			username, err := a.whoami(cmd.Context(), cfg)
+			username, groups, err := a.userInfo(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -584,6 +600,9 @@ func (a *App) newApproveCmd() *cobra.Command {
 			ar.Status.Phase = v1alpha1.PhaseApproved
 			ar.Status.ApprovedBy = username
 			ar.Status.ApprovedAt = &now
+			if group := approverGroup(cmd.Context(), c, username, groups); group != "" {
+				ar.Status.Approver = &v1alpha1.ApproverDetails{Group: group}
+			}
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
 				return err
 			}
