@@ -73,6 +73,10 @@ When a subject is removed from `spec.subjects`:
 
 Remove the subject from the requester `RoleBinding` too, so it can no longer create or patch `AccessRequest`s at all.
 
+### Deleting the catalog
+
+The controllers enforce release, revocation, and expiry before they read the catalog, so a missing or unreadable catalog never keeps a grant alive. If the `default` `AccessCatalog` is deleted, they fail closed: every `Granted` request is revoked and moves to `Revoked`, and every `Approved` one moves to `Denied`, both with the condition reason `CatalogMissing`. While the catalog is missing, the admission policy rejects every `AccessRequest` write, including the controllers' status updates, so the phase changes land once the catalog is back; the controllers delete the grants right away regardless.
+
 ## AccessRequest
 
 ```yaml
