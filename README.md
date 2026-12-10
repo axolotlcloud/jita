@@ -215,7 +215,7 @@ The `ValidatingAdmissionPolicy` identifies the interface by its `webServiceAccou
 | `clientIPHeader`, `trustedProxies` | none | The header your reverse proxy sets with the client address (such as `X-Forwarded-For`) and the CIDRs of the proxies allowed to set it. jita-web limits failed sign-ins per client address (IPv6 per /64); without these, behind a proxy, every client shares the proxy's address. |
 | `notifications[]` | none | `type: discord` or `type: webhook`, `urlFile`, and for webhooks an optional `secretFile`. Webhooks carry `X-Jita-Event`, `X-Jita-Delivery` (a random ID), and `X-Jita-Timestamp` (Unix seconds); with a secret, `X-Jita-Signature-256` is `sha256=` and the hex HMAC-SHA256 of `<timestamp>.<body>`. Receivers should check the signature, reject timestamps more than a few minutes old, and ignore repeated delivery IDs. |
 
-Flags: `--config`, `--listen-address` (`:8080`, the interface plus `/healthz` and `/readyz`), `--metrics-address` (`:9090`, Prometheus metrics), and `--log-level`. Logs are JSON, and every decision is logged with the approver's identity.
+Flags: `--config`, `--listen-address` (`:8080`, the interface plus `/healthz` and `/readyz`), `--metrics-address` (`:9090`, Prometheus metrics), and `--log-level`. Logs are JSON. Every sign-in and decision is logged with the approver's identity, display name, and email, so treat the logs as personal data.
 
 ### Setting up an OIDC client
 
