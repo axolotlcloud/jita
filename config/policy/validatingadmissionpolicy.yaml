@@ -95,11 +95,8 @@ spec:
       expression: "params.spec.grants.filter(g, g.name == object.spec.grant)"
     - name: reqTarget
       expression: "has(object.spec.target) ? object.spec.target : ''"
-    - name: targetMode
-      expression: >-
-        variables.matchingGrants.size() == 1 && has(variables.matchingGrants[0].target)
-        ? variables.matchingGrants[0].target.mode
-        : 'None'
+    - name: grantScope
+      expression: "variables.matchingGrants.size() == 1 ? variables.matchingGrants[0].scope : ''"
   validations:
     - expression: "!variables.isCreate || variables.isRequester"
       message: "spec.requester must be the ServiceAccount creating the request"
@@ -116,9 +113,9 @@ spec:
     - expression: >-
         !variables.checkCatalog ||
         variables.matchingGrants.size() != 1 ||
-        (variables.targetMode == 'Required' ? variables.reqTarget != '' :
-         variables.targetMode == 'None' ? variables.reqTarget == '' : true)
-      message: "spec.target does not satisfy the grant's target.mode"
+        (variables.grantScope == 'Namespace' ? variables.reqTarget != '' :
+         variables.grantScope == 'Cluster' && variables.reqTarget == '')
+      message: "spec.target is required for grants with scope Namespace and not allowed for grants with scope Cluster"
     - expression: >-
         !variables.checkCatalog ||
         variables.matchingGrants.size() != 1 ||

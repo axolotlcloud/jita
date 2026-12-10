@@ -31,28 +31,29 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+				Scope:    v1alpha1.GrantScopeNamespace,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 		},
 		{
-			name: "valid cluster-scoped grant with omitted target policy",
+			name: "valid cluster-scoped grant",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "cluster-admin"}},
 			grant: v1alpha1.CatalogGrant{
 				Name:     "cluster-admin",
 				Provider: ProviderName,
+				Scope:    v1alpha1.GrantScopeCluster,
 				Config:   rawJSON(`{"clusterRole":"cluster-admin"}`),
 			},
 		},
 		{
-			name: "valid optional target grant without target",
+			name: "rejects a grant without a scope",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "flex"}},
 			grant: v1alpha1.CatalogGrant{
 				Name:     "flex",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeOptional},
 				Config:   rawJSON(`{"clusterRole":"admin"}`),
 			},
+			wantErr: true,
 		},
 		{
 			name: "rejects unknown JSON fields in config",
@@ -60,7 +61,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+				Scope:    v1alpha1.GrantScopeNamespace,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec","unexpected":true}`),
 			},
 			wantErr: true,
@@ -71,7 +72,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+				Scope:    v1alpha1.GrantScopeNamespace,
 			},
 			wantErr: true,
 		},
@@ -81,7 +82,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+				Scope:    v1alpha1.GrantScopeNamespace,
 				Config:   rawJSON(`{"clusterRole":""}`),
 			},
 			wantErr: true,
@@ -92,7 +93,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+				Scope:    v1alpha1.GrantScopeNamespace,
 				Config:   rawJSON(`{"clusterRole":"admin"}{"extra":1}`),
 			},
 			wantErr: true,
@@ -103,7 +104,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+				Scope:    v1alpha1.GrantScopeNamespace,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			wantErr: true,
@@ -114,7 +115,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+				Scope:    v1alpha1.GrantScopeNamespace,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			wantErr: true,
@@ -125,29 +126,29 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+				Scope:    v1alpha1.GrantScopeNamespace,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			wantErr: true,
 		},
 		{
-			name: "rejects target when mode is None",
+			name: "rejects target for a cluster-scoped grant",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "cluster-admin", Target: "app"}},
 			grant: v1alpha1.CatalogGrant{
 				Name:     "cluster-admin",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeNone},
+				Scope:    v1alpha1.GrantScopeCluster,
 				Config:   rawJSON(`{"clusterRole":"cluster-admin"}`),
 			},
 			wantErr: true,
 		},
 		{
-			name: "rejects empty target when mode is Required",
+			name: "rejects empty target for a namespace-scoped grant",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec"}},
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+				Scope:    v1alpha1.GrantScopeNamespace,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			wantErr: true,

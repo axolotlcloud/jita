@@ -74,13 +74,22 @@ spec:
                       minLength: 1
                       pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
                       type: string
+                    scope:
+                      description: |-
+                        Scope is Namespace when each request names a target (a namespace for
+                        the kubernetes provider), or Cluster when requests name none and the
+                        grant applies cluster-wide.
+                      enum:
+                      - Namespace
+                      - Cluster
+                      type: string
                     target:
-                      description: Target constrains spec.target on requests. Omitted
-                        means mode None.
+                      description: Target constrains spec.target on requests for a
+                        Namespace grant.
                       properties:
                         allowed:
-                          description: Allowed restricts non-empty targets to this
-                            set when non-empty.
+                          description: Allowed restricts targets to this set when
+                            non-empty.
                           items:
                             type: string
                           maxItems: 64
@@ -93,24 +102,17 @@ spec:
                           maxItems: 64
                           type: array
                           x-kubernetes-list-type: set
-                        mode:
-                          description: Mode controls whether spec.target is Required,
-                            Optional, or None.
-                          enum:
-                          - Required
-                          - Optional
-                          - None
-                          type: string
-                      required:
-                      - mode
                       type: object
                   required:
                   - defaultDuration
                   - maxDuration
                   - name
                   - provider
+                  - scope
                   type: object
                   x-kubernetes-validations:
+                  - message: target applies only to grants with scope Namespace
+                    rule: self.scope == 'Namespace' || !has(self.target)
                   - message: defaultDuration must be positive and at most maxDuration
                     rule: duration(self.defaultDuration) > duration('0s') && duration(self.defaultDuration)
                       <= duration(self.maxDuration)

@@ -270,24 +270,26 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	var accessCatalog v1alpha1.AccessCatalog
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
 
-	// Add extra grants exercising Optional mode, omitted target (None), and allowed lists.
+	// Add extra grants exercising allowed and forbidden lists, and a custom
+	// cluster-scoped grant.
 	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants,
 		v1alpha1.CatalogGrant{
-			Name:            "optional-allowlist",
+			Name:            "namespace-allowlist",
 			Provider:        "custom",
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
+			Scope:           v1alpha1.GrantScopeNamespace,
 			Target: &v1alpha1.TargetPolicy{
-				Mode:      v1alpha1.TargetModeOptional,
 				Allowed:   []string{"staging", "prod"},
 				Forbidden: []string{"prod"},
 			},
 		},
 		v1alpha1.CatalogGrant{
-			Name:            "implicit-none",
+			Name:            "custom-cluster",
 			Provider:        "custom",
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
+			Scope:           v1alpha1.GrantScopeCluster,
 		},
 	)
 	if err := adminClient.Update(ctx, &accessCatalog); err != nil {
@@ -337,69 +339,55 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("enforces target modes Required, None, omitted, and Optional", func(t *testing.T) {
-		// Required without target -> rejected.
-		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "req-empty-", Namespace: "jita"},
-			Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "pod-exec", Reason: "test"},
-		}); err == nil {
-			t.Fatal("expected Required grant without target to be rejected")
+	t.Run("enforces grant scope and target lists", func(t *testing.T) {
+		create := func(prefix, grant, target string) error {
+			return requesterClient.Create(ctx, &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: prefix, Namespace: "jita"},
+				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: grant, Target: target, Duration: dur(15 * time.Minute), Reason: "test"},
+			})
 		}
-
-		// Explicit None with target -> rejected.
-		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "none-set-", Namespace: "jita"},
-			Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "cluster-admin", Target: "app", Reason: "test"},
-		}); err == nil {
-			t.Fatal("expected None grant with target to be rejected")
+		if err := create("ns-empty-", "pod-exec", ""); err == nil || !strings.Contains(err.Error(), "scope Namespace") {
+			t.Fatalf("expected a Namespace grant without target to be rejected, got %v", err)
 		}
-
-		// Explicit None without target -> accepted.
-		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "none-ok-", Namespace: "jita"},
-			Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "cluster-admin", Duration: dur(15 * time.Minute), Reason: "test"},
-		}); err != nil {
-			t.Fatalf("expected valid None grant to succeed: %v", err)
+		if err := create("allow-empty-", "namespace-allowlist", ""); err == nil || !strings.Contains(err.Error(), "scope Namespace") {
+			t.Fatalf("expected a Namespace grant with an allowed list and no target to be rejected, got %v", err)
 		}
-
-		// Omitted target policy defaults to None -> rejects non-empty, accepts empty.
-		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "imp-none-bad-", Namespace: "jita"},
-			Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "implicit-none", Target: "app", Reason: "test"},
-		}); err == nil {
-			t.Fatal("expected omitted target policy with target to be rejected")
+		if err := create("cluster-target-", "cluster-admin", "app"); err == nil || !strings.Contains(err.Error(), "scope Cluster") {
+			t.Fatalf("expected a Cluster grant with target to be rejected, got %v", err)
 		}
-		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "imp-none-ok-", Namespace: "jita"},
-			Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "implicit-none", Reason: "test"},
-		}); err != nil {
-			t.Fatalf("expected omitted target policy without target to succeed: %v", err)
+		if err := create("cluster-ok-", "cluster-admin", ""); err != nil {
+			t.Fatalf("expected a Cluster grant without target to succeed: %v", err)
 		}
-
-		// Optional accepts empty target and allowed target, rejects unlisted and forbidden.
-		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "opt-empty-", Namespace: "jita"},
-			Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "optional-allowlist", Reason: "test"},
-		}); err != nil {
-			t.Fatalf("expected Optional grant without target to succeed: %v", err)
+		if err := create("custom-cluster-ok-", "custom-cluster", ""); err != nil {
+			t.Fatalf("expected a custom Cluster grant without target to succeed: %v", err)
 		}
-		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "opt-allowed-", Namespace: "jita"},
-			Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "optional-allowlist", Target: "staging", Reason: "test"},
-		}); err != nil {
-			t.Fatalf("expected Optional grant with allowed target to succeed: %v", err)
+		if err := create("allow-ok-", "namespace-allowlist", "staging"); err != nil {
+			t.Fatalf("expected an allowed target to succeed: %v", err)
 		}
-		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "opt-unlisted-", Namespace: "jita"},
-			Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "optional-allowlist", Target: "dev", Reason: "test"},
-		}); err == nil || !strings.Contains(err.Error(), "allowed list") {
+		if err := create("allow-unlisted-", "namespace-allowlist", "dev"); err == nil || !strings.Contains(err.Error(), "allowed list") {
 			t.Fatalf("expected unlisted target to be rejected by allowlist, got %v", err)
 		}
-		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "opt-forb-", Namespace: "jita"},
-			Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "optional-allowlist", Target: "prod", Reason: "test"},
-		}); err == nil || !strings.Contains(err.Error(), "forbidden") {
+		if err := create("allow-forb-", "namespace-allowlist", "prod"); err == nil || !strings.Contains(err.Error(), "forbidden") {
 			t.Fatalf("expected forbidden target to be rejected, got %v", err)
+		}
+	})
+
+	t.Run("catalog grants must state their scope, and only Namespace grants take target rules", func(t *testing.T) {
+		for name, g := range map[string]v1alpha1.CatalogGrant{
+			"no scope": {Name: "no-scope", Provider: "custom",
+				DefaultDuration: metav1.Duration{Duration: time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
+			"cluster with target": {Name: "cluster-target", Provider: "custom", Scope: v1alpha1.GrantScopeCluster,
+				DefaultDuration: metav1.Duration{Duration: time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour},
+				Target: &v1alpha1.TargetPolicy{Allowed: []string{"app"}}},
+		} {
+			var ac v1alpha1.AccessCatalog
+			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
+				t.Fatalf("get AccessCatalog: %v", err)
+			}
+			ac.Spec.Grants = append(ac.Spec.Grants, g)
+			if err := adminClient.Update(ctx, &ac); err == nil {
+				t.Fatalf("expected a grant with %s to be rejected", name)
+			}
 		}
 	})
 
@@ -654,7 +642,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			Provider:        k8sprovider.ProviderName,
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
-			Target:          &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeOptional},
+			Scope:           v1alpha1.GrantScopeNamespace,
 			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"jita-secrets-reader"}`)},
 		},
 		v1alpha1.CatalogGrant{
@@ -662,7 +650,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			Provider:        k8sprovider.ProviderName,
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
-			Target:          &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+			Scope:           v1alpha1.GrantScopeNamespace,
 			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"admin","bogus":true}`)},
 		},
 	)
@@ -1594,8 +1582,8 @@ func TestMultiProviderIsolation(t *testing.T) {
 		Provider:        "mock-cloud",
 		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Scope:           v1alpha1.GrantScopeNamespace,
 		Target: &v1alpha1.TargetPolicy{
-			Mode:    v1alpha1.TargetModeOptional,
 			Allowed: []string{"staging", "prod"},
 		},
 		Config: &apiextensionsv1.JSON{Raw: []byte(`{"role":"deployer"}`)},

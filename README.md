@@ -11,7 +11,7 @@ jita uses a multi-provider external-reconciler architecture: multiple in-tree or
 
 ## How it works
 
-1. A cluster administrator lists the subjects (`ServiceAccount`s) and grantable capabilities in a cluster-scoped `AccessCatalog` named `default`. Each grant specifies a `provider`, duration limits, an optional `target` rule (`Required`, `Optional`, or `None`, with `allowed` and `forbidden` sets), and an opaque `config` object owned by the provider.
+1. A cluster administrator lists the subjects (`ServiceAccount`s) and grantable capabilities in a cluster-scoped `AccessCatalog` named `default`. Each grant specifies a `provider`, duration limits, a `scope` (`Namespace` or `Cluster`), for `Namespace` grants optional `target` rules (`allowed` and `forbidden` sets), and an opaque `config` object owned by the provider.
 2. A subject creates an `AccessRequest` in the `jita` namespace (`jita request` or `jita run`), naming itself in `spec.requester`.
 3. The provider-agnostic `ValidatingAdmissionPolicy` validates the request against the `default` `AccessCatalog`: `spec.requester` must be the identity creating the request and one of the catalog's subjects, and the grant, target, and duration must fit the catalog.
 4. An approver reviews the pending request and approves or denies it through the `status` subresource (`jita approve` or `jita deny`). Approving records `status.approvedBy`; denying or revoking records `status.decidedBy`. Both must name the approver.
@@ -38,8 +38,8 @@ spec:
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 2h
+      scope: Namespace
       target:
-        mode: Required
         forbidden:
           - jita
           - jita-system
@@ -50,13 +50,17 @@ spec:
       provider: kubernetes
       defaultDuration: 15m
       maxDuration: 1h
-      target:
-        mode: None
+      scope: Cluster
       config:
         clusterRole: cluster-admin
 ```
 
-For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded with unknown fields rejected). A non-empty `spec.target` creates a `RoleBinding` in that namespace; an empty `spec.target` creates a `ClusterRoleBinding`. Either binding has a single subject: the request's `spec.requester`. Each binding is labeled with the request's namespace, name, and UID (`jita.axolotl.cloud/request-namespace`, `jita.axolotl.cloud/request`, and `jita.axolotl.cloud/request-uid`), and the provider only ever revokes, or reports as active, a binding whose labels match the request exactly. It deletes with a UID precondition, so it never touches a binding it didn't create for that request, including one belonging to another jita install.
+Every grant states its `scope` explicitly:
+
+- `Namespace`: each request must name a `spec.target`, which must be in `target.allowed` (when it's non-empty) and not in `target.forbidden`. For the `kubernetes` provider, the target is the namespace to bind in. Other providers define their own targets, such as a repository.
+- `Cluster`: requests must not name a target, and the grant applies cluster-wide. A `Cluster` grant can't have `target` rules, so leaving out a target can never widen a namespaced grant.
+
+For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded with unknown fields rejected). A `Namespace` grant creates a `RoleBinding` in the target namespace; a `Cluster` grant creates a `ClusterRoleBinding`. Either binding has a single subject: the request's `spec.requester`. Each binding is labeled with the request's namespace, name, and UID (`jita.axolotl.cloud/request-namespace`, `jita.axolotl.cloud/request`, and `jita.axolotl.cloud/request-uid`), and the provider only ever revokes, or reports as active, a binding whose labels match the request exactly. It deletes with a UID precondition, so it never touches a binding it didn't create for that request, including one belonging to another jita install.
 
 The catalog only describes what may be requested. Listing a subject doesn't give it any access: each grant still needs an approved `AccessRequest` from that subject, and is bound to that subject alone.
 

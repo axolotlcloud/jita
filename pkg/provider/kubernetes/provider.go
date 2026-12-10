@@ -27,7 +27,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
-	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
@@ -102,19 +101,17 @@ func (p *Provider) Validate(_ context.Context, req *v1alpha1.AccessRequest, gran
 	if _, err := parseConfig(grant); err != nil {
 		return err
 	}
-	mode := catalog.EffectiveTargetMode(grant)
-	switch mode {
-	case v1alpha1.TargetModeRequired:
+	switch grant.Scope {
+	case v1alpha1.GrantScopeNamespace:
 		if req.Spec.Target == "" {
 			return fmt.Errorf("grant %q requires a target namespace", grant.Name)
 		}
-	case v1alpha1.TargetModeNone:
+	case v1alpha1.GrantScopeCluster:
 		if req.Spec.Target != "" {
-			return fmt.Errorf("grant %q forbids a target namespace", grant.Name)
+			return fmt.Errorf("grant %q is cluster-scoped and forbids a target namespace", grant.Name)
 		}
-	case v1alpha1.TargetModeOptional:
 	default:
-		return fmt.Errorf("grant %q has unknown target mode %q", grant.Name, mode)
+		return fmt.Errorf("grant %q has unknown scope %q", grant.Name, grant.Scope)
 	}
 
 	if req.Spec.Target != "" && slices.Contains(AlwaysForbiddenNamespaces, req.Spec.Target) {
@@ -133,13 +130,18 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
 	}
 
-	if gctx.Request.Spec.Target != "" {
-		if slices.Contains(AlwaysForbiddenNamespaces, gctx.Request.Spec.Target) {
-			return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrPermanent, gctx.Request.Spec.Target)
+	target := gctx.Request.Spec.Target
+	switch {
+	case gctx.Grant.Scope == v1alpha1.GrantScopeNamespace && target != "":
+		if slices.Contains(AlwaysForbiddenNamespaces, target) {
+			return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrPermanent, target)
 		}
 		return p.ensureRoleBinding(ctx, gctx, cfg.ClusterRole)
+	case gctx.Grant.Scope == v1alpha1.GrantScopeCluster && target == "":
+		return p.ensureClusterRoleBinding(ctx, gctx, cfg.ClusterRole)
+	default:
+		return fmt.Errorf("%w: grant %q has scope %q, which doesn't fit target %q", provider.ErrPermanent, gctx.Grant.Name, gctx.Grant.Scope, target)
 	}
-	return p.ensureClusterRoleBinding(ctx, gctx, cfg.ClusterRole)
 }
 
 // Revoke deletes only bindings this provider created for req: the one named

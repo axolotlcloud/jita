@@ -8,22 +8,22 @@ import (
 // DefaultAccessCatalogName is the name of the singleton AccessCatalog jita reads.
 const DefaultAccessCatalogName = "default"
 
-// TargetMode controls whether spec.target is required, optional, or forbidden.
-// +kubebuilder:validation:Enum=Required;Optional;None
-type TargetMode string
+// GrantScope says whether requests for a grant name a target.
+// +kubebuilder:validation:Enum=Namespace;Cluster
+type GrantScope string
 
 const (
-	TargetModeRequired TargetMode = "Required"
-	TargetModeOptional TargetMode = "Optional"
-	TargetModeNone     TargetMode = "None"
+	// GrantScopeNamespace grants require spec.target, which must pass the
+	// grant's target rules. The kubernetes provider binds in that namespace.
+	GrantScopeNamespace GrantScope = "Namespace"
+	// GrantScopeCluster grants forbid spec.target. The kubernetes provider
+	// binds cluster-wide.
+	GrantScopeCluster GrantScope = "Cluster"
 )
 
-// TargetPolicy constrains spec.target on AccessRequests for a grant.
+// TargetPolicy constrains spec.target on AccessRequests for a Namespace grant.
 type TargetPolicy struct {
-	// Mode controls whether spec.target is Required, Optional, or None.
-	Mode TargetMode `json:"mode"`
-
-	// Allowed restricts non-empty targets to this set when non-empty.
+	// Allowed restricts targets to this set when non-empty.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=64
@@ -38,6 +38,7 @@ type TargetPolicy struct {
 
 // CatalogGrant defines a grantable capability backed by a provider.
 //
+// +kubebuilder:validation:XValidation:rule="self.scope == 'Namespace' || !has(self.target)",message="target applies only to grants with scope Namespace"
 // +kubebuilder:validation:XValidation:rule="duration(self.defaultDuration) > duration('0s') && duration(self.defaultDuration) <= duration(self.maxDuration)",message="defaultDuration must be positive and at most maxDuration"
 // +kubebuilder:validation:XValidation:rule="duration(self.maxDuration) <= duration('24h')",message="maxDuration must be at most 24h"
 type CatalogGrant struct {
@@ -59,7 +60,12 @@ type CatalogGrant struct {
 	// MaxDuration is the longest duration a request can have.
 	MaxDuration metav1.Duration `json:"maxDuration"`
 
-	// Target constrains spec.target on requests. Omitted means mode None.
+	// Scope is Namespace when each request names a target (a namespace for
+	// the kubernetes provider), or Cluster when requests name none and the
+	// grant applies cluster-wide.
+	Scope GrantScope `json:"scope"`
+
+	// Target constrains spec.target on requests for a Namespace grant.
 	// +optional
 	Target *TargetPolicy `json:"target,omitempty"`
 

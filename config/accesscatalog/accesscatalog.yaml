@@ -11,8 +11,8 @@ spec:
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 2h
+      scope: Namespace
       target:
-        mode: Required
         forbidden:
           - jita
           - jita-system
@@ -23,8 +23,8 @@ spec:
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 4h
+      scope: Namespace
       target:
-        mode: Required
         forbidden:
           - jita
           - jita-system
@@ -35,8 +35,8 @@ spec:
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 2h
+      scope: Namespace
       target:
-        mode: Required
         forbidden:
           - jita
           - jita-system
@@ -47,8 +47,8 @@ spec:
       provider: kubernetes
       defaultDuration: 1h
       maxDuration: 4h
+      scope: Namespace
       target:
-        mode: Required
         forbidden:
           - jita
           - jita-system
@@ -59,7 +59,6 @@ spec:
       provider: kubernetes
       defaultDuration: 15m
       maxDuration: 1h
-      target:
-        mode: None
+      scope: Cluster
       config:
         clusterRole: cluster-admin
