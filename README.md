@@ -210,7 +210,7 @@ The `ValidatingAdmissionPolicy` identifies the interface by its `webServiceAccou
 | `session.keyFile` | required | Session keys, one per line, each at least 32 bytes. The first seals new cookies; all of them open existing ones, so you can rotate keys by adding a new first line. |
 | `session.maxAge` | `8h` | Session length. |
 | `stepUpMaxAge` | `5m` | How recent a sign-in must be to approve a high-impact grant. |
-| `clientIPHeader` | none | Header with the client address set by a trusted proxy, such as `X-Forwarded-For`, for rate limiting. |
+| `clientIPHeader`, `trustedProxies` | none | The header your reverse proxy sets with the client address (such as `X-Forwarded-For`) and the CIDRs of the proxies allowed to set it. jita-web limits failed sign-ins per client address (IPv6 per /64); without these, behind a proxy, every client shares the proxy's address. |
 | `notifications[]` | none | `type: discord` or `type: webhook`, `urlFile`, and for webhooks an optional `secretFile` for an HMAC-SHA256 signature in `X-Jita-Signature-256`. |
 
 Flags: `--config`, `--listen-address` (`:8080`, the interface plus `/healthz` and `/readyz`), `--metrics-address` (`:9090`, Prometheus metrics), and `--log-level`. Logs are JSON, and every decision is logged with the approver's identity.

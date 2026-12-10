@@ -12,7 +12,6 @@ import (
 	"html/template"
 	"io/fs"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"runtime/debug"
@@ -75,8 +74,8 @@ type Server struct {
 	now      func() time.Time
 	origin   string
 
-	loginLimiter  *limiter
-	actionLimiter *limiter
+	callbackLimiter *limiter
+	actionLimiter   *limiter
 }
 
 // New returns a Server.
@@ -97,25 +96,28 @@ func New(opts Options) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		cfg:           opts.Config,
-		log:           opts.Logger,
-		store:         opts.Store,
-		auth:          opts.Authenticator,
-		notifier:      opts.Notifier,
-		hub:           newHub(),
-		sessions:      sessions,
-		logins:        logins,
-		ready:         opts.Ready,
-		now:           opts.Now,
-		origin:        u.Scheme + "://" + u.Host,
-		loginLimiter:  newLimiter(rate.Every(6*time.Second), 10),
-		actionLimiter: newLimiter(rate.Every(3*time.Second), 10),
+		cfg:             opts.Config,
+		log:             opts.Logger,
+		store:           opts.Store,
+		auth:            opts.Authenticator,
+		notifier:        opts.Notifier,
+		hub:             newHub(),
+		sessions:        sessions,
+		logins:          logins,
+		ready:           opts.Ready,
+		now:             opts.Now,
+		origin:          u.Scheme + "://" + u.Host,
+		callbackLimiter: newLimiter(rate.Every(3*time.Second), 20),
+		actionLimiter:   newLimiter(rate.Every(3*time.Second), 10),
 	}
 	if s.log == nil {
 		s.log = slog.New(slog.DiscardHandler)
 	}
 	if s.now == nil {
 		s.now = time.Now
+	}
+	if s.cfg.ClientIPHeader == "" {
+		s.log.Warn("clientIPHeader isn't set, so failed sign-ins are limited per connecting address; behind a reverse proxy, set clientIPHeader and trustedProxies")
 	}
 	if s.ready == nil {
 		s.ready = func() bool { return true }
@@ -295,23 +297,6 @@ func (s *Server) sameOrigin(r *http.Request) bool {
 		return err == nil && u.Scheme+"://"+u.Host == s.origin
 	}
 	return false
-}
-
-// clientIP returns the client address for rate limiting.
-func (s *Server) clientIP(r *http.Request) string {
-	if h := s.cfg.ClientIPHeader; h != "" {
-		if v := r.Header.Get(h); v != "" {
-			parts := strings.Split(v, ",")
-			if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
-				return ip
-			}
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
 
 // viewer is a signed-in approver.

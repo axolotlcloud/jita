@@ -25,8 +25,11 @@ session:
   keyFile: /var/run/secrets/jita-web/session-keys
   maxAge: 8h
 stepUpMaxAge: 5m
-# Set this when a reverse proxy you trust sets the client address.
+# Behind a reverse proxy, name the header it sets with the client address
+# and the CIDRs of the proxy pods, so failed sign-ins are limited per client.
 # clientIPHeader: X-Forwarded-For
+# trustedProxies:
+#   - 10.0.0.0/8
 notifications: []
 # notifications:
 #   - type: discord

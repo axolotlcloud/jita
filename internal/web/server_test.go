@@ -444,7 +444,6 @@ func TestStepUp(t *testing.T) {
 
 func TestSignInCallback(t *testing.T) {
 	e := newTestEnv(t)
-	e.srv.loginLimiter = newLimiter(rate.Inf, 1)
 	login := func(query string) (*http.Cookie, string) {
 		rr := e.get("/login"+query, nil)
 		if rr.Code != http.StatusFound {
@@ -626,16 +625,42 @@ func TestPagesAndHeaders(t *testing.T) {
 
 func TestRateLimits(t *testing.T) {
 	e := newTestEnv(t)
+
+	// Starting a sign-in is never limited, even from one shared proxy address.
+	for range 50 {
+		req := httptest.NewRequest(http.MethodGet, "/login", nil)
+		req.RemoteAddr = "10.42.0.7:51000"
+		if rr := e.do(req); rr.Code != http.StatusFound {
+			t.Fatalf("GET /login = %d, want 302", rr.Code)
+		}
+	}
+
+	// Failed code exchanges are limited per client.
+	callback := func(addr, code string) int {
+		rr := e.get("/login", nil)
+		u, _ := url.Parse(rr.Header().Get("Location"))
+		req := httptest.NewRequest(http.MethodGet, "/callback?code="+code+"&state="+url.QueryEscape(u.Query().Get("state")), nil)
+		req.RemoteAddr = addr
+		for _, c := range rr.Result().Cookies() {
+			req.AddCookie(c)
+		}
+		return e.do(req).Code
+	}
 	limited := false
-	for range 20 {
-		if e.get("/login", nil).Code == http.StatusTooManyRequests {
+	for range 40 {
+		if callback("203.0.113.9:4000", "bad-code") == http.StatusTooManyRequests {
 			limited = true
 			break
 		}
 	}
 	if !limited {
-		t.Fatal("sign-in isn't rate limited")
+		t.Fatal("failed sign-ins aren't rate limited")
 	}
+	e.auth.claims = idClaims{Issuer: testIssuer, Subject: "sub-erin", AuthTime: testNow.Unix()}
+	if code := callback("198.51.100.4:4000", "good-code"); code != http.StatusSeeOther {
+		t.Fatalf("another client's sign-in = %d, want 303", code)
+	}
+
 	erin := e.session("sub-erin", time.Minute)
 	limited = false
 	for range 20 {
@@ -646,6 +671,59 @@ func TestRateLimits(t *testing.T) {
 	}
 	if !limited {
 		t.Fatal("actions aren't rate limited")
+	}
+}
+
+func TestClientKey(t *testing.T) {
+	e := newTestEnv(t)
+	e.srv.cfg.ClientIPHeader = "X-Forwarded-For"
+	e.srv.cfg.TrustedProxies = []string{"10.0.0.0/8"}
+	if err := e.srv.cfg.setDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ remote, xff, want string }{
+		{"10.42.0.7:1", "198.51.100.4", "198.51.100.4"},
+		{"10.42.0.7:1", "1.2.3.4, 198.51.100.4, 10.1.1.1", "198.51.100.4"},
+		{"203.0.113.9:1", "198.51.100.4", "203.0.113.9"},
+		{"10.42.0.7:1", "", "10.42.0.7"},
+		{"10.42.0.7:1", "garbage", "10.42.0.7"},
+		{"[2001:db8:1:2:3:4:5:6]:1", "", "2001:db8:1:2::/64"},
+		{"10.42.0.7:1", "2001:db8:1:2:aaaa::1", "2001:db8:1:2::/64"},
+		{"[::ffff:198.51.100.4]:1", "", "198.51.100.4"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = tc.remote
+		if tc.xff != "" {
+			req.Header.Set("X-Forwarded-For", tc.xff)
+		}
+		if got := e.srv.clientKey(req); got != tc.want {
+			t.Errorf("clientKey(%s, %q) = %q, want %q", tc.remote, tc.xff, got, tc.want)
+		}
+	}
+
+	cfg := *e.srv.cfg
+	cfg.TrustedProxies = nil
+	if err := cfg.setDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "trustedProxies") {
+		t.Fatalf("clientIPHeader without trustedProxies: err = %v", err)
+	}
+}
+
+func TestLimiterEvictsOldestKey(t *testing.T) {
+	l := newLimiter(rate.Every(time.Hour), 1)
+	l.maxKeys = 3
+	if !l.allow("a") || l.allow("a") {
+		t.Fatal("a should get exactly one token")
+	}
+	for _, k := range []string{"b", "c", "d"} {
+		if !l.allow(k) {
+			t.Fatalf("new key %s was refused", k)
+		}
+	}
+	if len(l.entries) != 3 {
+		t.Fatalf("limiter holds %d keys, want 3", len(l.entries))
+	}
+	if !l.allow("a") {
+		t.Fatal("an evicted key should start with a fresh bucket")
 	}
 }
 

@@ -271,11 +271,9 @@ func (s *Server) handleSignIn(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, http.StatusOK, "signin", data)
 }
 
+// handleLogin isn't rate-limited: it's cheap and only sets a sealed cookie.
+// Callbacks that redeem a code are limited instead.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if !s.loginLimiter.allow(s.clientIP(r)) {
-		s.tooManyRequests(w, r)
-		return
-	}
 	st := loginState{
 		State:     randomToken(),
 		Nonce:     randomToken(),
@@ -295,10 +293,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
-	if !s.loginLimiter.allow(s.clientIP(r)) {
-		s.tooManyRequests(w, r)
-		return
-	}
 	var st loginState
 	ok := readCookie(r, s.logins, loginCookie, &st)
 	clearCookie(w, loginCookie)
@@ -312,16 +306,27 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		fail("missing_state", "Sign-in expired", "The sign-in took too long or started in another tab. Start again.")
 		return
 	}
-	if e := q.Get("error"); e != "" {
-		fail("provider_error", "Sign-in didn't finish", "The identity provider returned: "+notify.Clean(e, 64)+".")
-		return
-	}
+	// Check state first, so only the browser that started this sign-in can
+	// end it, with an error or otherwise.
 	if !tokensEqual(q.Get("state"), st.State) {
 		fail("bad_state", "Sign-in expired", "The sign-in took too long or started in another tab. Start again.")
 		return
 	}
+	if e := q.Get("error"); e != "" {
+		fail("provider_error", "Sign-in didn't finish", "The identity provider returned: "+notify.Clean(e, 64)+".")
+		return
+	}
+	// Only failed code exchanges take tokens, so successful sign-ins are
+	// never limited by someone else's failures.
+	key := s.clientKey(r)
+	if s.callbackLimiter.exhausted(key) {
+		s.metrics.signIns.WithLabelValues("rate_limited").Inc()
+		s.tooManyRequests(w, r)
+		return
+	}
 	claims, err := s.auth.Exchange(r.Context(), q.Get("code"), st.Verifier)
 	if err != nil {
+		s.callbackLimiter.allow(key)
 		s.log.Warn("ID token exchange failed", "error", err.Error())
 		fail("exchange_failed", "Sign-in failed", "jita couldn't verify your sign-in with the identity provider. Start again.")
 		return

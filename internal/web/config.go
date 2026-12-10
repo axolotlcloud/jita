@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -35,9 +36,15 @@ type Config struct {
 
 	// ClientIPHeader names a header set by a trusted reverse proxy, such as
 	// X-Forwarded-For or X-Real-IP, used to rate-limit sign-ins per client.
-	// For X-Forwarded-For, the last address is used. Leave it empty when
-	// clients connect directly.
+	// The rightmost address that isn't a trusted proxy is the client. Leave
+	// it empty when clients connect directly.
 	ClientIPHeader string `json:"clientIPHeader,omitempty"`
+
+	// TrustedProxies lists the CIDRs of the reverse proxies allowed to set
+	// ClientIPHeader. Required with ClientIPHeader.
+	TrustedProxies []string `json:"trustedProxies,omitempty"`
+
+	trustedPrefixes []netip.Prefix
 
 	Notifications []NotifierConfig `json:"notifications,omitempty"`
 }
@@ -191,6 +198,18 @@ func (c *Config) setDefaultsAndValidate() error {
 	if c.StepUpMaxAge.Duration < 0 || c.StepUpMaxAge.Duration > time.Hour {
 		errs = append(errs, errors.New("stepUpMaxAge must be at most 1h"))
 	}
+	if c.ClientIPHeader != "" && len(c.TrustedProxies) == 0 {
+		errs = append(errs, errors.New("clientIPHeader needs trustedProxies, the CIDRs of the proxies allowed to set it"))
+	}
+	c.trustedPrefixes = nil
+	for _, cidr := range c.TrustedProxies {
+		p, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("trustedProxies: %q isn't a CIDR", cidr))
+			continue
+		}
+		c.trustedPrefixes = append(c.trustedPrefixes, p.Masked())
+	}
 	for i, n := range c.Notifications {
 		if n.Type != "discord" && n.Type != "webhook" {
 			errs = append(errs, fmt.Errorf("notifications[%d].type must be discord or webhook", i))
@@ -203,6 +222,16 @@ func (c *Config) setDefaultsAndValidate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (c *Config) trusted(a netip.Addr) bool {
+	a = a.Unmap()
+	for _, p := range c.trustedPrefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
 }
 
 // readSecretFile reads a secret and trims surrounding whitespace.
