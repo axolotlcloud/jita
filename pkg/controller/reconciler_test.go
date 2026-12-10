@@ -139,7 +139,7 @@ func waitForVAPActive(t *testing.T, ctx context.Context, c client.Client) {
 		}
 		err := c.Create(ctx, probe)
 		if err != nil {
-			if strings.Contains(err.Error(), "default AccessPolicy") {
+			if strings.Contains(err.Error(), "default AccessCatalog") {
 				return
 			}
 			t.Fatalf("unexpected error probing VAP: %v", err)
@@ -219,12 +219,12 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	cfg, adminClient, scheme := startTestEnv(t)
 	ctx := context.Background()
 
-	var accessPolicy v1alpha1.AccessPolicy
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
+	var accessCatalog v1alpha1.AccessCatalog
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
 
 	// Add extra grants exercising Optional mode, omitted target (None), and allowed lists.
-	accessPolicy.Spec.Grants = append(accessPolicy.Spec.Grants,
-		v1alpha1.PolicyGrant{
+	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants,
+		v1alpha1.CatalogGrant{
 			Name:            "optional-allowlist",
 			Provider:        "custom",
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
@@ -235,15 +235,15 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				Forbidden: []string{"prod"},
 			},
 		},
-		v1alpha1.PolicyGrant{
+		v1alpha1.CatalogGrant{
 			Name:            "implicit-none",
 			Provider:        "custom",
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
 		},
 	)
-	if err := adminClient.Update(ctx, &accessPolicy); err != nil {
-		t.Fatalf("extend AccessPolicy grants: %v", err)
+	if err := adminClient.Update(ctx, &accessCatalog); err != nil {
+		t.Fatalf("extend AccessCatalog grants: %v", err)
 	}
 
 	var vap admissionv1.ValidatingAdmissionPolicy
@@ -353,7 +353,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects policy forbidden targets", func(t *testing.T) {
+	t.Run("rejects catalog forbidden targets", func(t *testing.T) {
 		for _, target := range []string{"jita", "jita-system", "kube-system"} {
 			ar := &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{GenerateName: "bad-ns-", Namespace: "jita"},
@@ -415,18 +415,18 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("tracks AccessPolicy.spec.subject changes dynamically", func(t *testing.T) {
-		var ap v1alpha1.AccessPolicy
+	t.Run("tracks AccessCatalog.spec.subject changes dynamically", func(t *testing.T) {
+		var ap v1alpha1.AccessCatalog
 		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ap); err != nil {
-			t.Fatalf("get access policy: %v", err)
+			t.Fatalf("get access catalog: %v", err)
 		}
 		origSubject := ap.Spec.Subject
-		ap.Spec.Subject = v1alpha1.PolicySubject{Name: "custom-agent", Namespace: "workloads"}
+		ap.Spec.Subject = v1alpha1.CatalogSubject{Name: "custom-agent", Namespace: "workloads"}
 		if err := adminClient.Update(ctx, &ap); err != nil {
-			t.Fatalf("update access policy subject: %v", err)
+			t.Fatalf("update access catalog subject: %v", err)
 		}
 		defer func() {
-			var restore v1alpha1.AccessPolicy
+			var restore v1alpha1.AccessCatalog
 			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &restore); err == nil {
 				restore.Spec.Subject = origSubject
 				_ = adminClient.Update(ctx, &restore)
@@ -447,7 +447,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			t.Fatalf("custom requester create: %v", err)
 		}
 
-		waitUntil(t, 10*time.Second, "VAP denies status writes for updated AccessPolicy.spec.subject", func() bool {
+		waitUntil(t, 10*time.Second, "VAP denies status writes for updated AccessCatalog.spec.subject", func() bool {
 			statusCopy := ar.DeepCopy()
 			statusCopy.Status.Phase = v1alpha1.PhaseApproved
 			statusCopy.Status.ApprovedBy = "system:serviceaccount:workloads:custom-agent"
@@ -511,15 +511,15 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed when default AccessPolicy is deleted", func(t *testing.T) {
-		var ap v1alpha1.AccessPolicy
+	t.Run("fails closed when default AccessCatalog is deleted", func(t *testing.T) {
+		var ap v1alpha1.AccessCatalog
 		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ap); err != nil {
-			t.Fatalf("get access policy: %v", err)
+			t.Fatalf("get access catalog: %v", err)
 		}
 		if err := adminClient.Delete(ctx, &ap); err != nil {
-			t.Fatalf("delete access policy: %v", err)
+			t.Fatalf("delete access catalog: %v", err)
 		}
-		waitUntil(t, 10*time.Second, "VAP denies when AccessPolicy is missing", func() bool {
+		waitUntil(t, 10*time.Second, "VAP denies when AccessCatalog is missing", func() bool {
 			ar := &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{GenerateName: "no-pol-", Namespace: "jita"},
 				Spec: v1alpha1.AccessRequestSpec{
@@ -542,13 +542,13 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 	cfg, c, scheme := startTestEnv(t)
 	ctx := context.Background()
 
-	var accessPolicy v1alpha1.AccessPolicy
-	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
+	var accessCatalog v1alpha1.AccessCatalog
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
 
 	// Add a kubernetes grant with no forbidden list to verify provider-level hardcoded defense-in-depth,
 	// plus a grant with bad config to verify provider config validation.
-	accessPolicy.Spec.Grants = append(accessPolicy.Spec.Grants,
-		v1alpha1.PolicyGrant{
+	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants,
+		v1alpha1.CatalogGrant{
 			Name:            "unrestricted-k8s",
 			Provider:        k8sprovider.ProviderName,
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
@@ -556,7 +556,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			Target:          &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeOptional},
 			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"jita-secrets-reader"}`)},
 		},
-		v1alpha1.PolicyGrant{
+		v1alpha1.CatalogGrant{
 			Name:            "bad-config-k8s",
 			Provider:        k8sprovider.ProviderName,
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
@@ -565,8 +565,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"admin","bogus":true}`)},
 		},
 	)
-	if err := c.Update(ctx, &accessPolicy); err != nil {
-		t.Fatalf("update AccessPolicy: %v", err)
+	if err := c.Update(ctx, &accessCatalog); err != nil {
+		t.Fatalf("update AccessCatalog: %v", err)
 	}
 
 	startController(t, cfg, scheme, 3*time.Second, k8sprovider.New())
@@ -935,12 +935,12 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			approvedBy string
 		}{
 			{
-				name: "hardcoded forbidden jita even without policy forbidden list",
+				name: "hardcoded forbidden jita even without a catalog forbidden list",
 				spec: v1alpha1.AccessRequestSpec{
 					Grant:    "unrestricted-k8s",
 					Target:   "jita",
 					Duration: dur(15 * time.Minute),
-					Reason:   "bypass policy",
+					Reason:   "bypass catalog",
 				},
 				approvedBy: "alice",
 			},
@@ -950,7 +950,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Grant:    "unrestricted-k8s",
 					Target:   "jita-system",
 					Duration: dur(15 * time.Minute),
-					Reason:   "bypass policy",
+					Reason:   "bypass catalog",
 				},
 				approvedBy: "alice",
 			},
@@ -960,14 +960,14 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Grant:    "unrestricted-k8s",
 					Target:   "kube-system",
 					Duration: dur(15 * time.Minute),
-					Reason:   "bypass policy",
+					Reason:   "bypass catalog",
 				},
 				approvedBy: "alice",
 			},
 			{
 				name: "unknown grant",
 				spec: v1alpha1.AccessRequestSpec{
-					Grant:    "not-in-policy",
+					Grant:    "not-in-catalog",
 					Target:   "app",
 					Duration: dur(15 * time.Minute),
 					Reason:   "bypass VAP",
@@ -1170,11 +1170,11 @@ func newMockProvider(name string) *mockProvider {
 
 func (m *mockProvider) Name() string { return m.name }
 
-func (m *mockProvider) Validate(_ context.Context, _ *v1alpha1.AccessRequest, _ v1alpha1.PolicyGrant) error {
+func (m *mockProvider) Validate(_ context.Context, _ *v1alpha1.AccessRequest, _ v1alpha1.CatalogGrant) error {
 	return nil
 }
 
-func (m *mockProvider) NewGrantRef(req *v1alpha1.AccessRequest, _ v1alpha1.PolicyGrant) string {
+func (m *mockProvider) NewGrantRef(req *v1alpha1.AccessRequest, _ v1alpha1.CatalogGrant) string {
 	return fmt.Sprintf("%s-%s", m.name, req.Name)
 }
 
@@ -1213,9 +1213,9 @@ func TestMultiProviderIsolation(t *testing.T) {
 	cfg, c, scheme := startTestEnv(t)
 	ctx := context.Background()
 
-	var accessPolicy v1alpha1.AccessPolicy
-	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
-	accessPolicy.Spec.Grants = append(accessPolicy.Spec.Grants, v1alpha1.PolicyGrant{
+	var accessCatalog v1alpha1.AccessCatalog
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants, v1alpha1.CatalogGrant{
 		Name:            "mock-deploy",
 		Provider:        "mock-cloud",
 		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
@@ -1226,8 +1226,8 @@ func TestMultiProviderIsolation(t *testing.T) {
 		},
 		Config: &apiextensionsv1.JSON{Raw: []byte(`{"role":"deployer"}`)},
 	})
-	if err := c.Update(ctx, &accessPolicy); err != nil {
-		t.Fatalf("update AccessPolicy: %v", err)
+	if err := c.Update(ctx, &accessCatalog); err != nil {
+		t.Fatalf("update AccessCatalog: %v", err)
 	}
 
 	// Start ONLY the kubernetes controller first.
@@ -1338,8 +1338,8 @@ func TestRBACManifests(t *testing.T) {
 	cfg, adminClient, scheme := startTestEnv(t)
 	ctx := context.Background()
 
-	var accessPolicy v1alpha1.AccessPolicy
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
+	var accessCatalog v1alpha1.AccessCatalog
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
 
 	var requesterRole rbacv1.Role
 	var requesterBinding rbacv1.RoleBinding
@@ -1412,9 +1412,9 @@ func TestRBACManifests(t *testing.T) {
 		t.Fatalf("requester should be able to patch spec.released: %v", err)
 	}
 
-	var apCheck v1alpha1.AccessPolicy
+	var apCheck v1alpha1.AccessCatalog
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: "default"}, &apCheck); err != nil {
-		t.Fatalf("controller should be able to read default AccessPolicy: %v", err)
+		t.Fatalf("controller should be able to read default AccessCatalog: %v", err)
 	}
 	var arForCtrl v1alpha1.AccessRequest
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: ar.Name}, &arForCtrl); err != nil {

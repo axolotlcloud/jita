@@ -1,6 +1,6 @@
-// Package policy defines shared conventions and provider-agnostic AccessPolicy
+// Package catalog defines shared conventions and provider-agnostic AccessCatalog
 // validation rules.
-package policy
+package catalog
 
 import (
 	"errors"
@@ -21,21 +21,21 @@ func SubjectUsername(namespace, name string) string {
 	return fmt.Sprintf("system:serviceaccount:%s:%s", namespace, name)
 }
 
-func FindGrant(ap *v1alpha1.AccessPolicy, name string) (v1alpha1.PolicyGrant, bool) {
+func FindGrant(ap *v1alpha1.AccessCatalog, name string) (v1alpha1.CatalogGrant, bool) {
 	if ap == nil {
-		return v1alpha1.PolicyGrant{}, false
+		return v1alpha1.CatalogGrant{}, false
 	}
 	for _, g := range ap.Spec.Grants {
 		if g.Name == name {
 			return g, true
 		}
 	}
-	return v1alpha1.PolicyGrant{}, false
+	return v1alpha1.CatalogGrant{}, false
 }
 
 // EffectiveTargetMode returns grant.Target.Mode, defaulting to TargetModeNone
 // when grant.Target is omitted.
-func EffectiveTargetMode(grant v1alpha1.PolicyGrant) v1alpha1.TargetMode {
+func EffectiveTargetMode(grant v1alpha1.CatalogGrant) v1alpha1.TargetMode {
 	if grant.Target == nil {
 		return v1alpha1.TargetModeNone
 	}
@@ -43,25 +43,25 @@ func EffectiveTargetMode(grant v1alpha1.PolicyGrant) v1alpha1.TargetMode {
 }
 
 type ValidatedRequest struct {
-	Grant    v1alpha1.PolicyGrant
-	Subject  v1alpha1.PolicySubject
+	Grant    v1alpha1.CatalogGrant
+	Subject  v1alpha1.CatalogSubject
 	Duration time.Duration
 }
 
-func ValidateRequest(spec v1alpha1.AccessRequestSpec, ap *v1alpha1.AccessPolicy) (*ValidatedRequest, error) {
+func ValidateRequest(spec v1alpha1.AccessRequestSpec, ap *v1alpha1.AccessCatalog) (*ValidatedRequest, error) {
 	if ap == nil {
-		return nil, errors.New("access policy is nil")
+		return nil, errors.New("access catalog is nil")
 	}
 	if ap.Spec.Subject.Name == "" || ap.Spec.Subject.Namespace == "" {
-		return nil, errors.New("access policy spec.subject must specify both name and namespace")
+		return nil, errors.New("access catalog spec.subject must specify both name and namespace")
 	}
 
 	grant, found := FindGrant(ap, spec.Grant)
 	if !found {
-		return nil, fmt.Errorf("grant %q is not in the AccessPolicy", spec.Grant)
+		return nil, fmt.Errorf("grant %q is not in the AccessCatalog", spec.Grant)
 	}
 	if grant.Provider == "" {
-		return nil, fmt.Errorf("grant %q has an empty provider in the AccessPolicy", grant.Name)
+		return nil, fmt.Errorf("grant %q has an empty provider in the AccessCatalog", grant.Name)
 	}
 
 	mode := EffectiveTargetMode(grant)

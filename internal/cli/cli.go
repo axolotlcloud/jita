@@ -26,7 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
-	"github.com/axolotlcloud/jita/internal/policy"
+	"github.com/axolotlcloud/jita/internal/catalog"
 )
 
 // ExitError carries a specific process exit code without necessarily printing
@@ -71,7 +71,7 @@ func (a *App) now() time.Time {
 
 func (a *App) namespace() string {
 	if a.Namespace == "" {
-		return policy.DefaultNamespace
+		return catalog.DefaultNamespace
 	}
 	return a.Namespace
 }
@@ -86,7 +86,7 @@ func (a *App) NewRootCommand() *cobra.Command {
 
 	root.PersistentFlags().StringVar(&a.Kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
 	root.PersistentFlags().StringVar(&a.Context, "context", "", "Kubeconfig context to use")
-	root.PersistentFlags().StringVarP(&a.Namespace, "namespace", "n", policy.DefaultNamespace, "Namespace containing AccessRequests")
+	root.PersistentFlags().StringVarP(&a.Namespace, "namespace", "n", catalog.DefaultNamespace, "Namespace containing AccessRequests")
 
 	root.AddCommand(
 		a.newRequestCmd(),

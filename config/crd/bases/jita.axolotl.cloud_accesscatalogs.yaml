@@ -4,22 +4,24 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.23.0
-  name: accesspolicies.jita.axolotl.cloud
+  name: accesscatalogs.jita.axolotl.cloud
 spec:
   group: jita.axolotl.cloud
   names:
-    kind: AccessPolicy
-    listKind: AccessPolicyList
-    plural: accesspolicies
-    singular: accesspolicy
+    kind: AccessCatalog
+    listKind: AccessCatalogList
+    plural: accesscatalogs
+    singular: accesscatalog
   scope: Cluster
   versions:
   - name: v1alpha1
     schema:
       openAPIV3Schema:
         description: |-
-          AccessPolicy defines the cluster-wide requester subject and grantable
-          capabilities. jita reads only the AccessPolicy named default.
+          AccessCatalog lists who may request access and which grants they may
+          request, within which limits. It doesn't grant or enforce anything by itself:
+          the admission policy and the provider controllers read it to validate
+          AccessRequests. jita reads only the AccessCatalog named default.
         properties:
           apiVersion:
             description: |-
@@ -39,14 +41,14 @@ spec:
           metadata:
             type: object
           spec:
-            description: AccessPolicySpec defines the requester subject and grantable
+            description: AccessCatalogSpec defines the requester subject and grantable
               capabilities.
             properties:
               grants:
                 description: Grants are the capabilities requesters can ask for.
                 items:
-                  description: PolicyGrant defines a grantable capability backed by
-                    a provider.
+                  description: CatalogGrant defines a grantable capability backed
+                    by a provider.
                   properties:
                     config:
                       description: Config holds opaque provider-specific configuration
@@ -147,7 +149,7 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
-        - message: the AccessPolicy must be named default
+        - message: the AccessCatalog must be named default
           rule: self.metadata.name == 'default'
     served: true
     storage: true

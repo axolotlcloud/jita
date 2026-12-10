@@ -1,5 +1,5 @@
 // Package v1alpha1 contains the jita.axolotl.cloud/v1alpha1 API: AccessRequest
-// and AccessPolicy.
+// and AccessCatalog.
 //
 // +kubebuilder:object:generate=true
 // +groupName=jita.axolotl.cloud

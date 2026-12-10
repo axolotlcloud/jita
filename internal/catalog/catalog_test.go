@@ -1,4 +1,4 @@
-package policy
+package catalog
 
 import (
 	"testing"
@@ -9,15 +9,15 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
 
-func testAccessPolicy() *v1alpha1.AccessPolicy {
-	return &v1alpha1.AccessPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessPolicyName},
-		Spec: v1alpha1.AccessPolicySpec{
-			Subject: v1alpha1.PolicySubject{
+func testAccessCatalog() *v1alpha1.AccessCatalog {
+	return &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subject: v1alpha1.CatalogSubject{
 				Name:      "jita-requester",
 				Namespace: "jita",
 			},
-			Grants: []v1alpha1.PolicyGrant{
+			Grants: []v1alpha1.CatalogGrant{
 				{
 					Name:            "secrets-reader",
 					Provider:        "kubernetes",
@@ -55,14 +55,14 @@ func durPtr(d time.Duration) *metav1.Duration {
 }
 
 func TestValidateRequest(t *testing.T) {
-	ap := testAccessPolicy()
-	apMissingSubject := testAccessPolicy()
-	apMissingSubject.Spec.Subject = v1alpha1.PolicySubject{}
+	ap := testAccessCatalog()
+	apMissingSubject := testAccessCatalog()
+	apMissingSubject.Spec.Subject = v1alpha1.CatalogSubject{}
 
 	tests := []struct {
 		name     string
 		spec     v1alpha1.AccessRequestSpec
-		policy   *v1alpha1.AccessPolicy
+		catalog  *v1alpha1.AccessCatalog
 		wantErr  bool
 		wantDur  time.Duration
 		wantProv string
@@ -75,7 +75,7 @@ func TestValidateRequest(t *testing.T) {
 				Duration: durPtr(45 * time.Minute),
 				Reason:   "debug",
 			},
-			policy:   ap,
+			catalog:   ap,
 			wantDur:  45 * time.Minute,
 			wantProv: "kubernetes",
 		},
@@ -86,7 +86,7 @@ func TestValidateRequest(t *testing.T) {
 				Target: "app",
 				Reason: "debug",
 			},
-			policy:   ap,
+			catalog:   ap,
 			wantDur:  30 * time.Minute,
 			wantProv: "kubernetes",
 		},
@@ -97,7 +97,7 @@ func TestValidateRequest(t *testing.T) {
 				Duration: durPtr(time.Hour),
 				Reason:   "inspect node",
 			},
-			policy:   ap,
+			catalog:   ap,
 			wantDur:  time.Hour,
 			wantProv: "kubernetes",
 		},
@@ -108,7 +108,7 @@ func TestValidateRequest(t *testing.T) {
 				Target: "app",
 				Reason: "unexpected target",
 			},
-			policy:  ap,
+			catalog:  ap,
 			wantErr: true,
 		},
 		{
@@ -117,7 +117,7 @@ func TestValidateRequest(t *testing.T) {
 				Grant:  "secrets-reader",
 				Reason: "missing target",
 			},
-			policy:  ap,
+			catalog:  ap,
 			wantErr: true,
 		},
 		{
@@ -126,7 +126,7 @@ func TestValidateRequest(t *testing.T) {
 				Grant:  "scoped-allowlist",
 				Reason: "no target",
 			},
-			policy:   ap,
+			catalog:   ap,
 			wantDur:  15 * time.Minute,
 			wantProv: "custom",
 		},
@@ -137,7 +137,7 @@ func TestValidateRequest(t *testing.T) {
 				Target: "staging",
 				Reason: "allowed target",
 			},
-			policy:   ap,
+			catalog:   ap,
 			wantDur:  15 * time.Minute,
 			wantProv: "custom",
 		},
@@ -148,7 +148,7 @@ func TestValidateRequest(t *testing.T) {
 				Target: "dev",
 				Reason: "not allowed",
 			},
-			policy:  ap,
+			catalog:  ap,
 			wantErr: true,
 		},
 		{
@@ -158,7 +158,7 @@ func TestValidateRequest(t *testing.T) {
 				Target: "prod",
 				Reason: "forbidden",
 			},
-			policy:  ap,
+			catalog:  ap,
 			wantErr: true,
 		},
 		{
@@ -168,7 +168,7 @@ func TestValidateRequest(t *testing.T) {
 				Target: "kube-system",
 				Reason: "forbidden",
 			},
-			policy:  ap,
+			catalog:  ap,
 			wantErr: true,
 		},
 		{
@@ -178,7 +178,7 @@ func TestValidateRequest(t *testing.T) {
 				Target: "app",
 				Reason: "nope",
 			},
-			policy:  ap,
+			catalog:  ap,
 			wantErr: true,
 		},
 		{
@@ -189,7 +189,7 @@ func TestValidateRequest(t *testing.T) {
 				Duration: durPtr(2*time.Hour + time.Second),
 				Reason:   "too long",
 			},
-			policy:  ap,
+			catalog:  ap,
 			wantErr: true,
 		},
 		{
@@ -200,34 +200,34 @@ func TestValidateRequest(t *testing.T) {
 				Duration: durPtr(0),
 				Reason:   "zero",
 			},
-			policy:  ap,
+			catalog:  ap,
 			wantErr: true,
 		},
 		{
-			name: "missing policy subject rejected",
+			name: "missing catalog subject rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Grant:  "secrets-reader",
 				Target: "app",
 				Reason: "missing subject",
 			},
-			policy:  apMissingSubject,
+			catalog:  apMissingSubject,
 			wantErr: true,
 		},
 		{
-			name: "nil access policy rejected",
+			name: "nil access catalog rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Grant:  "secrets-reader",
 				Target: "app",
 				Reason: "nil",
 			},
-			policy:  nil,
+			catalog:  nil,
 			wantErr: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ValidateRequest(tc.spec, tc.policy)
+			got, err := ValidateRequest(tc.spec, tc.catalog)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil (validated=%+v)", got)
@@ -243,8 +243,8 @@ func TestValidateRequest(t *testing.T) {
 			if got.Grant.Provider != tc.wantProv {
 				t.Errorf("Provider = %q, want %q", got.Grant.Provider, tc.wantProv)
 			}
-			if got.Subject != tc.policy.Spec.Subject {
-				t.Errorf("Subject = %+v, want %+v", got.Subject, tc.policy.Spec.Subject)
+			if got.Subject != tc.catalog.Spec.Subject {
+				t.Errorf("Subject = %+v, want %+v", got.Subject, tc.catalog.Spec.Subject)
 			}
 		})
 	}

@@ -22,13 +22,13 @@ func TestValidate(t *testing.T) {
 	tests := []struct {
 		name    string
 		req     *v1alpha1.AccessRequest
-		grant   v1alpha1.PolicyGrant
+		grant   v1alpha1.CatalogGrant
 		wantErr bool
 	}{
 		{
 			name: "valid namespace-scoped grant",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
@@ -38,7 +38,7 @@ func TestValidate(t *testing.T) {
 		{
 			name: "valid cluster-scoped grant with omitted target policy",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "cluster-admin"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "cluster-admin",
 				Provider: ProviderName,
 				Config:   rawJSON(`{"clusterRole":"cluster-admin"}`),
@@ -47,7 +47,7 @@ func TestValidate(t *testing.T) {
 		{
 			name: "valid optional target grant without target",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "flex"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "flex",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeOptional},
@@ -57,7 +57,7 @@ func TestValidate(t *testing.T) {
 		{
 			name: "rejects unknown JSON fields in config",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
@@ -68,7 +68,7 @@ func TestValidate(t *testing.T) {
 		{
 			name: "rejects missing config",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
@@ -78,7 +78,7 @@ func TestValidate(t *testing.T) {
 		{
 			name: "rejects empty clusterRole",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
@@ -89,7 +89,7 @@ func TestValidate(t *testing.T) {
 		{
 			name: "rejects trailing JSON data",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
@@ -98,9 +98,9 @@ func TestValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "always refuses jita namespace even when policy omits forbidden list",
+			name: "always refuses jita namespace even when the catalog omits a forbidden list",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "jita"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
@@ -111,7 +111,7 @@ func TestValidate(t *testing.T) {
 		{
 			name: "always refuses jita-system namespace",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "jita-system"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
@@ -122,7 +122,7 @@ func TestValidate(t *testing.T) {
 		{
 			name: "always refuses kube-system namespace",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "kube-system"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
@@ -133,7 +133,7 @@ func TestValidate(t *testing.T) {
 		{
 			name: "rejects target when mode is None",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "cluster-admin", Target: "app"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "cluster-admin",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeNone},
@@ -144,7 +144,7 @@ func TestValidate(t *testing.T) {
 		{
 			name: "rejects empty target when mode is Required",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec"}},
-			grant: v1alpha1.PolicyGrant{
+			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
 				Target:   &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},

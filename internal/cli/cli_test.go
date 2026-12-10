@@ -177,8 +177,8 @@ func TestCLIIntegration(t *testing.T) {
 		}
 	}
 
-	var accessPolicy v1alpha1.AccessPolicy
-	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
+	var accessCatalog v1alpha1.AccessCatalog
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
 	var vap admissionv1.ValidatingAdmissionPolicy
 	var vapBinding admissionv1.ValidatingAdmissionPolicyBinding
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"), &vap, &vapBinding)

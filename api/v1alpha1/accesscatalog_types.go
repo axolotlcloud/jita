@@ -5,8 +5,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// DefaultAccessPolicyName is the name of the singleton AccessPolicy jita reads.
-const DefaultAccessPolicyName = "default"
+// DefaultAccessCatalogName is the name of the singleton AccessCatalog jita reads.
+const DefaultAccessCatalogName = "default"
 
 // TargetMode controls whether spec.target is required, optional, or forbidden.
 // +kubebuilder:validation:Enum=Required;Optional;None
@@ -36,11 +36,11 @@ type TargetPolicy struct {
 	Forbidden []string `json:"forbidden,omitempty"`
 }
 
-// PolicyGrant defines a grantable capability backed by a provider.
+// CatalogGrant defines a grantable capability backed by a provider.
 //
 // +kubebuilder:validation:XValidation:rule="duration(self.defaultDuration) > duration('0s') && duration(self.defaultDuration) <= duration(self.maxDuration)",message="defaultDuration must be positive and at most maxDuration"
 // +kubebuilder:validation:XValidation:rule="duration(self.maxDuration) <= duration('24h')",message="maxDuration must be at most 24h"
-type PolicyGrant struct {
+type CatalogGrant struct {
 	// Name is what requesters ask for, for example pod-exec.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=40
@@ -69,8 +69,8 @@ type PolicyGrant struct {
 	Config *apiextensionsv1.JSON `json:"config,omitempty"`
 }
 
-// PolicySubject identifies the ServiceAccount that requests and receives granted access.
-type PolicySubject struct {
+// CatalogSubject identifies the ServiceAccount that requests and receives granted access.
+type CatalogSubject struct {
 	// Name is the ServiceAccount name.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
@@ -84,38 +84,40 @@ type PolicySubject struct {
 	Namespace string `json:"namespace"`
 }
 
-// AccessPolicySpec defines the requester subject and grantable capabilities.
-type AccessPolicySpec struct {
+// AccessCatalogSpec defines the requester subject and grantable capabilities.
+type AccessCatalogSpec struct {
 	// Subject is the ServiceAccount that requests and receives granted access.
-	Subject PolicySubject `json:"subject"`
+	Subject CatalogSubject `json:"subject"`
 
 	// Grants are the capabilities requesters can ask for.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=32
-	Grants []PolicyGrant `json:"grants"`
+	Grants []CatalogGrant `json:"grants"`
 }
 
-// AccessPolicy defines the cluster-wide requester subject and grantable
-// capabilities. jita reads only the AccessPolicy named default.
+// AccessCatalog lists who may request access and which grants they may
+// request, within which limits. It doesn't grant or enforce anything by itself:
+// the admission policy and the provider controllers read it to validate
+// AccessRequests. jita reads only the AccessCatalog named default.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Cluster
-// +kubebuilder:validation:XValidation:rule="self.metadata.name == 'default'",message="the AccessPolicy must be named default"
-type AccessPolicy struct {
+// +kubebuilder:validation:XValidation:rule="self.metadata.name == 'default'",message="the AccessCatalog must be named default"
+type AccessCatalog struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec AccessPolicySpec `json:"spec"`
+	Spec AccessCatalogSpec `json:"spec"`
 }
 
 // +kubebuilder:object:root=true
-type AccessPolicyList struct {
+type AccessCatalogList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []AccessPolicy `json:"items"`
+	Items           []AccessCatalog `json:"items"`
 }
 
 func init() {
-	SchemeBuilder.Register(&AccessPolicy{}, &AccessPolicyList{})
+	SchemeBuilder.Register(&AccessCatalog{}, &AccessCatalogList{})
 }

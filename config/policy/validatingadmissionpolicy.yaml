@@ -6,7 +6,7 @@ spec:
   failurePolicy: Fail
   paramKind:
     apiVersion: jita.axolotl.cloud/v1alpha1
-    kind: AccessPolicy
+    kind: AccessCatalog
   matchConstraints:
     resourceRules:
       - apiGroups:
@@ -44,13 +44,13 @@ spec:
         : 'None'
   validations:
     - expression: "!variables.checkPolicy || variables.matchingGrants.size() == 1"
-      message: "spec.grant must be defined in the default AccessPolicy"
+      message: "spec.grant must be defined in the default AccessCatalog"
     - expression: >-
         !variables.checkPolicy ||
         variables.matchingGrants.size() != 1 ||
         !has(object.spec.duration) ||
         duration(object.spec.duration) <= duration(variables.matchingGrants[0].maxDuration)
-      message: "spec.duration exceeds the grant's maxDuration in the default AccessPolicy"
+      message: "spec.duration exceeds the grant's maxDuration in the default AccessCatalog"
     - expression: >-
         !variables.checkPolicy ||
         variables.matchingGrants.size() != 1 ||
@@ -64,7 +64,7 @@ spec:
         !has(variables.matchingGrants[0].target) ||
         !has(variables.matchingGrants[0].target.forbidden) ||
         !(variables.reqTarget in variables.matchingGrants[0].target.forbidden)
-      message: "spec.target is forbidden by the default AccessPolicy"
+      message: "spec.target is forbidden by the default AccessCatalog"
     - expression: >-
         !variables.checkPolicy ||
         variables.matchingGrants.size() != 1 ||

@@ -16,7 +16,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
-	"github.com/axolotlcloud/jita/internal/policy"
+	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
@@ -60,8 +60,8 @@ func main() {
 	)
 
 	flag.StringVar(&providerFlag, "provider", k8sprovider.ProviderName, "Comma-separated list of built-in providers to enable.")
-	flag.StringVar(&namespace, "namespace", policy.DefaultNamespace, "Namespace watched for AccessRequests.")
-	flag.DurationVar(&pendingTimeout, "pending-timeout", policy.DefaultPendingTimeout, "How long a Pending request waits for approval before expiring.")
+	flag.StringVar(&namespace, "namespace", catalog.DefaultNamespace, "Namespace watched for AccessRequests.")
+	flag.DurationVar(&pendingTimeout, "pending-timeout", catalog.DefaultPendingTimeout, "How long a Pending request waits for approval before expiring.")
 	flag.BoolVar(&leaderElect, "leader-elect", true, "Enable Lease leader election for the controller manager.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "", "Lease name for leader election (defaults to jita-controller-<providers>).")
 	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", "jita-system", "Namespace for the leader-election Lease.")

@@ -41,7 +41,7 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: AccessRequest asks for a grant from the AccessPolicy for a limited
+        description: AccessRequest asks for a grant from the AccessCatalog for a limited
           time.
         properties:
           apiVersion:
@@ -74,7 +74,7 @@ spec:
                 - message: duration must be positive and at most 24h
                   rule: duration(self) > duration('0s') && duration(self) <= duration('24h')
               grant:
-                description: Grant is the name of a grant in the AccessPolicy.
+                description: Grant is the name of a grant in the AccessCatalog.
                 maxLength: 40
                 minLength: 1
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$

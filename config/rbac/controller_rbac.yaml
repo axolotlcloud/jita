@@ -80,7 +80,7 @@ rules:
   - apiGroups:
       - jita.axolotl.cloud
     resources:
-      - accesspolicies
+      - accesscatalogs
     verbs:
       - get
       - list

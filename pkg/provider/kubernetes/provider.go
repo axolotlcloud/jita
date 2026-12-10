@@ -27,7 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
-	"github.com/axolotlcloud/jita/internal/policy"
+	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
@@ -42,14 +42,14 @@ const (
 	AnnotationReason = "jita.axolotl.cloud/reason"
 )
 
-// AlwaysForbiddenNamespaces are refused unconditionally regardless of AccessPolicy configuration.
+// AlwaysForbiddenNamespaces are refused unconditionally regardless of AccessCatalog configuration.
 var AlwaysForbiddenNamespaces = []string{"jita", "jita-system", "kube-system"}
 
 type grantConfig struct {
 	ClusterRole string `json:"clusterRole"`
 }
 
-func parseConfig(grant v1alpha1.PolicyGrant) (grantConfig, error) {
+func parseConfig(grant v1alpha1.CatalogGrant) (grantConfig, error) {
 	if grant.Config == nil || len(bytes.TrimSpace(grant.Config.Raw)) == 0 {
 		return grantConfig{}, fmt.Errorf("grant %q requires config.clusterRole", grant.Name)
 	}
@@ -96,11 +96,11 @@ func (p *Provider) reader() client.Reader {
 	return p.Client
 }
 
-func (p *Provider) Validate(_ context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.PolicyGrant) error {
+func (p *Provider) Validate(_ context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) error {
 	if _, err := parseConfig(grant); err != nil {
 		return err
 	}
-	mode := policy.EffectiveTargetMode(grant)
+	mode := catalog.EffectiveTargetMode(grant)
 	switch mode {
 	case v1alpha1.TargetModeRequired:
 		if req.Spec.Target == "" {
@@ -121,7 +121,7 @@ func (p *Provider) Validate(_ context.Context, req *v1alpha1.AccessRequest, gran
 	return nil
 }
 
-func (p *Provider) NewGrantRef(req *v1alpha1.AccessRequest, _ v1alpha1.PolicyGrant) string {
+func (p *Provider) NewGrantRef(req *v1alpha1.AccessRequest, _ v1alpha1.CatalogGrant) string {
 	return BindingName(req.Spec.Grant, req.UID)
 }
 
@@ -252,7 +252,7 @@ func bindingRoleRef(clusterRole string) rbacv1.RoleRef {
 	}
 }
 
-func bindingSubjects(subject v1alpha1.PolicySubject) []rbacv1.Subject {
+func bindingSubjects(subject v1alpha1.CatalogSubject) []rbacv1.Subject {
 	return []rbacv1.Subject{
 		{
 			Kind:      rbacv1.ServiceAccountKind,

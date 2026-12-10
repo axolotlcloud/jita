@@ -21,7 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
-	"github.com/axolotlcloud/jita/internal/policy"
+	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
@@ -44,7 +44,7 @@ type AccessRequestReconciler struct {
 // provider-specific cache filters.
 func CacheOptions(namespace string, providers ...provider.Provider) cache.Options {
 	if namespace == "" {
-		namespace = policy.DefaultNamespace
+		namespace = catalog.DefaultNamespace
 	}
 	opts := cache.Options{
 		ByObject: map[client.Object]cache.ByObject{
@@ -65,14 +65,14 @@ func CacheOptions(namespace string, providers ...provider.Provider) cache.Option
 
 func (r *AccessRequestReconciler) namespace() string {
 	if r.Namespace == "" {
-		return policy.DefaultNamespace
+		return catalog.DefaultNamespace
 	}
 	return r.Namespace
 }
 
 func (r *AccessRequestReconciler) pendingTimeout() time.Duration {
 	if r.PendingTimeout <= 0 {
-		return policy.DefaultPendingTimeout
+		return catalog.DefaultPendingTimeout
 	}
 	return r.PendingTimeout
 }
@@ -117,14 +117,14 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	// Read AccessPolicy directly from the API server so stale cache entries
+	// Read AccessCatalog directly from the API server so stale cache entries
 	// cannot authorize a removed grant, changed subject, or forbidden target.
-	var ap v1alpha1.AccessPolicy
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessPolicyName}, &ap); err != nil {
-		return ctrl.Result{}, fmt.Errorf("read default AccessPolicy: %w", err)
+	var ap v1alpha1.AccessCatalog
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ap); err != nil {
+		return ctrl.Result{}, fmt.Errorf("read default AccessCatalog: %w", err)
 	}
 
-	grant, found := policy.FindGrant(&ap, ar.Spec.Grant)
+	grant, found := catalog.FindGrant(&ap, ar.Spec.Grant)
 	if !found {
 		return r.reconcileUnknownGrant(ctx, &ar)
 	}
@@ -171,7 +171,7 @@ func (r *AccessRequestReconciler) reconcileUnknownGrant(ctx context.Context, ar 
 		if err := r.revokeAll(ctx, ar); err != nil {
 			return ctrl.Result{}, err
 		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "PolicyValidationFailed", fmt.Sprintf("grant %q is not in the AccessPolicy", ar.Spec.Grant))
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", fmt.Sprintf("grant %q is not in the AccessCatalog", ar.Spec.Grant))
 	case v1alpha1.PhaseGranted:
 		if ar.Spec.Released {
 			if err := r.revokeAll(ctx, ar); err != nil {
@@ -244,7 +244,7 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 func (r *AccessRequestReconciler) reconcileApproved(
 	ctx context.Context,
 	ar *v1alpha1.AccessRequest,
-	ap *v1alpha1.AccessPolicy,
+	ap *v1alpha1.AccessCatalog,
 	p provider.Provider,
 ) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -263,16 +263,16 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approved request is missing status.approvedBy")
 	}
 
-	validated, err := policy.ValidateRequest(ar.Spec, ap)
+	validated, err := catalog.ValidateRequest(ar.Spec, ap)
 	if err != nil {
-		logger.Info("denying approved request that failed AccessPolicy validation", "reason", err.Error())
+		logger.Info("denying approved request that failed AccessCatalog validation", "reason", err.Error())
 		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "PolicyValidationFailed", err.Error())
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
 	}
 
-	if ar.Status.ApprovedBy == policy.SubjectUsername(validated.Subject.Namespace, validated.Subject.Name) {
+	if ar.Status.ApprovedBy == catalog.SubjectUsername(validated.Subject.Namespace, validated.Subject.Name) {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 			return ctrl.Result{}, err
 		}

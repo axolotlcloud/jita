@@ -21,22 +21,22 @@ var ErrPermanent = errors.New("permanent grant error")
 
 type GrantContext struct {
 	Request   *v1alpha1.AccessRequest
-	Grant     v1alpha1.PolicyGrant
-	Subject   v1alpha1.PolicySubject
+	Grant     v1alpha1.CatalogGrant
+	Subject   v1alpha1.CatalogSubject
 	GrantRef  string
 	ExpiresAt time.Time
 	Remaining time.Duration
 }
 
-// Provider fulfills AccessRequests whose resolved PolicyGrant.Provider matches Name().
+// Provider fulfills AccessRequests whose resolved CatalogGrant.Provider matches Name().
 type Provider interface {
 	Name() string
 
 	// Validate runs provider-specific checks before provisioning. Any error denies the request.
-	Validate(ctx context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.PolicyGrant) error
+	Validate(ctx context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) error
 
 	// NewGrantRef returns the deterministic reference persisted to status.grantRef before Grant.
-	NewGrantRef(req *v1alpha1.AccessRequest, grant v1alpha1.PolicyGrant) string
+	NewGrantRef(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) string
 
 	// Grant provisions access idempotently. Wrap ErrPermanent to deny instead of retrying.
 	Grant(ctx context.Context, gctx GrantContext) error
