@@ -1,7 +1,7 @@
 // docker/metadata-action fills this target with tags and labels in CI.
 target "docker-metadata-action" {}
 
-target "image" {
+target "default" {
   inherits   = ["docker-metadata-action"]
   context    = "."
   dockerfile = "Dockerfile"

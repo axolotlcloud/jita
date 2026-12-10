@@ -143,13 +143,13 @@ jita revoke <request-name> [--reason "<reason>"]
 `docker-bake.hcl` defines the controller image, and the release workflow builds from the same file. Check that it builds for `linux/amd64` and `linux/arm64` with [Docker Buildx Bake](https://docs.docker.com/build/bake/) (with no output set, the result stays in the build cache):
 
 ```sh
-docker buildx bake image
+docker buildx bake
 ```
 
 To load a single-platform image into the local Docker image store:
 
 ```sh
-docker buildx bake image --set image.platform=linux/amd64 --set image.tags=jita:dev --load
+docker buildx bake --set default.platform=linux/amd64 --set default.tags=jita:dev --load
 ```
 
 ## Deployment
