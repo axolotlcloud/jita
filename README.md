@@ -1,14 +1,55 @@
 # jita
 
-jita provides just-in-time Kubernetes RBAC access for low-privilege workloads and coding agents. A requester asks for a role from an `AccessPolicy` for a namespace, a duration, and a reason; after an approver approves the request, the controller creates a `RoleBinding` (or `ClusterRoleBinding`) that expires automatically. The requester can end a grant early, and an approver can revoke it at any time.
+jita provides just-in-time access for low-privilege workloads and coding agents using Kubernetes CRDs (`AccessPolicy` and `AccessRequest`). A requester asks for a grant from an `AccessPolicy` with an optional target, a duration, and a reason; after an approver approves the request, the provider controller that owns that grant provisions temporary access and revokes it automatically when it expires, is released, or is revoked.
+
+jita uses a multi-provider external-reconciler architecture: multiple in-tree or out-of-tree provider controllers can coexist on the same cluster, each reconciling only the `AccessRequest`s whose resolved grant names its provider. The built-in `kubernetes` provider manages time-limited Kubernetes `RoleBinding` and `ClusterRoleBinding` grants.
 
 ## How it works
 
-1. A cluster administrator defines the requester `ServiceAccount`, allowed roles, maximum durations, and forbidden namespaces in a cluster-scoped `AccessPolicy` named `default`.
-2. A low-privilege requester creates an `AccessRequest` in the `jita` namespace (for example, with `jita request` or `jita run`).
-3. An approver reviews the pending request and approves or denies it through the `status` subresource (`jita approve` or `jita deny`).
-4. On approval, `jita-controller` re-validates the request against the `default` `AccessPolicy`, records the binding name and expiration time in `status`, and creates a `RoleBinding` or `ClusterRoleBinding` for `spec.subject`.
-5. The binding ends when the requester sets `spec.released: true` (`jita release`), when an approver revokes it (`jita revoke`), or when `status.expiresAt` is reached. Bindings also carry `cleanup.kyverno.io/ttl` so Kyverno's cleanup controller deletes them if present, and `jita-controller` enforces `status.expiresAt` itself.
+1. A cluster administrator defines the requester `ServiceAccount` and grantable capabilities in a cluster-scoped `AccessPolicy` named `default`. Each grant specifies a `provider`, duration limits, an optional `target` policy (`Required`, `Optional`, or `None`, with `allowed` and `forbidden` sets), and an opaque `config` object owned by the provider.
+2. A low-privilege requester creates an `AccessRequest` in the `jita` namespace (`jita request` or `jita run`).
+3. The provider-agnostic `ValidatingAdmissionPolicy` validates the request against the `default` `AccessPolicy` and enforces requester update/status restrictions.
+4. An approver reviews the pending request and approves or denies it through the `status` subresource (`jita approve` or `jita deny`).
+5. On approval, the controller responsible for `grant.provider` (running in `jita-system`) re-validates the request against the uncached `default` `AccessPolicy` and its provider rules, writes `status.grantRef` and `status.expiresAt` with optimistic concurrency, and calls `Provider.Grant`.
+6. Access ends when the requester sets `spec.released: true` (`jita release`), when an approver revokes it (`jita revoke`), or when `status.expiresAt` is reached. Expiration is enforced solely by the provider controller at `status.expiresAt` across all providers.
+
+## AccessPolicy
+
+Each entry in `spec.grants` defines one requestable grant:
+
+```yaml
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: default
+spec:
+  subject:
+    name: jita-requester
+    namespace: jita
+  grants:
+    - name: pod-exec
+      provider: kubernetes
+      defaultDuration: 30m
+      maxDuration: 2h
+      target:
+        mode: Required
+        forbidden:
+          - jita
+          - jita-system
+          - kube-system
+      config:
+        clusterRole: jita-pod-exec
+    - name: cluster-admin
+      provider: kubernetes
+      defaultDuration: 15m
+      maxDuration: 1h
+      target:
+        mode: None
+      config:
+        clusterRole: cluster-admin
+```
+
+For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded with unknown fields rejected). A non-empty `spec.target` creates a `RoleBinding` in that namespace; an empty `spec.target` creates a `ClusterRoleBinding`.
 
 ## CLI
 
@@ -17,8 +58,8 @@ Build with Go (`go build ./cmd/jita`) or Nix (`nix build .#jita`). `jita` uses t
 Requester commands:
 
 ```sh
-jita request <role> [namespace] <duration> "<reason>"
-jita run <role> [namespace] <duration> "<reason>" -- <command...>
+jita request <grant> [target] <duration> "<reason>"
+jita run <grant> [target] <duration> "<reason>" -- <command...>
 jita release <request-name>
 jita ls
 ```
@@ -35,42 +76,58 @@ jita revoke <request-name>
 
 ## Deployment
 
+jita separates the control plane from request objects across two namespaces:
+
+- `jita-system`: control-plane `Deployment`s, controller `ServiceAccount`s, leader-election `Lease`s, and any provider credentials or secrets.
+- `jita`: `AccessRequest` objects and the requester `Role`/`RoleBinding`.
+
 `config/` is a Kustomize base containing:
 
 - `crd/`: `AccessRequest` and `AccessPolicy` CRDs (`jita.axolotl.cloud/v1alpha1`)
-- `accesspolicy/`: a default `AccessPolicy`
-- `policy/`: the `jita-accessrequest` `ValidatingAdmissionPolicy` and binding
-- `rbac/`: controller and requester RBAC
-- `controller/`: hardened `jita-controller` Deployment
+- `accesspolicy/`: a default `AccessPolicy` with built-in `kubernetes` grants
+- `policy/`: the provider-agnostic `jita-accessrequest` `ValidatingAdmissionPolicy` and binding
+- `rbac/`: controller (`jita-system` + `jita` + cluster `bind`) and requester (`jita`) RBAC
+- `controller/`: hardened `jita-controller` Deployment in `jita-system` (`--provider=kubernetes`, `--namespace=jita`, `--leader-elect=true`, `--leader-election-namespace=jita-system`)
 
 In your cluster overlay, configure the requester `ServiceAccount` in two places:
 
-- `spec.subject` (`name` and `namespace`) in the `default` `AccessPolicy` under `config/accesspolicy/accesspolicy.yaml` (read by both `jita-controller` and the `ValidatingAdmissionPolicy`), and
-- the requester `RoleBinding` under `config/rbac/requester_rbac.yaml`.
+- `spec.subject` (`name` and `namespace`) in `config/accesspolicy/accesspolicy.yaml` (read by both provider controllers and the `ValidatingAdmissionPolicy`), and
+- the requester `RoleBinding` in `config/rbac/requester_rbac.yaml`.
 
-The base manifests default to `ServiceAccount` `jita-requester` in namespace `jita`. Customize the `default` `AccessPolicy` and the controller's `bind` `resourceNames` list to match the exact `ClusterRole`s you want grantable in your cluster.
+The base manifests default to `ServiceAccount` `jita-requester` in namespace `jita` and a single controller replica (`replicas: 1`). Leader election is enabled by default using a per-provider `Lease` (`jita-controller-<providers>`) in namespace `jita-system` with release-on-cancel, so rolling updates and multi-replica HA deployments (`replicas > 1`) work safely without separate provider Deployments colliding on the same `Lease`. Customize the `default` `AccessPolicy` and the controller's `bind` `resourceNames` list to match the exact `ClusterRole`s you want grantable in your cluster.
+
+## Writing an out-of-tree provider
+
+External providers run as separate Deployments in `jita-system` alongside `jita-controller` and reuse `pkg/provider` and `pkg/controller`:
+
+1. Implement `provider.Provider` (`Name`, `Validate`, `NewGrantRef`, `Grant`, `Revoke`, `IsActive`). Optionally implement `provider.WatchRegistrar`, `provider.OrphanCleaner`, or `provider.CacheConfigurer` if your provider watches Kubernetes resources.
+2. Wire your provider into `controller.AccessRequestReconciler` with `controller.CacheOptions(namespace, myProvider)`, `LeaderElectionNamespace: "jita-system"`, and a distinct `LeaderElectionID` (for example, `jita-controller-<provider>`) in your own `main.go`.
+3. Grant your provider's `ServiceAccount` (in `jita-system`) `get/list/watch` on `accessrequests` and `update` on `accessrequests/status` in `jita`, `get/list/watch` on `accesspolicies`, namespaced `coordination.k8s.io/leases` and `events` in `jita-system` for leader election, plus only the external credentials it needs.
+4. Add grants with `provider: <your-provider-name>` to the `default` `AccessPolicy`. Each controller ignores `AccessRequest`s whose grant belongs to another provider.
 
 ## Security
 
 ### What the controller can do
 
-- Read and watch `AccessRequest` objects in the `jita` namespace and update only their `status` subresource. It cannot create, update, patch, or delete `AccessRequest` specs, and it uses no finalizers or leader-election leases.
+- Runs in `jita-system`, isolated from `AccessRequest` objects in `jita`.
+- Read and watch `AccessRequest` objects in the `jita` namespace and update only their `status` subresource. It cannot create, update, patch, or delete `AccessRequest` specs, and it uses no finalizers.
+- Manage leader-election `Lease` objects (`coordination.k8s.io/leases`) and leader-election `events` strictly within `jita-system` (supporting safe rolling updates and HA replicas).
 - Read and watch the `default` `AccessPolicy`.
-- Create, read, watch, and delete `RoleBinding` and `ClusterRoleBinding` objects, and `bind` only the exact `ClusterRole`s listed by `resourceNames` in its `ClusterRole`.
-- Re-validate every approved request against uncached API server state (the request, the `default` `AccessPolicy`, and any existing bindings), always refusing `jita`, `kyverno`, and `kube-system` in addition to `AccessPolicy.spec.forbiddenNamespaces`.
-- Delete bindings itself at `status.expiresAt`, so a grant never outlives its expiration even if Kyverno is not installed or unavailable.
+- With the `kubernetes` provider, create, read, watch, and delete `RoleBinding` and `ClusterRoleBinding` objects, and `bind` only the exact `ClusterRole`s listed by `resourceNames` in its `ClusterRole`.
+- Re-validate every approved request against uncached API server state (the request, the `default` `AccessPolicy`, and provider state). The `kubernetes` provider always refuses `jita`, `jita-system`, and `kube-system` even if omitted from `AccessPolicy`.
+- Revoke grants itself at `status.expiresAt`, so expiration is enforced consistently across all providers.
 
 ### What the requester identity can do
 
 - The requester `ServiceAccount` has a namespaced `RoleBinding` in the `jita` namespace granting `create`, `get`, `list`, `watch`, and `patch` on `accessrequests` only.
-- It has no access to `accessrequests/status`, no `delete` permission on `accessrequests`, and no permissions on `AccessPolicy` or RBAC resources beyond any active, approved binding.
+- It has no access to `accessrequests/status`, no `delete` permission on `accessrequests`, no permissions in `jita-system`, and no permissions on `AccessPolicy` or RBAC resources beyond any active, approved grant.
 - CRD CEL validation and the `jita-accessrequest` `ValidatingAdmissionPolicy` restrict updates from the requester `ServiceAccount` so the only permitted change is setting `spec.released` from `false` to `true`.
 
 ### Why a requester cannot approve itself
 
 1. **RBAC:** The requester `ServiceAccount` cannot write to `accessrequests/status`, which is the only way to set `status.phase: Approved`.
 2. **Admission control:** The `ValidatingAdmissionPolicy` explicitly denies any `status` subresource write from the requester `ServiceAccount`, and requires `status.approvedBy == request.userInfo.username` on any transition to `Approved`.
-3. **Controller enforcement:** The controller refuses to grant any `Approved` request whose `status.approvedBy` is empty or matches the configured requester `ServiceAccount`, and re-checks the uncached `AccessPolicy` and forbidden namespaces before creating a binding.
+3. **Controller enforcement:** The controller refuses to grant any `Approved` request whose `status.approvedBy` is empty or matches `AccessPolicy.spec.subject`, and re-checks the uncached `AccessPolicy` and provider validation before provisioning access.
 
 ## License
 

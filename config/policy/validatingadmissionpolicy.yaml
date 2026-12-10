@@ -33,43 +33,56 @@ spec:
         (!has(oldObject.status) || !has(oldObject.status.phase) || oldObject.status.phase != 'Approved')
     - name: checkPolicy
       expression: "(request.operation == 'CREATE' && !variables.isStatus) || variables.isTransitionToApproved"
-    - name: matchingRoles
-      expression: "params.spec.roles.filter(r, r.name == object.spec.role)"
-    - name: reqNamespace
-      expression: "'namespace' in object.spec ? object.spec['namespace'] : ''"
-    - name: hardcodedForbidden
-      expression: "['jita', 'kyverno', 'kube-system']"
+    - name: matchingGrants
+      expression: "params.spec.grants.filter(g, g.name == object.spec.grant)"
+    - name: reqTarget
+      expression: "has(object.spec.target) ? object.spec.target : ''"
+    - name: targetMode
+      expression: >-
+        variables.matchingGrants.size() == 1 && has(variables.matchingGrants[0].target)
+        ? variables.matchingGrants[0].target.mode
+        : 'None'
   validations:
-    - expression: "!variables.checkPolicy || variables.matchingRoles.size() == 1"
-      message: "spec.role must be defined in the default AccessPolicy"
+    - expression: "!variables.checkPolicy || variables.matchingGrants.size() == 1"
+      message: "spec.grant must be defined in the default AccessPolicy"
     - expression: >-
         !variables.checkPolicy ||
-        variables.matchingRoles.size() != 1 ||
+        variables.matchingGrants.size() != 1 ||
         !has(object.spec.duration) ||
-        duration(object.spec.duration) <= duration(variables.matchingRoles[0].maxDuration)
-      message: "spec.duration exceeds the role's maxDuration in the default AccessPolicy"
+        duration(object.spec.duration) <= duration(variables.matchingGrants[0].maxDuration)
+      message: "spec.duration exceeds the grant's maxDuration in the default AccessPolicy"
     - expression: >-
         !variables.checkPolicy ||
-        variables.matchingRoles.size() != 1 ||
-        (variables.matchingRoles[0].scope == 'Namespace' ? variables.reqNamespace != '' : variables.reqNamespace == '')
-      message: "namespace-scoped roles require spec.namespace and cluster-scoped roles forbid it"
+        variables.matchingGrants.size() != 1 ||
+        (variables.targetMode == 'Required' ? variables.reqTarget != '' :
+         variables.targetMode == 'None' ? variables.reqTarget == '' : true)
+      message: "spec.target does not satisfy the grant's target.mode"
     - expression: >-
         !variables.checkPolicy ||
-        variables.reqNamespace == '' ||
-        (
-          !(variables.reqNamespace in variables.hardcodedForbidden) &&
-          (!has(params.spec.forbiddenNamespaces) || !(variables.reqNamespace in params.spec.forbiddenNamespaces))
-        )
-      message: "spec.namespace is forbidden"
+        variables.matchingGrants.size() != 1 ||
+        variables.reqTarget == '' ||
+        !has(variables.matchingGrants[0].target) ||
+        !has(variables.matchingGrants[0].target.forbidden) ||
+        !(variables.reqTarget in variables.matchingGrants[0].target.forbidden)
+      message: "spec.target is forbidden by the default AccessPolicy"
+    - expression: >-
+        !variables.checkPolicy ||
+        variables.matchingGrants.size() != 1 ||
+        variables.reqTarget == '' ||
+        !has(variables.matchingGrants[0].target) ||
+        !has(variables.matchingGrants[0].target.allowed) ||
+        variables.matchingGrants[0].target.allowed.size() == 0 ||
+        (variables.reqTarget in variables.matchingGrants[0].target.allowed)
+      message: "spec.target is not in the grant's allowed list"
     - expression: "!(variables.isRequester && variables.isStatus)"
       message: "the requester service account cannot write AccessRequest status"
     - expression: >-
         !(variables.isRequester && !variables.isStatus && request.operation == 'UPDATE') || (
           (!has(oldObject.spec.released) || !oldObject.spec.released) &&
           has(object.spec.released) && object.spec.released &&
-          object.spec.role == oldObject.spec.role &&
+          object.spec.grant == oldObject.spec.grant &&
           object.spec.reason == oldObject.spec.reason &&
-          variables.reqNamespace == ('namespace' in oldObject.spec ? oldObject.spec['namespace'] : '') &&
+          variables.reqTarget == (has(oldObject.spec.target) ? oldObject.spec.target : '') &&
           (has(object.spec.duration) ? object.spec.duration : '') == (has(oldObject.spec.duration) ? oldObject.spec.duration : '') &&
           (has(object.metadata.finalizers) ? object.metadata.finalizers : []) == (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
           (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&

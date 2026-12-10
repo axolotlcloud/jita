@@ -17,11 +17,11 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.role
-      name: Role
+    - jsonPath: .spec.grant
+      name: Grant
       type: string
-    - jsonPath: .spec.namespace
-      name: Namespace
+    - jsonPath: .spec.target
+      name: Target
       type: string
     - jsonPath: .spec.duration
       name: Duration
@@ -41,7 +41,7 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: AccessRequest asks for a role from the AccessPolicy for a limited
+        description: AccessRequest asks for a grant from the AccessPolicy for a limited
           time.
         properties:
           apiVersion:
@@ -68,15 +68,16 @@ spec:
             properties:
               duration:
                 description: Duration is how long the grant lasts after approval.
-                  Defaults to the role's defaultDuration.
+                  Defaults to the grant's defaultDuration.
                 type: string
                 x-kubernetes-validations:
                 - message: duration must be positive and at most 24h
                   rule: duration(self) > duration('0s') && duration(self) <= duration('24h')
-              namespace:
-                description: Namespace is the namespace to grant the role in. Empty
-                  for cluster-scoped roles.
-                maxLength: 63
+              grant:
+                description: Grant is the name of a grant in the AccessPolicy.
+                maxLength: 40
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
               reason:
                 description: Reason says why the requester needs the access.
@@ -87,31 +88,28 @@ spec:
                 description: Released is set to true by the requester to end the request
                   early. Cannot be set back to false.
                 type: boolean
-              role:
-                description: Role is the name of a role in the AccessPolicy.
-                maxLength: 40
-                minLength: 1
-                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+              target:
+                description: Target scopes the grant (for example, a Kubernetes namespace
+                  or repository).
+                maxLength: 63
                 type: string
             required:
+            - grant
             - reason
-            - role
             type: object
             x-kubernetes-validations:
-            - message: role, namespace, duration, and reason are immutable
-              rule: self.role == oldSelf.role && self.reason == oldSelf.reason &&
-                has(self.__namespace__) == has(oldSelf.__namespace__) && (!has(self.__namespace__)
-                || self.__namespace__ == oldSelf.__namespace__) && has(self.duration)
-                == has(oldSelf.duration) && (!has(self.duration) || self.duration
-                == oldSelf.duration)
+            - message: grant, target, duration, and reason are immutable
+              rule: self.grant == oldSelf.grant && self.reason == oldSelf.reason &&
+                has(self.target) == has(oldSelf.target) && (!has(self.target) || self.target
+                == oldSelf.target) && has(self.duration) == has(oldSelf.duration)
+                && (!has(self.duration) || self.duration == oldSelf.duration)
             - message: released can't be set back to false
               rule: '!has(oldSelf.released) || !oldSelf.released || (has(self.released)
                 && self.released)'
           status:
             description: |-
               AccessRequestStatus is written through the status subresource, by the
-              approver (Approved, Denied, Revoked) and by the controller (everything
-              else).
+              approver (Approved, Denied, Revoked) and by the controller (everything else).
             properties:
               approvedAt:
                 description: ApprovedAt is when the request was approved.
@@ -119,11 +117,6 @@ spec:
                 type: string
               approvedBy:
                 description: ApprovedBy is the username of the approver.
-                type: string
-              bindingName:
-                description: |-
-                  BindingName is the name of the RoleBinding or ClusterRoleBinding.
-                  The controller sets it before it creates the binding.
                 type: string
               conditions:
                 description: Conditions describe the latest observations of the request.
@@ -187,10 +180,14 @@ spec:
                 x-kubernetes-list-type: map
               expiresAt:
                 description: |-
-                  ExpiresAt is when the grant ends. The controller sets it before it
-                  creates the binding and deletes the binding at this time at the
-                  latest.
+                  ExpiresAt is when the grant ends. The controller persists it before
+                  provisioning and revokes the grant at this time at the latest.
                 format: date-time
+                type: string
+              grantRef:
+                description: |-
+                  GrantRef is the provider-assigned reference for the provisioned grant.
+                  The controller persists it before calling the provider.
                 type: string
               phase:
                 description: Phase is the state of the request.

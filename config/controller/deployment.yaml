@@ -2,14 +2,12 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: jita-controller
-  namespace: jita
+  namespace: jita-system
   labels:
     app.kubernetes.io/name: jita-controller
     app.kubernetes.io/part-of: jita
 spec:
   replicas: 1
-  strategy:
-    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: jita-controller
@@ -31,7 +29,10 @@ spec:
         - name: manager
           image: ghcr.io/axolotlcloud/jita:latest
           args:
+            - --provider=kubernetes
             - --namespace=jita
+            - --leader-elect=true
+            - --leader-election-namespace=jita-system
             - --health-probe-bind-address=:8081
             - --metrics-bind-address=0
           ports:

@@ -1,0 +1,386 @@
+// Package kubernetes implements the built-in jita provider that provisions
+// time-limited Kubernetes RoleBindings and ClusterRoleBindings.
+package kubernetes
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/policy"
+	"github.com/axolotlcloud/jita/pkg/provider"
+)
+
+const (
+	ProviderName = "kubernetes"
+
+	LabelManagedBy = "app.kubernetes.io/managed-by"
+	ManagedByValue = "jita"
+	LabelRole      = "jita.axolotl.cloud/role"
+	LabelRequest   = "jita.axolotl.cloud/request"
+
+	AnnotationReason = "jita.axolotl.cloud/reason"
+)
+
+// AlwaysForbiddenNamespaces are refused unconditionally regardless of AccessPolicy configuration.
+var AlwaysForbiddenNamespaces = []string{"jita", "jita-system", "kube-system"}
+
+type grantConfig struct {
+	ClusterRole string `json:"clusterRole"`
+}
+
+func parseConfig(grant v1alpha1.PolicyGrant) (grantConfig, error) {
+	if grant.Config == nil || len(bytes.TrimSpace(grant.Config.Raw)) == 0 {
+		return grantConfig{}, fmt.Errorf("grant %q requires config.clusterRole", grant.Name)
+	}
+	var cfg grantConfig
+	dec := json.NewDecoder(bytes.NewReader(grant.Config.Raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return grantConfig{}, fmt.Errorf("grant %q has invalid kubernetes config: %w", grant.Name, err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return grantConfig{}, fmt.Errorf("grant %q has trailing data in kubernetes config", grant.Name)
+	}
+	if cfg.ClusterRole == "" {
+		return grantConfig{}, fmt.Errorf("grant %q has empty config.clusterRole", grant.Name)
+	}
+	return cfg, nil
+}
+
+// BindingName returns jita-<grant>-<short id> derived from the request UID so
+// recreated requests with the same name never collide with prior bindings.
+func BindingName(grant string, uid types.UID) string {
+	sum := sha256.Sum256([]byte(uid))
+	shortID := hex.EncodeToString(sum[:4])
+	return fmt.Sprintf("jita-%s-%s", grant, shortID)
+}
+
+type Provider struct {
+	Client    client.Client
+	APIReader client.Reader
+}
+
+func New() *Provider {
+	return &Provider{}
+}
+
+func (p *Provider) Name() string {
+	return ProviderName
+}
+
+func (p *Provider) reader() client.Reader {
+	if p.APIReader != nil {
+		return p.APIReader
+	}
+	return p.Client
+}
+
+func (p *Provider) Validate(_ context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.PolicyGrant) error {
+	if _, err := parseConfig(grant); err != nil {
+		return err
+	}
+	mode := policy.EffectiveTargetMode(grant)
+	switch mode {
+	case v1alpha1.TargetModeRequired:
+		if req.Spec.Target == "" {
+			return fmt.Errorf("grant %q requires a target namespace", grant.Name)
+		}
+	case v1alpha1.TargetModeNone:
+		if req.Spec.Target != "" {
+			return fmt.Errorf("grant %q forbids a target namespace", grant.Name)
+		}
+	case v1alpha1.TargetModeOptional:
+	default:
+		return fmt.Errorf("grant %q has unknown target mode %q", grant.Name, mode)
+	}
+
+	if req.Spec.Target != "" && slices.Contains(AlwaysForbiddenNamespaces, req.Spec.Target) {
+		return fmt.Errorf("namespace %q is forbidden", req.Spec.Target)
+	}
+	return nil
+}
+
+func (p *Provider) NewGrantRef(req *v1alpha1.AccessRequest, _ v1alpha1.PolicyGrant) string {
+	return BindingName(req.Spec.Grant, req.UID)
+}
+
+func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error {
+	cfg, err := parseConfig(gctx.Grant)
+	if err != nil {
+		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+	}
+
+	if gctx.Request.Spec.Target != "" {
+		if slices.Contains(AlwaysForbiddenNamespaces, gctx.Request.Spec.Target) {
+			return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrPermanent, gctx.Request.Spec.Target)
+		}
+		return p.ensureRoleBinding(ctx, gctx, cfg.ClusterRole)
+	}
+	return p.ensureClusterRoleBinding(ctx, gctx, cfg.ClusterRole)
+}
+
+func (p *Provider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) error {
+	if grantRef != "" {
+		if req.Spec.Target != "" {
+			rb := &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      grantRef,
+					Namespace: req.Spec.Target,
+				},
+			}
+			if err := client.IgnoreNotFound(p.Client.Delete(ctx, rb)); err != nil {
+				return err
+			}
+		} else {
+			crb := &rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: grantRef,
+				},
+			}
+			if err := client.IgnoreNotFound(p.Client.Delete(ctx, crb)); err != nil {
+				return err
+			}
+		}
+	}
+	// Also clean up any stale bindings matching this request name from the filtered cache.
+	return p.cleanupBindings(ctx, p.Client, req.Name)
+}
+
+func (p *Provider) IsActive(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) (bool, error) {
+	if grantRef == "" {
+		return false, nil
+	}
+	if req.Spec.Target != "" {
+		var rb rbacv1.RoleBinding
+		err := p.reader().Get(ctx, types.NamespacedName{Namespace: req.Spec.Target, Name: grantRef}, &rb)
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	var crb rbacv1.ClusterRoleBinding
+	err := p.reader().Get(ctx, types.NamespacedName{Name: grantRef}, &crb)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (p *Provider) CleanupOrphans(ctx context.Context, requestName string) error {
+	return p.cleanupBindings(ctx, p.reader(), requestName)
+}
+
+func (p *Provider) ConfigureCache(opts *cache.Options) {
+	if opts.ByObject == nil {
+		opts.ByObject = map[client.Object]cache.ByObject{}
+	}
+	managedSelector := labels.SelectorFromSet(labels.Set{
+		LabelManagedBy: ManagedByValue,
+	})
+	opts.ByObject[&rbacv1.RoleBinding{}] = cache.ByObject{Label: managedSelector}
+	opts.ByObject[&rbacv1.ClusterRoleBinding{}] = cache.ByObject{Label: managedSelector}
+}
+
+func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(requestName string) reconcile.Request) error {
+	if p.Client == nil {
+		p.Client = mgr.GetClient()
+	}
+	if p.APIReader == nil {
+		p.APIReader = mgr.GetAPIReader()
+	}
+
+	mapFn := func(_ context.Context, obj client.Object) []reconcile.Request {
+		lbls := obj.GetLabels()
+		if lbls[LabelManagedBy] != ManagedByValue {
+			return nil
+		}
+		reqName := lbls[LabelRequest]
+		if reqName == "" {
+			return nil
+		}
+		return []reconcile.Request{enqueue(reqName)}
+	}
+	managed := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return obj.GetLabels()[LabelManagedBy] == ManagedByValue
+	})
+
+	b.Watches(&rbacv1.RoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapFn), builder.WithPredicates(managed))
+	b.Watches(&rbacv1.ClusterRoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapFn), builder.WithPredicates(managed))
+	return nil
+}
+
+func bindingMetadata(gctx provider.GrantContext) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name: gctx.GrantRef,
+		Labels: map[string]string{
+			LabelManagedBy: ManagedByValue,
+			LabelRole:      gctx.Request.Spec.Grant,
+			LabelRequest:   gctx.Request.Name,
+		},
+		Annotations: map[string]string{
+			AnnotationReason: gctx.Request.Spec.Reason,
+		},
+	}
+}
+
+func bindingRoleRef(clusterRole string) rbacv1.RoleRef {
+	return rbacv1.RoleRef{
+		APIGroup: rbacv1.GroupName,
+		Kind:     "ClusterRole",
+		Name:     clusterRole,
+	}
+}
+
+func bindingSubjects(subject v1alpha1.PolicySubject) []rbacv1.Subject {
+	return []rbacv1.Subject{
+		{
+			Kind:      rbacv1.ServiceAccountKind,
+			Name:      subject.Name,
+			Namespace: subject.Namespace,
+		},
+	}
+}
+
+func matchesExistingBinding(
+	gctx provider.GrantContext,
+	clusterRole string,
+	lbls map[string]string,
+	roleRef rbacv1.RoleRef,
+	subjects []rbacv1.Subject,
+) bool {
+	if lbls[LabelManagedBy] != ManagedByValue || lbls[LabelRequest] != gctx.Request.Name {
+		return false
+	}
+	if roleRef != bindingRoleRef(clusterRole) {
+		return false
+	}
+	expected := bindingSubjects(gctx.Subject)
+	if len(subjects) != len(expected) {
+		return false
+	}
+	return subjects[0] == expected[0]
+}
+
+func (p *Provider) ensureRoleBinding(ctx context.Context, gctx provider.GrantContext, clusterRole string) error {
+	ns := gctx.Request.Spec.Target
+	key := types.NamespacedName{Namespace: ns, Name: gctx.GrantRef}
+
+	var existing rbacv1.RoleBinding
+	err := p.reader().Get(ctx, key, &existing)
+	if err == nil {
+		if !matchesExistingBinding(gctx, clusterRole, existing.Labels, existing.RoleRef, existing.Subjects) {
+			return fmt.Errorf("existing RoleBinding %s/%s does not match AccessRequest %s", ns, gctx.GrantRef, gctx.Request.Name)
+		}
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	rb := &rbacv1.RoleBinding{
+		ObjectMeta: bindingMetadata(gctx),
+		RoleRef:    bindingRoleRef(clusterRole),
+		Subjects:   bindingSubjects(gctx.Subject),
+	}
+	rb.Namespace = ns
+	if err := p.Client.Create(ctx, rb); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: namespace %q does not exist", provider.ErrPermanent, ns)
+		}
+		if apierrors.IsAlreadyExists(err) {
+			if getErr := p.reader().Get(ctx, key, &existing); getErr != nil {
+				return getErr
+			}
+			if !matchesExistingBinding(gctx, clusterRole, existing.Labels, existing.RoleRef, existing.Subjects) {
+				return fmt.Errorf("existing RoleBinding %s/%s does not match AccessRequest %s", ns, gctx.GrantRef, gctx.Request.Name)
+			}
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (p *Provider) ensureClusterRoleBinding(ctx context.Context, gctx provider.GrantContext, clusterRole string) error {
+	key := types.NamespacedName{Name: gctx.GrantRef}
+
+	var existing rbacv1.ClusterRoleBinding
+	err := p.reader().Get(ctx, key, &existing)
+	if err == nil {
+		if !matchesExistingBinding(gctx, clusterRole, existing.Labels, existing.RoleRef, existing.Subjects) {
+			return fmt.Errorf("existing ClusterRoleBinding %s does not match AccessRequest %s", gctx.GrantRef, gctx.Request.Name)
+		}
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	crb := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: bindingMetadata(gctx),
+		RoleRef:    bindingRoleRef(clusterRole),
+		Subjects:   bindingSubjects(gctx.Subject),
+	}
+	if err := p.Client.Create(ctx, crb); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			if getErr := p.reader().Get(ctx, key, &existing); getErr != nil {
+				return getErr
+			}
+			if !matchesExistingBinding(gctx, clusterRole, existing.Labels, existing.RoleRef, existing.Subjects) {
+				return fmt.Errorf("existing ClusterRoleBinding %s does not match AccessRequest %s", gctx.GrantRef, gctx.Request.Name)
+			}
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (p *Provider) cleanupBindings(ctx context.Context, listReader client.Reader, requestName string) error {
+	selector := labels.SelectorFromSet(labels.Set{
+		LabelManagedBy: ManagedByValue,
+		LabelRequest:   requestName,
+	})
+
+	var rbList rbacv1.RoleBindingList
+	if err := listReader.List(ctx, &rbList, &client.ListOptions{LabelSelector: selector}); err != nil {
+		return err
+	}
+	for i := range rbList.Items {
+		if err := client.IgnoreNotFound(p.Client.Delete(ctx, &rbList.Items[i])); err != nil {
+			return err
+		}
+	}
+
+	var crbList rbacv1.ClusterRoleBindingList
+	if err := listReader.List(ctx, &crbList, &client.ListOptions{LabelSelector: selector}); err != nil {
+		return err
+	}
+	for i := range crbList.Items {
+		if err := client.IgnoreNotFound(p.Client.Delete(ctx, &crbList.Items[i])); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -4,16 +4,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,11 +27,13 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
-	"github.com/axolotlcloud/jita/internal/policy"
+	"github.com/axolotlcloud/jita/pkg/provider"
+	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
 
 const testRequesterUsername = "system:serviceaccount:jita:jita-requester"
@@ -37,6 +43,7 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{
 		corev1.AddToScheme,
+		coordinationv1.AddToScheme,
 		rbacv1.AddToScheme,
 		admissionv1.AddToScheme,
 		v1alpha1.AddToScheme,
@@ -71,7 +78,7 @@ func startTestEnv(t *testing.T) (*rest.Config, client.Client, *runtime.Scheme) {
 	}
 
 	ctx := context.Background()
-	for _, ns := range []string{"jita", "app", "other", "kyverno"} {
+	for _, ns := range []string{"jita", "jita-system", "app", "other"} {
 		if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil && !apierrors.IsAlreadyExists(err) {
 			t.Fatalf("create namespace %s: %v", ns, err)
 		}
@@ -125,9 +132,9 @@ func waitForVAPActive(t *testing.T, ctx context.Context, c client.Client) {
 				Namespace:    "jita",
 			},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "not-a-real-role",
-				Namespace: "app",
-				Reason:    "probe",
+				Grant:  "not-a-real-grant",
+				Target: "app",
+				Reason: "probe",
 			},
 		}
 		err := c.Create(ctx, probe)
@@ -159,12 +166,85 @@ func dur(d time.Duration) *metav1.Duration {
 	return &metav1.Duration{Duration: d}
 }
 
+func startController(t *testing.T, cfg *rest.Config, scheme *runtime.Scheme, pendingTimeout time.Duration, providers ...provider.Provider) *AccessRequestReconciler {
+	t.Helper()
+	skipNameValidation := true
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme:                 scheme,
+		Cache:                  CacheOptions("jita", providers...),
+		Controller:             config.Controller{SkipNameValidation: &skipNameValidation},
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		LeaderElection:         false,
+	})
+	if err != nil {
+		t.Fatalf("create manager: %v", err)
+	}
+
+	r := &AccessRequestReconciler{
+		Client:         mgr.GetClient(),
+		APIReader:      mgr.GetAPIReader(),
+		Providers:      providers,
+		Namespace:      "jita",
+		PendingTimeout: pendingTimeout,
+	}
+	if err := r.SetupWithManager(mgr); err != nil {
+		t.Fatalf("setup controller: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- mgr.Start(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Errorf("manager exited with error: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("timed out waiting for manager shutdown")
+		}
+	})
+
+	if !mgr.GetCache().WaitForCacheSync(ctx) {
+		t.Fatal("manager cache failed to sync")
+	}
+	return r
+}
+
 func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	cfg, adminClient, scheme := startTestEnv(t)
 	ctx := context.Background()
 
 	var accessPolicy v1alpha1.AccessPolicy
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
+
+	// Add extra grants exercising Optional mode, omitted target (None), and allowed lists.
+	accessPolicy.Spec.Grants = append(accessPolicy.Spec.Grants,
+		v1alpha1.PolicyGrant{
+			Name:            "optional-allowlist",
+			Provider:        "custom",
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+			Target: &v1alpha1.TargetPolicy{
+				Mode:      v1alpha1.TargetModeOptional,
+				Allowed:   []string{"staging", "prod"},
+				Forbidden: []string{"prod"},
+			},
+		},
+		v1alpha1.PolicyGrant{
+			Name:            "implicit-none",
+			Provider:        "custom",
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		},
+	)
+	if err := adminClient.Update(ctx, &accessPolicy); err != nil {
+		t.Fatalf("extend AccessPolicy grants: %v", err)
+	}
 
 	var vap admissionv1.ValidatingAdmissionPolicy
 	var vapBinding admissionv1.ValidatingAdmissionPolicyBinding
@@ -173,22 +253,22 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	waitForVAPActive(t, ctx, adminClient)
 
 	// Include system:masters so RBAC allows every call and every rejection
-	// below comes directly from CRD CEL or the ValidatingAdmissionPolicy.
+	// comes directly from CRD CEL or the ValidatingAdmissionPolicy.
 	requesterClient := impersonatedClient(t, cfg, scheme, testRequesterUsername, "system:masters")
 	aliceClient := impersonatedClient(t, cfg, scheme, "alice", "system:masters")
-	controllerClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita:jita-controller", "system:masters")
+	controllerClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita-system:jita-controller", "system:masters")
 
-	t.Run("rejects unknown role", func(t *testing.T) {
+	t.Run("rejects unknown grant", func(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "bad-role-", Namespace: "jita"},
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "bad-grant-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "nonexistent",
-				Namespace: "app",
-				Reason:    "test",
+				Grant:  "nonexistent",
+				Target: "app",
+				Reason: "test",
 			},
 		}
 		if err := requesterClient.Create(ctx, ar); err == nil {
-			t.Fatal("expected unknown role to be rejected")
+			t.Fatal("expected unknown grant to be rejected")
 		}
 	})
 
@@ -196,10 +276,10 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "bad-dur-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "secrets-reader",
-				Namespace: "app",
-				Duration:  dur(3 * time.Hour),
-				Reason:    "test",
+				Grant:    "secrets-reader",
+				Target:   "app",
+				Duration: dur(3 * time.Hour),
+				Reason:   "test",
 			},
 		}
 		if err := requesterClient.Create(ctx, ar); err == nil {
@@ -207,89 +287,85 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects forbidden namespaces", func(t *testing.T) {
-		for _, ns := range []string{"jita", "kyverno", "kube-system"} {
+	t.Run("enforces target modes Required, None, omitted, and Optional", func(t *testing.T) {
+		// Required without target -> rejected.
+		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "req-empty-", Namespace: "jita"},
+			Spec:       v1alpha1.AccessRequestSpec{Grant: "pod-exec", Reason: "test"},
+		}); err == nil {
+			t.Fatal("expected Required grant without target to be rejected")
+		}
+
+		// Explicit None with target -> rejected.
+		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "none-set-", Namespace: "jita"},
+			Spec:       v1alpha1.AccessRequestSpec{Grant: "cluster-admin", Target: "app", Reason: "test"},
+		}); err == nil {
+			t.Fatal("expected None grant with target to be rejected")
+		}
+
+		// Explicit None without target -> accepted.
+		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "none-ok-", Namespace: "jita"},
+			Spec:       v1alpha1.AccessRequestSpec{Grant: "cluster-admin", Duration: dur(15 * time.Minute), Reason: "test"},
+		}); err != nil {
+			t.Fatalf("expected valid None grant to succeed: %v", err)
+		}
+
+		// Omitted target policy defaults to None -> rejects non-empty, accepts empty.
+		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "imp-none-bad-", Namespace: "jita"},
+			Spec:       v1alpha1.AccessRequestSpec{Grant: "implicit-none", Target: "app", Reason: "test"},
+		}); err == nil {
+			t.Fatal("expected omitted target policy with target to be rejected")
+		}
+		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "imp-none-ok-", Namespace: "jita"},
+			Spec:       v1alpha1.AccessRequestSpec{Grant: "implicit-none", Reason: "test"},
+		}); err != nil {
+			t.Fatalf("expected omitted target policy without target to succeed: %v", err)
+		}
+
+		// Optional accepts empty target and allowed target, rejects unlisted and forbidden.
+		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "opt-empty-", Namespace: "jita"},
+			Spec:       v1alpha1.AccessRequestSpec{Grant: "optional-allowlist", Reason: "test"},
+		}); err != nil {
+			t.Fatalf("expected Optional grant without target to succeed: %v", err)
+		}
+		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "opt-allowed-", Namespace: "jita"},
+			Spec:       v1alpha1.AccessRequestSpec{Grant: "optional-allowlist", Target: "staging", Reason: "test"},
+		}); err != nil {
+			t.Fatalf("expected Optional grant with allowed target to succeed: %v", err)
+		}
+		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "opt-unlisted-", Namespace: "jita"},
+			Spec:       v1alpha1.AccessRequestSpec{Grant: "optional-allowlist", Target: "dev", Reason: "test"},
+		}); err == nil || !strings.Contains(err.Error(), "allowed list") {
+			t.Fatalf("expected unlisted target to be rejected by allowlist, got %v", err)
+		}
+		if err := requesterClient.Create(ctx, &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "opt-forb-", Namespace: "jita"},
+			Spec:       v1alpha1.AccessRequestSpec{Grant: "optional-allowlist", Target: "prod", Reason: "test"},
+		}); err == nil || !strings.Contains(err.Error(), "forbidden") {
+			t.Fatalf("expected forbidden target to be rejected, got %v", err)
+		}
+	})
+
+	t.Run("rejects policy forbidden targets", func(t *testing.T) {
+		for _, target := range []string{"jita", "jita-system", "kube-system"} {
 			ar := &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{GenerateName: "bad-ns-", Namespace: "jita"},
 				Spec: v1alpha1.AccessRequestSpec{
-					Role:      "secrets-reader",
-					Namespace: ns,
-					Reason:    "test",
+					Grant:  "secrets-reader",
+					Target: target,
+					Reason: "test",
 				},
 			}
 			if err := requesterClient.Create(ctx, ar); err == nil {
-				t.Fatalf("expected forbidden namespace %q to be rejected", ns)
+				t.Fatalf("expected forbidden target %q to be rejected", target)
 			}
-		}
-	})
-
-	t.Run("rejects policy extra forbidden namespace and hardcoded forbidden even if omitted from policy", func(t *testing.T) {
-		var ap v1alpha1.AccessPolicy
-		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ap); err != nil {
-			t.Fatalf("get access policy: %v", err)
-		}
-		orig := append([]string(nil), ap.Spec.ForbiddenNamespaces...)
-		ap.Spec.ForbiddenNamespaces = []string{"secret-ops"}
-		if err := adminClient.Update(ctx, &ap); err != nil {
-			t.Fatalf("update access policy: %v", err)
-		}
-		defer func() {
-			var restore v1alpha1.AccessPolicy
-			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &restore); err == nil {
-				restore.Spec.ForbiddenNamespaces = orig
-				_ = adminClient.Update(ctx, &restore)
-			}
-		}()
-
-		for _, ns := range []string{"secret-ops", "jita", "kyverno", "kube-system"} {
-			ar := &v1alpha1.AccessRequest{
-				ObjectMeta: metav1.ObjectMeta{GenerateName: "forb-", Namespace: "jita"},
-				Spec: v1alpha1.AccessRequestSpec{
-					Role:      "secrets-reader",
-					Namespace: ns,
-					Reason:    "test",
-				},
-			}
-			if err := requesterClient.Create(ctx, ar); err == nil {
-				t.Fatalf("expected namespace %q to be rejected", ns)
-			}
-		}
-	})
-
-	t.Run("enforces scope vs namespace presence", func(t *testing.T) {
-		ar1 := &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "no-ns-", Namespace: "jita"},
-			Spec: v1alpha1.AccessRequestSpec{
-				Role:   "pod-exec",
-				Reason: "test",
-			},
-		}
-		if err := requesterClient.Create(ctx, ar1); err == nil {
-			t.Fatal("expected namespace-scoped role without namespace to be rejected")
-		}
-
-		ar2 := &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "with-ns-", Namespace: "jita"},
-			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "cluster-admin",
-				Namespace: "app",
-				Reason:    "test",
-			},
-		}
-		if err := requesterClient.Create(ctx, ar2); err == nil {
-			t.Fatal("expected cluster-scoped role with namespace to be rejected")
-		}
-
-		ar3 := &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "cluster-ok-", Namespace: "jita"},
-			Spec: v1alpha1.AccessRequestSpec{
-				Role:     "cluster-admin",
-				Duration: dur(15 * time.Minute),
-				Reason:   "inspect cluster",
-			},
-		}
-		if err := requesterClient.Create(ctx, ar3); err != nil {
-			t.Fatalf("expected valid cluster-scoped request to succeed: %v", err)
 		}
 	})
 
@@ -297,10 +373,10 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "requester-rules-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "pod-exec",
-				Namespace: "app",
-				Duration:  dur(30 * time.Minute),
-				Reason:    "debug pod",
+				Grant:    "pod-exec",
+				Target:   "app",
+				Duration: dur(30 * time.Minute),
+				Reason:   "debug pod",
 			},
 		}
 		if err := requesterClient.Create(ctx, ar); err != nil {
@@ -361,10 +437,10 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "custom-subj-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "pod-exec",
-				Namespace: "app",
-				Duration:  dur(15 * time.Minute),
-				Reason:    "test custom subject",
+				Grant:    "pod-exec",
+				Target:   "app",
+				Duration: dur(15 * time.Minute),
+				Reason:   "test custom subject",
 			},
 		}
 		if err := customRequester.Create(ctx, ar); err != nil {
@@ -384,10 +460,10 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "approve-check-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "pod-operator",
-				Namespace: "app",
-				Duration:  dur(30 * time.Minute),
-				Reason:    "restart pod",
+				Grant:    "pod-operator",
+				Target:   "app",
+				Duration: dur(30 * time.Minute),
+				Reason:   "restart pod",
 			},
 		}
 		if err := requesterClient.Create(ctx, ar); err != nil {
@@ -415,7 +491,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 
 		step1 := good.DeepCopy()
-		step1.Status.BindingName = "jita-pod-operator-12345678"
+		step1.Status.GrantRef = "jita-pod-operator-12345678"
 		exp := metav1.NewTime(time.Now().Add(30 * time.Minute))
 		step1.Status.ExpiresAt = &exp
 		if err := controllerClient.Status().Update(ctx, step1); err != nil {
@@ -445,11 +521,11 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 		waitUntil(t, 10*time.Second, "VAP denies when AccessPolicy is missing", func() bool {
 			ar := &v1alpha1.AccessRequest{
-				ObjectMeta: metav1.ObjectMeta{GenerateName: "no-cat-", Namespace: "jita"},
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "no-pol-", Namespace: "jita"},
 				Spec: v1alpha1.AccessRequestSpec{
-					Role:      "pod-exec",
-					Namespace: "app",
-					Reason:    "test",
+					Grant:  "pod-exec",
+					Target: "app",
+					Reason: "test",
 				},
 			}
 			err := requesterClient.Create(ctx, ar)
@@ -462,52 +538,6 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	})
 }
 
-func startController(t *testing.T, cfg *rest.Config, scheme *runtime.Scheme, pendingTimeout time.Duration) *AccessRequestReconciler {
-	t.Helper()
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:                 scheme,
-		Cache:                  CacheOptions("jita"),
-		Metrics:                metricsserver.Options{BindAddress: "0"},
-		HealthProbeBindAddress: "0",
-		LeaderElection:         false,
-	})
-	if err != nil {
-		t.Fatalf("create manager: %v", err)
-	}
-
-	r := &AccessRequestReconciler{
-		Client:         mgr.GetClient(),
-		APIReader:      mgr.GetAPIReader(),
-		Namespace:      "jita",
-		PendingTimeout: pendingTimeout,
-	}
-	if err := r.SetupWithManager(mgr); err != nil {
-		t.Fatalf("setup controller: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- mgr.Start(ctx)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case err := <-errCh:
-			if err != nil {
-				t.Errorf("manager exited with error: %v", err)
-			}
-		case <-time.After(10 * time.Second):
-			t.Errorf("timed out waiting for manager shutdown")
-		}
-	})
-
-	if !mgr.GetCache().WaitForCacheSync(ctx) {
-		t.Fatal("manager cache failed to sync")
-	}
-	return r
-}
-
 func TestControllerLifecycleAndSecurity(t *testing.T) {
 	cfg, c, scheme := startTestEnv(t)
 	ctx := context.Background()
@@ -515,16 +545,40 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 	var accessPolicy v1alpha1.AccessPolicy
 	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
 
-	startController(t, cfg, scheme, 3*time.Second)
+	// Add a kubernetes grant with no forbidden list to verify provider-level hardcoded defense-in-depth,
+	// plus a grant with bad config to verify provider config validation.
+	accessPolicy.Spec.Grants = append(accessPolicy.Spec.Grants,
+		v1alpha1.PolicyGrant{
+			Name:            "unrestricted-k8s",
+			Provider:        k8sprovider.ProviderName,
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+			Target:          &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeOptional},
+			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"jita-secrets-reader"}`)},
+		},
+		v1alpha1.PolicyGrant{
+			Name:            "bad-config-k8s",
+			Provider:        k8sprovider.ProviderName,
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+			Target:          &v1alpha1.TargetPolicy{Mode: v1alpha1.TargetModeRequired},
+			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"admin","bogus":true}`)},
+		},
+	)
+	if err := c.Update(ctx, &accessPolicy); err != nil {
+		t.Fatalf("update AccessPolicy: %v", err)
+	}
+
+	startController(t, cfg, scheme, 3*time.Second, k8sprovider.New())
 
 	t.Run("namespace grant lifecycle: Pending -> Approved -> Granted -> Released", func(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "ns-rel-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "secrets-reader",
-				Namespace: "app",
-				Duration:  dur(30 * time.Minute),
-				Reason:    "check app secret",
+				Grant:    "secrets-reader",
+				Target:   "app",
+				Duration: dur(30 * time.Minute),
+				Reason:   "check app secret",
 			},
 		}
 		if err := c.Create(ctx, ar); err != nil {
@@ -551,8 +605,9 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhaseGranted
 		})
 
-		if cur.Status.BindingName != policy.BindingName("secrets-reader", cur.UID) {
-			t.Fatalf("bindingName = %q, want %q", cur.Status.BindingName, policy.BindingName("secrets-reader", cur.UID))
+		wantRef := k8sprovider.BindingName("secrets-reader", cur.UID)
+		if cur.Status.GrantRef != wantRef {
+			t.Fatalf("grantRef = %q, want %q", cur.Status.GrantRef, wantRef)
 		}
 		if cur.Status.ExpiresAt == nil || !cur.Status.ExpiresAt.After(time.Now()) {
 			t.Fatalf("unexpected expiresAt: %v", cur.Status.ExpiresAt)
@@ -562,19 +617,18 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		}
 
 		var rb rbacv1.RoleBinding
-		if err := c.Get(ctx, types.NamespacedName{Namespace: "app", Name: cur.Status.BindingName}, &rb); err != nil {
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "app", Name: cur.Status.GrantRef}, &rb); err != nil {
 			t.Fatalf("get RoleBinding: %v", err)
 		}
-		if rb.Labels[policy.LabelManagedBy] != "jita" ||
-			rb.Labels[policy.LabelRole] != "secrets-reader" ||
-			rb.Labels[policy.LabelRequest] != cur.Name {
+		if rb.Labels[k8sprovider.LabelManagedBy] != "jita" ||
+			rb.Labels[k8sprovider.LabelRole] != "secrets-reader" ||
+			rb.Labels[k8sprovider.LabelRequest] != cur.Name {
 			t.Fatalf("unexpected RoleBinding labels: %v", rb.Labels)
 		}
-		ttl, err := time.ParseDuration(rb.Labels[policy.LabelKyvernoTTL])
-		if err != nil || ttl <= 0 || ttl > 30*time.Minute {
-			t.Fatalf("unexpected TTL label %q (err=%v)", rb.Labels[policy.LabelKyvernoTTL], err)
+		if len(rb.Labels) != 3 {
+			t.Fatalf("expected exactly 3 labels on RoleBinding, got %v", rb.Labels)
 		}
-		if rb.Annotations[policy.AnnotationReason] != "check app secret" {
+		if rb.Annotations[k8sprovider.AnnotationReason] != "check app secret" {
 			t.Fatalf("unexpected reason annotation: %v", rb.Annotations)
 		}
 		if rb.RoleRef.APIGroup != rbacv1.GroupName || rb.RoleRef.Kind != "ClusterRole" || rb.RoleRef.Name != "jita-secrets-reader" {
@@ -594,7 +648,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				return false
 			}
 			var check rbacv1.RoleBinding
-			return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "app", Name: cur.Status.BindingName}, &check))
+			return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "app", Name: cur.Status.GrantRef}, &check))
 		})
 	})
 
@@ -602,7 +656,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "cluster-rev-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:   "cluster-admin",
+				Grant:  "cluster-admin",
 				Reason: "cluster maintenance",
 			},
 		}
@@ -631,15 +685,18 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		})
 
 		var crb rbacv1.ClusterRoleBinding
-		if err := c.Get(ctx, types.NamespacedName{Name: cur.Status.BindingName}, &crb); err != nil {
+		if err := c.Get(ctx, types.NamespacedName{Name: cur.Status.GrantRef}, &crb); err != nil {
 			t.Fatalf("get ClusterRoleBinding: %v", err)
 		}
-		if crb.RoleRef.Name != "cluster-admin" || crb.Labels[policy.LabelRole] != "cluster-admin" {
+		if crb.RoleRef.Name != "cluster-admin" || crb.Labels[k8sprovider.LabelRole] != "cluster-admin" {
 			t.Fatalf("unexpected ClusterRoleBinding: %+v", crb)
 		}
-		ttl, err := time.ParseDuration(crb.Labels[policy.LabelKyvernoTTL])
-		if err != nil || ttl <= 14*time.Minute || ttl > 15*time.Minute {
-			t.Fatalf("expected ~15m default TTL, got %q", crb.Labels[policy.LabelKyvernoTTL])
+		if cur.Status.ExpiresAt == nil {
+			t.Fatal("expected expiresAt to be populated")
+		}
+		rem := time.Until(cur.Status.ExpiresAt.Time)
+		if rem <= 14*time.Minute || rem > 15*time.Minute {
+			t.Fatalf("expected ~15m default expiry, got remaining %s", rem)
 		}
 
 		cur.Status.Phase = v1alpha1.PhaseRevoked
@@ -649,7 +706,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 
 		waitUntil(t, 10*time.Second, "ClusterRoleBinding deleted and Revoked condition set", func() bool {
 			var check rbacv1.ClusterRoleBinding
-			if !apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Name: cur.Status.BindingName}, &check)) {
+			if !apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Name: cur.Status.GrantRef}, &check)) {
 				return false
 			}
 			var latest v1alpha1.AccessRequest
@@ -661,14 +718,14 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		})
 	})
 
-	t.Run("controller deletes binding at expiresAt itself and marks Expired", func(t *testing.T) {
+	t.Run("controller revokes binding at expiresAt itself and marks Expired", func(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "short-exp-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "pod-exec",
-				Namespace: "app",
-				Duration:  dur(2 * time.Second),
-				Reason:    "quick check",
+				Grant:    "pod-exec",
+				Target:   "app",
+				Duration: dur(2 * time.Second),
+				Reason:   "quick check",
 			},
 		}
 		if err := c.Create(ctx, ar); err != nil {
@@ -694,7 +751,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		waitUntil(t, 10*time.Second, "phase Granted", func() bool {
 			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhaseGranted
 		})
-		bindingName := cur.Status.BindingName
+		grantRef := cur.Status.GrantRef
 
 		waitUntil(t, 10*time.Second, "controller expires and deletes binding", func() bool {
 			var latest v1alpha1.AccessRequest
@@ -702,7 +759,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				return false
 			}
 			var rb rbacv1.RoleBinding
-			return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "app", Name: bindingName}, &rb))
+			return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "app", Name: grantRef}, &rb))
 		})
 	})
 
@@ -710,10 +767,10 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "ext-del-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "pod-operator",
-				Namespace: "app",
-				Duration:  dur(30 * time.Minute),
-				Reason:    "simulate kyverno deletion",
+				Grant:    "pod-operator",
+				Target:   "app",
+				Duration: dur(30 * time.Minute),
+				Reason:   "simulate external binding deletion",
 			},
 		}
 		if err := c.Create(ctx, ar); err != nil {
@@ -741,7 +798,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		})
 
 		if err := c.Delete(ctx, &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: cur.Status.BindingName, Namespace: "app"},
+			ObjectMeta: metav1.ObjectMeta{Name: cur.Status.GrantRef, Namespace: "app"},
 		}); err != nil {
 			t.Fatalf("delete RoleBinding: %v", err)
 		}
@@ -756,10 +813,10 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "pending-exp-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "pod-exec",
-				Namespace: "app",
-				Duration:  dur(15 * time.Minute),
-				Reason:    "nobody approves this",
+				Grant:    "pod-exec",
+				Target:   "app",
+				Duration: dur(15 * time.Minute),
+				Reason:   "nobody approves this",
 			},
 		}
 		if err := c.Create(ctx, ar); err != nil {
@@ -777,10 +834,10 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "pending-rel-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "pod-exec",
-				Namespace: "app",
-				Duration:  dur(15 * time.Minute),
-				Reason:    "never mind",
+				Grant:    "pod-exec",
+				Target:   "app",
+				Duration: dur(15 * time.Minute),
+				Reason:   "never mind",
 			},
 		}
 		if err := c.Create(ctx, ar); err != nil {
@@ -803,14 +860,14 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		})
 	})
 
-	t.Run("cleans up bindings when AccessRequest is deleted and cleans orphaned bindings", func(t *testing.T) {
+	t.Run("cleans up bindings on AccessRequest deletion and cleans orphaned bindings", func(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "del-ar-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "pod-exec",
-				Namespace: "app",
-				Duration:  dur(30 * time.Minute),
-				Reason:    "delete while granted",
+				Grant:    "pod-exec",
+				Target:   "app",
+				Duration: dur(30 * time.Minute),
+				Reason:   "delete while granted",
 			},
 		}
 		if err := c.Create(ctx, ar); err != nil {
@@ -836,23 +893,23 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		waitUntil(t, 10*time.Second, "phase Granted", func() bool {
 			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhaseGranted
 		})
-		bindingName := cur.Status.BindingName
+		grantRef := cur.Status.GrantRef
 
 		if err := c.Delete(ctx, &cur); err != nil {
 			t.Fatalf("delete AccessRequest: %v", err)
 		}
 		waitUntil(t, 10*time.Second, "binding cleaned up after AccessRequest deletion", func() bool {
 			var rb rbacv1.RoleBinding
-			return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "app", Name: bindingName}, &rb))
+			return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "app", Name: grantRef}, &rb))
 		})
 
 		orphan := &rbacv1.ClusterRoleBinding{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "jita-cluster-admin-deadbeef",
 				Labels: map[string]string{
-					policy.LabelManagedBy: policy.ManagedByValue,
-					policy.LabelRole:      "cluster-admin",
-					policy.LabelRequest:   "does-not-exist",
+					k8sprovider.LabelManagedBy: k8sprovider.ManagedByValue,
+					k8sprovider.LabelRole:      "cluster-admin",
+					k8sprovider.LabelRequest:   "does-not-exist",
 				},
 			},
 			RoleRef: rbacv1.RoleRef{
@@ -871,79 +928,89 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		})
 	})
 
-	t.Run("controller defense-in-depth rejects forbidden namespaces, unknown roles, missing approver, self-approval, and missing namespace", func(t *testing.T) {
+	t.Run("defense-in-depth rejects hardcoded forbidden namespaces, unknown grant, bad provider config, missing approver, self-approval, and missing namespace", func(t *testing.T) {
 		cases := []struct {
 			name       string
 			spec       v1alpha1.AccessRequestSpec
 			approvedBy string
 		}{
 			{
-				name: "forbidden jita",
+				name: "hardcoded forbidden jita even without policy forbidden list",
 				spec: v1alpha1.AccessRequestSpec{
-					Role:      "secrets-reader",
-					Namespace: "jita",
-					Duration:  dur(15 * time.Minute),
-					Reason:    "bypass VAP",
+					Grant:    "unrestricted-k8s",
+					Target:   "jita",
+					Duration: dur(15 * time.Minute),
+					Reason:   "bypass policy",
 				},
 				approvedBy: "alice",
 			},
 			{
-				name: "forbidden kyverno",
+				name: "hardcoded forbidden jita-system",
 				spec: v1alpha1.AccessRequestSpec{
-					Role:      "secrets-reader",
-					Namespace: "kyverno",
-					Duration:  dur(15 * time.Minute),
-					Reason:    "bypass VAP",
+					Grant:    "unrestricted-k8s",
+					Target:   "jita-system",
+					Duration: dur(15 * time.Minute),
+					Reason:   "bypass policy",
 				},
 				approvedBy: "alice",
 			},
 			{
-				name: "forbidden kube-system",
+				name: "hardcoded forbidden kube-system",
 				spec: v1alpha1.AccessRequestSpec{
-					Role:      "secrets-reader",
-					Namespace: "kube-system",
-					Duration:  dur(15 * time.Minute),
-					Reason:    "bypass VAP",
+					Grant:    "unrestricted-k8s",
+					Target:   "kube-system",
+					Duration: dur(15 * time.Minute),
+					Reason:   "bypass policy",
 				},
 				approvedBy: "alice",
 			},
 			{
-				name: "unknown role",
+				name: "unknown grant",
 				spec: v1alpha1.AccessRequestSpec{
-					Role:      "not-in-policy",
-					Namespace: "app",
-					Duration:  dur(15 * time.Minute),
-					Reason:    "bypass VAP",
+					Grant:    "not-in-policy",
+					Target:   "app",
+					Duration: dur(15 * time.Minute),
+					Reason:   "bypass VAP",
+				},
+				approvedBy: "alice",
+			},
+			{
+				name: "invalid provider config rejected",
+				spec: v1alpha1.AccessRequestSpec{
+					Grant:    "bad-config-k8s",
+					Target:   "app",
+					Duration: dur(15 * time.Minute),
+					Reason:   "unknown config field",
 				},
 				approvedBy: "alice",
 			},
 			{
 				name: "missing approvedBy",
 				spec: v1alpha1.AccessRequestSpec{
-					Role:      "pod-exec",
-					Namespace: "app",
-					Duration:  dur(15 * time.Minute),
-					Reason:    "missing approver",
+					Grant:    "pod-exec",
+					Target:   "app",
+					Duration: dur(15 * time.Minute),
+					Reason:   "missing approver",
 				},
 				approvedBy: "",
 			},
 			{
 				name: "self approval by requester SA",
 				spec: v1alpha1.AccessRequestSpec{
-					Role:      "pod-exec",
-					Namespace: "app",
-					Duration:  dur(15 * time.Minute),
-					Reason:    "self approve",
+					Grant:    "pod-exec",
+					Target:   "app",
+					Duration: dur(15 * time.Minute),
+					Reason:   "self approve",
 				},
 				approvedBy: testRequesterUsername,
 			},
 			{
 				name: "nonexistent target namespace",
 				spec: v1alpha1.AccessRequestSpec{
-					Role:      "pod-exec",
-					Namespace: "does-not-exist-ns",
-					Duration:  dur(15 * time.Minute),
-					Reason:    "typo ns",
+					Grant:    "pod-exec",
+					Target:   "does-not-exist-ns",
+					Duration: dur(15 * time.Minute),
+					Reason:   "typo ns",
 				},
 				approvedBy: "alice",
 			},
@@ -981,7 +1048,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				})
 
 				var rbs rbacv1.RoleBindingList
-				if err := c.List(ctx, &rbs, client.MatchingLabels{policy.LabelRequest: ar.Name}); err != nil {
+				if err := c.List(ctx, &rbs, client.MatchingLabels{k8sprovider.LabelRequest: ar.Name}); err != nil {
 					t.Fatalf("list RoleBindings: %v", err)
 				}
 				if len(rbs.Items) != 0 {
@@ -995,10 +1062,10 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "resume-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "pod-exec",
-				Namespace: "other",
-				Duration:  dur(30 * time.Minute),
-				Reason:    "crash recovery",
+				Grant:    "pod-exec",
+				Target:   "other",
+				Duration: dur(30 * time.Minute),
+				Reason:   "crash recovery",
 			},
 		}
 		if err := c.Create(ctx, ar); err != nil {
@@ -1015,30 +1082,29 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		if err := c.Get(ctx, key, &cur); err != nil {
 			t.Fatalf("get request: %v", err)
 		}
-		fixedName := "jita-pod-exec-cafe1234"
+		fixedRef := "jita-pod-exec-cafe1234"
 		fixedExp := metav1.NewTime(time.Now().UTC().Add(10 * time.Minute).Truncate(time.Second))
 		cur.Status.Phase = v1alpha1.PhaseApproved
 		cur.Status.ApprovedBy = "alice"
-		cur.Status.BindingName = fixedName
+		cur.Status.GrantRef = fixedRef
 		cur.Status.ExpiresAt = &fixedExp
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("simulate post-step-1 status: %v", err)
 		}
 
-		waitUntil(t, 10*time.Second, "resumed and Granted with original bindingName", func() bool {
+		waitUntil(t, 10*time.Second, "resumed and Granted with original grantRef", func() bool {
 			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhaseGranted
 		})
 
-		if cur.Status.BindingName != fixedName {
-			t.Fatalf("bindingName = %q, want %q", cur.Status.BindingName, fixedName)
+		if cur.Status.GrantRef != fixedRef {
+			t.Fatalf("grantRef = %q, want %q", cur.Status.GrantRef, fixedRef)
 		}
 		var rb rbacv1.RoleBinding
-		if err := c.Get(ctx, types.NamespacedName{Namespace: "other", Name: fixedName}, &rb); err != nil {
-			t.Fatalf("expected RoleBinding %s: %v", fixedName, err)
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "other", Name: fixedRef}, &rb); err != nil {
+			t.Fatalf("expected RoleBinding %s: %v", fixedRef, err)
 		}
-		ttl, err := time.ParseDuration(rb.Labels[policy.LabelKyvernoTTL])
-		if err != nil || ttl > 10*time.Minute || ttl < 9*time.Minute {
-			t.Fatalf("expected TTL equal to remaining ~10m, got %q", rb.Labels[policy.LabelKyvernoTTL])
+		if cur.Status.ExpiresAt == nil || !cur.Status.ExpiresAt.Equal(&fixedExp) {
+			t.Fatalf("expiresAt = %v, want %v", cur.Status.ExpiresAt, fixedExp)
 		}
 	})
 
@@ -1046,10 +1112,10 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "resume-exp-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Role:      "pod-exec",
-				Namespace: "other",
-				Duration:  dur(30 * time.Minute),
-				Reason:    "expired before restart",
+				Grant:    "pod-exec",
+				Target:   "other",
+				Duration: dur(30 * time.Minute),
+				Reason:   "expired before restart",
 			},
 		}
 		if err := c.Create(ctx, ar); err != nil {
@@ -1069,7 +1135,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		past := metav1.NewTime(time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
 		cur.Status.Phase = v1alpha1.PhaseApproved
 		cur.Status.ApprovedBy = "alice"
-		cur.Status.BindingName = "jita-pod-exec-00000001"
+		cur.Status.GrantRef = "jita-pod-exec-00000001"
 		cur.Status.ExpiresAt = &past
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("update status: %v", err)
@@ -1086,6 +1152,188 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 	})
 }
 
+type mockProvider struct {
+	name string
+
+	mu      sync.Mutex
+	active  map[string]provider.GrantContext
+	granted []string
+	revoked []string
+}
+
+func newMockProvider(name string) *mockProvider {
+	return &mockProvider{
+		name:   name,
+		active: map[string]provider.GrantContext{},
+	}
+}
+
+func (m *mockProvider) Name() string { return m.name }
+
+func (m *mockProvider) Validate(_ context.Context, _ *v1alpha1.AccessRequest, _ v1alpha1.PolicyGrant) error {
+	return nil
+}
+
+func (m *mockProvider) NewGrantRef(req *v1alpha1.AccessRequest, _ v1alpha1.PolicyGrant) string {
+	return fmt.Sprintf("%s-%s", m.name, req.Name)
+}
+
+func (m *mockProvider) Grant(_ context.Context, gctx provider.GrantContext) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.active[gctx.GrantRef] = gctx
+	m.granted = append(m.granted, gctx.GrantRef)
+	return nil
+}
+
+func (m *mockProvider) Revoke(_ context.Context, _ *v1alpha1.AccessRequest, grantRef string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if grantRef != "" {
+		delete(m.active, grantRef)
+		m.revoked = append(m.revoked, grantRef)
+	}
+	return nil
+}
+
+func (m *mockProvider) IsActive(_ context.Context, _ *v1alpha1.AccessRequest, grantRef string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.active[grantRef]
+	return ok, nil
+}
+
+func (m *mockProvider) snapshot() (activeCount int, granted, revoked []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.active), append([]string(nil), m.granted...), append([]string(nil), m.revoked...)
+}
+
+func TestMultiProviderIsolation(t *testing.T) {
+	cfg, c, scheme := startTestEnv(t)
+	ctx := context.Background()
+
+	var accessPolicy v1alpha1.AccessPolicy
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
+	accessPolicy.Spec.Grants = append(accessPolicy.Spec.Grants, v1alpha1.PolicyGrant{
+		Name:            "mock-deploy",
+		Provider:        "mock-cloud",
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Target: &v1alpha1.TargetPolicy{
+			Mode:    v1alpha1.TargetModeOptional,
+			Allowed: []string{"staging", "prod"},
+		},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{"role":"deployer"}`)},
+	})
+	if err := c.Update(ctx, &accessPolicy); err != nil {
+		t.Fatalf("update AccessPolicy: %v", err)
+	}
+
+	// Start ONLY the kubernetes controller first.
+	startController(t, cfg, scheme, time.Hour, k8sprovider.New())
+
+	// Create a request belonging to mock-cloud; kubernetes controller must ignore it.
+	mockReq := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "mock-", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:    "mock-deploy",
+			Target:   "staging",
+			Duration: dur(15 * time.Minute),
+			Reason:   "deploy to staging",
+		},
+	}
+	if err := c.Create(ctx, mockReq); err != nil {
+		t.Fatalf("create mock request: %v", err)
+	}
+
+	// Also create a kubernetes request to confirm the kubernetes controller is active.
+	k8sReq := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "k8s-", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:    "secrets-reader",
+			Target:   "app",
+			Duration: dur(15 * time.Minute),
+			Reason:   "read secret",
+		},
+	}
+	if err := c.Create(ctx, k8sReq); err != nil {
+		t.Fatalf("create k8s request: %v", err)
+	}
+
+	k8sKey := types.NamespacedName{Namespace: "jita", Name: k8sReq.Name}
+	mockKey := types.NamespacedName{Namespace: "jita", Name: mockReq.Name}
+
+	waitUntil(t, 10*time.Second, "k8s request becomes Pending", func() bool {
+		var cur v1alpha1.AccessRequest
+		return c.Get(ctx, k8sKey, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
+	})
+
+	// Give the kubernetes controller extra time and assert it still has not touched mockReq.
+	time.Sleep(300 * time.Millisecond)
+	var untouched v1alpha1.AccessRequest
+	if err := c.Get(ctx, mockKey, &untouched); err != nil {
+		t.Fatalf("get mock request: %v", err)
+	}
+	if untouched.Status.Phase != "" {
+		t.Fatalf("kubernetes controller should ignore mock-cloud request, got phase %q", untouched.Status.Phase)
+	}
+
+	// Now start a second independent controller running the out-of-tree mock-cloud provider.
+	mockProv := newMockProvider("mock-cloud")
+	startController(t, cfg, scheme, time.Hour, mockProv)
+
+	waitUntil(t, 10*time.Second, "mock-cloud request becomes Pending", func() bool {
+		var cur v1alpha1.AccessRequest
+		return c.Get(ctx, mockKey, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
+	})
+
+	// Approve both requests and verify each controller handles only its own provider.
+	for _, key := range []types.NamespacedName{k8sKey, mockKey} {
+		var cur v1alpha1.AccessRequest
+		if err := c.Get(ctx, key, &cur); err != nil {
+			t.Fatalf("get %s: %v", key.Name, err)
+		}
+		cur.Status.Phase = v1alpha1.PhaseApproved
+		cur.Status.ApprovedBy = "alice"
+		if err := c.Status().Update(ctx, &cur); err != nil {
+			t.Fatalf("approve %s: %v", key.Name, err)
+		}
+	}
+
+	waitUntil(t, 10*time.Second, "both requests become Granted", func() bool {
+		var a, b v1alpha1.AccessRequest
+		return c.Get(ctx, k8sKey, &a) == nil && a.Status.Phase == v1alpha1.PhaseGranted &&
+			c.Get(ctx, mockKey, &b) == nil && b.Status.Phase == v1alpha1.PhaseGranted
+	})
+
+	var grantedMock v1alpha1.AccessRequest
+	if err := c.Get(ctx, mockKey, &grantedMock); err != nil {
+		t.Fatalf("get granted mock request: %v", err)
+	}
+	wantMockRef := "mock-cloud-" + mockReq.Name
+	if grantedMock.Status.GrantRef != wantMockRef {
+		t.Fatalf("mock grantRef = %q, want %q", grantedMock.Status.GrantRef, wantMockRef)
+	}
+	activeCount, grantedRefs, _ := mockProv.snapshot()
+	if activeCount != 1 || len(grantedRefs) != 1 || grantedRefs[0] != wantMockRef {
+		t.Fatalf("unexpected mock provider state: active=%d granted=%v", activeCount, grantedRefs)
+	}
+
+	// Release the mock-cloud request and verify mockProv.Revoke runs cleanly.
+	if err := c.Patch(ctx, &grantedMock, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))); err != nil {
+		t.Fatalf("release mock request: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "mock-cloud request Released and revoked", func() bool {
+		var cur v1alpha1.AccessRequest
+		if c.Get(ctx, mockKey, &cur) != nil || cur.Status.Phase != v1alpha1.PhaseReleased {
+			return false
+		}
+		active, _, revoked := mockProv.snapshot()
+		return active == 0 && len(revoked) >= 1 && revoked[0] == wantMockRef
+	})
+}
+
 func TestRBACManifests(t *testing.T) {
 	cfg, adminClient, scheme := startTestEnv(t)
 	ctx := context.Background()
@@ -1099,10 +1347,12 @@ func TestRBACManifests(t *testing.T) {
 
 	var ctrlRole rbacv1.Role
 	var ctrlRoleBinding rbacv1.RoleBinding
+	var leaderRole rbacv1.Role
+	var leaderRoleBinding rbacv1.RoleBinding
 	var ctrlClusterRole rbacv1.ClusterRole
 	var ctrlClusterRoleBinding rbacv1.ClusterRoleBinding
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "controller_rbac.yaml"),
-		&ctrlRole, &ctrlRoleBinding, &ctrlClusterRole, &ctrlClusterRoleBinding)
+		&ctrlRole, &ctrlRoleBinding, &leaderRole, &leaderRoleBinding, &ctrlClusterRole, &ctrlClusterRoleBinding)
 
 	unlistedCR := &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{Name: "unlisted-super-role"},
@@ -1124,15 +1374,15 @@ func TestRBACManifests(t *testing.T) {
 	}
 
 	requesterClient := impersonatedClient(t, cfg, scheme, testRequesterUsername, "system:serviceaccounts", "system:serviceaccounts:jita")
-	ctrlClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita:jita-controller", "system:serviceaccounts", "system:serviceaccounts:jita")
+	ctrlClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita-system:jita-controller", "system:serviceaccounts", "system:serviceaccounts:jita-system")
 
 	ar := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{GenerateName: "rbac-", Namespace: "jita"},
 		Spec: v1alpha1.AccessRequestSpec{
-			Role:      "secrets-reader",
-			Namespace: "app",
-			Duration:  dur(15 * time.Minute),
-			Reason:    "rbac test",
+			Grant:    "secrets-reader",
+			Target:   "app",
+			Duration: dur(15 * time.Minute),
+			Reason:   "rbac test",
 		},
 	}
 	if err := requesterClient.Create(ctx, ar); err != nil {
@@ -1198,5 +1448,21 @@ func TestRBACManifests(t *testing.T) {
 	}
 	if err := ctrlClient.Create(ctx, badRB); !apierrors.IsForbidden(err) {
 		t.Fatalf("expected Forbidden when controller tries to bind unlisted ClusterRole, got %v", err)
+	}
+
+	// Leader election Lease is allowed in namespace jita-system and forbidden elsewhere.
+	sysLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-controller-kubernetes", Namespace: "jita-system"},
+	}
+	if err := ctrlClient.Create(ctx, sysLease); err != nil {
+		t.Fatalf("controller should be able to create leader election Lease in jita-system: %v", err)
+	}
+	for _, ns := range []string{"jita", "app"} {
+		otherLease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Name: "jita-controller-kubernetes", Namespace: ns},
+		}
+		if err := ctrlClient.Create(ctx, otherLease); !apierrors.IsForbidden(err) {
+			t.Fatalf("expected Forbidden when controller creates Lease in %s, got %v", ns, err)
+		}
 	}
 }

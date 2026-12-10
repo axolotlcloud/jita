@@ -1,0 +1,67 @@
+// Package provider defines the interface implemented by in-tree and
+// out-of-tree jita grant providers.
+package provider
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+)
+
+// ErrPermanent indicates a non-retryable failure in Grant that should
+// immediately transition the AccessRequest to Denied.
+var ErrPermanent = errors.New("permanent grant error")
+
+type GrantContext struct {
+	Request   *v1alpha1.AccessRequest
+	Grant     v1alpha1.PolicyGrant
+	Subject   v1alpha1.PolicySubject
+	GrantRef  string
+	ExpiresAt time.Time
+	Remaining time.Duration
+}
+
+// Provider fulfills AccessRequests whose resolved PolicyGrant.Provider matches Name().
+type Provider interface {
+	Name() string
+
+	// Validate runs provider-specific checks before provisioning. Any error denies the request.
+	Validate(ctx context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.PolicyGrant) error
+
+	// NewGrantRef returns the deterministic reference persisted to status.grantRef before Grant.
+	NewGrantRef(req *v1alpha1.AccessRequest, grant v1alpha1.PolicyGrant) string
+
+	// Grant provisions access idempotently. Wrap ErrPermanent to deny instead of retrying.
+	Grant(ctx context.Context, gctx GrantContext) error
+
+	// Revoke removes access idempotently and succeeds when already absent.
+	Revoke(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) error
+
+	// IsActive checks authoritative (uncached) state to report whether the grant still exists.
+	IsActive(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) (bool, error)
+}
+
+// WatchRegistrar is optionally implemented by providers that watch external
+// resources to detect premature deletion or orphaned grants.
+type WatchRegistrar interface {
+	SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(requestName string) reconcile.Request) error
+}
+
+// OrphanCleaner is optionally implemented by providers that clean up resources
+// after an AccessRequest is deleted or while it is in a non-active phase.
+type OrphanCleaner interface {
+	CleanupOrphans(ctx context.Context, requestName string) error
+}
+
+// CacheConfigurer is optionally implemented by providers that attach filtered
+// cache selectors to the controller-runtime manager.
+type CacheConfigurer interface {
+	ConfigureCache(opts *cache.Options)
+}

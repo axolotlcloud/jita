@@ -153,10 +153,10 @@ func (a *App) whoami(ctx context.Context, cfg *rest.Config) (string, error) {
 }
 
 type requestParams struct {
-	Role      string
-	Namespace string
-	Duration  time.Duration
-	Reason    string
+	Grant    string
+	Target   string
+	Duration time.Duration
+	Reason   string
 }
 
 func parseRequestArgs(args []string) (requestParams, error) {
@@ -165,16 +165,16 @@ func parseRequestArgs(args []string) (requestParams, error) {
 
 	switch len(args) {
 	case 3:
-		p.Role = args[0]
+		p.Grant = args[0]
 		durStr = args[1]
 		p.Reason = args[2]
 	case 4:
-		p.Role = args[0]
-		p.Namespace = args[1]
+		p.Grant = args[0]
+		p.Target = args[1]
 		durStr = args[2]
 		p.Reason = args[3]
 	default:
-		return p, errors.New("expected <role> [namespace] <duration> <reason>")
+		return p, errors.New("expected <grant> [target] <duration> <reason>")
 	}
 
 	dur, err := time.ParseDuration(durStr)
@@ -195,14 +195,14 @@ func (a *App) createRequest(ctx context.Context, c client.Client, p requestParam
 	dur := metav1.Duration{Duration: p.Duration}
 	ar := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: p.Role + "-",
+			GenerateName: p.Grant + "-",
 			Namespace:    a.namespace(),
 		},
 		Spec: v1alpha1.AccessRequestSpec{
-			Role:      p.Role,
-			Namespace: p.Namespace,
-			Duration:  &dur,
-			Reason:    p.Reason,
+			Grant:    p.Grant,
+			Target:   p.Target,
+			Duration: &dur,
+			Reason:   p.Reason,
 		},
 	}
 	if err := c.Create(ctx, ar); err != nil {
@@ -283,7 +283,7 @@ func formatResult(ar *v1alpha1.AccessRequest) string {
 		if ar.Status.ExpiresAt != nil {
 			expires = fmt.Sprintf(", expires %s", ar.Status.ExpiresAt.UTC().Format(time.RFC3339))
 		}
-		return fmt.Sprintf("granted: binding %s%s", ar.Status.BindingName, expires)
+		return fmt.Sprintf("granted: %s%s", ar.Status.GrantRef, expires)
 	default:
 		msg := ""
 		if cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); cond != nil && cond.Message != "" {
@@ -310,7 +310,7 @@ func (a *App) releaseRequest(ctx context.Context, c client.Client, name string, 
 
 func (a *App) newRequestCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "request <role> [namespace] <duration> <reason>",
+		Use:   "request <grant> [target] <duration> <reason>",
 		Short: "Create an AccessRequest and wait until it is Granted, Denied, or Expired",
 		Args:  cobra.RangeArgs(3, 4),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -367,12 +367,12 @@ func (a *App) newReleaseCmd() *cobra.Command {
 
 func (a *App) newRunCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "run <role> [namespace] <duration> <reason> -- <command...>",
+		Use:   "run <grant> [target] <duration> <reason> -- <command...>",
 		Short: "Request access, run a command once granted, and always release afterwards",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dash := cmd.ArgsLenAtDash()
 			if dash < 0 || dash >= len(args) {
-				return errors.New("usage: jita run <role> [namespace] <duration> <reason> -- <command...>")
+				return errors.New("usage: jita run <grant> [target] <duration> <reason> -- <command...>")
 			}
 			params, err := parseRequestArgs(args[:dash])
 			if err != nil {
@@ -457,12 +457,12 @@ func (a *App) newLsCmd() *cobra.Command {
 
 			now := a.now()
 			tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "NAME\tROLE\tNAMESPACE\tDURATION\tPHASE\tAPPROVED BY\tEXPIRES\tAGE")
+			_, _ = fmt.Fprintln(tw, "NAME\tGRANT\tTARGET\tDURATION\tPHASE\tAPPROVED BY\tEXPIRES\tAGE")
 			for i := range list.Items {
 				ar := &list.Items[i]
-				ns := ar.Spec.Namespace
-				if ns == "" {
-					ns = "-"
+				target := ar.Spec.Target
+				if target == "" {
+					target = "-"
 				}
 				dur := "default"
 				if ar.Spec.Duration != nil {
@@ -487,7 +487,7 @@ func (a *App) newLsCmd() *cobra.Command {
 				}
 				age := formatShortDuration(now.Sub(ar.CreationTimestamp.Time))
 				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					ar.Name, ar.Spec.Role, ns, dur, phase, approvedBy, expires, age)
+					ar.Name, ar.Spec.Grant, target, dur, phase, approvedBy, expires, age)
 			}
 			return tw.Flush()
 		},

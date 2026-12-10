@@ -26,7 +26,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
-	"github.com/axolotlcloud/jita/internal/controller"
+	"github.com/axolotlcloud/jita/pkg/controller"
+	"github.com/axolotlcloud/jita/pkg/provider"
+	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
 
 func TestParseRequestArgs(t *testing.T) {
@@ -37,22 +39,22 @@ func TestParseRequestArgs(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "cluster-scoped 3 args",
+			name: "targetless 3 args",
 			args: []string{"cluster-admin", "15m", "inspect cluster"},
 			want: requestParams{
-				Role:     "cluster-admin",
+				Grant:    "cluster-admin",
 				Duration: 15 * time.Minute,
 				Reason:   "inspect cluster",
 			},
 		},
 		{
-			name: "namespace-scoped 4 args",
+			name: "targeted 4 args",
 			args: []string{"pod-exec", "prod", "30m", "debug pod"},
 			want: requestParams{
-				Role:      "pod-exec",
-				Namespace: "prod",
-				Duration:  30 * time.Minute,
-				Reason:    "debug pod",
+				Grant:    "pod-exec",
+				Target:   "prod",
+				Duration: 30 * time.Minute,
+				Reason:   "debug pod",
 			},
 		},
 		{
@@ -204,9 +206,10 @@ func TestCLIIntegration(t *testing.T) {
 		t.Fatalf("create approver binding: %v", err)
 	}
 
+	k8sProv := k8sprovider.New()
 	mgr, err := ctrl.NewManager(baseCfg, ctrl.Options{
 		Scheme:                 scheme,
-		Cache:                  controller.CacheOptions("jita"),
+		Cache:                  controller.CacheOptions("jita", k8sProv),
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
 		LeaderElection:         false,
@@ -217,6 +220,7 @@ func TestCLIIntegration(t *testing.T) {
 	reconciler := &controller.AccessRequestReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
+		Providers: []provider.Provider{k8sProv},
 		Namespace: "jita",
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
@@ -363,7 +367,7 @@ func TestCLIIntegration(t *testing.T) {
 			var ar v1alpha1.AccessRequest
 			if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err == nil && ar.Status.Phase == v1alpha1.PhaseRevoked {
 				var crb rbacv1.ClusterRoleBinding
-				if apierrors.IsNotFound(adminClient.Get(ctx, types.NamespacedName{Name: ar.Status.BindingName}, &crb)) {
+				if apierrors.IsNotFound(adminClient.Get(ctx, types.NamespacedName{Name: ar.Status.GrantRef}, &crb)) {
 					return
 				}
 			}

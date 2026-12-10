@@ -1,0 +1,482 @@
+// Package controller reconciles AccessRequests by delegating grant
+// provisioning and revocation to registered provider.Provider implementations.
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/policy"
+	"github.com/axolotlcloud/jita/pkg/provider"
+)
+
+type AccessRequestReconciler struct {
+	client.Client
+
+	// APIReader bypasses the informer cache for security-sensitive reads
+	// (before granting, before marking Expired, and during orphan cleanup).
+	APIReader client.Reader
+
+	Providers      []provider.Provider
+	Namespace      string
+	PendingTimeout time.Duration
+	Clock          func() time.Time
+
+	providerMap map[string]provider.Provider
+}
+
+// CacheOptions scopes AccessRequests to namespace and applies any
+// provider-specific cache filters.
+func CacheOptions(namespace string, providers ...provider.Provider) cache.Options {
+	if namespace == "" {
+		namespace = policy.DefaultNamespace
+	}
+	opts := cache.Options{
+		ByObject: map[client.Object]cache.ByObject{
+			&v1alpha1.AccessRequest{}: {
+				Namespaces: map[string]cache.Config{
+					namespace: {},
+				},
+			},
+		},
+	}
+	for _, p := range providers {
+		if cc, ok := p.(provider.CacheConfigurer); ok {
+			cc.ConfigureCache(&opts)
+		}
+	}
+	return opts
+}
+
+func (r *AccessRequestReconciler) namespace() string {
+	if r.Namespace == "" {
+		return policy.DefaultNamespace
+	}
+	return r.Namespace
+}
+
+func (r *AccessRequestReconciler) pendingTimeout() time.Duration {
+	if r.PendingTimeout <= 0 {
+		return policy.DefaultPendingTimeout
+	}
+	return r.PendingTimeout
+}
+
+func (r *AccessRequestReconciler) now() time.Time {
+	if r.Clock != nil {
+		return r.Clock()
+	}
+	return time.Now()
+}
+
+func (r *AccessRequestReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *AccessRequestReconciler) lookupProvider(name string) (provider.Provider, bool) {
+	if r.providerMap != nil {
+		p, ok := r.providerMap[name]
+		return p, ok
+	}
+	for _, p := range r.Providers {
+		if p.Name() == name {
+			return p, true
+		}
+	}
+	return nil, false
+}
+
+func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if req.Namespace != r.namespace() {
+		return ctrl.Result{}, nil
+	}
+
+	var ar v1alpha1.AccessRequest
+	if err := r.reader().Get(ctx, req.NamespacedName, &ar); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, r.cleanupOrphansAll(ctx, req.Name)
+		}
+		return ctrl.Result{}, err
+	}
+
+	// Read AccessPolicy directly from the API server so stale cache entries
+	// cannot authorize a removed grant, changed subject, or forbidden target.
+	var ap v1alpha1.AccessPolicy
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessPolicyName}, &ap); err != nil {
+		return ctrl.Result{}, fmt.Errorf("read default AccessPolicy: %w", err)
+	}
+
+	grant, found := policy.FindGrant(&ap, ar.Spec.Grant)
+	if !found {
+		return r.reconcileUnknownGrant(ctx, &ar)
+	}
+
+	p, owned := r.lookupProvider(grant.Provider)
+	if !owned {
+		return ctrl.Result{}, nil
+	}
+
+	switch ar.Status.Phase {
+	case "":
+		return r.reconcileNew(ctx, &ar)
+	case v1alpha1.PhasePending:
+		return r.reconcilePending(ctx, &ar, p)
+	case v1alpha1.PhaseApproved:
+		return r.reconcileApproved(ctx, &ar, &ap, p)
+	case v1alpha1.PhaseGranted:
+		return r.reconcileGranted(ctx, &ar, p)
+	case v1alpha1.PhaseRevoked:
+		return r.reconcileRevoked(ctx, &ar, p)
+	case v1alpha1.PhaseDenied, v1alpha1.PhaseReleased, v1alpha1.PhaseExpired:
+		return r.reconcileTerminal(ctx, &ar, p)
+	default:
+		log.FromContext(ctx).Info("ignoring AccessRequest with unrecognized phase", "phase", ar.Status.Phase)
+		return ctrl.Result{}, p.Revoke(ctx, &ar, ar.Status.GrantRef)
+	}
+}
+
+func (r *AccessRequestReconciler) reconcileUnknownGrant(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
+	switch ar.Status.Phase {
+	case "":
+		return r.reconcileNew(ctx, ar)
+	case v1alpha1.PhasePending:
+		if ar.Spec.Released {
+			return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
+		}
+		now := r.now()
+		deadline := ar.CreationTimestamp.Add(r.pendingTimeout())
+		if !now.Before(deadline) {
+			return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "ApprovalTimedOut", "request was not approved within 1h")
+		}
+		return ctrl.Result{RequeueAfter: deadline.Sub(now)}, nil
+	case v1alpha1.PhaseApproved:
+		if err := r.revokeAll(ctx, ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "PolicyValidationFailed", fmt.Sprintf("grant %q is not in the AccessPolicy", ar.Spec.Grant))
+	case v1alpha1.PhaseGranted:
+		if ar.Spec.Released {
+			if err := r.revokeAll(ctx, ar); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
+		}
+		now := r.now()
+		if ar.Status.ExpiresAt == nil || !now.Before(ar.Status.ExpiresAt.Time) {
+			if err := r.revokeAll(ctx, ar); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+		}
+		return ctrl.Result{RequeueAfter: ar.Status.ExpiresAt.Sub(now)}, nil
+	case v1alpha1.PhaseRevoked:
+		if err := r.revokeAll(ctx, ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "Revoked" {
+			return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, "Revoked", "grant revoked")
+		}
+		return ctrl.Result{}, nil
+	case v1alpha1.PhaseDenied, v1alpha1.PhaseReleased, v1alpha1.PhaseExpired:
+		if ar.Status.GrantRef != "" {
+			return ctrl.Result{}, r.revokeAll(ctx, ar)
+		}
+		return ctrl.Result{}, nil
+	default:
+		return ctrl.Result{}, nil
+	}
+}
+
+func (r *AccessRequestReconciler) reconcileNew(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
+	if ar.Spec.Released {
+		return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "request was released before approval")
+	}
+
+	now := r.now()
+	deadline := ar.CreationTimestamp.Add(r.pendingTimeout())
+	if !now.Before(deadline) {
+		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "ApprovalTimedOut", "request was not approved within 1h")
+	}
+
+	if _, err := r.setPhase(ctx, ar, v1alpha1.PhasePending, metav1.ConditionFalse, "PendingApproval", "waiting for approval"); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: deadline.Sub(now)}, nil
+}
+
+func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
+	// Clean up any stale grant from a deleted request that reused this name.
+	if err := p.Revoke(ctx, ar, ""); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if ar.Spec.Released {
+		return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
+	}
+
+	now := r.now()
+	deadline := ar.CreationTimestamp.Add(r.pendingTimeout())
+	if !now.Before(deadline) {
+		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "ApprovalTimedOut", "request was not approved within 1h")
+	}
+	return ctrl.Result{RequeueAfter: deadline.Sub(now)}, nil
+}
+
+func (r *AccessRequestReconciler) reconcileApproved(
+	ctx context.Context,
+	ar *v1alpha1.AccessRequest,
+	ap *v1alpha1.AccessPolicy,
+	p provider.Provider,
+) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+
+	if ar.Spec.Released {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
+	}
+
+	if strings.TrimSpace(ar.Status.ApprovedBy) == "" {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approved request is missing status.approvedBy")
+	}
+
+	validated, err := policy.ValidateRequest(ar.Spec, ap)
+	if err != nil {
+		logger.Info("denying approved request that failed AccessPolicy validation", "reason", err.Error())
+		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+			return ctrl.Result{}, revErr
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "PolicyValidationFailed", err.Error())
+	}
+
+	if ar.Status.ApprovedBy == policy.SubjectUsername(validated.Subject.Namespace, validated.Subject.Name) {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "SelfApprovalForbidden", "the grant subject cannot approve its own request")
+	}
+
+	if err := p.Validate(ctx, ar, validated.Grant); err != nil {
+		logger.Info("denying approved request that failed provider validation", "provider", p.Name(), "reason", err.Error())
+		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+			return ctrl.Result{}, revErr
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", err.Error())
+	}
+
+	// Step 1 of two-step grant: persist grantRef and expiresAt via optimistic
+	// concurrency before provisioning so a crash or concurrent release/revoke
+	// always knows which grant to revoke.
+	if ar.Status.GrantRef == "" || ar.Status.ExpiresAt == nil {
+		now := r.now().UTC()
+		if ar.Status.GrantRef == "" {
+			ar.Status.GrantRef = p.NewGrantRef(ar, validated.Grant)
+		}
+		if ar.Status.ApprovedAt == nil {
+			approvedAt := metav1.NewTime(now)
+			ar.Status.ApprovedAt = &approvedAt
+		}
+		if ar.Status.ExpiresAt == nil {
+			expiresAt := metav1.NewTime(now.Add(validated.Duration).Truncate(time.Second))
+			ar.Status.ExpiresAt = &expiresAt
+		}
+		if err := r.Status().Update(ctx, ar); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	remaining := ar.Status.ExpiresAt.Sub(r.now())
+	if remaining <= 0 {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
+	}
+
+	// Step 2 of two-step grant: provision access via the provider.
+	gctx := provider.GrantContext{
+		Request:   ar,
+		Grant:     validated.Grant,
+		Subject:   validated.Subject,
+		GrantRef:  ar.Status.GrantRef,
+		ExpiresAt: ar.Status.ExpiresAt.Time,
+		Remaining: remaining,
+	}
+	if err := p.Grant(ctx, gctx); err != nil {
+		if errors.Is(err, provider.ErrPermanent) {
+			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "GrantFailed", err.Error())
+		}
+		return ctrl.Result{}, err
+	}
+
+	ar.Status.Phase = v1alpha1.PhaseGranted
+	setGrantedCondition(ar, metav1.ConditionTrue, "Granted", fmt.Sprintf("grant %s active until %s", ar.Status.GrantRef, ar.Status.ExpiresAt.UTC().Format(time.RFC3339)))
+	if err := r.Status().Update(ctx, ar); err != nil {
+		if apierrors.IsNotFound(err) {
+			_ = p.Revoke(ctx, ar, ar.Status.GrantRef)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	remaining = ar.Status.ExpiresAt.Sub(r.now())
+	if remaining < 0 {
+		remaining = 0
+	}
+	return ctrl.Result{RequeueAfter: remaining}, nil
+}
+
+func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
+	if ar.Spec.Released {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
+	}
+
+	now := r.now()
+	if ar.Status.ExpiresAt == nil || !now.Before(ar.Status.ExpiresAt.Time) {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+	}
+
+	if ar.Status.GrantRef == "" {
+		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantMissing", "grantRef is empty")
+	}
+
+	active, err := p.IsActive(ctx, ar, ar.Status.GrantRef)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !active {
+		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantRevokedExternally", "grant is no longer active")
+	}
+
+	return ctrl.Result{RequeueAfter: ar.Status.ExpiresAt.Sub(now)}, nil
+}
+
+func (r *AccessRequestReconciler) reconcileRevoked(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
+	if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "Revoked" {
+		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, "Revoked", "grant revoked")
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *AccessRequestReconciler) reconcileTerminal(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
+	return ctrl.Result{}, p.Revoke(ctx, ar, ar.Status.GrantRef)
+}
+
+func (r *AccessRequestReconciler) revokeAll(ctx context.Context, ar *v1alpha1.AccessRequest) error {
+	for _, p := range r.Providers {
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *AccessRequestReconciler) cleanupOrphansAll(ctx context.Context, requestName string) error {
+	for _, p := range r.Providers {
+		if oc, ok := p.(provider.OrphanCleaner); ok {
+			if err := oc.CleanupOrphans(ctx, requestName); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *AccessRequestReconciler) setPhase(
+	ctx context.Context,
+	ar *v1alpha1.AccessRequest,
+	phase v1alpha1.Phase,
+	condStatus metav1.ConditionStatus,
+	reason, message string,
+) (ctrl.Result, error) {
+	ar.Status.Phase = phase
+	setGrantedCondition(ar, condStatus, reason, message)
+	if err := r.Status().Update(ctx, ar); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+func setGrantedCondition(ar *v1alpha1.AccessRequest, status metav1.ConditionStatus, reason, message string) {
+	meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionGranted,
+		Status:             status,
+		ObservedGeneration: ar.Generation,
+		Reason:             reason,
+		Message:            message,
+	})
+}
+
+func (r *AccessRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if len(r.Providers) == 0 {
+		return errors.New("at least one provider must be configured")
+	}
+	r.providerMap = make(map[string]provider.Provider, len(r.Providers))
+	names := make([]string, 0, len(r.Providers))
+	for _, p := range r.Providers {
+		name := p.Name()
+		if name == "" {
+			return errors.New("provider returned an empty name")
+		}
+		if _, dup := r.providerMap[name]; dup {
+			return fmt.Errorf("duplicate provider %q", name)
+		}
+		r.providerMap[name] = p
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	b := ctrl.NewControllerManagedBy(mgr).
+		Named("accessrequest-" + strings.Join(names, "-")).
+		For(&v1alpha1.AccessRequest{})
+	enqueue := func(requestName string) reconcile.Request {
+		return reconcile.Request{
+			NamespacedName: types.NamespacedName{
+				Namespace: r.namespace(),
+				Name:      requestName,
+			},
+		}
+	}
+	for _, p := range r.Providers {
+		if wr, ok := p.(provider.WatchRegistrar); ok {
+			if err := wr.SetupWatch(b, mgr, enqueue); err != nil {
+				return fmt.Errorf("setup watch for provider %q: %w", p.Name(), err)
+			}
+		}
+	}
+	return b.Complete(r)
+}

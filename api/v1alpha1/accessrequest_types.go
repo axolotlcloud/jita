@@ -7,21 +7,21 @@ import (
 // AccessRequestSpec is what the requester asks for. Apart from released, every
 // field is immutable once the request exists.
 //
-// +kubebuilder:validation:XValidation:rule="self.role == oldSelf.role && self.reason == oldSelf.reason && has(self.__namespace__) == has(oldSelf.__namespace__) && (!has(self.__namespace__) || self.__namespace__ == oldSelf.__namespace__) && has(self.duration) == has(oldSelf.duration) && (!has(self.duration) || self.duration == oldSelf.duration)",message="role, namespace, duration, and reason are immutable"
+// +kubebuilder:validation:XValidation:rule="self.grant == oldSelf.grant && self.reason == oldSelf.reason && has(self.target) == has(oldSelf.target) && (!has(self.target) || self.target == oldSelf.target) && has(self.duration) == has(oldSelf.duration) && (!has(self.duration) || self.duration == oldSelf.duration)",message="grant, target, duration, and reason are immutable"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.released) || !oldSelf.released || (has(self.released) && self.released)",message="released can't be set back to false"
 type AccessRequestSpec struct {
-	// Role is the name of a role in the AccessPolicy.
+	// Grant is the name of a grant in the AccessPolicy.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=40
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Role string `json:"role"`
+	Grant string `json:"grant"`
 
-	// Namespace is the namespace to grant the role in. Empty for cluster-scoped roles.
+	// Target scopes the grant (for example, a Kubernetes namespace or repository).
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
-	Namespace string `json:"namespace,omitempty"`
+	Target string `json:"target,omitempty"`
 
-	// Duration is how long the grant lasts after approval. Defaults to the role's defaultDuration.
+	// Duration is how long the grant lasts after approval. Defaults to the grant's defaultDuration.
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s') && duration(self) <= duration('24h')",message="duration must be positive and at most 24h"
 	Duration *metav1.Duration `json:"duration,omitempty"`
@@ -58,13 +58,11 @@ func (p Phase) IsTerminal() bool {
 	return false
 }
 
-// ConditionGranted is the condition type that says whether the binding
-// exists, with a reason and message for the current phase.
+// ConditionGranted is the condition type reporting whether the grant is active.
 const ConditionGranted = "Granted"
 
 // AccessRequestStatus is written through the status subresource, by the
-// approver (Approved, Denied, Revoked) and by the controller (everything
-// else).
+// approver (Approved, Denied, Revoked) and by the controller (everything else).
 type AccessRequestStatus struct {
 	// Phase is the state of the request.
 	// +optional
@@ -78,14 +76,13 @@ type AccessRequestStatus struct {
 	// +optional
 	ApprovedAt *metav1.Time `json:"approvedAt,omitempty"`
 
-	// BindingName is the name of the RoleBinding or ClusterRoleBinding.
-	// The controller sets it before it creates the binding.
+	// GrantRef is the provider-assigned reference for the provisioned grant.
+	// The controller persists it before calling the provider.
 	// +optional
-	BindingName string `json:"bindingName,omitempty"`
+	GrantRef string `json:"grantRef,omitempty"`
 
-	// ExpiresAt is when the grant ends. The controller sets it before it
-	// creates the binding and deletes the binding at this time at the
-	// latest.
+	// ExpiresAt is when the grant ends. The controller persists it before
+	// provisioning and revokes the grant at this time at the latest.
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 
@@ -96,13 +93,13 @@ type AccessRequestStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// AccessRequest asks for a role from the AccessPolicy for a limited time.
+// AccessRequest asks for a grant from the AccessPolicy for a limited time.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,shortName=ar
-// +kubebuilder:printcolumn:name="Role",type=string,JSONPath=`.spec.role`
-// +kubebuilder:printcolumn:name="Namespace",type=string,JSONPath=`.spec.namespace`
+// +kubebuilder:printcolumn:name="Grant",type=string,JSONPath=`.spec.grant`
+// +kubebuilder:printcolumn:name="Target",type=string,JSONPath=`.spec.target`
 // +kubebuilder:printcolumn:name="Duration",type=string,JSONPath=`.spec.duration`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Approved By",type=string,JSONPath=`.status.approvedBy`

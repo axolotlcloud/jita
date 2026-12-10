@@ -6,33 +6,60 @@ spec:
   subject:
     name: jita-requester
     namespace: jita
-  forbiddenNamespaces:
-    - jita
-    - kyverno
-    - kube-system
-  roles:
+  grants:
     - name: secrets-reader
-      clusterRole: jita-secrets-reader
-      scope: Namespace
+      provider: kubernetes
       defaultDuration: 30m
       maxDuration: 2h
+      target:
+        mode: Required
+        forbidden:
+          - jita
+          - jita-system
+          - kube-system
+      config:
+        clusterRole: jita-secrets-reader
     - name: pod-operator
-      clusterRole: jita-pod-operator
-      scope: Namespace
+      provider: kubernetes
       defaultDuration: 30m
       maxDuration: 4h
+      target:
+        mode: Required
+        forbidden:
+          - jita
+          - jita-system
+          - kube-system
+      config:
+        clusterRole: jita-pod-operator
     - name: pod-exec
-      clusterRole: jita-pod-exec
-      scope: Namespace
+      provider: kubernetes
       defaultDuration: 30m
       maxDuration: 2h
+      target:
+        mode: Required
+        forbidden:
+          - jita
+          - jita-system
+          - kube-system
+      config:
+        clusterRole: jita-pod-exec
     - name: namespace-admin
-      clusterRole: admin
-      scope: Namespace
+      provider: kubernetes
       defaultDuration: 1h
       maxDuration: 4h
+      target:
+        mode: Required
+        forbidden:
+          - jita
+          - jita-system
+          - kube-system
+      config:
+        clusterRole: admin
     - name: cluster-admin
-      clusterRole: cluster-admin
-      scope: Cluster
+      provider: kubernetes
       defaultDuration: 15m
       maxDuration: 1h
+      target:
+        mode: None
+      config:
+        clusterRole: cluster-admin
