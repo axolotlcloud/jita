@@ -27,6 +27,9 @@ spec:
       expression: "['system:serviceaccount:jita-system:jita-controller']"
     - name: isController
       expression: "request.userInfo.username in variables.controllerUsernames"
+    # Keep this equal to the controller's --pending-timeout.
+    - name: pendingTimeout
+      expression: "duration('1h')"
     - name: isStatus
       expression: "has(request.subResource) && request.subResource == 'status'"
     - name: isSubject
@@ -152,6 +155,15 @@ spec:
           (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
         )
       message: "the requester may only update an AccessRequest to set spec.released from false to true"
+    # The policy has no clock, so it checks the approval time the approver
+    # records. The controller also refuses approvals it sees after the deadline.
+    - expression: >-
+        !variables.isTransitionToApproved || (
+          variables.oldPhase in ['', 'Pending'] &&
+          has(object.status.approvedAt) &&
+          timestamp(object.status.approvedAt) < timestamp(object.metadata.creationTimestamp) + variables.pendingTimeout
+        )
+      message: "a request can only be approved while Pending, with status.approvedAt before its pending deadline"
     - expression: >-
         !variables.isTransitionToApproved ||
         (has(object.status.approvedBy) && object.status.approvedBy == request.userInfo.username)

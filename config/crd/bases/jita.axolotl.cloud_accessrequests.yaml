@@ -264,6 +264,10 @@ spec:
         x-kubernetes-validations:
         - message: the name must be at most 63 characters, so it fits in a label
           rule: self.metadata.name.size() <= 63
+        - message: a request in a terminal phase can't change phase
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.phase) || !(oldSelf.status.phase
+            in [''Denied'', ''Released'', ''Revoked'', ''Expired'']) || (has(self.status)
+            && has(self.status.phase) && self.status.phase == oldSelf.status.phase)'
     served: true
     storage: true
     subresources:

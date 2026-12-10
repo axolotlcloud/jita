@@ -537,6 +537,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		approve := bPending.DeepCopy()
 		approve.Status.Phase = v1alpha1.PhaseApproved
 		approve.Status.ApprovedBy = "alice"
+		approve.Status.ApprovedAt = &metav1.Time{Time: time.Now()}
 		if err := aliceClient.Status().Update(ctx, approve); err == nil || !strings.Contains(err.Error(), "subjects") {
 			t.Fatalf("expected approving a removed subject's request to be rejected, got %v", err)
 		}
@@ -574,6 +575,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		bad2 := ar.DeepCopy()
 		bad2.Status.Phase = v1alpha1.PhaseApproved
 		bad2.Status.ApprovedBy = "bob"
+		bad2.Status.ApprovedAt = &metav1.Time{Time: time.Now()}
 		if err := aliceClient.Status().Update(ctx, bad2); err == nil {
 			t.Fatal("expected approval with mismatched approvedBy to be denied")
 		}
@@ -581,6 +583,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		good := ar.DeepCopy()
 		good.Status.Phase = v1alpha1.PhaseApproved
 		good.Status.ApprovedBy = "alice"
+		good.Status.ApprovedAt = &metav1.Time{Time: time.Now()}
 		if err := aliceClient.Status().Update(ctx, good); err != nil {
 			t.Fatalf("expected approval with matching approvedBy to succeed: %v", err)
 		}

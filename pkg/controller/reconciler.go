@@ -349,6 +349,13 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
 	}
 
+	// An approval seen after the pending deadline doesn't count, even if
+	// status.approvedAt claims it was earlier. Once provisioning started, the
+	// grant's own expiry applies instead.
+	if ar.Status.Provider == "" && !r.now().Before(r.pendingDeadline(ar)) {
+		return r.setApprovalTimedOut(ctx, ar)
+	}
+
 	if strings.TrimSpace(ar.Status.ApprovedBy) == "" {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 			return ctrl.Result{}, err

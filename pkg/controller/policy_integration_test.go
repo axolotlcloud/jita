@@ -243,4 +243,61 @@ func TestStatusIntegrity(t *testing.T) {
 			return cond != nil && cond.Reason == "Revoked" && cond.Message == "revoked by alice"
 		})
 	})
+
+	t.Run("terminal phases are final", func(t *testing.T) {
+		denied := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, denied, v1alpha1.PhasePending)
+		if err := e.writeStatus(t, e.alice, denied, decideAs("alice", v1alpha1.PhaseDenied, "")); err != nil {
+			t.Fatalf("deny: %v", err)
+		}
+
+		timedOut := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, timedOut, v1alpha1.PhasePending)
+		if err := e.writeStatus(t, e.controller, timedOut, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseExpired
+			meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{Type: v1alpha1.ConditionGranted, Status: metav1.ConditionFalse, Reason: "ApprovalTimedOut"})
+		}); err != nil {
+			t.Fatalf("expire as the controller: %v", err)
+		}
+
+		revoked := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, revoked, v1alpha1.PhasePending)
+		if err := e.writeStatus(t, e.alice, revoked, approveAs("alice")); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		e.waitPhase(t, revoked, v1alpha1.PhaseGranted)
+		if err := e.writeStatus(t, e.alice, revoked, decideAs("alice", v1alpha1.PhaseRevoked, "")); err != nil {
+			t.Fatalf("revoke: %v", err)
+		}
+		e.waitPhase(t, revoked, v1alpha1.PhaseRevoked)
+
+		for _, key := range []types.NamespacedName{denied, timedOut, revoked} {
+			wantRejected(t, e.writeStatus(t, e.alice, key, approveAs("alice")), "terminal phase")
+			wantRejected(t, e.writeStatus(t, e.controller, key, func(ar *v1alpha1.AccessRequest) {
+				ar.Status.Phase = v1alpha1.PhaseGranted
+			}), "terminal phase")
+		}
+
+		granted := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, granted, v1alpha1.PhasePending)
+		if err := e.writeStatus(t, e.alice, granted, approveAs("alice")); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		e.waitPhase(t, granted, v1alpha1.PhaseGranted)
+		wantRejected(t, e.writeStatus(t, e.controller, granted, approveAs(testControllerUsername)), "only be approved while Pending")
+	})
+
+	t.Run("approval needs approvedAt before the pending deadline", func(t *testing.T) {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		ar := e.waitPhase(t, key, v1alpha1.PhasePending)
+		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
+			approveAs("alice")(ar)
+			ar.Status.ApprovedAt = nil
+		}), "approvedAt before its pending deadline")
+		late := metav1.NewTime(ar.CreationTimestamp.Add(2 * time.Hour))
+		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
+			approveAs("alice")(ar)
+			ar.Status.ApprovedAt = &late
+		}), "approvedAt before its pending deadline")
+	})
 }
