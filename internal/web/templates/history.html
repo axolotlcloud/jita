@@ -1,0 +1,35 @@
+{{define "content"}}
+<div class="page-head">
+  <div><h1>History</h1><p class="lede">Every request, newest first.</p></div>
+  {{template "live" .}}
+</div>
+<form class="filters" method="get" action="/history" role="search">
+  <label class="search"><span class="visually-hidden">Search</span>{{template "i-search"}}<input type="search" name="q" value="{{.Filter.Query}}" placeholder="Search requester, grant, target, reason" autocomplete="off" maxlength="100"></label>
+  <label class="select"><span class="visually-hidden">Phase</span><select name="phase">
+    <option value="">All phases</option>
+    {{range .Phases}}<option value="{{.}}"{{if eq . $.Filter.Phase}} selected{{end}}>{{.}}</option>{{end}}
+  </select></label>
+  <label class="select"><span class="visually-hidden">Grant</span><select name="grant">
+    <option value="">All grants</option>
+    {{range .Grants}}<option value="{{.}}"{{if eq . $.Filter.Grant}} selected{{end}}>{{.}}</option>{{end}}
+  </select></label>
+  <button type="submit" class="btn btn-secondary">Filter</button>
+</form>
+<div id="live" data-live>
+{{if .Requests}}
+<p class="result-count">{{.Total}} {{if eq .Total 1}}request{{else}}requests{{end}}</p>
+<ol class="rows">
+{{range .Requests}}<li class="row{{if .HighImpact}} row-high{{end}}">
+  <a class="row-link" href="/requests/{{.Name}}">
+    <span class="row-main"><span class="row-title">{{.Grant}}</span> <span class="row-scope">{{template "scope" .}}</span></span>
+    <span class="row-meta"><span class="mono">{{.Requester}}</span><span aria-hidden="true"> · </span><time datetime="{{iso .Created}}" data-since="{{iso .Created}}" title="{{clock .Created}}">{{ago .Created}}</time></span>
+    <span class="row-reason">{{.Reason}}</span>
+  </a>
+  {{template "phase" .}}
+</li>{{end}}
+</ol>
+{{if .MoreURL}}<p class="more"><a class="btn btn-secondary" href="{{.MoreURL}}">Show more</a></p>{{end}}
+{{else if or .Filter.Query .Filter.Phase .Filter.Grant}}{{template "empty" (dict "Icon" "search" "Title" "No matching requests" "Body" "Try a different search or clear the filters." "Link" "/history" "LinkText" "Clear filters")}}
+{{else}}{{template "empty" (dict "Icon" "search" "Title" "No requests yet" "Body" "Requests show up here once a subject asks for access." "Link" "" "LinkText" "")}}{{end}}
+</div>
+{{end}}

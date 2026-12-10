@@ -1,0 +1,111 @@
+{{define "logo"}}<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="8" class="logo-bg"/><path d="M11 9.5h10M16 9.5v9.5a4 4 0 0 1-4 4h-1.5" class="logo-fg"/><circle cx="21.5" cy="21.5" r="2.2" class="logo-dot"/></svg>{{end}}
+
+{{define "i-inbox"}}<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13.5 6.2 5.8A2 2 0 0 1 8.1 4.4h7.8a2 2 0 0 1 1.9 1.4L20 13.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M4 13.5h4.5l1.5 2.5h4l1.5-2.5H20"/></svg>{{end}}
+{{define "i-key"}}<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 8.5-8.5M16 7l2.5 2.5M14 9l2 2"/></svg>{{end}}
+{{define "i-history"}}<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3.5 4v4h4M12 7.5V12l3 2"/></svg>{{end}}
+{{define "i-alert"}}<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 4.2 2.8 17.5A2 2 0 0 0 4.5 20.5h15a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4.5M12 17.2v.1"/></svg>{{end}}
+{{define "i-check"}}<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.8 2.7L16.5 9.5"/></svg>{{end}}
+{{define "i-moon"}}<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>{{end}}
+{{define "i-search"}}<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>{{end}}
+{{define "i-back"}}<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>{{end}}
+{{define "i-lock"}}<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></svg>{{end}}
+
+{{define "navlinks"}}<a href="/"{{if eq .Nav "pending"}} aria-current="page"{{end}}>{{template "i-inbox"}}<span class="tab-label">Pending</span>{{if .PendingCount}}<span class="count" aria-label="{{.PendingCount}} pending">{{.PendingCount}}</span>{{end}}</a>
+<a href="/active"{{if eq .Nav "active"}} aria-current="page"{{end}}>{{template "i-key"}}<span class="tab-label">Active</span>{{if .ActiveCount}}<span class="count count-quiet" aria-label="{{.ActiveCount}} active">{{.ActiveCount}}</span>{{end}}</a>
+<a href="/history"{{if eq .Nav "history"}} aria-current="page"{{end}}>{{template "i-history"}}<span class="tab-label">History</span></a>{{end}}
+
+{{define "usermenu"}}<details class="menu">
+  <summary aria-label="Account: {{.Session.Name}}"><span class="avatar" aria-hidden="true">{{initials .Session.Name}}</span><span class="menu-name">{{.Session.Name}}</span></summary>
+  <div class="menu-panel">
+    <p class="menu-who"><strong>{{.Session.Name}}</strong>{{if .Session.Email}}<span>{{.Session.Email}}</span>{{end}}</p>
+    <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit" class="btn btn-secondary btn-block">Sign out</button></form>
+  </div>
+</details>{{end}}
+
+{{define "live"}}<p class="live" id="live-status" data-state="connecting" aria-live="polite"><span class="live-dot" aria-hidden="true"></span><span class="live-text">Connecting…</span></p>{{end}}
+
+{{define "flash"}}{{if .Flash}}<p class="flash" role="status">{{template "i-check"}}<span>{{.Flash}}</span></p>{{end}}{{end}}
+
+{{define "phase"}}<span class="pill pill-{{.PhaseClass}}">{{.PhaseLabel}}</span>{{end}}
+
+{{define "scope"}}{{if .Target}}in <span class="mono">{{.Target}}</span>{{else}}across the whole cluster{{end}}{{end}}
+
+{{define "reason"}}<figure class="reason">
+  <figcaption>Reason, as written by the requester</figcaption>
+  <blockquote><p>{{.Reason}}</p></blockquote>
+</figure>{{end}}
+
+{{define "empty"}}<div class="empty">
+  <div class="empty-icon">{{if eq .Icon "check"}}{{template "i-check"}}{{else if eq .Icon "key"}}{{template "i-key"}}{{else}}{{template "i-search"}}{{end}}</div>
+  <h2>{{.Title}}</h2>
+  <p>{{.Body}}</p>
+  {{if .Link}}<p><a class="btn btn-secondary" href="{{.Link}}">{{.LinkText}}</a></p>{{end}}
+</div>{{end}}
+
+{{/* hidden fields shared by action forms; expects dict P R Return */}}
+{{define "formfields"}}<input type="hidden" name="csrf" value="{{.P.CSRF}}"><input type="hidden" name="return" value="{{.Return}}">{{end}}
+
+{{/* The confirmation form body, used in dialogs and on the no-script confirm page. */}}
+{{define "confirmform"}}{{$r := .R}}
+<form method="post" action="/requests/{{$r.Name}}/{{.Action}}" class="confirm-form">
+  {{template "formfields" .}}<input type="hidden" name="confirm" value="1">
+  {{if eq .Action "approve"}}
+    <h2 class="confirm-title" id="{{.Action}}-{{$r.Name}}-title">Approve {{$r.Grant}}?</h2>
+    <p class="confirm-text"><span class="mono">{{$r.Requester}}</span> gets <strong>{{$r.Grant}}</strong> {{template "scope" $r}} for <strong>{{$r.Duration}}</strong>.</p>
+    {{if $r.HighImpact}}
+      <div class="callout callout-high">{{template "i-alert"}}<div><strong>{{if $r.ClusterWide}}This grant reaches the whole cluster.{{else}}This grant is marked high impact.{{end}}</strong>
+      {{if $r.NeedsStepUp}}<p>You'll sign in again first, since your last sign-in was more than {{.P.StepUpMinutes}} minutes ago.</p>{{end}}</div></div>
+      <label class="ack"><input type="checkbox" name="ack" value="1" required data-ack><span>I understand this gives <span class="mono">{{$r.Requester}}</span> {{$r.Grant}} {{template "scope" $r}} for {{$r.Duration}}.</span></label>
+    {{end}}
+  {{else if eq .Action "deny"}}
+    <h2 class="confirm-title" id="{{.Action}}-{{$r.Name}}-title">Deny this request?</h2>
+    <p class="confirm-text"><span class="mono">{{$r.Requester}}</span> won't get {{$r.Grant}} {{template "scope" $r}}.</p>
+    <label class="field"><span>Note for the record <span class="muted">(optional)</span></span><textarea name="note" rows="2" maxlength="280" autocomplete="off"></textarea></label>
+  {{else}}
+    <h2 class="confirm-title" id="{{.Action}}-{{$r.Name}}-title">Revoke this grant now?</h2>
+    <p class="confirm-text"><span class="mono">{{$r.Requester}}</span> loses {{$r.Grant}} {{template "scope" $r}} right away.</p>
+    <label class="field"><span>Note for the record <span class="muted">(optional)</span></span><textarea name="note" rows="2" maxlength="280" autocomplete="off"></textarea></label>
+  {{end}}
+  {{if .Error}}<p class="form-error" role="alert">{{.Error}}</p>{{end}}
+  <div class="confirm-actions">
+    {{if .Page}}<a class="btn btn-secondary" href="/requests/{{$r.Name}}">Cancel</a>{{else}}<button type="button" class="btn btn-secondary" data-close>Cancel</button>{{end}}
+    {{if eq .Action "approve"}}<button type="submit" class="btn {{if $r.HighImpact}}btn-danger{{else}}btn-primary{{end}}"{{if $r.HighImpact}} data-ack-submit{{end}} data-busy="Approving…">{{if and $r.HighImpact $r.NeedsStepUp}}Sign in and approve{{else}}Approve{{end}}</button>
+    {{else if eq .Action "deny"}}<button type="submit" class="btn btn-danger-quiet" data-busy="Denying…">Deny</button>
+    {{else}}<button type="submit" class="btn btn-danger" data-busy="Revoking…">Revoke</button>{{end}}
+  </div>
+</form>{{end}}
+
+{{define "dialog"}}<dialog class="sheet" id="{{.Action}}-{{.R.Name}}" aria-labelledby="{{.Action}}-{{.R.Name}}-title">{{template "confirmform" .}}</dialog>{{end}}
+
+{{/* Action buttons. Without script they post without confirm=1, and the server shows a confirmation page. */}}
+{{define "actions"}}{{$r := .R}}{{if or $r.CanApprove $r.CanRevoke}}<div class="actions">
+  {{if $r.CanApprove}}
+    <form method="post" action="/requests/{{$r.Name}}/deny">{{template "formfields" .}}<button type="submit" class="btn btn-secondary" data-dialog="deny-{{$r.Name}}">Deny</button></form>
+    <form method="post" action="/requests/{{$r.Name}}/approve">{{template "formfields" .}}<button type="submit" class="btn {{if $r.HighImpact}}btn-danger{{else}}btn-primary{{end}}" data-dialog="approve-{{$r.Name}}">{{if $r.HighImpact}}Review and approve{{else}}Approve{{end}}</button></form>
+  {{else}}
+    <form method="post" action="/requests/{{$r.Name}}/revoke">{{template "formfields" .}}<button type="submit" class="btn btn-danger-quiet" data-dialog="revoke-{{$r.Name}}">Revoke</button></form>
+  {{end}}
+</div>
+{{if $r.CanApprove}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "deny")}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "approve")}}{{else}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "revoke")}}{{end}}
+{{else if $r.Waiting}}<p class="waiting">Waiting for the controller to accept this request.</p>{{end}}{{end}}
+
+{{define "card"}}{{$r := .R}}<article class="card{{if $r.HighImpact}} card-high{{end}}" aria-labelledby="t-{{$r.Name}}">
+  {{if $r.HighImpact}}<p class="impact">{{template "i-alert"}}<span>{{if $r.ClusterWide}}Cluster-wide grant{{else}}High-impact grant{{end}}</span></p>{{end}}
+  <header class="card-head">
+    <div class="card-heading">
+      <h2 class="card-title" id="t-{{$r.Name}}"><a href="/requests/{{$r.Name}}">{{$r.Grant}}</a></h2>
+      <p class="card-sub">{{template "scope" $r}}</p>
+    </div>
+    {{template "phase" $r}}
+  </header>
+  <dl class="facts">
+    <div><dt>Requester</dt><dd class="mono">{{$r.Requester}}</dd></div>
+    <div><dt>Duration</dt><dd>{{$r.Duration}}</dd></div>
+    {{if and (eq .Return "active") $r.ExpiresAt}}<div><dt>Time left</dt><dd class="num"><time datetime="{{iso $r.ExpiresAt}}" data-until="{{iso $r.ExpiresAt}}">{{left $r.ExpiresAt}}</time></dd></div>
+    <div><dt>Approved by</dt><dd>{{$r.ApprovedBy}}</dd></div>
+    {{else}}<div><dt>Requested</dt><dd class="num"><time datetime="{{iso $r.Created}}" data-since="{{iso $r.Created}}" title="{{clock $r.Created}}">{{ago $r.Created}}</time></dd></div>{{end}}
+  </dl>
+  {{if and (eq .Return "active") $r.ExpiresAt $r.ApprovedAt}}<progress class="remaining" max="1" value="{{progress $r.ApprovedAt $r.ExpiresAt}}" data-start="{{iso $r.ApprovedAt}}" data-end="{{iso $r.ExpiresAt}}" aria-label="Time left"></progress>{{end}}
+  {{if ne .Return "active"}}{{template "reason" $r}}{{end}}
+  {{template "actions" .}}
+</article>{{end}}

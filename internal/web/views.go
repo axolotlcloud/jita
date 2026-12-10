@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -80,6 +81,9 @@ type requestView struct {
 	ExpiresAt       *time.Time
 	ApprovedBy      string
 	ApprovedByID    string
+	DecidedBy       string
+	DecidedAt       *time.Time
+	DecisionReason  string
 	Message         string
 	Released        bool
 	Waiting         bool
@@ -146,6 +150,18 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	if a := ar.Status.Approver; a != nil && a.Name != "" {
 		rv.ApprovedBy = notify.Clean(a.Name, 128)
 	}
+	rv.DecidedBy = notify.Clean(ar.Status.DecidedBy, 300)
+	if v != nil && ar.Status.DecidedBy == v.sess.approvedBy() {
+		rv.DecidedBy = "you"
+	}
+	if ar.Status.DecidedAt != nil {
+		t := ar.Status.DecidedAt.Time
+		rv.DecidedAt = &t
+	}
+	rv.DecisionReason = notify.Clean(ar.Status.DecisionReason, 300)
+	if v != nil && ar.Status.ApprovedBy == v.sess.approvedBy() {
+		rv.ApprovedBy = "you"
+	}
 	if c := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); c != nil {
 		rv.Message = notify.Clean(c.Message, 300)
 	}
@@ -157,11 +173,12 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	return rv
 }
 
-// impact reports whether a request is cluster-wide (it has no target) and
-// whether it's high impact, which needs a fresh sign-in and an explicit
-// confirmation to approve.
+// impact reports whether a request is cluster-wide and whether it's high
+// impact, which needs a fresh sign-in and an explicit confirmation to
+// approve. A request without a target counts as cluster-wide even if its
+// grant left the catalog.
 func impact(ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) (clusterWide, high bool) {
-	clusterWide = ar.Spec.Target == ""
+	clusterWide = grant.Scope == v1alpha1.GrantScopeCluster || ar.Spec.Target == ""
 	return clusterWide, clusterWide || grant.RequireRecentAuth
 }
 
@@ -221,10 +238,30 @@ func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int,
 
 func templateFuncs(s *Server) template.FuncMap {
 	return template.FuncMap{
-		"ago":   func(t time.Time) string { return formatAgo(s.now().Sub(t)) },
-		"left":  func(t time.Time) string { return formatLeft(t.Sub(s.now())) },
-		"iso":   func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
-		"clock": func(t time.Time) string { return t.UTC().Format("Jan 2, 15:04 UTC") },
+		"ago":   func(t any) string { return formatAgo(s.now().Sub(toTime(t))) },
+		"left":  func(t any) string { return formatLeft(toTime(t).Sub(s.now())) },
+		"iso":   func(t any) string { return toTime(t).UTC().Format(time.RFC3339) },
+		"clock": func(t any) string { return toTime(t).UTC().Format("Jan 2, 15:04 UTC") },
+		"pick": func(cond bool, a, b string) string {
+			if cond {
+				return a
+			}
+			return b
+		},
+		"dict": func(kv ...any) (map[string]any, error) {
+			if len(kv)%2 != 0 {
+				return nil, fmt.Errorf("dict needs key and value pairs")
+			}
+			m := make(map[string]any, len(kv)/2)
+			for i := 0; i < len(kv); i += 2 {
+				k, ok := kv[i].(string)
+				if !ok {
+					return nil, fmt.Errorf("dict key %v isn't a string", kv[i])
+				}
+				m[k] = kv[i+1]
+			}
+			return m, nil
+		},
 		"progress": func(start, end *time.Time) string {
 			if start == nil || end == nil || !end.After(*start) {
 				return "0"
@@ -233,8 +270,19 @@ func templateFuncs(s *Server) template.FuncMap {
 			return fmt.Sprintf("%.3f", min(max(f, 0), 1))
 		},
 		"initials": initials,
-		"unix":     func(t *time.Time) int64 { return t.Unix() },
 	}
+}
+
+func toTime(v any) time.Time {
+	switch t := v.(type) {
+	case time.Time:
+		return t
+	case *time.Time:
+		if t != nil {
+			return *t
+		}
+	}
+	return time.Time{}
 }
 
 func formatAgo(d time.Duration) string {
@@ -287,5 +335,5 @@ func initials(name string) string {
 	if len(out) == 0 {
 		return "?"
 	}
-	return string([]rune(string(out))[:len(out)])
+	return strings.ToUpper(string(out))
 }

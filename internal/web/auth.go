@@ -256,7 +256,7 @@ func safeNext(next string) string {
 
 func (s *Server) handleSignIn(w http.ResponseWriter, r *http.Request) {
 	if s.currentSession(r) != nil && r.URL.Query().Get("error") == "" {
-		http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
+		http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther) //nolint:gosec // safeNext allows only local paths.
 		return
 	}
 	data := s.page(r, nil, "Sign in")
