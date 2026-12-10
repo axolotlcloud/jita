@@ -207,3 +207,21 @@ func TestCatalogChanges(t *testing.T) {
 		wantRevoked(t, granted)
 	})
 }
+
+func TestApproverRemoval(t *testing.T) {
+	e := startCatalogEnv(t)
+	granted := e.grant(t, "pod-exec", "app", 30*time.Minute)
+	pending := e.request(t, "pod-exec", "app", 30*time.Minute)
+
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		ac.Spec.Approvers = slices.DeleteFunc(ac.Spec.Approvers, func(a v1alpha1.Approver) bool {
+			return a.Kubernetes != nil && a.Kubernetes.Username == "alice"
+		})
+	})
+	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
+	e.waitBindingGone(t, granted)
+
+	// An approval recorded by the removed approver is denied instead of granted.
+	e.approve(t, pending)
+	e.wait(t, pending, v1alpha1.PhaseDenied, ReasonApproverNotListed)
+}

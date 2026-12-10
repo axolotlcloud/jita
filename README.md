@@ -89,7 +89,7 @@ How an approval names its approver:
 - The web interface and notifications always show the `approvedBy` identity; the display name only appears next to it.
 - Denials and revocations set `status.decidedBy` the same way: the username, or `oidc:<issuer>#<subject>` from the web interface.
 
-The admission policy accepts an approval only when it names an approver in the catalog this way, and accepts a denial or revocation only from an approver, the web interface, or a controller. Before granting, the controller checks the approval against the current catalog again and denies the request with the reason `ApproverNotListed` if its approver is no longer listed.
+The admission policy accepts an approval only when it names an approver in the catalog this way, and accepts a denial or revocation only from an approver, the web interface, or a controller. Before granting, the controller checks the approval against the current catalog again and denies the request with the reason `ApproverNotListed` if its approver is no longer listed. Removing an approver also ends the active grants they approved, with the reason `ApproverRemoved`, so before upgrading to approvers, list everyone who approved the requests that are still active.
 
 ### Removing a subject
 

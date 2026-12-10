@@ -49,6 +49,10 @@ const (
 // because status.approvedBy isn't an approver in the AccessCatalog.
 const ReasonApproverNotListed = "ApproverNotListed"
 
+// ReasonApproverRemoved is the condition reason for a grant revoked because
+// its approver is no longer an approver in the AccessCatalog.
+const ReasonApproverRemoved = "ApproverRemoved"
+
 type AccessRequestReconciler struct {
 	client.Client
 
@@ -489,6 +493,14 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 			return ctrl.Result{}, err
 		}
 		return r.setSubjectRemoved(ctx, ar)
+	}
+
+	if !catalog.IsApprover(ac, ar.Status.ApprovedBy, ar.Status.Approver) {
+		log.FromContext(ctx).Info("revoking grant whose approver is no longer an approver in the AccessCatalog", "approvedBy", ar.Status.ApprovedBy)
+		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonApproverRemoved, "the approver is no longer an approver in the AccessCatalog")
 	}
 
 	if ar.Status.GrantRef == "" {
