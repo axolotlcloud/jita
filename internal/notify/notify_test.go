@@ -206,6 +206,17 @@ func TestDispatcherRetriesAndDrains(t *testing.T) {
 	}
 }
 
+func TestSendAfterCloseIsDropped(t *testing.T) {
+	rec := &recordingNotifier{}
+	d := NewDispatcher(slog.New(slog.DiscardHandler), nil, rec)
+	d.Close(context.Background())
+	d.Close(context.Background())
+	d.Send(testEvent(EventCreated))
+	if len(rec.events) != 0 {
+		t.Fatal("an event sent after Close was delivered")
+	}
+}
+
 func TestClean(t *testing.T) {
 	if got := Clean("a\u202Eb\x00c\r\nd", 100); got != "a\uFFFDbc\nd" {
 		t.Fatalf("Clean = %q", got)

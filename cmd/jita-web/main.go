@@ -183,6 +183,9 @@ func run() error {
 	case runErr = <-errCh:
 	}
 
+	// Stop the informers first, so no events arrive after the dispatcher
+	// closes.
+	stop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	// End live-update streams so Shutdown doesn't wait for them.
@@ -194,7 +197,6 @@ func run() error {
 		_ = metricsSrv.Shutdown(shutdownCtx)
 	}
 	dispatcher.Close(shutdownCtx)
-	stop()
 	return runErr
 }
 

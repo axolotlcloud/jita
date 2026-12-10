@@ -67,7 +67,10 @@ type Dispatcher struct {
 	attempts  int
 	backoff   time.Duration
 	wg        sync.WaitGroup
-	closeOnce sync.Once
+
+	// mu guards closed so Send never writes to the closed queue.
+	mu     sync.RWMutex
+	closed bool
 }
 
 // NewDispatcher starts a dispatcher for notifiers.
@@ -93,6 +96,12 @@ func (d *Dispatcher) Send(ev Event) {
 	if !d.Enabled() {
 		return
 	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		d.log.Warn("dropping an event sent after shutdown", "event", ev.Kind, "request", ev.Name)
+		return
+	}
 	select {
 	case d.queue <- ev:
 	default:
@@ -106,7 +115,12 @@ func (d *Dispatcher) Send(ev Event) {
 // Close stops accepting events and waits up to ctx's deadline for queued
 // events to be delivered.
 func (d *Dispatcher) Close(ctx context.Context) {
-	d.closeOnce.Do(func() { close(d.queue) })
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		close(d.queue)
+	}
+	d.mu.Unlock()
 	done := make(chan struct{})
 	go func() { d.wg.Wait(); close(done) }()
 	select {
