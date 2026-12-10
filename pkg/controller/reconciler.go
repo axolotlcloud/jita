@@ -388,6 +388,12 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", err.Error())
 	}
 
+	// Clean up any stale grant from a deleted request that reused this name,
+	// even if the controller never saw this request in Pending.
+	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Step 1 of two-step grant: persist grantRef, grantedAt, and expiresAt via
 	// optimistic concurrency before provisioning so a crash or concurrent
 	// release/revoke always knows which grant to revoke. The controller
@@ -478,6 +484,10 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantMissing", "grantRef is empty")
+	}
+
+	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	validated, err := catalog.ValidateRequest(ar.Spec, ac)

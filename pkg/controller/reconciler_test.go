@@ -1531,6 +1531,44 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("unrelated RoleBinding must survive: %v", err)
 		}
 	})
+
+	t.Run("removes a deleted request's binding when a new request reuses its name", func(t *testing.T) {
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "reused-name", Namespace: "jita"},
+			Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "pod-exec", Target: "app", Duration: dur(15 * time.Minute), Reason: "test"},
+		}
+		if err := c.Create(ctx, ar); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		granted := approveAndWait(t, ar, v1alpha1.PhaseGranted)
+
+		// A binding left by an earlier request with the same name, which
+		// was deleted while the controller was down.
+		stale := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "jita-namespace-admin-5ta1e000",
+				Namespace: "app",
+				Labels: map[string]string{
+					k8sprovider.LabelManagedBy:        k8sprovider.ManagedByValue,
+					k8sprovider.LabelRole:             "namespace-admin",
+					k8sprovider.LabelRequest:          ar.Name,
+					k8sprovider.LabelRequestNamespace: "jita",
+					k8sprovider.LabelRequestUID:       "22222222-2222-2222-2222-222222222222",
+				},
+			},
+			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "admin"},
+			Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: "jita-requester", Namespace: "jita"}},
+		}
+		if err := c.Create(ctx, stale); err != nil {
+			t.Fatalf("create stale binding: %v", err)
+		}
+		waitUntil(t, 10*time.Second, "stale binding deleted", func() bool {
+			return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(stale), &rbacv1.RoleBinding{}))
+		})
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "app", Name: granted.Status.GrantRef}, &rbacv1.RoleBinding{}); err != nil {
+			t.Fatalf("the current request's binding must stay: %v", err)
+		}
+	})
 }
 
 type mockProvider struct {
