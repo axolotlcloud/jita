@@ -159,12 +159,11 @@ main:focus { outline: none; }
   .tabs-top a:hover { background: var(--surface-2); color: var(--text); }
   .tabs-top a[aria-current="page"] { background: var(--surface); box-shadow: var(--shadow); border: 1px solid var(--border); padding: 7px 11px; }
   .brand { margin-right: 8px; }
-  .tabs-top { margin-right: auto; }
 }
 
 /* Account menu */
 
-.menu { position: relative; }
+.menu { position: relative; margin-left: auto; }
 .menu summary {
   list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px;
   min-height: 44px; min-width: 44px; justify-content: center; border-radius: 999px;
@@ -316,8 +315,8 @@ main:focus { outline: none; }
 .card > .confirm-form { padding: 0; }
 .confirm-title { font-size: 1.25rem; overflow-wrap: anywhere; }
 .confirm-text { overflow-wrap: anywhere; }
-.confirm-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-@media (min-width: 560px) { .confirm-actions { display: flex; justify-content: flex-end; } }
+.confirm-actions { display: flex; flex-direction: column-reverse; gap: 10px; }
+@media (min-width: 560px) { .confirm-actions { flex-direction: row; justify-content: flex-end; } }
 
 .callout { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: var(--radius-sm); background: var(--surface-2); text-align: left; }
 .callout .icon { margin-top: 2px; }

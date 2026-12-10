@@ -4,7 +4,7 @@
   {{template "live" .}}
 </div>
 <form class="filters" method="get" action="/history" role="search">
-  <label class="search"><span class="visually-hidden">Search</span>{{template "i-search"}}<input type="search" name="q" value="{{.Filter.Query}}" placeholder="Search requester, grant, target, reason" autocomplete="off" maxlength="100"></label>
+  <label class="search"><span class="visually-hidden">Search</span>{{template "i-search"}}<input type="search" name="q" value="{{.Filter.Query}}" placeholder="Search requests" autocomplete="off" maxlength="100"></label>
   <label class="select"><span class="visually-hidden">Phase</span><select name="phase">
     <option value="">All phases</option>
     {{range .Phases}}<option value="{{.}}"{{if eq . $.Filter.Phase}} selected{{end}}>{{.}}</option>{{end}}

@@ -1,5 +1,5 @@
 {{define "content"}}{{$r := .Request}}
-<p class="back"><a href="/">{{template "i-back"}}<span>Pending</span></a></p>
+<p class="back">{{if or (eq $r.PhaseClass "pending") (eq $r.Phase "")}}<a href="/">{{template "i-back"}}<span>Pending</span></a>{{else if or (eq $r.Phase "Granted") (eq $r.Phase "Approved")}}<a href="/active">{{template "i-back"}}<span>Active</span></a>{{else}}<a href="/history">{{template "i-back"}}<span>History</span></a>{{end}}</p>
 {{template "flash" .}}
 <div id="live" data-live>
 <article class="card detail{{if $r.HighImpact}} card-high{{end}}" aria-labelledby="detail-title">
@@ -21,7 +21,7 @@
     <div><dt>Requested</dt><dd class="num"><time datetime="{{iso $r.Created}}">{{clock $r.Created}}</time> <span class="muted">(<span data-since="{{iso $r.Created}}">{{ago $r.Created}}</span>)</span></dd></div>
     {{if $r.ApprovedAt}}<div><dt>Approved</dt><dd class="num"><time datetime="{{iso $r.ApprovedAt}}">{{clock $r.ApprovedAt}}</time> by {{$r.ApprovedBy}}</dd></div>{{end}}
     {{if $r.ExpiresAt}}<div><dt>{{if eq $r.Phase "Granted"}}Ends{{else}}Ended by{{end}}</dt><dd class="num"><time datetime="{{iso $r.ExpiresAt}}">{{clock $r.ExpiresAt}}</time>{{if eq $r.Phase "Granted"}} <span class="muted">(<span data-until="{{iso $r.ExpiresAt}}">{{left $r.ExpiresAt}}</span>)</span>{{end}}</dd></div>{{end}}
-    {{if $r.DecidedAt}}<div><dt>{{$r.PhaseLabel}}</dt><dd class="num"><time datetime="{{iso $r.DecidedAt}}">{{clock $r.DecidedAt}}</time>{{if $r.DecidedBy}} by <span class="mono">{{$r.DecidedBy}}</span>{{end}}</dd></div>{{end}}
+    {{if $r.DecidedAt}}<div><dt>{{$r.PhaseLabel}}</dt><dd class="num"><time datetime="{{iso $r.DecidedAt}}">{{clock $r.DecidedAt}}</time>{{if $r.DecidedBy}} by {{$r.DecidedBy}}{{end}}</dd></div>{{end}}
     {{if $r.DecisionReason}}<div><dt>Note</dt><dd>{{$r.DecisionReason}}</dd></div>{{end}}
     {{if $r.Message}}<div><dt>Status</dt><dd>{{$r.Message}}</dd></div>{{end}}
     {{if $r.Released}}<div><dt>Released</dt><dd>The requester ended this request.</dd></div>{{end}}

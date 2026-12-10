@@ -158,7 +158,7 @@ func matchesQuery(ar *v1alpha1.AccessRequest, needle string) bool {
 }
 
 func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request, v *viewer) {
-	d, items, ok := s.listPage(w, r, v, "Request", "")
+	d, items, ok := s.listPage(w, r, v, "Request", "detail")
 	if !ok {
 		return
 	}
