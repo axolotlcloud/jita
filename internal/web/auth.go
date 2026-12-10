@@ -191,7 +191,8 @@ func (a *oidcAuthenticator) Exchange(ctx context.Context, code, verifier string)
 		AuthTime: numberClaim(claims["auth_time"]),
 	}
 	out.Email = stringClaim(claims[a.cfg.Claims.Email])
-	out.EmailVerified = boolClaim(claims["email_verified"]) || !*a.cfg.RequireVerifiedEmail
+	// email_verified only vouches for the standard email claim.
+	out.EmailVerified = (a.cfg.Claims.Email == "email" && boolClaim(claims["email_verified"])) || !*a.cfg.RequireVerifiedEmail
 	out.Name = stringClaim(claims[a.cfg.Claims.Name])
 	if out.Name == "" {
 		out.Name = stringClaim(claims["preferred_username"])

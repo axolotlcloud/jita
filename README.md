@@ -206,7 +206,7 @@ The `ValidatingAdmissionPolicy` identifies the interface by its `webServiceAccou
 | `oidc.clientSecretFile` | none | File with the client secret. Omit it for a public client, which relies on PKCE. |
 | `oidc.scopes` | `openid`, `profile`, `email` | Scopes to request; `openid` is always added. |
 | `oidc.claims.email`, `.groups`, `.name` | `email`, `groups`, `name` | ID token claims to read. |
-| `oidc.requireVerifiedEmail` | `true` | Ignore the email claim unless `email_verified` is true. |
+| `oidc.requireVerifiedEmail` | `true` | Ignore the email claim unless `email_verified` is true. `email_verified` only applies to the standard `email` claim, so if you set `oidc.claims.email` to another claim, email approvers match only with this set to `false`; do that only for a claim users can't choose. |
 | `oidc.providerName` | `your identity provider` | Shown on the sign-in button. |
 | `session.keyFile` | required | Session keys, one per line, each at least 32 bytes. The first seals new cookies; all of them open existing ones, so you can rotate keys by adding a new first line. |
 | `session.maxAge` | `1h` | Session length. Group membership and email are read at sign-in, so changes at the identity provider apply within this time. |

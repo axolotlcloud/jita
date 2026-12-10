@@ -273,6 +273,26 @@ func TestOIDCExchange(t *testing.T) {
 	})
 }
 
+func TestOIDCEmailVerifiedAppliesToEmailOnly(t *testing.T) {
+	idp := newTestIdP(t)
+	upn := func(c *Config) { c.OIDC.Claims.Email = "upn" }
+	c, err := idp.signIn(t, idp.authenticator(t, upn), map[string]any{"upn": "erin@example.com", "email_verified": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Email != "erin@example.com" || c.EmailVerified {
+		t.Fatalf("email_verified vouched for another claim: %+v", c)
+	}
+	optOut := func(c *Config) {
+		upn(c)
+		f := false
+		c.OIDC.RequireVerifiedEmail = &f
+	}
+	if c, err := idp.signIn(t, idp.authenticator(t, optOut), map[string]any{"upn": "erin@example.com"}); err != nil || !c.EmailVerified {
+		t.Fatalf("requireVerifiedEmail: false should trust the configured claim: %+v, %v", c, err)
+	}
+}
+
 func TestOIDCSigningAlgorithms(t *testing.T) {
 	idp := newTestIdP(t)
 	idp.algs = []string{"ES256", "RS256"}

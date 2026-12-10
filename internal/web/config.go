@@ -68,8 +68,10 @@ type OIDCConfig struct {
 	// Claims names the ID token claims to read.
 	Claims ClaimsConfig `json:"claims,omitempty"`
 	// RequireVerifiedEmail ignores the email claim unless email_verified is
-	// true. Defaults to true. Only disable it for providers that never send
-	// email_verified but only issue verified emails.
+	// true. Defaults to true. email_verified only applies to the standard
+	// email claim, so with another Claims.Email, email approvers match only
+	// if this is false. Only disable it for a claim the provider guarantees
+	// the user can't choose.
 	RequireVerifiedEmail *bool `json:"requireVerifiedEmail,omitempty"`
 }
 
