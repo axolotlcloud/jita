@@ -1,5 +1,3 @@
-// Command jita-controller reconciles AccessRequests into time-limited RBAC
-// bindings according to the default Catalog.
 package main
 
 import (
@@ -21,17 +19,13 @@ import (
 
 func main() {
 	var (
-		namespace        string
-		subjectName      string
-		subjectNamespace string
-		pendingTimeout   time.Duration
-		probeAddr        string
-		metricsAddr      string
+		namespace      string
+		pendingTimeout time.Duration
+		probeAddr      string
+		metricsAddr    string
 	)
 
 	flag.StringVar(&namespace, "namespace", policy.DefaultNamespace, "Namespace watched for AccessRequests.")
-	flag.StringVar(&subjectName, "subject-name", policy.DefaultSubjectName, "ServiceAccount name granted by bindings.")
-	flag.StringVar(&subjectNamespace, "subject-namespace", policy.DefaultSubjectNamespace, "Namespace of the ServiceAccount granted by bindings.")
 	flag.DurationVar(&pendingTimeout, "pending-timeout", policy.DefaultPendingTimeout, "How long a Pending request waits for approval before expiring.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address for health and readiness probes.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "Address for metrics server (0 disables).")
@@ -68,12 +62,10 @@ func main() {
 	}
 
 	reconciler := &controller.AccessRequestReconciler{
-		Client:           mgr.GetClient(),
-		APIReader:        mgr.GetAPIReader(),
-		Namespace:        namespace,
-		SubjectName:      subjectName,
-		SubjectNamespace: subjectNamespace,
-		PendingTimeout:   pendingTimeout,
+		Client:         mgr.GetClient(),
+		APIReader:      mgr.GetAPIReader(),
+		Namespace:      namespace,
+		PendingTimeout: pendingTimeout,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "register AccessRequest controller")
@@ -91,7 +83,6 @@ func main() {
 
 	setupLog.Info("starting jita-controller",
 		"namespace", namespace,
-		"subject", policy.SubjectUsername(subjectNamespace, subjectName),
 		"pendingTimeout", pendingTimeout.String(),
 	)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {

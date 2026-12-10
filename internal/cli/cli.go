@@ -1,4 +1,4 @@
-// Package cli implements the jita command-line interface for agents and
+// Package cli implements the jita command-line interface for requesters and
 // approvers.
 package cli
 
@@ -47,20 +47,18 @@ func (e *ExitError) Unwrap() error {
 	return e.Err
 }
 
-// App configures the jita CLI command tree and I/O streams.
 type App struct {
 	Kubeconfig string
 	Context    string
 	Namespace  string
 
-	// Config overrides kubeconfig/in-cluster config loading when non-nil (used in tests).
+	// Config overrides kubeconfig and in-cluster loading in tests.
 	Config *rest.Config
 
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
 
-	// Now returns the current time. Defaults to time.Now.
 	Now func() time.Time
 }
 
@@ -78,7 +76,6 @@ func (a *App) namespace() string {
 	return a.Namespace
 }
 
-// NewRootCommand builds the jita cobra command tree.
 func (a *App) NewRootCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "jita",

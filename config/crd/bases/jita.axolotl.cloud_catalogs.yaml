@@ -39,7 +39,7 @@ spec:
           metadata:
             type: object
           spec:
-            description: CatalogSpec lists the roles agents can request.
+            description: CatalogSpec defines the requester subject and grantable roles.
             properties:
               forbiddenNamespaces:
                 description: ForbiddenNamespaces are namespaces in which no role is
@@ -50,9 +50,9 @@ spec:
                 type: array
                 x-kubernetes-list-type: set
               roles:
-                description: Roles are the roles agents can request.
+                description: Roles are the roles requesters can ask for.
                 items:
-                  description: CatalogRole is a role agents can request.
+                  description: CatalogRole is a role requesters can ask for.
                   properties:
                     clusterRole:
                       description: ClusterRole is the ClusterRole the binding refers
@@ -68,7 +68,7 @@ spec:
                         have.
                       type: string
                     name:
-                      description: Name is what agents request, for example pod-exec.
+                      description: Name is what requesters ask for, for example pod-exec.
                       maxLength: 40
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -99,8 +99,29 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              subject:
+                description: Subject is the ServiceAccount that requests and receives
+                  granted bindings.
+                properties:
+                  name:
+                    description: Name is the ServiceAccount name.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  namespace:
+                    description: Namespace is the ServiceAccount's namespace.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
             required:
             - roles
+            - subject
             type: object
         required:
         - spec

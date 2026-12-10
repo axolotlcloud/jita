@@ -1,5 +1,4 @@
-// Package controller reconciles AccessRequests into time-limited RBAC
-// bindings according to the default Catalog.
+// Package controller reconciles AccessRequests into time-limited RBAC bindings.
 package controller
 
 import (
@@ -27,37 +26,20 @@ import (
 	"github.com/axolotlcloud/jita/internal/policy"
 )
 
-// AccessRequestReconciler reconciles AccessRequest objects in the jita namespace.
 type AccessRequestReconciler struct {
 	client.Client
 
-	// APIReader reads directly from the Kubernetes API server without hitting
-	// the informer cache. It is used for security-sensitive reads before
-	// granting, before marking Expired, and when cleaning up orphaned bindings.
+	// APIReader bypasses the informer cache for security-sensitive reads
+	// (before granting, before marking Expired, and during orphan cleanup).
 	APIReader client.Reader
 
-	// Namespace is the single namespace watched for AccessRequests.
-	// Defaults to policy.DefaultNamespace ("jita").
-	Namespace string
-
-	// SubjectName is the ServiceAccount name granted by bindings.
-	// Defaults to policy.DefaultSubjectName ("devbox").
-	SubjectName string
-
-	// SubjectNamespace is the namespace of SubjectName.
-	// Defaults to policy.DefaultSubjectNamespace ("devbox").
-	SubjectNamespace string
-
-	// PendingTimeout is how long a Pending request may wait before expiring.
-	// Defaults to policy.DefaultPendingTimeout (1h).
+	Namespace      string
 	PendingTimeout time.Duration
-
-	// Clock returns the current time. Defaults to time.Now.
-	Clock func() time.Time
+	Clock          func() time.Time
 }
 
-// CacheOptions returns manager cache options that scope AccessRequests to the
-// jita namespace and filter RBAC bindings to those managed by jita.
+// CacheOptions scopes AccessRequests to the jita namespace and restricts RBAC
+// binding watches to bindings labeled app.kubernetes.io/managed-by=jita.
 func CacheOptions(namespace string) cache.Options {
 	if namespace == "" {
 		namespace = policy.DefaultNamespace
@@ -89,20 +71,6 @@ func (r *AccessRequestReconciler) namespace() string {
 	return r.Namespace
 }
 
-func (r *AccessRequestReconciler) subjectName() string {
-	if r.SubjectName == "" {
-		return policy.DefaultSubjectName
-	}
-	return r.SubjectName
-}
-
-func (r *AccessRequestReconciler) subjectNamespace() string {
-	if r.SubjectNamespace == "" {
-		return policy.DefaultSubjectNamespace
-	}
-	return r.SubjectNamespace
-}
-
 func (r *AccessRequestReconciler) pendingTimeout() time.Duration {
 	if r.PendingTimeout <= 0 {
 		return policy.DefaultPendingTimeout
@@ -124,8 +92,6 @@ func (r *AccessRequestReconciler) reader() client.Reader {
 	return r.Client
 }
 
-// Reconcile drives an AccessRequest through its lifecycle and cleans up
-// bindings whose AccessRequest has been deleted.
 func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if req.Namespace != r.namespace() {
 		return ctrl.Result{}, nil
@@ -210,15 +176,8 @@ func (r *AccessRequestReconciler) reconcileApproved(ctx context.Context, ar *v1a
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approved request is missing status.approvedBy")
 	}
 
-	if ar.Status.ApprovedBy == policy.SubjectUsername(r.subjectNamespace(), r.subjectName()) {
-		if err := r.deleteNamedBinding(ctx, ar); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "SelfApprovalForbidden", "the grant subject cannot approve its own request")
-	}
-
-	// Read the Catalog directly from the API server so stale cache entries
-	// can never authorize a removed role or newly forbidden namespace.
+	// Read Catalog directly from the API server so stale cache entries cannot
+	// authorize a removed role, changed subject, or newly forbidden namespace.
 	var catalog v1alpha1.Catalog
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.CatalogName}, &catalog); err != nil {
 		return ctrl.Result{}, fmt.Errorf("read default Catalog: %w", err)
@@ -233,8 +192,16 @@ func (r *AccessRequestReconciler) reconcileApproved(ctx context.Context, ar *v1a
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
 	}
 
-	// Step 1 of two-step grant: record bindingName and expiresAt via optimistic
-	// concurrency before creating the RBAC binding.
+	if ar.Status.ApprovedBy == policy.SubjectUsername(validated.Subject.Namespace, validated.Subject.Name) {
+		if err := r.deleteNamedBinding(ctx, ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "SelfApprovalForbidden", "the grant subject cannot approve its own request")
+	}
+
+	// Step 1 of two-step grant: persist bindingName and expiresAt via optimistic
+	// concurrency before creating the binding so a crash or concurrent release/revoke
+	// always knows which binding to clean up.
 	if ar.Status.BindingName == "" || ar.Status.ExpiresAt == nil {
 		now := r.now().UTC()
 		if ar.Status.BindingName == "" {
@@ -261,9 +228,8 @@ func (r *AccessRequestReconciler) reconcileApproved(ctx context.Context, ar *v1a
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
 	}
 
-	// Step 2 of two-step grant: create the RoleBinding or ClusterRoleBinding
-	// idempotently with TTL equal to the remaining grant time.
-	nsNotFound, err := r.ensureBinding(ctx, ar, validated.Role, remaining)
+	// Step 2 of two-step grant: create the binding with TTL equal to remaining time.
+	nsNotFound, err := r.ensureBinding(ctx, ar, validated.Role, validated.Subject, remaining)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -308,8 +274,7 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "BindingMissing", "binding name is empty")
 	}
 
-	// Verify the binding directly against the API server before marking Expired
-	// so informer cache lag never causes a false expiration.
+	// Verify directly against the API server so cache lag never triggers a false Expired.
 	exists, err := r.bindingExists(ctx, ar.Spec.Namespace, ar.Status.BindingName)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -391,12 +356,12 @@ func (r *AccessRequestReconciler) bindingRoleRef(clusterRole string) rbacv1.Role
 	}
 }
 
-func (r *AccessRequestReconciler) bindingSubjects() []rbacv1.Subject {
+func bindingSubjects(subject v1alpha1.CatalogSubject) []rbacv1.Subject {
 	return []rbacv1.Subject{
 		{
 			Kind:      rbacv1.ServiceAccountKind,
-			Name:      r.subjectName(),
-			Namespace: r.subjectNamespace(),
+			Name:      subject.Name,
+			Namespace: subject.Namespace,
 		},
 	}
 }
@@ -404,6 +369,7 @@ func (r *AccessRequestReconciler) bindingSubjects() []rbacv1.Subject {
 func (r *AccessRequestReconciler) matchesExistingBinding(
 	ar *v1alpha1.AccessRequest,
 	role v1alpha1.CatalogRole,
+	subject v1alpha1.CatalogSubject,
 	lbls map[string]string,
 	roleRef rbacv1.RoleRef,
 	subjects []rbacv1.Subject,
@@ -414,27 +380,25 @@ func (r *AccessRequestReconciler) matchesExistingBinding(
 	if roleRef != r.bindingRoleRef(role.ClusterRole) {
 		return false
 	}
-	expected := r.bindingSubjects()
+	expected := bindingSubjects(subject)
 	if len(subjects) != len(expected) {
 		return false
 	}
 	return subjects[0] == expected[0]
 }
 
-// ensureBinding creates the RoleBinding or ClusterRoleBinding for ar if it does
-// not already exist. It returns nsNotFound=true if the target namespace for a
-// RoleBinding does not exist.
 func (r *AccessRequestReconciler) ensureBinding(
 	ctx context.Context,
 	ar *v1alpha1.AccessRequest,
 	role v1alpha1.CatalogRole,
+	subject v1alpha1.CatalogSubject,
 	remaining time.Duration,
 ) (nsNotFound bool, err error) {
 	if role.Scope == v1alpha1.ScopeNamespace {
 		var existing rbacv1.RoleBinding
 		err := r.reader().Get(ctx, types.NamespacedName{Namespace: ar.Spec.Namespace, Name: ar.Status.BindingName}, &existing)
 		if err == nil {
-			if !r.matchesExistingBinding(ar, role, existing.Labels, existing.RoleRef, existing.Subjects) {
+			if !r.matchesExistingBinding(ar, role, subject, existing.Labels, existing.RoleRef, existing.Subjects) {
 				return false, fmt.Errorf("existing RoleBinding %s/%s does not match AccessRequest %s", ar.Spec.Namespace, ar.Status.BindingName, ar.Name)
 			}
 			return false, nil
@@ -446,7 +410,7 @@ func (r *AccessRequestReconciler) ensureBinding(
 		rb := &rbacv1.RoleBinding{
 			ObjectMeta: r.bindingMetadata(ar, remaining),
 			RoleRef:    r.bindingRoleRef(role.ClusterRole),
-			Subjects:   r.bindingSubjects(),
+			Subjects:   bindingSubjects(subject),
 		}
 		rb.Namespace = ar.Spec.Namespace
 		if err := r.Create(ctx, rb); err != nil {
@@ -457,7 +421,7 @@ func (r *AccessRequestReconciler) ensureBinding(
 				if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: ar.Spec.Namespace, Name: ar.Status.BindingName}, &existing); getErr != nil {
 					return false, getErr
 				}
-				if !r.matchesExistingBinding(ar, role, existing.Labels, existing.RoleRef, existing.Subjects) {
+				if !r.matchesExistingBinding(ar, role, subject, existing.Labels, existing.RoleRef, existing.Subjects) {
 					return false, fmt.Errorf("existing RoleBinding %s/%s does not match AccessRequest %s", ar.Spec.Namespace, ar.Status.BindingName, ar.Name)
 				}
 				return false, nil
@@ -467,11 +431,10 @@ func (r *AccessRequestReconciler) ensureBinding(
 		return false, nil
 	}
 
-	// Cluster-scoped role -> ClusterRoleBinding.
 	var existing rbacv1.ClusterRoleBinding
 	err = r.reader().Get(ctx, types.NamespacedName{Name: ar.Status.BindingName}, &existing)
 	if err == nil {
-		if !r.matchesExistingBinding(ar, role, existing.Labels, existing.RoleRef, existing.Subjects) {
+		if !r.matchesExistingBinding(ar, role, subject, existing.Labels, existing.RoleRef, existing.Subjects) {
 			return false, fmt.Errorf("existing ClusterRoleBinding %s does not match AccessRequest %s", ar.Status.BindingName, ar.Name)
 		}
 		return false, nil
@@ -483,14 +446,14 @@ func (r *AccessRequestReconciler) ensureBinding(
 	crb := &rbacv1.ClusterRoleBinding{
 		ObjectMeta: r.bindingMetadata(ar, remaining),
 		RoleRef:    r.bindingRoleRef(role.ClusterRole),
-		Subjects:   r.bindingSubjects(),
+		Subjects:   bindingSubjects(subject),
 	}
 	if err := r.Create(ctx, crb); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			if getErr := r.reader().Get(ctx, types.NamespacedName{Name: ar.Status.BindingName}, &existing); getErr != nil {
 				return false, getErr
 			}
-			if !r.matchesExistingBinding(ar, role, existing.Labels, existing.RoleRef, existing.Subjects) {
+			if !r.matchesExistingBinding(ar, role, subject, existing.Labels, existing.RoleRef, existing.Subjects) {
 				return false, fmt.Errorf("existing ClusterRoleBinding %s does not match AccessRequest %s", ar.Status.BindingName, ar.Name)
 			}
 			return false, nil
@@ -599,7 +562,6 @@ func managedByJitaPredicate() predicate.Predicate {
 	})
 }
 
-// SetupWithManager registers the reconciler and its label-filtered binding watches.
 func (r *AccessRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	managed := managedByJitaPredicate()
 	return ctrl.NewControllerManagedBy(mgr).

@@ -1,5 +1,3 @@
-// Command jita is the CLI for requesting, releasing, listing, approving,
-// denying, and revoking just-in-time Kubernetes access.
 package main
 
 import (

@@ -4,7 +4,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// AccessRequestSpec is what the agent asks for. Apart from released, every
+// AccessRequestSpec is what the requester asks for. Apart from released, every
 // field is immutable once the request exists.
 //
 // +kubebuilder:validation:XValidation:rule="self.role == oldSelf.role && self.reason == oldSelf.reason && has(self.__namespace__) == has(oldSelf.__namespace__) && (!has(self.__namespace__) || self.__namespace__ == oldSelf.__namespace__) && has(self.duration) == has(oldSelf.duration) && (!has(self.duration) || self.duration == oldSelf.duration)",message="role, namespace, duration, and reason are immutable"
@@ -16,25 +16,22 @@ type AccessRequestSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Role string `json:"role"`
 
-	// Namespace is the namespace to grant the role in. It's empty for
-	// cluster-scoped roles.
+	// Namespace is the namespace to grant the role in. Empty for cluster-scoped roles.
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
 	Namespace string `json:"namespace,omitempty"`
 
-	// Duration is how long the grant lasts after approval. Without it, the
-	// role's default duration from the Catalog applies.
+	// Duration is how long the grant lasts after approval. Defaults to the role's defaultDuration.
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s') && duration(self) <= duration('24h')",message="duration must be positive and at most 24h"
 	Duration *metav1.Duration `json:"duration,omitempty"`
 
-	// Reason says why the agent needs the access.
+	// Reason says why the requester needs the access.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=1024
 	Reason string `json:"reason"`
 
-	// Released is set to true by the agent to end the request early. It
-	// can't be set back to false.
+	// Released is set to true by the requester to end the request early. Cannot be set back to false.
 	// +optional
 	Released bool `json:"released,omitempty"`
 }
@@ -43,29 +40,16 @@ type AccessRequestSpec struct {
 // +kubebuilder:validation:Enum=Pending;Approved;Denied;Granted;Released;Revoked;Expired
 type Phase string
 
-// The phases of an AccessRequest. Denied, Released, Revoked, and Expired are
-// terminal.
 const (
-	// PhasePending waits for a human to approve or deny the request.
-	PhasePending Phase = "Pending"
-	// PhaseApproved is set by the approver. The controller then creates
-	// the binding.
+	PhasePending  Phase = "Pending"
 	PhaseApproved Phase = "Approved"
-	// PhaseDenied is set by the approver, or by the controller when the
-	// request isn't valid against the Catalog.
-	PhaseDenied Phase = "Denied"
-	// PhaseGranted means the binding exists until status.expiresAt.
-	PhaseGranted Phase = "Granted"
-	// PhaseReleased means the agent ended the request.
+	PhaseDenied   Phase = "Denied"
+	PhaseGranted  Phase = "Granted"
 	PhaseReleased Phase = "Released"
-	// PhaseRevoked is set by the approver to end the request.
-	PhaseRevoked Phase = "Revoked"
-	// PhaseExpired means the grant ran out, its binding disappeared, or
-	// nobody approved the request in time.
-	PhaseExpired Phase = "Expired"
+	PhaseRevoked  Phase = "Revoked"
+	PhaseExpired  Phase = "Expired"
 )
 
-// IsTerminal reports whether the phase is final.
 func (p Phase) IsTerminal() bool {
 	switch p {
 	case PhaseDenied, PhaseReleased, PhaseRevoked, PhaseExpired:
@@ -133,8 +117,6 @@ type AccessRequest struct {
 	Status AccessRequestStatus `json:"status,omitempty"`
 }
 
-// AccessRequestList is a list of AccessRequests.
-//
 // +kubebuilder:object:root=true
 type AccessRequestList struct {
 	metav1.TypeMeta `json:",inline"`

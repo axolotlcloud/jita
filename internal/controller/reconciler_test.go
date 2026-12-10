@@ -30,6 +30,8 @@ import (
 	"github.com/axolotlcloud/jita/internal/policy"
 )
 
+const testRequesterUsername = "system:serviceaccount:jita:jita-requester"
+
 func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -93,7 +95,6 @@ func applyManifestYAML(t *testing.T, ctx context.Context, c client.Client, path 
 			t.Fatalf("create doc %d from %s: %v", i, path, err)
 		}
 	}
-	// Ensure no unexpected trailing documents.
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		t.Fatalf("unexpected extra document in %s: %v", path, err)
@@ -172,8 +173,8 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	waitForVAPActive(t, ctx, adminClient)
 
 	// Include system:masters so RBAC allows every call and every rejection
-	// below is guaranteed to come from CRD CEL or our ValidatingAdmissionPolicy.
-	devboxClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:devbox:devbox", "system:masters")
+	// below comes directly from CRD CEL or the ValidatingAdmissionPolicy.
+	requesterClient := impersonatedClient(t, cfg, scheme, testRequesterUsername, "system:masters")
 	aliceClient := impersonatedClient(t, cfg, scheme, "alice", "system:masters")
 	controllerClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita:jita-controller", "system:masters")
 
@@ -186,7 +187,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				Reason:    "test",
 			},
 		}
-		if err := devboxClient.Create(ctx, ar); err == nil {
+		if err := requesterClient.Create(ctx, ar); err == nil {
 			t.Fatal("expected unknown role to be rejected")
 		}
 	})
@@ -197,11 +198,11 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			Spec: v1alpha1.AccessRequestSpec{
 				Role:      "secrets-reader",
 				Namespace: "app",
-				Duration:  dur(3 * time.Hour), // max is 2h
+				Duration:  dur(3 * time.Hour),
 				Reason:    "test",
 			},
 		}
-		if err := devboxClient.Create(ctx, ar); err == nil {
+		if err := requesterClient.Create(ctx, ar); err == nil {
 			t.Fatal("expected duration over maxDuration to be rejected")
 		}
 	})
@@ -216,7 +217,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 					Reason:    "test",
 				},
 			}
-			if err := devboxClient.Create(ctx, ar); err == nil {
+			if err := requesterClient.Create(ctx, ar); err == nil {
 				t.Fatalf("expected forbidden namespace %q to be rejected", ns)
 			}
 		}
@@ -249,14 +250,13 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 					Reason:    "test",
 				},
 			}
-			if err := devboxClient.Create(ctx, ar); err == nil {
+			if err := requesterClient.Create(ctx, ar); err == nil {
 				t.Fatalf("expected namespace %q to be rejected", ns)
 			}
 		}
 	})
 
 	t.Run("enforces scope vs namespace presence", func(t *testing.T) {
-		// Namespace-scoped role without namespace -> rejected.
 		ar1 := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "no-ns-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
@@ -264,11 +264,10 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				Reason: "test",
 			},
 		}
-		if err := devboxClient.Create(ctx, ar1); err == nil {
+		if err := requesterClient.Create(ctx, ar1); err == nil {
 			t.Fatal("expected namespace-scoped role without namespace to be rejected")
 		}
 
-		// Cluster-scoped role with namespace -> rejected.
 		ar2 := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "with-ns-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
@@ -277,11 +276,10 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				Reason:    "test",
 			},
 		}
-		if err := devboxClient.Create(ctx, ar2); err == nil {
+		if err := requesterClient.Create(ctx, ar2); err == nil {
 			t.Fatal("expected cluster-scoped role with namespace to be rejected")
 		}
 
-		// Cluster-scoped role without namespace -> accepted.
 		ar3 := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "cluster-ok-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
@@ -290,14 +288,14 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				Reason:   "inspect cluster",
 			},
 		}
-		if err := devboxClient.Create(ctx, ar3); err != nil {
+		if err := requesterClient.Create(ctx, ar3); err != nil {
 			t.Fatalf("expected valid cluster-scoped request to succeed: %v", err)
 		}
 	})
 
-	t.Run("devbox SA update and status restrictions", func(t *testing.T) {
+	t.Run("requester SA update and status restrictions", func(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "devbox-rules-", Namespace: "jita"},
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "requester-rules-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
 				Role:      "pod-exec",
 				Namespace: "app",
@@ -305,45 +303,81 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				Reason:    "debug pod",
 			},
 		}
-		if err := devboxClient.Create(ctx, ar); err != nil {
-			t.Fatalf("devbox create should succeed: %v", err)
+		if err := requesterClient.Create(ctx, ar); err != nil {
+			t.Fatalf("requester create should succeed: %v", err)
 		}
 
-		// Devbox cannot write status.
 		statusCopy := ar.DeepCopy()
 		statusCopy.Status.Phase = v1alpha1.PhaseApproved
-		statusCopy.Status.ApprovedBy = "system:serviceaccount:devbox:devbox"
-		if err := devboxClient.Status().Update(ctx, statusCopy); err == nil || !strings.Contains(err.Error(), "cannot write AccessRequest status") {
-			t.Fatalf("expected VAP to deny devbox status write, got err=%v", err)
+		statusCopy.Status.ApprovedBy = testRequesterUsername
+		if err := requesterClient.Status().Update(ctx, statusCopy); err == nil || !strings.Contains(err.Error(), "cannot write AccessRequest status") {
+			t.Fatalf("expected VAP to deny requester status write, got err=%v", err)
 		}
 
-		// Devbox cannot change metadata labels or finalizers.
 		metaPatch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"evil":"true"}},"spec":{"released":true}}`))
-		if err := devboxClient.Patch(ctx, ar.DeepCopy(), metaPatch); err == nil || !strings.Contains(err.Error(), "spec.released from false to true") {
-			t.Fatalf("expected VAP to deny devbox label+released patch, got err=%v", err)
+		if err := requesterClient.Patch(ctx, ar.DeepCopy(), metaPatch); err == nil || !strings.Contains(err.Error(), "spec.released from false to true") {
+			t.Fatalf("expected VAP to deny requester label+released patch, got err=%v", err)
 		}
 		finPatch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"finalizers":["evil.example/keep"]},"spec":{"released":true}}`))
-		if err := devboxClient.Patch(ctx, ar.DeepCopy(), finPatch); err == nil || !strings.Contains(err.Error(), "spec.released from false to true") {
-			t.Fatalf("expected VAP to deny devbox finalizer+released patch, got err=%v", err)
+		if err := requesterClient.Patch(ctx, ar.DeepCopy(), finPatch); err == nil || !strings.Contains(err.Error(), "spec.released from false to true") {
+			t.Fatalf("expected VAP to deny requester finalizer+released patch, got err=%v", err)
 		}
 
-		// Devbox cannot change spec.reason.
 		reasonPatch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"reason":"changed"}}`))
-		if err := devboxClient.Patch(ctx, ar.DeepCopy(), reasonPatch); err == nil {
-			t.Fatal("expected devbox reason patch to be denied")
+		if err := requesterClient.Patch(ctx, ar.DeepCopy(), reasonPatch); err == nil {
+			t.Fatal("expected requester reason patch to be denied")
 		}
 
-		// Devbox CAN patch spec.released from false to true.
 		relPatch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
-		if err := devboxClient.Patch(ctx, ar, relPatch); err != nil {
-			t.Fatalf("expected devbox released false->true patch to succeed: %v", err)
+		if err := requesterClient.Patch(ctx, ar, relPatch); err != nil {
+			t.Fatalf("expected requester released false->true patch to succeed: %v", err)
 		}
 
-		// Devbox cannot patch spec.released back to false.
 		unrelPatch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":false}}`))
-		if err := devboxClient.Patch(ctx, ar.DeepCopy(), unrelPatch); err == nil {
-			t.Fatal("expected devbox released true->false patch to be denied")
+		if err := requesterClient.Patch(ctx, ar.DeepCopy(), unrelPatch); err == nil {
+			t.Fatal("expected requester released true->false patch to be denied")
 		}
+	})
+
+	t.Run("tracks Catalog.spec.subject changes dynamically", func(t *testing.T) {
+		var cat v1alpha1.Catalog
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &cat); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+		origSubject := cat.Spec.Subject
+		cat.Spec.Subject = v1alpha1.CatalogSubject{Name: "custom-agent", Namespace: "workloads"}
+		if err := adminClient.Update(ctx, &cat); err != nil {
+			t.Fatalf("update catalog subject: %v", err)
+		}
+		defer func() {
+			var restore v1alpha1.Catalog
+			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &restore); err == nil {
+				restore.Spec.Subject = origSubject
+				_ = adminClient.Update(ctx, &restore)
+			}
+		}()
+
+		customRequester := impersonatedClient(t, cfg, scheme, "system:serviceaccount:workloads:custom-agent", "system:masters")
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "custom-subj-", Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Role:      "pod-exec",
+				Namespace: "app",
+				Duration:  dur(15 * time.Minute),
+				Reason:    "test custom subject",
+			},
+		}
+		if err := customRequester.Create(ctx, ar); err != nil {
+			t.Fatalf("custom requester create: %v", err)
+		}
+
+		waitUntil(t, 10*time.Second, "VAP denies status writes for updated Catalog.spec.subject", func() bool {
+			statusCopy := ar.DeepCopy()
+			statusCopy.Status.Phase = v1alpha1.PhaseApproved
+			statusCopy.Status.ApprovedBy = "system:serviceaccount:workloads:custom-agent"
+			err := customRequester.Status().Update(ctx, statusCopy)
+			return err != nil && strings.Contains(err.Error(), "cannot write AccessRequest status")
+		})
 	})
 
 	t.Run("approval requires approvedBy matching approving username", func(t *testing.T) {
@@ -356,18 +390,16 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				Reason:    "restart pod",
 			},
 		}
-		if err := devboxClient.Create(ctx, ar); err != nil {
+		if err := requesterClient.Create(ctx, ar); err != nil {
 			t.Fatalf("create request: %v", err)
 		}
 
-		// Missing approvedBy -> rejected.
 		bad1 := ar.DeepCopy()
 		bad1.Status.Phase = v1alpha1.PhaseApproved
 		if err := aliceClient.Status().Update(ctx, bad1); err == nil {
 			t.Fatal("expected approval without approvedBy to be denied")
 		}
 
-		// Mismatched approvedBy -> rejected.
 		bad2 := ar.DeepCopy()
 		bad2.Status.Phase = v1alpha1.PhaseApproved
 		bad2.Status.ApprovedBy = "bob"
@@ -375,7 +407,6 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			t.Fatal("expected approval with mismatched approvedBy to be denied")
 		}
 
-		// Matching approvedBy -> accepted.
 		good := ar.DeepCopy()
 		good.Status.Phase = v1alpha1.PhaseApproved
 		good.Status.ApprovedBy = "alice"
@@ -383,7 +414,6 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			t.Fatalf("expected approval with matching approvedBy to succeed: %v", err)
 		}
 
-		// Controller can perform Step 1 (write bindingName + expiresAt while staying Approved) without modifying approvedBy.
 		step1 := good.DeepCopy()
 		step1.Status.BindingName = "jita-pod-operator-12345678"
 		exp := metav1.NewTime(time.Now().Add(30 * time.Minute))
@@ -392,14 +422,12 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			t.Fatalf("expected controller step 1 update to succeed: %v", err)
 		}
 
-		// Changing approvedBy while staying Approved -> rejected.
 		tamper := step1.DeepCopy()
 		tamper.Status.ApprovedBy = "bob"
 		if err := controllerClient.Status().Update(ctx, tamper); err == nil {
 			t.Fatal("expected modifying approvedBy while Approved to be denied")
 		}
 
-		// Controller can transition Approved -> Granted.
 		step2 := step1.DeepCopy()
 		step2.Status.Phase = v1alpha1.PhaseGranted
 		if err := controllerClient.Status().Update(ctx, step2); err != nil {
@@ -424,7 +452,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 					Reason:    "test",
 				},
 			}
-			err := devboxClient.Create(ctx, ar)
+			err := requesterClient.Create(ctx, ar)
 			if err == nil {
 				_ = adminClient.Delete(ctx, ar)
 				return false
@@ -487,7 +515,6 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 	var catalog v1alpha1.Catalog
 	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "catalog", "catalog.yaml"), &catalog)
 
-	// Start controller with short PendingTimeout (3s) so we can verify pending expiration quickly.
 	startController(t, cfg, scheme, 3*time.Second)
 
 	t.Run("namespace grant lifecycle: Pending -> Approved -> Granted -> Released", func(t *testing.T) {
@@ -505,24 +532,21 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		}
 		key := types.NamespacedName{Namespace: "jita", Name: ar.Name}
 
-		// Moves to Pending.
 		waitUntil(t, 10*time.Second, "phase Pending", func() bool {
 			var cur v1alpha1.AccessRequest
 			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
 		})
 
-		// Approve via status subresource.
 		var cur v1alpha1.AccessRequest
 		if err := c.Get(ctx, key, &cur); err != nil {
 			t.Fatalf("get request: %v", err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "dennis"
+		cur.Status.ApprovedBy = "alice"
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
 
-		// Transitions to Granted with bindingName and expiresAt.
 		waitUntil(t, 10*time.Second, "phase Granted", func() bool {
 			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhaseGranted
 		})
@@ -537,7 +561,6 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("AccessRequest must not have finalizers, got %v", cur.Finalizers)
 		}
 
-		// Verify RoleBinding matches exact shared conventions.
 		var rb rbacv1.RoleBinding
 		if err := c.Get(ctx, types.NamespacedName{Namespace: "app", Name: cur.Status.BindingName}, &rb); err != nil {
 			t.Fatalf("get RoleBinding: %v", err)
@@ -557,11 +580,10 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		if rb.RoleRef.APIGroup != rbacv1.GroupName || rb.RoleRef.Kind != "ClusterRole" || rb.RoleRef.Name != "jita-secrets-reader" {
 			t.Fatalf("unexpected RoleRef: %+v", rb.RoleRef)
 		}
-		if len(rb.Subjects) != 1 || rb.Subjects[0] != (rbacv1.Subject{Kind: "ServiceAccount", Name: "devbox", Namespace: "devbox"}) {
+		if len(rb.Subjects) != 1 || rb.Subjects[0] != (rbacv1.Subject{Kind: "ServiceAccount", Name: "jita-requester", Namespace: "jita"}) {
 			t.Fatalf("unexpected Subjects: %+v", rb.Subjects)
 		}
 
-		// Release via spec.released=true.
 		if err := c.Patch(ctx, &cur, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))); err != nil {
 			t.Fatalf("release patch: %v", err)
 		}
@@ -599,7 +621,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("get request: %v", err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "dennis"
+		cur.Status.ApprovedBy = "alice"
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
@@ -615,13 +637,11 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		if crb.RoleRef.Name != "cluster-admin" || crb.Labels[policy.LabelRole] != "cluster-admin" {
 			t.Fatalf("unexpected ClusterRoleBinding: %+v", crb)
 		}
-		// Default duration for cluster-admin is 15m.
 		ttl, err := time.ParseDuration(crb.Labels[policy.LabelKyvernoTTL])
 		if err != nil || ttl <= 14*time.Minute || ttl > 15*time.Minute {
 			t.Fatalf("expected ~15m default TTL, got %q", crb.Labels[policy.LabelKyvernoTTL])
 		}
 
-		// Revoke via status subresource.
 		cur.Status.Phase = v1alpha1.PhaseRevoked
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("revoke request: %v", err)
@@ -666,7 +686,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("get request: %v", err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "dennis"
+		cur.Status.ApprovedBy = "alice"
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
@@ -711,7 +731,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("get request: %v", err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "dennis"
+		cur.Status.ApprovedBy = "alice"
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
@@ -720,7 +740,6 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhaseGranted
 		})
 
-		// Simulate Kyverno deleting the RoleBinding.
 		if err := c.Delete(ctx, &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: cur.Status.BindingName, Namespace: "app"},
 		}); err != nil {
@@ -809,7 +828,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("get request: %v", err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "dennis"
+		cur.Status.ApprovedBy = "alice"
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
@@ -819,7 +838,6 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		})
 		bindingName := cur.Status.BindingName
 
-		// Delete AccessRequest directly; controller must clean up the binding via watch.
 		if err := c.Delete(ctx, &cur); err != nil {
 			t.Fatalf("delete AccessRequest: %v", err)
 		}
@@ -828,7 +846,6 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "app", Name: bindingName}, &rb))
 		})
 
-		// Also verify an orphaned ClusterRoleBinding with jita labels is cleaned up by the watch.
 		orphan := &rbacv1.ClusterRoleBinding{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "jita-cluster-admin-deadbeef",
@@ -843,7 +860,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				Kind:     "ClusterRole",
 				Name:     "cluster-admin",
 			},
-			Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: "devbox", Namespace: "devbox"}},
+			Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: "jita-requester", Namespace: "jita"}},
 		}
 		if err := c.Create(ctx, orphan); err != nil {
 			t.Fatalf("create orphan binding: %v", err)
@@ -868,7 +885,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass VAP",
 				},
-				approvedBy: "dennis",
+				approvedBy: "alice",
 			},
 			{
 				name: "forbidden kyverno",
@@ -878,7 +895,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass VAP",
 				},
-				approvedBy: "dennis",
+				approvedBy: "alice",
 			},
 			{
 				name: "forbidden kube-system",
@@ -888,7 +905,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass VAP",
 				},
-				approvedBy: "dennis",
+				approvedBy: "alice",
 			},
 			{
 				name: "unknown role",
@@ -898,7 +915,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass VAP",
 				},
-				approvedBy: "dennis",
+				approvedBy: "alice",
 			},
 			{
 				name: "missing approvedBy",
@@ -911,14 +928,14 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				approvedBy: "",
 			},
 			{
-				name: "self approval by devbox SA",
+				name: "self approval by requester SA",
 				spec: v1alpha1.AccessRequestSpec{
 					Role:      "pod-exec",
 					Namespace: "app",
 					Duration:  dur(15 * time.Minute),
 					Reason:    "self approve",
 				},
-				approvedBy: "system:serviceaccount:devbox:devbox",
+				approvedBy: testRequesterUsername,
 			},
 			{
 				name: "nonexistent target namespace",
@@ -928,7 +945,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "typo ns",
 				},
-				approvedBy: "dennis",
+				approvedBy: "alice",
 			},
 		}
 
@@ -963,7 +980,6 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					return c.Get(ctx, key, &latest) == nil && latest.Status.Phase == v1alpha1.PhaseDenied
 				})
 
-				// Verify no binding was created.
 				var rbs rbacv1.RoleBindingList
 				if err := c.List(ctx, &rbs, client.MatchingLabels{policy.LabelRequest: ar.Name}); err != nil {
 					t.Fatalf("list RoleBindings: %v", err)
@@ -995,8 +1011,6 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
 		})
 
-		// Simulate state after Step 1 succeeded (bindingName + expiresAt written) and
-		// controller crashed before creating binding.
 		var cur v1alpha1.AccessRequest
 		if err := c.Get(ctx, key, &cur); err != nil {
 			t.Fatalf("get request: %v", err)
@@ -1004,7 +1018,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		fixedName := "jita-pod-exec-cafe1234"
 		fixedExp := metav1.NewTime(time.Now().UTC().Add(10 * time.Minute).Truncate(time.Second))
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "dennis"
+		cur.Status.ApprovedBy = "alice"
 		cur.Status.BindingName = fixedName
 		cur.Status.ExpiresAt = &fixedExp
 		if err := c.Status().Update(ctx, &cur); err != nil {
@@ -1054,7 +1068,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		}
 		past := metav1.NewTime(time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "dennis"
+		cur.Status.ApprovedBy = "alice"
 		cur.Status.BindingName = "jita-pod-exec-00000001"
 		cur.Status.ExpiresAt = &past
 		if err := c.Status().Update(ctx, &cur); err != nil {
@@ -1079,9 +1093,9 @@ func TestRBACManifests(t *testing.T) {
 	var catalog v1alpha1.Catalog
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "catalog", "catalog.yaml"), &catalog)
 
-	var devboxRole rbacv1.Role
-	var devboxBinding rbacv1.RoleBinding
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "devbox_rbac.yaml"), &devboxRole, &devboxBinding)
+	var requesterRole rbacv1.Role
+	var requesterBinding rbacv1.RoleBinding
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "requester_rbac.yaml"), &requesterRole, &requesterBinding)
 
 	var ctrlRole rbacv1.Role
 	var ctrlRoleBinding rbacv1.RoleBinding
@@ -1090,7 +1104,6 @@ func TestRBACManifests(t *testing.T) {
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "controller_rbac.yaml"),
 		&ctrlRole, &ctrlRoleBinding, &ctrlClusterRole, &ctrlClusterRoleBinding)
 
-	// Create a ClusterRole that is NOT in the controller's bind resourceNames.
 	unlistedCR := &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{Name: "unlisted-super-role"},
 		Rules: []rbacv1.PolicyRule{
@@ -1100,7 +1113,6 @@ func TestRBACManifests(t *testing.T) {
 	if err := adminClient.Create(ctx, unlistedCR); err != nil {
 		t.Fatalf("create unlisted ClusterRole: %v", err)
 	}
-	// Create one of the allowed jita-* ClusterRoles so we can verify bind works.
 	allowedCR := &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-secrets-reader"},
 		Rules: []rbacv1.PolicyRule{
@@ -1111,10 +1123,9 @@ func TestRBACManifests(t *testing.T) {
 		t.Fatalf("create allowed ClusterRole: %v", err)
 	}
 
-	devboxClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:devbox:devbox", "system:serviceaccounts", "system:serviceaccounts:devbox")
+	requesterClient := impersonatedClient(t, cfg, scheme, testRequesterUsername, "system:serviceaccounts", "system:serviceaccounts:jita")
 	ctrlClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita:jita-controller", "system:serviceaccounts", "system:serviceaccounts:jita")
 
-	// Devbox can create, get, list, and patch AccessRequests in jita.
 	ar := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{GenerateName: "rbac-", Namespace: "jita"},
 		Spec: v1alpha1.AccessRequestSpec{
@@ -1124,38 +1135,33 @@ func TestRBACManifests(t *testing.T) {
 			Reason:    "rbac test",
 		},
 	}
-	if err := devboxClient.Create(ctx, ar); err != nil {
-		t.Fatalf("devbox should be able to create AccessRequest in jita: %v", err)
+	if err := requesterClient.Create(ctx, ar); err != nil {
+		t.Fatalf("requester should be able to create AccessRequest in jita: %v", err)
 	}
 
-	// Devbox CANNOT write status.
 	statusAttempt := ar.DeepCopy()
 	statusAttempt.Status.Phase = v1alpha1.PhaseApproved
-	statusAttempt.Status.ApprovedBy = "dennis"
-	if err := devboxClient.Status().Update(ctx, statusAttempt); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected Forbidden on devbox status update, got %v", err)
+	statusAttempt.Status.ApprovedBy = "alice"
+	if err := requesterClient.Status().Update(ctx, statusAttempt); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected Forbidden on requester status update, got %v", err)
 	}
 
-	// Devbox CANNOT delete AccessRequests.
-	if err := devboxClient.Delete(ctx, ar.DeepCopy()); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected Forbidden on devbox delete, got %v", err)
+	if err := requesterClient.Delete(ctx, ar.DeepCopy()); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected Forbidden on requester delete, got %v", err)
 	}
 
-	// Devbox CANNOT create AccessRequests outside namespace jita.
 	wrongNS := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{GenerateName: "wrong-", Namespace: "app"},
 		Spec:       ar.Spec,
 	}
-	if err := devboxClient.Create(ctx, wrongNS); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected Forbidden on devbox create in app namespace, got %v", err)
+	if err := requesterClient.Create(ctx, wrongNS); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected Forbidden on requester create in app namespace, got %v", err)
 	}
 
-	// Devbox CAN patch spec.released=true.
-	if err := devboxClient.Patch(ctx, ar.DeepCopy(), client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))); err != nil {
-		t.Fatalf("devbox should be able to patch spec.released: %v", err)
+	if err := requesterClient.Patch(ctx, ar.DeepCopy(), client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))); err != nil {
+		t.Fatalf("requester should be able to patch spec.released: %v", err)
 	}
 
-	// Controller CAN read Catalog and update AccessRequest status, but CANNOT update AccessRequest spec/finalizers.
 	var catCheck v1alpha1.Catalog
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: "default"}, &catCheck); err != nil {
 		t.Fatalf("controller should be able to read default Catalog: %v", err)
@@ -1173,11 +1179,10 @@ func TestRBACManifests(t *testing.T) {
 		t.Fatalf("expected Forbidden on controller spec/finalizer update, got %v", err)
 	}
 
-	// Controller CAN bind listed ClusterRole jita-secrets-reader, and delete it.
 	goodRB := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-secrets-reader-12345678", Namespace: "app"},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "jita-secrets-reader"},
-		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "devbox", Namespace: "devbox"}},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "jita-requester", Namespace: "jita"}},
 	}
 	if err := ctrlClient.Create(ctx, goodRB); err != nil {
 		t.Fatalf("controller should be able to bind jita-secrets-reader: %v", err)
@@ -1186,11 +1191,10 @@ func TestRBACManifests(t *testing.T) {
 		t.Fatalf("controller should be able to delete RoleBinding: %v", err)
 	}
 
-	// Controller CANNOT bind an unlisted ClusterRole (privilege escalation prevention).
 	badRB := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-evil-12345678", Namespace: "app"},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "unlisted-super-role"},
-		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "devbox", Namespace: "devbox"}},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "jita-requester", Namespace: "jita"}},
 	}
 	if err := ctrlClient.Create(ctx, badRB); !apierrors.IsForbidden(err) {
 		t.Fatalf("expected Forbidden when controller tries to bind unlisted ClusterRole, got %v", err)

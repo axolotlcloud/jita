@@ -62,32 +62,29 @@ spec:
             type: object
           spec:
             description: |-
-              AccessRequestSpec is what the agent asks for. Apart from released, every
+              AccessRequestSpec is what the requester asks for. Apart from released, every
               field is immutable once the request exists.
             properties:
               duration:
-                description: |-
-                  Duration is how long the grant lasts after approval. Without it, the
-                  role's default duration from the Catalog applies.
+                description: Duration is how long the grant lasts after approval.
+                  Defaults to the role's defaultDuration.
                 type: string
                 x-kubernetes-validations:
                 - message: duration must be positive and at most 24h
                   rule: duration(self) > duration('0s') && duration(self) <= duration('24h')
               namespace:
-                description: |-
-                  Namespace is the namespace to grant the role in. It's empty for
-                  cluster-scoped roles.
+                description: Namespace is the namespace to grant the role in. Empty
+                  for cluster-scoped roles.
                 maxLength: 63
                 type: string
               reason:
-                description: Reason says why the agent needs the access.
+                description: Reason says why the requester needs the access.
                 maxLength: 1024
                 minLength: 1
                 type: string
               released:
-                description: |-
-                  Released is set to true by the agent to end the request early. It
-                  can't be set back to false.
+                description: Released is set to true by the requester to end the request
+                  early. Cannot be set back to false.
                 type: boolean
               role:
                 description: Role is the name of a role in the Catalog.

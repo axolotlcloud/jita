@@ -12,18 +12,17 @@ const CatalogName = "default"
 // +kubebuilder:validation:Enum=Namespace;Cluster
 type Scope string
 
-// The scopes of a role.
 const (
 	ScopeNamespace Scope = "Namespace"
 	ScopeCluster   Scope = "Cluster"
 )
 
-// CatalogRole is a role agents can request.
+// CatalogRole is a role requesters can ask for.
 //
 // +kubebuilder:validation:XValidation:rule="duration(self.defaultDuration) > duration('0s') && duration(self.defaultDuration) <= duration(self.maxDuration)",message="defaultDuration must be positive and at most maxDuration"
 // +kubebuilder:validation:XValidation:rule="duration(self.maxDuration) <= duration('24h')",message="maxDuration must be at most 24h"
 type CatalogRole struct {
-	// Name is what agents request, for example pod-exec.
+	// Name is what requesters ask for, for example pod-exec.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=40
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
@@ -45,9 +44,28 @@ type CatalogRole struct {
 	MaxDuration metav1.Duration `json:"maxDuration"`
 }
 
-// CatalogSpec lists the roles agents can request.
+// CatalogSubject identifies the ServiceAccount that requests and receives
+// granted bindings.
+type CatalogSubject struct {
+	// Name is the ServiceAccount name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Namespace is the ServiceAccount's namespace.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Namespace string `json:"namespace"`
+}
+
+// CatalogSpec defines the requester subject and grantable roles.
 type CatalogSpec struct {
-	// Roles are the roles agents can request.
+	// Subject is the ServiceAccount that requests and receives granted bindings.
+	Subject CatalogSubject `json:"subject"`
+
+	// Roles are the roles requesters can ask for.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=32
@@ -73,8 +91,6 @@ type Catalog struct {
 	Spec CatalogSpec `json:"spec"`
 }
 
-// CatalogList is a list of Catalogs.
-//
 // +kubebuilder:object:root=true
 type CatalogList struct {
 	metav1.TypeMeta `json:",inline"`

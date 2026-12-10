@@ -15,6 +15,10 @@ func testCatalog() *v1alpha1.Catalog {
 	return &v1alpha1.Catalog{
 		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.CatalogName},
 		Spec: v1alpha1.CatalogSpec{
+			Subject: v1alpha1.CatalogSubject{
+				Name:      "jita-requester",
+				Namespace: "jita",
+			},
 			ForbiddenNamespaces: []string{"jita", "kyverno", "kube-system", "extra-forbidden"},
 			Roles: []v1alpha1.CatalogRole{
 				{
@@ -44,6 +48,8 @@ func TestValidateRequest(t *testing.T) {
 	cat := testCatalog()
 	catWithoutHardcoded := testCatalog()
 	catWithoutHardcoded.Spec.ForbiddenNamespaces = nil
+	catMissingSubject := testCatalog()
+	catMissingSubject.Spec.Subject = v1alpha1.CatalogSubject{}
 
 	tests := []struct {
 		name        string
@@ -191,6 +197,16 @@ func TestValidateRequest(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "missing catalog subject rejected",
+			spec: v1alpha1.AccessRequestSpec{
+				Role:      "secrets-reader",
+				Namespace: "app",
+				Reason:    "missing subject",
+			},
+			catalog: catMissingSubject,
+			wantErr: true,
+		},
+		{
 			name: "nil catalog rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Role:      "secrets-reader",
@@ -220,6 +236,9 @@ func TestValidateRequest(t *testing.T) {
 			if got.Role.ClusterRole != tc.wantCluster {
 				t.Errorf("ClusterRole = %q, want %q", got.Role.ClusterRole, tc.wantCluster)
 			}
+			if got.Subject != tc.catalog.Spec.Subject {
+				t.Errorf("Subject = %+v, want %+v", got.Subject, tc.catalog.Spec.Subject)
+			}
 		})
 	}
 }
@@ -241,7 +260,7 @@ func TestBindingName(t *testing.T) {
 		t.Errorf("BindingName %q is not a valid DNS label", name1)
 	}
 
-	longRole := "a234567890123456789012345678901234567890" // 40 chars (CRD max)
+	longRole := "a234567890123456789012345678901234567890" // CRD maxLength=40
 	longName := BindingName(longRole, types.UID("uid-123"))
 	if len(longName) > 63 {
 		t.Errorf("BindingName length %d exceeds 63: %q", len(longName), longName)
@@ -291,7 +310,7 @@ func TestFormatTTL(t *testing.T) {
 }
 
 func TestSubjectUsername(t *testing.T) {
-	if got := SubjectUsername("devbox", "devbox"); got != "system:serviceaccount:devbox:devbox" {
-		t.Fatalf("SubjectUsername = %q, want system:serviceaccount:devbox:devbox", got)
+	if got := SubjectUsername("jita", "jita-requester"); got != "system:serviceaccount:jita:jita-requester" {
+		t.Fatalf("SubjectUsername = %q, want system:serviceaccount:jita:jita-requester", got)
 	}
 }

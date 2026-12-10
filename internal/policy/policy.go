@@ -1,5 +1,4 @@
-// Package policy defines the shared conventions and Catalog validation rules
-// enforced by jita.
+// Package policy defines shared conventions and Catalog validation rules.
 package policy
 
 import (
@@ -16,63 +15,43 @@ import (
 )
 
 const (
-	// DefaultNamespace is the namespace where AccessRequests and the controller live.
 	DefaultNamespace = "jita"
 
-	// DefaultSubjectName is the ServiceAccount name that receives granted bindings.
-	DefaultSubjectName = "devbox"
-
-	// DefaultSubjectNamespace is the namespace of the ServiceAccount that receives granted bindings.
-	DefaultSubjectNamespace = "devbox"
-
-	// LabelManagedBy marks RBAC bindings created and managed by jita.
-	LabelManagedBy = "app.kubernetes.io/managed-by"
-	// ManagedByValue is the value of LabelManagedBy for jita-managed bindings.
-	ManagedByValue = "jita"
-
-	// LabelRole records the Catalog role name on a managed binding.
-	LabelRole = "jita.axolotl.cloud/role"
-	// LabelRequest records the AccessRequest name on a managed binding.
-	LabelRequest = "jita.axolotl.cloud/request"
-	// LabelKyvernoTTL tells Kyverno when to clean up a managed binding.
+	LabelManagedBy  = "app.kubernetes.io/managed-by"
+	ManagedByValue  = "jita"
+	LabelRole       = "jita.axolotl.cloud/role"
+	LabelRequest    = "jita.axolotl.cloud/request"
 	LabelKyvernoTTL = "cleanup.kyverno.io/ttl"
 
-	// AnnotationReason records the AccessRequest reason on a managed binding.
 	AnnotationReason = "jita.axolotl.cloud/reason"
 
-	// MaxDuration is the hard upper bound for any grant duration.
-	MaxDuration = 24 * time.Hour
-
-	// DefaultPendingTimeout is how long a Pending request may wait for approval before expiring.
+	MaxDuration           = 24 * time.Hour
 	DefaultPendingTimeout = time.Hour
 )
 
-// AlwaysForbiddenNamespaces are refused by jita regardless of Catalog configuration.
+// AlwaysForbiddenNamespaces are refused regardless of Catalog configuration.
 var AlwaysForbiddenNamespaces = []string{"jita", "kyverno", "kube-system"}
 
-// SubjectUsername returns the Kubernetes username for a ServiceAccount.
 func SubjectUsername(namespace, name string) string {
 	return fmt.Sprintf("system:serviceaccount:%s:%s", namespace, name)
 }
 
-// IsForbiddenNamespace reports whether ns is forbidden either unconditionally
-// or by the Catalog's forbiddenNamespaces list.
 func IsForbiddenNamespace(ns string, catalogForbidden []string) bool {
 	return slices.Contains(AlwaysForbiddenNamespaces, ns) || slices.Contains(catalogForbidden, ns)
 }
 
-// ValidatedRequest holds the resolved CatalogRole and effective duration for a
-// validated AccessRequestSpec.
 type ValidatedRequest struct {
 	Role     v1alpha1.CatalogRole
+	Subject  v1alpha1.CatalogSubject
 	Duration time.Duration
 }
 
-// ValidateRequest validates spec against catalog and jita's built-in security
-// invariants.
 func ValidateRequest(spec v1alpha1.AccessRequestSpec, catalog *v1alpha1.Catalog) (*ValidatedRequest, error) {
 	if catalog == nil {
 		return nil, errors.New("catalog is nil")
+	}
+	if catalog.Spec.Subject.Name == "" || catalog.Spec.Subject.Namespace == "" {
+		return nil, errors.New("catalog spec.subject must specify both name and namespace")
 	}
 
 	var role v1alpha1.CatalogRole
@@ -127,22 +106,21 @@ func ValidateRequest(spec v1alpha1.AccessRequestSpec, catalog *v1alpha1.Catalog)
 
 	return &ValidatedRequest{
 		Role:     role,
+		Subject:  catalog.Spec.Subject,
 		Duration: effective,
 	}, nil
 }
 
-// BindingName returns the deterministic binding name jita-<role>-<short id>
-// derived from the AccessRequest UID.
+// BindingName returns jita-<role>-<short id> derived from the request UID so
+// recreated requests with the same name never collide with prior bindings.
 func BindingName(role string, uid types.UID) string {
 	sum := sha256.Sum256([]byte(uid))
 	shortID := hex.EncodeToString(sum[:4])
 	return fmt.Sprintf("jita-%s-%s", role, shortID)
 }
 
-// FormatTTL formats a positive duration as a compact Go duration string
-// suitable for the cleanup.kyverno.io/ttl label. Sub-second positive durations
-// are rounded up to 1s; durations >= 1s are truncated to whole seconds so the
-// TTL never exceeds the remaining grant time.
+// FormatTTL formats a positive duration for cleanup.kyverno.io/ttl. Durations
+// >= 1s are truncated to whole seconds so the TTL never exceeds expiresAt.
 func FormatTTL(d time.Duration) string {
 	if d < time.Second {
 		return "1s"

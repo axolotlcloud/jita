@@ -3,6 +3,9 @@ kind: Catalog
 metadata:
   name: default
 spec:
+  subject:
+    name: jita-requester
+    namespace: jita
   forbiddenNamespaces:
     - jita
     - kyverno

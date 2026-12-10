@@ -3,4 +3,4 @@ kind: Kustomization
 resources:
   - serviceaccount.yaml
   - controller_rbac.yaml
-  - devbox_rbac.yaml
+  - requester_rbac.yaml

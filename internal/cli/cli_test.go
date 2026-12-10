@@ -181,12 +181,10 @@ func TestCLIIntegration(t *testing.T) {
 	var vapBinding admissionv1.ValidatingAdmissionPolicyBinding
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"), &vap, &vapBinding)
 
-	// Apply the real devbox RBAC manifest so devboxCfg runs with exact production permissions.
-	var devboxRole rbacv1.Role
-	var devboxBinding rbacv1.RoleBinding
-	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "devbox_rbac.yaml"), &devboxRole, &devboxBinding)
+	var requesterRole rbacv1.Role
+	var requesterBinding rbacv1.RoleBinding
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "requester_rbac.yaml"), &requesterRole, &requesterBinding)
 
-	// Grant alice approver RBAC in namespace jita (get/list/watch + status update).
 	approverRole := &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver", Namespace: "jita"},
 		Rules: []rbacv1.PolicyRule{
@@ -206,7 +204,6 @@ func TestCLIIntegration(t *testing.T) {
 		t.Fatalf("create approver binding: %v", err)
 	}
 
-	// Start controller.
 	mgr, err := ctrl.NewManager(baseCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Cache:                  controller.CacheOptions("jita"),
@@ -238,10 +235,10 @@ func TestCLIIntegration(t *testing.T) {
 		t.Fatal("cache sync failed")
 	}
 
-	devboxCfg := rest.CopyConfig(baseCfg)
-	devboxCfg.Impersonate = rest.ImpersonationConfig{
-		UserName: "system:serviceaccount:devbox:devbox",
-		Groups:   []string{"system:serviceaccounts"},
+	requesterCfg := rest.CopyConfig(baseCfg)
+	requesterCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:jita:jita-requester",
+		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:jita"},
 	}
 	approverCfg := rest.CopyConfig(baseCfg)
 	approverCfg.Impersonate = rest.ImpersonationConfig{
@@ -273,7 +270,7 @@ func TestCLIIntegration(t *testing.T) {
 			err    error
 		}, 1)
 		go func() {
-			out, _, err := runCLI(t, ctx, devboxCfg, "request", "secrets-reader", "app", "30m", "read config")
+			out, _, err := runCLI(t, ctx, requesterCfg, "request", "secrets-reader", "app", "30m", "read config")
 			reqDone <- struct {
 				stdout string
 				err    error
@@ -282,7 +279,6 @@ func TestCLIIntegration(t *testing.T) {
 
 		reqName := findNewestRequest(t, "secrets-reader-")
 
-		// Approve using CLI as alice (verifies SelfSubjectReview + VAP approvedBy check!).
 		out, _, err := runCLI(t, ctx, approverCfg, "approve", reqName)
 		if err != nil {
 			t.Fatalf("jita approve failed: %v", err)
@@ -299,8 +295,7 @@ func TestCLIIntegration(t *testing.T) {
 			t.Fatalf("unexpected request stdout: %q", res.stdout)
 		}
 
-		// ls shows the request.
-		lsOut, _, err := runCLI(t, ctx, devboxCfg, "ls")
+		lsOut, _, err := runCLI(t, ctx, requesterCfg, "ls")
 		if err != nil {
 			t.Fatalf("jita ls failed: %v", err)
 		}
@@ -308,8 +303,7 @@ func TestCLIIntegration(t *testing.T) {
 			t.Fatalf("unexpected ls output:\n%s", lsOut)
 		}
 
-		// Release as devbox SA.
-		relOut, _, err := runCLI(t, ctx, devboxCfg, "release", reqName)
+		relOut, _, err := runCLI(t, ctx, requesterCfg, "release", reqName)
 		if err != nil {
 			t.Fatalf("jita release failed: %v", err)
 		}
@@ -317,8 +311,7 @@ func TestCLIIntegration(t *testing.T) {
 			t.Fatalf("unexpected release output: %q", relOut)
 		}
 
-		// Second release is idempotent.
-		relOut2, _, err := runCLI(t, ctx, devboxCfg, "release", reqName)
+		relOut2, _, err := runCLI(t, ctx, requesterCfg, "release", reqName)
 		if err != nil {
 			t.Fatalf("second jita release failed: %v", err)
 		}
@@ -330,7 +323,7 @@ func TestCLIIntegration(t *testing.T) {
 	t.Run("request and deny exits with code 1", func(t *testing.T) {
 		reqDone := make(chan error, 1)
 		go func() {
-			_, _, err := runCLI(t, ctx, devboxCfg, "request", "pod-operator", "app", "30m", "restart pod")
+			_, _, err := runCLI(t, ctx, requesterCfg, "request", "pod-operator", "app", "30m", "restart pod")
 			reqDone <- err
 		}()
 
@@ -349,7 +342,7 @@ func TestCLIIntegration(t *testing.T) {
 	t.Run("revoke deletes binding", func(t *testing.T) {
 		reqDone := make(chan error, 1)
 		go func() {
-			_, _, err := runCLI(t, ctx, devboxCfg, "request", "cluster-admin", "15m", "check cluster")
+			_, _, err := runCLI(t, ctx, requesterCfg, "request", "cluster-admin", "15m", "check cluster")
 			reqDone <- err
 		}()
 
@@ -380,13 +373,12 @@ func TestCLIIntegration(t *testing.T) {
 	})
 
 	t.Run("run preserves command flags, propagates exit code, and always releases", func(t *testing.T) {
-		// Case 1: command succeeds (exit 0) and uses -n flag after --.
 		runDone := make(chan struct {
 			stdout string
 			err    error
 		}, 1)
 		go func() {
-			out, _, err := runCLI(t, ctx, devboxCfg, "run", "pod-exec", "app", "15m", "run echo", "--", "sh", "-c", "printf '%s' 'hello-world'")
+			out, _, err := runCLI(t, ctx, requesterCfg, "run", "pod-exec", "app", "15m", "run echo", "--", "sh", "-c", "printf '%s' 'hello-world'")
 			runDone <- struct {
 				stdout string
 				err    error
@@ -413,10 +405,9 @@ func TestCLIIntegration(t *testing.T) {
 			t.Fatalf("expected request %s to be released after run", reqName1)
 		}
 
-		// Case 2: command exits with non-zero code 42 -> exit code 42 AND still released!
 		runDone2 := make(chan error, 1)
 		go func() {
-			_, _, err := runCLI(t, ctx, devboxCfg, "run", "namespace-admin", "app", "15m", "failing cmd", "--", "sh", "-c", "exit 42")
+			_, _, err := runCLI(t, ctx, requesterCfg, "run", "namespace-admin", "app", "15m", "failing cmd", "--", "sh", "-c", "exit 42")
 			runDone2 <- err
 		}()
 

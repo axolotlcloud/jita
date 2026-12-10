@@ -18,7 +18,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: jita-requester-devbox
+  name: jita-requester
   namespace: jita
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -26,5 +26,5 @@ roleRef:
   name: jita-requester
 subjects:
   - kind: ServiceAccount
-    name: devbox
-    namespace: devbox
+    name: jita-requester
+    namespace: jita

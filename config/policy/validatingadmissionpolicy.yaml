@@ -20,8 +20,8 @@ spec:
           - accessrequests
           - accessrequests/status
   variables:
-    - name: isDevbox
-      expression: "request.userInfo.username == 'system:serviceaccount:devbox:devbox'"
+    - name: isRequester
+      expression: "request.userInfo.username == 'system:serviceaccount:' + params.spec.subject['namespace'] + ':' + params.spec.subject.name"
     - name: isStatus
       expression: "has(request.subResource) && request.subResource == 'status'"
     - name: isTransitionToApproved
@@ -61,10 +61,10 @@ spec:
           (!has(params.spec.forbiddenNamespaces) || !(variables.reqNamespace in params.spec.forbiddenNamespaces))
         )
       message: "spec.namespace is forbidden"
-    - expression: "!(variables.isDevbox && variables.isStatus)"
-      message: "the devbox service account cannot write AccessRequest status"
+    - expression: "!(variables.isRequester && variables.isStatus)"
+      message: "the requester service account cannot write AccessRequest status"
     - expression: >-
-        !(variables.isDevbox && !variables.isStatus && request.operation == 'UPDATE') || (
+        !(variables.isRequester && !variables.isStatus && request.operation == 'UPDATE') || (
           (!has(oldObject.spec.released) || !oldObject.spec.released) &&
           has(object.spec.released) && object.spec.released &&
           object.spec.role == oldObject.spec.role &&
@@ -76,7 +76,7 @@ spec:
           (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
           (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
         )
-      message: "the devbox service account may only update an AccessRequest to set spec.released from false to true"
+      message: "the requester service account may only update an AccessRequest to set spec.released from false to true"
     - expression: >-
         !variables.isTransitionToApproved ||
         (has(object.status.approvedBy) && object.status.approvedBy == request.userInfo.username)
