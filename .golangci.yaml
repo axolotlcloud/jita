@@ -1,0 +1,22 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+  settings:
+    gosec:
+      excludes:
+        - G204 # jita run intentionally executes a user-supplied command
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+      - path: api/v1alpha1/groupversion_info\.go
+        text: "SA1019:"
+        linters:
+          - staticcheck
