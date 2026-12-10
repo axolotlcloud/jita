@@ -1,0 +1,268 @@
+// Command jita-web serves jita's approval interface.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime"
+	toolscache "k8s.io/client-go/tools/cache"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/cluster"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/internal/web"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("jita-web stopped", "error", err.Error())
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	var (
+		configPath  string
+		listenAddr  string
+		metricsAddr string
+		logLevel    string
+	)
+	flag.StringVar(&configPath, "config", "/etc/jita-web/config.yaml", "Path to the configuration file.")
+	flag.StringVar(&listenAddr, "listen-address", ":8080", "Address for the web interface and health checks.")
+	flag.StringVar(&metricsAddr, "metrics-address", ":9090", "Address for Prometheus metrics; empty disables them.")
+	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn, or error.")
+	flag.Parse()
+
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(logLevel)); err != nil {
+		return fmt.Errorf("parse --log-level: %w", err)
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	slog.SetDefault(log)
+	ctrl.SetLogger(logr.FromSlogHandler(log.Handler()))
+
+	cfg, err := web.LoadConfig(configPath)
+	if err != nil {
+		return err
+	}
+	keys, err := os.ReadFile(cfg.Session.KeyFile)
+	if err != nil {
+		return fmt.Errorf("read session keys: %w", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return err
+	}
+	restCfg, err := ctrl.GetConfig()
+	if err != nil {
+		return fmt.Errorf("load Kubernetes configuration: %w", err)
+	}
+	cl, err := cluster.New(restCfg, func(o *cluster.Options) {
+		o.Scheme = scheme
+		o.Cache = cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&v1alpha1.AccessRequest{}: {Namespaces: map[string]cache.Config{cfg.Namespace: {}}},
+				&v1alpha1.AccessCatalog{}: {Field: fields.OneTermEqualSelector("metadata.name", v1alpha1.DefaultAccessCatalogName)},
+			},
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("create Kubernetes client: %w", err)
+	}
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+
+	auth, err := web.NewOIDCAuthenticator(cfg)
+	if err != nil {
+		return err
+	}
+	notifiers, err := buildNotifiers(cfg)
+	if err != nil {
+		return err
+	}
+
+	synced := make(chan struct{})
+	var srv *web.Server
+	dispatcher := notify.NewDispatcher(log.With("component", "notify"), func(name string, kind notify.EventKind, err error) {
+		srv.NotificationResult(name, kind, err)
+	}, notifiers...)
+	srv, err = web.New(web.Options{
+		Config:        cfg,
+		Logger:        log,
+		Store:         web.Store{Cache: cl.GetClient(), API: cl.GetAPIReader(), Writer: cl.GetClient()},
+		Authenticator: auth,
+		Notifier:      dispatcher,
+		Registry:      reg,
+		SessionKeys:   keys,
+		Ready: func() bool {
+			select {
+			case <-synced:
+				return true
+			default:
+				return false
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	if err := watch(ctx, cl, srv); err != nil {
+		return err
+	}
+
+	errCh := make(chan error, 3)
+	go func() { errCh <- cl.Start(ctx) }()
+	go func() {
+		if cl.GetCache().WaitForCacheSync(ctx) {
+			close(synced)
+			log.Info("cache synced")
+		}
+	}()
+	go func() {
+		_ = auth.Discover(ctx, func(err error) { log.Warn("OIDC discovery failed; retrying", "error", err.Error()) })
+	}()
+
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+	httpSrv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
+	}
+	go func() {
+		log.Info("serving web interface", "address", listenAddr, "baseURL", cfg.BaseURL, "notifiers", len(notifiers))
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+	var metricsSrv *http.Server
+	if metricsAddr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
+		metricsSrv = &http.Server{Addr: metricsAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+		log.Info("shutting down")
+	case runErr = <-errCh:
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// End live-update streams so Shutdown doesn't wait for them.
+	cancelBase()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		log.Warn("HTTP shutdown", "error", err.Error())
+	}
+	if metricsSrv != nil {
+		_ = metricsSrv.Shutdown(shutdownCtx)
+	}
+	dispatcher.Close(shutdownCtx)
+	stop()
+	return runErr
+}
+
+func buildNotifiers(cfg *web.Config) ([]notify.Notifier, error) {
+	var out []notify.Notifier
+	for i, n := range cfg.Notifications {
+		endpoint, err := readTrimmed(n.URLFile)
+		if err != nil {
+			return nil, fmt.Errorf("notifications[%d]: %w", i, err)
+		}
+		switch n.Type {
+		case "discord":
+			out = append(out, notify.NewDiscord(n.Name, string(endpoint)))
+		case "webhook":
+			var secret []byte
+			if n.SecretFile != "" {
+				if secret, err = readTrimmed(n.SecretFile); err != nil {
+					return nil, fmt.Errorf("notifications[%d]: %w", i, err)
+				}
+			}
+			out = append(out, notify.NewWebhook(n.Name, string(endpoint), secret))
+		}
+	}
+	return out, nil
+}
+
+func readTrimmed(path string) ([]byte, error) {
+	b, err := os.ReadFile(path) //nolint:gosec // The path comes from the operator's configuration.
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r' || b[len(b)-1] == ' ') {
+		b = b[:len(b)-1]
+	}
+	if len(b) == 0 {
+		return nil, fmt.Errorf("%s is empty", path)
+	}
+	return b, nil
+}
+
+// watch forwards informer events to the server.
+func watch(ctx context.Context, cl cluster.Cluster, srv *web.Server) error {
+	reqInformer, err := cl.GetCache().GetInformer(ctx, &v1alpha1.AccessRequest{})
+	if err != nil {
+		return fmt.Errorf("watch AccessRequests: %w", err)
+	}
+	asRequest := func(obj any) *v1alpha1.AccessRequest {
+		if t, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+			obj = t.Obj
+		}
+		ar, _ := obj.(*v1alpha1.AccessRequest)
+		return ar
+	}
+	if _, err := reqInformer.AddEventHandler(toolscache.ResourceEventHandlerDetailedFuncs{
+		AddFunc:    func(obj any, initial bool) { srv.OnRequestEvent(nil, asRequest(obj), initial) },
+		UpdateFunc: func(oldObj, newObj any) { srv.OnRequestEvent(asRequest(oldObj), asRequest(newObj), false) },
+		DeleteFunc: func(obj any) { srv.OnRequestEvent(asRequest(obj), nil, false) },
+	}); err != nil {
+		return err
+	}
+	catInformer, err := cl.GetCache().GetInformer(ctx, &v1alpha1.AccessCatalog{})
+	if err != nil {
+		return fmt.Errorf("watch AccessCatalogs: %w", err)
+	}
+	_, err = catInformer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		AddFunc:    func(any) { srv.OnCatalogEvent() },
+		UpdateFunc: func(any, any) { srv.OnCatalogEvent() },
+		DeleteFunc: func(any) { srv.OnCatalogEvent() },
+	})
+	return err
+}
