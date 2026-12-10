@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const hostileReason = "<script>alert(1)</script> @everyone **bold** [click](https://evil.example) ```\n@here `x` ‮gnp.exe"
+const hostileReason = "<script>alert(1)</script> @everyone **bold** [click](https://evil.example) ```\n@here `x` \u202Egnp.exe"
 
 func testEvent(kind EventKind) Event {
 	return Event{
@@ -86,7 +86,7 @@ func TestDiscordPayloadEscapesRequesterText(t *testing.T) {
 			t.Fatalf("reason should be shown literally inside the block; missing %q in %q", want, inner)
 		}
 	}
-	if strings.ContainsRune(inner, '‮') {
+	if strings.ContainsRune(inner, '\u202E') {
 		t.Fatal("bidirectional override survived")
 	}
 	for _, f := range e.Fields {
@@ -144,7 +144,7 @@ func TestWebhookPayloadAndSignature(t *testing.T) {
 	if p.Event != EventCreated || p.Request.Grant != "cluster-admin" || p.Request.DurationSeconds != 900 || !p.Request.HighImpact {
 		t.Fatalf("unexpected payload: %+v", p)
 	}
-	if !strings.Contains(p.Request.Reason, "<script>") || strings.ContainsRune(p.Request.Reason, '‮') {
+	if !strings.Contains(p.Request.Reason, "<script>") || strings.ContainsRune(p.Request.Reason, '\u202E') {
 		t.Fatalf("reason should be raw JSON text without bidi controls: %q", p.Request.Reason)
 	}
 	if p.Decision != nil {
@@ -206,10 +206,10 @@ func TestDispatcherRetriesAndDrains(t *testing.T) {
 }
 
 func TestClean(t *testing.T) {
-	if got := Clean("a‮b\x00c\r\nd", 100); got != "a�bc\nd" {
+	if got := Clean("a\u202Eb\x00c\r\nd", 100); got != "a\uFFFDbc\nd" {
 		t.Fatalf("Clean = %q", got)
 	}
-	if got := Clean("abcdef", 3); got != "abc…" {
+	if got := Clean("abcdef", 3); got != "abc\u2026" {
 		t.Fatalf("Clean truncation = %q", got)
 	}
 }

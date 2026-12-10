@@ -124,7 +124,7 @@ func (d *Discord) Notify(ctx context.Context, ev Event) error {
 // Discord has no escape for backticks inside code spans, so they are
 // replaced with a look-alike that can't close the span.
 func neutralizeBackticks(s string) string {
-	return strings.ReplaceAll(s, "`", "ˋ")
+	return strings.ReplaceAll(s, "`", "\u02CB")
 }
 
 func discordCode(s string) string {

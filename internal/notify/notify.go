@@ -221,7 +221,7 @@ func Clean(s string, maxRunes int) string {
 	n := 0
 	for _, r := range s {
 		if r == utf8.RuneError {
-			r = '�'
+			r = '\uFFFD'
 		}
 		switch {
 		case r == '\n' || r == '\t':
@@ -230,10 +230,10 @@ func Clean(s string, maxRunes int) string {
 		case unicode.IsControl(r):
 			continue
 		case isBidiControl(r):
-			r = '�'
+			r = '\uFFFD'
 		}
 		if n == maxRunes {
-			out = append(out, '…')
+			out = append(out, '\u2026')
 			break
 		}
 		out = append(out, r)
@@ -244,11 +244,11 @@ func Clean(s string, maxRunes int) string {
 
 func isBidiControl(r rune) bool {
 	switch {
-	case r == '؜', r == '‎', r == '‏':
+	case r == '\u061C', r == '\u200E', r == '\u200F':
 		return true
-	case r >= '‪' && r <= '‮':
+	case r >= '\u202A' && r <= '\u202E':
 		return true
-	case r >= '⁦' && r <= '⁩':
+	case r >= '\u2066' && r <= '\u2069':
 		return true
 	}
 	return false
