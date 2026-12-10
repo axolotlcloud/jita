@@ -43,13 +43,12 @@ jita revoke <request-name>
 - `rbac/`: controller and requester RBAC
 - `controller/`: hardened `jita-controller` Deployment
 
-In your cluster overlay, configure the requester `ServiceAccount` consistently across three places:
+In your cluster overlay, configure the requester `ServiceAccount` in two places:
 
-- the controller flags `--subject-name` and `--subject-namespace`,
-- the requester `RoleBinding` under `config/rbac/`, and
-- the requester username in `config/policy/validatingadmissionpolicy.yaml`.
+- `spec.subject` (`name` and `namespace`) in the `default` `Catalog` under `config/catalog/catalog.yaml` (read by both `jita-controller` and the `ValidatingAdmissionPolicy`), and
+- the requester `RoleBinding` under `config/rbac/requester_rbac.yaml`.
 
-Customize the `default` `Catalog` and the controller's `bind` `resourceNames` list to match the exact `ClusterRole`s you want grantable in your cluster.
+The base manifests default to `ServiceAccount` `jita-requester` in namespace `jita`. Customize the `default` `Catalog` and the controller's `bind` `resourceNames` list to match the exact `ClusterRole`s you want grantable in your cluster.
 
 ## Security
 
