@@ -39,10 +39,13 @@ type Event struct {
 	HighImpact bool
 	// Outcome is the new phase for EventDecided: Approved, Denied, or Revoked.
 	Outcome string
-	// DecidedBy names who made the decision, when known.
+	// DecidedBy is the identity that made the decision, when known.
 	DecidedBy string
-	URL       string
-	Time      time.Time
+	// DecidedByName is the display name the identity provider reported for
+	// DecidedBy. It's untrusted and only shown next to DecidedBy.
+	DecidedByName string
+	URL           string
+	Time          time.Time
 }
 
 // Notifier delivers an event to one destination.

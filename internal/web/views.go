@@ -79,17 +79,20 @@ type requestView struct {
 	Created         time.Time
 	ApprovedAt      *time.Time
 	ExpiresAt       *time.Time
-	ApprovedBy      string
-	ApprovedByID    string
-	DecidedBy       string
-	DecidedAt       *time.Time
-	DecisionReason  string
-	Message         string
-	Released        bool
-	Waiting         bool
-	CanApprove      bool
-	CanRevoke       bool
-	NeedsStepUp     bool
+	// ApprovedBy is the approver identity from status.approvedBy, or "you".
+	ApprovedBy string
+	// ApproverName is the display name the identity provider reported. It's
+	// only ever shown next to ApprovedBy, never instead of it.
+	ApproverName   string
+	DecidedBy      string
+	DecidedAt      *time.Time
+	DecisionReason string
+	Message        string
+	Released       bool
+	Waiting        bool
+	CanApprove     bool
+	CanRevoke      bool
+	NeedsStepUp    bool
 }
 
 func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, v *viewer, reasonRunes int) requestView {
@@ -145,10 +148,9 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 		t := ar.Status.ExpiresAt.Time
 		rv.ExpiresAt = &t
 	}
-	rv.ApprovedByID = notify.Clean(ar.Status.ApprovedBy, 300)
-	rv.ApprovedBy = rv.ApprovedByID
-	if a := ar.Status.Approver; a != nil && a.Name != "" {
-		rv.ApprovedBy = notify.Clean(a.Name, 128)
+	rv.ApprovedBy = notify.Clean(ar.Status.ApprovedBy, 300)
+	if a := ar.Status.Approver; a != nil {
+		rv.ApproverName = notify.Clean(a.Name, 128)
 	}
 	rv.DecidedBy = notify.Clean(ar.Status.DecidedBy, 300)
 	if v != nil && ar.Status.DecidedBy == v.sess.approvedBy() {
@@ -160,7 +162,7 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	}
 	rv.DecisionReason = notify.Clean(ar.Status.DecisionReason, 300)
 	if v != nil && ar.Status.ApprovedBy == v.sess.approvedBy() {
-		rv.ApprovedBy = "you"
+		rv.ApprovedBy, rv.ApproverName = "you", ""
 	}
 	if c := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); c != nil {
 		rv.Message = notify.Clean(c.Message, 300)

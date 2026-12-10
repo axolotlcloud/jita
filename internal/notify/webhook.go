@@ -52,8 +52,9 @@ type WebhookRequest struct {
 
 // WebhookDecision describes a decision in a webhook payload.
 type WebhookDecision struct {
-	Outcome   string `json:"outcome"`
-	DecidedBy string `json:"decidedBy,omitempty"`
+	Outcome       string `json:"outcome"`
+	DecidedBy     string `json:"decidedBy,omitempty"`
+	DecidedByName string `json:"decidedByName,omitempty"`
 }
 
 // WebhookBody builds the webhook body for ev.
@@ -73,7 +74,7 @@ func WebhookBody(ev Event) ([]byte, error) {
 		},
 	}
 	if ev.Kind == EventDecided {
-		p.Decision = &WebhookDecision{Outcome: ev.Outcome, DecidedBy: ev.DecidedBy}
+		p.Decision = &WebhookDecision{Outcome: ev.Outcome, DecidedBy: ev.DecidedBy, DecidedByName: ev.DecidedByName}
 	}
 	return json.Marshal(p)
 }

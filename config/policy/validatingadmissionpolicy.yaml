@@ -114,28 +114,34 @@ spec:
             a.kubernetes.group in request.userInfo.?groups.orValue([]))
         ))
     # Whether a Kubernetes approval records how its approver matched: listed
-    # by username, or by the group in status.approver.group.
+    # by username with no status.approver.group, or by the group in it.
     - name: approvalRecordsKubernetesApprover
       expression: >-
         has(params.spec.approvers) &&
         params.spec.approvers.exists(a, has(a.kubernetes) && (
-          (has(a.kubernetes.username) && a.kubernetes.username == request.userInfo.username) ||
+          (has(a.kubernetes.username) && a.kubernetes.username == request.userInfo.username &&
+            variables.approverGroup == '') ||
           (has(a.kubernetes.group) &&
             !request.userInfo.username.startsWith('system:serviceaccount:') &&
             a.kubernetes.group in request.userInfo.?groups.orValue([]) &&
             variables.approverGroup == a.kubernetes.group)
         ))
     # Whether status.approvedBy is oidc:<issuer>#<subject> for an OIDC approver.
-    # Email and group approvers are matched through status.approver.
+    # Email and group approvers are matched through status.approver, which
+    # records only the email or group that matched.
     - name: approvalRecordsOIDCApprover
       expression: >-
         has(params.spec.approvers) &&
         params.spec.approvers.exists(a, has(a.oidc) &&
           variables.approvedBy.startsWith('oidc:' + a.oidc.issuer + '#') &&
           size(variables.approvedBy) > size('oidc:' + a.oidc.issuer + '#') &&
-          (has(a.oidc.subject) ? variables.approvedBy == 'oidc:' + a.oidc.issuer + '#' + a.oidc.subject :
-           has(a.oidc.email) ? variables.approverEmail != '' && variables.approverEmail.lowerAscii() == a.oidc.email.lowerAscii() :
-           has(a.oidc.group) && variables.approverGroup == a.oidc.group))
+          (has(a.oidc.subject)
+            ? variables.approvedBy == 'oidc:' + a.oidc.issuer + '#' + a.oidc.subject &&
+              variables.approverEmail == '' && variables.approverGroup == ''
+            : has(a.oidc.email)
+            ? variables.approverEmail != '' && variables.approverEmail.lowerAscii() == a.oidc.email.lowerAscii() &&
+              variables.approverGroup == ''
+            : has(a.oidc.group) && variables.approverGroup == a.oidc.group && variables.approverEmail == ''))
     # Whether status.decidedBy is oidc:<issuer>#<subject> for an issuer with
     # OIDC approvers.
     - name: decidedByOIDCApprover
@@ -224,6 +230,12 @@ spec:
         !variables.isTransitionToApproved || variables.isWeb ||
         variables.approvalRecordsKubernetesApprover
       message: "only approvers in the default AccessCatalog may approve requests"
+    # A display name or email from the identity provider only comes from the
+    # web interface.
+    - expression: >-
+        !variables.isTransitionToApproved || variables.isWeb ||
+        (object.?status.?approver.?name.orValue('') == '' && variables.approverEmail == '')
+      message: "only the web interface may set status.approver.name and status.approver.email"
     - expression: >-
         !(variables.isWeb && variables.isTransitionToApproved) || variables.approvalRecordsOIDCApprover
       message: "status.approvedBy must be oidc:<issuer>#<subject> for an OIDC approver in the default AccessCatalog"

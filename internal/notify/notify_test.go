@@ -17,18 +17,19 @@ const hostileReason = "<script>alert(1)</script> @everyone **bold** [click](http
 
 func testEvent(kind EventKind) Event {
 	return Event{
-		Kind:       kind,
-		Name:       "cluster-admin-abc12",
-		Requester:  "agents/build-agent",
-		Grant:      "cluster-admin",
-		Target:     "",
-		Duration:   15 * time.Minute,
-		Reason:     hostileReason,
-		HighImpact: true,
-		Outcome:    "Approved",
-		DecidedBy:  "Erin <erin@example.com>",
-		URL:        "https://jita.example.com/requests/cluster-admin-abc12",
-		Time:       time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		Kind:          kind,
+		Name:          "cluster-admin-abc12",
+		Requester:     "agents/build-agent",
+		Grant:         "cluster-admin",
+		Target:        "",
+		Duration:      15 * time.Minute,
+		Reason:        hostileReason,
+		HighImpact:    true,
+		Outcome:       "Approved",
+		DecidedBy:     "oidc:https://idp.example.com#sub-erin",
+		DecidedByName: "Erin Example",
+		URL:           "https://jita.example.com/requests/cluster-admin-abc12",
+		Time:          time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
 	}
 }
 
@@ -103,7 +104,7 @@ func TestDiscordDecisionPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(body)
-	if !strings.Contains(s, "Request approved") || !strings.Contains(s, "erin@example.com") {
+	if !strings.Contains(s, "Request approved") || !strings.Contains(s, "oidc:https://idp.example.com#sub-erin") || !strings.Contains(s, "Erin Example") {
 		t.Fatalf("decision payload missing outcome or approver: %s", s)
 	}
 	if strings.Contains(s, "script") {

@@ -60,11 +60,8 @@ func (s *Server) event(kind notify.EventKind, ar *v1alpha1.AccessRequest) notify
 	switch ar.Status.Phase {
 	case v1alpha1.PhaseApproved:
 		ev.DecidedBy = ar.Status.ApprovedBy
-		if a := ar.Status.Approver; a != nil && a.Name != "" {
-			ev.DecidedBy = a.Name
-			if a.Email != "" {
-				ev.DecidedBy += " <" + a.Email + ">"
-			}
+		if a := ar.Status.Approver; a != nil {
+			ev.DecidedByName = a.Name
 		}
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseRevoked:
 		ev.DecidedBy = ar.Status.DecidedBy

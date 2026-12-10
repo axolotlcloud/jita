@@ -836,6 +836,23 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			}
 		})
 
+		t.Run("approver details record only how the approver matched", func(t *testing.T) {
+			ar := newRequest(t, v1alpha1.PhasePending)
+			for _, details := range []*v1alpha1.ApproverDetails{
+				{Name: "Erin Example (Security)", Email: "erin@example.com"},
+				{Name: "Erin Example (Security)"},
+				{Email: "erin@example.com"},
+				{Group: "platform-admins"},
+			} {
+				err := aliceClient.Status().Update(ctx, approveAs(ar, "alice", details))
+				if err == nil {
+					t.Fatalf("admission accepted a CLI approval recording %+v", *details)
+				}
+			}
+			expectDenied(t, webClient.Status().Update(ctx, approveAs(ar, webID, &v1alpha1.ApproverDetails{Name: "Erin", Email: "mallory@example.com"})), "OIDC approver")
+			expectDenied(t, webClient.Status().Update(ctx, approveAs(ar, webID, &v1alpha1.ApproverDetails{Group: "approvers", Email: "x@example.com"})), "OIDC approver")
+		})
+
 		t.Run("CLI approvers must be listed and can't claim an OIDC identity", func(t *testing.T) {
 			ar := newRequest(t, v1alpha1.PhasePending)
 			expectDenied(t, bobClient.Status().Update(ctx, approveAs(ar, "bob", nil)), "only approvers in the default AccessCatalog")

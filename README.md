@@ -84,8 +84,9 @@ Each entry in `spec.approvers` sets exactly one of:
 
 How an approval names its approver:
 
-- CLI approvals set `status.approvedBy` to the Kubernetes username. When the approver is listed only through a group, `jita approve` also records that group in `status.approver.group` (it needs `get` on the `default` `AccessCatalog` to find it).
-- Web approvals set `status.approvedBy` to `oidc:<issuer>#<subject>`, `status.approver.name` to the display name (for display only), and `status.approver.email` or `status.approver.group` when the approver matched by email or group.
+- CLI approvals set `status.approvedBy` to the Kubernetes username. When the approver is listed only through a group, `jita approve` also records that group in `status.approver.group` (it needs `get` on the `default` `AccessCatalog` to find it). CLI approvals can't set `status.approver.name` or `status.approver.email`.
+- Web approvals set `status.approvedBy` to `oidc:<issuer>#<subject>`, `status.approver.name` to the display name from the identity provider, and `status.approver.email` or `status.approver.group` only when the approver matched by email or group.
+- The web interface and notifications always show the `approvedBy` identity; the display name only appears next to it.
 - Denials and revocations set `status.decidedBy` the same way: the username, or `oidc:<issuer>#<subject>` from the web interface.
 
 The admission policy accepts an approval only when it names an approver in the catalog this way, and accepts a denial or revocation only from an approver, the web interface, or a controller. Before granting, the controller checks the approval against the current catalog again and denies the request with the reason `ApproverNotListed` if its approver is no longer listed.

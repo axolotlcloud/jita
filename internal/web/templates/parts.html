@@ -26,6 +26,8 @@
 
 {{define "flash"}}{{if .Flash}}<p class="flash" role="status">{{template "i-check"}}<span>{{.Flash}}</span></p>{{end}}{{end}}
 
+{{define "approver"}}{{if eq .ApprovedBy "you"}}you{{else}}<span class="mono">{{.ApprovedBy}}</span>{{if .ApproverName}} <span class="muted">({{.ApproverName}})</span>{{end}}{{end}}{{end}}
+
 {{define "phase"}}<span class="pill pill-{{.PhaseClass}}">{{.PhaseLabel}}</span>{{end}}
 
 {{define "scope"}}{{if .Target}}in <span class="mono">{{.Target}}</span>{{else}}across the whole cluster{{end}}{{end}}
@@ -102,7 +104,7 @@
     <div><dt>Requester</dt><dd class="mono">{{$r.Requester}}</dd></div>
     <div><dt>Duration</dt><dd>{{$r.Duration}}</dd></div>
     {{if and (eq .Return "active") $r.ExpiresAt}}<div><dt>Ends</dt><dd class="num"><time datetime="{{iso $r.ExpiresAt}}" data-until="{{iso $r.ExpiresAt}}">{{left $r.ExpiresAt}}</time></dd></div>
-    <div><dt>Approved by</dt><dd>{{$r.ApprovedBy}}</dd></div>
+    <div><dt>Approved by</dt><dd>{{template "approver" $r}}</dd></div>
     {{else}}<div><dt>Requested</dt><dd class="num"><time datetime="{{iso $r.Created}}" data-since="{{iso $r.Created}}" title="{{clock $r.Created}}">{{ago $r.Created}}</time></dd></div>{{end}}
   </dl>
   {{if and (eq .Return "active") $r.ExpiresAt $r.ApprovedAt}}<progress class="remaining" max="1" value="{{progress $r.ApprovedAt $r.ExpiresAt}}" data-start="{{iso $r.ApprovedAt}}" data-end="{{iso $r.ExpiresAt}}" aria-label="Time left"></progress>{{end}}

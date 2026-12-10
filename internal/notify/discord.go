@@ -104,6 +104,9 @@ func DiscordPayload(ev Event) ([]byte, error) {
 		if ev.DecidedBy != "" {
 			embed.Fields = append(embed.Fields, discordField{Name: "By", Value: discordCode(ev.DecidedBy), Inline: false})
 		}
+		if ev.DecidedByName != "" {
+			embed.Fields = append(embed.Fields, discordField{Name: "Name from the identity provider", Value: discordCode(ev.DecidedByName), Inline: false})
+		}
 	}
 	embed.Fields = append(embed.Fields, discordField{Name: "Request", Value: discordCode(ev.Name), Inline: false})
 	return json.Marshal(discordPayload{

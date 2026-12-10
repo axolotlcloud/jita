@@ -556,6 +556,18 @@ func TestEscapesRequesterText(t *testing.T) {
 	}
 }
 
+func TestApproverIdentityShownFirst(t *testing.T) {
+	ar := testRequest("pod-exec-d5", "pod-exec", "app", v1alpha1.PhaseGranted, "x")
+	ar.Status.ApprovedBy = "oidc:" + testIssuer + "#sub-frank"
+	ar.Status.Approver = &v1alpha1.ApproverDetails{Name: "Erin Example (Security)"}
+	e := newTestEnv(t, testCatalog(), ar)
+	body := e.get("/requests/pod-exec-d5", e.session("sub-erin", time.Minute)).Body.String()
+	want := `<span class="mono">oidc:https://idp.example.com#sub-frank</span> <span class="muted">(Erin Example (Security))</span>`
+	if !strings.Contains(body, want) {
+		t.Fatalf("detail page doesn't show the approvedBy identity before the display name")
+	}
+}
+
 func TestPagesAndHeaders(t *testing.T) {
 	e := newTestEnv(t)
 	erin := e.session("sub-erin", time.Minute)
@@ -791,7 +803,7 @@ func TestNotificationsFromEvents(t *testing.T) {
 		created.Requester != "agents/build-agent" || created.Duration != 30*time.Minute || created.HighImpact {
 		t.Fatalf("created event = %+v", created)
 	}
-	if decided.Kind != notify.EventDecided || decided.Outcome != "Approved" || decided.DecidedBy != "Erin" {
+	if decided.Kind != notify.EventDecided || decided.Outcome != "Approved" || decided.DecidedBy != "oidc:"+testIssuer+"#sub-erin" || decided.DecidedByName != "Erin" {
 		t.Fatalf("decided event = %+v", decided)
 	}
 }
