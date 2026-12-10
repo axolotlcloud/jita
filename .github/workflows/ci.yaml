@@ -105,7 +105,8 @@ jobs:
       packages: write # push the image and its attestations to GHCR
       id-token: write # request a Sigstore signing certificate
       attestations: write # publish build provenance and SBOM attestations
-    uses: axolotlcloud/workflows/.github/workflows/container-image.yaml@605543a04e9a2457fdc543167215483d42cd2a17 # v1
+      artifact-metadata: write # create artifact storage records for the image
+    uses: axolotlcloud/workflows/.github/workflows/container-image.yaml@d5aed684afc715b410cc6052c1037261ee31a1e3 # feat/bake-and-storage-records; re-pin after it merges
     with:
       image: ghcr.io/axolotlcloud/jita
       ref: ${{ needs.release-please.outputs.tag_name }}
@@ -118,7 +119,7 @@ jobs:
       contents: read
       id-token: write # request a Sigstore signing certificate
       attestations: write # publish build provenance attestations
-    uses: axolotlcloud/workflows/.github/workflows/go-binaries.yaml@605543a04e9a2457fdc543167215483d42cd2a17 # v1
+    uses: axolotlcloud/workflows/.github/workflows/go-binaries.yaml@d5aed684afc715b410cc6052c1037261ee31a1e3 # feat/bake-and-storage-records; re-pin after it merges
     with:
       ref: ${{ needs.release-please.outputs.tag_name }}
       package: ./cmd/jita

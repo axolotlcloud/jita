@@ -138,6 +138,20 @@ jita revoke <request-name> [--reason "<reason>"]
 
 `jita request` and `jita run` must run as a `ServiceAccount` listed in the catalog's subjects; they set `spec.requester` to that identity. `jita run` requests a grant, waits for approval, runs the command, always releases the grant afterward, and exits with the command's exit code (128 plus the signal number if a signal killed it). On SIGINT, SIGTERM, SIGHUP, or SIGQUIT it sends the command SIGTERM, kills it if it hasn't exited after 10 seconds, and then releases the grant.
 
+## Controller image
+
+`docker-bake.hcl` defines the controller image, and the release workflow builds from the same file. Check that it builds for `linux/amd64` and `linux/arm64` with [Docker Buildx Bake](https://docs.docker.com/build/bake/) (with no output set, the result stays in the build cache):
+
+```sh
+docker buildx bake image
+```
+
+To load a single-platform image into the local Docker image store:
+
+```sh
+docker buildx bake image --set image.platform=linux/amd64 --set image.tags=jita:dev --load
+```
+
 ## Deployment
 
 jita separates the control plane from request objects across two namespaces:
