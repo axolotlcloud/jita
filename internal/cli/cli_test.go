@@ -225,7 +225,7 @@ func TestCLIIntegration(t *testing.T) {
 		t.Fatalf("create approver binding: %v", err)
 	}
 
-	k8sProv := k8sprovider.New()
+	k8sProv := k8sprovider.New("jita", "jita-system")
 	controllerCfg := rest.CopyConfig(baseCfg)
 	controllerCfg.Impersonate = rest.ImpersonationConfig{
 		UserName: "system:serviceaccount:jita-system:jita-controller",

@@ -40,7 +40,7 @@ func startCatalogEnv(t *testing.T, extraGrants ...v1alpha1.CatalogGrant) *catalo
 			t.Fatalf("add grants to the AccessCatalog: %v", err)
 		}
 	}
-	startController(t, cfg, scheme, time.Hour, k8sprovider.New())
+	startController(t, cfg, scheme, time.Hour, k8sprovider.New("jita", "jita-system"))
 	return &catalogEnv{ctx: ctx, c: c}
 }
 

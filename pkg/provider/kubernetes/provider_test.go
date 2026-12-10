@@ -16,14 +16,15 @@ func rawJSON(s string) *apiextensionsv1.JSON {
 }
 
 func TestValidate(t *testing.T) {
-	p := New()
+	p := New("jita", "jita-system")
 	ctx := context.Background()
 
 	tests := []struct {
-		name    string
-		req     *v1alpha1.AccessRequest
-		grant   v1alpha1.CatalogGrant
-		wantErr bool
+		name     string
+		req      *v1alpha1.AccessRequest
+		grant    v1alpha1.CatalogGrant
+		provider *Provider
+		wantErr  bool
 	}{
 		{
 			name: "valid namespace-scoped grant",
@@ -132,6 +133,41 @@ func TestValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "allows the jita namespace when it isn't configured as forbidden",
+			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "jita"}},
+			grant: v1alpha1.CatalogGrant{
+				Name:     "pod-exec",
+				Provider: ProviderName,
+				Scope:    v1alpha1.GrantScopeNamespace,
+				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
+			},
+			provider: New("other-requests", "other-system"),
+		},
+		{
+			name: "refuses a configured forbidden namespace",
+			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "other-system"}},
+			grant: v1alpha1.CatalogGrant{
+				Name:     "pod-exec",
+				Provider: ProviderName,
+				Scope:    v1alpha1.GrantScopeNamespace,
+				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
+			},
+			provider: New("other-requests", "other-system"),
+			wantErr:  true,
+		},
+		{
+			name: "always refuses kube-system even with no configured namespaces",
+			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "kube-system"}},
+			grant: v1alpha1.CatalogGrant{
+				Name:     "pod-exec",
+				Provider: ProviderName,
+				Scope:    v1alpha1.GrantScopeNamespace,
+				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
+			},
+			provider: New(),
+			wantErr:  true,
+		},
+		{
 			name: "rejects target for a cluster-scoped grant",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "cluster-admin", Target: "app"}},
 			grant: v1alpha1.CatalogGrant{
@@ -157,7 +193,11 @@ func TestValidate(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := p.Validate(ctx, tc.req, tc.grant)
+			prov := p
+			if tc.provider != nil {
+				prov = tc.provider
+			}
+			err := prov.Validate(ctx, tc.req, tc.grant)
 			if tc.wantErr && err == nil {
 				t.Fatal("expected error, got nil")
 			}

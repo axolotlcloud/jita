@@ -1,3 +1,6 @@
+# A sample catalog. Prefer target.allowed lists in your own: a forbidden list
+# lets a grant reach every other namespace, including ones created later.
+# Forbid at least every namespace that holds subjects or credentials.
 apiVersion: jita.axolotl.cloud/v1alpha1
 kind: AccessCatalog
 metadata:

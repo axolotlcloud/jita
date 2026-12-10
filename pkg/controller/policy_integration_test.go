@@ -51,7 +51,7 @@ func startPolicyEnv(t *testing.T, pendingTimeout time.Duration, extraGrants ...v
 	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"), &vap, &vapb)
 	waitForVAPActive(t, ctx, admin)
 
-	startController(t, cfg, scheme, pendingTimeout, k8sprovider.New())
+	startController(t, cfg, scheme, pendingTimeout, k8sprovider.New("jita", "jita-system"))
 
 	return &policyEnv{
 		ctx:        ctx,

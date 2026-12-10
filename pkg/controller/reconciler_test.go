@@ -684,7 +684,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		t.Fatalf("update AccessCatalog: %v", err)
 	}
 
-	startController(t, cfg, scheme, 3*time.Second, k8sprovider.New())
+	startController(t, cfg, scheme, 3*time.Second, k8sprovider.New("jita", "jita-system"))
 
 	approveAndWait := func(t *testing.T, ar *v1alpha1.AccessRequest, want v1alpha1.Phase) v1alpha1.AccessRequest {
 		t.Helper()
@@ -1618,7 +1618,7 @@ func TestMultiProviderIsolation(t *testing.T) {
 	}
 
 	// Start ONLY the kubernetes controller first.
-	startController(t, cfg, scheme, time.Hour, k8sprovider.New())
+	startController(t, cfg, scheme, time.Hour, k8sprovider.New("jita", "jita-system"))
 
 	// Create a request belonging to mock-cloud; kubernetes controller must ignore it.
 	mockReq := &v1alpha1.AccessRequest{

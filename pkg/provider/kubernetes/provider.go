@@ -43,8 +43,9 @@ const (
 	AnnotationReason = "jita.axolotl.cloud/reason"
 )
 
-// AlwaysForbiddenNamespaces are refused unconditionally regardless of AccessCatalog configuration.
-var AlwaysForbiddenNamespaces = []string{"jita", "jita-system", "kube-system"}
+// AlwaysForbiddenNamespaces are refused regardless of the AccessCatalog and
+// of Provider.ForbiddenNamespaces.
+var AlwaysForbiddenNamespaces = []string{"kube-system"}
 
 type grantConfig struct {
 	ClusterRole string `json:"clusterRole"`
@@ -80,10 +81,21 @@ func BindingName(grant string, uid types.UID) string {
 type Provider struct {
 	Client    client.Client
 	APIReader client.Reader
+
+	// ForbiddenNamespaces are refused in addition to AlwaysForbiddenNamespaces,
+	// regardless of the AccessCatalog: typically the controller's own
+	// namespace and the namespace holding AccessRequests.
+	ForbiddenNamespaces []string
 }
 
-func New() *Provider {
-	return &Provider{}
+// New returns a provider that refuses forbiddenNamespaces and
+// AlwaysForbiddenNamespaces as targets.
+func New(forbiddenNamespaces ...string) *Provider {
+	return &Provider{ForbiddenNamespaces: forbiddenNamespaces}
+}
+
+func (p *Provider) forbidden(namespace string) bool {
+	return slices.Contains(AlwaysForbiddenNamespaces, namespace) || slices.Contains(p.ForbiddenNamespaces, namespace)
 }
 
 func (p *Provider) Name() string {
@@ -114,7 +126,7 @@ func (p *Provider) Validate(_ context.Context, req *v1alpha1.AccessRequest, gran
 		return fmt.Errorf("grant %q has unknown scope %q", grant.Name, grant.Scope)
 	}
 
-	if req.Spec.Target != "" && slices.Contains(AlwaysForbiddenNamespaces, req.Spec.Target) {
+	if req.Spec.Target != "" && p.forbidden(req.Spec.Target) {
 		return fmt.Errorf("namespace %q is forbidden", req.Spec.Target)
 	}
 	return nil
@@ -133,7 +145,7 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 	target := gctx.Request.Spec.Target
 	switch {
 	case gctx.Grant.Scope == v1alpha1.GrantScopeNamespace && target != "":
-		if slices.Contains(AlwaysForbiddenNamespaces, target) {
+		if p.forbidden(target) {
 			return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrPermanent, target)
 		}
 		return p.ensureRoleBinding(ctx, gctx, cfg.ClusterRole)
