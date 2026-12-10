@@ -206,20 +206,12 @@ func TestCLIIntegration(t *testing.T) {
 	var requesterBinding rbacv1.RoleBinding
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "requester_rbac.yaml"), &requesterRole, &requesterBinding)
 
-	approverRole := &rbacv1.Role{
-		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver", Namespace: "jita"},
-		Rules: []rbacv1.PolicyRule{
-			{APIGroups: []string{"jita.axolotl.cloud"}, Resources: []string{"accessrequests"}, Verbs: []string{"get", "list", "watch"}},
-			{APIGroups: []string{"jita.axolotl.cloud"}, Resources: []string{"accessrequests/status"}, Verbs: []string{"update"}},
-		},
-	}
+	var approverRole rbacv1.Role
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "approver_rbac.yaml"), &approverRole)
 	approverBinding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-alice", Namespace: "jita"},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
 		Subjects:   []rbacv1.Subject{{Kind: "User", Name: "alice", APIGroup: rbacv1.GroupName}},
-	}
-	if err := adminClient.Create(ctx, approverRole); err != nil {
-		t.Fatalf("create approver role: %v", err)
 	}
 	if err := adminClient.Create(ctx, approverBinding); err != nil {
 		t.Fatalf("create approver binding: %v", err)

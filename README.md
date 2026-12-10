@@ -126,7 +126,7 @@ jita release <request-name>
 jita ls
 ```
 
-Approver commands (require permission to update `accessrequests/status`):
+Approver commands (require permission to update `accessrequests/status`, for example through the shipped `jita-approver` `Role`):
 
 ```sh
 jita approve <request-name> [--yes]
@@ -147,10 +147,11 @@ jita separates the control plane from request objects across two namespaces:
 
 `config/` is a Kustomize base containing:
 
+- `namespaces/`: the `jita` and `jita-system` `Namespace`s
 - `crd/`: `AccessRequest` and `AccessCatalog` CRDs (`jita.axolotl.cloud/v1alpha1`)
 - `accesscatalog/`: a default `AccessCatalog` with built-in `kubernetes` grants
 - `policy/`: the provider-agnostic `jita-accessrequest` `ValidatingAdmissionPolicy` and binding
-- `rbac/`: controller (`jita-system` + `jita` + cluster `bind`) and requester (`jita`) RBAC
+- `rbac/`: controller (`jita-system` + `jita` + cluster `bind`), requester (`jita`), and approver (`jita-approver` `Role` in `jita`, for you to bind) RBAC, plus the `jita-secrets-reader`, `jita-pod-operator`, and `jita-pod-exec` `ClusterRole`s the sample catalog grants
 - `controller/`: hardened `jita-controller` Deployment in `jita-system` (`--provider=kubernetes`, `--namespace=jita`, `--controller-namespace` set to the pod's namespace, `--leader-elect=true`, `--leader-election-namespace=jita-system`)
 
 In your cluster overlay, configure each requester `ServiceAccount` in two places:

@@ -1796,15 +1796,8 @@ func TestRBACManifests(t *testing.T) {
 	if err := adminClient.Create(ctx, unlistedCR); err != nil {
 		t.Fatalf("create unlisted ClusterRole: %v", err)
 	}
-	allowedCR := &rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{Name: "jita-secrets-reader"},
-		Rules: []rbacv1.PolicyRule{
-			{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list"}},
-		},
-	}
-	if err := adminClient.Create(ctx, allowedCR); err != nil {
-		t.Fatalf("create allowed ClusterRole: %v", err)
-	}
+	var secretsReader, podOperator, podExec rbacv1.ClusterRole
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "grant_roles.yaml"), &secretsReader, &podOperator, &podExec)
 
 	requesterClient := impersonatedClient(t, cfg, scheme, testRequesterUsername, "system:serviceaccounts", "system:serviceaccounts:jita")
 	ctrlClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita-system:jita-controller", "system:serviceaccounts", "system:serviceaccounts:jita-system")
@@ -1863,16 +1856,18 @@ func TestRBACManifests(t *testing.T) {
 		t.Fatalf("expected Forbidden on controller spec/finalizer update, got %v", err)
 	}
 
-	goodRB := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "jita-secrets-reader-12345678", Namespace: "app"},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "jita-secrets-reader"},
-		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "jita-requester", Namespace: "jita"}},
-	}
-	if err := ctrlClient.Create(ctx, goodRB); err != nil {
-		t.Fatalf("controller should be able to bind jita-secrets-reader: %v", err)
-	}
-	if err := ctrlClient.Delete(ctx, goodRB); err != nil {
-		t.Fatalf("controller should be able to delete RoleBinding: %v", err)
+	for _, role := range []*rbacv1.ClusterRole{&secretsReader, &podOperator, &podExec} {
+		goodRB := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: role.Name + "-12345678", Namespace: "app"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role.Name},
+			Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "jita-requester", Namespace: "jita"}},
+		}
+		if err := ctrlClient.Create(ctx, goodRB); err != nil {
+			t.Fatalf("controller should be able to bind the shipped ClusterRole %s: %v", role.Name, err)
+		}
+		if err := ctrlClient.Delete(ctx, goodRB); err != nil {
+			t.Fatalf("controller should be able to delete RoleBinding: %v", err)
+		}
 	}
 
 	badRB := &rbacv1.RoleBinding{
