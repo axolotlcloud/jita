@@ -22,7 +22,7 @@
   </div>
 </details>{{end}}
 
-{{define "live"}}<p class="live" id="live-status" data-state="connecting" aria-live="polite"><span class="live-dot" aria-hidden="true"></span><span class="live-text">Connecting…</span></p>{{end}}
+{{define "live"}}<p class="live" id="live-status" data-state="connecting"><span class="live-dot" aria-hidden="true"></span><span class="live-text">Connecting…</span></p><p class="visually-hidden" id="live-announce" aria-live="polite"></p>{{end}}
 
 {{define "flash"}}{{if .Flash}}<p class="flash" role="status">{{template "i-check"}}<span>{{.Flash}}</span></p>{{end}}{{end}}
 

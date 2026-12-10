@@ -110,10 +110,19 @@
   const status = document.getElementById('live-status');
   if (!live || !window.EventSource) return;
 
+  // Screen readers hear only connectivity changes, not every refresh.
+  const announce = document.getElementById('live-announce');
+  let online = null;
   function setStatus(state, text) {
     if (!status) return;
     status.dataset.state = state;
     status.querySelector('.live-text').textContent = text;
+    if (state === 'updating' || !announce) return;
+    const nowOnline = state === 'live';
+    if (online !== null && nowOnline !== online) {
+      announce.textContent = nowOnline ? 'Live updates resumed.' : 'Live updates paused; reconnecting.';
+    }
+    online = nowOnline;
   }
 
   let timer = null;
