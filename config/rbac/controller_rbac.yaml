@@ -41,7 +41,7 @@ rules:
   - apiGroups:
       - jita.axolotl.cloud
     resources:
-      - catalogs
+      - accesspolicies
     verbs:
       - get
       - list

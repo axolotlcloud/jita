@@ -132,7 +132,7 @@ func waitForVAPActive(t *testing.T, ctx context.Context, c client.Client) {
 		}
 		err := c.Create(ctx, probe)
 		if err != nil {
-			if strings.Contains(err.Error(), "default Catalog") {
+			if strings.Contains(err.Error(), "default AccessPolicy") {
 				return
 			}
 			t.Fatalf("unexpected error probing VAP: %v", err)
@@ -163,8 +163,8 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	cfg, adminClient, scheme := startTestEnv(t)
 	ctx := context.Background()
 
-	var catalog v1alpha1.Catalog
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "catalog", "catalog.yaml"), &catalog)
+	var accessPolicy v1alpha1.AccessPolicy
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
 
 	var vap admissionv1.ValidatingAdmissionPolicy
 	var vapBinding admissionv1.ValidatingAdmissionPolicyBinding
@@ -223,18 +223,18 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects catalog extra forbidden namespace and hardcoded forbidden even if omitted from catalog", func(t *testing.T) {
-		var cat v1alpha1.Catalog
-		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &cat); err != nil {
-			t.Fatalf("get catalog: %v", err)
+	t.Run("rejects policy extra forbidden namespace and hardcoded forbidden even if omitted from policy", func(t *testing.T) {
+		var ap v1alpha1.AccessPolicy
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ap); err != nil {
+			t.Fatalf("get access policy: %v", err)
 		}
-		orig := append([]string(nil), cat.Spec.ForbiddenNamespaces...)
-		cat.Spec.ForbiddenNamespaces = []string{"secret-ops"}
-		if err := adminClient.Update(ctx, &cat); err != nil {
-			t.Fatalf("update catalog: %v", err)
+		orig := append([]string(nil), ap.Spec.ForbiddenNamespaces...)
+		ap.Spec.ForbiddenNamespaces = []string{"secret-ops"}
+		if err := adminClient.Update(ctx, &ap); err != nil {
+			t.Fatalf("update access policy: %v", err)
 		}
 		defer func() {
-			var restore v1alpha1.Catalog
+			var restore v1alpha1.AccessPolicy
 			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &restore); err == nil {
 				restore.Spec.ForbiddenNamespaces = orig
 				_ = adminClient.Update(ctx, &restore)
@@ -339,18 +339,18 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("tracks Catalog.spec.subject changes dynamically", func(t *testing.T) {
-		var cat v1alpha1.Catalog
-		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &cat); err != nil {
-			t.Fatalf("get catalog: %v", err)
+	t.Run("tracks AccessPolicy.spec.subject changes dynamically", func(t *testing.T) {
+		var ap v1alpha1.AccessPolicy
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ap); err != nil {
+			t.Fatalf("get access policy: %v", err)
 		}
-		origSubject := cat.Spec.Subject
-		cat.Spec.Subject = v1alpha1.CatalogSubject{Name: "custom-agent", Namespace: "workloads"}
-		if err := adminClient.Update(ctx, &cat); err != nil {
-			t.Fatalf("update catalog subject: %v", err)
+		origSubject := ap.Spec.Subject
+		ap.Spec.Subject = v1alpha1.PolicySubject{Name: "custom-agent", Namespace: "workloads"}
+		if err := adminClient.Update(ctx, &ap); err != nil {
+			t.Fatalf("update access policy subject: %v", err)
 		}
 		defer func() {
-			var restore v1alpha1.Catalog
+			var restore v1alpha1.AccessPolicy
 			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &restore); err == nil {
 				restore.Spec.Subject = origSubject
 				_ = adminClient.Update(ctx, &restore)
@@ -371,7 +371,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			t.Fatalf("custom requester create: %v", err)
 		}
 
-		waitUntil(t, 10*time.Second, "VAP denies status writes for updated Catalog.spec.subject", func() bool {
+		waitUntil(t, 10*time.Second, "VAP denies status writes for updated AccessPolicy.spec.subject", func() bool {
 			statusCopy := ar.DeepCopy()
 			statusCopy.Status.Phase = v1alpha1.PhaseApproved
 			statusCopy.Status.ApprovedBy = "system:serviceaccount:workloads:custom-agent"
@@ -435,15 +435,15 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed when default Catalog is deleted", func(t *testing.T) {
-		var cat v1alpha1.Catalog
-		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &cat); err != nil {
-			t.Fatalf("get catalog: %v", err)
+	t.Run("fails closed when default AccessPolicy is deleted", func(t *testing.T) {
+		var ap v1alpha1.AccessPolicy
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ap); err != nil {
+			t.Fatalf("get access policy: %v", err)
 		}
-		if err := adminClient.Delete(ctx, &cat); err != nil {
-			t.Fatalf("delete catalog: %v", err)
+		if err := adminClient.Delete(ctx, &ap); err != nil {
+			t.Fatalf("delete access policy: %v", err)
 		}
-		waitUntil(t, 10*time.Second, "VAP denies when Catalog is missing", func() bool {
+		waitUntil(t, 10*time.Second, "VAP denies when AccessPolicy is missing", func() bool {
 			ar := &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{GenerateName: "no-cat-", Namespace: "jita"},
 				Spec: v1alpha1.AccessRequestSpec{
@@ -512,8 +512,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 	cfg, c, scheme := startTestEnv(t)
 	ctx := context.Background()
 
-	var catalog v1alpha1.Catalog
-	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "catalog", "catalog.yaml"), &catalog)
+	var accessPolicy v1alpha1.AccessPolicy
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
 
 	startController(t, cfg, scheme, 3*time.Second)
 
@@ -910,7 +910,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			{
 				name: "unknown role",
 				spec: v1alpha1.AccessRequestSpec{
-					Role:      "not-in-catalog",
+					Role:      "not-in-policy",
 					Namespace: "app",
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass VAP",
@@ -1090,8 +1090,8 @@ func TestRBACManifests(t *testing.T) {
 	cfg, adminClient, scheme := startTestEnv(t)
 	ctx := context.Background()
 
-	var catalog v1alpha1.Catalog
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "catalog", "catalog.yaml"), &catalog)
+	var accessPolicy v1alpha1.AccessPolicy
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesspolicy", "accesspolicy.yaml"), &accessPolicy)
 
 	var requesterRole rbacv1.Role
 	var requesterBinding rbacv1.RoleBinding
@@ -1162,9 +1162,9 @@ func TestRBACManifests(t *testing.T) {
 		t.Fatalf("requester should be able to patch spec.released: %v", err)
 	}
 
-	var catCheck v1alpha1.Catalog
-	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: "default"}, &catCheck); err != nil {
-		t.Fatalf("controller should be able to read default Catalog: %v", err)
+	var apCheck v1alpha1.AccessPolicy
+	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: "default"}, &apCheck); err != nil {
+		t.Fatalf("controller should be able to read default AccessPolicy: %v", err)
 	}
 	var arForCtrl v1alpha1.AccessRequest
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: ar.Name}, &arForCtrl); err != nil {

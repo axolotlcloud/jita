@@ -41,7 +41,8 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: AccessRequest asks for a Catalog role for a limited time.
+        description: AccessRequest asks for a role from the AccessPolicy for a limited
+          time.
         properties:
           apiVersion:
             description: |-
@@ -87,7 +88,7 @@ spec:
                   early. Cannot be set back to false.
                 type: boolean
               role:
-                description: Role is the name of a role in the Catalog.
+                description: Role is the name of a role in the AccessPolicy.
                 maxLength: 40
                 minLength: 1
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$

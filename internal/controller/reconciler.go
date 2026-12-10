@@ -176,20 +176,20 @@ func (r *AccessRequestReconciler) reconcileApproved(ctx context.Context, ar *v1a
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approved request is missing status.approvedBy")
 	}
 
-	// Read Catalog directly from the API server so stale cache entries cannot
+	// Read AccessPolicy directly from the API server so stale cache entries cannot
 	// authorize a removed role, changed subject, or newly forbidden namespace.
-	var catalog v1alpha1.Catalog
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.CatalogName}, &catalog); err != nil {
-		return ctrl.Result{}, fmt.Errorf("read default Catalog: %w", err)
+	var ap v1alpha1.AccessPolicy
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessPolicyName}, &ap); err != nil {
+		return ctrl.Result{}, fmt.Errorf("read default AccessPolicy: %w", err)
 	}
 
-	validated, err := policy.ValidateRequest(ar.Spec, &catalog)
+	validated, err := policy.ValidateRequest(ar.Spec, &ap)
 	if err != nil {
-		logger.Info("denying approved request that failed Catalog validation", "reason", err.Error())
+		logger.Info("denying approved request that failed AccessPolicy validation", "reason", err.Error())
 		if delErr := r.deleteNamedBinding(ctx, ar); delErr != nil {
 			return ctrl.Result{}, delErr
 		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "PolicyValidationFailed", err.Error())
 	}
 
 	if ar.Status.ApprovedBy == policy.SubjectUsername(validated.Subject.Namespace, validated.Subject.Name) {
@@ -356,7 +356,7 @@ func (r *AccessRequestReconciler) bindingRoleRef(clusterRole string) rbacv1.Role
 	}
 }
 
-func bindingSubjects(subject v1alpha1.CatalogSubject) []rbacv1.Subject {
+func bindingSubjects(subject v1alpha1.PolicySubject) []rbacv1.Subject {
 	return []rbacv1.Subject{
 		{
 			Kind:      rbacv1.ServiceAccountKind,
@@ -368,8 +368,8 @@ func bindingSubjects(subject v1alpha1.CatalogSubject) []rbacv1.Subject {
 
 func (r *AccessRequestReconciler) matchesExistingBinding(
 	ar *v1alpha1.AccessRequest,
-	role v1alpha1.CatalogRole,
-	subject v1alpha1.CatalogSubject,
+	role v1alpha1.PolicyRole,
+	subject v1alpha1.PolicySubject,
 	lbls map[string]string,
 	roleRef rbacv1.RoleRef,
 	subjects []rbacv1.Subject,
@@ -390,8 +390,8 @@ func (r *AccessRequestReconciler) matchesExistingBinding(
 func (r *AccessRequestReconciler) ensureBinding(
 	ctx context.Context,
 	ar *v1alpha1.AccessRequest,
-	role v1alpha1.CatalogRole,
-	subject v1alpha1.CatalogSubject,
+	role v1alpha1.PolicyRole,
+	subject v1alpha1.PolicySubject,
 	remaining time.Duration,
 ) (nsNotFound bool, err error) {
 	if role.Scope == v1alpha1.ScopeNamespace {

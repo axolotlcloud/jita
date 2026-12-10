@@ -4,22 +4,23 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.23.0
-  name: catalogs.jita.axolotl.cloud
+  name: accesspolicies.jita.axolotl.cloud
 spec:
   group: jita.axolotl.cloud
   names:
-    kind: Catalog
-    listKind: CatalogList
-    plural: catalogs
-    singular: catalog
+    kind: AccessPolicy
+    listKind: AccessPolicyList
+    plural: accesspolicies
+    singular: accesspolicy
   scope: Cluster
   versions:
   - name: v1alpha1
     schema:
       openAPIV3Schema:
         description: |-
-          Catalog is the cluster-wide list of grantable roles. jita reads only the
-          Catalog named default.
+          AccessPolicy defines the cluster-wide requester subject, grantable roles,
+          duration bounds, and forbidden namespaces. jita reads only the AccessPolicy
+          named default.
         properties:
           apiVersion:
             description: |-
@@ -39,7 +40,8 @@ spec:
           metadata:
             type: object
           spec:
-            description: CatalogSpec defines the requester subject and grantable roles.
+            description: AccessPolicySpec defines the requester subject, grantable
+              roles, and forbidden namespaces.
             properties:
               forbiddenNamespaces:
                 description: ForbiddenNamespaces are namespaces in which no role is
@@ -52,7 +54,7 @@ spec:
               roles:
                 description: Roles are the roles requesters can ask for.
                 items:
-                  description: CatalogRole is a role requesters can ask for.
+                  description: PolicyRole is a role requesters can ask for.
                   properties:
                     clusterRole:
                       description: ClusterRole is the ClusterRole the binding refers
@@ -74,9 +76,8 @@ spec:
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     scope:
-                      description: |-
-                        Scope is Namespace for a RoleBinding or Cluster for a
-                        ClusterRoleBinding.
+                      description: Scope is Namespace for a RoleBinding or Cluster
+                        for a ClusterRoleBinding.
                       enum:
                       - Namespace
                       - Cluster
@@ -127,7 +128,7 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
-        - message: the Catalog must be named default
+        - message: the AccessPolicy must be named default
           rule: self.metadata.name == 'default'
     served: true
     storage: true

@@ -6,7 +6,7 @@ spec:
   failurePolicy: Fail
   paramKind:
     apiVersion: jita.axolotl.cloud/v1alpha1
-    kind: Catalog
+    kind: AccessPolicy
   matchConstraints:
     resourceRules:
       - apiGroups:
@@ -31,7 +31,7 @@ spec:
         has(object.status.phase) &&
         object.status.phase == 'Approved' &&
         (!has(oldObject.status) || !has(oldObject.status.phase) || oldObject.status.phase != 'Approved')
-    - name: checkCatalog
+    - name: checkPolicy
       expression: "(request.operation == 'CREATE' && !variables.isStatus) || variables.isTransitionToApproved"
     - name: matchingRoles
       expression: "params.spec.roles.filter(r, r.name == object.spec.role)"
@@ -40,21 +40,21 @@ spec:
     - name: hardcodedForbidden
       expression: "['jita', 'kyverno', 'kube-system']"
   validations:
-    - expression: "!variables.checkCatalog || variables.matchingRoles.size() == 1"
-      message: "spec.role must be defined in the default Catalog"
+    - expression: "!variables.checkPolicy || variables.matchingRoles.size() == 1"
+      message: "spec.role must be defined in the default AccessPolicy"
     - expression: >-
-        !variables.checkCatalog ||
+        !variables.checkPolicy ||
         variables.matchingRoles.size() != 1 ||
         !has(object.spec.duration) ||
         duration(object.spec.duration) <= duration(variables.matchingRoles[0].maxDuration)
-      message: "spec.duration exceeds the role's maxDuration in the default Catalog"
+      message: "spec.duration exceeds the role's maxDuration in the default AccessPolicy"
     - expression: >-
-        !variables.checkCatalog ||
+        !variables.checkPolicy ||
         variables.matchingRoles.size() != 1 ||
         (variables.matchingRoles[0].scope == 'Namespace' ? variables.reqNamespace != '' : variables.reqNamespace == '')
       message: "namespace-scoped roles require spec.namespace and cluster-scoped roles forbid it"
     - expression: >-
-        !variables.checkCatalog ||
+        !variables.checkPolicy ||
         variables.reqNamespace == '' ||
         (
           !(variables.reqNamespace in variables.hardcodedForbidden) &&

@@ -10,7 +10,7 @@ import (
 // +kubebuilder:validation:XValidation:rule="self.role == oldSelf.role && self.reason == oldSelf.reason && has(self.__namespace__) == has(oldSelf.__namespace__) && (!has(self.__namespace__) || self.__namespace__ == oldSelf.__namespace__) && has(self.duration) == has(oldSelf.duration) && (!has(self.duration) || self.duration == oldSelf.duration)",message="role, namespace, duration, and reason are immutable"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.released) || !oldSelf.released || (has(self.released) && self.released)",message="released can't be set back to false"
 type AccessRequestSpec struct {
-	// Role is the name of a role in the Catalog.
+	// Role is the name of a role in the AccessPolicy.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=40
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
@@ -96,7 +96,7 @@ type AccessRequestStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// AccessRequest asks for a Catalog role for a limited time.
+// AccessRequest asks for a role from the AccessPolicy for a limited time.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status

@@ -1,4 +1,4 @@
-// Package policy defines shared conventions and Catalog validation rules.
+// Package policy defines shared conventions and AccessPolicy validation rules.
 package policy
 
 import (
@@ -29,34 +29,34 @@ const (
 	DefaultPendingTimeout = time.Hour
 )
 
-// AlwaysForbiddenNamespaces are refused regardless of Catalog configuration.
+// AlwaysForbiddenNamespaces are refused regardless of AccessPolicy configuration.
 var AlwaysForbiddenNamespaces = []string{"jita", "kyverno", "kube-system"}
 
 func SubjectUsername(namespace, name string) string {
 	return fmt.Sprintf("system:serviceaccount:%s:%s", namespace, name)
 }
 
-func IsForbiddenNamespace(ns string, catalogForbidden []string) bool {
-	return slices.Contains(AlwaysForbiddenNamespaces, ns) || slices.Contains(catalogForbidden, ns)
+func IsForbiddenNamespace(ns string, policyForbidden []string) bool {
+	return slices.Contains(AlwaysForbiddenNamespaces, ns) || slices.Contains(policyForbidden, ns)
 }
 
 type ValidatedRequest struct {
-	Role     v1alpha1.CatalogRole
-	Subject  v1alpha1.CatalogSubject
+	Role     v1alpha1.PolicyRole
+	Subject  v1alpha1.PolicySubject
 	Duration time.Duration
 }
 
-func ValidateRequest(spec v1alpha1.AccessRequestSpec, catalog *v1alpha1.Catalog) (*ValidatedRequest, error) {
-	if catalog == nil {
-		return nil, errors.New("catalog is nil")
+func ValidateRequest(spec v1alpha1.AccessRequestSpec, ap *v1alpha1.AccessPolicy) (*ValidatedRequest, error) {
+	if ap == nil {
+		return nil, errors.New("access policy is nil")
 	}
-	if catalog.Spec.Subject.Name == "" || catalog.Spec.Subject.Namespace == "" {
-		return nil, errors.New("catalog spec.subject must specify both name and namespace")
+	if ap.Spec.Subject.Name == "" || ap.Spec.Subject.Namespace == "" {
+		return nil, errors.New("access policy spec.subject must specify both name and namespace")
 	}
 
-	var role v1alpha1.CatalogRole
+	var role v1alpha1.PolicyRole
 	found := false
-	for _, r := range catalog.Spec.Roles {
+	for _, r := range ap.Spec.Roles {
 		if r.Name == spec.Role {
 			role = r
 			found = true
@@ -64,10 +64,10 @@ func ValidateRequest(spec v1alpha1.AccessRequestSpec, catalog *v1alpha1.Catalog)
 		}
 	}
 	if !found {
-		return nil, fmt.Errorf("role %q is not in the Catalog", spec.Role)
+		return nil, fmt.Errorf("role %q is not in the AccessPolicy", spec.Role)
 	}
 	if role.ClusterRole == "" {
-		return nil, fmt.Errorf("role %q has an empty clusterRole in the Catalog", role.Name)
+		return nil, fmt.Errorf("role %q has an empty clusterRole in the AccessPolicy", role.Name)
 	}
 
 	switch role.Scope {
@@ -75,7 +75,7 @@ func ValidateRequest(spec v1alpha1.AccessRequestSpec, catalog *v1alpha1.Catalog)
 		if spec.Namespace == "" {
 			return nil, fmt.Errorf("role %q is namespace-scoped and requires spec.namespace", role.Name)
 		}
-		if IsForbiddenNamespace(spec.Namespace, catalog.Spec.ForbiddenNamespaces) {
+		if IsForbiddenNamespace(spec.Namespace, ap.Spec.ForbiddenNamespaces) {
 			return nil, fmt.Errorf("namespace %q is forbidden", spec.Namespace)
 		}
 	case v1alpha1.ScopeCluster:
@@ -106,7 +106,7 @@ func ValidateRequest(spec v1alpha1.AccessRequestSpec, catalog *v1alpha1.Catalog)
 
 	return &ValidatedRequest{
 		Role:     role,
-		Subject:  catalog.Spec.Subject,
+		Subject:  ap.Spec.Subject,
 		Duration: effective,
 	}, nil
 }

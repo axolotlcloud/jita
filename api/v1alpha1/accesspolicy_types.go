@@ -4,8 +4,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// CatalogName is the name of the only Catalog jita reads.
-const CatalogName = "default"
+// DefaultAccessPolicyName is the name of the singleton AccessPolicy jita reads.
+const DefaultAccessPolicyName = "default"
 
 // Scope says whether a role is granted with a RoleBinding in one namespace or
 // with a ClusterRoleBinding.
@@ -17,11 +17,11 @@ const (
 	ScopeCluster   Scope = "Cluster"
 )
 
-// CatalogRole is a role requesters can ask for.
+// PolicyRole is a role requesters can ask for.
 //
 // +kubebuilder:validation:XValidation:rule="duration(self.defaultDuration) > duration('0s') && duration(self.defaultDuration) <= duration(self.maxDuration)",message="defaultDuration must be positive and at most maxDuration"
 // +kubebuilder:validation:XValidation:rule="duration(self.maxDuration) <= duration('24h')",message="maxDuration must be at most 24h"
-type CatalogRole struct {
+type PolicyRole struct {
 	// Name is what requesters ask for, for example pod-exec.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=40
@@ -33,8 +33,7 @@ type CatalogRole struct {
 	// +kubebuilder:validation:MaxLength=253
 	ClusterRole string `json:"clusterRole"`
 
-	// Scope is Namespace for a RoleBinding or Cluster for a
-	// ClusterRoleBinding.
+	// Scope is Namespace for a RoleBinding or Cluster for a ClusterRoleBinding.
 	Scope Scope `json:"scope"`
 
 	// DefaultDuration applies when a request has no duration.
@@ -44,9 +43,9 @@ type CatalogRole struct {
 	MaxDuration metav1.Duration `json:"maxDuration"`
 }
 
-// CatalogSubject identifies the ServiceAccount that requests and receives
+// PolicySubject identifies the ServiceAccount that requests and receives
 // granted bindings.
-type CatalogSubject struct {
+type PolicySubject struct {
 	// Name is the ServiceAccount name.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
@@ -60,16 +59,16 @@ type CatalogSubject struct {
 	Namespace string `json:"namespace"`
 }
 
-// CatalogSpec defines the requester subject and grantable roles.
-type CatalogSpec struct {
+// AccessPolicySpec defines the requester subject, grantable roles, and forbidden namespaces.
+type AccessPolicySpec struct {
 	// Subject is the ServiceAccount that requests and receives granted bindings.
-	Subject CatalogSubject `json:"subject"`
+	Subject PolicySubject `json:"subject"`
 
 	// Roles are the roles requesters can ask for.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=32
-	Roles []CatalogRole `json:"roles"`
+	Roles []PolicyRole `json:"roles"`
 
 	// ForbiddenNamespaces are namespaces in which no role is granted.
 	// +optional
@@ -78,26 +77,27 @@ type CatalogSpec struct {
 	ForbiddenNamespaces []string `json:"forbiddenNamespaces,omitempty"`
 }
 
-// Catalog is the cluster-wide list of grantable roles. jita reads only the
-// Catalog named default.
+// AccessPolicy defines the cluster-wide requester subject, grantable roles,
+// duration bounds, and forbidden namespaces. jita reads only the AccessPolicy
+// named default.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Cluster
-// +kubebuilder:validation:XValidation:rule="self.metadata.name == 'default'",message="the Catalog must be named default"
-type Catalog struct {
+// +kubebuilder:validation:XValidation:rule="self.metadata.name == 'default'",message="the AccessPolicy must be named default"
+type AccessPolicy struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec CatalogSpec `json:"spec"`
+	Spec AccessPolicySpec `json:"spec"`
 }
 
 // +kubebuilder:object:root=true
-type CatalogList struct {
+type AccessPolicyList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []Catalog `json:"items"`
+	Items           []AccessPolicy `json:"items"`
 }
 
 func init() {
-	SchemeBuilder.Register(&Catalog{}, &CatalogList{})
+	SchemeBuilder.Register(&AccessPolicy{}, &AccessPolicyList{})
 }

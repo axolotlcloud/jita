@@ -11,16 +11,16 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
 
-func testCatalog() *v1alpha1.Catalog {
-	return &v1alpha1.Catalog{
-		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.CatalogName},
-		Spec: v1alpha1.CatalogSpec{
-			Subject: v1alpha1.CatalogSubject{
+func testAccessPolicy() *v1alpha1.AccessPolicy {
+	return &v1alpha1.AccessPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessPolicyName},
+		Spec: v1alpha1.AccessPolicySpec{
+			Subject: v1alpha1.PolicySubject{
 				Name:      "jita-requester",
 				Namespace: "jita",
 			},
 			ForbiddenNamespaces: []string{"jita", "kyverno", "kube-system", "extra-forbidden"},
-			Roles: []v1alpha1.CatalogRole{
+			Roles: []v1alpha1.PolicyRole{
 				{
 					Name:            "secrets-reader",
 					ClusterRole:     "jita-secrets-reader",
@@ -45,16 +45,16 @@ func durPtr(d time.Duration) *metav1.Duration {
 }
 
 func TestValidateRequest(t *testing.T) {
-	cat := testCatalog()
-	catWithoutHardcoded := testCatalog()
-	catWithoutHardcoded.Spec.ForbiddenNamespaces = nil
-	catMissingSubject := testCatalog()
-	catMissingSubject.Spec.Subject = v1alpha1.CatalogSubject{}
+	ap := testAccessPolicy()
+	apWithoutHardcoded := testAccessPolicy()
+	apWithoutHardcoded.Spec.ForbiddenNamespaces = nil
+	apMissingSubject := testAccessPolicy()
+	apMissingSubject.Spec.Subject = v1alpha1.PolicySubject{}
 
 	tests := []struct {
 		name        string
 		spec        v1alpha1.AccessRequestSpec
-		catalog     *v1alpha1.Catalog
+		policy      *v1alpha1.AccessPolicy
 		wantErr     bool
 		wantDur     time.Duration
 		wantCluster string
@@ -67,7 +67,7 @@ func TestValidateRequest(t *testing.T) {
 				Duration:  durPtr(45 * time.Minute),
 				Reason:    "debug",
 			},
-			catalog:     cat,
+			policy:      ap,
 			wantDur:     45 * time.Minute,
 			wantCluster: "jita-secrets-reader",
 		},
@@ -78,7 +78,7 @@ func TestValidateRequest(t *testing.T) {
 				Namespace: "app",
 				Reason:    "debug",
 			},
-			catalog:     cat,
+			policy:      ap,
 			wantDur:     30 * time.Minute,
 			wantCluster: "jita-secrets-reader",
 		},
@@ -89,7 +89,7 @@ func TestValidateRequest(t *testing.T) {
 				Duration: durPtr(time.Hour),
 				Reason:   "inspect node",
 			},
-			catalog:     cat,
+			policy:      ap,
 			wantDur:     time.Hour,
 			wantCluster: "cluster-admin",
 		},
@@ -101,7 +101,7 @@ func TestValidateRequest(t *testing.T) {
 				Duration:  durPtr(15 * time.Minute),
 				Reason:    "nope",
 			},
-			catalog: cat,
+			policy:  ap,
 			wantErr: true,
 		},
 		{
@@ -112,7 +112,7 @@ func TestValidateRequest(t *testing.T) {
 				Duration:  durPtr(2*time.Hour + time.Second),
 				Reason:    "too long",
 			},
-			catalog: cat,
+			policy:  ap,
 			wantErr: true,
 		},
 		{
@@ -123,7 +123,7 @@ func TestValidateRequest(t *testing.T) {
 				Duration:  durPtr(0),
 				Reason:    "zero",
 			},
-			catalog: cat,
+			policy:  ap,
 			wantErr: true,
 		},
 		{
@@ -134,7 +134,7 @@ func TestValidateRequest(t *testing.T) {
 				Duration:  durPtr(-5 * time.Minute),
 				Reason:    "neg",
 			},
-			catalog: cat,
+			policy:  ap,
 			wantErr: true,
 		},
 		{
@@ -143,7 +143,7 @@ func TestValidateRequest(t *testing.T) {
 				Role:   "secrets-reader",
 				Reason: "missing ns",
 			},
-			catalog: cat,
+			policy:  ap,
 			wantErr: true,
 		},
 		{
@@ -153,74 +153,74 @@ func TestValidateRequest(t *testing.T) {
 				Namespace: "app",
 				Reason:    "unexpected ns",
 			},
-			catalog: cat,
+			policy:  ap,
 			wantErr: true,
 		},
 		{
-			name: "catalog forbidden namespace rejected",
+			name: "policy forbidden namespace rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Role:      "secrets-reader",
 				Namespace: "extra-forbidden",
 				Reason:    "forbidden",
 			},
-			catalog: cat,
+			policy:  ap,
 			wantErr: true,
 		},
 		{
-			name: "hardcoded forbidden jita rejected even if omitted from catalog",
+			name: "hardcoded forbidden jita rejected even if omitted from policy",
 			spec: v1alpha1.AccessRequestSpec{
 				Role:      "secrets-reader",
 				Namespace: "jita",
 				Reason:    "forbidden",
 			},
-			catalog: catWithoutHardcoded,
+			policy:  apWithoutHardcoded,
 			wantErr: true,
 		},
 		{
-			name: "hardcoded forbidden kyverno rejected even if omitted from catalog",
+			name: "hardcoded forbidden kyverno rejected even if omitted from policy",
 			spec: v1alpha1.AccessRequestSpec{
 				Role:      "secrets-reader",
 				Namespace: "kyverno",
 				Reason:    "forbidden",
 			},
-			catalog: catWithoutHardcoded,
+			policy:  apWithoutHardcoded,
 			wantErr: true,
 		},
 		{
-			name: "hardcoded forbidden kube-system rejected even if omitted from catalog",
+			name: "hardcoded forbidden kube-system rejected even if omitted from policy",
 			spec: v1alpha1.AccessRequestSpec{
 				Role:      "secrets-reader",
 				Namespace: "kube-system",
 				Reason:    "forbidden",
 			},
-			catalog: catWithoutHardcoded,
+			policy:  apWithoutHardcoded,
 			wantErr: true,
 		},
 		{
-			name: "missing catalog subject rejected",
+			name: "missing policy subject rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Role:      "secrets-reader",
 				Namespace: "app",
 				Reason:    "missing subject",
 			},
-			catalog: catMissingSubject,
+			policy:  apMissingSubject,
 			wantErr: true,
 		},
 		{
-			name: "nil catalog rejected",
+			name: "nil access policy rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Role:      "secrets-reader",
 				Namespace: "app",
-				Reason:    "nil cat",
+				Reason:    "nil policy",
 			},
-			catalog: nil,
+			policy:  nil,
 			wantErr: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ValidateRequest(tc.spec, tc.catalog)
+			got, err := ValidateRequest(tc.spec, tc.policy)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil (validated=%+v)", got)
@@ -236,8 +236,8 @@ func TestValidateRequest(t *testing.T) {
 			if got.Role.ClusterRole != tc.wantCluster {
 				t.Errorf("ClusterRole = %q, want %q", got.Role.ClusterRole, tc.wantCluster)
 			}
-			if got.Subject != tc.catalog.Spec.Subject {
-				t.Errorf("Subject = %+v, want %+v", got.Subject, tc.catalog.Spec.Subject)
+			if got.Subject != tc.policy.Spec.Subject {
+				t.Errorf("Subject = %+v, want %+v", got.Subject, tc.policy.Spec.Subject)
 			}
 		})
 	}

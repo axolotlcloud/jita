@@ -1,5 +1,5 @@
 apiVersion: jita.axolotl.cloud/v1alpha1
-kind: Catalog
+kind: AccessPolicy
 metadata:
   name: default
 spec:
