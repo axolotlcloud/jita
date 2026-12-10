@@ -146,10 +146,18 @@ spec:
         !variables.isTransitionToApproved || variables.isWeb ||
         variables.approvedBy == request.userInfo.username
       message: "status.approvedBy must match the approving user on transition to Approved"
+    # ServiceAccounts are approvers only when listed by username. A group
+    # approval records the group in status.approver.group.
     - expression: >-
         !variables.isTransitionToApproved || variables.isWeb || (
           has(params.spec.approvers) &&
-          params.spec.approvers.exists(a, has(a.kubernetes) && a.kubernetes.username == request.userInfo.username)
+          params.spec.approvers.exists(a, has(a.kubernetes) && (
+            (has(a.kubernetes.username) && a.kubernetes.username == request.userInfo.username) ||
+            (has(a.kubernetes.group) &&
+              !request.userInfo.username.startsWith('system:serviceaccount:') &&
+              has(request.userInfo.groups) && a.kubernetes.group in request.userInfo.groups &&
+              variables.approverGroup == a.kubernetes.group)
+          ))
         )
       message: "only approvers in the default AccessCatalog may approve requests"
     - expression: "!variables.isWeb || variables.isStatus"

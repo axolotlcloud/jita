@@ -79,7 +79,7 @@ type AccessRequestStatus struct {
 	// +optional
 	ApprovedBy string `json:"approvedBy,omitempty"`
 
-	// Approver describes a web approver. Name is for display only; email and
+	// Approver describes the approver. Name is for display only; email and
 	// group record how the approver matched the AccessCatalog's approvers.
 	// +optional
 	Approver *ApproverDetails `json:"approver,omitempty"`
@@ -105,7 +105,7 @@ type AccessRequestStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// ApproverDetails describes the identity behind an oidc: approvedBy.
+// ApproverDetails describes the identity behind status.approvedBy.
 type ApproverDetails struct {
 	// Name is the approver's display name.
 	// +optional
@@ -117,7 +117,8 @@ type ApproverDetails struct {
 	// +kubebuilder:validation:MaxLength=320
 	Email string `json:"email,omitempty"`
 
-	// Group is the group the approver matched by, when the approver matched by group.
+	// Group is the OIDC or Kubernetes group the approver matched by, when
+	// the approver matched by group.
 	// +optional
 	// +kubebuilder:validation:MaxLength=256
 	Group string `json:"group,omitempty"`

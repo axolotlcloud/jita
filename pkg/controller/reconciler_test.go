@@ -51,6 +51,8 @@ const testIssuer = "https://login.example.com"
 func testApprovers() []v1alpha1.Approver {
 	return []v1alpha1.Approver{
 		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "alice"}},
+		{Kubernetes: &v1alpha1.KubernetesApprover{Group: "platform-admins"}},
+		{Kubernetes: &v1alpha1.KubernetesApprover{Group: "system:serviceaccounts"}},
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Subject: "sub-erin"}},
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Group: "approvers"}},
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Email: "Grace@Example.com"}},
@@ -768,6 +770,23 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			expectDenied(t, webClient.Patch(ctx, ar, labelPatch), "may only write AccessRequest status")
 		})
 
+		t.Run("CLI group approvers record the group, and ServiceAccounts never match by group", func(t *testing.T) {
+			heidiClient := impersonatedClient(t, cfg, scheme, "heidi", "system:masters", "platform-admins")
+			ar := newRequest(t, v1alpha1.PhasePending)
+			expectDenied(t, heidiClient.Status().Update(ctx, approveAs(ar, "heidi", nil)), "only approvers in the default AccessCatalog")
+			expectDenied(t, heidiClient.Status().Update(ctx, approveAs(ar, "heidi", &v1alpha1.ApproverDetails{Group: "developers"})), "only approvers in the default AccessCatalog")
+
+			saClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita-system:jita-controller", "system:masters", "system:serviceaccounts", "platform-admins")
+			for _, group := range []string{"system:serviceaccounts", "platform-admins"} {
+				err := saClient.Status().Update(ctx, approveAs(ar, "system:serviceaccount:jita-system:jita-controller", &v1alpha1.ApproverDetails{Group: group}))
+				expectDenied(t, err, "only approvers in the default AccessCatalog")
+			}
+
+			if err := heidiClient.Status().Update(ctx, approveAs(ar, "heidi", &v1alpha1.ApproverDetails{Group: "platform-admins"})); err != nil {
+				t.Fatalf("expected a group approver to approve: %v", err)
+			}
+		})
+
 		t.Run("CLI approvers must be listed and can't claim an OIDC identity", func(t *testing.T) {
 			ar := newRequest(t, v1alpha1.PhasePending)
 			expectDenied(t, bobClient.Status().Update(ctx, approveAs(ar, "bob", nil)), "only approvers in the default AccessCatalog")
@@ -1442,6 +1461,19 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				},
 				approvedBy: "oidc:https://evil.example.com#sub-erin",
 				approver:   &v1alpha1.ApproverDetails{Group: "approvers"},
+				reason:     ReasonApproverNotListed,
+			},
+			{
+				name: "approval by a ServiceAccount through a group",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "approved by a workload",
+				},
+				approvedBy: "system:serviceaccount:jita-system:jita-controller",
+				approver:   &v1alpha1.ApproverDetails{Group: "system:serviceaccounts"},
 				reason:     ReasonApproverNotListed,
 			},
 			{

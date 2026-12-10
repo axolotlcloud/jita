@@ -99,7 +99,7 @@ type Approver struct {
 	// +optional
 	OIDC *OIDCApprover `json:"oidc,omitempty"`
 
-	// Kubernetes matches a Kubernetes user that approves with the CLI.
+	// Kubernetes matches a Kubernetes user or group that approves with the CLI.
 	// +optional
 	Kubernetes *KubernetesApprover `json:"kubernetes,omitempty"`
 }
@@ -136,12 +136,22 @@ type OIDCApprover struct {
 	Group string `json:"group,omitempty"`
 }
 
-// KubernetesApprover matches a Kubernetes username.
+// KubernetesApprover matches a Kubernetes user by username or group. Set
+// exactly one. A ServiceAccount is an approver only when listed by username.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.username) != has(self.group)",message="set exactly one of username or group"
 type KubernetesApprover struct {
 	// Username is the approver's Kubernetes username.
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
-	Username string `json:"username"`
+	Username string `json:"username,omitempty"`
+
+	// Group is a Kubernetes group whose members are approvers.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Group string `json:"group,omitempty"`
 }
 
 // AccessCatalogSpec defines who may request access and the grants they may request.

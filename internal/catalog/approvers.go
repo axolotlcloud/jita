@@ -94,7 +94,7 @@ func IsApprover(ac *v1alpha1.AccessCatalog, approvedBy string, details *v1alpha1
 	for _, a := range ac.Spec.Approvers {
 		switch {
 		case a.Kubernetes != nil:
-			if a.Kubernetes.Username == approvedBy {
+			if kubernetesApproverMatches(*a.Kubernetes, approvedBy, details) {
 				return true
 			}
 		case a.OIDC != nil:
@@ -104,6 +104,46 @@ func IsApprover(ac *v1alpha1.AccessCatalog, approvedBy string, details *v1alpha1
 		}
 	}
 	return false
+}
+
+// MatchKubernetesApprover returns the first Kubernetes approver in ac that
+// matches the user. It prefers username entries, and ServiceAccounts match
+// only by username so a broad group can't make workloads approvers.
+func MatchKubernetesApprover(ac *v1alpha1.AccessCatalog, username string, groups []string) (v1alpha1.KubernetesApprover, bool) {
+	if ac == nil || username == "" {
+		return v1alpha1.KubernetesApprover{}, false
+	}
+	var byGroup *v1alpha1.KubernetesApprover
+	for _, a := range ac.Spec.Approvers {
+		k := a.Kubernetes
+		if k == nil {
+			continue
+		}
+		if k.Username != "" && k.Username == username {
+			return *k, true
+		}
+		if byGroup == nil && k.Group != "" && !isServiceAccount(username) && slices.Contains(groups, k.Group) {
+			byGroup = k
+		}
+	}
+	if byGroup != nil {
+		return *byGroup, true
+	}
+	return v1alpha1.KubernetesApprover{}, false
+}
+
+func kubernetesApproverMatches(k v1alpha1.KubernetesApprover, approvedBy string, details *v1alpha1.ApproverDetails) bool {
+	switch {
+	case k.Username != "":
+		return k.Username == approvedBy
+	case k.Group != "":
+		return !isServiceAccount(approvedBy) && details != nil && details.Group == k.Group
+	}
+	return false
+}
+
+func isServiceAccount(username string) bool {
+	return strings.HasPrefix(username, serviceAccountUsernamePrefix)
 }
 
 func oidcApproverMatches(o v1alpha1.OIDCApprover, approvedBy string, details *v1alpha1.ApproverDetails) bool {

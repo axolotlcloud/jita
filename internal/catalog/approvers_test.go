@@ -12,6 +12,9 @@ func approverCatalog() *v1alpha1.AccessCatalog {
 	ac := testAccessCatalog()
 	ac.Spec.Approvers = []v1alpha1.Approver{
 		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "alice"}},
+		{Kubernetes: &v1alpha1.KubernetesApprover{Group: "platform-admins"}},
+		{Kubernetes: &v1alpha1.KubernetesApprover{Group: "system:serviceaccounts"}},
+		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "system:serviceaccount:ops:approver-bot"}},
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Subject: "sub-bob"}},
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Email: "Carol@Example.com"}},
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Group: "approvers"}},
@@ -63,6 +66,11 @@ func TestIsApprover(t *testing.T) {
 		{name: "kubernetes username", approvedBy: "alice", want: true},
 		{name: "unlisted username", approvedBy: "mallory"},
 		{name: "empty", approvedBy: ""},
+		{name: "kubernetes group", approvedBy: "heidi", details: &v1alpha1.ApproverDetails{Group: "platform-admins"}, want: true},
+		{name: "unlisted kubernetes group", approvedBy: "heidi", details: &v1alpha1.ApproverDetails{Group: "developers"}},
+		{name: "service account listed by username", approvedBy: "system:serviceaccount:ops:approver-bot", want: true},
+		{name: "service account through a group", approvedBy: "system:serviceaccount:jita-system:jita-controller", details: &v1alpha1.ApproverDetails{Group: "system:serviceaccounts"}},
+		{name: "service account through a named group", approvedBy: "system:serviceaccount:jita-system:jita-controller", details: &v1alpha1.ApproverDetails{Group: "platform-admins"}},
 		{name: "oidc subject", approvedBy: "oidc:" + testIssuer + "#sub-bob", want: true},
 		{name: "oidc subject with another issuer", approvedBy: "oidc:https://other.example.com#sub-bob"},
 		{name: "oidc subject without prefix", approvedBy: testIssuer + "#sub-bob"},
@@ -89,5 +97,30 @@ func TestApproverGroups(t *testing.T) {
 	got := ApproverGroups(approverCatalog(), testIssuer)
 	if len(got) != 1 || got[0] != "approvers" {
 		t.Fatalf("ApproverGroups = %v", got)
+	}
+}
+
+func TestMatchKubernetesApprover(t *testing.T) {
+	ac := approverCatalog()
+	cases := []struct {
+		name      string
+		username  string
+		groups    []string
+		ok        bool
+		wantGroup string
+	}{
+		{name: "username", username: "alice", groups: []string{"platform-admins"}, ok: true},
+		{name: "group", username: "heidi", groups: []string{"system:authenticated", "platform-admins"}, ok: true, wantGroup: "platform-admins"},
+		{name: "no match", username: "mallory", groups: []string{"system:authenticated"}},
+		{name: "service account by username", username: "system:serviceaccount:ops:approver-bot", ok: true},
+		{name: "service account never by group", username: "system:serviceaccount:jita-system:jita-controller", groups: []string{"system:serviceaccounts", "platform-admins"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			k, ok := MatchKubernetesApprover(ac, tc.username, tc.groups)
+			if ok != tc.ok || k.Group != tc.wantGroup {
+				t.Fatalf("MatchKubernetesApprover = %+v, %v; want group %q, %v", k, ok, tc.wantGroup, tc.ok)
+			}
+		})
 	}
 }

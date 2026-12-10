@@ -150,7 +150,7 @@ spec:
                 type: string
               approver:
                 description: |-
-                  Approver describes a web approver. Name is for display only; email and
+                  Approver describes the approver. Name is for display only; email and
                   group record how the approver matched the AccessCatalog's approvers.
                 properties:
                   email:
@@ -159,7 +159,8 @@ spec:
                     maxLength: 320
                     type: string
                   group:
-                    description: Group is the group the approver matched by, when
+                    description: |-
+                      Group is the OIDC or Kubernetes group the approver matched by, when
                       the approver matched by group.
                     maxLength: 256
                     type: string

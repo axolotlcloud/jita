@@ -54,17 +54,24 @@ spec:
                     one of oidc or kubernetes.
                   properties:
                     kubernetes:
-                      description: Kubernetes matches a Kubernetes user that approves
-                        with the CLI.
+                      description: Kubernetes matches a Kubernetes user or group that
+                        approves with the CLI.
                       properties:
+                        group:
+                          description: Group is a Kubernetes group whose members are
+                            approvers.
+                          maxLength: 512
+                          minLength: 1
+                          type: string
                         username:
                           description: Username is the approver's Kubernetes username.
                           maxLength: 512
                           minLength: 1
                           type: string
-                      required:
-                      - username
                       type: object
+                      x-kubernetes-validations:
+                      - message: set exactly one of username or group
+                        rule: has(self.username) != has(self.group)
                     oidc:
                       description: OIDC matches identities that sign in to the web
                         interface.
