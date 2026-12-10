@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -345,8 +346,12 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 	}
 }
 
+// approverSnippet returns a catalog entry for sess. JSON strings are valid
+// YAML scalars, so json.Marshal quotes both values safely.
 func approverSnippet(sess *session) string {
-	return fmt.Sprintf("approvers:\n  - oidc:\n      issuer: %s\n      subject: %q", sess.Issuer, sess.Subject)
+	issuer, _ := json.Marshal(sess.Issuer)
+	subject, _ := json.Marshal(sess.Subject)
+	return fmt.Sprintf("approvers:\n  - oidc:\n      issuer: %s\n      subject: %s", issuer, subject)
 }
 
 func (s *Server) catalog(ctx context.Context) (*v1alpha1.AccessCatalog, error) {

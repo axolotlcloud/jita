@@ -310,6 +310,9 @@ func TestNonApproverForbidden(t *testing.T) {
 	if !strings.Contains(rr.Body.String(), "oidc:https://idp.example.com#sub-mallory") {
 		t.Error("forbidden page should show the identity to add")
 	}
+	if got := approverSnippet(&session{Issuer: "https://idp.example.com", Subject: "a\"b: c\n#d"}); !strings.Contains(got, `issuer: "https://idp.example.com"`) || !strings.Contains(got, `subject: "a\"b: c\n#d"`) {
+		t.Errorf("approverSnippet doesn't quote its values: %s", got)
+	}
 	if strings.Contains(rr.Body.String(), "debug the failing pod") {
 		t.Error("forbidden page leaks request data")
 	}
