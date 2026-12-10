@@ -22,9 +22,12 @@ type AccessRequestSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Grant string `json:"grant"`
 
-	// Target scopes the grant (for example, a Kubernetes namespace or repository).
+	// Target scopes the grant (for example, a Kubernetes namespace or
+	// repository). It may only contain printable ASCII characters other than
+	// space.
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[!-~]+$`
 	Target string `json:"target,omitempty"`
 
 	// Duration is how long the grant lasts after approval. Defaults to the grant's defaultDuration.
@@ -67,8 +70,9 @@ func (p Phase) IsTerminal() bool {
 // ConditionGranted is the condition type reporting whether the grant is active.
 const ConditionGranted = "Granted"
 
-// AccessRequestStatus is written through the status subresource, by the
-// approver (Approved, Denied, Revoked) and by the controller (everything else).
+// AccessRequestStatus is written through the status subresource. Approvers
+// approve, deny, or revoke, and record who decided; the controller owns
+// everything else.
 type AccessRequestStatus struct {
 	// Phase is the state of the request.
 	// +optional
@@ -88,13 +92,40 @@ type AccessRequestStatus struct {
 	// +optional
 	ApprovedAt *metav1.Time `json:"approvedAt,omitempty"`
 
+	// DecidedBy is the username of whoever denied or revoked the request.
+	// It's empty when the controller ended the request.
+	// +optional
+	DecidedBy string `json:"decidedBy,omitempty"`
+
+	// DecidedAt is when the request was denied or revoked.
+	// +optional
+	DecidedAt *metav1.Time `json:"decidedAt,omitempty"`
+
+	// DecisionReason is the optional reason given for denying or revoking.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	DecisionReason string `json:"decisionReason,omitempty"`
+
+	// Provider is the provider that provisions the grant. Only the controller
+	// sets it, together with GrantRef, and it routes revocation and expiry by
+	// it rather than by the current AccessCatalog.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	Provider string `json:"provider,omitempty"`
+
 	// GrantRef is the provider-assigned reference for the provisioned grant.
-	// The controller persists it before calling the provider.
+	// Only the controller sets it, before calling the provider.
 	// +optional
 	GrantRef string `json:"grantRef,omitempty"`
 
-	// ExpiresAt is when the grant ends. The controller persists it before
-	// provisioning and revokes the grant at this time at the latest.
+	// GrantedAt is when the controller started provisioning the grant. Only
+	// the controller sets it.
+	// +optional
+	GrantedAt *metav1.Time `json:"grantedAt,omitempty"`
+
+	// ExpiresAt is when the grant ends: GrantedAt plus the request's
+	// duration. Only the controller sets it, before provisioning, and it
+	// revokes the grant at this time at the latest.
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 
@@ -138,6 +169,7 @@ type ApproverDetails struct {
 // +kubebuilder:printcolumn:name="Expires",type=date,JSONPath=`.status.expiresAt`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63",message="the name must be at most 63 characters, so it fits in a label"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || !(oldSelf.status.phase in ['Denied', 'Released', 'Revoked', 'Expired']) || (has(self.status) && has(self.status.phase) && self.status.phase == oldSelf.status.phase)",message="a request in a terminal phase can't change phase"
 type AccessRequest struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

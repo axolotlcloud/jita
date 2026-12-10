@@ -1,3 +1,6 @@
+# A sample catalog. Prefer target.allowed lists in your own: a forbidden list
+# lets a grant reach every other namespace, including ones created later.
+# Forbid at least every namespace that holds subjects or credentials.
 apiVersion: jita.axolotl.cloud/v1alpha1
 kind: AccessCatalog
 metadata:
@@ -19,8 +22,8 @@ spec:
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 2h
+      scope: Namespace
       target:
-        mode: Required
         forbidden:
           - jita
           - jita-system
@@ -31,8 +34,8 @@ spec:
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 4h
+      scope: Namespace
       target:
-        mode: Required
         forbidden:
           - jita
           - jita-system
@@ -43,8 +46,8 @@ spec:
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 2h
+      scope: Namespace
       target:
-        mode: Required
         forbidden:
           - jita
           - jita-system
@@ -55,8 +58,8 @@ spec:
       provider: kubernetes
       defaultDuration: 1h
       maxDuration: 4h
+      scope: Namespace
       target:
-        mode: Required
         forbidden:
           - jita
           - jita-system
@@ -68,7 +71,6 @@ spec:
       provider: kubernetes
       defaultDuration: 15m
       maxDuration: 1h
-      target:
-        mode: None
+      scope: Cluster
       config:
         clusterRole: cluster-admin

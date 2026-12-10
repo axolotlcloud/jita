@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -18,6 +19,11 @@ import (
 // ErrPermanent indicates a non-retryable failure in Grant that should
 // immediately transition the AccessRequest to Denied.
 var ErrPermanent = errors.New("permanent grant error")
+
+// ErrGrantChanged is returned by IsActive when the grant exists but no longer
+// matches the GrantContext, for example because the catalog grant now names
+// a different role. The controller then revokes it.
+var ErrGrantChanged = errors.New("grant no longer matches the AccessCatalog")
 
 // GrantContext describes one validated grant to provision.
 type GrantContext struct {
@@ -45,23 +51,31 @@ type Provider interface {
 	// Grant provisions access idempotently. Wrap ErrPermanent to deny instead of retrying.
 	Grant(ctx context.Context, gctx GrantContext) error
 
-	// Revoke removes access idempotently and succeeds when already absent.
+	// Revoke removes access idempotently and succeeds when already absent. It
+	// must act only on grants this provider created for req (check req.UID),
+	// because grantRef comes from status. grantRef may be empty.
 	Revoke(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) error
 
-	// IsActive checks authoritative (uncached) state to report whether the grant still exists.
-	IsActive(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) (bool, error)
+	// IsActive checks authoritative (uncached) state to report whether the
+	// grant gctx.GrantRef still exists and was created by this provider for
+	// gctx.Request. If it exists but doesn't match gctx (for example, a
+	// different role), return an error wrapping ErrGrantChanged.
+	IsActive(ctx context.Context, gctx GrantContext) (bool, error)
 }
 
 // WatchRegistrar is optionally implemented by providers that watch external
 // resources to detect premature deletion or orphaned grants.
 type WatchRegistrar interface {
-	SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(requestName string) reconcile.Request) error
+	SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(request types.NamespacedName) reconcile.Request) error
 }
 
-// OrphanCleaner is optionally implemented by providers that clean up resources
-// after an AccessRequest is deleted or while it is in a non-active phase.
+// OrphanCleaner is optionally implemented by providers that clean up grants
+// left by a deleted AccessRequest, including one whose name a new request
+// reuses.
 type OrphanCleaner interface {
-	CleanupOrphans(ctx context.Context, requestName string) error
+	// CleanupOrphans removes grants for the request namespace and name whose
+	// request UID isn't keep. keep is empty after the request was deleted.
+	CleanupOrphans(ctx context.Context, request types.NamespacedName, keep types.UID) error
 }
 
 // CacheConfigurer is optionally implemented by providers that attach filtered

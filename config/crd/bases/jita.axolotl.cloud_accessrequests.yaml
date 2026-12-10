@@ -114,9 +114,12 @@ spec:
                 - namespace
                 type: object
               target:
-                description: Target scopes the grant (for example, a Kubernetes namespace
-                  or repository).
+                description: |-
+                  Target scopes the grant (for example, a Kubernetes namespace or
+                  repository). It may only contain printable ASCII characters other than
+                  space.
                 maxLength: 63
+                pattern: ^[!-~]+$
                 type: string
             required:
             - grant
@@ -136,8 +139,9 @@ spec:
                 && self.released)'
           status:
             description: |-
-              AccessRequestStatus is written through the status subresource, by the
-              approver (Approved, Denied, Revoked) and by the controller (everything else).
+              AccessRequestStatus is written through the status subresource. Approvers
+              approve, deny, or revoke, and record who decided; the controller owns
+              everything else.
             properties:
               approvedAt:
                 description: ApprovedAt is when the request was approved.
@@ -229,16 +233,37 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              decidedAt:
+                description: DecidedAt is when the request was denied or revoked.
+                format: date-time
+                type: string
+              decidedBy:
+                description: |-
+                  DecidedBy is the username of whoever denied or revoked the request.
+                  It's empty when the controller ended the request.
+                type: string
+              decisionReason:
+                description: DecisionReason is the optional reason given for denying
+                  or revoking.
+                maxLength: 1024
+                type: string
               expiresAt:
                 description: |-
-                  ExpiresAt is when the grant ends. The controller persists it before
-                  provisioning and revokes the grant at this time at the latest.
+                  ExpiresAt is when the grant ends: GrantedAt plus the request's
+                  duration. Only the controller sets it, before provisioning, and it
+                  revokes the grant at this time at the latest.
                 format: date-time
                 type: string
               grantRef:
                 description: |-
                   GrantRef is the provider-assigned reference for the provisioned grant.
-                  The controller persists it before calling the provider.
+                  Only the controller sets it, before calling the provider.
+                type: string
+              grantedAt:
+                description: |-
+                  GrantedAt is when the controller started provisioning the grant. Only
+                  the controller sets it.
+                format: date-time
                 type: string
               phase:
                 description: Phase is the state of the request.
@@ -251,6 +276,13 @@ spec:
                 - Revoked
                 - Expired
                 type: string
+              provider:
+                description: |-
+                  Provider is the provider that provisions the grant. Only the controller
+                  sets it, together with GrantRef, and it routes revocation and expiry by
+                  it rather than by the current AccessCatalog.
+                maxLength: 63
+                type: string
             type: object
         required:
         - spec
@@ -258,6 +290,10 @@ spec:
         x-kubernetes-validations:
         - message: the name must be at most 63 characters, so it fits in a label
           rule: self.metadata.name.size() <= 63
+        - message: a request in a terminal phase can't change phase
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.phase) || !(oldSelf.status.phase
+            in [''Denied'', ''Released'', ''Revoked'', ''Expired'']) || (has(self.status)
+            && has(self.status.phase) && self.status.phase == oldSelf.status.phase)'
     served: true
     storage: true
     subresources:

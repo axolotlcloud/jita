@@ -4,3 +4,5 @@ resources:
   - serviceaccount.yaml
   - controller_rbac.yaml
   - requester_rbac.yaml
+  - approver_rbac.yaml
+  - grant_roles.yaml

@@ -27,23 +27,25 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
-	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
 const (
 	ProviderName = "kubernetes"
 
-	LabelManagedBy = "app.kubernetes.io/managed-by"
-	ManagedByValue = "jita"
-	LabelRole      = "jita.axolotl.cloud/role"
-	LabelRequest   = "jita.axolotl.cloud/request"
+	LabelManagedBy        = "app.kubernetes.io/managed-by"
+	ManagedByValue        = "jita"
+	LabelRole             = "jita.axolotl.cloud/role"
+	LabelRequest          = "jita.axolotl.cloud/request"
+	LabelRequestNamespace = "jita.axolotl.cloud/request-namespace"
+	LabelRequestUID       = "jita.axolotl.cloud/request-uid"
 
 	AnnotationReason = "jita.axolotl.cloud/reason"
 )
 
-// AlwaysForbiddenNamespaces are refused unconditionally regardless of AccessCatalog configuration.
-var AlwaysForbiddenNamespaces = []string{"jita", "jita-system", "kube-system"}
+// AlwaysForbiddenNamespaces are refused regardless of the AccessCatalog and
+// of Provider.ForbiddenNamespaces.
+var AlwaysForbiddenNamespaces = []string{"kube-system"}
 
 type grantConfig struct {
 	ClusterRole string `json:"clusterRole"`
@@ -79,10 +81,21 @@ func BindingName(grant string, uid types.UID) string {
 type Provider struct {
 	Client    client.Client
 	APIReader client.Reader
+
+	// ForbiddenNamespaces are refused in addition to AlwaysForbiddenNamespaces,
+	// regardless of the AccessCatalog: typically the controller's own
+	// namespace and the namespace holding AccessRequests.
+	ForbiddenNamespaces []string
 }
 
-func New() *Provider {
-	return &Provider{}
+// New returns a provider that refuses forbiddenNamespaces and
+// AlwaysForbiddenNamespaces as targets.
+func New(forbiddenNamespaces ...string) *Provider {
+	return &Provider{ForbiddenNamespaces: forbiddenNamespaces}
+}
+
+func (p *Provider) forbidden(namespace string) bool {
+	return slices.Contains(AlwaysForbiddenNamespaces, namespace) || slices.Contains(p.ForbiddenNamespaces, namespace)
 }
 
 func (p *Provider) Name() string {
@@ -100,22 +113,20 @@ func (p *Provider) Validate(_ context.Context, req *v1alpha1.AccessRequest, gran
 	if _, err := parseConfig(grant); err != nil {
 		return err
 	}
-	mode := catalog.EffectiveTargetMode(grant)
-	switch mode {
-	case v1alpha1.TargetModeRequired:
+	switch grant.Scope {
+	case v1alpha1.GrantScopeNamespace:
 		if req.Spec.Target == "" {
 			return fmt.Errorf("grant %q requires a target namespace", grant.Name)
 		}
-	case v1alpha1.TargetModeNone:
+	case v1alpha1.GrantScopeCluster:
 		if req.Spec.Target != "" {
-			return fmt.Errorf("grant %q forbids a target namespace", grant.Name)
+			return fmt.Errorf("grant %q is cluster-scoped and forbids a target namespace", grant.Name)
 		}
-	case v1alpha1.TargetModeOptional:
 	default:
-		return fmt.Errorf("grant %q has unknown target mode %q", grant.Name, mode)
+		return fmt.Errorf("grant %q has unknown scope %q", grant.Name, grant.Scope)
 	}
 
-	if req.Spec.Target != "" && slices.Contains(AlwaysForbiddenNamespaces, req.Spec.Target) {
+	if req.Spec.Target != "" && p.forbidden(req.Spec.Target) {
 		return fmt.Errorf("namespace %q is forbidden", req.Spec.Target)
 	}
 	return nil
@@ -131,64 +142,118 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
 	}
 
-	if gctx.Request.Spec.Target != "" {
-		if slices.Contains(AlwaysForbiddenNamespaces, gctx.Request.Spec.Target) {
-			return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrPermanent, gctx.Request.Spec.Target)
+	target := gctx.Request.Spec.Target
+	switch {
+	case gctx.Grant.Scope == v1alpha1.GrantScopeNamespace && target != "":
+		if p.forbidden(target) {
+			return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrPermanent, target)
 		}
 		return p.ensureRoleBinding(ctx, gctx, cfg.ClusterRole)
+	case gctx.Grant.Scope == v1alpha1.GrantScopeCluster && target == "":
+		return p.ensureClusterRoleBinding(ctx, gctx, cfg.ClusterRole)
+	default:
+		return fmt.Errorf("%w: grant %q has scope %q, which doesn't fit target %q", provider.ErrPermanent, gctx.Grant.Name, gctx.Grant.Scope, target)
 	}
-	return p.ensureClusterRoleBinding(ctx, gctx, cfg.ClusterRole)
 }
 
+// Revoke deletes only bindings this provider created for req: the one named
+// grantRef, if its labels name req's UID, and any other binding labeled with
+// req's UID.
 func (p *Provider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) error {
 	if grantRef != "" {
-		if req.Spec.Target != "" {
-			rb := &rbacv1.RoleBinding{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      grantRef,
-					Namespace: req.Spec.Target,
-				},
-			}
-			if err := client.IgnoreNotFound(p.Client.Delete(ctx, rb)); err != nil {
-				return err
-			}
-		} else {
-			crb := &rbacv1.ClusterRoleBinding{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: grantRef,
-				},
-			}
-			if err := client.IgnoreNotFound(p.Client.Delete(ctx, crb)); err != nil {
+		obj, err := p.getOwnedBinding(ctx, req, grantRef)
+		if err != nil {
+			return err
+		}
+		if obj != nil {
+			if err := p.deleteBinding(ctx, obj); err != nil {
 				return err
 			}
 		}
 	}
-	// Also clean up any stale bindings matching this request name from the filtered cache.
-	return p.cleanupBindings(ctx, p.Client, req.Name)
+	return p.cleanupBindings(ctx, p.Client, requestSelector(req.Namespace, req.Name, req.UID), "")
 }
 
-func (p *Provider) IsActive(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) (bool, error) {
-	if grantRef == "" {
+func (p *Provider) IsActive(ctx context.Context, gctx provider.GrantContext) (bool, error) {
+	if gctx.GrantRef == "" {
 		return false, nil
 	}
+	obj, err := p.getOwnedBinding(ctx, gctx.Request, gctx.GrantRef)
+	if err != nil || obj == nil {
+		return false, err
+	}
+	cfg, err := parseConfig(gctx.Grant)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", provider.ErrGrantChanged, err)
+	}
+	var roleRef rbacv1.RoleRef
+	var subjects []rbacv1.Subject
+	switch b := obj.(type) {
+	case *rbacv1.RoleBinding:
+		roleRef, subjects = b.RoleRef, b.Subjects
+	case *rbacv1.ClusterRoleBinding:
+		roleRef, subjects = b.RoleRef, b.Subjects
+	}
+	if !matchesExistingBinding(gctx, cfg.ClusterRole, obj.GetLabels(), roleRef, subjects) {
+		return false, fmt.Errorf("%w: binding %s binds ClusterRole %s, but the grant now names %s",
+			provider.ErrGrantChanged, gctx.GrantRef, roleRef.Name, cfg.ClusterRole)
+	}
+	return true, nil
+}
+
+// CleanupOrphans deletes bindings labeled for the request namespace and name
+// whose request UID isn't keep, such as bindings of a deleted request.
+func (p *Provider) CleanupOrphans(ctx context.Context, request types.NamespacedName, keep types.UID) error {
+	return p.cleanupBindings(ctx, p.reader(), requestSelector(request.Namespace, request.Name, ""), keep)
+}
+
+// getOwnedBinding reads the binding named grantRef uncached and returns it only
+// if its labels show this provider created it for req.
+func (p *Provider) getOwnedBinding(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) (client.Object, error) {
+	var obj client.Object
+	key := types.NamespacedName{Name: grantRef}
 	if req.Spec.Target != "" {
-		var rb rbacv1.RoleBinding
-		err := p.reader().Get(ctx, types.NamespacedName{Namespace: req.Spec.Target, Name: grantRef}, &rb)
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		return err == nil, err
+		obj = &rbacv1.RoleBinding{}
+		key.Namespace = req.Spec.Target
+	} else {
+		obj = &rbacv1.ClusterRoleBinding{}
 	}
-	var crb rbacv1.ClusterRoleBinding
-	err := p.reader().Get(ctx, types.NamespacedName{Name: grantRef}, &crb)
-	if apierrors.IsNotFound(err) {
-		return false, nil
+	if err := p.reader().Get(ctx, key, obj); err != nil {
+		return nil, client.IgnoreNotFound(err)
 	}
-	return err == nil, err
+	if !ownedBy(obj.GetLabels(), req) {
+		return nil, nil
+	}
+	return obj, nil
 }
 
-func (p *Provider) CleanupOrphans(ctx context.Context, requestName string) error {
-	return p.cleanupBindings(ctx, p.reader(), requestName)
+func ownedBy(lbls map[string]string, req *v1alpha1.AccessRequest) bool {
+	return lbls[LabelManagedBy] == ManagedByValue &&
+		lbls[LabelRequest] == req.Name &&
+		lbls[LabelRequestNamespace] == req.Namespace &&
+		req.UID != "" && lbls[LabelRequestUID] == string(req.UID)
+}
+
+func requestSelector(namespace, name string, uid types.UID) labels.Selector {
+	set := labels.Set{
+		LabelManagedBy:        ManagedByValue,
+		LabelRequest:          name,
+		LabelRequestNamespace: namespace,
+	}
+	if uid != "" {
+		set[LabelRequestUID] = string(uid)
+	}
+	return labels.SelectorFromSet(set)
+}
+
+// deleteBinding deletes obj only if it is still the object that was read.
+func (p *Provider) deleteBinding(ctx context.Context, obj client.Object) error {
+	uid := obj.GetUID()
+	err := p.Client.Delete(ctx, obj, client.Preconditions{UID: &uid})
+	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+		return nil
+	}
+	return err
 }
 
 func (p *Provider) ConfigureCache(opts *cache.Options) {
@@ -202,7 +267,7 @@ func (p *Provider) ConfigureCache(opts *cache.Options) {
 	opts.ByObject[&rbacv1.ClusterRoleBinding{}] = cache.ByObject{Label: managedSelector}
 }
 
-func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(requestName string) reconcile.Request) error {
+func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(request types.NamespacedName) reconcile.Request) error {
 	if p.Client == nil {
 		p.Client = mgr.GetClient()
 	}
@@ -219,7 +284,7 @@ func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func
 		if reqName == "" {
 			return nil
 		}
-		return []reconcile.Request{enqueue(reqName)}
+		return []reconcile.Request{enqueue(types.NamespacedName{Namespace: lbls[LabelRequestNamespace], Name: reqName})}
 	}
 	managed := predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		return obj.GetLabels()[LabelManagedBy] == ManagedByValue
@@ -234,9 +299,11 @@ func bindingMetadata(gctx provider.GrantContext) metav1.ObjectMeta {
 	return metav1.ObjectMeta{
 		Name: gctx.GrantRef,
 		Labels: map[string]string{
-			LabelManagedBy: ManagedByValue,
-			LabelRole:      gctx.Request.Spec.Grant,
-			LabelRequest:   gctx.Request.Name,
+			LabelManagedBy:        ManagedByValue,
+			LabelRole:             gctx.Request.Spec.Grant,
+			LabelRequest:          gctx.Request.Name,
+			LabelRequestNamespace: gctx.Request.Namespace,
+			LabelRequestUID:       string(gctx.Request.UID),
 		},
 		Annotations: map[string]string{
 			AnnotationReason: gctx.Request.Spec.Reason,
@@ -269,7 +336,7 @@ func matchesExistingBinding(
 	roleRef rbacv1.RoleRef,
 	subjects []rbacv1.Subject,
 ) bool {
-	if lbls[LabelManagedBy] != ManagedByValue || lbls[LabelRequest] != gctx.Request.Name {
+	if !ownedBy(lbls, gctx.Request) {
 		return false
 	}
 	if roleRef != bindingRoleRef(clusterRole) {
@@ -308,6 +375,9 @@ func (p *Provider) ensureRoleBinding(ctx context.Context, gctx provider.GrantCon
 		if apierrors.IsNotFound(err) {
 			return fmt.Errorf("%w: namespace %q does not exist", provider.ErrPermanent, ns)
 		}
+		if apierrors.IsForbidden(err) {
+			return forbiddenBind(clusterRole, err)
+		}
 		if apierrors.IsAlreadyExists(err) {
 			if getErr := p.reader().Get(ctx, key, &existing); getErr != nil {
 				return getErr
@@ -343,6 +413,9 @@ func (p *Provider) ensureClusterRoleBinding(ctx context.Context, gctx provider.G
 		Subjects:   bindingSubjects(gctx.Requester),
 	}
 	if err := p.Client.Create(ctx, crb); err != nil {
+		if apierrors.IsForbidden(err) {
+			return forbiddenBind(clusterRole, err)
+		}
 		if apierrors.IsAlreadyExists(err) {
 			if getErr := p.reader().Get(ctx, key, &existing); getErr != nil {
 				return getErr
@@ -357,28 +430,34 @@ func (p *Provider) ensureClusterRoleBinding(ctx context.Context, gctx provider.G
 	return nil
 }
 
-func (p *Provider) cleanupBindings(ctx context.Context, listReader client.Reader, requestName string) error {
-	selector := labels.SelectorFromSet(labels.Set{
-		LabelManagedBy: ManagedByValue,
-		LabelRequest:   requestName,
-	})
+// forbiddenBind reports a bind the controller's RBAC doesn't allow. Retrying
+// won't help, so the request is denied.
+func forbiddenBind(clusterRole string, err error) error {
+	return fmt.Errorf("%w: the controller may not bind ClusterRole %q; add it to the bind resourceNames of the jita-controller ClusterRole: %w",
+		provider.ErrPermanent, clusterRole, err)
+}
 
+func (p *Provider) cleanupBindings(ctx context.Context, listReader client.Reader, selector labels.Selector, keep types.UID) error {
 	var rbList rbacv1.RoleBindingList
 	if err := listReader.List(ctx, &rbList, &client.ListOptions{LabelSelector: selector}); err != nil {
 		return err
 	}
-	for i := range rbList.Items {
-		if err := client.IgnoreNotFound(p.Client.Delete(ctx, &rbList.Items[i])); err != nil {
-			return err
-		}
-	}
-
 	var crbList rbacv1.ClusterRoleBindingList
 	if err := listReader.List(ctx, &crbList, &client.ListOptions{LabelSelector: selector}); err != nil {
 		return err
 	}
+	objs := make([]client.Object, 0, len(rbList.Items)+len(crbList.Items))
+	for i := range rbList.Items {
+		objs = append(objs, &rbList.Items[i])
+	}
 	for i := range crbList.Items {
-		if err := client.IgnoreNotFound(p.Client.Delete(ctx, &crbList.Items[i])); err != nil {
+		objs = append(objs, &crbList.Items[i])
+	}
+	for _, obj := range objs {
+		if keep != "" && obj.GetLabels()[LabelRequestUID] == string(keep) {
+			continue
+		}
+		if err := p.deleteBinding(ctx, obj); err != nil {
 			return err
 		}
 	}

@@ -61,15 +61,6 @@ func FindGrant(ac *v1alpha1.AccessCatalog, name string) (v1alpha1.CatalogGrant, 
 	return v1alpha1.CatalogGrant{}, false
 }
 
-// EffectiveTargetMode returns grant.Target.Mode, defaulting to TargetModeNone
-// when grant.Target is omitted.
-func EffectiveTargetMode(grant v1alpha1.CatalogGrant) v1alpha1.TargetMode {
-	if grant.Target == nil {
-		return v1alpha1.TargetModeNone
-	}
-	return grant.Target.Mode
-}
-
 type ValidatedRequest struct {
 	Grant     v1alpha1.CatalogGrant
 	Requester v1alpha1.ServiceAccountReference
@@ -95,19 +86,17 @@ func ValidateRequest(spec v1alpha1.AccessRequestSpec, ac *v1alpha1.AccessCatalog
 		return nil, fmt.Errorf("grant %q has an empty provider in the AccessCatalog", grant.Name)
 	}
 
-	mode := EffectiveTargetMode(grant)
-	switch mode {
-	case v1alpha1.TargetModeRequired:
+	switch grant.Scope {
+	case v1alpha1.GrantScopeNamespace:
 		if spec.Target == "" {
-			return nil, fmt.Errorf("grant %q requires spec.target", grant.Name)
+			return nil, fmt.Errorf("grant %q has scope Namespace and requires spec.target", grant.Name)
 		}
-	case v1alpha1.TargetModeNone:
+	case v1alpha1.GrantScopeCluster:
 		if spec.Target != "" {
-			return nil, fmt.Errorf("grant %q forbids spec.target", grant.Name)
+			return nil, fmt.Errorf("grant %q has scope Cluster and forbids spec.target", grant.Name)
 		}
-	case v1alpha1.TargetModeOptional:
 	default:
-		return nil, fmt.Errorf("grant %q has unknown target mode %q", grant.Name, mode)
+		return nil, fmt.Errorf("grant %q has unknown scope %q", grant.Name, grant.Scope)
 	}
 
 	if spec.Target != "" && grant.Target != nil {

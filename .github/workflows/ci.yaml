@@ -28,6 +28,15 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Check generated code
+        run: |
+          go tool controller-gen object paths=./api/...
+          go tool controller-gen crd paths=./api/... output:crd:dir=config/crd/bases
+          git diff --exit-code
+
+      - name: Build manifests
+        run: kubectl kustomize config > /dev/null
+
       - name: Test
         run: |
           KUBEBUILDER_ASSETS="$(go tool setup-envtest use -p path 1.37.x)"

@@ -11,11 +11,11 @@ jita uses a multi-provider external-reconciler architecture: multiple in-tree or
 
 ## How it works
 
-1. A cluster administrator lists the subjects (`ServiceAccount`s) and grantable capabilities in a cluster-scoped `AccessCatalog` named `default`. Each grant specifies a `provider`, duration limits, an optional `target` rule (`Required`, `Optional`, or `None`, with `allowed` and `forbidden` sets), and an opaque `config` object owned by the provider.
+1. A cluster administrator lists the subjects (`ServiceAccount`s) and grantable capabilities in a cluster-scoped `AccessCatalog` named `default`. Each grant specifies a `provider`, duration limits, a `scope` (`Namespace` or `Cluster`), for `Namespace` grants optional `target` rules (`allowed` and `forbidden` sets), and an opaque `config` object owned by the provider.
 2. A subject creates an `AccessRequest` in the `jita` namespace (`jita request` or `jita run`), naming itself in `spec.requester`.
 3. The provider-agnostic `ValidatingAdmissionPolicy` validates the request against the `default` `AccessCatalog`: `spec.requester` must be the identity creating the request and one of the catalog's subjects, and the grant, target, and duration must fit the catalog.
-4. An approver reviews the pending request and approves or denies it through the `status` subresource (`jita approve` or `jita deny`).
-5. On approval, the controller responsible for `grant.provider` (running in `jita-system`) re-validates the request against the uncached `default` `AccessCatalog` (including that the requester is still a subject) and its provider rules, writes `status.grantRef` and `status.expiresAt` with optimistic concurrency, and calls `Provider.Grant`. The grant is bound to `spec.requester` only, never to the other subjects.
+4. An approver reviews the pending request and approves or denies it through the `status` subresource (`jita approve` or `jita deny`). Approving records `status.approvedBy`; denying or revoking records `status.decidedBy`. Both must name the approver.
+5. On approval, the controller responsible for `grant.provider` (running in `jita-system`) re-validates the request against the uncached `default` `AccessCatalog` (including that the requester is still a subject) and its provider rules, writes `status.provider`, `status.grantRef`, `status.grantedAt`, and `status.expiresAt` (`grantedAt` plus the validated duration) with optimistic concurrency, and calls `Provider.Grant`. From then on, release, revocation, and expiry go to the provider recorded in `status.provider`, even if the catalog later names another one. The grant is bound to `spec.requester` only, never to the other subjects.
 6. Access ends when the requester sets `spec.released: true` (`jita release`), when an approver revokes it (`jita revoke`), when the requester is removed from the catalog's subjects, or when `status.expiresAt` is reached. Expiration is enforced solely by the provider controller at `status.expiresAt` across all providers.
 
 ## AccessCatalog
@@ -38,25 +38,30 @@ spec:
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 2h
+      scope: Namespace
       target:
-        mode: Required
-        forbidden:
-          - jita
-          - jita-system
-          - kube-system
+        allowed:
+          - app
+          - staging
       config:
         clusterRole: jita-pod-exec
     - name: cluster-admin
       provider: kubernetes
       defaultDuration: 15m
       maxDuration: 1h
-      target:
-        mode: None
+      scope: Cluster
       config:
         clusterRole: cluster-admin
 ```
 
-For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded with unknown fields rejected). A non-empty `spec.target` creates a `RoleBinding` in that namespace; an empty `spec.target` creates a `ClusterRoleBinding`. Either binding has a single subject: the request's `spec.requester`.
+Every grant states its `scope` explicitly:
+
+- `Namespace`: each request must name a `spec.target`, which must be in `target.allowed` (when it's non-empty) and not in `target.forbidden`. For the `kubernetes` provider, the target is the namespace to bind in. Other providers define their own targets, such as a repository.
+- `Cluster`: requests must not name a target, and the grant applies cluster-wide. A `Cluster` grant can't have `target` rules, so leaving out a target can never widen a namespaced grant.
+
+Prefer `allowed` lists over `forbidden` lists: a `forbidden` list lets a grant reach every namespace not on it, including ones created later. If you use `forbidden`, include every namespace that holds subjects (like `agents` above) or credentials (for example `flux-system` or the sealed-secrets controller's namespace). The `kubernetes` provider also always refuses `kube-system`, the namespace holding `AccessRequest`s (`--namespace`), and its own namespace (`--controller-namespace`), whatever the catalog says.
+
+For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded with unknown fields rejected). A `Namespace` grant creates a `RoleBinding` in the target namespace; a `Cluster` grant creates a `ClusterRoleBinding`. Either binding has a single subject: the request's `spec.requester`. Each binding is labeled with the request's namespace, name, and UID (`jita.axolotl.cloud/request-namespace`, `jita.axolotl.cloud/request`, and `jita.axolotl.cloud/request-uid`), and the provider only ever revokes, or reports as active, a binding whose labels match the request exactly. It deletes with a UID precondition, so it never touches a binding it didn't create for that request, including one belonging to another jita install.
 
 The catalog only describes what may be requested. Listing a subject doesn't give it any access: each grant still needs an approved `AccessRequest` from that subject, and is bound to that subject alone.
 
@@ -72,6 +77,21 @@ When a subject is removed from `spec.subjects`:
 - The removed `ServiceAccount` can still release its own requests, and still can't write status.
 
 Remove the subject from the requester `RoleBinding` too, so it can no longer create or patch `AccessRequest`s at all.
+
+### Changing the catalog under active grants
+
+The controllers re-check every `Granted` request against the current catalog whenever the catalog changes, as well as at approval. A grant is revoked right away, moving to `Revoked` with the condition reason `CatalogChanged`, when any of these is no longer true:
+
+- The grant is still in the catalog, with the same `provider`.
+- The request's target still passes the grant's target rules (`allowed`, `forbidden`, and the provider's own checks).
+- The request's duration is still within the grant's `maxDuration`.
+- The provider's grant still matches the catalog. For the `kubernetes` provider, the binding still names the grant's `config.clusterRole`.
+
+A grant whose `expiresAt` is more than the grant's current `maxDuration` after `grantedAt` is revoked with the reason `MaxDurationExceeded`. Changes that only widen a grant, such as raising `maxDuration` or allowing more targets, leave active grants alone.
+
+### Deleting the catalog
+
+The controllers enforce release, revocation, and expiry before they read the catalog, so a missing or unreadable catalog never keeps a grant alive. If the `default` `AccessCatalog` is deleted, they fail closed: every `Granted` request is revoked and moves to `Revoked`, and every `Approved` one moves to `Denied`, both with the condition reason `CatalogMissing`. While the catalog is missing, the admission policy rejects every `AccessRequest` write, including the controllers' status updates, so the phase changes land once the catalog is back; the controllers delete the grants right away regardless.
 
 ## AccessRequest
 
@@ -106,15 +126,17 @@ jita release <request-name>
 jita ls
 ```
 
-Approver commands (require permission to update `accessrequests/status`):
+Approver commands (require permission to update `accessrequests/status`, for example through the shipped `jita-approver` `Role`):
 
 ```sh
-jita approve <request-name>
-jita deny <request-name>
-jita revoke <request-name>
+jita approve <request-name> [--yes]
+jita deny <request-name> [--reason "<reason>"]
+jita revoke <request-name> [--reason "<reason>"]
 ```
 
-`jita request` and `jita run` must run as a `ServiceAccount` listed in the catalog's subjects; they set `spec.requester` to that identity. `jita run` requests a grant, waits for approval, runs the command, always releases the grant afterward, and exits with the command's exit code.
+`jita approve` shows the request's requester, grant, target, duration, reason, and age, and asks for confirmation before approving; `--yes` skips the question for scripts. The request name is chosen by the requester, so check the grant, not the name. The CLI escapes any non-printable characters in values it prints, and `spec.target` and the catalog's `allowed` and `forbidden` entries only accept printable ASCII characters other than space.
+
+`jita request` and `jita run` must run as a `ServiceAccount` listed in the catalog's subjects; they set `spec.requester` to that identity. `jita run` requests a grant, waits for approval, runs the command, always releases the grant afterward, and exits with the command's exit code (128 plus the signal number if a signal killed it). On SIGINT, SIGTERM, SIGHUP, or SIGQUIT it sends the command SIGTERM, kills it if it hasn't exited after 10 seconds, and then releases the grant.
 
 ## Deployment
 
@@ -125,11 +147,12 @@ jita separates the control plane from request objects across two namespaces:
 
 `config/` is a Kustomize base containing:
 
+- `namespaces/`: the `jita` and `jita-system` `Namespace`s
 - `crd/`: `AccessRequest` and `AccessCatalog` CRDs (`jita.axolotl.cloud/v1alpha1`)
 - `accesscatalog/`: a default `AccessCatalog` with built-in `kubernetes` grants
 - `policy/`: the provider-agnostic `jita-accessrequest` `ValidatingAdmissionPolicy` and binding
-- `rbac/`: controller (`jita-system` + `jita` + cluster `bind`) and requester (`jita`) RBAC
-- `controller/`: hardened `jita-controller` Deployment in `jita-system` (`--provider=kubernetes`, `--namespace=jita`, `--leader-elect=true`, `--leader-election-namespace=jita-system`)
+- `rbac/`: controller (`jita-system` + `jita` + cluster `bind`), requester (`jita`), and approver (`jita-approver` `Role` in `jita`, for you to bind) RBAC, plus the `jita-secrets-reader`, `jita-pod-operator`, and `jita-pod-exec` `ClusterRole`s the sample catalog grants
+- `controller/`: hardened `jita-controller` Deployment in `jita-system` (`--provider=kubernetes`, `--namespace=jita`, `--controller-namespace` set to the pod's namespace, `--leader-elect=true`, `--leader-election-namespace=jita-system`)
 
 In your cluster overlay, configure each requester `ServiceAccount` in two places:
 
@@ -142,10 +165,10 @@ The base manifests default to a single subject, `ServiceAccount` `jita-requester
 
 External providers run as separate Deployments in `jita-system` alongside `jita-controller` and reuse `pkg/provider` and `pkg/controller`:
 
-1. Implement `provider.Provider` (`Name`, `Validate`, `NewGrantRef`, `Grant`, `Revoke`, `IsActive`). `Grant` receives a `provider.GrantContext` whose `Requester` is the only identity the grant may be bound to. Optionally implement `provider.WatchRegistrar`, `provider.OrphanCleaner`, or `provider.CacheConfigurer` if your provider watches Kubernetes resources.
+1. Implement `provider.Provider` (`Name`, `Validate`, `NewGrantRef`, `Grant`, `Revoke`, `IsActive`). `Grant` receives a `provider.GrantContext` whose `Requester` is the only identity the grant may be bound to. `Revoke` and `IsActive` must act only on grants your provider created for that request (match the request's UID, not just `grantRef`), and `IsActive` returns an error wrapping `provider.ErrGrantChanged` when the grant no longer matches the catalog. Optionally implement `provider.WatchRegistrar`, `provider.OrphanCleaner`, or `provider.CacheConfigurer` if your provider watches Kubernetes resources.
 2. Wire your provider into `controller.AccessRequestReconciler` with `controller.CacheOptions(namespace, myProvider)`, `LeaderElectionNamespace: "jita-system"`, and a distinct `LeaderElectionID` (for example, `jita-controller-<provider>`) in your own `main.go`.
-3. Grant your provider's `ServiceAccount` (in `jita-system`) `get/list/watch` on `accessrequests` and `update` on `accessrequests/status` in `jita`, `get/list/watch` on `accesscatalogs`, namespaced `coordination.k8s.io/leases` and `events` in `jita-system` for leader election, plus only the external credentials it needs.
-4. Add grants with `provider: <your-provider-name>` to the `default` `AccessCatalog`. Each controller ignores `AccessRequest`s whose grant belongs to another provider.
+3. Grant your provider's `ServiceAccount` (in `jita-system`) `get/list/watch` on `accessrequests` and `update` on `accessrequests/status` in `jita`, `get/list/watch` on `accesscatalogs`, namespaced `coordination.k8s.io/leases` and `events` in `jita-system` for leader election, plus only the external credentials it needs. Add its username to the `controllerUsernames` variable of the `jita-accessrequest` `ValidatingAdmissionPolicy`, so it can write the controller-owned status fields.
+4. Add grants with `provider: <your-provider-name>` to the `default` `AccessCatalog`. Each controller ignores `AccessRequest`s whose grant belongs to another provider: before granting, by the catalog's `provider`; after, by `status.provider`.
 
 ## Security
 
@@ -156,10 +179,31 @@ External providers run as separate Deployments in `jita-system` alongside `jita-
 - Manage leader-election `Lease` objects (`coordination.k8s.io/leases`) and leader-election `events` strictly within `jita-system` (supporting safe rolling updates and HA replicas).
 - Read and watch the `default` `AccessCatalog`, re-reconciling every `AccessRequest` when it changes.
 - With the `kubernetes` provider, create, read, watch, and delete `RoleBinding` and `ClusterRoleBinding` objects, and `bind` only the exact `ClusterRole`s listed by `resourceNames` in its `ClusterRole`.
-- Re-validate every approved request against uncached API server state (the request, the `default` `AccessCatalog`, and provider state), including that `spec.requester` is still a subject. The `kubernetes` provider always refuses `jita`, `jita-system`, and `kube-system` even if omitted from the `AccessCatalog`.
+- Re-validate every approved request against uncached API server state (the request, the `default` `AccessCatalog`, and provider state), including that `spec.requester` is still a subject. The `kubernetes` provider always refuses `kube-system`, the `--namespace` holding `AccessRequest`s, and its own `--controller-namespace` (by default `jita` and `jita-system`), even if the `AccessCatalog` allows them.
 - Bind each grant to the request's `spec.requester` only.
-- Revoke active grants whose requester is no longer a subject.
+- Revoke active grants whose requester is no longer a subject, or that the catalog no longer allows.
 - Revoke grants itself at `status.expiresAt`, so expiration is enforced consistently across all providers.
+
+### What a time limit can't guarantee
+
+jita removes a grant when it ends, but a grant is only as time-limited as its role allows. Anything the role lets the requester do during the grant can outlast it:
+
+- `admin` in a namespace can create RoleBindings and ServiceAccounts there, so it can give itself, or a new identity, lasting access to that namespace.
+- `pod-exec` and `secrets-reader` can read ServiceAccount tokens in the namespace (through a pod's mounted token, or the Secrets themselves) and keep using them after the grant ends. If another subject's ServiceAccount lives in that namespace, its tokens are exposed too.
+- `cluster-admin` can do anything, including deleting the admission policy, editing the catalog, or creating a permanent ClusterRoleBinding.
+
+So treat each grant as access to everything its role can reach, for longer than its duration. Prefer purpose-built ClusterRoles without `rolebindings`, `serviceaccounts/token`, `secrets`, or impersonation, use `allowed` lists, and keep subjects and credentials in namespaces that no grant can target.
+
+### Who can write status
+
+The `status` subresource has two kinds of writers, and the `ValidatingAdmissionPolicy` tells them apart by username:
+
+- **Controllers** are the usernames in the policy's `controllerUsernames` variable (by default `system:serviceaccount:jita-system:jita-controller`). Only they can set `status.provider`, `status.grantRef`, `status.grantedAt`, `status.expiresAt`, and `status.conditions`, and only they can move a request to `Pending`, `Granted`, `Released`, or `Expired`.
+- **Everyone else** with `update` on `accessrequests/status` (approvers) can only approve or deny a `Pending` request, or revoke an `Approved` or `Granted` one, and must leave the controller-owned fields unchanged. Approving sets `status.approvedBy` and `status.approvedAt`; denying or revoking sets `status.decidedBy`, `status.decidedAt`, and optionally `status.decisionReason`. `approvedBy` and `decidedBy` must equal the writer's username.
+
+`Denied`, `Released`, `Revoked`, and `Expired` are terminal: CRD validation rejects any status write that moves a request out of them, whoever writes it. A request can only be approved from `Pending` (or before the controller has set any phase), and the approval must record `status.approvedAt` before the pending deadline (`metadata.creationTimestamp` plus the policy's `pendingTimeout` variable, which must equal the controller's `--pending-timeout`, `1h` by default). The policy has no clock, so it can only check the time the approver records; the controller also refuses to grant an approval it first sees after the deadline, and expires it with the reason `ApprovalTimedOut`.
+
+The controller doesn't rely on the policy alone: it computes `grantRef`, `grantedAt`, and `expiresAt` itself when it grants, ignoring any values it didn't write, and revokes a `Granted` request whose `expiresAt` is more than the grant's `maxDuration` after `grantedAt` (reason `MaxDurationExceeded`).
 
 ### What a subject can do
 

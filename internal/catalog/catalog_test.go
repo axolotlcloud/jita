@@ -23,8 +23,8 @@ func testAccessCatalog() *v1alpha1.AccessCatalog {
 					Provider:        "kubernetes",
 					DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
 					MaxDuration:     metav1.Duration{Duration: 2 * time.Hour},
+					Scope:           v1alpha1.GrantScopeNamespace,
 					Target: &v1alpha1.TargetPolicy{
-						Mode:      v1alpha1.TargetModeRequired,
 						Forbidden: []string{"jita", "kube-system"},
 					},
 				},
@@ -33,8 +33,8 @@ func testAccessCatalog() *v1alpha1.AccessCatalog {
 					Provider:        "custom",
 					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 					MaxDuration:     metav1.Duration{Duration: time.Hour},
+					Scope:           v1alpha1.GrantScopeNamespace,
 					Target: &v1alpha1.TargetPolicy{
-						Mode:      v1alpha1.TargetModeOptional,
 						Allowed:   []string{"staging", "prod"},
 						Forbidden: []string{"prod"},
 					},
@@ -44,6 +44,7 @@ func testAccessCatalog() *v1alpha1.AccessCatalog {
 					Provider:        "kubernetes",
 					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 					MaxDuration:     metav1.Duration{Duration: time.Hour},
+					Scope:           v1alpha1.GrantScopeCluster,
 				},
 			},
 		},
@@ -70,7 +71,7 @@ func TestValidateRequest(t *testing.T) {
 		wantProv string
 	}{
 		{
-			name: "valid required-target grant with explicit duration",
+			name: "valid namespace-scoped grant with explicit duration",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
 				Grant:     "secrets-reader",
@@ -95,7 +96,7 @@ func TestValidateRequest(t *testing.T) {
 			wantProv: "kubernetes",
 		},
 		{
-			name: "omitted target policy defaults to mode None",
+			name: "scope Cluster accepts empty target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
 				Grant:     "cluster-admin",
@@ -107,7 +108,7 @@ func TestValidateRequest(t *testing.T) {
 			wantProv: "kubernetes",
 		},
 		{
-			name: "mode None rejects non-empty target",
+			name: "scope Cluster rejects non-empty target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
 				Grant:     "cluster-admin",
@@ -118,7 +119,7 @@ func TestValidateRequest(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "mode Required rejects empty target",
+			name: "scope Namespace rejects empty target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
 				Grant:     "secrets-reader",
@@ -128,18 +129,17 @@ func TestValidateRequest(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "mode Optional accepts empty target",
+			name: "scope Namespace with an allowed list rejects empty target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
 				Grant:     "scoped-allowlist",
 				Reason:    "no target",
 			},
-			catalog:  ap,
-			wantDur:  15 * time.Minute,
-			wantProv: "custom",
+			catalog: ap,
+			wantErr: true,
 		},
 		{
-			name: "mode Optional accepts allowed target",
+			name: "scope Namespace accepts allowed target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
 				Grant:     "scoped-allowlist",
