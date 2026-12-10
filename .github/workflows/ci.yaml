@@ -63,6 +63,6 @@ jobs:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions: {}
-    uses: axolotlcloud/workflows/.github/workflows/request-release.yaml@a06a47b0ab90200dd8d8cb65de150f1f89fee4d7 # ci/release-please; re-pin after it merges
+    uses: axolotlcloud/workflows/.github/workflows/request-release.yaml@ee2d24ada702e522cad29c2e8d28fd22ed03bea4 # v1.0.0
     secrets:
       RELEASE_TRIGGER_APP_PRIVATE_KEY: ${{ secrets.RELEASE_TRIGGER_APP_PRIVATE_KEY }}
