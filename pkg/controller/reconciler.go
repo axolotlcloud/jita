@@ -27,9 +27,15 @@ import (
 	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
-// ReasonSubjectRemoved is the condition reason for a grant ended because its
-// requester was removed from the AccessCatalog's subjects.
-const ReasonSubjectRemoved = "SubjectRemoved"
+const (
+	// ReasonSubjectRemoved is the condition reason for a grant ended because
+	// its requester was removed from the AccessCatalog's subjects.
+	ReasonSubjectRemoved = "SubjectRemoved"
+
+	// ReasonMaxDurationExceeded is the condition reason for a grant revoked
+	// because it would outlast its grant's maxDuration.
+	ReasonMaxDurationExceeded = "MaxDurationExceeded"
+)
 
 type AccessRequestReconciler struct {
 	client.Client
@@ -206,7 +212,7 @@ func (r *AccessRequestReconciler) reconcileUnknownGrant(ctx context.Context, ar 
 		if err := r.revokeAll(ctx, ar); err != nil {
 			return ctrl.Result{}, err
 		}
-		return r.ensureRevokedCondition(ctx, ar)
+		return r.ensureDecisionCondition(ctx, ar)
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseReleased, v1alpha1.PhaseExpired:
 		if ar.Status.GrantRef != "" {
 			return ctrl.Result{}, r.revokeAll(ctx, ar)
@@ -299,22 +305,11 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", err.Error())
 	}
 
-	// Step 1 of two-step grant: persist grantRef and expiresAt via optimistic
-	// concurrency before provisioning so a crash or concurrent release/revoke
-	// always knows which grant to revoke.
-	if ar.Status.GrantRef == "" || ar.Status.ExpiresAt == nil {
-		now := r.now().UTC()
-		if ar.Status.GrantRef == "" {
-			ar.Status.GrantRef = p.NewGrantRef(ar, validated.Grant)
-		}
-		if ar.Status.ApprovedAt == nil {
-			approvedAt := metav1.NewTime(now)
-			ar.Status.ApprovedAt = &approvedAt
-		}
-		if ar.Status.ExpiresAt == nil {
-			expiresAt := metav1.NewTime(now.Add(validated.Duration).Truncate(time.Second))
-			ar.Status.ExpiresAt = &expiresAt
-		}
+	// Step 1 of two-step grant: persist grantRef, grantedAt, and expiresAt via
+	// optimistic concurrency before provisioning so a crash or concurrent
+	// release/revoke always knows which grant to revoke. The controller
+	// computes all three itself; whatever else is in status doesn't count.
+	if changed := r.prepareGrant(ar, p, validated); changed {
 		if err := r.Status().Update(ctx, ar); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -361,6 +356,37 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	return ctrl.Result{RequeueAfter: remaining}, nil
 }
 
+// prepareGrant fills in the controller-owned grant fields and reports whether
+// it changed status. When step 1 already ran, it keeps grantRef and grantedAt
+// and only shortens expiresAt to what the validated duration allows.
+func (r *AccessRequestReconciler) prepareGrant(ar *v1alpha1.AccessRequest, p provider.Provider, validated *catalog.ValidatedRequest) bool {
+	now := r.now().UTC().Truncate(time.Second)
+	st := &ar.Status
+	if st.GrantedAt == nil || st.GrantRef == "" || st.ExpiresAt == nil {
+		grantedAt := metav1.NewTime(now)
+		expiresAt := metav1.NewTime(now.Add(validated.Duration).Truncate(time.Second))
+		st.GrantRef = p.NewGrantRef(ar, validated.Grant)
+		st.GrantedAt = &grantedAt
+		st.ExpiresAt = &expiresAt
+		if st.ApprovedAt == nil {
+			approvedAt := metav1.NewTime(now)
+			st.ApprovedAt = &approvedAt
+		}
+		return true
+	}
+	start := st.GrantedAt.Time
+	if start.After(now) {
+		start = now
+	}
+	limit := start.Add(validated.Duration).Truncate(time.Second)
+	if st.ExpiresAt.After(limit) {
+		expiresAt := metav1.NewTime(limit)
+		st.ExpiresAt = &expiresAt
+		return true
+	}
+	return false
+}
+
 func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, p provider.Provider) (ctrl.Result, error) {
 	if ar.Spec.Released {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
@@ -388,6 +414,15 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantMissing", "grantRef is empty")
 	}
 
+	if grant, found := catalog.FindGrant(ac, ar.Spec.Grant); found {
+		if msg, ok := r.checkExpiry(ar, grant.MaxDuration.Duration); !ok {
+			if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonMaxDurationExceeded, msg)
+		}
+	}
+
 	active, err := p.IsActive(ctx, ar, ar.Status.GrantRef)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -399,20 +434,52 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	return ctrl.Result{RequeueAfter: ar.Status.ExpiresAt.Sub(now)}, nil
 }
 
+// checkExpiry reports whether the grant's window, from grantedAt to
+// expiresAt, fits within maxDuration and the hard maximum.
+func (r *AccessRequestReconciler) checkExpiry(ar *v1alpha1.AccessRequest, maxDuration time.Duration) (string, bool) {
+	if ar.Status.GrantedAt == nil || ar.Status.ExpiresAt == nil {
+		return "status.grantedAt or status.expiresAt is missing", false
+	}
+	if ar.Status.GrantedAt.After(r.now()) {
+		return "status.grantedAt is in the future", false
+	}
+	window := ar.Status.ExpiresAt.Sub(ar.Status.GrantedAt.Time)
+	limit := min(maxDuration, catalog.MaxDuration)
+	if window > limit {
+		return fmt.Sprintf("grant lasts %s, longer than the maximum %s", window, limit), false
+	}
+	return "", true
+}
+
 func (r *AccessRequestReconciler) reconcileRevoked(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
 	if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 		return ctrl.Result{}, err
 	}
-	return r.ensureRevokedCondition(ctx, ar)
+	return r.ensureDecisionCondition(ctx, ar)
 }
 
-func (r *AccessRequestReconciler) ensureRevokedCondition(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
+// ensureDecisionCondition records an approver's Denied or Revoked decision in
+// the Granted condition, which only the controller writes. It leaves a
+// condition the controller set together with the phase alone.
+func (r *AccessRequestReconciler) ensureDecisionCondition(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
 	cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted)
-	if cond != nil && cond.Status == metav1.ConditionFalse && (cond.Reason == "Revoked" || cond.Reason == ReasonSubjectRemoved) {
+	if cond != nil && cond.Status == metav1.ConditionFalse && !slices.Contains(activeReasons, cond.Reason) {
 		return ctrl.Result{}, nil
 	}
-	return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, "Revoked", "grant revoked")
+	reason := string(ar.Status.Phase)
+	msg := strings.ToLower(reason)
+	if ar.Status.DecidedBy != "" {
+		msg += " by " + ar.Status.DecidedBy
+	}
+	if ar.Status.DecisionReason != "" {
+		msg += ": " + ar.Status.DecisionReason
+	}
+	return r.setPhase(ctx, ar, ar.Status.Phase, metav1.ConditionFalse, reason, msg)
 }
+
+// activeReasons are the Granted condition reasons of non-terminal phases. A
+// terminal phase with one of them was set by an approver.
+var activeReasons = []string{"PendingApproval", "Granted"}
 
 func (r *AccessRequestReconciler) setSubjectRemoved(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
 	log.FromContext(ctx).Info("revoking grant whose requester is no longer a subject of the AccessCatalog",
@@ -422,7 +489,13 @@ func (r *AccessRequestReconciler) setSubjectRemoved(ctx context.Context, ar *v1a
 }
 
 func (r *AccessRequestReconciler) reconcileTerminal(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
-	return ctrl.Result{}, p.Revoke(ctx, ar, ar.Status.GrantRef)
+	if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		return ctrl.Result{}, err
+	}
+	if ar.Status.Phase == v1alpha1.PhaseDenied {
+		return r.ensureDecisionCondition(ctx, ar)
+	}
+	return ctrl.Result{}, nil
 }
 
 func (r *AccessRequestReconciler) revokeAll(ctx context.Context, ar *v1alpha1.AccessRequest) error {

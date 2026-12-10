@@ -37,7 +37,10 @@ import (
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
 
-const testRequesterUsername = "system:serviceaccount:jita:jita-requester"
+const (
+	testRequesterUsername  = "system:serviceaccount:jita:jita-requester"
+	testControllerUsername = "system:serviceaccount:jita-system:jita-controller"
+)
 
 var (
 	testRequester = v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"}
@@ -209,6 +212,10 @@ func setSubjects(t *testing.T, ctx context.Context, c client.Client, subjects ..
 
 func startController(t *testing.T, cfg *rest.Config, scheme *runtime.Scheme, pendingTimeout time.Duration, providers ...provider.Provider) *AccessRequestReconciler {
 	t.Helper()
+	// Run as the controller's ServiceAccount, which the admission policy lets
+	// write the controller-owned status fields.
+	cfg = rest.CopyConfig(cfg)
+	cfg.Impersonate = rest.ImpersonationConfig{UserName: testControllerUsername, Groups: []string{"system:masters"}}
 	skipNameValidation := true
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                 scheme,
@@ -297,7 +304,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	// comes directly from CRD CEL or the ValidatingAdmissionPolicy.
 	requesterClient := impersonatedClient(t, cfg, scheme, testRequesterUsername, "system:masters")
 	aliceClient := impersonatedClient(t, cfg, scheme, "alice", "system:masters")
-	controllerClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita-system:jita-controller", "system:masters")
+	controllerClient := impersonatedClient(t, cfg, scheme, testControllerUsername, "system:masters")
 
 	t.Run("rejects unknown grant", func(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
@@ -580,7 +587,9 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 
 		step1 := good.DeepCopy()
 		step1.Status.GrantRef = "jita-pod-operator-12345678"
+		grantedAt := metav1.NewTime(time.Now())
 		exp := metav1.NewTime(time.Now().Add(30 * time.Minute))
+		step1.Status.GrantedAt = &grantedAt
 		step1.Status.ExpiresAt = &exp
 		if err := controllerClient.Status().Update(ctx, step1); err != nil {
 			t.Fatalf("expected controller step 1 update to succeed: %v", err)
@@ -1293,10 +1302,12 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("get request: %v", err)
 		}
 		fixedRef := "jita-pod-exec-cafe1234"
+		grantedAt := metav1.NewTime(time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
 		fixedExp := metav1.NewTime(time.Now().UTC().Add(10 * time.Minute).Truncate(time.Second))
 		cur.Status.Phase = v1alpha1.PhaseApproved
 		cur.Status.ApprovedBy = "alice"
 		cur.Status.GrantRef = fixedRef
+		cur.Status.GrantedAt = &grantedAt
 		cur.Status.ExpiresAt = &fixedExp
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("simulate post-step-1 status: %v", err)
@@ -1343,10 +1354,12 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		if err := c.Get(ctx, key, &cur); err != nil {
 			t.Fatalf("get request: %v", err)
 		}
+		grantedAt := metav1.NewTime(time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second))
 		past := metav1.NewTime(time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
 		cur.Status.Phase = v1alpha1.PhaseApproved
 		cur.Status.ApprovedBy = "alice"
 		cur.Status.GrantRef = "jita-pod-exec-00000001"
+		cur.Status.GrantedAt = &grantedAt
 		cur.Status.ExpiresAt = &past
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("update status: %v", err)
@@ -1360,6 +1373,60 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		if !apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "other", Name: "jita-pod-exec-00000001"}, &rb)) {
 			t.Fatal("expected no RoleBinding to exist for already-expired request")
 		}
+	})
+
+	// The admission policy keeps others from writing these fields; the
+	// controller doesn't rely on that.
+	t.Run("computes expiry itself and ignores grant fields it didn't write", func(t *testing.T) {
+		ar := podExecRequest("own-expiry-", testRequester)
+		if err := c.Create(ctx, ar); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		key := client.ObjectKeyFromObject(ar)
+		var cur v1alpha1.AccessRequest
+		waitUntil(t, 10*time.Second, "phase Pending", func() bool {
+			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
+		})
+		farFuture := metav1.NewTime(time.Now().Add(365 * 24 * time.Hour))
+		cur.Status.Phase = v1alpha1.PhaseApproved
+		cur.Status.ApprovedBy = "alice"
+		cur.Status.GrantRef = "someone-elses-binding"
+		cur.Status.ExpiresAt = &farFuture
+		if err := c.Status().Update(ctx, &cur); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		waitUntil(t, 10*time.Second, "phase Granted", func() bool {
+			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhaseGranted
+		})
+		if want := k8sprovider.BindingName("pod-exec", cur.UID); cur.Status.GrantRef != want {
+			t.Fatalf("grantRef = %q, want %q", cur.Status.GrantRef, want)
+		}
+		if window := cur.Status.ExpiresAt.Sub(cur.Status.GrantedAt.Time); window != 15*time.Minute {
+			t.Fatalf("grant window = %s, want the requested 15m", window)
+		}
+	})
+
+	t.Run("revokes a grant whose expiresAt outlasts maxDuration", func(t *testing.T) {
+		ar := podExecRequest("long-expiry-", testRequester)
+		if err := c.Create(ctx, ar); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		granted := approveAndWait(t, ar, v1alpha1.PhaseGranted)
+		extended := metav1.NewTime(granted.Status.GrantedAt.Add(3 * time.Hour))
+		granted.Status.ExpiresAt = &extended
+		if err := c.Status().Update(ctx, &granted); err != nil {
+			t.Fatalf("extend expiresAt: %v", err)
+		}
+		waitUntil(t, 10*time.Second, "Revoked with MaxDurationExceeded and binding deleted", func() bool {
+			var cur v1alpha1.AccessRequest
+			if c.Get(ctx, client.ObjectKeyFromObject(ar), &cur) != nil || cur.Status.Phase != v1alpha1.PhaseRevoked {
+				return false
+			}
+			cond := meta.FindStatusCondition(cur.Status.Conditions, v1alpha1.ConditionGranted)
+			var rb rbacv1.RoleBinding
+			return cond != nil && cond.Reason == ReasonMaxDurationExceeded &&
+				apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "app", Name: granted.Status.GrantRef}, &rb))
+		})
 	})
 }
 

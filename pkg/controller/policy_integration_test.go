@@ -1,0 +1,221 @@
+package controller
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
+)
+
+// policyEnv runs the shipped AccessCatalog and admission policy together with
+// a kubernetes provider controller, so tests see what a real cluster enforces.
+type policyEnv struct {
+	ctx        context.Context
+	cfg        *rest.Config
+	scheme     *runtime.Scheme
+	admin      client.Client
+	requester  client.Client
+	alice      client.Client
+	controller client.Client
+}
+
+func startPolicyEnv(t *testing.T, pendingTimeout time.Duration, extraGrants ...v1alpha1.CatalogGrant) *policyEnv {
+	t.Helper()
+	cfg, admin, scheme := startTestEnv(t)
+	ctx := context.Background()
+
+	var ac v1alpha1.AccessCatalog
+	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &ac)
+	if len(extraGrants) > 0 {
+		ac.Spec.Grants = append(ac.Spec.Grants, extraGrants...)
+		if err := admin.Update(ctx, &ac); err != nil {
+			t.Fatalf("add grants to the AccessCatalog: %v", err)
+		}
+	}
+	var vap admissionv1.ValidatingAdmissionPolicy
+	var vapb admissionv1.ValidatingAdmissionPolicyBinding
+	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"), &vap, &vapb)
+	waitForVAPActive(t, ctx, admin)
+
+	startController(t, cfg, scheme, pendingTimeout, k8sprovider.New())
+
+	return &policyEnv{
+		ctx:        ctx,
+		cfg:        cfg,
+		scheme:     scheme,
+		admin:      admin,
+		requester:  impersonatedClient(t, cfg, scheme, testRequesterUsername, "system:masters"),
+		alice:      impersonatedClient(t, cfg, scheme, "alice", "system:masters"),
+		controller: impersonatedClient(t, cfg, scheme, testControllerUsername, "system:masters"),
+	}
+}
+
+func (e *policyEnv) create(t *testing.T, spec v1alpha1.AccessRequestSpec) types.NamespacedName {
+	t.Helper()
+	spec.Requester = testRequester
+	if spec.Reason == "" {
+		spec.Reason = "test"
+	}
+	ar := &v1alpha1.AccessRequest{ObjectMeta: metav1.ObjectMeta{GenerateName: spec.Grant + "-", Namespace: "jita"}, Spec: spec}
+	if err := e.requester.Create(e.ctx, ar); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	return client.ObjectKeyFromObject(ar)
+}
+
+func (e *policyEnv) get(t *testing.T, key types.NamespacedName) v1alpha1.AccessRequest {
+	t.Helper()
+	var ar v1alpha1.AccessRequest
+	if err := e.admin.Get(e.ctx, key, &ar); err != nil {
+		t.Fatalf("get request: %v", err)
+	}
+	return ar
+}
+
+func (e *policyEnv) waitPhase(t *testing.T, key types.NamespacedName, phase v1alpha1.Phase) v1alpha1.AccessRequest {
+	t.Helper()
+	var ar v1alpha1.AccessRequest
+	waitUntil(t, 15*time.Second, "phase "+string(phase), func() bool {
+		return e.admin.Get(e.ctx, key, &ar) == nil && ar.Status.Phase == phase
+	})
+	return ar
+}
+
+// writeStatus applies mutate to the latest request and updates its status as c.
+func (e *policyEnv) writeStatus(t *testing.T, c client.Client, key types.NamespacedName, mutate func(*v1alpha1.AccessRequest)) error {
+	t.Helper()
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var ar v1alpha1.AccessRequest
+		if err := c.Get(e.ctx, key, &ar); err != nil {
+			return err
+		}
+		mutate(&ar)
+		return c.Status().Update(e.ctx, &ar)
+	})
+}
+
+func approveAs(username string) func(*v1alpha1.AccessRequest) {
+	return func(ar *v1alpha1.AccessRequest) {
+		now := metav1.NewTime(time.Now())
+		ar.Status.Phase = v1alpha1.PhaseApproved
+		ar.Status.ApprovedBy = username
+		ar.Status.ApprovedAt = &now
+	}
+}
+
+func decideAs(username string, phase v1alpha1.Phase, reason string) func(*v1alpha1.AccessRequest) {
+	return func(ar *v1alpha1.AccessRequest) {
+		now := metav1.NewTime(time.Now())
+		ar.Status.Phase = phase
+		ar.Status.DecidedBy = username
+		ar.Status.DecidedAt = &now
+		ar.Status.DecisionReason = reason
+	}
+}
+
+func wantRejected(t *testing.T, err error, substr string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), substr) {
+		t.Fatalf("expected the write to be rejected with %q, got %v", substr, err)
+	}
+}
+
+func TestStatusIntegrity(t *testing.T) {
+	e := startPolicyEnv(t, time.Hour)
+
+	t.Run("only the controller sets grantRef, grantedAt, expiresAt, and conditions", func(t *testing.T) {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "cluster-admin"})
+		e.waitPhase(t, key, v1alpha1.PhasePending)
+
+		farFuture := metav1.NewTime(time.Now().Add(365 * 24 * time.Hour))
+		for name, mutate := range map[string]func(*v1alpha1.AccessRequest){
+			"expiresAt": func(ar *v1alpha1.AccessRequest) { ar.Status.ExpiresAt = &farFuture },
+			"grantedAt": func(ar *v1alpha1.AccessRequest) { ar.Status.GrantedAt = &farFuture },
+			"grantRef":  func(ar *v1alpha1.AccessRequest) { ar.Status.GrantRef = "system:kube-scheduler" },
+			"conditions": func(ar *v1alpha1.AccessRequest) {
+				meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{Type: v1alpha1.ConditionGranted, Status: metav1.ConditionTrue, Reason: "Granted"})
+			},
+		} {
+			err := e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
+				approveAs("alice")(ar)
+				mutate(ar)
+			})
+			if err == nil || !strings.Contains(err.Error(), "only the jita controller can set") {
+				t.Fatalf("expected an approver setting %s to be rejected, got %v", name, err)
+			}
+		}
+
+		if err := e.writeStatus(t, e.alice, key, approveAs("alice")); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		granted := e.waitPhase(t, key, v1alpha1.PhaseGranted)
+		if want := k8sprovider.BindingName("cluster-admin", granted.UID); granted.Status.GrantRef != want {
+			t.Fatalf("grantRef = %q, want %q", granted.Status.GrantRef, want)
+		}
+		if granted.Status.GrantedAt == nil || granted.Status.ExpiresAt == nil {
+			t.Fatalf("grantedAt and expiresAt must be set, got %+v", granted.Status)
+		}
+		if window := granted.Status.ExpiresAt.Sub(granted.Status.GrantedAt.Time); window != 15*time.Minute {
+			t.Fatalf("grant window = %s, want the default duration 15m", window)
+		}
+	})
+
+	t.Run("approvers can't set controller-owned phases", func(t *testing.T) {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "cluster-admin"})
+		e.waitPhase(t, key, v1alpha1.PhasePending)
+		for _, phase := range []v1alpha1.Phase{v1alpha1.PhaseGranted, v1alpha1.PhaseExpired, v1alpha1.PhaseReleased, v1alpha1.PhaseRevoked} {
+			err := e.writeStatus(t, e.alice, key, decideAs("alice", phase, ""))
+			wantRejected(t, err, "approvers may only")
+		}
+	})
+
+	t.Run("deny and revoke record who decided", func(t *testing.T) {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, key, v1alpha1.PhasePending)
+
+		wantRejected(t, e.writeStatus(t, e.alice, key, decideAs("", v1alpha1.PhaseDenied, "")), "decidedBy must match")
+		wantRejected(t, e.writeStatus(t, e.alice, key, decideAs("bob", v1alpha1.PhaseDenied, "")), "decidedBy must match")
+		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
+			decideAs("alice", v1alpha1.PhaseDenied, "")(ar)
+			ar.Status.ApprovedBy = "alice"
+		}), "only be set when approving")
+
+		if err := e.writeStatus(t, e.alice, key, decideAs("alice", v1alpha1.PhaseDenied, "not needed")); err != nil {
+			t.Fatalf("deny: %v", err)
+		}
+		waitUntil(t, 10*time.Second, "the controller records the decision", func() bool {
+			ar := e.get(t, key)
+			cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted)
+			return cond != nil && cond.Reason == "Denied" && cond.Message == "denied by alice: not needed"
+		})
+
+		granted := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, granted, v1alpha1.PhasePending)
+		if err := e.writeStatus(t, e.alice, granted, approveAs("alice")); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		e.waitPhase(t, granted, v1alpha1.PhaseGranted)
+		wantRejected(t, e.writeStatus(t, e.alice, granted, decideAs("bob", v1alpha1.PhaseRevoked, "")), "decidedBy must match")
+		if err := e.writeStatus(t, e.alice, granted, decideAs("alice", v1alpha1.PhaseRevoked, "")); err != nil {
+			t.Fatalf("revoke: %v", err)
+		}
+		waitUntil(t, 10*time.Second, "the controller records the revocation", func() bool {
+			ar := e.get(t, granted)
+			cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted)
+			return cond != nil && cond.Reason == "Revoked" && cond.Message == "revoked by alice"
+		})
+	})
+}

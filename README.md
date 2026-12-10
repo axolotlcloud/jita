@@ -14,8 +14,8 @@ jita uses a multi-provider external-reconciler architecture: multiple in-tree or
 1. A cluster administrator lists the subjects (`ServiceAccount`s) and grantable capabilities in a cluster-scoped `AccessCatalog` named `default`. Each grant specifies a `provider`, duration limits, an optional `target` rule (`Required`, `Optional`, or `None`, with `allowed` and `forbidden` sets), and an opaque `config` object owned by the provider.
 2. A subject creates an `AccessRequest` in the `jita` namespace (`jita request` or `jita run`), naming itself in `spec.requester`.
 3. The provider-agnostic `ValidatingAdmissionPolicy` validates the request against the `default` `AccessCatalog`: `spec.requester` must be the identity creating the request and one of the catalog's subjects, and the grant, target, and duration must fit the catalog.
-4. An approver reviews the pending request and approves or denies it through the `status` subresource (`jita approve` or `jita deny`).
-5. On approval, the controller responsible for `grant.provider` (running in `jita-system`) re-validates the request against the uncached `default` `AccessCatalog` (including that the requester is still a subject) and its provider rules, writes `status.grantRef` and `status.expiresAt` with optimistic concurrency, and calls `Provider.Grant`. The grant is bound to `spec.requester` only, never to the other subjects.
+4. An approver reviews the pending request and approves or denies it through the `status` subresource (`jita approve` or `jita deny`). Approving records `status.approvedBy`; denying or revoking records `status.decidedBy`. Both must name the approver.
+5. On approval, the controller responsible for `grant.provider` (running in `jita-system`) re-validates the request against the uncached `default` `AccessCatalog` (including that the requester is still a subject) and its provider rules, writes `status.grantRef`, `status.grantedAt`, and `status.expiresAt` (`grantedAt` plus the validated duration) with optimistic concurrency, and calls `Provider.Grant`. The grant is bound to `spec.requester` only, never to the other subjects.
 6. Access ends when the requester sets `spec.released: true` (`jita release`), when an approver revokes it (`jita revoke`), when the requester is removed from the catalog's subjects, or when `status.expiresAt` is reached. Expiration is enforced solely by the provider controller at `status.expiresAt` across all providers.
 
 ## AccessCatalog
@@ -110,8 +110,8 @@ Approver commands (require permission to update `accessrequests/status`):
 
 ```sh
 jita approve <request-name>
-jita deny <request-name>
-jita revoke <request-name>
+jita deny <request-name> [--reason "<reason>"]
+jita revoke <request-name> [--reason "<reason>"]
 ```
 
 `jita request` and `jita run` must run as a `ServiceAccount` listed in the catalog's subjects; they set `spec.requester` to that identity. `jita run` requests a grant, waits for approval, runs the command, always releases the grant afterward, and exits with the command's exit code.
@@ -144,7 +144,7 @@ External providers run as separate Deployments in `jita-system` alongside `jita-
 
 1. Implement `provider.Provider` (`Name`, `Validate`, `NewGrantRef`, `Grant`, `Revoke`, `IsActive`). `Grant` receives a `provider.GrantContext` whose `Requester` is the only identity the grant may be bound to. Optionally implement `provider.WatchRegistrar`, `provider.OrphanCleaner`, or `provider.CacheConfigurer` if your provider watches Kubernetes resources.
 2. Wire your provider into `controller.AccessRequestReconciler` with `controller.CacheOptions(namespace, myProvider)`, `LeaderElectionNamespace: "jita-system"`, and a distinct `LeaderElectionID` (for example, `jita-controller-<provider>`) in your own `main.go`.
-3. Grant your provider's `ServiceAccount` (in `jita-system`) `get/list/watch` on `accessrequests` and `update` on `accessrequests/status` in `jita`, `get/list/watch` on `accesscatalogs`, namespaced `coordination.k8s.io/leases` and `events` in `jita-system` for leader election, plus only the external credentials it needs.
+3. Grant your provider's `ServiceAccount` (in `jita-system`) `get/list/watch` on `accessrequests` and `update` on `accessrequests/status` in `jita`, `get/list/watch` on `accesscatalogs`, namespaced `coordination.k8s.io/leases` and `events` in `jita-system` for leader election, plus only the external credentials it needs. Add its username to the `controllerUsernames` variable of the `jita-accessrequest` `ValidatingAdmissionPolicy`, so it can write the controller-owned status fields.
 4. Add grants with `provider: <your-provider-name>` to the `default` `AccessCatalog`. Each controller ignores `AccessRequest`s whose grant belongs to another provider.
 
 ## Security
@@ -160,6 +160,15 @@ External providers run as separate Deployments in `jita-system` alongside `jita-
 - Bind each grant to the request's `spec.requester` only.
 - Revoke active grants whose requester is no longer a subject.
 - Revoke grants itself at `status.expiresAt`, so expiration is enforced consistently across all providers.
+
+### Who can write status
+
+The `status` subresource has two kinds of writers, and the `ValidatingAdmissionPolicy` tells them apart by username:
+
+- **Controllers** are the usernames in the policy's `controllerUsernames` variable (by default `system:serviceaccount:jita-system:jita-controller`). Only they can set `status.grantRef`, `status.grantedAt`, `status.expiresAt`, and `status.conditions`, and only they can move a request to `Pending`, `Granted`, `Released`, or `Expired`.
+- **Everyone else** with `update` on `accessrequests/status` (approvers) can only approve or deny a `Pending` request, or revoke an `Approved` or `Granted` one, and must leave the controller-owned fields unchanged. Approving sets `status.approvedBy` and `status.approvedAt`; denying or revoking sets `status.decidedBy`, `status.decidedAt`, and optionally `status.decisionReason`. `approvedBy` and `decidedBy` must equal the writer's username.
+
+The controller doesn't rely on the policy alone: it computes `grantRef`, `grantedAt`, and `expiresAt` itself when it grants, ignoring any values it didn't write, and revokes a `Granted` request whose `expiresAt` is more than the grant's `maxDuration` after `grantedAt` (reason `MaxDurationExceeded`).
 
 ### What a subject can do
 

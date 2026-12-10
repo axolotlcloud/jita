@@ -207,7 +207,12 @@ func TestCLIIntegration(t *testing.T) {
 	}
 
 	k8sProv := k8sprovider.New()
-	mgr, err := ctrl.NewManager(baseCfg, ctrl.Options{
+	controllerCfg := rest.CopyConfig(baseCfg)
+	controllerCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:jita-system:jita-controller",
+		Groups:   []string{"system:masters"},
+	}
+	mgr, err := ctrl.NewManager(controllerCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Cache:                  controller.CacheOptions("jita", k8sProv),
 		Metrics:                metricsserver.Options{BindAddress: "0"},

@@ -305,7 +305,12 @@ func formatResult(ar *v1alpha1.AccessRequest) string {
 		return fmt.Sprintf("granted: %s%s", ar.Status.GrantRef, expires)
 	default:
 		msg := ""
-		if cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); cond != nil && cond.Message != "" {
+		if ar.Status.DecidedBy != "" {
+			msg = fmt.Sprintf(": %s by %s", strings.ToLower(string(ar.Status.Phase)), ar.Status.DecidedBy)
+			if ar.Status.DecisionReason != "" {
+				msg += ": " + ar.Status.DecisionReason
+			}
+		} else if cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); cond != nil && cond.Message != "" {
 			msg = ": " + cond.Message
 		}
 		return fmt.Sprintf("%s%s", strings.ToLower(string(ar.Status.Phase)), msg)
@@ -573,25 +578,19 @@ func (a *App) newDenyCmd() *cobra.Command {
 			if err := c.Get(cmd.Context(), types.NamespacedName{Namespace: a.namespace(), Name: args[0]}, &ar); err != nil {
 				return err
 			}
-			if ar.Status.Phase.IsTerminal() {
+			switch ar.Status.Phase {
+			case "", v1alpha1.PhasePending:
+			case v1alpha1.PhaseApproved, v1alpha1.PhaseGranted:
+				return fmt.Errorf("request %q is already %s; use revoke instead", ar.Name, ar.Status.Phase)
+			default:
 				return fmt.Errorf("request %q is already in terminal phase %s", ar.Name, ar.Status.Phase)
 			}
-			if ar.Status.Phase == v1alpha1.PhaseGranted {
-				return fmt.Errorf("request %q is already Granted; use revoke instead", ar.Name)
-			}
 
-			msg := fmt.Sprintf("denied by %s", username)
-			if strings.TrimSpace(reason) != "" {
-				msg = fmt.Sprintf("denied by %s: %s", username, reason)
-			}
+			now := metav1.NewTime(a.now().UTC())
 			ar.Status.Phase = v1alpha1.PhaseDenied
-			meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{
-				Type:               v1alpha1.ConditionGranted,
-				Status:             metav1.ConditionFalse,
-				ObservedGeneration: ar.Generation,
-				Reason:             "Denied",
-				Message:            msg,
-			})
+			ar.Status.DecidedBy = username
+			ar.Status.DecidedAt = &now
+			ar.Status.DecisionReason = strings.TrimSpace(reason)
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
 				return err
 			}
@@ -604,9 +603,10 @@ func (a *App) newDenyCmd() *cobra.Command {
 }
 
 func (a *App) newRevokeCmd() *cobra.Command {
-	return &cobra.Command{
+	var reason string
+	cmd := &cobra.Command{
 		Use:   "revoke <name>",
-		Short: "Revoke an active or pending AccessRequest",
+		Short: "Revoke an Approved or Granted AccessRequest",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, cfg, err := a.kubeClient()
@@ -626,18 +626,19 @@ func (a *App) newRevokeCmd() *cobra.Command {
 				_, _ = fmt.Fprintf(a.Stdout, "%s already revoked\n", ar.Name)
 				return nil
 			}
-			if ar.Status.Phase.IsTerminal() {
+			switch ar.Status.Phase {
+			case v1alpha1.PhaseApproved, v1alpha1.PhaseGranted:
+			case "", v1alpha1.PhasePending:
+				return fmt.Errorf("request %q is %s; use deny instead", ar.Name, phaseOrPending(ar.Status.Phase))
+			default:
 				return fmt.Errorf("request %q is already in terminal phase %s", ar.Name, ar.Status.Phase)
 			}
 
+			now := metav1.NewTime(a.now().UTC())
 			ar.Status.Phase = v1alpha1.PhaseRevoked
-			meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{
-				Type:               v1alpha1.ConditionGranted,
-				Status:             metav1.ConditionFalse,
-				ObservedGeneration: ar.Generation,
-				Reason:             "Revoked",
-				Message:            fmt.Sprintf("revoked by %s", username),
-			})
+			ar.Status.DecidedBy = username
+			ar.Status.DecidedAt = &now
+			ar.Status.DecisionReason = strings.TrimSpace(reason)
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
 				return err
 			}
@@ -645,6 +646,15 @@ func (a *App) newRevokeCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&reason, "reason", "", "Optional reason for revoking the request")
+	return cmd
+}
+
+func phaseOrPending(p v1alpha1.Phase) v1alpha1.Phase {
+	if p == "" {
+		return v1alpha1.PhasePending
+	}
+	return p
 }
 
 func formatShortDuration(d time.Duration) string {

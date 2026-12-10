@@ -67,8 +67,9 @@ func (p Phase) IsTerminal() bool {
 // ConditionGranted is the condition type reporting whether the grant is active.
 const ConditionGranted = "Granted"
 
-// AccessRequestStatus is written through the status subresource, by the
-// approver (Approved, Denied, Revoked) and by the controller (everything else).
+// AccessRequestStatus is written through the status subresource. Approvers
+// approve, deny, or revoke, and record who decided; the controller owns
+// everything else.
 type AccessRequestStatus struct {
 	// Phase is the state of the request.
 	// +optional
@@ -82,13 +83,33 @@ type AccessRequestStatus struct {
 	// +optional
 	ApprovedAt *metav1.Time `json:"approvedAt,omitempty"`
 
+	// DecidedBy is the username of whoever denied or revoked the request.
+	// It's empty when the controller ended the request.
+	// +optional
+	DecidedBy string `json:"decidedBy,omitempty"`
+
+	// DecidedAt is when the request was denied or revoked.
+	// +optional
+	DecidedAt *metav1.Time `json:"decidedAt,omitempty"`
+
+	// DecisionReason is the optional reason given for denying or revoking.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	DecisionReason string `json:"decisionReason,omitempty"`
+
 	// GrantRef is the provider-assigned reference for the provisioned grant.
-	// The controller persists it before calling the provider.
+	// Only the controller sets it, before calling the provider.
 	// +optional
 	GrantRef string `json:"grantRef,omitempty"`
 
-	// ExpiresAt is when the grant ends. The controller persists it before
-	// provisioning and revokes the grant at this time at the latest.
+	// GrantedAt is when the controller started provisioning the grant. Only
+	// the controller sets it.
+	// +optional
+	GrantedAt *metav1.Time `json:"grantedAt,omitempty"`
+
+	// ExpiresAt is when the grant ends: GrantedAt plus the request's
+	// duration. Only the controller sets it, before provisioning, and it
+	// revokes the grant at this time at the latest.
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 

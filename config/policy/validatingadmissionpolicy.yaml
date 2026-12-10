@@ -20,6 +20,13 @@ spec:
           - accessrequests
           - accessrequests/status
   variables:
+    # The identities that run jita controllers. Only they can write the
+    # controller-owned status fields and phases. Add the ServiceAccount of each
+    # out-of-tree provider controller here.
+    - name: controllerUsernames
+      expression: "['system:serviceaccount:jita-system:jita-controller']"
+    - name: isController
+      expression: "request.userInfo.username in variables.controllerUsernames"
     - name: isStatus
       expression: "has(request.subResource) && request.subResource == 'status'"
     - name: isSubject
@@ -50,6 +57,34 @@ spec:
         has(object.status.phase) &&
         object.status.phase == 'Approved' &&
         (!has(oldObject.status) || !has(oldObject.status.phase) || oldObject.status.phase != 'Approved')
+    - name: oldPhase
+      expression: "request.operation == 'UPDATE' ? oldObject.?status.?phase.orValue('') : ''"
+    - name: newPhase
+      expression: "object.?status.?phase.orValue('')"
+    # The status field groups below are only meaningful on status writes,
+    # which are always UPDATEs.
+    - name: controllerFieldsChanged
+      expression: >-
+        object.?status.?grantRef != oldObject.?status.?grantRef ||
+        object.?status.?grantedAt != oldObject.?status.?grantedAt ||
+        object.?status.?expiresAt != oldObject.?status.?expiresAt ||
+        object.?status.?conditions != oldObject.?status.?conditions
+    - name: approvalFieldsChanged
+      expression: >-
+        object.?status.?approvedBy != oldObject.?status.?approvedBy ||
+        object.?status.?approvedAt != oldObject.?status.?approvedAt
+    - name: decisionFieldsChanged
+      expression: >-
+        object.?status.?decidedBy != oldObject.?status.?decidedBy ||
+        object.?status.?decidedAt != oldObject.?status.?decidedAt ||
+        object.?status.?decisionReason != oldObject.?status.?decisionReason
+    - name: isDecision
+      expression: >-
+        variables.isStatus && variables.oldPhase != variables.newPhase &&
+        variables.newPhase in ['Denied', 'Revoked']
+    # Whether status.decidedBy names the identity writing it.
+    - name: decidedByCaller
+      expression: "object.?status.?decidedBy.orValue('') == request.userInfo.username"
     - name: checkCatalog
       expression: "variables.isCreate || variables.isTransitionToApproved"
     - name: matchingGrants
@@ -120,6 +155,25 @@ spec:
         !variables.isTransitionToApproved ||
         (has(object.status.approvedBy) && object.status.approvedBy == request.userInfo.username)
       message: "status.approvedBy must match the approving user on transition to Approved"
+    - expression: >-
+        !variables.isStatus || variables.isController || !variables.controllerFieldsChanged
+      message: "only the jita controller can set status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
+    - expression: >-
+        !variables.isStatus || variables.isController ||
+        variables.oldPhase == variables.newPhase ||
+        (variables.oldPhase in ['', 'Pending'] && variables.newPhase in ['Approved', 'Denied']) ||
+        (variables.oldPhase in ['Approved', 'Granted'] && variables.newPhase == 'Revoked')
+      message: "approvers may only approve or deny a Pending request, or revoke an Approved or Granted one; the jita controller sets every other phase"
+    - expression: >-
+        !variables.isStatus || variables.isController || variables.isTransitionToApproved ||
+        !variables.approvalFieldsChanged
+      message: "status.approvedBy and status.approvedAt can only be set when approving"
+    - expression: >-
+        !variables.isStatus || variables.isController || variables.isDecision ||
+        !variables.decisionFieldsChanged
+      message: "status.decidedBy, status.decidedAt, and status.decisionReason can only be set when denying or revoking"
+    - expression: "!variables.isDecision || variables.isController || variables.decidedByCaller"
+      message: "status.decidedBy must match the user denying or revoking the request"
     - expression: >-
         !(
           variables.isStatus &&
