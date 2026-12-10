@@ -36,6 +36,12 @@ spec:
             - --config=/etc/jita-web/config.yaml
             - --listen-address=:8080
             - --metrics-address=:9090
+          env:
+            # Keep the Go heap under the container's memory limit.
+            - name: GOMEMLIMIT
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
           ports:
             - name: http
               containerPort: 8080

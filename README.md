@@ -192,7 +192,7 @@ Pages update live over server-sent events. Cluster-scoped grants and grants mark
 
 3. Fill in `config/web/config.yaml` in your overlay: `baseURL`, `oidc.issuer`, `oidc.clientID` (or `oidc.clientIDFile` to read it from the `Secret`), and the claim names if your provider differs.
 4. Add OIDC approvers to the `default` `AccessCatalog`.
-5. Expose the `jita-web` `Service`'s `http` port with your own ingress or gateway, with TLS, at the host in `baseURL`. Don't expose the `metrics` port. Serve jita-web at the root of its own host: its cookies use the `__Host-` prefix.
+5. Expose the `jita-web` `Service` with your own ingress or gateway, with TLS, at the host in `baseURL`. Metrics are on the separate `jita-web-metrics` `Service`; don't expose it. Consider a `NetworkPolicy` that admits traffic only from your ingress controller and Prometheus, and pin the image to a version or digest in your overlay. Serve jita-web at the root of its own host: its cookies use the `__Host-` prefix.
 
 The `ValidatingAdmissionPolicy` identifies the interface by its `webServiceAccount` variable, `system:serviceaccount:jita-system:jita-web` by default. Change it if you deploy jita-web under another name.
 
