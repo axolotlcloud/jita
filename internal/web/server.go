@@ -1,0 +1,391 @@
+// Package web serves jita's approval interface: approvers sign in with OIDC
+// and approve, deny, or revoke AccessRequests.
+package web
+
+import (
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/time/rate"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/internal/notify"
+)
+
+//go:embed templates static
+var assets embed.FS
+
+// Store is how the server reads and writes Kubernetes objects.
+type Store struct {
+	// Cache serves lists and the catalog from an informer cache.
+	Cache client.Reader
+	// API reads directly from the API server before a decision.
+	API client.Reader
+	// Writer updates AccessRequest status.
+	Writer client.Client
+}
+
+// Options configure a Server.
+type Options struct {
+	Config        *Config
+	Logger        *slog.Logger
+	Store         Store
+	Authenticator Authenticator
+	Notifier      *notify.Dispatcher
+	Registry      prometheus.Registerer
+	// SessionKeys is the content of the session key file.
+	SessionKeys []byte
+	// Ready reports whether the cache has synced.
+	Ready func() bool
+	Now   func() time.Time
+}
+
+// Server is the jita web interface.
+type Server struct {
+	cfg      *Config
+	log      *slog.Logger
+	store    Store
+	auth     Authenticator
+	notifier *notify.Dispatcher
+	metrics  *metrics
+	hub      *hub
+	sessions *sealer
+	logins   *sealer
+	pages    map[string]*template.Template
+	static   http.Handler
+	version  string
+	ready    func() bool
+	now      func() time.Time
+	origin   string
+
+	loginLimiter  *limiter
+	actionLimiter *limiter
+}
+
+// New returns a Server.
+func New(opts Options) (*Server, error) {
+	if opts.Config == nil || opts.Authenticator == nil || opts.Store.Cache == nil || opts.Store.API == nil || opts.Store.Writer == nil {
+		return nil, errors.New("web: config, authenticator, and store are required")
+	}
+	sessions, err := newSealer(opts.SessionKeys, "session")
+	if err != nil {
+		return nil, err
+	}
+	logins, err := newSealer(opts.SessionKeys, "login")
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(opts.Config.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		cfg:           opts.Config,
+		log:           opts.Logger,
+		store:         opts.Store,
+		auth:          opts.Authenticator,
+		notifier:      opts.Notifier,
+		hub:           newHub(),
+		sessions:      sessions,
+		logins:        logins,
+		ready:         opts.Ready,
+		now:           opts.Now,
+		origin:        u.Scheme + "://" + u.Host,
+		loginLimiter:  newLimiter(rate.Every(6*time.Second), 10),
+		actionLimiter: newLimiter(rate.Every(3*time.Second), 10),
+	}
+	if s.log == nil {
+		s.log = slog.New(slog.DiscardHandler)
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if s.ready == nil {
+		s.ready = func() bool { return true }
+	}
+	reg := opts.Registry
+	if reg == nil {
+		reg = prometheus.NewRegistry()
+	}
+	if s.metrics, err = newMetrics(reg, s.hub); err != nil {
+		return nil, err
+	}
+	if err := s.loadAssets(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// NotificationResult records notification outcomes in the server's metrics.
+func (s *Server) NotificationResult(name string, kind notify.EventKind, err error) {
+	s.metrics.notificationResult(name, kind, err)
+}
+
+func (s *Server) loadAssets() error {
+	staticFS, err := fs.Sub(assets, "static")
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	_ = fs.WalkDir(staticFS, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := fs.ReadFile(staticFS, path)
+		if err != nil {
+			return err
+		}
+		h.Write([]byte(path))
+		h.Write(b)
+		return nil
+	})
+	s.version = hex.EncodeToString(h.Sum(nil))[:12]
+	fileServer := http.StripPrefix("/static/", http.FileServerFS(staticFS))
+	s.static = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/") {
+			s.notFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		fileServer.ServeHTTP(w, r)
+	})
+
+	base, err := template.New("").Funcs(templateFuncs(s)).ParseFS(assets, "templates/layout.html", "templates/parts.html")
+	if err != nil {
+		return err
+	}
+	s.pages = map[string]*template.Template{}
+	for _, name := range []string{"signin", "notapprover", "pending", "active", "history", "detail", "confirm", "error"} {
+		t, err := base.Clone()
+		if err != nil {
+			return err
+		}
+		if _, err := t.ParseFS(assets, "templates/"+name+".html"); err != nil {
+			return fmt.Errorf("parse template %s: %w", name, err)
+		}
+		s.pages[name] = t
+	}
+	return nil
+}
+
+// Handler returns the HTTP handler for the web interface, health checks
+// included.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("GET /readyz", s.handleReadyz)
+	mux.Handle("GET /static/", s.static)
+	mux.HandleFunc("GET /signin", s.handleSignIn)
+	mux.HandleFunc("GET /login", s.handleLogin)
+	mux.HandleFunc("GET /callback", s.handleCallback)
+	mux.HandleFunc("POST /logout", s.handleLogout)
+	mux.HandleFunc("GET /{$}", s.approver(s.handlePending))
+	mux.HandleFunc("GET /active", s.approver(s.handleActive))
+	mux.HandleFunc("GET /history", s.approver(s.handleHistory))
+	mux.HandleFunc("GET /requests/{name}", s.approver(s.handleDetail))
+	mux.HandleFunc("POST /requests/{name}/{action}", s.approver(s.handleAction))
+	mux.HandleFunc("GET /events", s.approver(s.handleEvents))
+	mux.HandleFunc("/", s.notFound)
+	return s.recoverer(s.securityHeaders(s.instrument(s.checkPost(mux))))
+}
+
+func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
+	if !s.ready() || !s.auth.Ready() {
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+		return
+	}
+	_, _ = w.Write([]byte("ok"))
+}
+
+func (s *Server) recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					panic(v)
+				}
+				s.log.Error("panic serving request", "path", r.URL.Path, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+				http.Error(w, "internal error", http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		formAction := "'self'"
+		if o := s.auth.AuthOrigin(); o != "" {
+			formAction += " " + o
+		}
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action "+formAction)
+		if strings.HasPrefix(s.cfg.BaseURL, "https://") {
+			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		}
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()")
+		h.Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// checkPost rejects cross-site POSTs: the Origin (or Referer) must be the
+// configured base URL and the form must carry the session's CSRF token.
+func (s *Server) checkPost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			next.ServeHTTP(w, r)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		if !s.sameOrigin(r) {
+			s.log.Warn("rejected cross-origin POST", "path", r.URL.Path, "origin", r.Header.Get("Origin"))
+			s.renderError(w, r, http.StatusForbidden, "Request blocked", "This form came from another site, so jita ignored it.")
+			return
+		}
+		sess := s.currentSession(r)
+		if sess == nil {
+			if r.URL.Path == "/logout" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			http.Redirect(w, r, "/signin?m=expired", http.StatusSeeOther)
+			return
+		}
+		if !tokensEqual(r.PostFormValue("csrf"), sess.CSRF) {
+			s.log.Warn("rejected POST with a bad CSRF token", "path", r.URL.Path, "approvedBy", sess.approvedBy())
+			s.renderError(w, r, http.StatusForbidden, "Request blocked", "This form is out of date. Reload the page and try again.")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) sameOrigin(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+		return false
+	}
+	if o := r.Header.Get("Origin"); o != "" {
+		return o == s.origin
+	}
+	if ref := r.Header.Get("Referer"); ref != "" {
+		u, err := url.Parse(ref)
+		return err == nil && u.Scheme+"://"+u.Host == s.origin
+	}
+	return false
+}
+
+// clientIP returns the client address for rate limiting.
+func (s *Server) clientIP(r *http.Request) string {
+	if h := s.cfg.ClientIPHeader; h != "" {
+		if v := r.Header.Get(h); v != "" {
+			parts := strings.Split(v, ",")
+			if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
+				return ip
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// viewer is a signed-in approver.
+type viewer struct {
+	sess    *session
+	match   catalog.OIDCMatch
+	catalog *v1alpha1.AccessCatalog
+}
+
+// approver wraps handlers that need a signed-in approver.
+func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sess := s.currentSession(r)
+		if sess == nil {
+			if r.URL.Path == "/events" {
+				http.Error(w, "signed out", http.StatusUnauthorized)
+				return
+			}
+			next := r.URL.RequestURI()
+			target := "/signin"
+			if next != "/" {
+				target += "?next=" + url.QueryEscape(next)
+			}
+			http.Redirect(w, r, target, http.StatusSeeOther)
+			return
+		}
+		ac, err := s.catalog(r.Context())
+		if err != nil {
+			s.log.Error("read AccessCatalog", "error", err.Error())
+			s.renderError(w, r, http.StatusServiceUnavailable, "Catalog unavailable", "jita can't read the AccessCatalog right now, so it can't check who may approve. Try again shortly.")
+			return
+		}
+		m, ok := catalog.MatchOIDCApprover(ac, sess.identity())
+		if !ok {
+			if r.URL.Path == "/events" {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			data := s.page(r, nil, "Not an approver")
+			data.Session = sess
+			data.Identity = sess.approvedBy()
+			data.Snippet = approverSnippet(sess)
+			s.render(w, r, http.StatusForbidden, "notapprover", data)
+			return
+		}
+		h(w, r, &viewer{sess: sess, match: m, catalog: ac})
+	}
+}
+
+func approverSnippet(sess *session) string {
+	return fmt.Sprintf("approvers:\n  - oidc:\n      issuer: %s\n      subject: %q", sess.Issuer, sess.Subject)
+}
+
+func (s *Server) catalog(ctx context.Context) (*v1alpha1.AccessCatalog, error) {
+	var ac v1alpha1.AccessCatalog
+	if err := s.store.Cache.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+		return nil, err
+	}
+	return &ac, nil
+}
+
+func (s *Server) listRequests(ctx context.Context) ([]v1alpha1.AccessRequest, error) {
+	var list v1alpha1.AccessRequestList
+	if err := s.store.Cache.List(ctx, &list, client.InNamespace(s.cfg.Namespace)); err != nil {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
+	s.renderError(w, r, http.StatusNotFound, "Page not found", "There's nothing at this address.")
+}
+
+func (s *Server) tooManyRequests(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", "30")
+	s.renderError(w, r, http.StatusTooManyRequests, "Slow down", "Too many attempts in a short time. Wait a moment and try again.")
+}
