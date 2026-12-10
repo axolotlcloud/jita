@@ -43,9 +43,6 @@ type Authenticator interface {
 	AuthCodeURL(state, nonce, verifier string, stepUp bool) (string, error)
 	// Exchange redeems code and returns the verified ID token claims.
 	Exchange(ctx context.Context, code, verifier string) (*idClaims, error)
-	// AuthOrigin is the origin of the authorization endpoint, allowed as a
-	// form-action redirect target by the Content Security Policy.
-	AuthOrigin() string
 }
 
 type oidcAuthenticator struct {
@@ -57,7 +54,6 @@ type oidcAuthenticator struct {
 	mu       sync.RWMutex
 	oauth    *oauth2.Config
 	verifier *oidc.IDTokenVerifier
-	origin   string
 }
 
 // NewOIDCAuthenticator returns an Authenticator for cfg. Call Discover to
@@ -128,7 +124,6 @@ func (a *oidcAuthenticator) discoverOnce(ctx context.Context) error {
 		Scopes:       a.cfg.Scopes,
 	}
 	a.verifier = verifier
-	a.origin = authURL.Scheme + "://" + authURL.Host
 	return nil
 }
 
@@ -136,12 +131,6 @@ func (a *oidcAuthenticator) Ready() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.oauth != nil
-}
-
-func (a *oidcAuthenticator) AuthOrigin() string {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.origin
 }
 
 func (a *oidcAuthenticator) AuthCodeURL(state, nonce, verifier string, stepUp bool) (string, error) {

@@ -177,7 +177,7 @@ func (s *Server) loadAssets() error {
 		return err
 	}
 	s.pages = map[string]*template.Template{}
-	for _, name := range []string{"signin", "notapprover", "pending", "active", "history", "detail", "confirm", "error"} {
+	for _, name := range []string{"signin", "notapprover", "pending", "active", "history", "detail", "confirm", "stepup", "error"} {
 		t, err := base.Clone()
 		if err != nil {
 			return err
@@ -236,12 +236,8 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		formAction := "'self'"
-		if o := s.auth.AuthOrigin(); o != "" {
-			formAction += " " + o
-		}
 		h := w.Header()
-		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action "+formAction)
+		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		if strings.HasPrefix(s.cfg.BaseURL, "https://") {
 			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 		}

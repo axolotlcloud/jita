@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -42,8 +43,7 @@ type fakeAuth struct {
 	stepUp   bool
 }
 
-func (f *fakeAuth) Ready() bool        { return true }
-func (f *fakeAuth) AuthOrigin() string { return "https://idp.example.com" }
+func (f *fakeAuth) Ready() bool { return true }
 
 func (f *fakeAuth) AuthCodeURL(state, nonce, verifier string, stepUp bool) (string, error) {
 	f.mu.Lock()
@@ -443,9 +443,9 @@ func TestStepUp(t *testing.T) {
 		t.Fatalf("high-impact approve without ack = %d", rr.Code)
 	}
 	rr = e.post("/requests/cluster-admin-b2/approve", stale, confirmed(stale, "ack", "1"))
-	loc := rr.Header().Get("Location")
-	if rr.Code != http.StatusSeeOther || !strings.HasPrefix(loc, "/login?stepup=1&next=") {
-		t.Fatalf("stale high-impact approve = %d %q, want a step-up redirect", rr.Code, loc)
+	loc := stepUpLink(rr.Body.String())
+	if rr.Code != http.StatusOK || !strings.HasPrefix(loc, "/login?stepup=1&next=") {
+		t.Fatalf("stale high-impact approve = %d, link %q, want a page linking to a step-up sign-in", rr.Code, loc)
 	}
 	u, _ := url.Parse(loc)
 	if next := u.Query().Get("next"); next != "/requests/cluster-admin-b2?reauth=1" {
@@ -459,8 +459,11 @@ func TestStepUp(t *testing.T) {
 	if err := e.c.Create(context.Background(), testRequest("namespace-admin-d4", "namespace-admin", "app", v1alpha1.PhasePending, "x")); err != nil {
 		t.Fatal(err)
 	}
-	if rr := e.post("/requests/namespace-admin-d4/approve", stale, confirmed(stale, "ack", "1")); rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/login?stepup=1") {
-		t.Fatalf("requireRecentAuth approve = %d %q", rr.Code, rr.Header().Get("Location"))
+	if rr := e.post("/requests/namespace-admin-d4/approve", stale, confirmed(stale, "ack", "1")); !strings.HasPrefix(stepUpLink(rr.Body.String()), "/login?stepup=1") {
+		t.Fatalf("requireRecentAuth approve = %d, want a step-up page", rr.Code)
+	}
+	if got := e.request(t, "namespace-admin-d4").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("step-up page changed the phase to %s", got)
 	}
 	// An ordinary grant doesn't need a fresh sign-in.
 	if rr := e.post("/requests/pod-exec-a1/approve", stale, confirmed(stale)); rr.Code != http.StatusSeeOther || strings.HasPrefix(rr.Header().Get("Location"), "/login") {
@@ -481,6 +484,17 @@ func TestStepUp(t *testing.T) {
 	if got := e.request(t, "cluster-admin-b2").Status.Phase; got != v1alpha1.PhaseApproved {
 		t.Fatalf("phase = %s, want Approved", got)
 	}
+}
+
+// stepUpLink returns the sign-in link on a step-up page.
+func stepUpLink(body string) string {
+	const marker = `<a class="btn btn-primary" href="`
+	i := strings.Index(body, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := body[i+len(marker):]
+	return html.UnescapeString(rest[:strings.Index(rest, `"`)])
 }
 
 func TestSignInCallback(t *testing.T) {
@@ -638,10 +652,13 @@ func TestPagesAndHeaders(t *testing.T) {
 	rr := e.get("/", erin)
 	h := rr.Header()
 	csp := h.Get("Content-Security-Policy")
-	for _, want := range []string{"default-src 'self'", "script-src 'self'", "style-src 'self'", "frame-ancestors 'none'", "form-action 'self' https://idp.example.com"} {
+	for _, want := range []string{"default-src 'self'", "script-src 'self'", "style-src 'self'", "frame-ancestors 'none'", "form-action 'self'"} {
 		if !strings.Contains(csp, want) {
 			t.Errorf("CSP %q lacks %q", csp, want)
 		}
+	}
+	if !strings.HasSuffix(csp, "form-action 'self'") {
+		t.Errorf("CSP %q allows forms to post elsewhere", csp)
 	}
 	if strings.Contains(csp, "unsafe-inline") {
 		t.Error("CSP allows inline code")

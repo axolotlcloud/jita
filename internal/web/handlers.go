@@ -234,9 +234,14 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		return
 	}
 	if action == "approve" && rv.HighImpact && !v.sess.recentAuth(s.now(), s.cfg.StepUpMaxAge.Duration) {
+		// A page with a link, not a redirect: the sign-in then starts as a
+		// normal navigation, which CSP form-action doesn't restrict, so it
+		// works with identity providers that redirect to other origins.
 		s.metrics.decisions.WithLabelValues(action, "step_up").Inc()
-		next := "/requests/" + url.PathEscape(ar.Name) + "?reauth=1"
-		http.Redirect(w, r, "/login?stepup=1&next="+url.QueryEscape(next), http.StatusSeeOther)
+		d := s.page(r, v, "Sign in again")
+		d.Request = &rv
+		d.Next = "/login?stepup=1&next=" + url.QueryEscape("/requests/"+url.PathEscape(ar.Name)+"?reauth=1")
+		s.render(w, r, http.StatusOK, "stepup", d)
 		return
 	}
 

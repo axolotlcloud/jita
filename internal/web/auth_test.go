@@ -168,9 +168,6 @@ func (idp *testIdP) signIn(t *testing.T, a *oidcAuthenticator, claims map[string
 func TestOIDCAuthCodeURL(t *testing.T) {
 	idp := newTestIdP(t)
 	a := idp.authenticator(t, nil)
-	if a.AuthOrigin() != idp.srv.URL {
-		t.Fatalf("AuthOrigin = %q, want %q", a.AuthOrigin(), idp.srv.URL)
-	}
 	for _, stepUp := range []bool{false, true} {
 		raw, err := a.AuthCodeURL("st", "nn", "verifier-0123456789-0123456789-0123456789-0123456789", stepUp)
 		if err != nil {
