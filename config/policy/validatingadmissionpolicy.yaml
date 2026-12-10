@@ -20,6 +20,12 @@ spec:
           - accessrequests
           - accessrequests/status
   variables:
+    # The jita-web ServiceAccount. Change this if you deploy jita-web under
+    # another name or namespace.
+    - name: webServiceAccount
+      expression: "'system:serviceaccount:jita-system:jita-web'"
+    - name: isWeb
+      expression: "request.userInfo.username == variables.webServiceAccount"
     - name: isStatus
       expression: "has(request.subResource) && request.subResource == 'status'"
     - name: isSubject
@@ -50,6 +56,26 @@ spec:
         has(object.status.phase) &&
         object.status.phase == 'Approved' &&
         (!has(oldObject.status) || !has(oldObject.status.phase) || oldObject.status.phase != 'Approved')
+    - name: oldPhase
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.status) && has(oldObject.status.phase)
+        ? oldObject.status.phase : ''
+    - name: newPhase
+      expression: "has(object.status) && has(object.status.phase) ? object.status.phase : ''"
+    - name: approvedBy
+      expression: "has(object.status) && has(object.status.approvedBy) ? object.status.approvedBy : ''"
+    - name: approverEmail
+      expression: >-
+        has(object.status) && has(object.status.approver) && has(object.status.approver.email)
+        ? object.status.approver.email : ''
+    - name: approverGroup
+      expression: >-
+        has(object.status) && has(object.status.approver) && has(object.status.approver.group)
+        ? object.status.approver.group : ''
+    - name: isWebStatusWrite
+      expression: >-
+        variables.isWeb && variables.isStatus && request.operation == 'UPDATE' &&
+        has(object.status) && has(oldObject.status)
     - name: checkCatalog
       expression: "variables.isCreate || variables.isTransitionToApproved"
     - name: matchingGrants
@@ -117,9 +143,51 @@ spec:
         )
       message: "the requester may only update an AccessRequest to set spec.released from false to true"
     - expression: >-
-        !variables.isTransitionToApproved ||
-        (has(object.status.approvedBy) && object.status.approvedBy == request.userInfo.username)
+        !variables.isTransitionToApproved || variables.isWeb ||
+        variables.approvedBy == request.userInfo.username
       message: "status.approvedBy must match the approving user on transition to Approved"
+    - expression: >-
+        !variables.isTransitionToApproved || variables.isWeb || (
+          has(params.spec.approvers) &&
+          params.spec.approvers.exists(a, has(a.kubernetes) && a.kubernetes.username == request.userInfo.username)
+        )
+      message: "only approvers in the default AccessCatalog may approve requests"
+    - expression: "!variables.isWeb || variables.isStatus"
+      message: "the web interface may only write AccessRequest status"
+    - expression: >-
+        !(variables.isWeb && variables.isStatus) ||
+        (variables.oldPhase == 'Pending' && (variables.newPhase == 'Approved' || variables.newPhase == 'Denied')) ||
+        (variables.oldPhase == 'Granted' && variables.newPhase == 'Revoked')
+      message: "the web interface may only approve or deny Pending requests and revoke Granted requests"
+    - expression: >-
+        !(variables.isWeb && variables.isTransitionToApproved) || (
+          has(params.spec.approvers) &&
+          params.spec.approvers.exists(a, has(a.oidc) &&
+            variables.approvedBy.startsWith('oidc:' + a.oidc.issuer + '#') &&
+            size(variables.approvedBy) > size('oidc:' + a.oidc.issuer + '#') &&
+            (has(a.oidc.subject) ? variables.approvedBy == 'oidc:' + a.oidc.issuer + '#' + a.oidc.subject :
+             has(a.oidc.email) ? variables.approverEmail != '' && variables.approverEmail.lowerAscii() == a.oidc.email.lowerAscii() :
+             has(a.oidc.group) && variables.approverGroup == a.oidc.group))
+        )
+      message: "status.approvedBy must be oidc:<issuer>#<subject> for an OIDC approver in the default AccessCatalog"
+    - expression: >-
+        !variables.isWebStatusWrite || (
+          has(object.status.grantRef) == has(oldObject.status.grantRef) &&
+          (!has(object.status.grantRef) || object.status.grantRef == oldObject.status.grantRef) &&
+          has(object.status.expiresAt) == has(oldObject.status.expiresAt) &&
+          (!has(object.status.expiresAt) || object.status.expiresAt == oldObject.status.expiresAt)
+        )
+      message: "the web interface cannot change status.grantRef or status.expiresAt"
+    - expression: >-
+        !variables.isWebStatusWrite || variables.newPhase == 'Approved' || (
+          has(object.status.approvedBy) == has(oldObject.status.approvedBy) &&
+          (!has(object.status.approvedBy) || object.status.approvedBy == oldObject.status.approvedBy) &&
+          has(object.status.approvedAt) == has(oldObject.status.approvedAt) &&
+          (!has(object.status.approvedAt) || object.status.approvedAt == oldObject.status.approvedAt) &&
+          has(object.status.approver) == has(oldObject.status.approver) &&
+          (!has(object.status.approver) || object.status.approver == oldObject.status.approver)
+        )
+      message: "the web interface can only set the approval fields when approving"
     - expression: >-
         !(
           variables.isStatus &&

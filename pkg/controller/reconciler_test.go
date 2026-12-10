@@ -53,8 +53,11 @@ func testApprovers() []v1alpha1.Approver {
 		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "alice"}},
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Subject: "sub-erin"}},
 		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Group: "approvers"}},
+		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Email: "Grace@Example.com"}},
 	}
 }
+
+const webUsername = "system:serviceaccount:jita-system:jita-web"
 
 const (
 	agentAUsername = "system:serviceaccount:jita:agent-a"
@@ -609,6 +612,170 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		if err := controllerClient.Status().Update(ctx, step2); err != nil {
 			t.Fatalf("expected controller transition to Granted to succeed: %v", err)
 		}
+	})
+
+	t.Run("restricts the web interface to approver decisions", func(t *testing.T) {
+		webClient := impersonatedClient(t, cfg, scheme, webUsername, "system:masters")
+		bobClient := impersonatedClient(t, cfg, scheme, "bob", "system:masters")
+
+		// newRequest creates a request and moves it to phase as an administrator.
+		newRequest := func(t *testing.T, phase v1alpha1.Phase) *v1alpha1.AccessRequest {
+			t.Helper()
+			ar := podExecRequest("web-", testRequester)
+			if err := requesterClient.Create(ctx, ar); err != nil {
+				t.Fatalf("create request: %v", err)
+			}
+			if phase == "" {
+				return ar
+			}
+			ar.Status.Phase = phase
+			if phase == v1alpha1.PhaseGranted {
+				ar.Status.ApprovedBy = "alice"
+				ar.Status.GrantRef = "jita-pod-exec-12345678"
+				exp := metav1.NewTime(time.Now().Add(15 * time.Minute).Truncate(time.Second))
+				ar.Status.ExpiresAt = &exp
+			}
+			if err := adminClient.Status().Update(ctx, ar); err != nil {
+				t.Fatalf("set phase %s: %v", phase, err)
+			}
+			return ar
+		}
+		approveAs := func(ar *v1alpha1.AccessRequest, approvedBy string, details *v1alpha1.ApproverDetails) *v1alpha1.AccessRequest {
+			out := ar.DeepCopy()
+			out.Status.Phase = v1alpha1.PhaseApproved
+			out.Status.ApprovedBy = approvedBy
+			out.Status.Approver = details
+			now := metav1.Now()
+			out.Status.ApprovedAt = &now
+			return out
+		}
+		expectDenied := func(t *testing.T, err error, msg string) {
+			t.Helper()
+			if err == nil || !strings.Contains(err.Error(), msg) {
+				t.Fatalf("expected admission to deny with %q, got %v", msg, err)
+			}
+		}
+
+		t.Run("approves a Pending request as a listed OIDC approver", func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				approvedBy string
+				details    *v1alpha1.ApproverDetails
+			}{
+				{name: "subject", approvedBy: "oidc:" + testIssuer + "#sub-erin", details: &v1alpha1.ApproverDetails{Name: "Erin"}},
+				{name: "group", approvedBy: "oidc:" + testIssuer + "#sub-frank", details: &v1alpha1.ApproverDetails{Name: "Frank", Group: "approvers"}},
+				{name: "email ignoring ASCII case", approvedBy: "oidc:" + testIssuer + "#sub-grace", details: &v1alpha1.ApproverDetails{Name: "Grace", Email: "grace@example.COM"}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ar := newRequest(t, v1alpha1.PhasePending)
+					if err := webClient.Status().Update(ctx, approveAs(ar, tc.approvedBy, tc.details)); err != nil {
+						t.Fatalf("expected web approval to be allowed: %v", err)
+					}
+				})
+			}
+		})
+
+		t.Run("rejects approvals that don't identify an OIDC approver", func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				approvedBy string
+				details    *v1alpha1.ApproverDetails
+			}{
+				{name: "own username", approvedBy: webUsername},
+				{name: "Kubernetes approver username", approvedBy: "alice"},
+				{name: "unlisted subject", approvedBy: "oidc:" + testIssuer + "#sub-mallory"},
+				{name: "empty subject", approvedBy: "oidc:" + testIssuer + "#", details: &v1alpha1.ApproverDetails{Group: "approvers"}},
+				{name: "unlisted group", approvedBy: "oidc:" + testIssuer + "#sub-mallory", details: &v1alpha1.ApproverDetails{Group: "developers"}},
+				{name: "group from another issuer", approvedBy: "oidc:https://evil.example.com#sub-erin", details: &v1alpha1.ApproverDetails{Group: "approvers"}},
+				{name: "unlisted email", approvedBy: "oidc:" + testIssuer + "#sub-mallory", details: &v1alpha1.ApproverDetails{Email: "mallory@example.com"}},
+				{name: "name that looks like a group", approvedBy: "oidc:" + testIssuer + "#sub-mallory", details: &v1alpha1.ApproverDetails{Name: "approvers"}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ar := newRequest(t, v1alpha1.PhasePending)
+					err := webClient.Status().Update(ctx, approveAs(ar, tc.approvedBy, tc.details))
+					expectDenied(t, err, "OIDC approver")
+				})
+			}
+		})
+
+		t.Run("allows only Pending to Approved or Denied and Granted to Revoked", func(t *testing.T) {
+			for _, tc := range []struct {
+				from, to v1alpha1.Phase
+				allowed  bool
+			}{
+				{from: v1alpha1.PhasePending, to: v1alpha1.PhaseDenied, allowed: true},
+				{from: v1alpha1.PhaseGranted, to: v1alpha1.PhaseRevoked, allowed: true},
+				{from: "", to: v1alpha1.PhaseApproved},
+				{from: "", to: v1alpha1.PhaseDenied},
+				{from: v1alpha1.PhasePending, to: v1alpha1.PhaseRevoked},
+				{from: v1alpha1.PhasePending, to: v1alpha1.PhaseGranted},
+				{from: v1alpha1.PhasePending, to: v1alpha1.PhaseExpired},
+				{from: v1alpha1.PhaseGranted, to: v1alpha1.PhaseExpired},
+				{from: v1alpha1.PhaseGranted, to: v1alpha1.PhaseDenied},
+				{from: v1alpha1.PhaseDenied, to: v1alpha1.PhasePending},
+				{from: v1alpha1.PhaseRevoked, to: v1alpha1.PhaseGranted},
+			} {
+				t.Run(fmt.Sprintf("%s to %s", tc.from, tc.to), func(t *testing.T) {
+					ar := newRequest(t, tc.from)
+					next := ar.DeepCopy()
+					if tc.to == v1alpha1.PhaseApproved {
+						next = approveAs(ar, "oidc:"+testIssuer+"#sub-erin", nil)
+					}
+					next.Status.Phase = tc.to
+					err := webClient.Status().Update(ctx, next)
+					if tc.allowed && err != nil {
+						t.Fatalf("expected web transition to be allowed: %v", err)
+					}
+					if !tc.allowed {
+						expectDenied(t, err, "may only approve or deny Pending requests")
+					}
+				})
+			}
+		})
+
+		t.Run("can't change approval or grant fields on deny or revoke", func(t *testing.T) {
+			ar := newRequest(t, v1alpha1.PhasePending)
+			deny := ar.DeepCopy()
+			deny.Status.Phase = v1alpha1.PhaseDenied
+			deny.Status.ApprovedBy = "oidc:" + testIssuer + "#sub-erin"
+			expectDenied(t, webClient.Status().Update(ctx, deny), "only set the approval fields when approving")
+
+			granted := newRequest(t, v1alpha1.PhaseGranted)
+			revoke := granted.DeepCopy()
+			revoke.Status.Phase = v1alpha1.PhaseRevoked
+			revoke.Status.ApprovedBy = "oidc:" + testIssuer + "#sub-erin"
+			expectDenied(t, webClient.Status().Update(ctx, revoke), "only set the approval fields when approving")
+
+			revoke = granted.DeepCopy()
+			revoke.Status.Phase = v1alpha1.PhaseRevoked
+			revoke.Status.GrantRef = "jita-pod-exec-other"
+			expectDenied(t, webClient.Status().Update(ctx, revoke), "cannot change status.grantRef")
+
+			pending := newRequest(t, v1alpha1.PhasePending)
+			approve := approveAs(pending, "oidc:"+testIssuer+"#sub-erin", nil)
+			exp := metav1.NewTime(time.Now().Add(24 * time.Hour).Truncate(time.Second))
+			approve.Status.ExpiresAt = &exp
+			expectDenied(t, webClient.Status().Update(ctx, approve), "cannot change status.grantRef or status.expiresAt")
+		})
+
+		t.Run("can't create or update requests", func(t *testing.T) {
+			expectDenied(t, webClient.Create(ctx, podExecRequest("web-create-", testRequester)), "must be the ServiceAccount creating the request")
+
+			ar := newRequest(t, v1alpha1.PhasePending)
+			relPatch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
+			expectDenied(t, webClient.Patch(ctx, ar, relPatch), "may only write AccessRequest status")
+			labelPatch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"x":"y"}}}`))
+			expectDenied(t, webClient.Patch(ctx, ar, labelPatch), "may only write AccessRequest status")
+		})
+
+		t.Run("CLI approvers must be listed and can't claim an OIDC identity", func(t *testing.T) {
+			ar := newRequest(t, v1alpha1.PhasePending)
+			expectDenied(t, bobClient.Status().Update(ctx, approveAs(ar, "bob", nil)), "only approvers in the default AccessCatalog")
+			expectDenied(t, aliceClient.Status().Update(ctx, approveAs(ar, "oidc:"+testIssuer+"#sub-erin", nil)), "must match the approving user")
+			if err := aliceClient.Status().Update(ctx, approveAs(ar, "alice", nil)); err != nil {
+				t.Fatalf("expected a listed CLI approver to approve: %v", err)
+			}
+		})
 	})
 
 	t.Run("fails closed when default AccessCatalog is deleted", func(t *testing.T) {
