@@ -234,9 +234,9 @@ The controller doesn't rely on the policy alone: it computes `grantRef`, `grante
 
 ## Releases
 
-[release-please](https://github.com/googleapis/release-please) cuts releases from the Conventional Commits on `main`. After each push to `main` it opens or updates a release pull request that bumps the version, updates `CHANGELOG.md`, and updates the version in `flake.nix` and the image tag in `config/controller/kustomization.yaml`. While jita is below 1.0.0, `feat` commits bump the minor version and `fix` commits the patch version. Merging the release pull request tags `vX.Y.Z` and publishes a GitHub release.
+[axolotlcloud/releases](https://github.com/axolotlcloud/releases) runs [release-please](https://github.com/googleapis/release-please) for jita from the Conventional Commits on `main`, using this repository's `release-please-config.json` and `.release-please-manifest.json`. After each push to `main`, the `request-release` job in `ci.yaml` asks it to open or update a release pull request that bumps the version, updates `CHANGELOG.md`, and updates the version in `flake.nix` and the image tag in `config/controller/kustomization.yaml`. While jita is below 1.0.0, `feat` commits bump the minor version and `fix` commits the patch version. Merging the release pull request creates the GitHub release and its `vX.Y.Z` tag. Nobody tags by hand.
 
-Each release publishes:
+The tag push runs `release.yaml`, which publishes:
 
 - The container image `ghcr.io/axolotlcloud/jita:X.Y.Z` (also tagged `X.Y`) for `linux/amd64` and `linux/arm64`. The release notes list its digest; pin `ghcr.io/axolotlcloud/jita@sha256:...` for an immutable reference.
 - The `jita` CLI for Linux and macOS on amd64 and arm64 (`jita-<os>-<arch>`), with SHA-256 checksums in `checksums.txt`, attached to the [GitHub release](https://github.com/axolotlcloud/jita/releases).
