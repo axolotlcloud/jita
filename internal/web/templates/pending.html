@@ -1,0 +1,11 @@
+{{define "content"}}
+<div class="page-head">
+  <div><h1>Pending</h1><p class="lede">Requests waiting for your decision, oldest first.</p></div>
+  {{template "live" .}}
+</div>
+{{template "flash" .}}
+<div id="live" data-live>
+{{if .Requests}}<div class="stack">{{range .Requests}}{{template "card" (dict "P" $ "R" . "Return" "pending")}}{{end}}</div>
+{{else}}{{template "empty" (dict "Icon" "check" "Title" "All caught up" "Body" (pick .NotificationsEnabled "No requests are waiting. New ones appear here and in your notification channel as they arrive." "No requests are waiting. New ones appear here as they arrive.") "Link" "/history" "LinkText" "See history")}}{{end}}
+</div>
+{{end}}

@@ -1,0 +1,614 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/controller"
+	"github.com/axolotlcloud/jita/pkg/provider"
+	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
+)
+
+func TestParseRequestArgs(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		want    requestParams
+		wantErr bool
+	}{
+		{
+			name: "targetless 3 args",
+			args: []string{"cluster-admin", "15m", "inspect cluster"},
+			want: requestParams{
+				Grant:    "cluster-admin",
+				Duration: 15 * time.Minute,
+				Reason:   "inspect cluster",
+			},
+		},
+		{
+			name: "targeted 4 args",
+			args: []string{"pod-exec", "prod", "30m", "debug pod"},
+			want: requestParams{
+				Grant:    "pod-exec",
+				Target:   "prod",
+				Duration: 30 * time.Minute,
+				Reason:   "debug pod",
+			},
+		},
+		{
+			name:    "invalid duration",
+			args:    []string{"pod-exec", "prod", "forever", "debug"},
+			wantErr: true,
+		},
+		{
+			name:    "non-positive duration",
+			args:    []string{"pod-exec", "prod", "0s", "debug"},
+			wantErr: true,
+		},
+		{
+			name:    "empty reason",
+			args:    []string{"pod-exec", "prod", "15m", "   "},
+			wantErr: true,
+		},
+		{
+			name:    "too few args",
+			args:    []string{"pod-exec", "15m"},
+			wantErr: true,
+		},
+		{
+			name:    "too many args",
+			args:    []string{"a", "b", "15m", "c", "d"},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseRequestArgs(tc.args)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %+v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSafe(t *testing.T) {
+	for in, want := range map[string]string{
+		"app":                 "app",
+		"debug a pod":         "debug a pod",
+		"app\x1b[1A\x1b[2K\r": `"app\x1b[1A\x1b[2K\r"`,
+		"row\tfake\n":         `"row\tfake\n"`,
+		"evil\u202etxt":       `"evil\u202etxt"`,
+	} {
+		if got := safe(in); got != want {
+			t.Errorf("safe(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+func runCLI(t *testing.T, ctx context.Context, cfg *rest.Config, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	return runCLIWithInput(t, ctx, cfg, "", args...)
+}
+
+func runCLIWithInput(t *testing.T, ctx context.Context, cfg *rest.Config, input string, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	app := &App{
+		Config: cfg,
+		Stdin:  strings.NewReader(input),
+		Stdout: &outBuf,
+		Stderr: &errBuf,
+	}
+	cmd := app.NewRootCommand()
+	cmd.SetArgs(args)
+	err = cmd.ExecuteContext(ctx)
+	return outBuf.String(), errBuf.String(), err
+}
+
+func applyDocs(t *testing.T, ctx context.Context, c client.Client, path string, targets ...client.Object) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	dec := yamlutil.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
+	for _, obj := range targets {
+		if err := dec.Decode(obj); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatalf("create from %s: %v", path, err)
+		}
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected extra doc in %s: %v", path, err)
+	}
+}
+
+func TestCLIIntegration(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		admissionv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatalf("add to scheme: %v", err)
+		}
+	}
+
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+	}
+	baseCfg, err := env.Start()
+	if err != nil {
+		t.Fatalf("start envtest: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Errorf("stop envtest: %v", err)
+		}
+	})
+
+	ctx := context.Background()
+	adminClient, err := client.New(baseCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	for _, ns := range []string{"jita", "app"} {
+		if err := adminClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatalf("create namespace %s: %v", ns, err)
+		}
+	}
+
+	var accessCatalog v1alpha1.AccessCatalog
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers,
+		v1alpha1.Approver{Kubernetes: &v1alpha1.KubernetesApprover{Username: "alice"}},
+		v1alpha1.Approver{Kubernetes: &v1alpha1.KubernetesApprover{Group: "platform-admins"}},
+	)
+	if err := adminClient.Update(ctx, &accessCatalog); err != nil {
+		t.Fatalf("add approver to AccessCatalog: %v", err)
+	}
+	var vap admissionv1.ValidatingAdmissionPolicy
+	var vapBinding admissionv1.ValidatingAdmissionPolicyBinding
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"), &vap, &vapBinding)
+
+	var requesterRole rbacv1.Role
+	var requesterBinding rbacv1.RoleBinding
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "requester_rbac.yaml"), &requesterRole, &requesterBinding)
+
+	var approverRole rbacv1.Role
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "approver_rbac.yaml"), &approverRole)
+	approverBinding := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-alice", Namespace: "jita"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
+		Subjects:   []rbacv1.Subject{{Kind: "User", Name: "alice", APIGroup: rbacv1.GroupName}},
+	}
+	groupApproverBinding := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-platform-admins", Namespace: "jita"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
+		Subjects:   []rbacv1.Subject{{Kind: "Group", Name: "platform-admins", APIGroup: rbacv1.GroupName}},
+	}
+	catalogReader := &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-catalog-reader"},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{"jita.axolotl.cloud"}, Resources: []string{"accesscatalogs"}, Verbs: []string{"get"}},
+		},
+	}
+	catalogReaderBinding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-catalog-reader-platform-admins"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "jita-catalog-reader"},
+		Subjects:   []rbacv1.Subject{{Kind: "Group", Name: "platform-admins", APIGroup: rbacv1.GroupName}},
+	}
+	for _, obj := range []client.Object{groupApproverBinding, catalogReader, catalogReaderBinding} {
+		if err := adminClient.Create(ctx, obj); err != nil {
+			t.Fatalf("create %T: %v", obj, err)
+		}
+	}
+	if err := adminClient.Create(ctx, approverBinding); err != nil {
+		t.Fatalf("create approver binding: %v", err)
+	}
+
+	k8sProv := k8sprovider.New("jita", "jita-system")
+	controllerCfg := rest.CopyConfig(baseCfg)
+	controllerCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:jita-system:jita-controller",
+		Groups:   []string{"system:masters"},
+	}
+	mgr, err := ctrl.NewManager(controllerCfg, ctrl.Options{
+		Scheme:                 scheme,
+		Cache:                  controller.CacheOptions("jita", k8sProv),
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		LeaderElection:         false,
+	})
+	if err != nil {
+		t.Fatalf("create manager: %v", err)
+	}
+	reconciler := &controller.AccessRequestReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Providers: []provider.Provider{k8sProv},
+		Namespace: "jita",
+	}
+	if err := reconciler.SetupWithManager(mgr); err != nil {
+		t.Fatalf("setup reconciler: %v", err)
+	}
+	mgrCtx, cancelMgr := context.WithCancel(context.Background())
+	mgrDone := make(chan error, 1)
+	go func() { mgrDone <- mgr.Start(mgrCtx) }()
+	t.Cleanup(func() {
+		cancelMgr()
+		if err := <-mgrDone; err != nil {
+			t.Errorf("manager exited with error: %v", err)
+		}
+	})
+	if !mgr.GetCache().WaitForCacheSync(mgrCtx) {
+		t.Fatal("cache sync failed")
+	}
+
+	requesterCfg := rest.CopyConfig(baseCfg)
+	requesterCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:jita:jita-requester",
+		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:jita"},
+	}
+	approverCfg := rest.CopyConfig(baseCfg)
+	approverCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "alice",
+		Groups:   []string{"system:authenticated"},
+	}
+
+	groupApproverCfg := rest.CopyConfig(baseCfg)
+	groupApproverCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "heidi",
+		Groups:   []string{"system:authenticated", "platform-admins"},
+	}
+
+	findNewestRequest := func(t *testing.T, prefix string) string {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			var list v1alpha1.AccessRequestList
+			if err := adminClient.List(ctx, &list, client.InNamespace("jita")); err == nil {
+				for i := range list.Items {
+					if strings.HasPrefix(list.Items[i].Name, prefix) && list.Items[i].Status.Phase == v1alpha1.PhasePending {
+						return list.Items[i].Name
+					}
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for pending request with prefix %q", prefix)
+		return ""
+	}
+
+	t.Run("a group approver's approval records the group", func(t *testing.T) {
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := runCLI(t, ctx, requesterCfg, "request", "pod-exec", "app", "15m", "group approval")
+			done <- err
+		}()
+		reqName := findNewestRequest(t, "pod-exec-")
+		if _, _, err := runCLI(t, ctx, groupApproverCfg, "approve", "--yes", reqName); err != nil {
+			t.Fatalf("jita approve as a group approver failed: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("jita request failed: %v", err)
+		}
+		var ar v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		if ar.Status.ApprovedBy != "heidi" || ar.Status.Approver == nil || ar.Status.Approver.Group != "platform-admins" {
+			t.Fatalf("approval = %q %+v, want heidi via platform-admins", ar.Status.ApprovedBy, ar.Status.Approver)
+		}
+		if _, _, err := runCLI(t, ctx, requesterCfg, "release", reqName); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+	})
+
+	t.Run("request, approve, ls, and release", func(t *testing.T) {
+		reqDone := make(chan struct {
+			stdout string
+			err    error
+		}, 1)
+		go func() {
+			out, _, err := runCLI(t, ctx, requesterCfg, "request", "secrets-reader", "app", "30m", "read config")
+			reqDone <- struct {
+				stdout string
+				err    error
+			}{stdout: out, err: err}
+		}()
+
+		reqName := findNewestRequest(t, "secrets-reader-")
+
+		out, prompt, err := runCLIWithInput(t, ctx, approverCfg, "y\n", "approve", reqName)
+		if err != nil {
+			t.Fatalf("jita approve failed: %v", err)
+		}
+		if !strings.Contains(out, "approved "+reqName+" as alice") {
+			t.Fatalf("unexpected approve output: %q", out)
+		}
+		for _, want := range []string{"jita/jita-requester", "secrets-reader", "app", "30m0s", "read config", "Approve this request? [y/N]"} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("approve prompt is missing %q:\n%s", want, prompt)
+			}
+		}
+
+		res := <-reqDone
+		if res.err != nil {
+			t.Fatalf("jita request failed: %v (stdout=%q)", res.err, res.stdout)
+		}
+		if !strings.Contains(res.stdout, reqName) || !strings.Contains(res.stdout, "granted:") {
+			t.Fatalf("unexpected request stdout: %q", res.stdout)
+		}
+
+		var created v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &created); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		wantRequester := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"}
+		if created.Spec.Requester != wantRequester {
+			t.Fatalf("spec.requester = %+v, want %+v", created.Spec.Requester, wantRequester)
+		}
+
+		lsOut, _, err := runCLI(t, ctx, requesterCfg, "ls")
+		if err != nil {
+			t.Fatalf("jita ls failed: %v", err)
+		}
+		if !strings.Contains(lsOut, reqName) || !strings.Contains(lsOut, "jita/jita-requester") || !strings.Contains(lsOut, "Granted") || !strings.Contains(lsOut, "alice") {
+			t.Fatalf("unexpected ls output:\n%s", lsOut)
+		}
+
+		relOut, _, err := runCLI(t, ctx, requesterCfg, "release", reqName)
+		if err != nil {
+			t.Fatalf("jita release failed: %v", err)
+		}
+		if !strings.Contains(relOut, "released "+reqName) {
+			t.Fatalf("unexpected release output: %q", relOut)
+		}
+
+		relOut2, _, err := runCLI(t, ctx, requesterCfg, "release", reqName)
+		if err != nil {
+			t.Fatalf("second jita release failed: %v", err)
+		}
+		if !strings.Contains(relOut2, "already released") {
+			t.Fatalf("unexpected second release output: %q", relOut2)
+		}
+	})
+
+	t.Run("approve does nothing unless confirmed, and escapes what it shows", func(t *testing.T) {
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "pod-exec-", Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				Grant:     "pod-exec",
+				Target:    "app",
+				Reason:    "fix\x1b[2K\rapproved by everyone",
+			},
+		}
+		requesterClient, err := client.New(requesterCfg, client.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatalf("create requester client: %v", err)
+		}
+		if err := requesterClient.Create(ctx, ar); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		reqName := findNewestRequest(t, ar.Name)
+
+		for _, input := range []string{"", "n\n", "maybe\n"} {
+			_, prompt, err := runCLIWithInput(t, ctx, approverCfg, input, "approve", reqName)
+			var exitErr *ExitError
+			if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+				t.Fatalf("expected ExitError(1) for input %q, got %v", input, err)
+			}
+			if strings.ContainsRune(prompt, '\x1b') || !strings.Contains(prompt, `"fix\x1b[2K\rapproved by everyone"`) {
+				t.Fatalf("approve prompt doesn't escape the reason:\n%q", prompt)
+			}
+		}
+		var cur v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(ar), &cur); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		if cur.Status.Phase != v1alpha1.PhasePending {
+			t.Fatalf("phase = %q, want Pending after declining", cur.Status.Phase)
+		}
+		if _, _, err := runCLI(t, ctx, approverCfg, "deny", reqName); err != nil {
+			t.Fatalf("deny: %v", err)
+		}
+	})
+
+	t.Run("request refuses identities that aren't ServiceAccounts", func(t *testing.T) {
+		_, _, err := runCLI(t, ctx, approverCfg, "request", "secrets-reader", "app", "30m", "not a service account")
+		if err == nil || !strings.Contains(err.Error(), "must be created by a ServiceAccount") {
+			t.Fatalf("expected a non-ServiceAccount request to fail, got %v", err)
+		}
+	})
+
+	t.Run("request and deny exits with code 1", func(t *testing.T) {
+		reqDone := make(chan error, 1)
+		go func() {
+			_, _, err := runCLI(t, ctx, requesterCfg, "request", "pod-operator", "app", "30m", "restart pod")
+			reqDone <- err
+		}()
+
+		reqName := findNewestRequest(t, "pod-operator-")
+		if _, _, err := runCLI(t, ctx, approverCfg, "deny", reqName, "--reason", "not needed"); err != nil {
+			t.Fatalf("jita deny failed: %v", err)
+		}
+
+		err := <-reqDone
+		var exitErr *ExitError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			t.Fatalf("expected ExitError(1), got %v", err)
+		}
+	})
+
+	t.Run("revoke deletes binding", func(t *testing.T) {
+		reqDone := make(chan error, 1)
+		go func() {
+			_, _, err := runCLI(t, ctx, requesterCfg, "request", "cluster-admin", "15m", "check cluster")
+			reqDone <- err
+		}()
+
+		reqName := findNewestRequest(t, "cluster-admin-")
+		if _, _, err := runCLI(t, ctx, approverCfg, "approve", "--yes", reqName); err != nil {
+			t.Fatalf("approve failed: %v", err)
+		}
+		if err := <-reqDone; err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+
+		if _, _, err := runCLI(t, ctx, approverCfg, "revoke", reqName); err != nil {
+			t.Fatalf("revoke failed: %v", err)
+		}
+
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			var ar v1alpha1.AccessRequest
+			if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err == nil && ar.Status.Phase == v1alpha1.PhaseRevoked {
+				var crb rbacv1.ClusterRoleBinding
+				if apierrors.IsNotFound(adminClient.Get(ctx, types.NamespacedName{Name: ar.Status.GrantRef}, &crb)) {
+					return
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for revoked binding deletion")
+	})
+
+	t.Run("run stops the command with SIGTERM and releases when cancelled", func(t *testing.T) {
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() {
+			_, _, err := runCLI(t, runCtx, requesterCfg, "run", "pod-exec", "app", "15m", "interrupted", "--", "sh", "-c", "exec sleep 30")
+			runDone <- err
+		}()
+
+		reqName := findNewestRequest(t, "pod-exec-")
+		if _, _, err := runCLI(t, ctx, approverCfg, "approve", "--yes", reqName); err != nil {
+			t.Fatalf("approve failed: %v", err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			var ar v1alpha1.AccessRequest
+			if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err == nil && ar.Status.Phase == v1alpha1.PhaseGranted {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for Granted")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		time.Sleep(500 * time.Millisecond)
+		cancel()
+
+		err := <-runDone
+		var exitErr *ExitError
+		if !errors.As(err, &exitErr) || exitErr.Code != 128+15 {
+			t.Fatalf("expected ExitError(143) for a command stopped by SIGTERM, got %v", err)
+		}
+		var ar v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		if !ar.Spec.Released {
+			t.Fatalf("expected request %s to be released after cancellation", reqName)
+		}
+	})
+
+	t.Run("run preserves command flags, propagates exit code, and always releases", func(t *testing.T) {
+		runDone := make(chan struct {
+			stdout string
+			err    error
+		}, 1)
+		go func() {
+			out, _, err := runCLI(t, ctx, requesterCfg, "run", "pod-exec", "app", "15m", "run echo", "--", "sh", "-c", "printf '%s' 'hello-world'")
+			runDone <- struct {
+				stdout string
+				err    error
+			}{stdout: out, err: err}
+		}()
+
+		reqName1 := findNewestRequest(t, "pod-exec-")
+		if _, _, err := runCLI(t, ctx, approverCfg, "approve", "--yes", reqName1); err != nil {
+			t.Fatalf("approve failed: %v", err)
+		}
+		res1 := <-runDone
+		if res1.err != nil {
+			t.Fatalf("jita run failed: %v", res1.err)
+		}
+		if res1.stdout != "hello-world" {
+			t.Fatalf("stdout = %q, want %q", res1.stdout, "hello-world")
+		}
+
+		var ar1 v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName1}, &ar1); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		if !ar1.Spec.Released {
+			t.Fatalf("expected request %s to be released after run", reqName1)
+		}
+
+		runDone2 := make(chan error, 1)
+		go func() {
+			_, _, err := runCLI(t, ctx, requesterCfg, "run", "namespace-admin", "app", "15m", "failing cmd", "--", "sh", "-c", "exit 42")
+			runDone2 <- err
+		}()
+
+		reqName2 := findNewestRequest(t, "namespace-admin-")
+		if _, _, err := runCLI(t, ctx, approverCfg, "approve", "--yes", reqName2); err != nil {
+			t.Fatalf("approve failed: %v", err)
+		}
+		err2 := <-runDone2
+		var exitErr *ExitError
+		if !errors.As(err2, &exitErr) || exitErr.Code != 42 {
+			t.Fatalf("expected ExitError(42), got %v", err2)
+		}
+
+		var ar2 v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName2}, &ar2); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		if !ar2.Spec.Released {
+			t.Fatalf("expected request %s to be released even after non-zero exit", reqName2)
+		}
+	})
+}

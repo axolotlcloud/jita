@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test # the main ruleset requires a check named exactly "test"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+          disable-sudo-and-containers: true
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Check generated code
+        run: |
+          go tool controller-gen object paths=./api/...
+          go tool controller-gen crd paths=./api/... output:crd:dir=config/crd/bases
+          git diff --exit-code
+
+      - name: Build manifests
+        run: |
+          kubectl kustomize config > /dev/null
+          kubectl kustomize config/web > /dev/null
+
+      - name: Test
+        run: |
+          KUBEBUILDER_ASSETS="$(go tool setup-envtest use -p path 1.37.x)"
+          export KUBEBUILDER_ASSETS
+          go test -race ./...
+
+      - name: Lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+
+  request-release:
+    name: Request release
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions: {}
+    uses: axolotlcloud/workflows/.github/workflows/request-release.yaml@ee2d24ada702e522cad29c2e8d28fd22ed03bea4 # v1.0.0
+    secrets:
+      RELEASE_TRIGGER_APP_PRIVATE_KEY: ${{ secrets.RELEASE_TRIGGER_APP_PRIVATE_KEY }}

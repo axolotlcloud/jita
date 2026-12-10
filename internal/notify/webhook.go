@@ -1,0 +1,113 @@
+package notify
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+// Webhook posts events as JSON with X-Jita-Event, X-Jita-Delivery (a random
+// ID), and X-Jita-Timestamp (Unix seconds) headers. When a secret is set, it
+// signs "<timestamp>.<body>" with HMAC-SHA256 in X-Jita-Signature-256 as
+// sha256=<hex>, so receivers can reject old or replayed deliveries.
+type Webhook struct {
+	name     string
+	endpoint string
+	secret   []byte
+	client   *http.Client
+}
+
+// NewWebhook returns a generic JSON webhook notifier.
+func NewWebhook(name, endpoint string, secret []byte) *Webhook {
+	if name == "" {
+		name = "webhook"
+	}
+	return &Webhook{name: name, endpoint: endpoint, secret: secret, client: newHTTPClient()}
+}
+
+func (w *Webhook) Name() string { return w.name }
+
+// WebhookPayload is the JSON body of a generic webhook. Request fields are
+// requester-controlled; receivers must not render them as markup.
+type WebhookPayload struct {
+	Event    EventKind        `json:"event"`
+	Time     time.Time        `json:"time"`
+	Request  WebhookRequest   `json:"request"`
+	Decision *WebhookDecision `json:"decision,omitempty"`
+}
+
+// WebhookRequest describes the request in a webhook payload.
+type WebhookRequest struct {
+	Name            string `json:"name"`
+	Requester       string `json:"requester"`
+	Grant           string `json:"grant"`
+	Target          string `json:"target"`
+	DurationSeconds int64  `json:"durationSeconds"`
+	Reason          string `json:"reason"`
+	HighImpact      bool   `json:"highImpact"`
+	URL             string `json:"url"`
+}
+
+// WebhookDecision describes a decision in a webhook payload.
+type WebhookDecision struct {
+	Outcome       string `json:"outcome"`
+	DecidedBy     string `json:"decidedBy,omitempty"`
+	DecidedByName string `json:"decidedByName,omitempty"`
+}
+
+// WebhookBody builds the webhook body for ev.
+func WebhookBody(ev Event) ([]byte, error) {
+	p := WebhookPayload{
+		Event: ev.Kind,
+		Time:  ev.Time.UTC(),
+		Request: WebhookRequest{
+			Name:            ev.Name,
+			Requester:       ev.Requester,
+			Grant:           ev.Grant,
+			Target:          ev.Target,
+			DurationSeconds: int64(ev.Duration / time.Second),
+			Reason:          Clean(ev.Reason, 1024),
+			HighImpact:      ev.HighImpact,
+			URL:             ev.URL,
+		},
+	}
+	if ev.Kind == EventDecided {
+		p.Decision = &WebhookDecision{Outcome: ev.Outcome, DecidedBy: ev.DecidedBy, DecidedByName: ev.DecidedByName}
+	}
+	return json.Marshal(p)
+}
+
+// Sign returns the X-Jita-Signature-256 value for a delivery sent at
+// timestamp (Unix seconds) with body.
+func Sign(secret []byte, timestamp string, body []byte) string {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(timestamp + "."))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (w *Webhook) Notify(ctx context.Context, ev Event) error {
+	body, err := WebhookBody(ev)
+	if err != nil {
+		return err
+	}
+	id := make([]byte, 16)
+	_, _ = rand.Read(id)
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	h := http.Header{
+		"Content-Type":     {"application/json"},
+		"X-Jita-Event":     {string(ev.Kind)},
+		"X-Jita-Delivery":  {hex.EncodeToString(id)},
+		"X-Jita-Timestamp": {ts},
+	}
+	if len(w.secret) > 0 {
+		h.Set("X-Jita-Signature-256", Sign(w.secret, ts, body))
+	}
+	return post(ctx, w.client, w.endpoint, body, h)
+}

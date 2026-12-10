@@ -1,0 +1,23 @@
+# Lets approvers list requests and approve, deny, or revoke them. Bind it to
+# your approvers in your overlay; the admission policy requires
+# status.approvedBy and status.decidedBy to name the approver.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-approver
+  namespace: jita
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessrequests
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessrequests/status
+    verbs:
+      - update

@@ -1,0 +1,302 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jita-accessrequest
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: jita.axolotl.cloud/v1alpha1
+    kind: AccessCatalog
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - jita.axolotl.cloud
+        apiVersions:
+          - v1alpha1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - accessrequests
+          - accessrequests/status
+  variables:
+    # The identities that run jita controllers. Only they can write the
+    # controller-owned status fields and phases. Add the ServiceAccount of each
+    # out-of-tree provider controller here.
+    - name: controllerUsernames
+      expression: "['system:serviceaccount:jita-system:jita-controller']"
+    - name: isController
+      expression: "request.userInfo.username in variables.controllerUsernames"
+    # The jita-web ServiceAccount. Change this if you deploy jita-web under
+    # another name or namespace.
+    - name: webServiceAccount
+      expression: "'system:serviceaccount:jita-system:jita-web'"
+    - name: isWeb
+      expression: "request.userInfo.username == variables.webServiceAccount"
+    # Keep this equal to the controller's --pending-timeout.
+    - name: pendingTimeout
+      expression: "duration('1h')"
+    - name: isStatus
+      expression: "has(request.subResource) && request.subResource == 'status'"
+    - name: isSubject
+      expression: >-
+        params.spec.subjects.exists(s,
+          request.userInfo.username == 'system:serviceaccount:' + s['namespace'] + ':' + s.name)
+    # On UPDATE the requester comes from the stored object, so it can't be
+    # changed to pass these checks.
+    - name: storedSpec
+      expression: "request.operation == 'UPDATE' ? oldObject.spec : object.spec"
+    - name: isRequester
+      expression: >-
+        has(variables.storedSpec.requester) &&
+        request.userInfo.username == 'system:serviceaccount:' + variables.storedSpec.requester['namespace'] + ':' + variables.storedSpec.requester.name
+    - name: requesterIsSubject
+      expression: >-
+        has(object.spec.requester) &&
+        params.spec.subjects.exists(s,
+          s['namespace'] == object.spec.requester['namespace'] && s.name == object.spec.requester.name)
+    - name: isCreate
+      expression: "request.operation == 'CREATE' && !variables.isStatus"
+    - name: isSpecUpdate
+      expression: "request.operation == 'UPDATE' && !variables.isStatus"
+    - name: isTransitionToApproved
+      expression: >-
+        variables.isStatus &&
+        has(object.status) &&
+        has(object.status.phase) &&
+        object.status.phase == 'Approved' &&
+        (!has(oldObject.status) || !has(oldObject.status.phase) || oldObject.status.phase != 'Approved')
+    - name: oldPhase
+      expression: "request.operation == 'UPDATE' ? oldObject.?status.?phase.orValue('') : ''"
+    - name: newPhase
+      expression: "object.?status.?phase.orValue('')"
+    # The status field groups below are only meaningful on status writes,
+    # which are always UPDATEs.
+    - name: controllerFieldsChanged
+      expression: >-
+        object.?status.?provider != oldObject.?status.?provider ||
+        object.?status.?grantRef != oldObject.?status.?grantRef ||
+        object.?status.?grantedAt != oldObject.?status.?grantedAt ||
+        object.?status.?expiresAt != oldObject.?status.?expiresAt ||
+        object.?status.?conditions != oldObject.?status.?conditions
+    - name: approvalFieldsChanged
+      expression: >-
+        object.?status.?approvedBy != oldObject.?status.?approvedBy ||
+        object.?status.?approvedAt != oldObject.?status.?approvedAt ||
+        object.?status.?approver != oldObject.?status.?approver
+    - name: decisionFieldsChanged
+      expression: >-
+        object.?status.?decidedBy != oldObject.?status.?decidedBy ||
+        object.?status.?decidedAt != oldObject.?status.?decidedAt ||
+        object.?status.?decisionReason != oldObject.?status.?decisionReason
+    - name: isDecision
+      expression: >-
+        variables.isStatus && variables.oldPhase != variables.newPhase &&
+        variables.newPhase in ['Denied', 'Revoked']
+    # Whether status.decidedBy names the identity writing it.
+    - name: decidedByCaller
+      expression: "object.?status.?decidedBy.orValue('') == request.userInfo.username"
+    - name: approvedBy
+      expression: "object.?status.?approvedBy.orValue('')"
+    - name: approverEmail
+      expression: "object.?status.?approver.?email.orValue('')"
+    - name: approverGroup
+      expression: "object.?status.?approver.?group.orValue('')"
+    # A Kubernetes approver: listed by username, or a member of a listed group.
+    # ServiceAccounts are approvers only when listed by username.
+    - name: isKubernetesApprover
+      expression: >-
+        has(params.spec.approvers) &&
+        params.spec.approvers.exists(a, has(a.kubernetes) && (
+          (has(a.kubernetes.username) && a.kubernetes.username == request.userInfo.username) ||
+          (has(a.kubernetes.group) &&
+            !request.userInfo.username.startsWith('system:serviceaccount:') &&
+            a.kubernetes.group in request.userInfo.?groups.orValue([]))
+        ))
+    # Whether a Kubernetes approval records how its approver matched: listed
+    # by username with no status.approver.group, or by the group in it.
+    - name: approvalRecordsKubernetesApprover
+      expression: >-
+        has(params.spec.approvers) &&
+        params.spec.approvers.exists(a, has(a.kubernetes) && (
+          (has(a.kubernetes.username) && a.kubernetes.username == request.userInfo.username &&
+            variables.approverGroup == '') ||
+          (has(a.kubernetes.group) &&
+            !request.userInfo.username.startsWith('system:serviceaccount:') &&
+            a.kubernetes.group in request.userInfo.?groups.orValue([]) &&
+            variables.approverGroup == a.kubernetes.group)
+        ))
+    # Whether status.approvedBy is oidc:<issuer>#<subject> for an OIDC approver.
+    # Email and group approvers are matched through status.approver, which
+    # records only the email or group that matched.
+    - name: approvalRecordsOIDCApprover
+      expression: >-
+        has(params.spec.approvers) &&
+        params.spec.approvers.exists(a, has(a.oidc) &&
+          variables.approvedBy.startsWith('oidc:' + a.oidc.issuer + '#') &&
+          size(variables.approvedBy) > size('oidc:' + a.oidc.issuer + '#') &&
+          (has(a.oidc.subject)
+            ? variables.approvedBy == 'oidc:' + a.oidc.issuer + '#' + a.oidc.subject &&
+              variables.approverEmail == '' && variables.approverGroup == ''
+            : has(a.oidc.email)
+            ? variables.approverEmail != '' && variables.approverEmail.lowerAscii() == a.oidc.email.lowerAscii() &&
+              variables.approverGroup == ''
+            : has(a.oidc.group) && variables.approverGroup == a.oidc.group && variables.approverEmail == ''))
+    # Whether status.decidedBy is oidc:<issuer>#<subject> for an issuer with
+    # OIDC approvers.
+    - name: decidedByOIDCApprover
+      expression: >-
+        has(params.spec.approvers) &&
+        params.spec.approvers.exists(a, has(a.oidc) &&
+          object.?status.?decidedBy.orValue('').startsWith('oidc:' + a.oidc.issuer + '#') &&
+          size(object.?status.?decidedBy.orValue('')) > size('oidc:' + a.oidc.issuer + '#'))
+    - name: checkCatalog
+      expression: "variables.isCreate || variables.isTransitionToApproved"
+    - name: matchingGrants
+      expression: "params.spec.grants.filter(g, g.name == object.spec.grant)"
+    - name: reqTarget
+      expression: "has(object.spec.target) ? object.spec.target : ''"
+    - name: grantScope
+      expression: "variables.matchingGrants.size() == 1 ? variables.matchingGrants[0].scope : ''"
+  validations:
+    - expression: "!variables.isCreate || variables.isRequester"
+      message: "spec.requester must be the ServiceAccount creating the request"
+    - expression: "!variables.checkCatalog || variables.requesterIsSubject"
+      message: "spec.requester must be one of the default AccessCatalog's subjects"
+    - expression: "!variables.checkCatalog || variables.matchingGrants.size() == 1"
+      message: "spec.grant must be defined in the default AccessCatalog"
+    - expression: >-
+        !variables.checkCatalog ||
+        variables.matchingGrants.size() != 1 ||
+        !has(object.spec.duration) ||
+        duration(object.spec.duration) <= duration(variables.matchingGrants[0].maxDuration)
+      message: "spec.duration exceeds the grant's maxDuration in the default AccessCatalog"
+    - expression: >-
+        !variables.checkCatalog ||
+        variables.matchingGrants.size() != 1 ||
+        (variables.grantScope == 'Namespace' ? variables.reqTarget != '' :
+         variables.grantScope == 'Cluster' && variables.reqTarget == '')
+      message: "spec.target is required for grants with scope Namespace and not allowed for grants with scope Cluster"
+    - expression: >-
+        !variables.checkCatalog ||
+        variables.matchingGrants.size() != 1 ||
+        variables.reqTarget == '' ||
+        !has(variables.matchingGrants[0].target) ||
+        !has(variables.matchingGrants[0].target.forbidden) ||
+        !(variables.reqTarget in variables.matchingGrants[0].target.forbidden)
+      message: "spec.target is forbidden by the default AccessCatalog"
+    - expression: >-
+        !variables.checkCatalog ||
+        variables.matchingGrants.size() != 1 ||
+        variables.reqTarget == '' ||
+        !has(variables.matchingGrants[0].target) ||
+        !has(variables.matchingGrants[0].target.allowed) ||
+        variables.matchingGrants[0].target.allowed.size() == 0 ||
+        (variables.reqTarget in variables.matchingGrants[0].target.allowed)
+      message: "spec.target is not in the grant's allowed list"
+    - expression: "!(variables.isStatus && (variables.isSubject || variables.isRequester))"
+      message: "subjects and requesters cannot write AccessRequest status"
+    - expression: "!(variables.isSpecUpdate && variables.isSubject) || variables.isRequester"
+      message: "a subject may only update its own AccessRequests"
+    - expression: >-
+        !(variables.isSpecUpdate && variables.isRequester) || (
+          (!has(oldObject.spec.released) || !oldObject.spec.released) &&
+          has(object.spec.released) && object.spec.released &&
+          object.spec.requester == oldObject.spec.requester &&
+          object.spec.grant == oldObject.spec.grant &&
+          object.spec.reason == oldObject.spec.reason &&
+          variables.reqTarget == (has(oldObject.spec.target) ? oldObject.spec.target : '') &&
+          (has(object.spec.duration) ? object.spec.duration : '') == (has(oldObject.spec.duration) ? oldObject.spec.duration : '') &&
+          (has(object.metadata.finalizers) ? object.metadata.finalizers : []) == (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+          (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+          (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+          (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+        )
+      message: "the requester may only update an AccessRequest to set spec.released from false to true"
+    # The policy has no clock, so it checks the approval time the approver
+    # records. The controller also refuses approvals it sees after the deadline.
+    - expression: >-
+        !variables.isTransitionToApproved || (
+          variables.oldPhase in ['', 'Pending'] &&
+          has(object.status.approvedAt) &&
+          timestamp(object.status.approvedAt) < timestamp(object.metadata.creationTimestamp) + variables.pendingTimeout
+        )
+      message: "a request can only be approved while Pending, with status.approvedAt before its pending deadline"
+    - expression: >-
+        !variables.isTransitionToApproved || variables.isWeb ||
+        variables.approvedBy == request.userInfo.username
+      message: "status.approvedBy must match the approving user on transition to Approved"
+    - expression: >-
+        !variables.isTransitionToApproved || variables.isWeb ||
+        variables.approvalRecordsKubernetesApprover
+      message: "only approvers in the default AccessCatalog may approve requests"
+    # oidc:<issuer URL>#<subject> identities come only from the web
+    # interface, even if a Kubernetes username has that form.
+    - expression: >-
+        variables.isWeb || variables.isController || !(
+          (variables.isTransitionToApproved && variables.approvedBy.matches('^oidc:https?://[^#]*#')) ||
+          (variables.isDecision && object.?status.?decidedBy.orValue('').matches('^oidc:https?://[^#]*#'))
+        )
+      message: "only the web interface may record oidc:<issuer>#<subject> identities"
+    # A display name or email from the identity provider only comes from the
+    # web interface.
+    - expression: >-
+        !variables.isTransitionToApproved || variables.isWeb ||
+        (object.?status.?approver.?name.orValue('') == '' && variables.approverEmail == '')
+      message: "only the web interface may set status.approver.name and status.approver.email"
+    - expression: >-
+        !(variables.isWeb && variables.isTransitionToApproved) || variables.approvalRecordsOIDCApprover
+      message: "status.approvedBy must be oidc:<issuer>#<subject> for an OIDC approver in the default AccessCatalog"
+    - expression: >-
+        !variables.isDecision || variables.isController || variables.isWeb || variables.isKubernetesApprover
+      message: "only approvers in the default AccessCatalog may deny or revoke requests"
+    - expression: "!variables.isWeb || variables.isStatus"
+      message: "the web interface may only write AccessRequest status"
+    - expression: >-
+        !(variables.isWeb && variables.isStatus) ||
+        (variables.oldPhase == 'Pending' && variables.newPhase in ['Approved', 'Denied']) ||
+        (variables.oldPhase in ['Approved', 'Granted'] && variables.newPhase == 'Revoked')
+      message: "the web interface may only approve or deny Pending requests and revoke Approved or Granted requests"
+    - expression: >-
+        !variables.isStatus || variables.isController || !variables.controllerFieldsChanged
+      message: "only the jita controller can set status.provider, status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
+    - expression: >-
+        !variables.isStatus || variables.isController ||
+        variables.oldPhase == variables.newPhase ||
+        (variables.oldPhase in ['', 'Pending'] && variables.newPhase in ['Approved', 'Denied']) ||
+        (variables.oldPhase in ['Approved', 'Granted'] && variables.newPhase == 'Revoked')
+      message: "approvers may only approve or deny a Pending request, or revoke an Approved or Granted one; the jita controller sets every other phase"
+    - expression: >-
+        !variables.isStatus || variables.isController || variables.isTransitionToApproved ||
+        !variables.approvalFieldsChanged
+      message: "status.approvedBy and status.approvedAt can only be set when approving"
+    - expression: >-
+        !variables.isStatus || variables.isController || variables.isDecision ||
+        !variables.decisionFieldsChanged
+      message: "status.decidedBy, status.decidedAt, and status.decisionReason can only be set when denying or revoking"
+    - expression: >-
+        !variables.isDecision || variables.isController ||
+        (variables.isWeb ? variables.decidedByOIDCApprover : variables.decidedByCaller)
+      message: "status.decidedBy must match the user denying or revoking the request"
+    - expression: >-
+        !(
+          variables.isStatus &&
+          has(oldObject.status) && has(oldObject.status.phase) && oldObject.status.phase == 'Approved' &&
+          has(object.status) && has(object.status.phase) && object.status.phase == 'Approved'
+        ) || (
+          (has(object.status.approvedBy) ? object.status.approvedBy : '') ==
+          (has(oldObject.status.approvedBy) ? oldObject.status.approvedBy : '')
+        )
+      message: "status.approvedBy cannot be modified once Approved"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jita-accessrequest
+spec:
+  policyName: jita-accessrequest
+  paramRef:
+    name: default
+    parameterNotFoundAction: Deny
+  validationActions:
+    - Deny

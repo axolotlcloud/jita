@@ -1,0 +1,123 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-controller
+  namespace: jita
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessrequests
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessrequests/status
+    verbs:
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-controller
+  namespace: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-controller
+subjects:
+  - kind: ServiceAccount
+    name: jita-controller
+    namespace: jita-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-controller-leader-election
+  namespace: jita-system
+rules:
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - create
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-controller-leader-election
+  namespace: jita-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-controller-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: jita-controller
+    namespace: jita-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-controller
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accesscatalogs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - rolebindings
+      - clusterrolebindings
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+    resourceNames:
+      - jita-secrets-reader
+      - jita-pod-operator
+      - jita-pod-exec
+      - admin
+      - cluster-admin
+    verbs:
+      - bind
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jita-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jita-controller
+subjects:
+  - kind: ServiceAccount
+    name: jita-controller
+    namespace: jita-system

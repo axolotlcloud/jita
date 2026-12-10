@@ -1,0 +1,300 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: accessrequests.jita.axolotl.cloud
+spec:
+  group: jita.axolotl.cloud
+  names:
+    kind: AccessRequest
+    listKind: AccessRequestList
+    plural: accessrequests
+    shortNames:
+    - ar
+    singular: accessrequest
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.requester.name
+      name: Requester
+      type: string
+    - jsonPath: .spec.grant
+      name: Grant
+      type: string
+    - jsonPath: .spec.target
+      name: Target
+      type: string
+    - jsonPath: .spec.duration
+      name: Duration
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.approvedBy
+      name: Approved By
+      type: string
+    - jsonPath: .status.expiresAt
+      name: Expires
+      type: date
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: AccessRequest asks for a grant from the AccessCatalog for a limited
+          time.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              AccessRequestSpec is what the requester asks for. Apart from released, every
+              field is immutable once the request exists.
+            properties:
+              duration:
+                description: Duration is how long the grant lasts after approval.
+                  Defaults to the grant's defaultDuration.
+                type: string
+                x-kubernetes-validations:
+                - message: duration must be positive and at most 24h
+                  rule: duration(self) > duration('0s') && duration(self) <= duration('24h')
+              grant:
+                description: Grant is the name of a grant in the AccessCatalog.
+                maxLength: 40
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+              reason:
+                description: Reason says why the requester needs the access.
+                maxLength: 1024
+                minLength: 1
+                type: string
+              released:
+                description: Released is set to true by the requester to end the request
+                  early. Cannot be set back to false.
+                type: boolean
+              requester:
+                description: |-
+                  Requester is the ServiceAccount that creates the request and receives the
+                  grant. It must be the identity creating the request and one of the
+                  AccessCatalog's subjects.
+                properties:
+                  name:
+                    description: Name is the ServiceAccount's name.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  namespace:
+                    description: Namespace is the ServiceAccount's namespace.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
+              target:
+                description: |-
+                  Target scopes the grant (for example, a Kubernetes namespace or
+                  repository). It may only contain printable ASCII characters other than
+                  space.
+                maxLength: 63
+                pattern: ^[!-~]+$
+                type: string
+            required:
+            - grant
+            - reason
+            - requester
+            type: object
+            x-kubernetes-validations:
+            - message: requester is immutable
+              rule: self.requester == oldSelf.requester
+            - message: grant, target, duration, and reason are immutable
+              rule: self.grant == oldSelf.grant && self.reason == oldSelf.reason &&
+                has(self.target) == has(oldSelf.target) && (!has(self.target) || self.target
+                == oldSelf.target) && has(self.duration) == has(oldSelf.duration)
+                && (!has(self.duration) || self.duration == oldSelf.duration)
+            - message: released can't be set back to false
+              rule: '!has(oldSelf.released) || !oldSelf.released || (has(self.released)
+                && self.released)'
+          status:
+            description: |-
+              AccessRequestStatus is written through the status subresource. Approvers
+              approve, deny, or revoke, and record who decided; the controller owns
+              everything else.
+            properties:
+              approvedAt:
+                description: ApprovedAt is when the request was approved.
+                format: date-time
+                type: string
+              approvedBy:
+                description: |-
+                  ApprovedBy identifies the approver: a Kubernetes username for CLI
+                  approvals, or oidc:<issuer>#<subject> for web approvals.
+                type: string
+              approver:
+                description: |-
+                  Approver describes the approver. Name is for display only; email and
+                  group record how the approver matched the AccessCatalog's approvers.
+                properties:
+                  email:
+                    description: Email is the approver's verified email, when the
+                      approver matched by email.
+                    maxLength: 320
+                    type: string
+                  group:
+                    description: |-
+                      Group is the OIDC or Kubernetes group the approver matched by, when
+                      the approver matched by group.
+                    maxLength: 256
+                    type: string
+                  name:
+                    description: Name is the approver's display name.
+                    maxLength: 256
+                    type: string
+                type: object
+              conditions:
+                description: Conditions describe the latest observations of the request.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              decidedAt:
+                description: DecidedAt is when the request was denied or revoked.
+                format: date-time
+                type: string
+              decidedBy:
+                description: |-
+                  DecidedBy is the username of whoever denied or revoked the request.
+                  It's empty when the controller ended the request.
+                type: string
+              decisionReason:
+                description: DecisionReason is the optional reason given for denying
+                  or revoking.
+                maxLength: 1024
+                type: string
+              expiresAt:
+                description: |-
+                  ExpiresAt is when the grant ends: GrantedAt plus the request's
+                  duration. Only the controller sets it, before provisioning, and it
+                  revokes the grant at this time at the latest.
+                format: date-time
+                type: string
+              grantRef:
+                description: |-
+                  GrantRef is the provider-assigned reference for the provisioned grant.
+                  Only the controller sets it, before calling the provider.
+                type: string
+              grantedAt:
+                description: |-
+                  GrantedAt is when the controller started provisioning the grant. Only
+                  the controller sets it.
+                format: date-time
+                type: string
+              phase:
+                description: Phase is the state of the request.
+                enum:
+                - Pending
+                - Approved
+                - Denied
+                - Granted
+                - Released
+                - Revoked
+                - Expired
+                type: string
+              provider:
+                description: |-
+                  Provider is the provider that provisions the grant. Only the controller
+                  sets it, together with GrantRef, and it routes revocation and expiry by
+                  it rather than by the current AccessCatalog.
+                maxLength: 63
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: the name must be at most 63 characters, so it fits in a label
+          rule: self.metadata.name.size() <= 63
+        - message: a request in a terminal phase can't change phase
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.phase) || !(oldSelf.status.phase
+            in [''Denied'', ''Released'', ''Revoked'', ''Expired'']) || (has(self.status)
+            && has(self.status.phase) && self.status.phase == oldSelf.status.phase)'
+    served: true
+    storage: true
+    subresources:
+      status: {}

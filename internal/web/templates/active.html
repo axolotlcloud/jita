@@ -1,0 +1,11 @@
+{{define "content"}}
+<div class="page-head">
+  <div><h1>Active</h1><p class="lede">Grants in effect now, ending soonest first.</p></div>
+  {{template "live" .}}
+</div>
+{{template "flash" .}}
+<div id="live" data-live>
+{{if .Requests}}<div class="stack">{{range .Requests}}{{template "card" (dict "P" $ "R" . "Return" "active")}}{{end}}</div>
+{{else}}{{template "empty" (dict "Icon" "key" "Title" "No active grants" "Body" "Nobody holds temporary access right now." "Link" "" "LinkText" "")}}{{end}}
+</div>
+{{end}}

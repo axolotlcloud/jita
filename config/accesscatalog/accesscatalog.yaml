@@ -1,0 +1,76 @@
+# A sample catalog. Prefer target.allowed lists in your own: a forbidden list
+# lets a grant reach every other namespace, including ones created later.
+# Forbid at least every namespace that holds subjects or credentials.
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: AccessCatalog
+metadata:
+  name: default
+spec:
+  subjects:
+    - namespace: jita
+      name: jita-requester
+  # Replace these placeholders with your approvers. Kubernetes usernames
+  # approve with the CLI; OIDC identities approve in the web interface.
+  approvers:
+    - kubernetes:
+        username: jita-approver
+    # - oidc:
+    #     issuer: https://login.example.com
+    #     group: jita-approvers
+  grants:
+    - name: secrets-reader
+      provider: kubernetes
+      defaultDuration: 30m
+      maxDuration: 2h
+      scope: Namespace
+      target:
+        forbidden:
+          - jita
+          - jita-system
+          - kube-system
+      config:
+        clusterRole: jita-secrets-reader
+    - name: pod-operator
+      provider: kubernetes
+      defaultDuration: 30m
+      maxDuration: 4h
+      scope: Namespace
+      target:
+        forbidden:
+          - jita
+          - jita-system
+          - kube-system
+      config:
+        clusterRole: jita-pod-operator
+    - name: pod-exec
+      provider: kubernetes
+      defaultDuration: 30m
+      maxDuration: 2h
+      scope: Namespace
+      target:
+        forbidden:
+          - jita
+          - jita-system
+          - kube-system
+      config:
+        clusterRole: jita-pod-exec
+    - name: namespace-admin
+      provider: kubernetes
+      defaultDuration: 1h
+      maxDuration: 4h
+      scope: Namespace
+      target:
+        forbidden:
+          - jita
+          - jita-system
+          - kube-system
+      config:
+        clusterRole: admin
+      requireRecentAuth: true
+    - name: cluster-admin
+      provider: kubernetes
+      defaultDuration: 15m
+      maxDuration: 1h
+      scope: Cluster
+      config:
+        clusterRole: cluster-admin

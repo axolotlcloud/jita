@@ -1,0 +1,28 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f5f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#101216" media="(prefers-color-scheme: dark)">
+<title>{{.Title}} · jita</title>
+<link rel="icon" href="/static/icon.svg?v={{.Version}}" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css?v={{.Version}}">
+<script src="/static/app.js?v={{.Version}}" defer></script>
+</head>
+<body{{if .Nav}} class="has-nav"{{end}}>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="top-inner">
+    <a class="brand" href="/">{{template "logo"}}<span>jita</span></a>
+    {{if .Nav}}<nav class="tabs tabs-top" id="nav-top" data-live aria-label="Sections">{{template "navlinks" .}}</nav>{{end}}
+    {{if .Session}}{{template "usermenu" .}}{{end}}
+  </div>
+</header>
+<main id="main" class="wrap" tabindex="-1">
+{{template "content" .}}
+</main>
+{{if .Nav}}<nav class="tabs tabs-bottom" id="nav-bottom" data-live aria-label="Sections">{{template "navlinks" .}}</nav>{{end}}
+</body>
+</html>{{end}}

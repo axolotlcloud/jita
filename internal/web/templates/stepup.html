@@ -1,0 +1,13 @@
+{{define "content"}}{{$r := .Request}}
+<div class="narrow">
+<article class="card card-high">
+  <p class="impact">{{template "i-alert"}}<span>{{if $r.ClusterWide}}Cluster-wide grant{{else}}High-impact grant{{end}}</span></p>
+  <h1 class="confirm-title">Sign in again to approve</h1>
+  <p class="confirm-text">Approving <strong>{{$r.Grant}}</strong> {{template "scope" $r}} for <span class="mono">{{$r.Requester}}</span> needs a sign-in from the last {{.StepUpMinutes}} minutes. After you sign in, you'll come back to the request to approve it.</p>
+  <div class="confirm-actions">
+    <a class="btn btn-secondary" href="/requests/{{$r.Name}}">Cancel</a>
+    <a class="btn btn-primary" href="{{.Next}}">{{template "i-lock"}}<span>Sign in again</span></a>
+  </div>
+</article>
+</div>
+{{end}}

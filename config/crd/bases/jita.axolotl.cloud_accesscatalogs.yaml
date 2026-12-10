@@ -1,0 +1,250 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: accesscatalogs.jita.axolotl.cloud
+spec:
+  group: jita.axolotl.cloud
+  names:
+    kind: AccessCatalog
+    listKind: AccessCatalogList
+    plural: accesscatalogs
+    singular: accesscatalog
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          AccessCatalog lists who may request access and which grants they may
+          request, within which limits. It doesn't grant or enforce anything by itself:
+          the admission policy and the provider controllers read it to validate
+          AccessRequests. jita reads only the AccessCatalog named default.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: AccessCatalogSpec defines who may request access and the
+              grants they may request.
+            properties:
+              approvers:
+                description: |-
+                  Approvers may approve, deny, and revoke requests. The admission policy
+                  and the controllers refuse approvals from anyone else.
+                items:
+                  description: |-
+                    Approver identifies who may approve, deny, and revoke requests. Set exactly
+                    one of oidc or kubernetes.
+                  properties:
+                    kubernetes:
+                      description: Kubernetes matches a Kubernetes user or group that
+                        approves with the CLI.
+                      properties:
+                        group:
+                          description: Group is a Kubernetes group whose members are
+                            approvers.
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                        username:
+                          description: Username is the approver's Kubernetes username.
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                      type: object
+                      x-kubernetes-validations:
+                      - message: set exactly one of username or group
+                        rule: has(self.username) != has(self.group)
+                    oidc:
+                      description: OIDC matches identities that sign in to the web
+                        interface.
+                      properties:
+                        email:
+                          description: Email matches a verified email claim, ignoring
+                            ASCII case.
+                          maxLength: 320
+                          pattern: ^[^@\s]+@[^@\s]+$
+                          type: string
+                        group:
+                          description: Group matches one value of the groups claim.
+                          maxLength: 256
+                          minLength: 1
+                          type: string
+                        issuer:
+                          description: |-
+                            Issuer is the identity provider's issuer URL, exactly as it appears in
+                            the iss claim.
+                          maxLength: 512
+                          minLength: 1
+                          pattern: ^https?://[^\s#?]+$
+                          type: string
+                        subject:
+                          description: Subject matches the sub claim.
+                          maxLength: 256
+                          minLength: 1
+                          type: string
+                      required:
+                      - issuer
+                      type: object
+                      x-kubernetes-validations:
+                      - message: set exactly one of subject, email, or group
+                        rule: '(has(self.subject) ? 1 : 0) + (has(self.email) ? 1
+                          : 0) + (has(self.group) ? 1 : 0) == 1'
+                  type: object
+                  x-kubernetes-validations:
+                  - message: set exactly one of oidc or kubernetes
+                    rule: has(self.oidc) != has(self.kubernetes)
+                maxItems: 64
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: atomic
+              grants:
+                description: Grants are the capabilities subjects can ask for.
+                items:
+                  description: CatalogGrant defines a grantable capability backed
+                    by a provider.
+                  properties:
+                    config:
+                      description: Config holds opaque provider-specific configuration
+                        validated by the provider.
+                      x-kubernetes-preserve-unknown-fields: true
+                    defaultDuration:
+                      description: DefaultDuration applies when a request omits duration.
+                      type: string
+                    maxDuration:
+                      description: MaxDuration is the longest duration a request can
+                        have.
+                      type: string
+                    name:
+                      description: Name is what requesters ask for, for example pod-exec.
+                      maxLength: 40
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    provider:
+                      description: Provider names the controller that fulfills this
+                        grant, for example kubernetes.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
+                      type: string
+                    requireRecentAuth:
+                      description: |-
+                        RequireRecentAuth makes web approvers sign in again before approving
+                        this grant unless they signed in within the last few minutes. Requests
+                        without a target always require it.
+                      type: boolean
+                    scope:
+                      description: |-
+                        Scope is Namespace when each request names a target (a namespace for
+                        the kubernetes provider), or Cluster when requests name none and the
+                        grant applies cluster-wide.
+                      enum:
+                      - Namespace
+                      - Cluster
+                      type: string
+                    target:
+                      description: Target constrains spec.target on requests for a
+                        Namespace grant.
+                      properties:
+                        allowed:
+                          description: Allowed restricts targets to this set when
+                            non-empty.
+                          items:
+                            maxLength: 63
+                            pattern: ^[!-~]+$
+                            type: string
+                          maxItems: 64
+                          type: array
+                          x-kubernetes-list-type: set
+                        forbidden:
+                          description: Forbidden disallows matching targets.
+                          items:
+                            maxLength: 63
+                            pattern: ^[!-~]+$
+                            type: string
+                          maxItems: 64
+                          type: array
+                          x-kubernetes-list-type: set
+                      type: object
+                  required:
+                  - defaultDuration
+                  - maxDuration
+                  - name
+                  - provider
+                  - scope
+                  type: object
+                  x-kubernetes-validations:
+                  - message: target applies only to grants with scope Namespace
+                    rule: self.scope == 'Namespace' || !has(self.target)
+                  - message: defaultDuration must be positive and at most maxDuration
+                    rule: duration(self.defaultDuration) > duration('0s') && duration(self.defaultDuration)
+                      <= duration(self.maxDuration)
+                  - message: maxDuration must be at most 24h
+                    rule: duration(self.maxDuration) <= duration('24h')
+                maxItems: 32
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              subjects:
+                description: |-
+                  Subjects are the ServiceAccounts that may create AccessRequests. A grant
+                  is bound only to the subject that requested it.
+                items:
+                  description: ServiceAccountReference identifies a ServiceAccount
+                    by namespace and name.
+                  properties:
+                    name:
+                      description: Name is the ServiceAccount's name.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                      type: string
+                    namespace:
+                      description: Namespace is the ServiceAccount's namespace.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                  required:
+                  - name
+                  - namespace
+                  type: object
+                maxItems: 64
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - namespace
+                - name
+                x-kubernetes-list-type: map
+            required:
+            - approvers
+            - grants
+            - subjects
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: the AccessCatalog must be named default
+          rule: self.metadata.name == 'default'
+    served: true
+    storage: true
