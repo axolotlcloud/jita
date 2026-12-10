@@ -3,15 +3,18 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -302,18 +305,18 @@ func formatResult(ar *v1alpha1.AccessRequest) string {
 		if ar.Status.ExpiresAt != nil {
 			expires = fmt.Sprintf(", expires %s", ar.Status.ExpiresAt.UTC().Format(time.RFC3339))
 		}
-		return fmt.Sprintf("granted: %s%s", ar.Status.GrantRef, expires)
+		return fmt.Sprintf("granted: %s%s", safe(ar.Status.GrantRef), expires)
 	default:
 		msg := ""
 		if ar.Status.DecidedBy != "" {
-			msg = fmt.Sprintf(": %s by %s", strings.ToLower(string(ar.Status.Phase)), ar.Status.DecidedBy)
+			msg = fmt.Sprintf(": %s by %s", strings.ToLower(string(ar.Status.Phase)), safe(ar.Status.DecidedBy))
 			if ar.Status.DecisionReason != "" {
-				msg += ": " + ar.Status.DecisionReason
+				msg += ": " + safe(ar.Status.DecisionReason)
 			}
 		} else if cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); cond != nil && cond.Message != "" {
-			msg = ": " + cond.Message
+			msg = ": " + safe(cond.Message)
 		}
-		return fmt.Sprintf("%s%s", strings.ToLower(string(ar.Status.Phase)), msg)
+		return fmt.Sprintf("%s%s", strings.ToLower(safe(string(ar.Status.Phase))), msg)
 	}
 }
 
@@ -350,7 +353,7 @@ func (a *App) newRequestCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintln(a.Stdout, ar.Name)
+			_, _ = fmt.Fprintln(a.Stdout, safe(ar.Name))
 
 			decided, err := waitForDecision(cmd.Context(), c, a.namespace(), ar.Name)
 			if err != nil {
@@ -380,10 +383,10 @@ func (a *App) newReleaseCmd() *cobra.Command {
 				return err
 			}
 			if already {
-				_, _ = fmt.Fprintf(a.Stdout, "%s already released\n", args[0])
+				_, _ = fmt.Fprintf(a.Stdout, "%s already released\n", safe(args[0]))
 				return nil
 			}
-			_, _ = fmt.Fprintf(a.Stdout, "released %s\n", args[0])
+			_, _ = fmt.Fprintf(a.Stdout, "released %s\n", safe(args[0]))
 			return nil
 		},
 	}
@@ -412,7 +415,7 @@ func (a *App) newRunCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(a.Stderr, "jita: request %s created; waiting for approval...\n", ar.Name)
+			_, _ = fmt.Fprintf(a.Stderr, "jita: request %s created; waiting for approval...\n", safe(ar.Name))
 
 			shouldRelease := true
 			defer func() {
@@ -422,7 +425,7 @@ func (a *App) newRunCmd() *cobra.Command {
 				relCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				if _, relErr := a.releaseRequest(relCtx, c, ar.Name, true); relErr != nil {
-					_, _ = fmt.Fprintf(a.Stderr, "jita: warning: failed to release %s: %v\n", ar.Name, relErr)
+					_, _ = fmt.Fprintf(a.Stderr, "jita: warning: failed to release %s: %v\n", safe(ar.Name), relErr)
 				}
 			}()
 
@@ -432,11 +435,11 @@ func (a *App) newRunCmd() *cobra.Command {
 			}
 			if decided.Status.Phase != v1alpha1.PhaseGranted {
 				shouldRelease = false
-				_, _ = fmt.Fprintf(a.Stderr, "jita: %s %s\n", ar.Name, formatResult(decided))
+				_, _ = fmt.Fprintf(a.Stderr, "jita: %s %s\n", safe(ar.Name), formatResult(decided))
 				return &ExitError{Code: 1}
 			}
 
-			_, _ = fmt.Fprintf(a.Stderr, "jita: %s %s\n", ar.Name, formatResult(decided))
+			_, _ = fmt.Fprintf(a.Stderr, "jita: %s %s\n", safe(ar.Name), formatResult(decided))
 
 			sub := exec.CommandContext(cmd.Context(), command[0], command[1:]...)
 			sub.Stdin = a.Stdin
@@ -512,7 +515,7 @@ func (a *App) newLsCmd() *cobra.Command {
 				age := formatShortDuration(now.Sub(ar.CreationTimestamp.Time))
 				requester := ar.Spec.Requester.Namespace + "/" + ar.Spec.Requester.Name
 				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					ar.Name, requester, ar.Spec.Grant, target, dur, phase, approvedBy, expires, age)
+					safe(ar.Name), safe(requester), safe(ar.Spec.Grant), safe(target), dur, safe(phase), safe(approvedBy), expires, age)
 			}
 			return tw.Flush()
 		},
@@ -520,9 +523,10 @@ func (a *App) newLsCmd() *cobra.Command {
 }
 
 func (a *App) newApproveCmd() *cobra.Command {
-	return &cobra.Command{
+	var yes bool
+	cmd := &cobra.Command{
 		Use:   "approve <name>",
-		Short: "Approve a pending AccessRequest",
+		Short: "Show a pending AccessRequest and approve it after confirmation",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, cfg, err := a.kubeClient()
@@ -539,10 +543,23 @@ func (a *App) newApproveCmd() *cobra.Command {
 				return err
 			}
 			if ar.Spec.Released {
-				return fmt.Errorf("request %q was already released by the requester", ar.Name)
+				return fmt.Errorf("request %s was already released by the requester", safe(ar.Name))
 			}
 			if ar.Status.Phase != "" && ar.Status.Phase != v1alpha1.PhasePending {
-				return fmt.Errorf("request %q is in phase %s and cannot be approved", ar.Name, ar.Status.Phase)
+				return fmt.Errorf("request %s is in phase %s and cannot be approved", safe(ar.Name), safe(string(ar.Status.Phase)))
+			}
+
+			// The request name is chosen by the requester, so show what the
+			// approval actually grants.
+			a.describeRequest(&ar)
+			if !yes {
+				ok, err := a.confirm("Approve this request?")
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return &ExitError{Code: 1, Err: errors.New("not approved")}
+				}
 			}
 
 			now := metav1.NewTime(a.now().UTC())
@@ -552,10 +569,66 @@ func (a *App) newApproveCmd() *cobra.Command {
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(a.Stdout, "approved %s as %s\n", ar.Name, username)
+			_, _ = fmt.Fprintf(a.Stdout, "approved %s as %s\n", safe(ar.Name), safe(username))
 			return nil
 		},
 	}
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Approve without asking for confirmation")
+	return cmd
+}
+
+// describeRequest prints what approving ar would grant.
+func (a *App) describeRequest(ar *v1alpha1.AccessRequest) {
+	target := ar.Spec.Target
+	if target == "" {
+		target = "(none, cluster-wide)"
+	}
+	dur := "the grant's default"
+	if ar.Spec.Duration != nil {
+		dur = ar.Spec.Duration.Duration.String()
+	}
+	tw := tabwriter.NewWriter(a.Stderr, 0, 0, 1, ' ', 0)
+	for _, row := range [][2]string{
+		{"Request:", safe(ar.Name)},
+		{"Requester:", safe(ar.Spec.Requester.Namespace + "/" + ar.Spec.Requester.Name)},
+		{"Grant:", safe(ar.Spec.Grant)},
+		{"Target:", safe(target)},
+		{"Duration:", dur},
+		{"Reason:", safe(ar.Spec.Reason)},
+		{"Age:", formatShortDuration(a.now().Sub(ar.CreationTimestamp.Time))},
+	} {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\n", row[0], row[1])
+	}
+	_ = tw.Flush()
+}
+
+// confirm asks a yes/no question on Stderr and reads the answer from Stdin.
+func (a *App) confirm(question string) (bool, error) {
+	_, _ = fmt.Fprintf(a.Stderr, "%s [y/N] ", question)
+	if a.Stdin == nil {
+		return false, nil
+	}
+	line, err := bufio.NewReader(a.Stdin).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true, nil
+	}
+	return false, nil
+}
+
+// safe returns s unchanged if it's printable, and quoted with escapes
+// otherwise, so values from the API server can't inject terminal control
+// sequences or fake table rows.
+func safe(s string) string {
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return strconv.Quote(s)
+		}
+	}
+	return s
 }
 
 func (a *App) newDenyCmd() *cobra.Command {
@@ -581,9 +654,9 @@ func (a *App) newDenyCmd() *cobra.Command {
 			switch ar.Status.Phase {
 			case "", v1alpha1.PhasePending:
 			case v1alpha1.PhaseApproved, v1alpha1.PhaseGranted:
-				return fmt.Errorf("request %q is already %s; use revoke instead", ar.Name, ar.Status.Phase)
+				return fmt.Errorf("request %s is already %s; use revoke instead", safe(ar.Name), safe(string(ar.Status.Phase)))
 			default:
-				return fmt.Errorf("request %q is already in terminal phase %s", ar.Name, ar.Status.Phase)
+				return fmt.Errorf("request %s is already in terminal phase %s", safe(ar.Name), safe(string(ar.Status.Phase)))
 			}
 
 			now := metav1.NewTime(a.now().UTC())
@@ -594,7 +667,7 @@ func (a *App) newDenyCmd() *cobra.Command {
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(a.Stdout, "denied %s\n", ar.Name)
+			_, _ = fmt.Fprintf(a.Stdout, "denied %s\n", safe(ar.Name))
 			return nil
 		},
 	}
@@ -623,15 +696,15 @@ func (a *App) newRevokeCmd() *cobra.Command {
 				return err
 			}
 			if ar.Status.Phase == v1alpha1.PhaseRevoked {
-				_, _ = fmt.Fprintf(a.Stdout, "%s already revoked\n", ar.Name)
+				_, _ = fmt.Fprintf(a.Stdout, "%s already revoked\n", safe(ar.Name))
 				return nil
 			}
 			switch ar.Status.Phase {
 			case v1alpha1.PhaseApproved, v1alpha1.PhaseGranted:
 			case "", v1alpha1.PhasePending:
-				return fmt.Errorf("request %q is %s; use deny instead", ar.Name, phaseOrPending(ar.Status.Phase))
+				return fmt.Errorf("request %s is %s; use deny instead", safe(ar.Name), safe(string(phaseOrPending(ar.Status.Phase))))
 			default:
-				return fmt.Errorf("request %q is already in terminal phase %s", ar.Name, ar.Status.Phase)
+				return fmt.Errorf("request %s is already in terminal phase %s", safe(ar.Name), safe(string(ar.Status.Phase)))
 			}
 
 			now := metav1.NewTime(a.now().UTC())
@@ -642,7 +715,7 @@ func (a *App) newRevokeCmd() *cobra.Command {
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(a.Stdout, "revoked %s\n", ar.Name)
+			_, _ = fmt.Fprintf(a.Stdout, "revoked %s\n", safe(ar.Name))
 			return nil
 		},
 	}

@@ -128,10 +128,12 @@ jita ls
 Approver commands (require permission to update `accessrequests/status`):
 
 ```sh
-jita approve <request-name>
+jita approve <request-name> [--yes]
 jita deny <request-name> [--reason "<reason>"]
 jita revoke <request-name> [--reason "<reason>"]
 ```
+
+`jita approve` shows the request's requester, grant, target, duration, reason, and age, and asks for confirmation before approving; `--yes` skips the question for scripts. The request name is chosen by the requester, so check the grant, not the name. The CLI escapes any non-printable characters in values it prints, and `spec.target` and the catalog's `allowed` and `forbidden` entries only accept printable ASCII characters other than space.
 
 `jita request` and `jita run` must run as a `ServiceAccount` listed in the catalog's subjects; they set `spec.requester` to that identity. `jita run` requests a grant, waits for approval, runs the command, always releases the grant afterward, and exits with the command's exit code.
 

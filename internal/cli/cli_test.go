@@ -103,12 +103,31 @@ func TestParseRequestArgs(t *testing.T) {
 	}
 }
 
+func TestSafe(t *testing.T) {
+	for in, want := range map[string]string{
+		"app":                 "app",
+		"debug a pod":         "debug a pod",
+		"app\x1b[1A\x1b[2K\r": `"app\x1b[1A\x1b[2K\r"`,
+		"row\tfake\n":         `"row\tfake\n"`,
+		"evil\u202etxt":       `"evil\u202etxt"`,
+	} {
+		if got := safe(in); got != want {
+			t.Errorf("safe(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
 func runCLI(t *testing.T, ctx context.Context, cfg *rest.Config, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	return runCLIWithInput(t, ctx, cfg, "", args...)
+}
+
+func runCLIWithInput(t *testing.T, ctx context.Context, cfg *rest.Config, input string, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	var outBuf, errBuf bytes.Buffer
 	app := &App{
 		Config: cfg,
-		Stdin:  bytes.NewReader(nil),
+		Stdin:  strings.NewReader(input),
 		Stdout: &outBuf,
 		Stderr: &errBuf,
 	}
@@ -288,12 +307,17 @@ func TestCLIIntegration(t *testing.T) {
 
 		reqName := findNewestRequest(t, "secrets-reader-")
 
-		out, _, err := runCLI(t, ctx, approverCfg, "approve", reqName)
+		out, prompt, err := runCLIWithInput(t, ctx, approverCfg, "y\n", "approve", reqName)
 		if err != nil {
 			t.Fatalf("jita approve failed: %v", err)
 		}
 		if !strings.Contains(out, "approved "+reqName+" as alice") {
 			t.Fatalf("unexpected approve output: %q", out)
+		}
+		for _, want := range []string{"jita/jita-requester", "secrets-reader", "app", "30m0s", "read config", "Approve this request? [y/N]"} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("approve prompt is missing %q:\n%s", want, prompt)
+			}
 		}
 
 		res := <-reqDone
@@ -338,6 +362,47 @@ func TestCLIIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("approve does nothing unless confirmed, and escapes what it shows", func(t *testing.T) {
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "pod-exec-", Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				Grant:     "pod-exec",
+				Target:    "app",
+				Reason:    "fix\x1b[2K\rapproved by everyone",
+			},
+		}
+		requesterClient, err := client.New(requesterCfg, client.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatalf("create requester client: %v", err)
+		}
+		if err := requesterClient.Create(ctx, ar); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		reqName := findNewestRequest(t, ar.Name)
+
+		for _, input := range []string{"", "n\n", "maybe\n"} {
+			_, prompt, err := runCLIWithInput(t, ctx, approverCfg, input, "approve", reqName)
+			var exitErr *ExitError
+			if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+				t.Fatalf("expected ExitError(1) for input %q, got %v", input, err)
+			}
+			if strings.ContainsRune(prompt, '\x1b') || !strings.Contains(prompt, `"fix\x1b[2K\rapproved by everyone"`) {
+				t.Fatalf("approve prompt doesn't escape the reason:\n%q", prompt)
+			}
+		}
+		var cur v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(ar), &cur); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		if cur.Status.Phase != v1alpha1.PhasePending {
+			t.Fatalf("phase = %q, want Pending after declining", cur.Status.Phase)
+		}
+		if _, _, err := runCLI(t, ctx, approverCfg, "deny", reqName); err != nil {
+			t.Fatalf("deny: %v", err)
+		}
+	})
+
 	t.Run("request refuses identities that aren't ServiceAccounts", func(t *testing.T) {
 		_, _, err := runCLI(t, ctx, approverCfg, "request", "secrets-reader", "app", "30m", "not a service account")
 		if err == nil || !strings.Contains(err.Error(), "must be created by a ServiceAccount") {
@@ -372,7 +437,7 @@ func TestCLIIntegration(t *testing.T) {
 		}()
 
 		reqName := findNewestRequest(t, "cluster-admin-")
-		if _, _, err := runCLI(t, ctx, approverCfg, "approve", reqName); err != nil {
+		if _, _, err := runCLI(t, ctx, approverCfg, "approve", "--yes", reqName); err != nil {
 			t.Fatalf("approve failed: %v", err)
 		}
 		if err := <-reqDone; err != nil {
@@ -411,7 +476,7 @@ func TestCLIIntegration(t *testing.T) {
 		}()
 
 		reqName1 := findNewestRequest(t, "pod-exec-")
-		if _, _, err := runCLI(t, ctx, approverCfg, "approve", reqName1); err != nil {
+		if _, _, err := runCLI(t, ctx, approverCfg, "approve", "--yes", reqName1); err != nil {
 			t.Fatalf("approve failed: %v", err)
 		}
 		res1 := <-runDone
@@ -437,7 +502,7 @@ func TestCLIIntegration(t *testing.T) {
 		}()
 
 		reqName2 := findNewestRequest(t, "namespace-admin-")
-		if _, _, err := runCLI(t, ctx, approverCfg, "approve", reqName2); err != nil {
+		if _, _, err := runCLI(t, ctx, approverCfg, "approve", "--yes", reqName2); err != nil {
 			t.Fatalf("approve failed: %v", err)
 		}
 		err2 := <-runDone2

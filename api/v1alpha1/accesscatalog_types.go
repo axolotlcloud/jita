@@ -27,12 +27,16 @@ type TargetPolicy struct {
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern=`^[!-~]+$`
 	Allowed []string `json:"allowed,omitempty"`
 
 	// Forbidden disallows matching targets.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern=`^[!-~]+$`
 	Forbidden []string `json:"forbidden,omitempty"`
 }
 

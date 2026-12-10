@@ -91,6 +91,8 @@ spec:
                           description: Allowed restricts targets to this set when
                             non-empty.
                           items:
+                            maxLength: 63
+                            pattern: ^[!-~]+$
                             type: string
                           maxItems: 64
                           type: array
@@ -98,6 +100,8 @@ spec:
                         forbidden:
                           description: Forbidden disallows matching targets.
                           items:
+                            maxLength: 63
+                            pattern: ^[!-~]+$
                             type: string
                           maxItems: 64
                           type: array

@@ -372,6 +372,31 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
+	t.Run("targets and target lists accept only printable characters", func(t *testing.T) {
+		for _, target := range []string{"app\x1b[1A\x1b[2K\rfake-row\tline\n", "app ns", "app\u202e"} {
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "unprintable-", Namespace: "jita"},
+				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "pod-exec", Target: target, Reason: "test"},
+			}
+			if err := requesterClient.Create(ctx, ar); err == nil {
+				t.Fatalf("expected target %q to be rejected", target)
+			}
+		}
+		var ac v1alpha1.AccessCatalog
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
+			t.Fatalf("get AccessCatalog: %v", err)
+		}
+		for i := range ac.Spec.Grants {
+			if ac.Spec.Grants[i].Target != nil {
+				ac.Spec.Grants[i].Target.Allowed = append(ac.Spec.Grants[i].Target.Allowed, "bad\nentry")
+				break
+			}
+		}
+		if err := adminClient.Update(ctx, &ac); err == nil {
+			t.Fatal("expected a target list entry with a newline to be rejected")
+		}
+	})
+
 	t.Run("catalog grants must state their scope, and only Namespace grants take target rules", func(t *testing.T) {
 		for name, g := range map[string]v1alpha1.CatalogGrant{
 			"no scope": {Name: "no-scope", Provider: "custom",
