@@ -1,0 +1,647 @@
+// Package cli implements the jita command-line interface for agents and
+// approvers.
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"sort"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/policy"
+)
+
+// ExitError carries a specific process exit code without necessarily printing
+// an additional error message.
+type ExitError struct {
+	Code int
+	Err  error
+}
+
+func (e *ExitError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("exit status %d", e.Code)
+}
+
+func (e *ExitError) Unwrap() error {
+	return e.Err
+}
+
+// App configures the jita CLI command tree and I/O streams.
+type App struct {
+	Kubeconfig string
+	Context    string
+	Namespace  string
+
+	// Config overrides kubeconfig/in-cluster config loading when non-nil (used in tests).
+	Config *rest.Config
+
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+
+	// Now returns the current time. Defaults to time.Now.
+	Now func() time.Time
+}
+
+func (a *App) now() time.Time {
+	if a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
+}
+
+func (a *App) namespace() string {
+	if a.Namespace == "" {
+		return policy.DefaultNamespace
+	}
+	return a.Namespace
+}
+
+// NewRootCommand builds the jita cobra command tree.
+func (a *App) NewRootCommand() *cobra.Command {
+	root := &cobra.Command{
+		Use:           "jita",
+		Short:         "Just-in-time Kubernetes access requests",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+
+	root.PersistentFlags().StringVar(&a.Kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
+	root.PersistentFlags().StringVar(&a.Context, "context", "", "Kubeconfig context to use")
+	root.PersistentFlags().StringVarP(&a.Namespace, "namespace", "n", policy.DefaultNamespace, "Namespace containing AccessRequests")
+
+	root.AddCommand(
+		a.newRequestCmd(),
+		a.newReleaseCmd(),
+		a.newRunCmd(),
+		a.newLsCmd(),
+		a.newApproveCmd(),
+		a.newDenyCmd(),
+		a.newRevokeCmd(),
+	)
+
+	return root
+}
+
+func (a *App) restConfig() (*rest.Config, error) {
+	if a.Config != nil {
+		return a.Config, nil
+	}
+	rules := clientcmd.NewDefaultClientConfigLoadingRules()
+	if a.Kubeconfig != "" {
+		rules.ExplicitPath = a.Kubeconfig
+	}
+	overrides := &clientcmd.ConfigOverrides{}
+	if a.Context != "" {
+		overrides.CurrentContext = a.Context
+	}
+	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, overrides).ClientConfig()
+	if err != nil {
+		return nil, fmt.Errorf("load kubernetes config: %w", err)
+	}
+	return cfg, nil
+}
+
+func (a *App) kubeClient() (client.WithWatch, *rest.Config, error) {
+	cfg, err := a.restConfig()
+	if err != nil {
+		return nil, nil, err
+	}
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return nil, nil, err
+	}
+	c, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, nil, fmt.Errorf("create kubernetes client: %w", err)
+	}
+	return c, cfg, nil
+}
+
+func (a *App) whoami(ctx context.Context, cfg *rest.Config) (string, error) {
+	clientset, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return "", fmt.Errorf("create authentication client: %w", err)
+	}
+	review, err := clientset.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
+	if err != nil {
+		return "", fmt.Errorf("determine authenticated user via SelfSubjectReview: %w", err)
+	}
+	username := strings.TrimSpace(review.Status.UserInfo.Username)
+	if username == "" {
+		return "", errors.New("SelfSubjectReview returned an empty username")
+	}
+	return username, nil
+}
+
+type requestParams struct {
+	Role      string
+	Namespace string
+	Duration  time.Duration
+	Reason    string
+}
+
+func parseRequestArgs(args []string) (requestParams, error) {
+	var p requestParams
+	var durStr string
+
+	switch len(args) {
+	case 3:
+		p.Role = args[0]
+		durStr = args[1]
+		p.Reason = args[2]
+	case 4:
+		p.Role = args[0]
+		p.Namespace = args[1]
+		durStr = args[2]
+		p.Reason = args[3]
+	default:
+		return p, errors.New("expected <role> [namespace] <duration> <reason>")
+	}
+
+	dur, err := time.ParseDuration(durStr)
+	if err != nil {
+		return p, fmt.Errorf("invalid duration %q: %w", durStr, err)
+	}
+	if dur <= 0 {
+		return p, fmt.Errorf("duration must be positive, got %s", durStr)
+	}
+	if strings.TrimSpace(p.Reason) == "" {
+		return p, errors.New("reason must not be empty")
+	}
+	p.Duration = dur
+	return p, nil
+}
+
+func (a *App) createRequest(ctx context.Context, c client.Client, p requestParams) (*v1alpha1.AccessRequest, error) {
+	dur := metav1.Duration{Duration: p.Duration}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: p.Role + "-",
+			Namespace:    a.namespace(),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Role:      p.Role,
+			Namespace: p.Namespace,
+			Duration:  &dur,
+			Reason:    p.Reason,
+		},
+	}
+	if err := c.Create(ctx, ar); err != nil {
+		return nil, err
+	}
+	return ar, nil
+}
+
+func waitForDecision(ctx context.Context, c client.WithWatch, namespace, name string) (*v1alpha1.AccessRequest, error) {
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+
+	for {
+		var current v1alpha1.AccessRequest
+		if err := c.Get(ctx, key, &current); err != nil {
+			return nil, err
+		}
+		if current.Status.Phase == v1alpha1.PhaseGranted || current.Status.Phase.IsTerminal() {
+			return &current, nil
+		}
+
+		watcher, err := c.Watch(ctx, &v1alpha1.AccessRequestList{}, &client.ListOptions{
+			Namespace: namespace,
+			Raw: &metav1.ListOptions{
+				FieldSelector:   "metadata.name=" + name,
+				ResourceVersion: current.ResourceVersion,
+			},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("watch AccessRequest %s: %w", name, err)
+		}
+
+		decided, recheck, err := consumeWatch(ctx, watcher, name)
+		watcher.Stop()
+		if err != nil {
+			return nil, err
+		}
+		if decided != nil {
+			return decided, nil
+		}
+		if !recheck {
+			return nil, fmt.Errorf("watch ended unexpectedly for AccessRequest %s", name)
+		}
+	}
+}
+
+func consumeWatch(ctx context.Context, watcher watch.Interface, name string) (*v1alpha1.AccessRequest, bool, error) {
+	ch := watcher.ResultChan()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		case evt, ok := <-ch:
+			if !ok {
+				return nil, true, nil
+			}
+			switch evt.Type {
+			case watch.Deleted:
+				return nil, false, fmt.Errorf("AccessRequest %s was deleted", name)
+			case watch.Error:
+				return nil, true, nil
+			case watch.Added, watch.Modified:
+				ar, ok := evt.Object.(*v1alpha1.AccessRequest)
+				if !ok {
+					continue
+				}
+				if ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase.IsTerminal() {
+					return ar, false, nil
+				}
+			}
+		}
+	}
+}
+
+func formatResult(ar *v1alpha1.AccessRequest) string {
+	switch ar.Status.Phase {
+	case v1alpha1.PhaseGranted:
+		expires := ""
+		if ar.Status.ExpiresAt != nil {
+			expires = fmt.Sprintf(", expires %s", ar.Status.ExpiresAt.UTC().Format(time.RFC3339))
+		}
+		return fmt.Sprintf("granted: binding %s%s", ar.Status.BindingName, expires)
+	default:
+		msg := ""
+		if cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); cond != nil && cond.Message != "" {
+			msg = ": " + cond.Message
+		}
+		return fmt.Sprintf("%s%s", strings.ToLower(string(ar.Status.Phase)), msg)
+	}
+}
+
+func (a *App) releaseRequest(ctx context.Context, c client.Client, name string, skipIfTerminal bool) (alreadyReleased bool, err error) {
+	var ar v1alpha1.AccessRequest
+	if err := c.Get(ctx, types.NamespacedName{Namespace: a.namespace(), Name: name}, &ar); err != nil {
+		return false, err
+	}
+	if ar.Spec.Released || (skipIfTerminal && ar.Status.Phase.IsTerminal()) {
+		return true, nil
+	}
+	patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
+	if err := c.Patch(ctx, &ar, patch); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func (a *App) newRequestCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "request <role> [namespace] <duration> <reason>",
+		Short: "Create an AccessRequest and wait until it is Granted, Denied, or Expired",
+		Args:  cobra.RangeArgs(3, 4),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			params, err := parseRequestArgs(args)
+			if err != nil {
+				return err
+			}
+			c, _, err := a.kubeClient()
+			if err != nil {
+				return err
+			}
+			ar, err := a.createRequest(cmd.Context(), c, params)
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintln(a.Stdout, ar.Name)
+
+			decided, err := waitForDecision(cmd.Context(), c, a.namespace(), ar.Name)
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintln(a.Stdout, formatResult(decided))
+			if decided.Status.Phase != v1alpha1.PhaseGranted {
+				return &ExitError{Code: 1}
+			}
+			return nil
+		},
+	}
+}
+
+func (a *App) newReleaseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "release <name>",
+		Short: "End an AccessRequest early by setting spec.released=true",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, _, err := a.kubeClient()
+			if err != nil {
+				return err
+			}
+			already, err := a.releaseRequest(cmd.Context(), c, args[0], false)
+			if err != nil {
+				return err
+			}
+			if already {
+				_, _ = fmt.Fprintf(a.Stdout, "%s already released\n", args[0])
+				return nil
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "released %s\n", args[0])
+			return nil
+		},
+	}
+}
+
+func (a *App) newRunCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "run <role> [namespace] <duration> <reason> -- <command...>",
+		Short: "Request access, run a command once granted, and always release afterwards",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dash := cmd.ArgsLenAtDash()
+			if dash < 0 || dash >= len(args) {
+				return errors.New("usage: jita run <role> [namespace] <duration> <reason> -- <command...>")
+			}
+			params, err := parseRequestArgs(args[:dash])
+			if err != nil {
+				return err
+			}
+			command := args[dash:]
+
+			c, _, err := a.kubeClient()
+			if err != nil {
+				return err
+			}
+			ar, err := a.createRequest(cmd.Context(), c, params)
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(a.Stderr, "jita: request %s created; waiting for approval...\n", ar.Name)
+
+			shouldRelease := true
+			defer func() {
+				if !shouldRelease {
+					return
+				}
+				relCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if _, relErr := a.releaseRequest(relCtx, c, ar.Name, true); relErr != nil {
+					_, _ = fmt.Fprintf(a.Stderr, "jita: warning: failed to release %s: %v\n", ar.Name, relErr)
+				}
+			}()
+
+			decided, err := waitForDecision(cmd.Context(), c, a.namespace(), ar.Name)
+			if err != nil {
+				return err
+			}
+			if decided.Status.Phase != v1alpha1.PhaseGranted {
+				shouldRelease = false
+				_, _ = fmt.Fprintf(a.Stderr, "jita: %s %s\n", ar.Name, formatResult(decided))
+				return &ExitError{Code: 1}
+			}
+
+			_, _ = fmt.Fprintf(a.Stderr, "jita: %s %s\n", ar.Name, formatResult(decided))
+
+			sub := exec.CommandContext(cmd.Context(), command[0], command[1:]...)
+			sub.Stdin = a.Stdin
+			sub.Stdout = a.Stdout
+			sub.Stderr = a.Stderr
+
+			if err := sub.Run(); err != nil {
+				var exitErr *exec.ExitError
+				if errors.As(err, &exitErr) {
+					return &ExitError{Code: exitErr.ExitCode()}
+				}
+				return err
+			}
+			return nil
+		},
+	}
+}
+
+func (a *App) newLsCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "ls",
+		Short: "List AccessRequests",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			c, _, err := a.kubeClient()
+			if err != nil {
+				return err
+			}
+			var list v1alpha1.AccessRequestList
+			if err := c.List(cmd.Context(), &list, client.InNamespace(a.namespace())); err != nil {
+				return err
+			}
+
+			sort.Slice(list.Items, func(i, j int) bool {
+				ti := list.Items[i].CreationTimestamp.Time
+				tj := list.Items[j].CreationTimestamp.Time
+				if !ti.Equal(tj) {
+					return ti.After(tj)
+				}
+				return list.Items[i].Name < list.Items[j].Name
+			})
+
+			now := a.now()
+			tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
+			_, _ = fmt.Fprintln(tw, "NAME\tROLE\tNAMESPACE\tDURATION\tPHASE\tAPPROVED BY\tEXPIRES\tAGE")
+			for i := range list.Items {
+				ar := &list.Items[i]
+				ns := ar.Spec.Namespace
+				if ns == "" {
+					ns = "-"
+				}
+				dur := "default"
+				if ar.Spec.Duration != nil {
+					dur = ar.Spec.Duration.Duration.String()
+				}
+				phase := string(ar.Status.Phase)
+				if phase == "" {
+					phase = string(v1alpha1.PhasePending)
+				}
+				approvedBy := ar.Status.ApprovedBy
+				if approvedBy == "" {
+					approvedBy = "-"
+				}
+				expires := "-"
+				if ar.Status.ExpiresAt != nil {
+					rem := ar.Status.ExpiresAt.Sub(now)
+					if rem > 0 {
+						expires = formatShortDuration(rem)
+					} else {
+						expires = "expired"
+					}
+				}
+				age := formatShortDuration(now.Sub(ar.CreationTimestamp.Time))
+				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+					ar.Name, ar.Spec.Role, ns, dur, phase, approvedBy, expires, age)
+			}
+			return tw.Flush()
+		},
+	}
+}
+
+func (a *App) newApproveCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "approve <name>",
+		Short: "Approve a pending AccessRequest",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, cfg, err := a.kubeClient()
+			if err != nil {
+				return err
+			}
+			username, err := a.whoami(cmd.Context(), cfg)
+			if err != nil {
+				return err
+			}
+
+			var ar v1alpha1.AccessRequest
+			if err := c.Get(cmd.Context(), types.NamespacedName{Namespace: a.namespace(), Name: args[0]}, &ar); err != nil {
+				return err
+			}
+			if ar.Spec.Released {
+				return fmt.Errorf("request %q was already released by the requester", ar.Name)
+			}
+			if ar.Status.Phase != "" && ar.Status.Phase != v1alpha1.PhasePending {
+				return fmt.Errorf("request %q is in phase %s and cannot be approved", ar.Name, ar.Status.Phase)
+			}
+
+			now := metav1.NewTime(a.now().UTC())
+			ar.Status.Phase = v1alpha1.PhaseApproved
+			ar.Status.ApprovedBy = username
+			ar.Status.ApprovedAt = &now
+			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "approved %s as %s\n", ar.Name, username)
+			return nil
+		},
+	}
+}
+
+func (a *App) newDenyCmd() *cobra.Command {
+	var reason string
+	cmd := &cobra.Command{
+		Use:   "deny <name>",
+		Short: "Deny a pending AccessRequest",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, cfg, err := a.kubeClient()
+			if err != nil {
+				return err
+			}
+			username, err := a.whoami(cmd.Context(), cfg)
+			if err != nil {
+				return err
+			}
+
+			var ar v1alpha1.AccessRequest
+			if err := c.Get(cmd.Context(), types.NamespacedName{Namespace: a.namespace(), Name: args[0]}, &ar); err != nil {
+				return err
+			}
+			if ar.Status.Phase.IsTerminal() {
+				return fmt.Errorf("request %q is already in terminal phase %s", ar.Name, ar.Status.Phase)
+			}
+			if ar.Status.Phase == v1alpha1.PhaseGranted {
+				return fmt.Errorf("request %q is already Granted; use revoke instead", ar.Name)
+			}
+
+			msg := fmt.Sprintf("denied by %s", username)
+			if strings.TrimSpace(reason) != "" {
+				msg = fmt.Sprintf("denied by %s: %s", username, reason)
+			}
+			ar.Status.Phase = v1alpha1.PhaseDenied
+			meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{
+				Type:               v1alpha1.ConditionGranted,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: ar.Generation,
+				Reason:             "Denied",
+				Message:            msg,
+			})
+			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "denied %s\n", ar.Name)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&reason, "reason", "", "Optional reason for denying the request")
+	return cmd
+}
+
+func (a *App) newRevokeCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "revoke <name>",
+		Short: "Revoke an active or pending AccessRequest",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, cfg, err := a.kubeClient()
+			if err != nil {
+				return err
+			}
+			username, err := a.whoami(cmd.Context(), cfg)
+			if err != nil {
+				return err
+			}
+
+			var ar v1alpha1.AccessRequest
+			if err := c.Get(cmd.Context(), types.NamespacedName{Namespace: a.namespace(), Name: args[0]}, &ar); err != nil {
+				return err
+			}
+			if ar.Status.Phase == v1alpha1.PhaseRevoked {
+				_, _ = fmt.Fprintf(a.Stdout, "%s already revoked\n", ar.Name)
+				return nil
+			}
+			if ar.Status.Phase.IsTerminal() {
+				return fmt.Errorf("request %q is already in terminal phase %s", ar.Name, ar.Status.Phase)
+			}
+
+			ar.Status.Phase = v1alpha1.PhaseRevoked
+			meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{
+				Type:               v1alpha1.ConditionGranted,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: ar.Generation,
+				Reason:             "Revoked",
+				Message:            fmt.Sprintf("revoked by %s", username),
+			})
+			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "revoked %s\n", ar.Name)
+			return nil
+		},
+	}
+}
+
+func formatShortDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
+}
