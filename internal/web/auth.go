@@ -102,8 +102,9 @@ func (a *oidcAuthenticator) discoverOnce(ctx context.Context) error {
 		return fmt.Errorf("discover OIDC provider: %w", err)
 	}
 	var meta struct {
-		AuthURL string `json:"authorization_endpoint"`
-		JWKSURL string `json:"jwks_uri"`
+		AuthURL string   `json:"authorization_endpoint"`
+		JWKSURL string   `json:"jwks_uri"`
+		Algs    []string `json:"id_token_signing_alg_values_supported"`
 	}
 	if err := p.Claims(&meta); err != nil {
 		return fmt.Errorf("read OIDC discovery document: %w", err)
@@ -113,7 +114,7 @@ func (a *oidcAuthenticator) discoverOnce(ctx context.Context) error {
 		return errors.New("OIDC discovery document has no valid authorization_endpoint")
 	}
 	keys := oidc.NewRemoteKeySet(oidc.ClientContext(context.Background(), a.httpClient), meta.JWKSURL)
-	verifier := oidc.NewVerifier(a.cfg.Issuer, keys, &oidc.Config{ClientID: a.cfg.ClientID})
+	verifier := oidc.NewVerifier(a.cfg.Issuer, keys, &oidc.Config{ClientID: a.cfg.ClientID, SupportedSigningAlgs: signingAlgs(meta.Algs)})
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.oauth = &oauth2.Config{
@@ -197,6 +198,29 @@ func (a *oidcAuthenticator) Exchange(ctx context.Context, code, verifier string)
 	}
 	out.Groups = stringsClaim(claims[a.cfg.Claims.Groups])
 	return out, nil
+}
+
+// signingAlgs returns the asymmetric algorithms the provider advertises for
+// ID tokens, or RS256 when it advertises none. none and the HMAC algorithms
+// are never accepted: an HMAC key would be the client secret or, worse, a
+// public key.
+func signingAlgs(advertised []string) []string {
+	asymmetric := map[string]bool{
+		oidc.RS256: true, oidc.RS384: true, oidc.RS512: true,
+		oidc.ES256: true, oidc.ES384: true, oidc.ES512: true,
+		oidc.PS256: true, oidc.PS384: true, oidc.PS512: true,
+		oidc.EdDSA: true,
+	}
+	var out []string
+	for _, alg := range advertised {
+		if asymmetric[alg] && !slices.Contains(out, alg) {
+			out = append(out, alg)
+		}
+	}
+	if len(out) == 0 {
+		return []string{oidc.RS256}
+	}
+	return out
 }
 
 func stringClaim(v any) string {

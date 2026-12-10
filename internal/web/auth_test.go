@@ -273,6 +273,32 @@ func TestOIDCExchange(t *testing.T) {
 	})
 }
 
+func TestOIDCSigningAlgorithms(t *testing.T) {
+	idp := newTestIdP(t)
+	idp.algs = []string{"ES256", "RS256"}
+	a := idp.authenticator(t, nil)
+	idp.sign = idp.signWith(jose.ES256, jose.JSONWebKey{Key: idp.ec, KeyID: "ec"})
+	if _, err := idp.signIn(t, a, nil); err != nil {
+		t.Fatalf("ES256 ID token from a provider that advertises ES256: %v", err)
+	}
+
+	idp2 := newTestIdP(t)
+	idp2.algs = []string{"none", "HS256"}
+	a2 := idp2.authenticator(t, nil)
+	if _, err := idp2.signIn(t, a2, nil); err != nil {
+		t.Fatalf("RS256 fallback: %v", err)
+	}
+	pubDER, _ := x509.MarshalPKIXPublicKey(&idp2.rsa.PublicKey)
+	idp2.sign = idp2.signWith(jose.HS256, pubDER)
+	if _, err := idp2.signIn(t, a2, nil); err == nil {
+		t.Fatal("accepted HS256 because the provider advertised it")
+	}
+
+	if got := signingAlgs([]string{"none", "HS512", "EdDSA", "PS256", "EdDSA"}); strings.Join(got, ",") != "EdDSA,PS256" {
+		t.Fatalf("signingAlgs = %v", got)
+	}
+}
+
 func TestOIDCSignInEndToEnd(t *testing.T) {
 	idp := newTestIdP(t)
 	a := idp.authenticator(t, nil)
