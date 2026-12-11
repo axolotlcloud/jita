@@ -340,12 +340,8 @@ func TestNamespaceSelectorWithAdmissionPolicy(t *testing.T) {
 	wantRejected(t, err, "forbidden")
 
 	// Admission can't read namespace labels, so a request for a non-matching
-	// namespace passes admission and is denied by the controller after approval.
+	// namespace passes admission and is denied by the controller before anyone approves it.
 	key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "unprotected-admin", Target: "protected-ns"})
-	e.waitPhase(t, key, v1alpha1.PhasePending)
-	if err := e.writeStatus(t, e.alice, key, approveAs("alice")); err != nil {
-		t.Fatalf("approve: %v", err)
-	}
 	denied := e.waitPhase(t, key, v1alpha1.PhaseDenied)
 	cond := meta.FindStatusCondition(denied.Status.Conditions, v1alpha1.ConditionGranted)
 	if cond == nil || cond.Reason != "ProviderValidationFailed" || !strings.Contains(cond.Message, "namespaceSelector") {

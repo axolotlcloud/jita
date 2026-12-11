@@ -1433,11 +1433,12 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 
 	t.Run("defense-in-depth rejects hardcoded forbidden namespaces, unknown grant, bad provider config, missing approver, approval by a subject, and missing namespace", func(t *testing.T) {
 		cases := []struct {
-			name       string
-			spec       v1alpha1.AccessRequestSpec
-			approvedBy string
-			approver   *v1alpha1.ApproverDetails
-			reason     string
+			name        string
+			spec        v1alpha1.AccessRequestSpec
+			approvedBy  string
+			approver    *v1alpha1.ApproverDetails
+			reason      string
+			denyEarly   bool
 		}{
 			{
 				name: "hardcoded forbidden jita even without a catalog forbidden list",
@@ -1448,7 +1449,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass catalog",
 				},
-				approvedBy: "alice",
+				denyEarly: true,
+				reason:    "ProviderValidationFailed",
 			},
 			{
 				name: "hardcoded forbidden jita-system",
@@ -1459,7 +1461,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass catalog",
 				},
-				approvedBy: "alice",
+				denyEarly: true,
+				reason:    "ProviderValidationFailed",
 			},
 			{
 				name: "hardcoded forbidden kube-system",
@@ -1470,7 +1473,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass catalog",
 				},
-				approvedBy: "alice",
+				denyEarly: true,
+				reason:    "ProviderValidationFailed",
 			},
 			{
 				name: "unknown grant",
@@ -1492,7 +1496,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "unknown config field",
 				},
-				approvedBy: "alice",
+				denyEarly: true,
+				reason:    "ProviderValidationFailed",
 			},
 			{
 				name: "missing approvedBy",
@@ -1614,20 +1619,22 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				}
 				key := types.NamespacedName{Namespace: "jita", Name: ar.Name}
 
-				waitUntil(t, 10*time.Second, "phase Pending", func() bool {
-					var cur v1alpha1.AccessRequest
-					return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
-				})
+				if !tc.denyEarly {
+					waitUntil(t, 10*time.Second, "phase Pending", func() bool {
+						var cur v1alpha1.AccessRequest
+						return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
+					})
 
-				var cur v1alpha1.AccessRequest
-				if err := c.Get(ctx, key, &cur); err != nil {
-					t.Fatalf("get request: %v", err)
-				}
-				cur.Status.Phase = v1alpha1.PhaseApproved
-				cur.Status.ApprovedBy = tc.approvedBy
-				cur.Status.Approver = tc.approver
-				if err := c.Status().Update(ctx, &cur); err != nil {
-					t.Fatalf("update status: %v", err)
+					var cur v1alpha1.AccessRequest
+					if err := c.Get(ctx, key, &cur); err != nil {
+						t.Fatalf("get request: %v", err)
+					}
+					cur.Status.Phase = v1alpha1.PhaseApproved
+					cur.Status.ApprovedBy = tc.approvedBy
+					cur.Status.Approver = tc.approver
+					if err := c.Status().Update(ctx, &cur); err != nil {
+						t.Fatalf("update status: %v", err)
+					}
 				}
 
 				var latest v1alpha1.AccessRequest
@@ -2213,6 +2220,14 @@ func TestRBACManifests(t *testing.T) {
 	var apCheck v1alpha1.AccessCatalog
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: "default"}, &apCheck); err != nil {
 		t.Fatalf("controller should be able to read default AccessCatalog: %v", err)
+	}
+	var nsCheck corev1.Namespace
+	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: "app"}, &nsCheck); err != nil {
+		t.Fatalf("controller should be able to read Namespace: %v", err)
+	}
+	nsCheck.Labels = map[string]string{"tampered": "true"}
+	if err := ctrlClient.Update(ctx, &nsCheck); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected Forbidden on controller Namespace update, got %v", err)
 	}
 	var arForCtrl v1alpha1.AccessRequest
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: ar.Name}, &arForCtrl); err != nil {

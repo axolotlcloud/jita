@@ -447,8 +447,36 @@ func TestNamespaceSelector(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErrPart) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErrPart, err)
 			}
+			if !errors.Is(err, provider.ErrRejected) {
+				t.Fatalf("expected error wrapping provider.ErrRejected, got %v", err)
+			}
 		})
 	}
+
+	t.Run("transient namespace Get error is not wrapped as ErrRejected", func(t *testing.T) {
+		transientErr := apierrors.NewInternalError(errors.New("apiserver unavailable"))
+		errClient := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return transientErr
+			},
+		}).Build()
+		tp := &Provider{Client: errClient, APIReader: errClient}
+		err := tp.Validate(ctx,
+			&v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "ns-admin", Target: "app"}},
+			v1alpha1.CatalogGrant{
+				Name:     "ns-admin",
+				Provider: ProviderName,
+				Scope:    v1alpha1.GrantScopeNamespace,
+				Config:   rawJSON(protectedSelector),
+			},
+		)
+		if err == nil {
+			t.Fatal("expected transient error, got nil")
+		}
+		if errors.Is(err, provider.ErrRejected) {
+			t.Fatalf("transient Get error must not wrap provider.ErrRejected, got %v", err)
+		}
+	})
 
 	t.Run("Grant rejects non-matching and missing namespaces as permanent errors", func(t *testing.T) {
 		for _, target := range []string{"protected", "missing"} {

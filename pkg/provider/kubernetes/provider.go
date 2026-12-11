@@ -133,25 +133,28 @@ func (p *Provider) reader() client.Reader {
 func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) error {
 	cfg, err := parseConfig(grant)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
 	switch grant.Scope {
 	case v1alpha1.GrantScopeNamespace:
 		if req.Spec.Target == "" {
-			return fmt.Errorf("grant %q requires a target namespace", grant.Name)
+			return fmt.Errorf("%w: grant %q requires a target namespace", provider.ErrRejected, grant.Name)
 		}
 	case v1alpha1.GrantScopeCluster:
 		if req.Spec.Target != "" {
-			return fmt.Errorf("grant %q is cluster-scoped and forbids a target namespace", grant.Name)
+			return fmt.Errorf("%w: grant %q is cluster-scoped and forbids a target namespace", provider.ErrRejected, grant.Name)
 		}
 	default:
-		return fmt.Errorf("grant %q has unknown scope %q", grant.Name, grant.Scope)
+		return fmt.Errorf("%w: grant %q has unknown scope %q", provider.ErrRejected, grant.Name, grant.Scope)
 	}
 
 	if req.Spec.Target != "" && p.forbidden(req.Spec.Target) {
-		return fmt.Errorf("namespace %q is forbidden", req.Spec.Target)
+		return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrRejected, req.Spec.Target)
 	}
-	if _, err := p.checkNamespace(ctx, req.Spec.Target, cfg.namespaceSelector); err != nil {
+	if rejected, err := p.checkNamespace(ctx, req.Spec.Target, cfg.namespaceSelector); err != nil {
+		if rejected {
+			return fmt.Errorf("%w: %w", provider.ErrRejected, err)
+		}
 		return err
 	}
 	return nil
@@ -360,7 +363,7 @@ func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func
 			if ar.Status.Provider != "" && ar.Status.Provider != ProviderName {
 				continue
 			}
-			if ar.Status.Phase != v1alpha1.PhaseApproved && ar.Status.Phase != v1alpha1.PhaseGranted {
+			if ar.Status.Phase.IsTerminal() {
 				continue
 			}
 			reqs = append(reqs, enqueue(client.ObjectKeyFromObject(ar)))

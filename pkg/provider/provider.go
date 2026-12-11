@@ -16,6 +16,12 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
 
+// ErrRejected is returned by Validate when the request violates provider rules
+// (such as bad config, a forbidden target, or a non-matching namespace) and
+// should be denied or revoked. Any other error returned by Validate is treated
+// as transient and retried with backoff.
+var ErrRejected = errors.New("request rejected by provider")
+
 // ErrPermanent indicates a non-retryable failure in Grant that should
 // immediately transition the AccessRequest to Denied.
 var ErrPermanent = errors.New("permanent grant error")
@@ -42,7 +48,9 @@ type GrantContext struct {
 type Provider interface {
 	Name() string
 
-	// Validate runs provider-specific checks before provisioning. Any error denies the request.
+	// Validate runs provider-specific checks before and during provisioning.
+	// Wrap ErrRejected to deny or revoke the request; any other error is
+	// treated as transient and retried with backoff.
 	Validate(ctx context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) error
 
 	// NewGrantRef returns the deterministic reference persisted to status.grantRef before Grant.

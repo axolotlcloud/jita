@@ -283,27 +283,50 @@ func TestNamespaceSelectorLifecycle(t *testing.T) {
 		}
 	}
 
-	t.Run("non-matching and missing namespaces are denied with clear reasons", func(t *testing.T) {
-		nonMatching := e.request(t, "unprotected-admin", "protected-ns", 30*time.Minute)
-		e.approve(t, nonMatching)
+	t.Run("non-matching and missing namespaces are denied before approval with clear reasons", func(t *testing.T) {
+		create := func(grant, target string) types.NamespacedName {
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: grant + "-", Namespace: "jita"},
+				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: grant, Target: target, Duration: dur(30 * time.Minute), Reason: "test"},
+			}
+			if err := e.c.Create(e.ctx, ar); err != nil {
+				t.Fatalf("create request: %v", err)
+			}
+			return client.ObjectKeyFromObject(ar)
+		}
+
+		nonMatching := create("unprotected-admin", "protected-ns")
 		denied := e.wait(t, nonMatching, v1alpha1.PhaseDenied, "ProviderValidationFailed")
 		cond := meta.FindStatusCondition(denied.Status.Conditions, v1alpha1.ConditionGranted)
 		if cond == nil || !strings.Contains(cond.Message, "namespaceSelector") {
 			t.Fatalf("expected denial message mentioning namespaceSelector, got %+v", cond)
 		}
 
-		missing := e.request(t, "unprotected-admin", "does-not-exist", 30*time.Minute)
-		e.approve(t, missing)
+		missing := create("unprotected-admin", "does-not-exist")
 		deniedMissing := e.wait(t, missing, v1alpha1.PhaseDenied, "ProviderValidationFailed")
 		cond = meta.FindStatusCondition(deniedMissing.Status.Conditions, v1alpha1.ConditionGranted)
 		if cond == nil || !strings.Contains(cond.Message, "does not exist") {
 			t.Fatalf("expected denial message mentioning missing namespace, got %+v", cond)
 		}
 
-		// Allowed by target.allowed, but fails namespaceSelector: still denied.
-		allowedButUnlabeled := e.request(t, "dev-admin", "dev-b", 30*time.Minute)
-		e.approve(t, allowedButUnlabeled)
+		// Allowed by target.allowed, but fails namespaceSelector: denied before approval.
+		allowedButUnlabeled := create("dev-admin", "dev-b")
 		e.wait(t, allowedButUnlabeled, v1alpha1.PhaseDenied, "ProviderValidationFailed")
+	})
+
+	t.Run("labeling a namespace as protected denies pending requests before approval", func(t *testing.T) {
+		if err := e.c.Create(e.ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "pending-ns"}}); err != nil {
+			t.Fatalf("create namespace pending-ns: %v", err)
+		}
+		pending := e.request(t, "unprotected-admin", "pending-ns", 30*time.Minute)
+
+		setLabels(t, "pending-ns", map[string]string{"jita.axolotl.cloud/protected": "true"})
+
+		denied := e.wait(t, pending, v1alpha1.PhaseDenied, "ProviderValidationFailed")
+		cond := meta.FindStatusCondition(denied.Status.Conditions, v1alpha1.ConditionGranted)
+		if cond == nil || !strings.Contains(cond.Message, "namespaceSelector") {
+			t.Fatalf("expected denial message mentioning namespaceSelector, got %+v", cond)
+		}
 	})
 
 	t.Run("labeling a namespace as protected revokes active grants there promptly", func(t *testing.T) {
