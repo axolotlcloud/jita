@@ -30,11 +30,14 @@ func FindSubject(ac *v1alpha1.AccessCatalog, name string) (v1alpha1.Subject, boo
 // UnknownSubjectGrants returns any grant names in s.Grants that do not exist
 // in ac.Spec.Grants. Entries with unknown grants match nothing.
 func UnknownSubjectGrants(ac *v1alpha1.AccessCatalog, s v1alpha1.Subject) []string {
-	if ac == nil || len(s.Grants) == 0 {
+	if ac == nil || len(s.Grants) == 0 || (len(s.Grants) == 1 && s.Grants[0] == v1alpha1.WildcardAll) {
 		return nil
 	}
 	var unknown []string
 	for _, gn := range s.Grants {
+		if gn == v1alpha1.WildcardAll {
+			continue
+		}
 		if _, found := FindGrant(ac, gn); !found {
 			unknown = append(unknown, gn)
 		}
@@ -67,7 +70,7 @@ func MatchKubernetesSubject(
 		claims[k] = ClaimData{Values: v, Complete: true}
 	}
 	for _, s := range ac.Spec.Subjects {
-		if subjectSource(s) != KubernetesSource || len(UnknownSubjectGrants(ac, s)) > 0 || !grantsListMatches(s.Grants, grant, true) {
+		if subjectSource(s) != KubernetesSource || len(UnknownSubjectGrants(ac, s)) > 0 || !scopeListMatches(s.Grants, grant, true) {
 			continue
 		}
 		if hasMaxAgeCondition(s.When) {
@@ -93,7 +96,7 @@ func IsSubject(ac *v1alpha1.AccessCatalog, grant string, requester v1alpha1.Serv
 		return false
 	}
 	s, found := FindSubject(ac, details.Entry)
-	if !found || subjectSource(s) != KubernetesSource || len(UnknownSubjectGrants(ac, s)) > 0 || !grantsListMatches(s.Grants, grant, false) {
+	if !found || subjectSource(s) != KubernetesSource || len(UnknownSubjectGrants(ac, s)) > 0 || !scopeListMatches(s.Grants, grant, false) {
 		return false
 	}
 	if hasMaxAgeCondition(s.When) {
@@ -163,7 +166,7 @@ func IsSubjectApproval(ac *v1alpha1.AccessCatalog, grant string, ap v1alpha1.App
 		claims["groups"] = ClaimData{Values: groups, Checked: groupsChecked}
 	}
 	for _, s := range ac.Spec.Subjects {
-		if subjectSource(s) != KubernetesSource || len(UnknownSubjectGrants(ac, s)) > 0 || !grantsListMatches(s.Grants, grant, false) {
+		if subjectSource(s) != KubernetesSource || len(UnknownSubjectGrants(ac, s)) > 0 || !scopeListMatches(s.Grants, grant, false) {
 			continue
 		}
 		if hasMaxAgeCondition(s.When) {

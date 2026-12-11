@@ -48,6 +48,47 @@ func GrantTargetMode(g v1alpha1.CatalogGrant) (v1alpha1.TargetMode, bool) {
 	}
 }
 
+// ResolveTargetMode returns the effective TargetMode for grant given the
+// target modes supported by its AccessProvider. When grant.Target is omitted,
+// a provider with a single supported mode supplies that mode; a provider with
+// multiple modes requires grant.Target to be set.
+func ResolveTargetMode(grant v1alpha1.CatalogGrant, supported []v1alpha1.TargetMode) (mode v1alpha1.TargetMode, reason, message string, ok bool) {
+	if grant.Target == "" {
+		switch len(supported) {
+		case 1:
+			if supported[0] == v1alpha1.TargetRequired || supported[0] == v1alpha1.TargetNone {
+				return supported[0], "", "", true
+			}
+			return "", "UnsupportedTargetMode", fmt.Sprintf("access provider %q has unknown target mode %q", grant.Provider, supported[0]), false
+		case 0:
+			return "", "UnsupportedTargetMode", fmt.Sprintf("access provider %q declares no supported target modes", grant.Provider), false
+		default:
+			return "", "TargetModeRequired", fmt.Sprintf("grant %q must set target because access provider %q supports multiple target modes", grant.Name, grant.Provider), false
+		}
+	}
+	mode, valid := GrantTargetMode(grant)
+	if !valid || !slices.Contains(supported, mode) {
+		return "", "UnsupportedTargetMode", fmt.Sprintf("access provider %q does not support target mode %q", grant.Provider, grant.Target), false
+	}
+	return mode, "", "", true
+}
+
+// EffectiveTargetMode resolves grant's effective target mode using ap when
+// available, falling back to ac.Status.Providers and then grant.Target.
+func EffectiveTargetMode(grant v1alpha1.CatalogGrant, ap *v1alpha1.AccessProvider, ac *v1alpha1.AccessCatalog) (v1alpha1.TargetMode, bool) {
+	if ap != nil {
+		mode, _, _, ok := ResolveTargetMode(grant, ap.Spec.Target.Modes)
+		return mode, ok
+	}
+	if ac != nil {
+		if binding, found := ac.Status.Providers[grant.Provider]; found {
+			mode, _, _, ok := ResolveTargetMode(grant, binding.TargetModes)
+			return mode, ok
+		}
+	}
+	return GrantTargetMode(grant)
+}
+
 // TargetDisplayName returns the AccessProvider's target display label, or
 // "target" when none is configured.
 func TargetDisplayName(ap *v1alpha1.AccessProvider) string {
@@ -57,16 +98,15 @@ func TargetDisplayName(ap *v1alpha1.AccessProvider) string {
 	return "target"
 }
 
-// GrantAccepted reports whether ap is registered, supports grant's target
-// mode, and reports a current Accepted=True condition for grant matching
+// GrantAccepted reports whether ap is registered, supports grant's effective
+// target mode, and reports a current Accepted=True condition for grant matching
 // ac's UID and generation.
 func GrantAccepted(ap *v1alpha1.AccessProvider, grant v1alpha1.CatalogGrant, ac *v1alpha1.AccessCatalog) (accepted bool, reason, message string) {
 	if ap == nil {
 		return false, "ProviderNotRegistered", fmt.Sprintf("access provider %q is not registered", grant.Provider)
 	}
-	mode, ok := GrantTargetMode(grant)
-	if !ok || !slices.Contains(ap.Spec.Target.Modes, mode) {
-		return false, "UnsupportedTargetMode", fmt.Sprintf("access provider %q does not support target mode %q", grant.Provider, mode)
+	if _, reason, msg, ok := ResolveTargetMode(grant, ap.Spec.Target.Modes); !ok {
+		return false, reason, msg
 	}
 	if ac == nil {
 		return false, "StaleValidation", "access catalog is missing"
@@ -115,7 +155,7 @@ type ValidatedRequest struct {
 	Duration  time.Duration
 }
 
-func ValidateRequest(spec v1alpha1.AccessRequestSpec, ac *v1alpha1.AccessCatalog) (*ValidatedRequest, error) {
+func ValidateRequest(spec v1alpha1.AccessRequestSpec, ac *v1alpha1.AccessCatalog, ap *v1alpha1.AccessProvider) (*ValidatedRequest, error) {
 	if ac == nil {
 		return nil, errors.New("access catalog is nil")
 	}
@@ -135,7 +175,36 @@ func ValidateRequest(spec v1alpha1.AccessRequestSpec, ac *v1alpha1.AccessCatalog
 			spec.Requester.Namespace, spec.Requester.Name, spec.Subject.Entry, spec.Grant)
 	}
 
-	switch grant.Target {
+	var mode v1alpha1.TargetMode
+	switch {
+	case ap != nil:
+		m, _, msg, ok := ResolveTargetMode(grant, ap.Spec.Target.Modes)
+		if !ok {
+			return nil, errors.New(msg)
+		}
+		mode = m
+	case ac.Status.Providers != nil:
+		if binding, hasBinding := ac.Status.Providers[grant.Provider]; hasBinding {
+			m, _, msg, ok := ResolveTargetMode(grant, binding.TargetModes)
+			if !ok {
+				return nil, errors.New(msg)
+			}
+			mode = m
+		}
+	}
+	if mode == "" {
+		if grant.Target == "" {
+			return nil, fmt.Errorf("grant %q omits target and access provider %q target modes are unknown", grant.Name, grant.Provider)
+		}
+		m, ok := GrantTargetMode(grant)
+		if !ok {
+			return nil, fmt.Errorf("grant %q has unknown target mode %q", grant.Name, grant.Target)
+		}
+		mode = m
+	}
+	grant.Target = mode
+
+	switch mode {
 	case v1alpha1.TargetRequired:
 		if spec.Target == "" {
 			return nil, fmt.Errorf("grant %q requires spec.target", grant.Name)
@@ -144,8 +213,6 @@ func ValidateRequest(spec v1alpha1.AccessRequestSpec, ac *v1alpha1.AccessCatalog
 		if spec.Target != "" {
 			return nil, fmt.Errorf("grant %q forbids spec.target", grant.Name)
 		}
-	default:
-		return nil, fmt.Errorf("grant %q has unknown target mode %q", grant.Name, grant.Target)
 	}
 
 	if grant.MaxDuration.Duration <= 0 || grant.MaxDuration.Duration > MaxDuration {

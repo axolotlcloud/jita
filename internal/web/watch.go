@@ -52,14 +52,22 @@ func (s *Server) event(kind notify.EventKind, ar *v1alpha1.AccessRequest) notify
 		Time:      s.now(),
 	}
 	var grant v1alpha1.CatalogGrant
-	if ac, err := s.catalog(context.Background()); err == nil {
-		grant, _ = catalog.FindGrant(ac, ar.Spec.Grant)
+	var ac *v1alpha1.AccessCatalog
+	var ap *v1alpha1.AccessProvider
+	if cat, err := s.catalog(context.Background()); err == nil {
+		ac = cat
+		if g, found := catalog.FindGrant(ac, ar.Spec.Grant); found {
+			grant = g
+			if g.Provider != "" {
+				ap = s.accessProviders(context.Background())[g.Provider]
+			}
+		}
 	}
 	ev.Duration = grant.DefaultDuration.Duration
 	if ar.Spec.Duration != nil {
 		ev.Duration = ar.Spec.Duration.Duration
 	}
-	ev.HighImpact = noTarget(ar, grant)
+	ev.HighImpact = noTarget(ar, grant, ap, ac)
 	switch ar.Status.Phase {
 	case v1alpha1.PhaseApproved:
 		if n := len(ar.Status.Approvals); n > 0 {

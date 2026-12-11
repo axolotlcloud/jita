@@ -82,6 +82,10 @@ spec:
     # reference it.
     - name: catalogGrantNames
       expression: "params.spec.grants.transformMapEntry(i, g, {g.name: true})"
+    - name: catalogSubjectNames
+      expression: "params.spec.subjects.transformMapEntry(i, s, {s.name: true})"
+    - name: storedSubjectEntry
+      expression: "variables.storedSpec.?subject.?entry.orValue('')"
     - name: userGroupsMap
       expression: "request.userInfo.?groups.orValue([]).distinct().transformMapEntry(i, v, {v: true})"
     - name: userExtraMap
@@ -95,10 +99,13 @@ spec:
         has(params.spec.subjects) &&
         params.spec.subjects.exists(s,
           s.source == 'kubernetes' &&
-          (!has(s.grants) || s.grants.size() == 0 || (
-            variables.storedSpec.grant in s.grants &&
-            s.grants.all(gn, gn in variables.catalogGrantNames)
-          )) &&
+          has(s.grants) && s.grants.size() > 0 && (
+            (s.grants.size() == 1 && s.grants[0] == '*') || (
+              !('*' in s.grants) &&
+              variables.storedSpec.grant in s.grants &&
+              s.grants.all(gn, gn in variables.catalogGrantNames)
+            )
+          ) &&
           s.when.all(w,
             !has(w.maxAge) && (
             w.claim == 'username'
@@ -165,10 +172,13 @@ spec:
         variables.subjectEntries.size() == 1 &&
         variables.subjectEntries.exists(s,
           s.source == 'kubernetes' &&
-          (!has(s.grants) || s.grants.size() == 0 || (
-            object.spec.grant in s.grants &&
-            s.grants.all(gn, gn in variables.catalogGrantNames)
-          )) &&
+          has(s.grants) && s.grants.size() > 0 && (
+            (s.grants.size() == 1 && s.grants[0] == '*') || (
+              !('*' in s.grants) &&
+              variables.storedSpec.grant in s.grants &&
+              s.grants.all(gn, gn in variables.catalogGrantNames)
+            )
+          ) &&
           s.when.all(w,
             !has(w.maxAge) &&
             w.claim in variables.subjectClaims &&
@@ -284,10 +294,21 @@ spec:
         variables.decisionEntries.size() == 1 &&
         variables.decisionEntries.exists(a,
           a.source == 'kubernetes' &&
-          (!has(a.grants) || a.grants.size() == 0 || (
-            object.spec.grant in a.grants &&
-            a.grants.all(gn, gn in variables.catalogGrantNames)
-          )) &&
+          has(a.grants) && a.grants.size() > 0 && (
+            (a.grants.size() == 1 && a.grants[0] == '*') || (
+              !('*' in a.grants) &&
+              variables.storedSpec.grant in a.grants &&
+              a.grants.all(gn, gn in variables.catalogGrantNames)
+            )
+          ) &&
+          variables.storedSubjectEntry != '' &&
+          has(a.subjects) && a.subjects.size() > 0 && (
+            (a.subjects.size() == 1 && a.subjects[0] == '*') || (
+              !('*' in a.subjects) &&
+              variables.storedSubjectEntry in a.subjects &&
+              a.subjects.all(sn, sn in variables.catalogSubjectNames)
+            )
+          ) &&
           (!request.userInfo.username.startsWith('system:serviceaccount:') ||
             a.when.exists(w, w.claim == 'username' && has(w.values) && w.values.size() > 0)) &&
           a.when.all(w,
@@ -307,17 +328,28 @@ spec:
                   (!has(w.notValues) || w.notValues.all(v, !(v in variables.userExtraMap[w.claim])))
                 : (!has(w.values) || w.values.size() == 0)))))
     # Whether a Kubernetes approval records verified claims that satisfy the
-    # named entry for source kubernetes and this grant.
+    # named entry for source kubernetes and this grant and subject.
     - name: approvalRecordsKubernetesApprover
       expression: >-
         variables.kubernetesClaimsMatchUserInfo &&
         variables.approverEntries.size() == 1 &&
         variables.approverEntries.exists(a,
           a.source == 'kubernetes' &&
-          (!has(a.grants) || a.grants.size() == 0 || (
-            object.spec.grant in a.grants &&
-            a.grants.all(gn, gn in variables.catalogGrantNames)
-          )) &&
+          has(a.grants) && a.grants.size() > 0 && (
+            (a.grants.size() == 1 && a.grants[0] == '*') || (
+              !('*' in a.grants) &&
+              variables.storedSpec.grant in a.grants &&
+              a.grants.all(gn, gn in variables.catalogGrantNames)
+            )
+          ) &&
+          variables.storedSubjectEntry != '' &&
+          has(a.subjects) && a.subjects.size() > 0 && (
+            (a.subjects.size() == 1 && a.subjects[0] == '*') || (
+              !('*' in a.subjects) &&
+              variables.storedSubjectEntry in a.subjects &&
+              a.subjects.all(sn, sn in variables.catalogSubjectNames)
+            )
+          ) &&
           (!request.userInfo.username.startsWith('system:serviceaccount:') ||
             a.when.exists(w, w.claim == 'username' && has(w.values) && w.values.size() > 0)) &&
           a.when.all(w,
@@ -335,10 +367,21 @@ spec:
         variables.approverEntries.size() == 1 &&
         variables.approverEntries.exists(a,
           a.source in variables.callerSources &&
-          (!has(a.grants) || a.grants.size() == 0 || (
-            object.spec.grant in a.grants &&
-            a.grants.all(gn, gn in variables.catalogGrantNames)
-          )) &&
+          has(a.grants) && a.grants.size() > 0 && (
+            (a.grants.size() == 1 && a.grants[0] == '*') || (
+              !('*' in a.grants) &&
+              variables.storedSpec.grant in a.grants &&
+              a.grants.all(gn, gn in variables.catalogGrantNames)
+            )
+          ) &&
+          variables.storedSubjectEntry != '' &&
+          has(a.subjects) && a.subjects.size() > 0 && (
+            (a.subjects.size() == 1 && a.subjects[0] == '*') || (
+              !('*' in a.subjects) &&
+              variables.storedSubjectEntry in a.subjects &&
+              a.subjects.all(sn, sn in variables.catalogSubjectNames)
+            )
+          ) &&
           variables.addedApprovalBy.startsWith(a.source + ':') &&
           size(variables.addedApprovalBy) > size(a.source + ':') &&
           (!('sub' in variables.addedApprovalClaims) || (
@@ -360,24 +403,47 @@ spec:
               timestamp(variables.addedApprovalClaims[w.claim].matched) <= timestamp(variables.addedApprovals[0].at) + duration('1m') &&
               timestamp(variables.addedApprovals[0].at) - timestamp(variables.addedApprovalClaims[w.claim].matched) <= duration(w.maxAge)))))
     # Whether status.decision.by is <source>:<identity> for the named
-    # status.decision.entry bound to this caller and covering this grant.
+    # status.decision.entry bound to this caller and covering this grant and subject.
     - name: decidedBySourceApprover
       expression: >-
         variables.decisionEntries.size() == 1 &&
         variables.decisionEntries.exists(a,
           a.source in variables.callerSources &&
-          (!has(a.grants) || a.grants.size() == 0 || (
-            object.spec.grant in a.grants &&
-            a.grants.all(gn, gn in variables.catalogGrantNames)
-          )) &&
+          has(a.grants) && a.grants.size() > 0 && (
+            (a.grants.size() == 1 && a.grants[0] == '*') || (
+              !('*' in a.grants) &&
+              variables.storedSpec.grant in a.grants &&
+              a.grants.all(gn, gn in variables.catalogGrantNames)
+            )
+          ) &&
+          variables.storedSubjectEntry != '' &&
+          has(a.subjects) && a.subjects.size() > 0 && (
+            (a.subjects.size() == 1 && a.subjects[0] == '*') || (
+              !('*' in a.subjects) &&
+              variables.storedSubjectEntry in a.subjects &&
+              a.subjects.all(sn, sn in variables.catalogSubjectNames)
+            )
+          ) &&
           object.?status.?decision.?by.orValue('').startsWith(a.source + ':') &&
           size(object.?status.?decision.?by.orValue('')) > size(a.source + ':'))
     - name: checkCatalog
       expression: "variables.isCreate || (variables.isApprovalAppend && !variables.isRegisteredProvider)"
     - name: reqTarget
       expression: "has(object.spec.target) ? object.spec.target : ''"
+    - name: grantProviderTargetModes
+      expression: >-
+        variables.matchingGrants.size() == 1 &&
+        variables.matchingGrants[0].provider in params.?status.?providers.orValue({})
+          ? params.status.providers[variables.matchingGrants[0].provider].targetModes
+          : []
     - name: grantTarget
-      expression: "variables.matchingGrants.size() == 1 ? variables.matchingGrants[0].target : ''"
+      expression: >-
+        variables.matchingGrants.size() != 1 ? '' :
+        has(variables.matchingGrants[0].target) && variables.matchingGrants[0].target != ''
+          ? variables.matchingGrants[0].target
+          : (variables.grantProviderTargetModes.size() == 1
+              ? variables.grantProviderTargetModes[0]
+              : '')
   validations:
     - expression: "!variables.isCreate || variables.isRequester"
       message: "spec.requester must be the ServiceAccount creating the request"
@@ -395,8 +461,9 @@ spec:
         !variables.checkCatalog ||
         variables.matchingGrants.size() != 1 ||
         (variables.matchingGrants[0].provider in params.?status.?providers.orValue({}) &&
-         variables.grantTarget in params.status.providers[variables.matchingGrants[0].provider].targetModes)
-      message: "spec.grant's provider is not registered in the default AccessCatalog or does not support the grant's target mode"
+         variables.grantTarget != '' &&
+         variables.grantTarget in variables.grantProviderTargetModes)
+      message: "spec.grant's provider is not registered in the default AccessCatalog, does not support the grant's target mode, or requires the grant to set target"
     - expression: >-
         !variables.checkCatalog ||
         variables.matchingGrants.size() != 1 ||
@@ -456,7 +523,7 @@ spec:
     - expression: >-
         !variables.isApprovalAppend || variables.isRegisteredProvider || variables.isIdentitySource ||
         variables.approvalRecordsKubernetesApprover
-      message: "only approvers in the default AccessCatalog may approve requests for this grant"
+      message: "only approvers in the default AccessCatalog may approve requests for this grant and subject"
     # A display name only comes from an external identity source.
     - expression: >-
         !variables.isApprovalAppend || variables.isRegisteredProvider || variables.isIdentitySource ||
@@ -467,7 +534,7 @@ spec:
       message: "status.approvals[].by must be <source>:<identity> for an approver in the default AccessCatalog bound to this identity source"
     - expression: >-
         !variables.isDecision || variables.isController || variables.isOwnerlessEnd || variables.isIdentitySource || variables.isKubernetesApprover
-      message: "only approvers in the default AccessCatalog may deny or revoke requests for this grant"
+      message: "only approvers in the default AccessCatalog may deny or revoke requests for this grant and subject"
     - expression: "!variables.isIdentitySource || variables.isStatus"
       message: "an identity source may only write AccessRequest status"
     - expression: >-

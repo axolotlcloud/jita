@@ -57,28 +57,35 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		largeExtraCount  = 64
 	)
 
+	singleModeProv := padLen("prov-00-", 63)
 	grants := make([]v1alpha1.CatalogGrant, maxGrants)
 	grantNames := make([]string, maxGrants)
 	for i := range maxGrants {
 		name := fmt.Sprintf("g-%02d", i)
-		if i >= maxGrants-2 {
+		if i >= maxGrants-3 {
 			name = padLen(fmt.Sprintf("g-%02d-", i), 40)
 		}
 		grantNames[i] = name
+		provName := "kubernetes"
 		targetMode := v1alpha1.TargetRequired
-		if i == maxGrants-2 {
+		switch i {
+		case maxGrants - 3:
+			provName = singleModeProv
+			targetMode = "" // omitted: defaults from singleModeProv's single mode (Required)
+		case maxGrants - 2:
 			targetMode = v1alpha1.TargetNone
 		}
 		grants[i] = v1alpha1.CatalogGrant{
 			Name:            name,
-			Provider:        "kubernetes",
+			Provider:        provName,
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
 			Target:          targetMode,
 		}
 	}
-	targetRequiredGrant := grantNames[maxGrants-1]
+	defaultedTargetGrant := grantNames[maxGrants-3]
 	targetNoneGrant := grantNames[maxGrants-2]
+	targetRequiredGrant := grantNames[maxGrants-1]
 
 	claimNames := []string{
 		"groups", "extra.k1", "extra.k2", "extra.k3",
@@ -170,6 +177,7 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 	// Subject 63 (targetSubjectEntry) uses 256-char strings for every value and
 	// notValue.
 	targetSubjectEntry := padLen(fmt.Sprintf("subj-%02d-", maxSubjects-1), 40)
+	subjectNames := make([]string, maxSubjects)
 	subjects := make([]v1alpha1.Subject, maxSubjects)
 	saturatedCompactSubjectWhen := make([]v1alpha1.ClaimCondition, maxWhen)
 	for ci, cn := range claimNames {
@@ -198,13 +206,16 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		}
 	}
 	for si := range maxSubjects - 1 {
+		name := fmt.Sprintf("subj-%02d", si)
+		subjectNames[si] = name
 		subjects[si] = v1alpha1.Subject{
-			Name:   fmt.Sprintf("subj-%02d", si),
+			Name:   name,
 			Source: "kubernetes",
 			When:   saturatedCompactSubjectWhen,
 			Grants: grantNames,
 		}
 	}
+	subjectNames[maxSubjects-1] = targetSubjectEntry
 	subjects[maxSubjects-1] = v1alpha1.Subject{
 		Name:   targetSubjectEntry,
 		Source: "kubernetes",
@@ -213,10 +224,12 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 	}
 
 	// Build 256 approvers with the target entry last (saturated to 8 conditions x
-	// (256 values + 32 notValues) x 256-char strings + 32 grants). Entry 0
-	// (fillerEntryName) has all 8 conditions matching recordedClaims (including
-	// 32 notValues x 256 chars) so all 7 pre-filled prior approvals are saturated
-	// to their maximum bounds (8 claims x (1 matched + 32 absent) x 256 chars).
+	// (256 values + 32 notValues) x 256-char strings + 32 grants + 64 subjects).
+	// Entry 0 (fillerEntryName) has all 8 conditions matching recordedClaims
+	// (including 32 notValues x 256 chars), 32 grants, and 64 subjects so all 7
+	// pre-filled prior approvals are saturated to their maximum bounds.
+	// Intermediate entries 1..254 use ["*"] so the catalog carries both wildcard
+	// and full lists while staying under etcd's 1.5 MiB object limit.
 	targetEntryName := padLen(fmt.Sprintf("entry-%03d-", maxApprovers-1), 40)
 	fillerEntryName := padLen("entry-000-", 40)
 	fillerWhen := make([]v1alpha1.ClaimCondition, maxWhen)
@@ -231,26 +244,31 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 			NotValues: notVals,
 		}
 	}
+	wildcardList := []string{"*"}
 	buildApprovers := func(source string, lastMatches bool) []v1alpha1.Approver {
 		out := make([]v1alpha1.Approver, maxApprovers)
 		out[0] = v1alpha1.Approver{
-			Name:   fillerEntryName,
-			Source: testSource,
-			When:   fillerWhen,
-			Grants: grantNames,
+			Name:     fillerEntryName,
+			Source:   testSource,
+			When:     fillerWhen,
+			Grants:   grantNames,
+			Subjects: subjectNames,
 		}
 		for ai := 1; ai < maxApprovers-1; ai++ {
 			out[ai] = v1alpha1.Approver{
-				Name:   fmt.Sprintf("entry-%03d", ai),
-				Source: source,
-				When:   []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"g"}}},
+				Name:     fmt.Sprintf("entry-%03d", ai),
+				Source:   source,
+				When:     []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"g"}}},
+				Grants:   wildcardList,
+				Subjects: wildcardList,
 			}
 		}
 		out[maxApprovers-1] = v1alpha1.Approver{
-			Name:   targetEntryName,
-			Source: source,
-			When:   buildMaxWhen(maxValues, recordedClaims, lastMatches),
-			Grants: grantNames,
+			Name:     targetEntryName,
+			Source:   source,
+			When:     buildMaxWhen(maxValues, recordedClaims, lastMatches),
+			Grants:   grantNames,
+			Subjects: subjectNames,
 		}
 		return out
 	}
@@ -261,16 +279,19 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 	buildMaxAgeApprovers := func(mixed bool) ([]v1alpha1.Approver, string, map[string]v1alpha1.ClaimRecord) {
 		out := make([]v1alpha1.Approver, maxApprovers)
 		out[0] = v1alpha1.Approver{
-			Name:   fillerEntryName,
-			Source: testSource,
-			When:   fillerWhen,
-			Grants: grantNames,
+			Name:     fillerEntryName,
+			Source:   testSource,
+			When:     fillerWhen,
+			Grants:   grantNames,
+			Subjects: subjectNames,
 		}
 		for ai := 1; ai < maxApprovers-1; ai++ {
 			out[ai] = v1alpha1.Approver{
-				Name:   fmt.Sprintf("entry-%03d", ai),
-				Source: testSource,
-				When:   []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"g"}}},
+				Name:     fmt.Sprintf("entry-%03d", ai),
+				Source:   testSource,
+				When:     []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"g"}}},
+				Grants:   wildcardList,
+				Subjects: wildcardList,
 			}
 		}
 		ts := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
@@ -325,10 +346,11 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 			claims["auth_time"] = v1alpha1.ClaimRecord{Matched: ts}
 		}
 		out[maxApprovers-1] = v1alpha1.Approver{
-			Name:   maxAgeEntryName,
-			Source: testSource,
-			When:   when,
-			Grants: grantNames,
+			Name:     maxAgeEntryName,
+			Source:   testSource,
+			When:     when,
+			Grants:   grantNames,
+			Subjects: subjectNames,
 		}
 		return out, subVal, claims
 	}
@@ -358,9 +380,13 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 	}
 	sources[testSource] = webUsername
 	for i := range maxProviders - 1 {
+		modes := []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}
+		if i == 0 {
+			modes = []v1alpha1.TargetMode{v1alpha1.TargetRequired}
+		}
 		providers[padLen(fmt.Sprintf("prov-%02d-", i), 63)] = v1alpha1.AccessProviderBinding{
 			Username:    padLen(fmt.Sprintf("system:serviceaccount:jita-system:prov-%02d-", i), 340),
-			TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone},
+			TargetModes: modes,
 		}
 	}
 	for i := range maxSources - 1 {
@@ -908,6 +934,116 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		}
 		if err := k8sClient.Status().Update(ctx, arRevokeGranted); err != nil {
 			t.Fatalf("max-bounds kubernetes revoke from Granted failed (check CEL cost budget): %v", err)
+		}
+	})
+
+	// 6b. Defaulted grant target (omitted on single-mode provider) and wildcard
+	// ("*") grants/subjects at maximum catalog saturation.
+	t.Run("defaulted target and wildcard grants/subjects at maximum bounds", func(t *testing.T) {
+		// Omitted target on singleModeProv defaults to TargetRequired.
+		arDefaulted := createMaxRequest(t, defaultedTargetGrant, "app")
+		if err := adminClient.Delete(ctx, arDefaulted); err != nil {
+			t.Fatalf("delete defaulted-target request: %v", err)
+		}
+		arDefaultedEmpty := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "defaulted-empty-", Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester:    testRequester,
+				RequesterUID: requesterUID,
+				Subject:      v1alpha1.SubjectDetails{Entry: targetSubjectEntry, Claims: subjectClaims},
+				Grant:        defaultedTargetGrant,
+				Reason:       maxReason,
+			},
+		}
+		err := requesterClient.Create(ctx, arDefaultedEmpty)
+		checkBudget(t, "defaulted target empty reject", err)
+		if err == nil || !strings.Contains(err.Error(), "target Required") {
+			t.Fatalf("expected defaulted single-mode Required grant without target to be rejected, got: %v", err)
+		}
+
+		// Switch target subject and target approver (and filler) to ["*"] wildcards
+		// while keeping all 64 subjects / 256 approvers / 8x(256+32) conditions saturated.
+		var cur v1alpha1.AccessCatalog
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(ac), &cur); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+		cur.Spec.Subjects[maxSubjects-1].Grants = wildcardList
+		cur.Spec.Approvers = buildApprovers(testSource, true)
+		cur.Spec.Approvers[0].Grants = wildcardList
+		cur.Spec.Approvers[0].Subjects = wildcardList
+		cur.Spec.Approvers[maxApprovers-1].Grants = wildcardList
+		cur.Spec.Approvers[maxApprovers-1].Subjects = wildcardList
+		if err := adminClient.Update(ctx, &cur); err != nil {
+			t.Fatalf("update catalog with wildcards: %v", err)
+		}
+
+		waitUntil(t, 10*time.Second, "VAP allows wildcard subject create and external 8th approval", func() bool {
+			ar := newPendingWithApprovals(t, targetRequiredGrant, "app", maxApprovals-1)
+			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+				By:          maxExternalBy,
+				At:          metav1.Now(),
+				Entry:       targetEntryName,
+				RecordedBy:  webUsername,
+				DisplayName: pad256("Wildcard "),
+				Claims:      recordedClaims,
+			})
+			err := webClient.Status().Update(ctx, ar)
+			checkBudget(t, "wildcard external 8th approval", err)
+			return err == nil
+		})
+
+		arWildDeny := newPendingWithApprovals(t, targetRequiredGrant, "app", maxApprovals-1)
+		arWildDeny.Status.Phase = v1alpha1.PhaseDenied
+		arWildDeny.Status.Decision = &v1alpha1.Decision{
+			By:     maxExternalBy,
+			At:     metav1.Now(),
+			Entry:  targetEntryName,
+			Reason: maxReason,
+		}
+		if err := webClient.Status().Update(ctx, arWildDeny); err != nil {
+			t.Fatalf("wildcard external deny failed: %v", err)
+		}
+
+		// Also exercise direct Kubernetes wildcard approve + revoke.
+		k8sWild := buildApprovers("kubernetes", true)
+		k8sWild[0].Grants = wildcardList
+		k8sWild[0].Subjects = wildcardList
+		k8sWild[maxApprovers-1].Grants = wildcardList
+		k8sWild[maxApprovers-1].Subjects = wildcardList
+		updateCatalog(t, k8sWild)
+		waitUntil(t, 10*time.Second, "VAP allows wildcard kubernetes 8th approval", func() bool {
+			ar := newPendingWithApprovals(t, targetRequiredGrant, "app", maxApprovals-1)
+			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+				By:         maxK8sBy,
+				At:         metav1.Now(),
+				Entry:      targetEntryName,
+				RecordedBy: k8sCfg.Impersonate.UserName,
+				Claims:     recordedClaims,
+			})
+			err := k8sClient.Status().Update(ctx, ar)
+			checkBudget(t, "wildcard kubernetes 8th approval", err)
+			return err == nil
+		})
+		arWildRevoke := newGrantedAtBound(t, targetRequiredGrant, "app")
+		arWildRevoke.Status.Phase = v1alpha1.PhaseRevoked
+		arWildRevoke.Status.Decision = &v1alpha1.Decision{
+			By:     maxK8sBy,
+			At:     metav1.Now(),
+			Entry:  targetEntryName,
+			Reason: maxReason,
+		}
+		if err := k8sClient.Status().Update(ctx, arWildRevoke); err != nil {
+			t.Fatalf("wildcard kubernetes revoke failed: %v", err)
+		}
+
+		// Restore full lists before subtest 7.
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(ac), &cur); err != nil {
+			t.Fatalf("get catalog to restore: %v", err)
+		}
+		cur.Spec.Subjects[maxSubjects-1].Grants = grantNames
+		cur.Spec.Approvers = buildApprovers("kubernetes", true)
+		if err := adminClient.Update(ctx, &cur); err != nil {
+			t.Fatalf("restore catalog: %v", err)
 		}
 	})
 

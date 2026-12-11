@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"slices"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -79,13 +78,15 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				Reason:             "Accepted",
 				Message:            "grant configuration accepted",
 			}
-			mode, ok := catalog.GrantTargetMode(g)
-			if !ok || !slices.Contains(ap.Spec.Target.Modes, mode) {
+			mode, reason, msg, ok := catalog.ResolveTargetMode(g, ap.Spec.Target.Modes)
+			if !ok {
 				cond.Status = metav1.ConditionFalse
-				cond.Reason = "UnsupportedTargetMode"
-				cond.Message = fmt.Sprintf("provider %q does not support target mode %q", ap.Name, mode)
+				cond.Reason = reason
+				cond.Message = msg
 			} else if hasValidator {
-				if valErr := validator.ValidateGrantConfig(ctx, g); valErr != nil {
+				effective := g
+				effective.Target = mode
+				if valErr := validator.ValidateGrantConfig(ctx, effective); valErr != nil {
 					cond.Status = metav1.ConditionFalse
 					cond.Reason = "InvalidConfig"
 					cond.Message = valErr.Error()

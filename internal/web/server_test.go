@@ -94,6 +94,7 @@ type testEnv struct {
 }
 
 func testCatalog() *v1alpha1.AccessCatalog {
+	all := []string{v1alpha1.WildcardAll}
 	return &v1alpha1.AccessCatalog{
 		ObjectMeta: metav1.ObjectMeta{Name: "default"},
 		Spec: v1alpha1.AccessCatalogSpec{
@@ -102,12 +103,20 @@ func testCatalog() *v1alpha1.AccessCatalog {
 					Name:   "build-agent",
 					Source: catalog.KubernetesSource,
 					When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:build-agent"}}},
+					Grants: all,
+				},
+				{
+					Name:   "ops-agent",
+					Source: catalog.KubernetesSource,
+					When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:ops-agent"}}},
+					Grants: all,
 				},
 			},
 			Approvers: []v1alpha1.Approver{
-				{Name: "sso-erin", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-erin"}}}},
-				{Name: "sso-approvers", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}},
-				{Name: "sso-pod-leads", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
+				{Name: "sso-erin", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-erin"}}}, Grants: all, Subjects: all},
+				{Name: "sso-approvers", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}, Grants: all, Subjects: all},
+				{Name: "sso-pod-leads", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}, Subjects: all},
+				{Name: "sso-ops-leads", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"ops-leads"}}}, Grants: all, Subjects: []string{"ops-agent"}},
 			},
 			Grants: []v1alpha1.CatalogGrant{
 				{Name: "pod-exec", Provider: "kubernetes", Target: v1alpha1.TargetRequired, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
@@ -520,10 +529,11 @@ func TestStepUp(t *testing.T) {
 	ac := testCatalog()
 	ac.Spec.Approvers = []v1alpha1.Approver{
 		{
-			Name:   "sso-pod",
-			Source: testSource,
-			When:   []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}},
-			Grants: []string{"pod-exec"},
+			Name:     "sso-pod",
+			Source:   testSource,
+			When:     []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}},
+			Grants:   []string{"pod-exec"},
+			Subjects: []string{v1alpha1.WildcardAll},
 		},
 		{
 			Name:   "sso-admin-fresh",
@@ -533,13 +543,15 @@ func TestStepUp(t *testing.T) {
 				{Claim: "amr", Values: []string{"mfa"}},
 				{Claim: "auth_time", MaxAge: fiveMin},
 			},
-			Grants: []string{"cluster-admin", "namespace-admin"},
+			Grants:   []string{"cluster-admin", "namespace-admin"},
+			Subjects: []string{v1alpha1.WildcardAll},
 		},
 		{
-			Name:   "sso-breakglass",
-			Source: testSource,
-			When:   []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-breakglass"}}},
-			Grants: []string{"cluster-admin"},
+			Name:     "sso-breakglass",
+			Source:   testSource,
+			When:     []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-breakglass"}}},
+			Grants:   []string{"cluster-admin"},
+			Subjects: []string{v1alpha1.WildcardAll},
 		},
 	}
 	e := newTestEnv(t,
@@ -696,7 +708,7 @@ func TestSignInCallback(t *testing.T) {
 	var sess session
 	if !readCookie(req, e.srv.sessions, sessionCookie, &sess) || sess.Source != testSource || sess.Issuer != testIssuer ||
 		len(sess.Claims["groups"].Values) != 1 || sess.Claims["groups"].Values[0] != "approvers" ||
-		len(sess.Claims["groups"].Checked) != 2 || len(sess.Claims["unused"].Values) != 0 {
+		len(sess.Claims["groups"].Checked) != 3 || len(sess.Claims["unused"].Values) != 0 {
 		t.Fatalf("session = %+v, want source %q issuer %q, only catalog-referenced present values, and checked values recorded", sess, testSource, testIssuer)
 	}
 
@@ -1018,6 +1030,8 @@ func TestApprovalRecordedByAndWholeSecondTimestamp(t *testing.T) {
 			{Claim: "sub", Values: []string{"sub-erin"}},
 			{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}},
 		},
+		Grants:   []string{v1alpha1.WildcardAll},
+		Subjects: []string{v1alpha1.WildcardAll},
 	}}
 	ar := testRequest("pod-exec-ts", "pod-exec", "app", v1alpha1.PhasePending, "check timestamp")
 	e := newTestEnv(t, ac, testAccessProvider(), ar)
@@ -1046,7 +1060,7 @@ func TestApprovalRecordedByAndWholeSecondTimestamp(t *testing.T) {
 	if !ap.At.Time.Equal(wantAt) {
 		t.Fatalf("approval.at = %s, want whole-second %s", ap.At.Format(time.RFC3339Nano), wantAt.Format(time.RFC3339Nano))
 	}
-	if !catalog.IsApprover(ac, "pod-exec", ap) {
+	if !catalog.IsApprover(ac, "pod-exec", "build-agent", ap) {
 		t.Fatalf("controller IsApprover rejected approval written by jita-web: %+v", ap)
 	}
 }
@@ -1060,6 +1074,8 @@ func TestMaxAgeOnlyClaimEvidenceDoesNotSatisfyNewNotValues(t *testing.T) {
 			{Claim: "sub", Values: []string{"sub-erin"}},
 			{Claim: "login_ts", MaxAge: &metav1.Duration{Duration: 10 * time.Minute}},
 		},
+		Grants:   []string{v1alpha1.WildcardAll},
+		Subjects: []string{v1alpha1.WildcardAll},
 	}}
 	ar := testRequest("pod-exec-recency", "pod-exec", "app", v1alpha1.PhasePending, "check recency separation")
 	e := newTestEnv(t, ac, testAccessProvider(), ar)
@@ -1316,9 +1332,11 @@ func TestMultiSourceAndMixUpDefense(t *testing.T) {
 	}
 	ac := testCatalog()
 	ac.Spec.Approvers = append(ac.Spec.Approvers, v1alpha1.Approver{
-		Name:   "google-bob",
-		Source: "google",
-		When:   []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"bob@example.com"}}},
+		Name:     "google-bob",
+		Source:   "google",
+		When:     []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"bob@example.com"}}},
+		Grants:   []string{v1alpha1.WildcardAll},
+		Subjects: []string{v1alpha1.WildcardAll},
 	})
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
 		ac,
@@ -1438,17 +1456,20 @@ func TestMultiSourceAndMixUpDefense(t *testing.T) {
 func TestGrantScopedApproverInWeb(t *testing.T) {
 	e := newTestEnv(t)
 
-	// A user in pod-leads (grants: [pod-exec]) can sign in and approve pod-exec,
-	// but cannot approve or deny cluster-admin.
+	// A user in pod-leads (grants: [pod-exec]) can sign in, only sees pod-exec
+	// requests, and cannot view or act on cluster-admin.
 	podLead := e.session("sub-lead", time.Minute)
 	podLead.Claims = map[string]catalog.ClaimData{"groups": {Values: []string{"pod-leads"}, Complete: true}}
 
-	if rr := e.get("/", podLead); rr.Code != http.StatusOK {
-		t.Fatalf("GET / as pod-lead = %d, want 200", rr.Code)
+	if rr := e.get("/", podLead); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "pod-exec-a1") || strings.Contains(rr.Body.String(), "cluster-admin-b2") {
+		t.Fatalf("GET / as pod-lead = %d, should show pod-exec-a1 and hide cluster-admin-b2", rr.Code)
 	}
-	// Detail page for cluster-admin hides Approve/Deny buttons.
-	if body := e.get("/requests/cluster-admin-b2", podLead).Body.String(); strings.Contains(body, "/requests/cluster-admin-b2/approve") {
-		t.Fatal("cluster-admin detail page showed approve button to pod-exec-only approver")
+	if rr := e.get("/history", podLead); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "2 requests") || strings.Contains(rr.Body.String(), "cluster-admin-b2") {
+		t.Fatalf("GET /history as pod-lead = %d, should show only 2 covered requests", rr.Code)
+	}
+	// Detail page for out-of-scope cluster-admin returns 404.
+	if rr := e.get("/requests/cluster-admin-b2", podLead); rr.Code != http.StatusNotFound {
+		t.Fatalf("GET /requests/cluster-admin-b2 as pod-lead = %d, want 404", rr.Code)
 	}
 	// POST to approve or deny cluster-admin returns 403.
 	if rr := e.post("/requests/cluster-admin-b2/approve", podLead, confirmed(podLead, "ack", "1")); rr.Code != http.StatusForbidden {
@@ -1478,11 +1499,66 @@ func TestGrantScopedApproverInWeb(t *testing.T) {
 	}
 }
 
+func TestSubjectScopedApproverInWeb(t *testing.T) {
+	opsReq := testRequest("pod-exec-ops", "pod-exec", "app", v1alpha1.PhasePending, "ops task")
+	opsReq.Spec.Requester = v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "ops-agent"}
+	opsReq.Spec.Subject = v1alpha1.SubjectDetails{
+		Entry:  "ops-agent",
+		Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:ops-agent"}},
+	}
+	opsActive := testRequest("pod-exec-ops-active", "pod-exec", "web", v1alpha1.PhaseGranted, "ops active")
+	opsActive.Spec.Requester = v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "ops-agent"}
+	opsActive.Spec.Subject = opsReq.Spec.Subject
+
+	e := newTestEnv(t,
+		testCatalog(),
+		testAccessProvider(),
+		testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "build task"),
+		testRequest("pod-exec-c3", "pod-exec", "web", v1alpha1.PhaseGranted, "build active"),
+		opsReq,
+		opsActive,
+	)
+
+	// ops-leads covers only ops-agent (not build-agent).
+	opsLead := e.session("sub-ops", time.Minute)
+	opsLead.Claims = map[string]catalog.ClaimData{"groups": {Values: []string{"ops-leads"}, Complete: true}}
+
+	if rr := e.get("/", opsLead); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "pod-exec-ops") || strings.Contains(rr.Body.String(), "pod-exec-a1") {
+		t.Fatalf("GET / as ops-lead = %d, should show only ops-agent pending request", rr.Code)
+	}
+	if rr := e.get("/active", opsLead); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "pod-exec-ops-active") || strings.Contains(rr.Body.String(), "pod-exec-c3") {
+		t.Fatalf("GET /active as ops-lead = %d, should show only ops-agent active request", rr.Code)
+	}
+	if rr := e.get("/history", opsLead); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "2 requests") || strings.Contains(rr.Body.String(), "pod-exec-a1") {
+		t.Fatalf("GET /history as ops-lead = %d, should show only 2 ops-agent requests", rr.Code)
+	}
+	if rr := e.get("/requests/pod-exec-a1", opsLead); rr.Code != http.StatusNotFound {
+		t.Fatalf("GET uncovered build-agent request = %d, want 404", rr.Code)
+	}
+	if rr := e.post("/requests/pod-exec-a1/approve", opsLead, confirmed(opsLead)); rr.Code != http.StatusForbidden {
+		t.Fatalf("POST approve uncovered build-agent request = %d, want 403", rr.Code)
+	}
+	if rr := e.post("/requests/pod-exec-c3/revoke", opsLead, confirmed(opsLead)); rr.Code != http.StatusForbidden {
+		t.Fatalf("POST revoke uncovered build-agent request = %d, want 403", rr.Code)
+	}
+	// Covered ops-agent requests can be viewed and acted on.
+	if rr := e.get("/requests/pod-exec-ops", opsLead); rr.Code != http.StatusOK {
+		t.Fatalf("GET covered ops-agent request = %d, want 200", rr.Code)
+	}
+	if rr := e.post("/requests/pod-exec-ops/approve", opsLead, confirmed(opsLead)); rr.Code != http.StatusSeeOther {
+		t.Fatalf("POST approve covered ops-agent request = %d, want 303", rr.Code)
+	}
+	if rr := e.post("/requests/pod-exec-ops-active/revoke", opsLead, confirmed(opsLead)); rr.Code != http.StatusSeeOther {
+		t.Fatalf("POST revoke covered ops-agent request = %d, want 303", rr.Code)
+	}
+}
+
 func TestNotValuesInWeb(t *testing.T) {
 	ac := testCatalog()
+	all := []string{v1alpha1.WildcardAll}
 	ac.Spec.Approvers = []v1alpha1.Approver{
-		{Name: "sso-staff", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"staff"}, NotValues: []string{"contractors"}}}},
-		{Name: "sso-internal", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", NotValues: []string{"external"}}}, Grants: []string{"pod-exec"}},
+		{Name: "sso-staff", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"staff"}, NotValues: []string{"contractors"}}}, Grants: all, Subjects: all},
+		{Name: "sso-internal", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", NotValues: []string{"external"}}}, Grants: []string{"pod-exec"}, Subjects: all},
 	}
 	e := newTestEnv(t,
 		ac,
@@ -1584,13 +1660,14 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 		return nil, nil
 	}
 
+	all := []string{v1alpha1.WildcardAll}
 	t.Run("groups overage never attests notValues absent", func(t *testing.T) {
 		ac := testCatalog()
 		ac.Spec.Approvers = []v1alpha1.Approver{
 			{Name: "sso-no-contractors", Source: testSource, When: []v1alpha1.ClaimCondition{
 				{Claim: "sub", Values: []string{"sub-alice"}},
 				{Claim: "groups", NotValues: []string{"contractors"}},
-			}},
+			}, Grants: all, Subjects: all},
 		}
 		e := newTestEnv(t, ac, testAccessProvider(), testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
 		_, sess := signInWith(t, e, idClaims{
@@ -1622,7 +1699,7 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 			{Name: "sso-staff-email", Source: testSource, When: []v1alpha1.ClaimCondition{
 				{Claim: "groups", Values: []string{"staff"}},
 				{Claim: "email", NotValues: []string{"blocked@example.com"}},
-			}},
+			}, Grants: all, Subjects: all},
 		}
 		e := newTestEnv(t, ac, testAccessProvider(), testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
 		_, sess := signInWith(t, e, idClaims{
@@ -1650,7 +1727,7 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 			{Name: "sso-dept", Source: testSource, When: []v1alpha1.ClaimCondition{
 				{Claim: "sub", Values: []string{"sub-alice"}},
 				{Claim: "dept", NotValues: []string{"temp"}},
-			}},
+			}, Grants: all, Subjects: all},
 		}
 		e := newTestEnv(t, ac, testAccessProvider(), testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
 		_, missingSess := signInWith(t, e, idClaims{
@@ -1691,10 +1768,11 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 
 func TestSessionCheckedValuesAndStaleNotValues(t *testing.T) {
 	ac := testCatalog()
+	all := []string{v1alpha1.WildcardAll}
 	ac.Spec.Approvers = []v1alpha1.Approver{
 		{Name: "sso-staff", Source: testSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"staff"}},
-		}},
+		}, Grants: all, Subjects: all},
 	}
 	e := newTestEnv(t, ac, testAccessProvider(), testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
 

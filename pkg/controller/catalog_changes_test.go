@@ -54,7 +54,7 @@ func startCatalogEnv(t *testing.T, extraGrants ...v1alpha1.CatalogGrant) *catalo
 	if err := c.Create(ctx, ssoSrc); err != nil {
 		t.Fatalf("create sso IdentitySource: %v", err)
 	}
-	startControllerWithSync(t, cfg, scheme, time.Hour, true, k8sprovider.New("jita", "jita-system"))
+	startControllerWithSync(t, cfg, scheme, time.Hour, true, k8sprovider.New())
 	waitUntil(t, 15*time.Second, "kubernetes AccessProvider status and catalog sources populated", func() bool {
 		var ap v1alpha1.AccessProvider
 		var curAC v1alpha1.AccessCatalog
@@ -484,10 +484,11 @@ func TestInvalidApproverGrantsEmitsWarningEventAndMatchesNothing(t *testing.T) {
 	// Add an approver entry referencing a grant not in spec.grants.
 	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
 		ac.Spec.Approvers = append(ac.Spec.Approvers, v1alpha1.Approver{
-			Name:   "broken-entry",
-			Source: "kubernetes",
-			When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"charlie"}}},
-			Grants: []string{"pod-exec", "no-such-grant"},
+			Name:     "broken-entry",
+			Source:   "kubernetes",
+			When:     []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"charlie"}}},
+			Grants:   []string{"pod-exec", "no-such-grant"},
+			Subjects: []string{"*"},
 		})
 	})
 
@@ -539,9 +540,11 @@ func TestApproverAddedToSubjectsRevokesGrant(t *testing.T) {
 	botUser := "system:serviceaccount:ops:approver-bot"
 	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
 		ac.Spec.Approvers = append(ac.Spec.Approvers, v1alpha1.Approver{
-			Name:   "k8s-bot",
-			Source: "kubernetes",
-			When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{botUser}}},
+			Name:     "k8s-bot",
+			Source:   "kubernetes",
+			When:     []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{botUser}}},
+			Grants:   []string{"*"},
+			Subjects: []string{"*"},
 		})
 	})
 
@@ -760,4 +763,100 @@ func TestRequesterServiceAccountReplacementRevokesActiveGrant(t *testing.T) {
 
 	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonRequesterChanged)
 	e.waitBindingGone(t, granted)
+}
+
+func TestApproverSubjectsNarrowedRevokesAndDenies(t *testing.T) {
+	e := startCatalogEnv(t)
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		ac.Spec.Subjects = append(ac.Spec.Subjects, saSubjectEntry("agent-a", agentA))
+	})
+
+	aUID := saUID(t, e.ctx, e.c, agentA)
+	reqForAgentA := func() types.NamespacedName {
+		ar := podExecRequest("agent-a-", agentA, aUID)
+		if err := e.c.Create(e.ctx, ar); err != nil {
+			t.Fatalf("create agent-a request: %v", err)
+		}
+		key := client.ObjectKeyFromObject(ar)
+		e.wait(t, key, v1alpha1.PhasePending, "")
+		return key
+	}
+
+	reqGranted := e.grant(t, "pod-exec", "app", 30*time.Minute)
+	agentAKey := reqForAgentA()
+	e.approve(t, agentAKey)
+	agentAGranted := e.wait(t, agentAKey, v1alpha1.PhaseGranted, "")
+	reqPending := e.request(t, "pod-exec", "app", 30*time.Minute)
+
+	// Narrow alice's subjects from ["*"] to ["agent-a"]: jita-requester's active
+	// grant is revoked and pending approval is denied, while agent-a stays Granted.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		for i := range ac.Spec.Approvers {
+			if ac.Spec.Approvers[i].Name == "alice" {
+				ac.Spec.Approvers[i].Subjects = []string{"agent-a"}
+			}
+		}
+	})
+	e.wait(t, client.ObjectKeyFromObject(&reqGranted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
+	e.waitBindingGone(t, reqGranted)
+	if cur := e.wait(t, client.ObjectKeyFromObject(&agentAGranted), v1alpha1.PhaseGranted, ""); cur.Status.GrantRef == "" {
+		t.Fatal("agent-a grant should stay Granted when still in alice's subjects")
+	}
+
+	e.approve(t, reqPending)
+	e.wait(t, reqPending, v1alpha1.PhaseDenied, ReasonApproverNotListed)
+}
+
+func TestInvalidApproverSubjectsEmitsWarningEventAndMatchesNothing(t *testing.T) {
+	e := startCatalogEnv(t)
+
+	// Add an approver entry referencing a subject not in spec.subjects.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		ac.Spec.Approvers = append(ac.Spec.Approvers, v1alpha1.Approver{
+			Name:     "broken-subjects-entry",
+			Source:   "kubernetes",
+			When:     []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"charlie"}}},
+			Grants:   []string{"*"},
+			Subjects: []string{"jita-requester", "no-such-subject"},
+		})
+	})
+
+	waitUntil(t, 15*time.Second, "Warning event InvalidApproverSubjects on AccessCatalog", func() bool {
+		var list eventsv1.EventList
+		if err := e.c.List(e.ctx, &list); err != nil {
+			return false
+		}
+		for _, ev := range list.Items {
+			if ev.Regarding.Kind == "AccessCatalog" &&
+				ev.Regarding.Name == v1alpha1.DefaultAccessCatalogName &&
+				ev.Type == corev1.EventTypeWarning &&
+				ev.Reason == ReasonInvalidApproverSubjects &&
+				strings.Contains(ev.Note, "broken-subjects-entry") &&
+				strings.Contains(ev.Note, "no-such-subject") {
+				return true
+			}
+		}
+		return false
+	})
+
+	// An approval claiming that broken entry is denied even for jita-requester.
+	pendingKey := e.request(t, "pod-exec", "app", 30*time.Minute)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var ar v1alpha1.AccessRequest
+		if err := e.c.Get(e.ctx, pendingKey, &ar); err != nil {
+			return err
+		}
+		ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+			By:         "kubernetes:charlie",
+			RecordedBy: "charlie",
+			At:         metav1.Now(),
+			Entry:      "broken-subjects-entry",
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "charlie"}},
+		})
+		return e.c.Status().Update(e.ctx, &ar)
+	})
+	if err != nil {
+		t.Fatalf("approve with broken subjects entry: %v", err)
+	}
+	e.wait(t, pendingKey, v1alpha1.PhaseDenied, ReasonApproverNotListed)
 }

@@ -55,17 +55,21 @@ spec:
                   properties:
                     grants:
                       description: |-
-                        Grants restricts this approver to the named catalog grants. When empty,
-                        the approver may act on any grant. Entries referencing an unknown grant
-                        match nothing.
+                        Grants lists the catalog grants this approver may act on, or ["*"] for
+                        all grants. When "*" is used, it must be the only item. Entries
+                        referencing an unknown grant match nothing.
                       items:
                         maxLength: 40
                         minLength: 1
-                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        pattern: ^(\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$
                         type: string
                       maxItems: 32
+                      minItems: 1
                       type: array
                       x-kubernetes-list-type: set
+                      x-kubernetes-validations:
+                      - message: '"*" must be the only item when used'
+                        rule: '!(''*'' in self) || self.size() == 1'
                     name:
                       description: |-
                         Name uniquely identifies this approver entry in the catalog and in
@@ -82,6 +86,24 @@ spec:
                       minLength: 1
                       pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
                       type: string
+                    subjects:
+                      description: |-
+                        Subjects lists the subject entries whose requests this approver may
+                        approve, deny, or revoke, or ["*"] for all subjects. When "*" is used,
+                        it must be the only item. Entries referencing an unknown subject match
+                        nothing.
+                      items:
+                        maxLength: 40
+                        minLength: 1
+                        pattern: ^(\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$
+                        type: string
+                      maxItems: 64
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-type: set
+                      x-kubernetes-validations:
+                      - message: '"*" must be the only item when used'
+                        rule: '!(''*'' in self) || self.size() == 1'
                     when:
                       description: |-
                         When lists the claim conditions that must all hold for this entry to
@@ -149,8 +171,10 @@ spec:
                       - claim
                       x-kubernetes-list-type: map
                   required:
+                  - grants
                   - name
                   - source
+                  - subjects
                   - when
                   type: object
                   x-kubernetes-validations:
@@ -201,7 +225,9 @@ spec:
                       description: |-
                         Target is Required when each request must name a spec.target (a
                         namespace for the kubernetes provider), or None when requests must omit
-                        spec.target (cluster-wide for the kubernetes provider).
+                        spec.target (cluster-wide for the kubernetes provider). When omitted,
+                        the grant uses its AccessProvider's single supported target mode; if
+                        the provider supports multiple modes, target must be set.
                       enum:
                       - Required
                       - None
@@ -211,7 +237,6 @@ spec:
                   - maxDuration
                   - name
                   - provider
-                  - target
                   type: object
                   x-kubernetes-validations:
                   - message: defaultDuration must be positive and at most maxDuration
@@ -235,17 +260,21 @@ spec:
                   properties:
                     grants:
                       description: |-
-                        Grants restricts this subject to the named catalog grants. When empty,
-                        the subject may request any grant. Entries referencing an unknown grant
-                        match nothing.
+                        Grants lists the catalog grants this subject may request, or ["*"] for
+                        all grants. When "*" is used, it must be the only item. Entries
+                        referencing an unknown grant match nothing.
                       items:
                         maxLength: 40
                         minLength: 1
-                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        pattern: ^(\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$
                         type: string
                       maxItems: 32
+                      minItems: 1
                       type: array
                       x-kubernetes-list-type: set
+                      x-kubernetes-validations:
+                      - message: '"*" must be the only item when used'
+                        rule: '!(''*'' in self) || self.size() == 1'
                     name:
                       description: |-
                         Name uniquely identifies this subject entry in the catalog and in
@@ -328,6 +357,7 @@ spec:
                       - claim
                       x-kubernetes-list-type: map
                   required:
+                  - grants
                   - name
                   - when
                   type: object

@@ -67,13 +67,34 @@ func FindApprover(ac *v1alpha1.AccessCatalog, name string) (v1alpha1.Approver, b
 // UnknownApproverGrants returns any grant names in a.Grants that do not exist
 // in ac.Spec.Grants. Entries with unknown grants match nothing.
 func UnknownApproverGrants(ac *v1alpha1.AccessCatalog, a v1alpha1.Approver) []string {
-	if ac == nil || len(a.Grants) == 0 {
+	if ac == nil || len(a.Grants) == 0 || (len(a.Grants) == 1 && a.Grants[0] == v1alpha1.WildcardAll) {
 		return nil
 	}
 	var unknown []string
 	for _, gn := range a.Grants {
+		if gn == v1alpha1.WildcardAll {
+			continue
+		}
 		if _, found := FindGrant(ac, gn); !found {
 			unknown = append(unknown, gn)
+		}
+	}
+	return unknown
+}
+
+// UnknownApproverSubjects returns any subject entry names in a.Subjects that
+// do not exist in ac.Spec.Subjects. Entries with unknown subjects match nothing.
+func UnknownApproverSubjects(ac *v1alpha1.AccessCatalog, a v1alpha1.Approver) []string {
+	if ac == nil || len(a.Subjects) == 0 || (len(a.Subjects) == 1 && a.Subjects[0] == v1alpha1.WildcardAll) {
+		return nil
+	}
+	var unknown []string
+	for _, sn := range a.Subjects {
+		if sn == v1alpha1.WildcardAll {
+			continue
+		}
+		if _, found := FindSubject(ac, sn); !found {
+			unknown = append(unknown, sn)
 		}
 	}
 	return unknown
@@ -253,18 +274,35 @@ type ApproverMatch struct {
 	Claims   map[string]v1alpha1.ClaimRecord
 }
 
-func grantsListMatches(grants []string, grant string, allowAny bool) bool {
-	if len(grants) == 0 {
+func validScopeList(items []string) bool {
+	if len(items) == 0 {
+		return false
+	}
+	if slices.Contains(items, v1alpha1.WildcardAll) {
+		return len(items) == 1
+	}
+	return true
+}
+
+func scopeListMatches(items []string, target string, allowAny bool) bool {
+	if !validScopeList(items) {
+		return false
+	}
+	if len(items) == 1 && items[0] == v1alpha1.WildcardAll {
+		return allowAny || target != ""
+	}
+	if allowAny && target == "" {
 		return true
 	}
-	if allowAny && grant == "" {
-		return true
-	}
-	return slices.Contains(grants, grant)
+	return target != "" && slices.Contains(items, target)
 }
 
 func grantMatches(a v1alpha1.Approver, grant string, allowAny bool) bool {
-	return grantsListMatches(a.Grants, grant, allowAny)
+	return scopeListMatches(a.Grants, grant, allowAny)
+}
+
+func subjectMatches(a v1alpha1.Approver, subject string, allowAny bool) bool {
+	return scopeListMatches(a.Subjects, subject, allowAny)
 }
 
 func hasUsernameValuesCondition(when []v1alpha1.ClaimCondition) bool {
@@ -544,16 +582,19 @@ func betterFailure(a, b *EntryFailure) bool {
 }
 
 // MatchSourceApprover returns the first approver in ac for source that
-// matches claims at now and covers grant (or any grant when grant is empty).
-// If no entry matches, it returns the most actionable EntryFailure among the
-// entries covering grant on source, if any.
-func MatchSourceApprover(ac *v1alpha1.AccessCatalog, source string, claims map[string]ClaimData, grant string, now time.Time) (ApproverMatch, *EntryFailure, bool) {
+// matches claims at now and covers grant (or any grant when grant is empty)
+// and subject (or any subject when subject is empty). If no entry matches, it
+// returns the most actionable EntryFailure among the entries covering grant
+// and subject on source, if any.
+func MatchSourceApprover(ac *v1alpha1.AccessCatalog, source string, claims map[string]ClaimData, grant, subject string, now time.Time) (ApproverMatch, *EntryFailure, bool) {
 	if ac == nil || !ValidSourceName(source) || source == KubernetesSource {
 		return ApproverMatch{}, nil, false
 	}
 	var bestFailure *EntryFailure
 	for _, a := range ac.Spec.Approvers {
-		if a.Source != source || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) {
+		if a.Source != source ||
+			len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) ||
+			len(UnknownApproverSubjects(ac, a)) > 0 || !subjectMatches(a, subject, true) {
 			continue
 		}
 		matched, failure, ok := matchConditions(a.Name, a.When, claims, false, now)
@@ -567,16 +608,18 @@ func MatchSourceApprover(ac *v1alpha1.AccessCatalog, source string, claims map[s
 	return ApproverMatch{}, bestFailure, false
 }
 
-// ApproverSourcesForGrant returns the unique identity source names in ac
+// ApproverSourcesForRequest returns the unique identity source names in ac
 // that have at least one valid approver entry covering grant (or any grant
-// when grant is empty), preserving catalog order.
-func ApproverSourcesForGrant(ac *v1alpha1.AccessCatalog, grant string) []string {
+// when grant is empty) and subject (or any subject when subject is empty),
+// preserving catalog order.
+func ApproverSourcesForRequest(ac *v1alpha1.AccessCatalog, grant, subject string) []string {
 	if ac == nil {
 		return nil
 	}
 	var out []string
 	for _, a := range ac.Spec.Approvers {
-		if len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) {
+		if len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) ||
+			len(UnknownApproverSubjects(ac, a)) > 0 || !subjectMatches(a, subject, true) {
 			continue
 		}
 		if !slices.Contains(out, a.Source) {
@@ -608,14 +651,15 @@ func KubernetesUserClaims(username, uid string, groups []string, extra map[strin
 }
 
 // MatchKubernetesApprover returns the first kubernetes approver in ac that
-// matches the user and covers grant (or any grant when grant is empty).
-// ServiceAccounts match only entries naming their username in values.
+// matches the user and covers grant (or any grant when grant is empty) and
+// subject (or any subject when subject is empty). ServiceAccounts match only
+// entries naming their username in values.
 func MatchKubernetesApprover(
 	ac *v1alpha1.AccessCatalog,
 	username, uid string,
 	groups []string,
 	extra map[string][]string,
-	grant string,
+	grant, subject string,
 ) (ApproverMatch, bool) {
 	if ac == nil || username == "" {
 		return ApproverMatch{}, false
@@ -627,7 +671,9 @@ func MatchKubernetesApprover(
 	}
 	isSA := isServiceAccount(username)
 	for _, a := range ac.Spec.Approvers {
-		if a.Source != KubernetesSource || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) {
+		if a.Source != KubernetesSource ||
+			len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) ||
+			len(UnknownApproverSubjects(ac, a)) > 0 || !subjectMatches(a, subject, true) {
 			continue
 		}
 		if hasMaxAgeCondition(a.When) {
@@ -748,10 +794,10 @@ func validClaimRecords(claims map[string]v1alpha1.ClaimRecord, kubernetes bool) 
 }
 
 // IsApprover reports whether approval satisfies its named approver entry in ac
-// for grant. It mirrors the admission policy so a stale or edited approval
-// can't grant access after its entry is removed, narrowed, or loses access to
-// grant.
-func IsApprover(ac *v1alpha1.AccessCatalog, grant string, ap v1alpha1.Approval) bool {
+// for grant and subject. It mirrors the admission policy so a stale or edited
+// approval can't grant access after its entry is removed, narrowed, or loses
+// access to grant or subject.
+func IsApprover(ac *v1alpha1.AccessCatalog, grant, subject string, ap v1alpha1.Approval) bool {
 	if ac == nil || ap.Entry == "" {
 		return false
 	}
@@ -779,7 +825,9 @@ func IsApprover(ac *v1alpha1.AccessCatalog, grant string, ap v1alpha1.Approval) 
 		}
 	}
 	a, found := FindApprover(ac, ap.Entry)
-	if !found || a.Source != src || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, false) {
+	if !found || a.Source != src ||
+		len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, false) ||
+		len(UnknownApproverSubjects(ac, a)) > 0 || !subjectMatches(a, subject, false) {
 		return false
 	}
 	if src == KubernetesSource && hasMaxAgeCondition(a.When) {

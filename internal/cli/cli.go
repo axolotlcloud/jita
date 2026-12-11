@@ -159,10 +159,10 @@ func (a *App) userInfo(ctx context.Context, cfg *rest.Config) (authenticationv1.
 }
 
 // approverMatch reads the default AccessCatalog and returns the matching
-// approver entry name and claim records for ui on grant. If the catalog can't
-// be read, it falls back to username alone and returns the read error so a
-// policy rejection can be explained.
-func approverMatch(ctx context.Context, c client.Client, ui authenticationv1.UserInfo, grant string) (entry string, claims map[string]v1alpha1.ClaimRecord, ac *v1alpha1.AccessCatalog, catalogErr error, err error) {
+// approver entry name and claim records for ui on grant and subject. If the
+// catalog can't be read, it falls back to username alone and returns the read
+// error so a policy rejection can be explained.
+func approverMatch(ctx context.Context, c client.Client, ui authenticationv1.UserInfo, grant, subject string) (entry string, claims map[string]v1alpha1.ClaimRecord, ac *v1alpha1.AccessCatalog, catalogErr error, err error) {
 	var cat v1alpha1.AccessCatalog
 	if readErr := c.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &cat); readErr != nil {
 		fallbackEntry := ""
@@ -175,10 +175,10 @@ func approverMatch(ctx context.Context, c client.Client, ui authenticationv1.Use
 	for k, v := range ui.Extra {
 		extra[k] = []string(v)
 	}
-	m, ok := catalog.MatchKubernetesApprover(&cat, ui.Username, ui.UID, ui.Groups, extra, grant)
+	m, ok := catalog.MatchKubernetesApprover(&cat, ui.Username, ui.UID, ui.Groups, extra, grant, subject)
 	if !ok {
-		return "", nil, &cat, nil, fmt.Errorf("you (%s) do not match any kubernetes approver entry in AccessCatalog %q for grant %q",
-			safe(ui.Username), v1alpha1.DefaultAccessCatalogName, safe(grant))
+		return "", nil, &cat, nil, fmt.Errorf("you (%s) do not match any kubernetes approver entry in AccessCatalog %q for grant %q and subject %q",
+			safe(ui.Username), v1alpha1.DefaultAccessCatalogName, safe(grant), safe(subject))
 	}
 	return m.Approver.Name, m.Claims, &cat, nil, nil
 }
@@ -666,9 +666,13 @@ func (a *App) newGrantsCmd() *cobra.Command {
 				if ap == nil {
 					ap = loadAccessProvider(cmd.Context(), c, g.Provider)
 				}
-				targetDesc := "none"
-				if mode, ok := catalog.GrantTargetMode(g); ok && mode == v1alpha1.TargetRequired {
-					targetDesc = catalog.TargetDisplayName(ap)
+				targetDesc := "-"
+				if mode, ok := catalog.EffectiveTargetMode(g, ap, &ac); ok {
+					if mode == v1alpha1.TargetRequired {
+						targetDesc = catalog.TargetDisplayName(ap)
+					} else {
+						targetDesc = "none"
+					}
 				}
 				status := "available"
 				if ok, _, msg := catalog.GrantAccepted(ap, g, &ac); !ok {
@@ -717,7 +721,7 @@ func (a *App) newApproveCmd() *cobra.Command {
 				}
 			}
 
-			entry, claims, ac, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant)
+			entry, claims, ac, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant, ar.Spec.Subject.Entry)
 			if err != nil {
 				return err
 			}
@@ -854,7 +858,7 @@ func (a *App) newDenyCmd() *cobra.Command {
 				return fmt.Errorf("request %s is already in terminal phase %s", safe(ar.Name), safe(string(ar.Status.Phase)))
 			}
 
-			entry, _, _, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant)
+			entry, _, _, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant, ar.Spec.Subject.Entry)
 			if err != nil {
 				return err
 			}
@@ -914,7 +918,7 @@ func (a *App) newRevokeCmd() *cobra.Command {
 				return fmt.Errorf("request %s is already in terminal phase %s", safe(ar.Name), safe(string(ar.Status.Phase)))
 			}
 
-			entry, _, _, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant)
+			entry, _, _, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant, ar.Spec.Subject.Entry)
 			if err != nil {
 				return err
 			}

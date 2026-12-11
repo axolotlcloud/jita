@@ -244,7 +244,7 @@ func TestReconcileRetriesTransientNamespaceGetError(t *testing.T) {
 					},
 				}).
 				Build()
-			prov := &k8sprovider.Provider{Client: c, APIReader: c, ForbiddenNamespaces: []string{"jita", "jita-system"}}
+			prov := &k8sprovider.Provider{Client: c, APIReader: c}
 			r := &AccessRequestReconciler{
 				Client:         c,
 				APIReader:      c,
@@ -362,8 +362,11 @@ func TestGrantStatusReconciler(t *testing.T) {
 		Spec: v1alpha1.AccessCatalogSpec{
 			Grants: []v1alpha1.CatalogGrant{
 				{Name: "good", Provider: "mock", Target: v1alpha1.TargetRequired},
+				{Name: "defaulted", Provider: "mock"},
 				{Name: "bad-cfg", Provider: "mock", Target: v1alpha1.TargetRequired},
 				{Name: "bad-mode", Provider: "mock", Target: v1alpha1.TargetNone},
+				{Name: "multi-ok", Provider: "multi", Target: v1alpha1.TargetRequired},
+				{Name: "multi-missing", Provider: "multi"},
 				{Name: "other-prov", Provider: "other", Target: v1alpha1.TargetRequired},
 			},
 		},
@@ -375,9 +378,16 @@ func TestGrantStatusReconciler(t *testing.T) {
 			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
 		},
 	}
+	multiAP := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "multi"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "multi-ctrl"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		},
+	}
 	c := fake.NewClientBuilder().
 		WithScheme(testScheme(t)).
-		WithObjects(ac, ap).
+		WithObjects(ac, ap, multiAP).
 		WithStatusSubresource(&v1alpha1.AccessProvider{}).
 		Build()
 	r := &GrantStatusReconciler{
@@ -385,28 +395,58 @@ func TestGrantStatusReconciler(t *testing.T) {
 		Provider: &validatingMockProvider{mockProvider: newMockProvider("mock"), failGrant: "bad-cfg"},
 	}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "mock"}}); err != nil {
-		t.Fatalf("reconcile: %v", err)
+		t.Fatalf("reconcile mock: %v", err)
 	}
 	var got v1alpha1.AccessProvider
 	if err := c.Get(context.Background(), types.NamespacedName{Name: "mock"}, &got); err != nil {
-		t.Fatalf("get AccessProvider: %v", err)
+		t.Fatalf("get AccessProvider mock: %v", err)
 	}
-	if got.Status.ObservedCatalogGeneration != 3 || got.Status.ObservedCatalogUID != "cat-uid-3" || len(got.Status.Grants) != 3 {
+	if got.Status.ObservedCatalogGeneration != 3 || got.Status.ObservedCatalogUID != "cat-uid-3" || len(got.Status.Grants) != 4 {
 		t.Fatalf("unexpected AccessProvider status: %+v", got.Status)
 	}
 	want := map[string]struct {
 		status metav1.ConditionStatus
 		reason string
 	}{
-		"good":     {metav1.ConditionTrue, "Accepted"},
-		"bad-cfg":  {metav1.ConditionFalse, "InvalidConfig"},
-		"bad-mode": {metav1.ConditionFalse, "UnsupportedTargetMode"},
+		"good":      {metav1.ConditionTrue, "Accepted"},
+		"defaulted": {metav1.ConditionTrue, "Accepted"},
+		"bad-cfg":   {metav1.ConditionFalse, "InvalidConfig"},
+		"bad-mode":  {metav1.ConditionFalse, "UnsupportedTargetMode"},
 	}
 	for _, g := range got.Status.Grants {
 		cond := meta.FindStatusCondition(g.Conditions, v1alpha1.ConditionAccepted)
 		w, ok := want[g.Name]
 		if !ok || cond == nil || cond.Status != w.status || cond.Reason != w.reason || g.ObservedCatalogUID != "cat-uid-3" {
 			t.Fatalf("grant %q status = %+v, want %+v with observedCatalogUID=cat-uid-3", g.Name, g, w)
+		}
+	}
+
+	multiR := &GrantStatusReconciler{
+		Client:   c,
+		Provider: &validatingMockProvider{mockProvider: newMockProvider("multi")},
+	}
+	if _, err := multiR.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "multi"}}); err != nil {
+		t.Fatalf("reconcile multi: %v", err)
+	}
+	var gotMulti v1alpha1.AccessProvider
+	if err := c.Get(context.Background(), types.NamespacedName{Name: "multi"}, &gotMulti); err != nil {
+		t.Fatalf("get AccessProvider multi: %v", err)
+	}
+	wantMulti := map[string]struct {
+		status metav1.ConditionStatus
+		reason string
+	}{
+		"multi-ok":      {metav1.ConditionTrue, "Accepted"},
+		"multi-missing": {metav1.ConditionFalse, "TargetModeRequired"},
+	}
+	if len(gotMulti.Status.Grants) != len(wantMulti) {
+		t.Fatalf("unexpected multi AccessProvider grants: %+v", gotMulti.Status.Grants)
+	}
+	for _, g := range gotMulti.Status.Grants {
+		cond := meta.FindStatusCondition(g.Conditions, v1alpha1.ConditionAccepted)
+		w, ok := wantMulti[g.Name]
+		if !ok || cond == nil || cond.Status != w.status || cond.Reason != w.reason || g.ObservedCatalogUID != "cat-uid-3" {
+			t.Fatalf("multi grant %q status = %+v, want %+v with observedCatalogUID=cat-uid-3", g.Name, g, w)
 		}
 	}
 }

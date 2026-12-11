@@ -13,6 +13,8 @@ import (
 
 var testTime = time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
 
+var allScope = []string{v1alpha1.WildcardAll}
+
 func approverCatalog() *v1alpha1.AccessCatalog {
 	ac := testAccessCatalog()
 	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
@@ -21,38 +23,42 @@ func approverCatalog() *v1alpha1.AccessCatalog {
 		Target:   v1alpha1.TargetRequired,
 	})
 	ac.Spec.Approvers = []v1alpha1.Approver{
-		{Name: "k8s-alice", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}},
-		{Name: "k8s-admins", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform-admins", "sre"}}}},
-		{Name: "k8s-sa-group", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"system:serviceaccounts"}}}},
-		{Name: "k8s-bot", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:ops:approver-bot"}}}},
-		{Name: "k8s-pod-leads", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
+		{Name: "k8s-alice", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}, Grants: allScope, Subjects: allScope},
+		{Name: "k8s-admins", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform-admins", "sre"}}}, Grants: allScope, Subjects: allScope},
+		{Name: "k8s-sa-group", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"system:serviceaccounts"}}}, Grants: allScope, Subjects: allScope},
+		{Name: "k8s-bot", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:ops:approver-bot"}}}, Grants: allScope, Subjects: allScope},
+		{Name: "k8s-pod-leads", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}, Subjects: allScope},
+		{Name: "k8s-agent-a-lead", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"agent-a-leads"}}}, Grants: []string{"pod-exec"}, Subjects: []string{"agent-a"}},
 		{Name: "k8s-ops-prod", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"ops"}},
 			{Claim: "extra.env", Values: []string{"prod"}},
-		}},
+		}, Grants: allScope, Subjects: allScope},
 		{Name: "k8s-oncall", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"oncall"}, NotValues: []string{"contractors", "interns"}},
-		}},
+		}, Grants: allScope, Subjects: allScope},
 		{Name: "k8s-not-blocked", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "username", NotValues: []string{"blocked-user"}},
-		}, Grants: []string{"cluster-admin"}},
-		{Name: "k8s-bad-grant", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"bad-grant-user"}}}, Grants: []string{"pod-exec", "no-such-grant"}},
-		{Name: "sso-bob", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-bob"}}}},
-		{Name: "sso-carol", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"carol@example.com"}}}},
-		{Name: "sso-approvers", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}},
+		}, Grants: []string{"cluster-admin"}, Subjects: allScope},
+		{Name: "k8s-bad-grant", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"bad-grant-user"}}}, Grants: []string{"pod-exec", "no-such-grant"}, Subjects: allScope},
+		{Name: "k8s-bad-subject", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"bad-subject-user"}}}, Grants: allScope, Subjects: []string{"agent-a", "no-such-subject"}},
+		{Name: "sso-bob", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-bob"}}}, Grants: allScope, Subjects: allScope},
+		{Name: "sso-carol", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"carol@example.com"}}}, Grants: allScope, Subjects: allScope},
+		{Name: "sso-approvers", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}, Grants: allScope, Subjects: allScope},
 		{Name: "sso-sec", Source: "sso", When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"sec-team"}},
 			{Claim: "amr", Values: []string{"mfa", "hwk"}},
-		}, Grants: []string{"cluster-admin"}},
-		{Name: "sso-app-leads", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"app-leads"}}}, Grants: []string{"pod-exec"}},
+		}, Grants: []string{"cluster-admin"}, Subjects: allScope},
+		{Name: "sso-app-leads", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"app-leads"}}}, Grants: []string{"pod-exec"}, Subjects: allScope},
+		{Name: "sso-agent-a-only", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"agent-a-approvers"}}}, Grants: allScope, Subjects: []string{"agent-a"}},
 		{Name: "sso-staff", Source: "sso", When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"staff"}, NotValues: []string{"suspended"}},
-		}},
+		}, Grants: allScope, Subjects: allScope},
 		{Name: "sso-internal", Source: "sso", When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", NotValues: []string{"external"}},
-		}, Grants: []string{"pod-exec"}},
-		{Name: "sso-bad-grant", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-bad-grant"}}}, Grants: []string{"no-such-grant"}},
-		{Name: "other-dave", Source: "other-idp", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-dave"}}}},
+		}, Grants: []string{"pod-exec"}, Subjects: allScope},
+		{Name: "sso-bad-grant", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-bad-grant"}}}, Grants: []string{"no-such-grant"}, Subjects: allScope},
+		{Name: "sso-bad-subject", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-bad-subject"}}}, Grants: allScope, Subjects: []string{"no-such-subject"}},
+		{Name: "other-dave", Source: "other-idp", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-dave"}}}, Grants: allScope, Subjects: []string{"agent-a"}},
 	}
 	return ac
 }
@@ -105,6 +111,7 @@ func TestMatchSourceApprover(t *testing.T) {
 		source            string
 		claims            map[string]ClaimData
 		grant             string
+		subject           string
 		ok                bool
 		wantEntry         string
 		wantClaims        map[string]v1alpha1.ClaimRecord
@@ -293,10 +300,48 @@ func TestMatchSourceApprover(t *testing.T) {
 			wantEntry:  "sso-bob",
 			wantClaims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob")},
 		},
+		{
+			name:       "subject-scoped approver matches listed subject",
+			source:     "sso",
+			claims:     completeClaims(map[string][]string{"groups": {"agent-a-approvers", "external"}}),
+			grant:      "pod-exec",
+			subject:    "agent-a",
+			ok:         true,
+			wantEntry:  "sso-agent-a-only",
+			wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("agent-a-approvers")},
+		},
+		{
+			name:    "subject-scoped approver rejects unlisted subject",
+			source:  "sso",
+			claims:  completeClaims(map[string][]string{"groups": {"agent-a-approvers", "external"}}),
+			grant:   "pod-exec",
+			subject: "agent-b",
+		},
+		{
+			name:       "subject-scoped approver matches empty subject for sign-in",
+			source:     "sso",
+			claims:     completeClaims(map[string][]string{"groups": {"agent-a-approvers", "external"}}),
+			grant:      "",
+			subject:    "",
+			ok:         true,
+			wantEntry:  "sso-agent-a-only",
+			wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("agent-a-approvers")},
+		},
+		{
+			name:    "entry referencing unknown subject matches nothing",
+			source:  "sso",
+			claims:  completeClaims(map[string][]string{"sub": {"sub-bad-subject"}, "groups": {"external"}}),
+			grant:   "pod-exec",
+			subject: "agent-a",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			m, failure, ok := MatchSourceApprover(ac, tc.source, tc.claims, tc.grant, testTime)
+			subj := tc.subject
+			if subj == "" && tc.grant != "" {
+				subj = "agent-a"
+			}
+			m, failure, ok := MatchSourceApprover(ac, tc.source, tc.claims, tc.grant, subj, testTime)
 			if ok != tc.ok {
 				t.Fatalf("ok = %v (failure=%+v), want %v", ok, failure, tc.ok)
 			}
@@ -323,12 +368,14 @@ func TestMatchSourceApprover(t *testing.T) {
 				{Claim: "groups", Values: []string{"staff"}},
 				{Claim: "email", NotValues: []string{"blocked@example.com"}},
 			},
+			Grants:   allScope,
+			Subjects: allScope,
 		},
 	}
 	_, failure, ok := MatchSourceApprover(emailCat, "sso", map[string]ClaimData{
 		"groups": {Values: []string{"staff"}, Complete: true},
 		"email":  {Unknown: ClaimUnknownUnverified},
-	}, "pod-exec", testTime)
+	}, "pod-exec", "agent-a", testTime)
 	if ok || failure == nil || len(failure.Failures) != 1 || failure.Failures[0].Claim != "email" || failure.Failures[0].UnknownReason != ClaimUnknownUnverified {
 		t.Fatalf("unverified email notValues: ok=%v failure=%+v, want blocked on email unverified_email", ok, failure)
 	}
@@ -346,7 +393,8 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 				{Claim: "amr", Values: []string{"mfa"}},
 				{Claim: "auth_time", MaxAge: fiveMin},
 			},
-			Grants: []string{"cluster-admin"},
+			Grants:   []string{"cluster-admin"},
+			Subjects: allScope,
 		},
 		{
 			Name:   "sso-admin-fallback",
@@ -354,7 +402,8 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 			When: []v1alpha1.ClaimCondition{
 				{Claim: "sub", Values: []string{"sub-breakglass"}},
 			},
-			Grants: []string{"cluster-admin"},
+			Grants:   []string{"cluster-admin"},
+			Subjects: allScope,
 		},
 		{
 			Name:   "k8s-illegal-maxage",
@@ -363,6 +412,8 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 				{Claim: "username", Values: []string{"alice"}},
 				{Claim: "auth_time", MaxAge: fiveMin},
 			},
+			Grants:   allScope,
+			Subjects: allScope,
 		},
 	}
 
@@ -376,7 +427,7 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 	// MatchSourceApprover: satisfied within maxAge.
 	m, failure, ok := MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
 		"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {recentTS},
-	}), "cluster-admin", testTime)
+	}), "cluster-admin", "agent-a", testTime)
 	if !ok || failure != nil || m.Approver.Name != "sso-admin-fresh" || m.Claims["auth_time"].Matched != recentTS {
 		t.Fatalf("recent auth_time: ok=%v failure=%+v match=%+v", ok, failure, m)
 	}
@@ -385,7 +436,7 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 	for _, ts := range []string{exactTS, withinSkewTS} {
 		if _, _, ok := MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
 			"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {ts},
-		}), "cluster-admin", testTime); !ok {
+		}), "cluster-admin", "agent-a", testTime); !ok {
 			t.Fatalf("timestamp %s should satisfy maxAge 5m at %s", ts, testTime)
 		}
 	}
@@ -393,7 +444,7 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 	// MatchSourceApprover: stale auth_time reports FailureMaxAgeStale and CanFixWithFreshSignIn.
 	_, failure, ok = MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
 		"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {staleTS},
-	}), "cluster-admin", testTime)
+	}), "cluster-admin", "agent-a", testTime)
 	if ok || failure == nil || !failure.CanFixWithFreshSignIn() || !failure.NeedsStepUpParams() ||
 		len(failure.Failures) != 1 || failure.Failures[0].Kind != FailureMaxAgeStale {
 		t.Fatalf("stale auth_time: ok=%v failure=%+v", ok, failure)
@@ -402,7 +453,7 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 	// MatchSourceApprover: future beyond clock skew reports FailureMaxAgeFuture.
 	_, failure, ok = MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
 		"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {futureTS},
-	}), "cluster-admin", testTime)
+	}), "cluster-admin", "agent-a", testTime)
 	if ok || failure == nil || len(failure.Failures) != 1 || failure.Failures[0].Kind != FailureMaxAgeFuture {
 		t.Fatalf("future auth_time: ok=%v failure=%+v", ok, failure)
 	}
@@ -410,7 +461,7 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 	// MatchSourceApprover: non-UTC RFC 3339 rejected as missing/invalid.
 	_, failure, ok = MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
 		"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {nonUTCTS},
-	}), "cluster-admin", testTime)
+	}), "cluster-admin", "agent-a", testTime)
 	if ok || failure == nil || len(failure.Failures) != 1 || failure.Failures[0].Kind != FailureMaxAgeMissing {
 		t.Fatalf("non-UTC auth_time: ok=%v failure=%+v", ok, failure)
 	}
@@ -418,7 +469,7 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 	// MatchSourceApprover: chooses a satisfiable entry when another has stale auth_time.
 	m, _, ok = MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
 		"sub": {"sub-breakglass"}, "groups": {"admins"}, "amr": {"mfa"}, "auth_time": {staleTS},
-	}), "cluster-admin", testTime)
+	}), "cluster-admin", "agent-a", testTime)
 	if !ok || m.Approver.Name != "sso-admin-fallback" {
 		t.Fatalf("expected satisfiable fallback entry, got ok=%v match=%+v", ok, m)
 	}
@@ -438,27 +489,27 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 			},
 		}
 	}
-	if !IsApprover(ac, "cluster-admin", approval(recentTS, testTime)) {
+	if !IsApprover(ac, "cluster-admin", "agent-a", approval(recentTS, testTime)) {
 		t.Fatal("IsApprover rejected fresh maxAge")
 	}
-	if !IsApprover(ac, "cluster-admin", approval(withinSkewTS, testTime)) {
+	if !IsApprover(ac, "cluster-admin", "agent-a", approval(withinSkewTS, testTime)) {
 		t.Fatal("IsApprover rejected auth_time within clock skew")
 	}
-	if IsApprover(ac, "cluster-admin", approval(staleTS, testTime)) {
+	if IsApprover(ac, "cluster-admin", "agent-a", approval(staleTS, testTime)) {
 		t.Fatal("IsApprover accepted stale auth_time")
 	}
-	if IsApprover(ac, "cluster-admin", approval(futureTS, testTime)) {
+	if IsApprover(ac, "cluster-admin", "agent-a", approval(futureTS, testTime)) {
 		t.Fatal("IsApprover accepted auth_time beyond clock skew")
 	}
-	if IsApprover(ac, "cluster-admin", approval(nonUTCTS, testTime)) {
+	if IsApprover(ac, "cluster-admin", "agent-a", approval(nonUTCTS, testTime)) {
 		t.Fatal("IsApprover accepted non-UTC timestamp")
 	}
-	if IsApprover(ac, "cluster-admin", approval(recentTS, time.Time{})) {
+	if IsApprover(ac, "cluster-admin", "agent-a", approval(recentTS, time.Time{})) {
 		t.Fatal("IsApprover accepted zero approval.At with maxAge")
 	}
 	// Lowering maxAge revokes previously valid approval.
 	ac.Spec.Approvers[0].When[2].MaxAge = &metav1.Duration{Duration: time.Minute}
-	if IsApprover(ac, "cluster-admin", approval(recentTS, testTime)) {
+	if IsApprover(ac, "cluster-admin", "agent-a", approval(recentTS, testTime)) {
 		t.Fatal("IsApprover did not revoke when maxAge was lowered below recorded age")
 	}
 	// Kubernetes provider with maxAge is rejected defensively.
@@ -472,7 +523,7 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 			"auth_time": matched(recentTS),
 		},
 	}
-	if IsApprover(ac, "cluster-admin", k8sAp) {
+	if IsApprover(ac, "cluster-admin", "agent-a", k8sAp) {
 		t.Fatal("IsApprover accepted kubernetes entry with maxAge")
 	}
 }
@@ -480,7 +531,8 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 func TestTimestampOnlyClaimEvidenceNotCompleteForValuesOrNotValues(t *testing.T) {
 	ac := &v1alpha1.AccessCatalog{
 		Spec: v1alpha1.AccessCatalogSpec{
-			Grants: []v1alpha1.CatalogGrant{{Name: "pod-exec"}},
+			Subjects: []v1alpha1.Subject{{Name: "agent-a", Grants: allScope}},
+			Grants:   []v1alpha1.CatalogGrant{{Name: "pod-exec"}},
 			Approvers: []v1alpha1.Approver{
 				{
 					Name:   "sso-notval",
@@ -488,6 +540,8 @@ func TestTimestampOnlyClaimEvidenceNotCompleteForValuesOrNotValues(t *testing.T)
 					When: []v1alpha1.ClaimCondition{
 						{Claim: "auth_time", NotValues: []string{"blocked"}},
 					},
+					Grants:   allScope,
+					Subjects: allScope,
 				},
 				{
 					Name:   "sso-val",
@@ -495,6 +549,8 @@ func TestTimestampOnlyClaimEvidenceNotCompleteForValuesOrNotValues(t *testing.T)
 					When: []v1alpha1.ClaimCondition{
 						{Claim: "auth_time", Values: []string{testTime.Add(-time.Minute).Format(time.RFC3339)}},
 					},
+					Grants:   allScope,
+					Subjects: allScope,
 				},
 				{
 					Name:   "sso-maxage",
@@ -502,6 +558,8 @@ func TestTimestampOnlyClaimEvidenceNotCompleteForValuesOrNotValues(t *testing.T)
 					When: []v1alpha1.ClaimCondition{
 						{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}},
 					},
+					Grants:   allScope,
+					Subjects: allScope,
 				},
 			},
 		},
@@ -513,13 +571,13 @@ func TestTimestampOnlyClaimEvidenceNotCompleteForValuesOrNotValues(t *testing.T)
 		"auth_time": {Timestamps: []string{staleTS, recentTS}, Unknown: ClaimUnknownStale},
 	}
 	// maxAge considers every value in Timestamps and picks the fresh one.
-	m, _, ok := MatchSourceApprover(ac, "sso", tsOnly, "pod-exec", testTime)
+	m, _, ok := MatchSourceApprover(ac, "sso", tsOnly, "pod-exec", "agent-a", testTime)
 	if !ok || m.Approver.Name != "sso-maxage" || m.Claims["auth_time"].Matched != recentTS {
 		t.Fatalf("expected sso-maxage to match fresh timestamp in multi-valued Timestamps, got ok=%v m=%+v", ok, m)
 	}
 	// Remove maxAge entry: neither notValues nor values may match timestamp-only evidence.
 	ac.Spec.Approvers = ac.Spec.Approvers[:2]
-	if _, failure, ok := MatchSourceApprover(ac, "sso", tsOnly, "pod-exec", testTime); ok || failure == nil || !failure.CanFixWithFreshSignIn() {
+	if _, failure, ok := MatchSourceApprover(ac, "sso", tsOnly, "pod-exec", "agent-a", testTime); ok || failure == nil || !failure.CanFixWithFreshSignIn() {
 		t.Fatalf("timestamp-only claim must require fresh sign-in for values/notValues, got ok=%v failure=%+v", ok, failure)
 	}
 }
@@ -530,10 +588,11 @@ func TestIsApprover(t *testing.T) {
 	ac.Status.Sources = map[string]string{"sso": webSA}
 	at := metav1.NewTime(testTime)
 	cases := []struct {
-		name  string
-		grant string
-		ap    v1alpha1.Approval
-		want  bool
+		name    string
+		grant   string
+		subject string
+		ap      v1alpha1.Approval
+		want    bool
 	}{
 		{name: "kubernetes username", grant: "pod-exec", ap: v1alpha1.Approval{By: "kubernetes:alice", RecordedBy: "alice", At: at, Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}, want: true},
 		{name: "kubernetes missing recordedBy rejected", grant: "pod-exec", ap: v1alpha1.Approval{By: "kubernetes:alice", At: at, Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}},
@@ -573,47 +632,85 @@ func TestIsApprover(t *testing.T) {
 		{name: "external empty claim record rejected", grant: "pod-exec", ap: v1alpha1.Approval{By: "sso:sub-bob", RecordedBy: webSA, At: at, Entry: "sso-bob", Claims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob"), "groups": {}}}},
 		{name: "empty string in absent rejected", grant: "pod-exec", ap: v1alpha1.Approval{By: "sso:x", RecordedBy: webSA, At: at, Entry: "sso-internal", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Absent: []string{"external", ""}}}}},
 		{name: "empty claim key rejected", grant: "pod-exec", ap: v1alpha1.Approval{By: "sso:sub-bob", RecordedBy: webSA, At: at, Entry: "sso-bob", Claims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob"), "": matched("x")}}},
+		{name: "kubernetes subject-scoped entry allowed for listed subject", grant: "pod-exec", subject: "agent-a", ap: v1alpha1.Approval{By: "kubernetes:heidi", RecordedBy: "heidi", At: at, Entry: "k8s-agent-a-lead", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("agent-a-leads")}}, want: true},
+		{name: "kubernetes subject-scoped entry denied for unlisted subject", grant: "pod-exec", subject: "agent-b", ap: v1alpha1.Approval{By: "kubernetes:heidi", RecordedBy: "heidi", At: at, Entry: "k8s-agent-a-lead", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("agent-a-leads")}}},
+		{name: "kubernetes entry with unknown subject rejected", grant: "pod-exec", subject: "agent-a", ap: v1alpha1.Approval{By: "kubernetes:bad-subject-user", RecordedBy: "bad-subject-user", At: at, Entry: "k8s-bad-subject", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("bad-subject-user")}}},
+		{name: "sso subject-scoped entry allowed for listed subject", grant: "pod-exec", subject: "agent-a", ap: v1alpha1.Approval{By: "sso:x", RecordedBy: webSA, At: at, Entry: "sso-agent-a-only", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("agent-a-approvers")}}, want: true},
+		{name: "sso subject-scoped entry denied for unlisted subject", grant: "pod-exec", subject: "agent-b", ap: v1alpha1.Approval{By: "sso:x", RecordedBy: webSA, At: at, Entry: "sso-agent-a-only", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("agent-a-approvers")}}},
+		{name: "sso entry with unknown subject rejected", grant: "pod-exec", subject: "agent-a", ap: v1alpha1.Approval{By: "sso:sub-bad-subject", RecordedBy: webSA, At: at, Entry: "sso-bad-subject", Claims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bad-subject")}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := IsApprover(ac, tc.grant, tc.ap); got != tc.want {
-				t.Fatalf("IsApprover(%q, %q) = %v, want %v", tc.grant, tc.ap.By, got, tc.want)
+			subj := tc.subject
+			if subj == "" {
+				subj = "agent-a"
+			}
+			if got := IsApprover(ac, tc.grant, subj, tc.ap); got != tc.want {
+				t.Fatalf("IsApprover(%q, %q, %q) = %v, want %v", tc.grant, subj, tc.ap.By, got, tc.want)
 			}
 		})
 	}
 	// Removing or rebinding an IdentitySource invalidates its approvals.
 	ssoAp := v1alpha1.Approval{By: "sso:sub-bob", RecordedBy: webSA, At: at, Entry: "sso-bob", Claims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob")}}
 	ac.Status.Sources["sso"] = "system:serviceaccount:jita-system:jita-web-v2"
-	if IsApprover(ac, "pod-exec", ssoAp) {
+	if IsApprover(ac, "pod-exec", "agent-a", ssoAp) {
 		t.Fatal("IsApprover accepted approval after IdentitySource was rebound to a different ServiceAccount")
 	}
 	delete(ac.Status.Sources, "sso")
-	if IsApprover(ac, "pod-exec", ssoAp) {
+	if IsApprover(ac, "pod-exec", "agent-a", ssoAp) {
 		t.Fatal("IsApprover accepted approval after IdentitySource was removed from catalog status")
 	}
-	if IsApprover(nil, "pod-exec", v1alpha1.Approval{By: "kubernetes:alice", RecordedBy: "alice", At: at, Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}) {
+	if IsApprover(nil, "pod-exec", "agent-a", v1alpha1.Approval{By: "kubernetes:alice", RecordedBy: "alice", At: at, Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}) {
 		t.Fatal("IsApprover with a nil catalog must be false")
+	}
+	// Empty grants/subjects or mixed wildcard on an approver fails closed.
+	invalidScopeCat := testAccessCatalog()
+	invalidScopeCat.Spec.Approvers = []v1alpha1.Approver{
+		{Name: "empty-grants", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}, Subjects: allScope},
+		{Name: "empty-subjects", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}, Grants: allScope},
+		{Name: "mixed-grants", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}, Grants: []string{"*", "secrets-reader"}, Subjects: allScope},
+		{Name: "mixed-subjects", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}, Grants: allScope, Subjects: []string{"*", "agent-a"}},
+	}
+	for _, entry := range []string{"empty-grants", "empty-subjects", "mixed-grants", "mixed-subjects"} {
+		if IsApprover(invalidScopeCat, "secrets-reader", "agent-a", v1alpha1.Approval{By: "kubernetes:alice", RecordedBy: "alice", At: at, Entry: entry, Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}) {
+			t.Fatalf("IsApprover accepted invalid scope entry %q", entry)
+		}
+	}
+	if _, ok := MatchKubernetesApprover(invalidScopeCat, "alice", "", nil, nil, "secrets-reader", "agent-a"); ok {
+		t.Fatal("MatchKubernetesApprover matched an entry with invalid scope lists")
+	}
+	// UnknownApproverSubjects reports entries referencing unknown subject names.
+	badSubj, ok := FindApprover(ac, "k8s-bad-subject")
+	if !ok {
+		t.Fatal("missing k8s-bad-subject fixture")
+	}
+	if unknown := UnknownApproverSubjects(ac, badSubj); !slices.Equal(unknown, []string{"no-such-subject"}) {
+		t.Fatalf("UnknownApproverSubjects = %v, want [no-such-subject]", unknown)
 	}
 }
 
 func TestExternalIdentitiesNeverMatchKubernetesEntries(t *testing.T) {
 	at := metav1.NewTime(testTime)
 	ac := &v1alpha1.AccessCatalog{
-		Spec: v1alpha1.AccessCatalogSpec{Approvers: []v1alpha1.Approver{
-			{Name: "k8s-platform", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform"}}}},
-			{Name: "k8s-lookalike", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"sso:sub-x"}}}},
-		}},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects: []v1alpha1.Subject{{Name: "agent-a", Grants: allScope}},
+			Grants:   []v1alpha1.CatalogGrant{{Name: "pod-exec"}},
+			Approvers: []v1alpha1.Approver{
+				{Name: "k8s-platform", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform"}}}, Grants: allScope, Subjects: allScope},
+				{Name: "k8s-lookalike", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"sso:sub-x"}}}, Grants: allScope, Subjects: allScope},
+			},
+		},
 		Status: v1alpha1.AccessCatalogStatus{
 			Sources: map[string]string{"sso": "system:serviceaccount:jita-system:jita-web"},
 		},
 	}
-	if IsApprover(ac, "pod-exec", v1alpha1.Approval{By: "sso:anyone", RecordedBy: "system:serviceaccount:jita-system:jita-web", At: at, Entry: "k8s-platform", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("platform")}}) {
+	if IsApprover(ac, "pod-exec", "agent-a", v1alpha1.Approval{By: "sso:anyone", RecordedBy: "system:serviceaccount:jita-system:jita-web", At: at, Entry: "k8s-platform", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("platform")}}) {
 		t.Fatal("an external source identity matched a kubernetes group approver")
 	}
-	if IsApprover(ac, "pod-exec", v1alpha1.Approval{By: "sso:sub-x", RecordedBy: "system:serviceaccount:jita-system:jita-web", At: at, Entry: "k8s-lookalike", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}) {
+	if IsApprover(ac, "pod-exec", "agent-a", v1alpha1.Approval{By: "sso:sub-x", RecordedBy: "system:serviceaccount:jita-system:jita-web", At: at, Entry: "k8s-lookalike", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}) {
 		t.Fatal("an external source identity matched a kubernetes username approver")
 	}
-	if !IsApprover(ac, "pod-exec", v1alpha1.Approval{By: "kubernetes:sso:sub-x", RecordedBy: "sso:sub-x", At: at, Entry: "k8s-lookalike", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}) {
+	if !IsApprover(ac, "pod-exec", "agent-a", v1alpha1.Approval{By: "kubernetes:sso:sub-x", RecordedBy: "sso:sub-x", At: at, Entry: "k8s-lookalike", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}) {
 		t.Fatal("a kubernetes user whose username contains a colon should match under kubernetes:")
 	}
 }
@@ -626,16 +723,21 @@ func TestApproverTrackedClaims(t *testing.T) {
 		When: []v1alpha1.ClaimCondition{
 			{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}},
 		},
+		Grants:   allScope,
+		Subjects: allScope,
 	})
 	got := ApproverTrackedClaims(ac, "sso")
-	if !slices.Equal(got["groups"].Values, []string{"approvers", "sec-team", "app-leads", "staff", "suspended", "external"}) ||
+	if !slices.Equal(got["groups"].Values, []string{"approvers", "sec-team", "app-leads", "agent-a-approvers", "staff", "suspended", "external"}) ||
 		!slices.Equal(got["amr"].Values, []string{"mfa", "hwk"}) ||
-		!slices.Equal(got["sub"].Values, []string{"sub-bob", "sub-bad-grant"}) ||
+		!slices.Equal(got["sub"].Values, []string{"sub-bob", "sub-bad-grant", "sub-bad-subject"}) ||
 		!got["auth_time"].MaxAge {
 		t.Fatalf("ApproverTrackedClaims = %+v", got)
 	}
-	if srcs := ApproverSourcesForGrant(ac, "cluster-admin"); !slices.Contains(srcs, KubernetesSource) || !slices.Contains(srcs, "sso") || !slices.Contains(srcs, "other-idp") {
-		t.Fatalf("ApproverSourcesForGrant = %v", srcs)
+	if srcs := ApproverSourcesForRequest(ac, "cluster-admin", "agent-a"); !slices.Contains(srcs, KubernetesSource) || !slices.Contains(srcs, "sso") || !slices.Contains(srcs, "other-idp") {
+		t.Fatalf("ApproverSourcesForRequest(cluster-admin, agent-a) = %v", srcs)
+	}
+	if srcs := ApproverSourcesForRequest(ac, "cluster-admin", "agent-b"); slices.Contains(srcs, "other-idp") {
+		t.Fatalf("ApproverSourcesForRequest(cluster-admin, agent-b) should exclude other-idp (scoped to agent-a), got %v", srcs)
 	}
 }
 
@@ -658,12 +760,14 @@ func TestMatchKubernetesApprover(t *testing.T) {
 		groups     []string
 		extra      map[string][]string
 		grant      string
+		subject    string
 		ok         bool
 		wantEntry  string
 		wantClaims map[string]v1alpha1.ClaimRecord
 	}{
 		{name: "username", username: "alice", groups: []string{"platform-admins"}, grant: "pod-exec", ok: true, wantEntry: "k8s-alice", wantClaims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}},
 		{name: "entry with unknown grant skipped", username: "bad-grant-user", grant: "pod-exec"},
+		{name: "entry with unknown subject skipped", username: "bad-subject-user", grant: "pod-exec"},
 		{name: "group any-of", username: "heidi", groups: []string{"system:authenticated", "sre"}, grant: "pod-exec", ok: true, wantEntry: "k8s-admins", wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("sre")}},
 		{name: "multi-condition with extra", username: "heidi", groups: []string{"ops"}, extra: map[string][]string{"env": {"prod"}}, grant: "pod-exec", ok: true, wantEntry: "k8s-ops-prod", wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("ops"), "extra.env": matched("prod")}},
 		{name: "values and notValues satisfied", username: "heidi", groups: []string{"oncall"}, grant: "pod-exec", ok: true, wantEntry: "k8s-oncall", wantClaims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: "oncall", Absent: []string{"contractors", "interns"}}}},
@@ -672,13 +776,19 @@ func TestMatchKubernetesApprover(t *testing.T) {
 		{name: "notValues only on username rejects blocked user", username: "blocked-user", grant: "cluster-admin"},
 		{name: "grant-scoped group matches", username: "heidi", groups: []string{"pod-leads"}, grant: "pod-exec", ok: true, wantEntry: "k8s-pod-leads", wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("pod-leads")}},
 		{name: "grant-scoped group skips unlisted grant", username: "heidi", groups: []string{"pod-leads"}, grant: "cluster-admin", ok: true, wantEntry: "k8s-not-blocked", wantClaims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}},
+		{name: "subject-scoped group matches listed subject", username: "heidi", groups: []string{"agent-a-leads"}, grant: "pod-exec", subject: "agent-a", ok: true, wantEntry: "k8s-agent-a-lead", wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("agent-a-leads")}},
+		{name: "subject-scoped group skips unlisted subject", username: "heidi", groups: []string{"agent-a-leads"}, grant: "pod-exec", subject: "agent-b"},
 		{name: "service account by username", username: "system:serviceaccount:ops:approver-bot", grant: "pod-exec", ok: true, wantEntry: "k8s-bot", wantClaims: map[string]v1alpha1.ClaimRecord{"username": matched("system:serviceaccount:ops:approver-bot")}},
 		{name: "service account never by group", username: "system:serviceaccount:jita-system:jita-controller", groups: []string{"system:serviceaccounts", "platform-admins"}, grant: "pod-exec"},
 		{name: "service account never by username notValues only", username: "system:serviceaccount:jita-system:jita-controller", grant: "cluster-admin"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			m, ok := MatchKubernetesApprover(ac, tc.username, tc.uid, tc.groups, tc.extra, tc.grant)
+			subj := tc.subject
+			if subj == "" {
+				subj = "agent-a"
+			}
+			m, ok := MatchKubernetesApprover(ac, tc.username, tc.uid, tc.groups, tc.extra, tc.grant, subj)
 			if ok != tc.ok {
 				t.Fatalf("ok = %v, want %v", ok, tc.ok)
 			}

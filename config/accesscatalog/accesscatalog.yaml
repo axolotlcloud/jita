@@ -1,7 +1,8 @@
 # A sample catalog. Target filtering is configured per provider: for the
-# kubernetes provider, use config.namespaceSelector to exclude protected or
-# system namespaces (kube-system, the AccessRequests namespace, and the
-# controller's namespace are always refused by the provider).
+# kubernetes provider, config.namespaceSelector is the only namespace filter.
+# Keep jita's own namespaces (jita, jita-system) and system namespaces
+# (kube-system, kube-public, kube-node-lease) out of reach explicitly; nothing
+# in the provider enforces a built-in namespace floor.
 apiVersion: jita.axolotl.cloud/v1alpha1
 kind: AccessCatalog
 metadata:
@@ -10,6 +11,8 @@ spec:
   subjects:
     - name: jita-requester
       source: kubernetes
+      grants:
+        - "*"
       when:
         - claim: username
           values:
@@ -20,6 +23,10 @@ spec:
   approvers:
     - name: jita-approver
       source: kubernetes
+      grants:
+        - "*"
+      subjects:
+        - "*"
       when:
         - claim: username
           values:
@@ -34,6 +41,8 @@ spec:
     #     - secrets-reader
     #     - pod-operator
     #     - pod-exec
+    #   subjects:
+    #     - "*"
     # - name: sso-admin-approvers
     #   source: sso
     #   when:
@@ -48,6 +57,8 @@ spec:
     #   grants:
     #     - namespace-admin
     #     - cluster-admin
+    #   subjects:
+    #     - "*"
   grants:
     - name: secrets-reader
       provider: kubernetes
@@ -63,6 +74,9 @@ spec:
             - key: kubernetes.io/metadata.name
               operator: NotIn
               values:
+                - jita
+                - jita-system
+                - kube-system
                 - kube-public
                 - kube-node-lease
     - name: pod-operator
@@ -79,6 +93,9 @@ spec:
             - key: kubernetes.io/metadata.name
               operator: NotIn
               values:
+                - jita
+                - jita-system
+                - kube-system
                 - kube-public
                 - kube-node-lease
     - name: pod-exec
@@ -95,6 +112,9 @@ spec:
             - key: kubernetes.io/metadata.name
               operator: NotIn
               values:
+                - jita
+                - jita-system
+                - kube-system
                 - kube-public
                 - kube-node-lease
     - name: namespace-admin
@@ -111,6 +131,9 @@ spec:
             - key: kubernetes.io/metadata.name
               operator: NotIn
               values:
+                - jita
+                - jita-system
+                - kube-system
                 - kube-public
                 - kube-node-lease
     - name: cluster-admin

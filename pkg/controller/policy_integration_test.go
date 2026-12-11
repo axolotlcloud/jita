@@ -56,7 +56,7 @@ func startPolicyEnv(t *testing.T, pendingTimeout time.Duration, extraGrants ...v
 	applyPolicies(t, ctx, admin)
 	waitForVAPActive(t, ctx, admin)
 
-	startControllerWithSync(t, cfg, scheme, pendingTimeout, true, k8sprovider.New("jita", "jita-system"))
+	startControllerWithSync(t, cfg, scheme, pendingTimeout, true, k8sprovider.New())
 	waitUntil(t, 15*time.Second, "AccessCatalog status.providers and AccessProvider status populated", func() bool {
 		var curAC v1alpha1.AccessCatalog
 		var curAP v1alpha1.AccessProvider
@@ -698,6 +698,16 @@ func TestNamespaceSelectorWithAdmissionPolicy(t *testing.T) {
 		cond := meta.FindStatusCondition(denied.Status.Conditions, v1alpha1.ConditionGranted)
 		if cond == nil || cond.Reason != "ProviderValidationFailed" || !strings.Contains(cond.Message, "namespaceSelector") {
 			t.Fatalf("target %s: expected ProviderValidationFailed mentioning namespaceSelector, got %+v", target, cond)
+		}
+	}
+
+	// Sample catalog grants exclude jita, jita-system, kube-system, and protected namespaces via namespaceSelector.
+	for _, target := range []string{"jita", "jita-system", "kube-system", "protected-ns"} {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: target})
+		denied := e.waitPhase(t, key, v1alpha1.PhaseDenied)
+		cond := meta.FindStatusCondition(denied.Status.Conditions, v1alpha1.ConditionGranted)
+		if cond == nil || cond.Reason != "ProviderValidationFailed" || !strings.Contains(cond.Message, "namespaceSelector") {
+			t.Fatalf("pod-exec target %s: expected ProviderValidationFailed mentioning namespaceSelector, got %+v", target, cond)
 		}
 	}
 }

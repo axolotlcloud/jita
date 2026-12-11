@@ -353,7 +353,7 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 			s.renderError(w, r, http.StatusServiceUnavailable, "Catalog unavailable", "jita can't read the AccessCatalog right now, so it can't check who may approve. Try again shortly.")
 			return
 		}
-		if _, failure, ok := catalog.MatchSourceApprover(ac, sess.Source, sess.claimData(ac), "", s.now().UTC().Truncate(time.Second)); !ok {
+		if _, failure, ok := catalog.MatchSourceApprover(ac, sess.Source, sess.claimData(ac), "", "", s.now().UTC().Truncate(time.Second)); !ok {
 			if r.URL.Path == "/events" {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
@@ -363,7 +363,7 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 			data.Identity = sess.approvedBy()
 			data.Snippet = approverSnippet(sess)
 			if failure != nil {
-				title, msg, actionURL, actionLabel := s.explainApproverFailure(ac, sess.Source, "", failure, r.URL.RequestURI())
+				title, msg, actionURL, actionLabel := s.explainApproverFailure(ac, sess.Source, "", "", failure, r.URL.RequestURI())
 				if actionURL != "" {
 					data.Title = title
 					data.BlockMessage = msg
@@ -385,7 +385,7 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 func approverSnippet(sess *session) string {
 	src, _ := json.Marshal(sess.Source)
 	subject, _ := json.Marshal(sess.Subject)
-	return fmt.Sprintf("approvers:\n  - name: my-approver\n    source: %s\n    when:\n      - claim: sub\n        values:\n          - %s", src, subject)
+	return fmt.Sprintf("approvers:\n  - name: my-approver\n    source: %s\n    grants:\n      - \"*\"\n    subjects:\n      - \"*\"\n    when:\n      - claim: sub\n        values:\n          - %s", src, subject)
 }
 
 func (s *Server) catalog(ctx context.Context) (*v1alpha1.AccessCatalog, error) {

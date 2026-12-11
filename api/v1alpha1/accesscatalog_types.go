@@ -8,6 +8,10 @@ import (
 // DefaultAccessCatalogName is the name of the singleton AccessCatalog jita reads.
 const DefaultAccessCatalogName = "default"
 
+// WildcardAll matches every grant or subject entry when used as the sole item
+// in a grants or subjects list.
+const WildcardAll = "*"
+
 const (
 	// MaxCatalogStatusRegistrations is the maximum number of AccessProvider or
 	// IdentitySource entries mirrored in AccessCatalog.status.
@@ -60,8 +64,11 @@ type CatalogGrant struct {
 
 	// Target is Required when each request must name a spec.target (a
 	// namespace for the kubernetes provider), or None when requests must omit
-	// spec.target (cluster-wide for the kubernetes provider).
-	Target TargetMode `json:"target"`
+	// spec.target (cluster-wide for the kubernetes provider). When omitted,
+	// the grant uses its AccessProvider's single supported target mode; if
+	// the provider supports multiple modes, target must be set.
+	// +optional
+	Target TargetMode `json:"target,omitempty"`
 
 	// Config holds opaque provider-specific configuration validated by the provider.
 	// +optional
@@ -151,16 +158,17 @@ type Subject struct {
 	// +kubebuilder:validation:MaxItems=8
 	When []ClaimCondition `json:"when"`
 
-	// Grants restricts this subject to the named catalog grants. When empty,
-	// the subject may request any grant. Entries referencing an unknown grant
-	// match nothing.
-	// +optional
+	// Grants lists the catalog grants this subject may request, or ["*"] for
+	// all grants. When "*" is used, it must be the only item. Entries
+	// referencing an unknown grant match nothing.
 	// +listType=set
+	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:XValidation:rule="!('*' in self) || self.size() == 1",message="\"*\" must be the only item when used"
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=40
-	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Grants []string `json:"grants,omitempty"`
+	// +kubebuilder:validation:items:Pattern=`^(\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$`
+	Grants []string `json:"grants"`
 }
 
 // Approver identifies who may approve, deny, and revoke requests. All
@@ -191,16 +199,30 @@ type Approver struct {
 	// +kubebuilder:validation:MaxItems=8
 	When []ClaimCondition `json:"when"`
 
-	// Grants restricts this approver to the named catalog grants. When empty,
-	// the approver may act on any grant. Entries referencing an unknown grant
-	// match nothing.
-	// +optional
+	// Grants lists the catalog grants this approver may act on, or ["*"] for
+	// all grants. When "*" is used, it must be the only item. Entries
+	// referencing an unknown grant match nothing.
 	// +listType=set
+	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:XValidation:rule="!('*' in self) || self.size() == 1",message="\"*\" must be the only item when used"
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=40
-	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Grants []string `json:"grants,omitempty"`
+	// +kubebuilder:validation:items:Pattern=`^(\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$`
+	Grants []string `json:"grants"`
+
+	// Subjects lists the subject entries whose requests this approver may
+	// approve, deny, or revoke, or ["*"] for all subjects. When "*" is used,
+	// it must be the only item. Entries referencing an unknown subject match
+	// nothing.
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:XValidation:rule="!('*' in self) || self.size() == 1",message="\"*\" must be the only item when used"
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=40
+	// +kubebuilder:validation:items:Pattern=`^(\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$`
+	Subjects []string `json:"subjects"`
 }
 
 // AccessProviderBinding is the controller-synced summary of an AccessProvider

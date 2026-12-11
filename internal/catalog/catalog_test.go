@@ -20,6 +20,7 @@ func testAccessCatalog() *v1alpha1.AccessCatalog {
 					When: []v1alpha1.ClaimCondition{
 						{Claim: "username", Values: []string{"system:serviceaccount:jita:agent-a"}},
 					},
+					Grants: []string{v1alpha1.WildcardAll},
 				},
 				{
 					Name:   "agent-b",
@@ -27,6 +28,7 @@ func testAccessCatalog() *v1alpha1.AccessCatalog {
 					When: []v1alpha1.ClaimCondition{
 						{Claim: "username", Values: []string{"system:serviceaccount:jita:agent-b"}},
 					},
+					Grants: []string{v1alpha1.WildcardAll},
 				},
 			},
 			Grants: []v1alpha1.CatalogGrant{
@@ -264,7 +266,7 @@ func TestValidateRequest(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ValidateRequest(tc.spec, tc.catalog)
+			got, err := ValidateRequest(tc.spec, tc.catalog, nil)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil (validated=%+v)", got)
@@ -284,6 +286,114 @@ func TestValidateRequest(t *testing.T) {
 				t.Errorf("Requester = %+v, want %+v", got.Requester, tc.spec.Requester)
 			}
 		})
+	}
+}
+
+func TestTargetModeDefaulting(t *testing.T) {
+	singleReq := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "aws"},
+		Spec:       v1alpha1.AccessProviderSpec{Target: v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}}},
+	}
+	singleNone := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "vpn"},
+		Spec:       v1alpha1.AccessProviderSpec{Target: v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}}},
+	}
+	multi := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubernetes"},
+		Spec:       v1alpha1.AccessProviderSpec{Target: v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}}},
+	}
+
+	// Single-mode provider fills in omitted target.
+	g := v1alpha1.CatalogGrant{Name: "aws-role", Provider: "aws"}
+	if mode, reason, _, ok := ResolveTargetMode(g, singleReq.Spec.Target.Modes); !ok || mode != v1alpha1.TargetRequired || reason != "" {
+		t.Fatalf("single Required default: ok=%v mode=%q reason=%q", ok, mode, reason)
+	}
+	gNone := v1alpha1.CatalogGrant{Name: "vpn-access", Provider: "vpn"}
+	if mode, reason, _, ok := ResolveTargetMode(gNone, singleNone.Spec.Target.Modes); !ok || mode != v1alpha1.TargetNone || reason != "" {
+		t.Fatalf("single None default: ok=%v mode=%q reason=%q", ok, mode, reason)
+	}
+	// Multi-mode provider rejects omitted target with TargetModeRequired.
+	gMulti := v1alpha1.CatalogGrant{Name: "pod-exec", Provider: "kubernetes"}
+	if mode, reason, _, ok := ResolveTargetMode(gMulti, multi.Spec.Target.Modes); ok || mode != "" || reason != "TargetModeRequired" {
+		t.Fatalf("multi omitted target: ok=%v mode=%q reason=%q, want TargetModeRequired", ok, mode, reason)
+	}
+	// Explicit unsupported target fails with UnsupportedTargetMode.
+	gWrong := v1alpha1.CatalogGrant{Name: "aws-role", Provider: "aws", Target: v1alpha1.TargetNone}
+	if mode, reason, _, ok := ResolveTargetMode(gWrong, singleReq.Spec.Target.Modes); ok || mode != "" || reason != "UnsupportedTargetMode" {
+		t.Fatalf("wrong explicit target: ok=%v mode=%q reason=%q, want UnsupportedTargetMode", ok, mode, reason)
+	}
+
+	// ValidateRequest resolves omitted target from AccessProvider or AccessCatalog.status.providers.
+	ac := testAccessCatalog()
+	ac.Spec.Grants = append(ac.Spec.Grants,
+		v1alpha1.CatalogGrant{
+			Name:            "aws-role",
+			Provider:        "aws",
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		},
+		v1alpha1.CatalogGrant{
+			Name:            "vpn-access",
+			Provider:        "vpn",
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		},
+		v1alpha1.CatalogGrant{
+			Name:            "k8s-missing-target",
+			Provider:        "kubernetes",
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		},
+	)
+	ac.Status.Providers = map[string]v1alpha1.AccessProviderBinding{
+		"aws":        {TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
+		"vpn":        {TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		"kubernetes": {TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+	}
+	agentA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent-a"}
+	subjA := subjectFor("agent-a", agentA)
+
+	// Single Required via ap: accepts target, rejects empty target.
+	vr, err := ValidateRequest(v1alpha1.AccessRequestSpec{Requester: agentA, Subject: subjA, Grant: "aws-role", Target: "prod", Reason: "r"}, ac, singleReq)
+	if err != nil || vr.Grant.Target != v1alpha1.TargetRequired {
+		t.Fatalf("aws-role with target: vr=%+v err=%v", vr, err)
+	}
+	if _, err := ValidateRequest(v1alpha1.AccessRequestSpec{Requester: agentA, Subject: subjA, Grant: "aws-role", Reason: "r"}, ac, singleReq); err == nil {
+		t.Fatal("aws-role without target should fail when provider defaults to Required")
+	}
+	// Single None via catalog status fallback (ap == nil): accepts empty target, rejects non-empty target.
+	vr, err = ValidateRequest(v1alpha1.AccessRequestSpec{Requester: agentA, Subject: subjA, Grant: "vpn-access", Reason: "r"}, ac, nil)
+	if err != nil || vr.Grant.Target != v1alpha1.TargetNone {
+		t.Fatalf("vpn-access without target: vr=%+v err=%v", vr, err)
+	}
+	if _, err := ValidateRequest(v1alpha1.AccessRequestSpec{Requester: agentA, Subject: subjA, Grant: "vpn-access", Target: "eu", Reason: "r"}, ac, nil); err == nil {
+		t.Fatal("vpn-access with target should fail when provider defaults to None")
+	}
+	// Multi-mode provider with omitted target fails.
+	if _, err := ValidateRequest(v1alpha1.AccessRequestSpec{Requester: agentA, Subject: subjA, Grant: "k8s-missing-target", Target: "app", Reason: "r"}, ac, multi); err == nil {
+		t.Fatal("k8s grant without target must fail for multi-mode provider")
+	}
+	// GrantAccepted reports TargetModeRequired for multi-mode provider with omitted target.
+	acMeta := &v1alpha1.AccessCatalog{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "u1", Generation: 1}}
+	multi.Status.ObservedCatalogGeneration = 1
+	multi.Status.ObservedCatalogUID = "u1"
+	if ok, reason, _ := GrantAccepted(multi, gMulti, acMeta); ok || reason != "TargetModeRequired" {
+		t.Fatalf("GrantAccepted multi omitted target: ok=%v reason=%q, want TargetModeRequired", ok, reason)
+	}
+	singleReq.Status.ObservedCatalogGeneration = 1
+	singleReq.Status.ObservedCatalogUID = "u1"
+	singleReq.Status.Grants = []v1alpha1.GrantValidationStatus{{
+		Name:               "aws-role",
+		ObservedCatalogUID: "u1",
+		Conditions: []metav1.Condition{{
+			Type:               v1alpha1.ConditionAccepted,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: 1,
+			Reason:             "Accepted",
+		}},
+	}}
+	if ok, reason, _ := GrantAccepted(singleReq, g, acMeta); !ok {
+		t.Fatalf("GrantAccepted single omitted target: ok=%v reason=%q, want true", ok, reason)
 	}
 }
 
@@ -432,6 +542,25 @@ func TestSubjectMatchingAndApprovalExclusion(t *testing.T) {
 	if !IsSubjectApproval(ac, "secrets-reader", bobWithAbsentExtra) {
 		t.Fatal("recorded absent extra.team plus exact username should be decidable and return true")
 	}
+	// Subject with empty grants or mixed wildcard fails closed.
+	emptyGrantCat := testAccessCatalog()
+	emptyGrantCat.Spec.Subjects = []v1alpha1.Subject{
+		{Name: "empty-grants", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:e"}}}},
+		{Name: "mixed-wildcard", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:m"}}}, Grants: []string{"*", "secrets-reader"}},
+	}
+	if _, ok := MatchKubernetesSubject(emptyGrantCat, "system:serviceaccount:agents:e", "", nil, nil, "secrets-reader"); ok {
+		t.Fatal("subject with empty grants matched")
+	}
+	if _, ok := MatchKubernetesSubject(emptyGrantCat, "system:serviceaccount:agents:m", "", nil, nil, "secrets-reader"); ok {
+		t.Fatal("subject with mixed wildcard grants matched")
+	}
+	if IsSubject(emptyGrantCat, "secrets-reader", v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "e"}, subjectFor("empty-grants", v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "e"})) {
+		t.Fatal("IsSubject accepted subject with empty grants")
+	}
+	if IsSubject(emptyGrantCat, "secrets-reader", v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "m"}, subjectFor("mixed-wildcard", v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "m"})) {
+		t.Fatal("IsSubject accepted subject with mixed wildcard grants")
+	}
+
 	// External provider approval never matches a kubernetes subject.
 	if IsSubjectApproval(ac, "secrets-reader", v1alpha1.Approval{By: "sso:sub-1", RecordedBy: "system:serviceaccount:jita:jita-web", Entry: "sso-a", Claims: map[string]v1alpha1.ClaimRecord{"sub": {Matched: "sub-1"}}}) {
 		t.Fatal("external approval should never match a kubernetes subject")

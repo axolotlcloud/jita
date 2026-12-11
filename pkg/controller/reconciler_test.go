@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -60,6 +61,9 @@ func saUsername(sa v1alpha1.ServiceAccountReference) string {
 }
 
 func saSubjectEntry(name string, sa v1alpha1.ServiceAccountReference, grants ...string) v1alpha1.Subject {
+	if len(grants) == 0 {
+		grants = []string{"*"}
+	}
 	return v1alpha1.Subject{
 		Name:   name,
 		Source: "kubernetes",
@@ -119,43 +123,44 @@ func setCatalogBindings(t *testing.T, ctx context.Context, controllerClient clie
 
 // testApprovers are the approvers the tests approve as.
 func testApprovers() []v1alpha1.Approver {
+	all := []string{"*"}
 	return []v1alpha1.Approver{
-		{Name: "alice", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}},
-		{Name: "platform-admins", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform-admins", "sre"}}}},
-		{Name: "sa-group", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"system:serviceaccounts"}}}},
-		{Name: "pod-leads", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
+		{Name: "alice", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}, Grants: all, Subjects: all},
+		{Name: "platform-admins", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform-admins", "sre"}}}, Grants: all, Subjects: all},
+		{Name: "sa-group", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"system:serviceaccounts"}}}, Grants: all, Subjects: all},
+		{Name: "pod-leads", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}, Subjects: all},
 		{Name: "ops-prod", Source: "kubernetes", When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"ops"}},
 			{Claim: "extra.env", Values: []string{"prod"}},
-		}},
+		}, Grants: all, Subjects: all},
 		{Name: "oncall", Source: "kubernetes", When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"oncall"}, NotValues: []string{"contractors"}},
-		}},
+		}, Grants: all, Subjects: all},
 		{Name: "not-blocked", Source: "kubernetes", When: []v1alpha1.ClaimCondition{
 			{Claim: "username", NotValues: []string{"blocked-user"}},
-		}, Grants: []string{"namespace-admin"}},
-		{Name: "sso-erin", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-erin"}}}},
-		{Name: "sso-approvers", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}},
-		{Name: "sso-grace", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"grace@example.com"}}}},
+		}, Grants: []string{"namespace-admin"}, Subjects: all},
+		{Name: "sso-erin", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-erin"}}}, Grants: all, Subjects: all},
+		{Name: "sso-approvers", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}, Grants: all, Subjects: all},
+		{Name: "sso-grace", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"grace@example.com"}}}, Grants: all, Subjects: all},
 		{Name: "sso-sec", Source: testSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"sec-team"}},
 			{Claim: "amr", Values: []string{"mfa", "hwk"}},
-		}},
-		{Name: "sso-pod-leads", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"web-pod-leads"}}}, Grants: []string{"pod-exec"}},
+		}, Grants: all, Subjects: all},
+		{Name: "sso-pod-leads", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"web-pod-leads"}}}, Grants: []string{"pod-exec"}, Subjects: all},
 		{Name: "sso-staff", Source: testSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"staff"}, NotValues: []string{"suspended"}},
-		}},
+		}, Grants: all, Subjects: all},
 		{Name: "sso-internal", Source: testSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", NotValues: []string{"external"}},
-		}, Grants: []string{"pod-operator"}},
+		}, Grants: []string{"pod-operator"}, Subjects: all},
 		{Name: "sso-fresh", Source: testSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"fresh-admins"}},
 			{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}},
-		}},
+		}, Grants: all, Subjects: all},
 		// An unbound external source: jita-web is not bound to slack in approverSources.
-		{Name: "slack-u12345", Source: "slack", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"U12345"}}}},
+		{Name: "slack-u12345", Source: "slack", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"U12345"}}}, Grants: all, Subjects: all},
 		// A Kubernetes username that looks like an external source identity.
-		{Name: "k8s-lookalike", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{testSource + ":sub-kube"}}}},
+		{Name: "k8s-lookalike", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{testSource + ":sub-kube"}}}, Grants: all, Subjects: all},
 	}
 }
 
@@ -440,7 +445,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
 	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 
-	// Add custom grants exercising Required and None target modes.
+	// Add custom grants exercising Required, None, and omitted target defaulting.
 	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants,
 		v1alpha1.CatalogGrant{
 			Name:            "custom-targeted",
@@ -455,6 +460,24 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
 			Target:          v1alpha1.TargetNone,
+		},
+		v1alpha1.CatalogGrant{
+			Name:            "custom-missing-target",
+			Provider:        "custom",
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		},
+		v1alpha1.CatalogGrant{
+			Name:            "single-req-default",
+			Provider:        "single-req",
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		},
+		v1alpha1.CatalogGrant{
+			Name:            "single-none-default",
+			Provider:        "single-none",
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
 		},
 	)
 	if err := adminClient.Update(ctx, &accessCatalog); err != nil {
@@ -493,17 +516,15 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	// Register kubernetes, custom (Required+None), and mode-limited providers
+	// Register kubernetes, custom (Required+None), and single-mode providers
 	// plus the sso IdentitySource in AccessCatalog.status as jita-controller.
-	setCatalogBindings(t, ctx, controllerClient,
-		map[string]v1alpha1.AccessProviderBinding{
-			"kubernetes": {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
-			"custom":     {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
-		},
-		map[string]string{
-			testSource: webUsername,
-		},
-	)
+	defaultProviders := map[string]v1alpha1.AccessProviderBinding{
+		"kubernetes":  {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		"custom":      {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		"single-req":  {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
+		"single-none": {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+	}
+	setCatalogBindings(t, ctx, controllerClient, defaultProviders, map[string]string{testSource: webUsername})
 	waitUntil(t, 10*time.Second, "VAP observes AccessCatalog status.providers", func() bool {
 		ar := podExecRequest("prov-ready-", testRequester, reqUID)
 		if err := requesterClient.Create(ctx, ar); err != nil {
@@ -514,20 +535,14 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	})
 
 	t.Run("rejects grant whose target mode its provider does not list", func(t *testing.T) {
-		setCatalogBindings(t, ctx, controllerClient,
-			map[string]v1alpha1.AccessProviderBinding{
-				"kubernetes": {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
-				"custom":     {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
-			},
-			map[string]string{testSource: webUsername},
-		)
-		defer setCatalogBindings(t, ctx, controllerClient,
-			map[string]v1alpha1.AccessProviderBinding{
-				"kubernetes": {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
-				"custom":     {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
-			},
-			map[string]string{testSource: webUsername},
-		)
+		restricted := map[string]v1alpha1.AccessProviderBinding{
+			"kubernetes":  defaultProviders["kubernetes"],
+			"custom":      {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
+			"single-req":  defaultProviders["single-req"],
+			"single-none": defaultProviders["single-none"],
+		}
+		setCatalogBindings(t, ctx, controllerClient, restricted, map[string]string{testSource: webUsername})
+		defer setCatalogBindings(t, ctx, controllerClient, defaultProviders, map[string]string{testSource: webUsername})
 		waitUntil(t, 10*time.Second, "VAP rejects unsupported target mode None for custom", func() bool {
 			ar := &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{GenerateName: "bad-mode-", Namespace: "jita"},
@@ -634,6 +649,23 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		if err := create("custom-req-ok-", "custom-targeted", "staging"); err != nil {
 			t.Fatalf("expected a custom Required grant with target to succeed: %v", err)
 		}
+		// Omitted grant.target on a multi-mode provider is rejected.
+		if err := create("multi-missing-", "custom-missing-target", "staging"); err == nil || !strings.Contains(err.Error(), "target mode") {
+			t.Fatalf("expected omitted target on multi-mode provider to be rejected, got %v", err)
+		}
+		// Omitted grant.target defaults from a single-mode provider.
+		if err := create("single-req-empty-", "single-req-default", ""); err == nil || !strings.Contains(err.Error(), "target Required") {
+			t.Fatalf("expected single-mode Required grant without target to be rejected, got %v", err)
+		}
+		if err := create("single-req-ok-", "single-req-default", "staging"); err != nil {
+			t.Fatalf("expected single-mode Required grant with target to succeed: %v", err)
+		}
+		if err := create("single-none-target-", "single-none-default", "staging"); err == nil || !strings.Contains(err.Error(), "target None") {
+			t.Fatalf("expected single-mode None grant with target to be rejected, got %v", err)
+		}
+		if err := create("single-none-ok-", "single-none-default", ""); err != nil {
+			t.Fatalf("expected single-mode None grant without target to succeed: %v", err)
+		}
 	})
 
 	t.Run("spec.target accepts only printable characters", func(t *testing.T) {
@@ -648,21 +680,20 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("catalog grants must state target mode Required or None", func(t *testing.T) {
-		for name, g := range map[string]v1alpha1.CatalogGrant{
-			"missing target": {Name: "no-target", Provider: "custom",
-				DefaultDuration: metav1.Duration{Duration: time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
-			"invalid target": {Name: "opt-target", Provider: "custom", Target: v1alpha1.TargetMode("Optional"),
-				DefaultDuration: metav1.Duration{Duration: time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
-		} {
-			var ac v1alpha1.AccessCatalog
-			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
-				t.Fatalf("get AccessCatalog: %v", err)
-			}
-			ac.Spec.Grants = append(ac.Spec.Grants, g)
-			if err := adminClient.Update(ctx, &ac); err == nil {
-				t.Fatalf("expected a grant with %s to be rejected", name)
-			}
+	t.Run("catalog grants reject invalid target mode values", func(t *testing.T) {
+		var ac v1alpha1.AccessCatalog
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
+			t.Fatalf("get AccessCatalog: %v", err)
+		}
+		ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+			Name:            "opt-target",
+			Provider:        "custom",
+			Target:          v1alpha1.TargetMode("Optional"),
+			DefaultDuration: metav1.Duration{Duration: time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		})
+		if err := adminClient.Update(ctx, &ac); err == nil {
+			t.Fatal("expected a grant with invalid target mode Optional to be rejected")
 		}
 	})
 
@@ -974,21 +1005,26 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	})
 
 	t.Run("validates AccessCatalog, AccessProvider, and IdentitySource rules via CRD CEL", func(t *testing.T) {
+		all := []string{"*"}
 		for name, bad := range map[string]v1alpha1.Approver{
-			"missing name":                  {Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}},
-			"invalid name":                  {Name: "Bad_Name", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}},
-			"empty when":                    {Name: "bad-when", Source: testSource},
-			"empty values":                  {Name: "bad-vals", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups"}}},
-			"duplicate claim in when":       {Name: "dup-claim", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"a"}}, {Claim: "groups", Values: []string{"b"}}}},
-			"email claim on kubernetes":     {Name: "bad-k8s-email", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"alice@example.com"}}}},
-			"empty extra key on kubernetes": {Name: "bad-k8s-extra", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "extra.", Values: []string{"x"}}}},
-			"invalid source":                {Name: "bad-source", Source: "bad:source", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}},
-			"maxAge with values":            {Name: "bad-maxage-vals", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", Values: []string{"2026-01-01T00:00:00Z"}, MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}},
-			"maxAge with notValues":         {Name: "bad-maxage-notvals", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", NotValues: []string{"x"}, MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}},
-			"maxAge zero":                   {Name: "bad-maxage-zero", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 0}}}},
-			"maxAge negative":               {Name: "bad-maxage-neg", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: -time.Minute}}}},
-			"maxAge over 24h":               {Name: "bad-maxage-over", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 25 * time.Hour}}}},
-			"maxAge on kubernetes":          {Name: "bad-k8s-maxage", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}},
+			"missing name":                  {Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}, Grants: all, Subjects: all},
+			"invalid name":                  {Name: "Bad_Name", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}, Grants: all, Subjects: all},
+			"empty when":                    {Name: "bad-when", Source: testSource, Grants: all, Subjects: all},
+			"empty grants":                  {Name: "bad-grants", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}, Subjects: all},
+			"empty subjects":                {Name: "bad-subjects", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}, Grants: all},
+			"mixed wildcard grants":         {Name: "bad-wild-grants", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}, Grants: []string{"*", "pod-exec"}, Subjects: all},
+			"mixed wildcard subjects":       {Name: "bad-wild-subjects", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}, Grants: all, Subjects: []string{"*", "jita-requester"}},
+			"empty values":                  {Name: "bad-vals", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups"}}, Grants: all, Subjects: all},
+			"duplicate claim in when":       {Name: "dup-claim", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"a"}}, {Claim: "groups", Values: []string{"b"}}}, Grants: all, Subjects: all},
+			"email claim on kubernetes":     {Name: "bad-k8s-email", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"alice@example.com"}}}, Grants: all, Subjects: all},
+			"empty extra key on kubernetes": {Name: "bad-k8s-extra", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "extra.", Values: []string{"x"}}}, Grants: all, Subjects: all},
+			"invalid source":                {Name: "bad-source", Source: "bad:source", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}, Grants: all, Subjects: all},
+			"maxAge with values":            {Name: "bad-maxage-vals", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", Values: []string{"2026-01-01T00:00:00Z"}, MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}, Grants: all, Subjects: all},
+			"maxAge with notValues":         {Name: "bad-maxage-notvals", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", NotValues: []string{"x"}, MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}, Grants: all, Subjects: all},
+			"maxAge zero":                   {Name: "bad-maxage-zero", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 0}}}, Grants: all, Subjects: all},
+			"maxAge negative":               {Name: "bad-maxage-neg", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: -time.Minute}}}, Grants: all, Subjects: all},
+			"maxAge over 24h":               {Name: "bad-maxage-over", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 25 * time.Hour}}}, Grants: all, Subjects: all},
+			"maxAge on kubernetes":          {Name: "bad-k8s-maxage", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}, Grants: all, Subjects: all},
 		} {
 			var ac v1alpha1.AccessCatalog
 			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
@@ -1001,9 +1037,11 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 
 		for name, bad := range map[string]v1alpha1.Subject{
-			"non-kubernetes source": {Name: "bad-src", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}},
-			"maxAge on subject":     {Name: "bad-age", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}},
-			"email on subject":      {Name: "bad-email", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"a@b.c"}}}},
+			"non-kubernetes source": {Name: "bad-src", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}, Grants: all},
+			"maxAge on subject":     {Name: "bad-age", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}, Grants: all},
+			"email on subject":      {Name: "bad-email", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"a@b.c"}}}, Grants: all},
+			"empty grants":          {Name: "bad-subj-grants", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:jita:a"}}}},
+			"mixed wildcard grants": {Name: "bad-subj-wild", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:jita:a"}}}, Grants: []string{"*", "pod-exec"}},
 		} {
 			var ac v1alpha1.AccessCatalog
 			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
@@ -1402,6 +1440,119 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				t.Fatalf("expected a listed CLI approver to approve: %v", err)
 			}
 		})
+
+		t.Run("enforces approver subjects on approve, deny, and revoke for kubernetes and external sources", func(t *testing.T) {
+			var origSubjects []v1alpha1.Subject
+			var origApprovers []v1alpha1.Approver
+			err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var ac v1alpha1.AccessCatalog
+				if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+					return err
+				}
+				if origSubjects == nil {
+					origSubjects = slices.Clone(ac.Spec.Subjects)
+					origApprovers = slices.Clone(ac.Spec.Approvers)
+				}
+				ac.Spec.Subjects = []v1alpha1.Subject{saSubjectEntry("jita-requester", testRequester), saSubjectEntry("agent-a", agentA)}
+				ac.Spec.Approvers = append(slices.Clone(origApprovers),
+					v1alpha1.Approver{Name: "agent-a-leads", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"agent-a-leads"}}}, Grants: []string{"*"}, Subjects: []string{"agent-a"}},
+					v1alpha1.Approver{Name: "sso-agent-a-leads", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"web-agent-a-leads"}}}, Grants: []string{"*"}, Subjects: []string{"agent-a"}},
+				)
+				return adminClient.Update(ctx, &ac)
+			})
+			if err != nil {
+				t.Fatalf("add agent-a subject and approvers: %v", err)
+			}
+			defer func() {
+				_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+					var ac v1alpha1.AccessCatalog
+					if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+						return err
+					}
+					ac.Spec.Subjects = origSubjects
+					ac.Spec.Approvers = origApprovers
+					return adminClient.Update(ctx, &ac)
+				})
+			}()
+
+			aUID := saUID(t, ctx, adminClient, agentA)
+			aClient := impersonatedClientWithUID(t, cfg, scheme, agentAUsername, aUID, "system:masters")
+			k8sScoped := impersonatedClient(t, cfg, scheme, "scoped-lead", "system:masters", "agent-a-leads")
+
+			// Wait until admission observes agent-a in spec.subjects.
+			waitUntil(t, 10*time.Second, "VAP observes agent-a subject", func() bool {
+				probe := podExecRequest("subj-probe-", agentA, aUID)
+				if err := aClient.Create(ctx, probe); err != nil {
+					return false
+				}
+				_ = adminClient.Delete(ctx, probe)
+				return true
+			})
+
+			newAgentAReq := func(phase v1alpha1.Phase) *v1alpha1.AccessRequest {
+				ar := podExecRequest("agent-a-scope-", agentA, aUID)
+				if err := aClient.Create(ctx, ar); err != nil {
+					t.Fatalf("create agent-a request: %v", err)
+				}
+				if phase == v1alpha1.PhaseGranted {
+					ar.Status.Phase = v1alpha1.PhasePending
+					if err := controllerClient.Status().Update(ctx, ar); err != nil {
+						t.Fatalf("set Pending: %v", err)
+					}
+					ar.Status.Approvals = []v1alpha1.Approval{aliceApproval(time.Now())}
+					if err := aliceClient.Status().Update(ctx, ar); err != nil {
+						t.Fatalf("append alice approval: %v", err)
+					}
+					ar.Status.Phase = v1alpha1.PhaseGranted
+					ar.Status.GrantRef = "jita-pod-exec-12345678"
+					exp := metav1.NewTime(time.Now().Add(15 * time.Minute).Truncate(time.Second))
+					ar.Status.ExpiresAt = &exp
+					if err := controllerClient.Status().Update(ctx, ar); err != nil {
+						t.Fatalf("set Granted: %v", err)
+					}
+					return ar
+				}
+				ar.Status.Phase = phase
+				if err := controllerClient.Status().Update(ctx, ar); err != nil {
+					t.Fatalf("set phase %s: %v", phase, err)
+				}
+				return ar
+			}
+
+			k8sAp := webApproval("kubernetes:scoped-lead", "agent-a-leads", "", map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("agent-a-leads")})
+			ssoAp := webApproval(testSource+":sub-alead", "sso-agent-a-leads", "A Lead", map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("web-agent-a-leads")})
+
+			// Out-of-scope subject (jita-requester): reject approve, deny, revoke for both k8s and sso.
+			otherPending := newRequest(t, v1alpha1.PhasePending)
+			otherGranted := newRequest(t, v1alpha1.PhaseGranted)
+			expectDenied(t, k8sScoped.Status().Update(ctx, appendApproval(otherPending, k8sAp)), "only approvers in the default AccessCatalog")
+			expectDenied(t, k8sScoped.Status().Update(ctx, decide(otherPending, v1alpha1.PhaseDenied, "kubernetes:scoped-lead", "agent-a-leads")), "only approvers in the default AccessCatalog")
+			expectDenied(t, k8sScoped.Status().Update(ctx, decide(otherGranted, v1alpha1.PhaseRevoked, "kubernetes:scoped-lead", "agent-a-leads")), "only approvers in the default AccessCatalog")
+
+			expectDenied(t, webClient.Status().Update(ctx, appendApproval(otherPending, ssoAp)), "bound to this identity source")
+			expectDenied(t, webClient.Status().Update(ctx, decide(otherPending, v1alpha1.PhaseDenied, testSource+":sub-alead", "sso-agent-a-leads")), "status.decision.by must match")
+			expectDenied(t, webClient.Status().Update(ctx, decide(otherGranted, v1alpha1.PhaseRevoked, testSource+":sub-alead", "sso-agent-a-leads")), "status.decision.by must match")
+
+			// In-scope subject (agent-a): allow approve, deny, revoke for both k8s and sso.
+			if err := k8sScoped.Status().Update(ctx, appendApproval(newAgentAReq(v1alpha1.PhasePending), k8sAp)); err != nil {
+				t.Fatalf("k8s subject-scoped approve for agent-a failed: %v", err)
+			}
+			if err := k8sScoped.Status().Update(ctx, decide(newAgentAReq(v1alpha1.PhasePending), v1alpha1.PhaseDenied, "kubernetes:scoped-lead", "agent-a-leads")); err != nil {
+				t.Fatalf("k8s subject-scoped deny for agent-a failed: %v", err)
+			}
+			if err := k8sScoped.Status().Update(ctx, decide(newAgentAReq(v1alpha1.PhaseGranted), v1alpha1.PhaseRevoked, "kubernetes:scoped-lead", "agent-a-leads")); err != nil {
+				t.Fatalf("k8s subject-scoped revoke for agent-a failed: %v", err)
+			}
+			if err := webClient.Status().Update(ctx, appendApproval(newAgentAReq(v1alpha1.PhasePending), ssoAp)); err != nil {
+				t.Fatalf("sso subject-scoped approve for agent-a failed: %v", err)
+			}
+			if err := webClient.Status().Update(ctx, decide(newAgentAReq(v1alpha1.PhasePending), v1alpha1.PhaseDenied, testSource+":sub-alead", "sso-agent-a-leads")); err != nil {
+				t.Fatalf("sso subject-scoped deny for agent-a failed: %v", err)
+			}
+			if err := webClient.Status().Update(ctx, decide(newAgentAReq(v1alpha1.PhaseGranted), v1alpha1.PhaseRevoked, testSource+":sub-alead", "sso-agent-a-leads")); err != nil {
+				t.Fatalf("sso subject-scoped revoke for agent-a failed: %v", err)
+			}
+		})
 	})
 
 	t.Run("fails closed when default AccessCatalog is deleted", func(t *testing.T) {
@@ -1443,9 +1594,16 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 	var k8sAP v1alpha1.AccessProvider
 	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
 	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
+	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, v1alpha1.Approver{
+		Name:     "sso-agent-a-leads",
+		Source:   testSource,
+		When:     []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"web-agent-a-leads"}}},
+		Grants:   []string{"*"},
+		Subjects: []string{agentA.Name},
+	})
 
-	// Add a kubernetes grant without a namespaceSelector to verify the
-	// provider's built-in forbidden namespace floor, plus a grant with bad
+	// Add a kubernetes grant without a namespaceSelector to verify catalog
+	// namespaceSelector is the sole namespace filter, plus a grant with bad
 	// config to verify provider config validation.
 	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants,
 		v1alpha1.CatalogGrant{
@@ -1492,7 +1650,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 	aUID := saUID(t, ctx, c, agentA)
 	bUID := saUID(t, ctx, c, agentB)
 
-	startController(t, cfg, scheme, 3*time.Second, k8sprovider.New("jita", "jita-system"))
+	startController(t, cfg, scheme, 3*time.Second, k8sprovider.New())
 	waitUntil(t, 10*time.Second, "AccessProvider status populated", func() bool {
 		var cur v1alpha1.AccessProvider
 		return c.Get(ctx, types.NamespacedName{Name: k8sprovider.ProviderName}, &cur) == nil &&
@@ -2024,7 +2182,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		})
 	})
 
-	t.Run("defense-in-depth rejects hardcoded forbidden namespaces, unknown grant, missing approver, approval by a subject, and missing namespace", func(t *testing.T) {
+	t.Run("defense-in-depth rejects catalog-excluded namespaces, unknown grant, missing approver, approval by a subject, subject-scoped mismatch, and missing namespace", func(t *testing.T) {
 		cases := []struct {
 			name       string
 			spec       v1alpha1.AccessRequestSpec
@@ -2034,40 +2192,40 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			denyEarly  bool
 		}{
 			{
-				name: "hardcoded forbidden jita even without a catalog forbidden list",
+				name: "sample catalog namespaceSelector excludes jita",
 				spec: v1alpha1.AccessRequestSpec{
 					Requester: testRequester,
 					Subject:   testRequesterSubject(),
-					Grant:     "unrestricted-k8s",
+					Grant:     "pod-exec",
 					Target:    "jita",
 					Duration:  dur(15 * time.Minute),
-					Reason:    "bypass catalog",
+					Reason:    "excluded by catalog",
 				},
 				denyEarly: true,
 				reason:    "ProviderValidationFailed",
 			},
 			{
-				name: "hardcoded forbidden jita-system",
+				name: "sample catalog namespaceSelector excludes jita-system",
 				spec: v1alpha1.AccessRequestSpec{
 					Requester: testRequester,
 					Subject:   testRequesterSubject(),
-					Grant:     "unrestricted-k8s",
+					Grant:     "pod-exec",
 					Target:    "jita-system",
 					Duration:  dur(15 * time.Minute),
-					Reason:    "bypass catalog",
+					Reason:    "excluded by catalog",
 				},
 				denyEarly: true,
 				reason:    "ProviderValidationFailed",
 			},
 			{
-				name: "hardcoded forbidden kube-system",
+				name: "sample catalog namespaceSelector excludes kube-system",
 				spec: v1alpha1.AccessRequestSpec{
 					Requester: testRequester,
 					Subject:   testRequesterSubject(),
-					Grant:     "unrestricted-k8s",
+					Grant:     "pod-exec",
 					Target:    "kube-system",
 					Duration:  dur(15 * time.Minute),
-					Reason:    "bypass catalog",
+					Reason:    "excluded by catalog",
 				},
 				denyEarly: true,
 				reason:    "ProviderValidationFailed",
@@ -2185,6 +2343,19 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Reason:    "out of scope",
 				},
 				approval: &v1alpha1.Approval{By: testSource + ":sub-lead", At: metav1.Now(), Entry: "sso-pod-leads", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("web-pod-leads")}},
+				reason:   ReasonApproverNotListed,
+			},
+			{
+				name: "source approval by a subject-scoped group for an unlisted subject",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Subject:   testRequesterSubject(),
+					Grant:     "pod-exec",
+					Target:    "app",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "out of subject scope",
+				},
+				approval: &v1alpha1.Approval{By: testSource + ":sub-alead", At: metav1.Now(), Entry: "sso-agent-a-leads", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("web-agent-a-leads")}},
 				reason:   ReasonApproverNotListed,
 			},
 			{
@@ -2674,8 +2845,8 @@ func TestMultiProviderIsolation(t *testing.T) {
 		Provider:        "mock-cloud",
 		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 		MaxDuration:     metav1.Duration{Duration: time.Hour},
-		Target:          v1alpha1.TargetRequired,
-		Config:          &apiextensionsv1.JSON{Raw: []byte(`{"role":"deployer"}`)},
+		// Target omitted: defaults from mock-cloud's single supported mode (Required).
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{"role":"deployer"}`)},
 	})
 	if err := c.Update(ctx, &accessCatalog); err != nil {
 		t.Fatalf("update AccessCatalog: %v", err)
@@ -2683,7 +2854,7 @@ func TestMultiProviderIsolation(t *testing.T) {
 
 	// Start ONLY the kubernetes controller first.
 	reqUID := saUID(t, ctx, c, testRequester)
-	startController(t, cfg, scheme, time.Hour, k8sprovider.New("jita", "jita-system"))
+	startController(t, cfg, scheme, time.Hour, k8sprovider.New())
 
 	// Create a request belonging to mock-cloud; kubernetes controller must ignore it.
 	mockReq := &v1alpha1.AccessRequest{

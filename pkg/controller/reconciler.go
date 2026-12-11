@@ -73,6 +73,10 @@ const ReasonApproverRemoved = "ApproverRemoved"
 // AccessCatalog when an approver entry references grants not in spec.grants.
 const ReasonInvalidApproverGrants = "InvalidApproverGrants"
 
+// ReasonInvalidApproverSubjects is the Warning event reason emitted on an
+// AccessCatalog when an approver entry references subjects not in spec.subjects.
+const ReasonInvalidApproverSubjects = "InvalidApproverSubjects"
+
 // ReasonInvalidSubjectGrants is the Warning event reason emitted on an
 // AccessCatalog when a subject entry references grants not in spec.grants.
 const ReasonInvalidSubjectGrants = "InvalidSubjectGrants"
@@ -269,25 +273,34 @@ const (
 )
 
 // checkGrantAccepted checks whether grant is Accepted by its AccessProvider
-// for ac's current UID and generation. When the AccessProvider hasn't yet
-// validated ac's current UID and generation, it returns grantAwaitingValidation
-// so the controller requeues without granting.
-func (r *AccessRequestReconciler) checkGrantAccepted(ctx context.Context, ac *v1alpha1.AccessCatalog, grant v1alpha1.CatalogGrant) (grantAcceptance, string, error) {
+// for ac's current UID and generation. When accepted, effectiveGrant has its
+// Target set to the resolved effective mode. When the AccessProvider hasn't
+// yet validated ac's current UID and generation, it returns
+// grantAwaitingValidation so the controller requeues without granting.
+func (r *AccessRequestReconciler) checkGrantAccepted(
+	ctx context.Context,
+	ac *v1alpha1.AccessCatalog,
+	grant v1alpha1.CatalogGrant,
+) (grantAcceptance, *v1alpha1.AccessProvider, v1alpha1.CatalogGrant, string, error) {
 	ap, err := r.readAccessProvider(ctx, grant.Provider)
 	if err != nil {
-		return grantRejected, "", err
+		return grantRejected, nil, grant, "", err
 	}
 	if ap == nil {
-		return grantRejected, fmt.Sprintf("AccessProvider %q is not registered", grant.Provider), nil
+		return grantRejected, nil, grant, fmt.Sprintf("AccessProvider %q is not registered", grant.Provider), nil
 	}
 	ok, reason, msg := catalog.GrantAccepted(ap, grant, ac)
 	if ok {
-		return grantAccepted, "", nil
+		effective := grant
+		if mode, _, _, resolved := catalog.ResolveTargetMode(grant, ap.Spec.Target.Modes); resolved {
+			effective.Target = mode
+		}
+		return grantAccepted, ap, effective, "", nil
 	}
 	if reason == "StaleValidation" {
-		return grantAwaitingValidation, msg, nil
+		return grantAwaitingValidation, ap, grant, msg, nil
 	}
-	return grantRejected, msg, nil
+	return grantRejected, ap, grant, msg, nil
 }
 
 // checkRequesterUID verifies that the requester ServiceAccount still exists
@@ -456,7 +469,7 @@ func (r *AccessRequestReconciler) reconcileNew(ctx context.Context, ar *v1alpha1
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonRequesterChanged, uidMsg)
 	}
 
-	acceptance, rejectMsg, err := r.checkGrantAccepted(ctx, ac, grant)
+	acceptance, _, effectiveGrant, rejectMsg, err := r.checkGrantAccepted(ctx, ac, grant)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -471,7 +484,7 @@ func (r *AccessRequestReconciler) reconcileNew(ctx context.Context, ar *v1alpha1
 	}
 
 	if p != nil && acceptance == grantAccepted {
-		if err := p.Validate(ctx, ar, grant); err != nil {
+		if err := p.Validate(ctx, ar, effectiveGrant); err != nil {
 			if !errors.Is(err, provider.ErrRejected) {
 				return ctrl.Result{}, err
 			}
@@ -510,7 +523,7 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonRequesterChanged, uidMsg)
 	}
 
-	acceptance, rejectMsg, err := r.checkGrantAccepted(ctx, ac, grant)
+	acceptance, ap, effectiveGrant, rejectMsg, err := r.checkGrantAccepted(ctx, ac, grant)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -530,7 +543,7 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 	}
 
 	if p != nil {
-		if err := p.Validate(ctx, ar, grant); err != nil {
+		if err := p.Validate(ctx, ar, effectiveGrant); err != nil {
 			if !errors.Is(err, provider.ErrRejected) {
 				return ctrl.Result{}, err
 			}
@@ -543,7 +556,7 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
 
-	if _, err := catalog.ValidateRequest(ar.Spec, ac); err != nil {
+	if _, err := catalog.ValidateRequest(ar.Spec, ac, ap); err != nil {
 		log.FromContext(ctx).Info("denying pending request that failed AccessCatalog validation", "reason", err.Error())
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
 	}
@@ -623,7 +636,7 @@ func (r *AccessRequestReconciler) validateApprovals(
 		if catalog.IsSubjectApproval(ac, ar.Spec.Grant, ap) {
 			return 0, ReasonSubjectApprovalForbidden, "subjects for this grant cannot approve requests", nil
 		}
-		if !catalog.IsApprover(ac, ar.Spec.Grant, ap) {
+		if !catalog.IsApprover(ac, ar.Spec.Grant, ar.Spec.Subject.Entry, ap) {
 			return 0, ReasonApproverNotListed, fmt.Sprintf("approval by %q is not an approver in the AccessCatalog", ap.By), nil
 		}
 		if source, _, ok := catalog.ParseApprovedBy(ap.By); ok && source != catalog.KubernetesSource {
@@ -706,26 +719,27 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approved request has no recorded approvals")
 	}
 
-	validated, err := catalog.ValidateRequest(ar.Spec, ac)
-	if err != nil {
-		logger.Info("denying approved request that failed AccessCatalog validation", "reason", err.Error())
+	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
+	if !found {
+		msg := fmt.Sprintf("grant %q is not in the AccessCatalog", ar.Spec.Grant)
+		logger.Info("denying approved request that failed AccessCatalog validation", "reason", msg)
 		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", msg)
 	}
 
-	if validated.Grant.Provider != p.Name() {
-		msg := fmt.Sprintf("grant %q is now fulfilled by provider %q", validated.Grant.Name, validated.Grant.Provider)
+	if grant.Provider != p.Name() {
+		msg := fmt.Sprintf("grant %q is now fulfilled by provider %q", grant.Name, grant.Provider)
 		logger.Info("denying approved request whose grant moved to another provider",
-			"recordedProvider", p.Name(), "catalogProvider", validated.Grant.Provider)
+			"recordedProvider", p.Name(), "catalogProvider", grant.Provider)
 		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonCatalogChanged, msg)
 	}
 
-	acceptance, rejectMsg, err := r.checkGrantAccepted(ctx, ac, validated.Grant)
+	acceptance, ap, _, rejectMsg, err := r.checkGrantAccepted(ctx, ac, grant)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -737,6 +751,15 @@ func (r *AccessRequestReconciler) reconcileApproved(
 			return ctrl.Result{}, revErr
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonGrantNotAccepted, rejectMsg)
+	}
+
+	validated, err := catalog.ValidateRequest(ar.Spec, ac, ap)
+	if err != nil {
+		logger.Info("denying approved request that failed AccessCatalog validation", "reason", err.Error())
+		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+			return ctrl.Result{}, revErr
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
 	}
 
 	validCount, reason, msg, err := r.validateApprovals(ctx, ac, ar, true)
@@ -913,20 +936,25 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		return ctrl.Result{}, err
 	}
 
-	validated, err := catalog.ValidateRequest(ar.Spec, ac)
-	if err == nil && validated.Grant.Provider != p.Name() {
-		err = fmt.Errorf("grant %q is now fulfilled by provider %q", validated.Grant.Name, validated.Grant.Provider)
+	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
+	if !found {
+		return r.revokeCatalogChanged(ctx, ar, p, fmt.Errorf("grant %q is not in the AccessCatalog", ar.Spec.Grant))
 	}
-	if err == nil {
-		if acceptance, rejectMsg, accErr := r.checkGrantAccepted(ctx, ac, validated.Grant); accErr != nil {
-			log.FromContext(ctx).Error(accErr, "read AccessProvider failed; retrying", "provider", p.Name())
-			return ctrl.Result{RequeueAfter: min(catalogRetryInterval, ar.Status.ExpiresAt.Sub(r.now()))}, nil
-		} else if acceptance == grantAwaitingValidation {
-			return ctrl.Result{RequeueAfter: min(providerValidationRetry, ar.Status.ExpiresAt.Sub(r.now()))}, nil
-		} else if acceptance == grantRejected {
-			err = errors.New(rejectMsg)
-		}
+	if grant.Provider != p.Name() {
+		return r.revokeCatalogChanged(ctx, ar, p, fmt.Errorf("grant %q is now fulfilled by provider %q", grant.Name, grant.Provider))
 	}
+	acceptance, ap, _, rejectMsg, accErr := r.checkGrantAccepted(ctx, ac, grant)
+	if accErr != nil {
+		log.FromContext(ctx).Error(accErr, "read AccessProvider failed; retrying", "provider", p.Name())
+		return ctrl.Result{RequeueAfter: min(catalogRetryInterval, ar.Status.ExpiresAt.Sub(r.now()))}, nil
+	}
+	if acceptance == grantAwaitingValidation {
+		return ctrl.Result{RequeueAfter: min(providerValidationRetry, ar.Status.ExpiresAt.Sub(r.now()))}, nil
+	}
+	if acceptance == grantRejected {
+		return r.revokeCatalogChanged(ctx, ar, p, errors.New(rejectMsg))
+	}
+	validated, err := catalog.ValidateRequest(ar.Spec, ac, ap)
 	if err != nil {
 		return r.revokeCatalogChanged(ctx, ar, p, err)
 	}
@@ -1103,17 +1131,31 @@ func (r *AccessRequestReconciler) warnInvalidCatalogGrants(ac *v1alpha1.AccessCa
 	r.lastWarnedRV = ac.ResourceVersion
 	r.warnMu.Unlock()
 
+	var invalidApproverGrants, invalidApproverSubjects, invalidSubjectGrants []string
 	for _, a := range ac.Spec.Approvers {
 		if unknown := catalog.UnknownApproverGrants(ac, a); len(unknown) > 0 {
-			r.Recorder.Eventf(ac, nil, corev1.EventTypeWarning, ReasonInvalidApproverGrants, "ValidateCatalog",
-				"approver %q references unknown grants (%s) and matches nothing", a.Name, strings.Join(unknown, ", "))
+			invalidApproverGrants = append(invalidApproverGrants, fmt.Sprintf("approver %q references unknown grants (%s) and matches nothing", a.Name, strings.Join(unknown, ", ")))
+		}
+		if unknown := catalog.UnknownApproverSubjects(ac, a); len(unknown) > 0 {
+			invalidApproverSubjects = append(invalidApproverSubjects, fmt.Sprintf("approver %q references unknown subjects (%s) and matches nothing", a.Name, strings.Join(unknown, ", ")))
 		}
 	}
 	for _, s := range ac.Spec.Subjects {
 		if unknown := catalog.UnknownSubjectGrants(ac, s); len(unknown) > 0 {
-			r.Recorder.Eventf(ac, nil, corev1.EventTypeWarning, ReasonInvalidSubjectGrants, "ValidateCatalog",
-				"subject %q references unknown grants (%s) and matches nothing", s.Name, strings.Join(unknown, ", "))
+			invalidSubjectGrants = append(invalidSubjectGrants, fmt.Sprintf("subject %q references unknown grants (%s) and matches nothing", s.Name, strings.Join(unknown, ", ")))
 		}
+	}
+	if len(invalidApproverGrants) > 0 {
+		r.Recorder.Eventf(ac, nil, corev1.EventTypeWarning, ReasonInvalidApproverGrants, "ValidateCatalog",
+			"%s", strings.Join(invalidApproverGrants, "; "))
+	}
+	if len(invalidApproverSubjects) > 0 {
+		r.Recorder.Eventf(ac, nil, corev1.EventTypeWarning, ReasonInvalidApproverSubjects, "ValidateCatalog",
+			"%s", strings.Join(invalidApproverSubjects, "; "))
+	}
+	if len(invalidSubjectGrants) > 0 {
+		r.Recorder.Eventf(ac, nil, corev1.EventTypeWarning, ReasonInvalidSubjectGrants, "ValidateCatalog",
+			"%s", strings.Join(invalidSubjectGrants, "; "))
 	}
 }
 

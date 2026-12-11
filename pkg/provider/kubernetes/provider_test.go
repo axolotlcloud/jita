@@ -27,7 +27,7 @@ func rawJSON(s string) *apiextensionsv1.JSON {
 }
 
 func TestValidate(t *testing.T) {
-	p := New("jita", "jita-system")
+	p := New()
 	ctx := context.Background()
 
 	tests := []struct {
@@ -111,29 +111,7 @@ func TestValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "always refuses jita namespace even when the catalog omits a forbidden list",
-			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "jita"}},
-			grant: v1alpha1.CatalogGrant{
-				Name:     "pod-exec",
-				Provider: ProviderName,
-				Target:   v1alpha1.TargetRequired,
-				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
-			},
-			wantErr: true,
-		},
-		{
-			name: "always refuses jita-system namespace",
-			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "jita-system"}},
-			grant: v1alpha1.CatalogGrant{
-				Name:     "pod-exec",
-				Provider: ProviderName,
-				Target:   v1alpha1.TargetRequired,
-				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
-			},
-			wantErr: true,
-		},
-		{
-			name: "always refuses kube-system namespace",
+			name: "has no built-in namespace floor for kube-system or jita when catalog omits selector",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "kube-system"}},
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
@@ -141,42 +119,6 @@ func TestValidate(t *testing.T) {
 				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
-			wantErr: true,
-		},
-		{
-			name: "allows the jita namespace when it isn't configured as forbidden",
-			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "jita"}},
-			grant: v1alpha1.CatalogGrant{
-				Name:     "pod-exec",
-				Provider: ProviderName,
-				Target:   v1alpha1.TargetRequired,
-				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
-			},
-			provider: New("other-requests", "other-system"),
-		},
-		{
-			name: "refuses a configured forbidden namespace",
-			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "other-system"}},
-			grant: v1alpha1.CatalogGrant{
-				Name:     "pod-exec",
-				Provider: ProviderName,
-				Target:   v1alpha1.TargetRequired,
-				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
-			},
-			provider: New("other-requests", "other-system"),
-			wantErr:  true,
-		},
-		{
-			name: "always refuses kube-system even with no configured namespaces",
-			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "kube-system"}},
-			grant: v1alpha1.CatalogGrant{
-				Name:     "pod-exec",
-				Provider: ProviderName,
-				Target:   v1alpha1.TargetRequired,
-				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
-			},
-			provider: New(),
-			wantErr:  true,
 		},
 		{
 			name: "rejects target for a cluster-scoped grant",
@@ -300,9 +242,8 @@ func TestNamespaceSelector(t *testing.T) {
 	).Build()
 
 	p := &Provider{
-		Client:              c,
-		APIReader:           c,
-		ForbiddenNamespaces: []string{"jita", "jita-system"},
+		Client:    c,
+		APIReader: c,
 	}
 	ctx := context.Background()
 

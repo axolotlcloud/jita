@@ -155,7 +155,7 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	}
 	rv.Duration = notify.FormatDuration(d)
 	rv.DurationSeconds = int64(d / time.Second)
-	rv.NoTarget = noTarget(ar, grant)
+	rv.NoTarget = noTarget(ar, grant, ap, ac)
 
 	switch ar.Status.Phase {
 	case "":
@@ -220,11 +220,11 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	}
 	canAct := false
 	if v != nil {
-		if m, failure, ok := catalog.MatchSourceApprover(ac, v.sess.Source, v.sess.claimData(ac), ar.Spec.Grant, s.now().UTC().Truncate(time.Second)); ok {
+		if m, failure, ok := catalog.MatchSourceApprover(ac, v.sess.Source, v.sess.claimData(ac), ar.Spec.Grant, ar.Spec.Subject.Entry, s.now().UTC().Truncate(time.Second)); ok {
 			canAct = true
 			rv.MatchedClaims = notify.Clean(catalog.FormatClaims(m.Claims), 300)
 		} else if ar.Status.Phase == v1alpha1.PhasePending || ar.Status.Phase == v1alpha1.PhaseApproved || ar.Status.Phase == v1alpha1.PhaseGranted {
-			_, rv.BlockedReason, rv.BlockedActionURL, rv.BlockedActionLabel = s.explainApproverFailure(ac, v.sess.Source, ar.Spec.Grant, failure, "/requests/"+url.PathEscape(ar.Name))
+			_, rv.BlockedReason, rv.BlockedActionURL, rv.BlockedActionLabel = s.explainApproverFailure(ac, v.sess.Source, ar.Spec.Grant, ar.Spec.Subject.Entry, failure, "/requests/"+url.PathEscape(ar.Name))
 		}
 	}
 	rv.CanDeny = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canAct
@@ -245,8 +245,11 @@ func formatGrantUnavailableReason(provider, reason, message string) string {
 }
 
 // noTarget reports whether a request has no target (reaches the whole cluster).
-func noTarget(ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) bool {
-	return grant.Target == v1alpha1.TargetNone || ar.Spec.Target == ""
+func noTarget(ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant, ap *v1alpha1.AccessProvider, ac *v1alpha1.AccessCatalog) bool {
+	if mode, ok := catalog.EffectiveTargetMode(grant, ap, ac); ok && mode == v1alpha1.TargetNone {
+		return true
+	}
+	return ar.Spec.Target == ""
 }
 
 func (s *Server) page(r *http.Request, v *viewer, title string) *pageData {
@@ -315,8 +318,8 @@ func (s *Server) sourceDisplayName(name string) string {
 	return name
 }
 
-func (s *Server) otherWebSourceForGrant(ac *v1alpha1.AccessCatalog, curSource, grant string) *SourceConfig {
-	sources := catalog.ApproverSourcesForGrant(ac, grant)
+func (s *Server) otherWebSourceForRequest(ac *v1alpha1.AccessCatalog, curSource, grant, subject string) *SourceConfig {
+	sources := catalog.ApproverSourcesForRequest(ac, grant, subject)
 	for i := range s.cfg.Sources {
 		src := &s.cfg.Sources[i]
 		if src.Name == curSource {
@@ -329,10 +332,10 @@ func (s *Server) otherWebSourceForGrant(ac *v1alpha1.AccessCatalog, curSource, g
 	return nil
 }
 
-// explainApproverFailure formats why the current session can't act on grant
+// explainApproverFailure formats why the current session can't act on a request
 // and, when a fresh sign-in or another identity source could satisfy a
 // covering entry, returns the login URL and button label.
-func (s *Server) explainApproverFailure(ac *v1alpha1.AccessCatalog, source, grant string, failure *catalog.EntryFailure, next string) (title, msg, actionURL, actionLabel string) {
+func (s *Server) explainApproverFailure(ac *v1alpha1.AccessCatalog, source, grant, subject string, failure *catalog.EntryFailure, next string) (title, msg, actionURL, actionLabel string) {
 	safe := safeNext(next)
 	if failure != nil && failure.CanFixWithFreshSignIn() {
 		onlyStale := true
@@ -396,37 +399,37 @@ func (s *Server) explainApproverFailure(ac *v1alpha1.AccessCatalog, source, gran
 		}
 	}
 
-	if other := s.otherWebSourceForGrant(ac, source, grant); other != nil {
+	if other := s.otherWebSourceForRequest(ac, source, grant, subject); other != nil {
 		label := "Sign in with " + other.DisplayName
 		loginURL := "/login?source=" + url.QueryEscape(other.Name) + "&next=" + url.QueryEscape(safe)
 		if failure != nil {
 			if what := formatFailureReasons(failure.Failures); what != "" {
 				return label,
-					fmt.Sprintf("Your %s sign-in doesn't satisfy an approver entry for this grant (%s). Sign in with %s instead.", s.sourceDisplayName(source), what, other.DisplayName),
+					fmt.Sprintf("Your %s sign-in doesn't satisfy an approver entry for this request (%s). Sign in with %s instead.", s.sourceDisplayName(source), what, other.DisplayName),
 					loginURL, label
 			}
 			return label,
-				fmt.Sprintf("Your %s sign-in doesn't satisfy an approver entry for this grant. Sign in with %s instead.", s.sourceDisplayName(source), other.DisplayName),
+				fmt.Sprintf("Your %s sign-in doesn't satisfy an approver entry for this request. Sign in with %s instead.", s.sourceDisplayName(source), other.DisplayName),
 				loginURL, label
 		}
 		return label,
-			fmt.Sprintf("Approving this grant requires signing in with %s.", other.DisplayName),
+			fmt.Sprintf("Approving this request requires signing in with %s.", other.DisplayName),
 			loginURL, label
 	}
 
 	if failure != nil {
 		if what := formatFailureReasons(failure.Failures); what != "" {
 			return "Not allowed",
-				fmt.Sprintf("Your sign-in doesn't satisfy an approver entry for this grant: %s.", what),
+				fmt.Sprintf("Your sign-in doesn't satisfy an approver entry for this request: %s.", what),
 				"", ""
 		}
-		return "Not allowed", "You aren't listed as an approver for this grant.", "", ""
+		return "Not allowed", "You aren't listed as an approver for this request.", "", ""
 	}
 
-	if grant != "" && slices.Contains(catalog.ApproverSourcesForGrant(ac, grant), catalog.KubernetesSource) {
-		return "Not allowed", "This grant can only be approved from kubectl (source kubernetes).", "", ""
+	if grant != "" && slices.Contains(catalog.ApproverSourcesForRequest(ac, grant, subject), catalog.KubernetesSource) {
+		return "Not allowed", "This request can only be approved from kubectl (source kubernetes).", "", ""
 	}
-	return "Not allowed", "You aren't listed as an approver for this grant.", "", ""
+	return "Not allowed", "You aren't listed as an approver for this request.", "", ""
 }
 
 func formatFailureReasons(failures []catalog.ConditionFailure) string {

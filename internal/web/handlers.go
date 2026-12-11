@@ -20,13 +20,41 @@ import (
 
 const maxDecisionReasonRunes = 280
 
-// listPage loads requests and AccessProviders and fills the shared page data.
+// canViewRequest reports whether v has an approver entry covering ar (either
+// satisfied now or satisfiable with a fresh sign-in for step-up/stale claims).
+func (s *Server) canViewRequest(v *viewer, ar *v1alpha1.AccessRequest, now time.Time) bool {
+	if v == nil || v.catalog == nil {
+		return false
+	}
+	_, failure, ok := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant, ar.Spec.Subject.Entry, now)
+	return ok || (failure != nil && failure.CanFixWithFreshSignIn())
+}
+
+// canViewGrant reports whether v has an approver entry covering grant (for any
+// subject), either satisfied now or satisfiable with a fresh sign-in.
+func (s *Server) canViewGrant(v *viewer, grant string, now time.Time) bool {
+	if v == nil || v.catalog == nil {
+		return false
+	}
+	_, failure, ok := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), grant, "", now)
+	return ok || (failure != nil && failure.CanFixWithFreshSignIn())
+}
+
+// listPage loads requests covered by v's approver entries and AccessProviders,
+// and fills the shared page data.
 func (s *Server) listPage(w http.ResponseWriter, r *http.Request, v *viewer, title, nav string) (*pageData, []v1alpha1.AccessRequest, map[string]*v1alpha1.AccessProvider, bool) {
-	items, err := s.listRequests(r.Context())
+	allItems, err := s.listRequests(r.Context())
 	if err != nil {
 		s.log.Error("list AccessRequests", "error", err.Error())
 		s.renderError(w, r, http.StatusServiceUnavailable, "Requests unavailable", "jita can't read access requests right now. Try again shortly.")
 		return nil, nil, nil, false
+	}
+	now := s.now().UTC().Truncate(time.Second)
+	items := make([]v1alpha1.AccessRequest, 0, len(allItems))
+	for i := range allItems {
+		if s.canViewRequest(v, &allItems[i], now) {
+			items = append(items, allItems[i])
+		}
 	}
 	providers := s.accessProviders(r.Context())
 	d := s.page(r, v, title)
@@ -100,9 +128,12 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, v *viewer
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
 		f.Limit = min(n, 1000)
 	}
+	now := s.now().UTC().Truncate(time.Second)
 	grants := map[string]bool{}
 	for _, g := range v.catalog.Spec.Grants {
-		grants[g.Name] = true
+		if s.canViewGrant(v, g.Name, now) {
+			grants[g.Name] = true
+		}
 	}
 	needle := strings.ToLower(f.Query)
 	var matched []requestView
@@ -222,14 +253,14 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		return
 	}
 	nowTime := s.now().UTC().Truncate(time.Second)
-	match, failure, canAct := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant, nowTime)
+	match, failure, canAct := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant, ar.Spec.Subject.Entry, nowTime)
 	if !canAct {
 		if failure != nil && failure.CanFixWithFreshSignIn() {
 			s.metrics.decisions.WithLabelValues(action, "step_up").Inc()
 		} else {
 			s.metrics.decisions.WithLabelValues(action, "forbidden").Inc()
 		}
-		title, msg, actionURL, actionLabel := s.explainApproverFailure(v.catalog, v.sess.Source, ar.Spec.Grant, failure, "/requests/"+url.PathEscape(ar.Name))
+		title, msg, actionURL, actionLabel := s.explainApproverFailure(v.catalog, v.sess.Source, ar.Spec.Grant, ar.Spec.Subject.Entry, failure, "/requests/"+url.PathEscape(ar.Name))
 		s.renderErrorWithAction(w, r, http.StatusForbidden, title, msg, actionURL, actionLabel)
 		return
 	}
