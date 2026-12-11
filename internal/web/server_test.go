@@ -97,9 +97,9 @@ func testCatalog() *v1alpha1.AccessCatalog {
 				{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Group: "approvers"}},
 			},
 			Grants: []v1alpha1.CatalogGrant{
-				{Name: "pod-exec", Provider: "kubernetes", Scope: v1alpha1.GrantScopeNamespace, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
-				{Name: "cluster-admin", Provider: "kubernetes", Scope: v1alpha1.GrantScopeCluster, DefaultDuration: metav1.Duration{Duration: 15 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
-				{Name: "namespace-admin", Provider: "kubernetes", Scope: v1alpha1.GrantScopeNamespace, RequireRecentAuth: true, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
+				{Name: "pod-exec", Provider: "kubernetes", Target: v1alpha1.TargetRequired, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
+				{Name: "cluster-admin", Provider: "kubernetes", Target: v1alpha1.TargetNone, DefaultDuration: metav1.Duration{Duration: 15 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
+				{Name: "namespace-admin", Provider: "kubernetes", Target: v1alpha1.TargetRequired, RequireRecentAuth: true, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
 			},
 		},
 	}

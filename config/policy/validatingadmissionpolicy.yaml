@@ -156,8 +156,8 @@ spec:
       expression: "params.spec.grants.filter(g, g.name == object.spec.grant)"
     - name: reqTarget
       expression: "has(object.spec.target) ? object.spec.target : ''"
-    - name: grantScope
-      expression: "variables.matchingGrants.size() == 1 ? variables.matchingGrants[0].scope : ''"
+    - name: grantTarget
+      expression: "variables.matchingGrants.size() == 1 ? variables.matchingGrants[0].target : ''"
   validations:
     - expression: "!variables.isCreate || variables.isRequester"
       message: "spec.requester must be the ServiceAccount creating the request"
@@ -174,26 +174,9 @@ spec:
     - expression: >-
         !variables.checkCatalog ||
         variables.matchingGrants.size() != 1 ||
-        (variables.grantScope == 'Namespace' ? variables.reqTarget != '' :
-         variables.grantScope == 'Cluster' && variables.reqTarget == '')
-      message: "spec.target is required for grants with scope Namespace and not allowed for grants with scope Cluster"
-    - expression: >-
-        !variables.checkCatalog ||
-        variables.matchingGrants.size() != 1 ||
-        variables.reqTarget == '' ||
-        !has(variables.matchingGrants[0].target) ||
-        !has(variables.matchingGrants[0].target.forbidden) ||
-        !(variables.reqTarget in variables.matchingGrants[0].target.forbidden)
-      message: "spec.target is forbidden by the default AccessCatalog"
-    - expression: >-
-        !variables.checkCatalog ||
-        variables.matchingGrants.size() != 1 ||
-        variables.reqTarget == '' ||
-        !has(variables.matchingGrants[0].target) ||
-        !has(variables.matchingGrants[0].target.allowed) ||
-        variables.matchingGrants[0].target.allowed.size() == 0 ||
-        (variables.reqTarget in variables.matchingGrants[0].target.allowed)
-      message: "spec.target is not in the grant's allowed list"
+        (variables.grantTarget == 'Required' ? variables.reqTarget != '' :
+         variables.grantTarget == 'None' && variables.reqTarget == '')
+      message: "spec.target is required for grants with target Required and not allowed for grants with target None"
     - expression: "!(variables.isStatus && (variables.isSubject || variables.isRequester))"
       message: "subjects and requesters cannot write AccessRequest status"
     - expression: "!(variables.isSpecUpdate && variables.isSubject) || variables.isRequester"

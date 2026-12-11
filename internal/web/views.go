@@ -180,7 +180,7 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 // approve. A request without a target counts as cluster-wide even if its
 // grant left the catalog.
 func impact(ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) (clusterWide, high bool) {
-	clusterWide = grant.Scope == v1alpha1.GrantScopeCluster || ar.Spec.Target == ""
+	clusterWide = grant.Target == v1alpha1.TargetNone || ar.Spec.Target == ""
 	return clusterWide, clusterWide || grant.RequireRecentAuth
 }
 

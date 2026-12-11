@@ -182,10 +182,14 @@ func TestCatalogChanges(t *testing.T) {
 		wantRevoked(t, granted)
 	})
 
-	t.Run("forbidding the target revokes active grants for it", func(t *testing.T) {
+	t.Run("narrowing namespaceSelector revokes active grants for excluded namespaces", func(t *testing.T) {
 		granted := e.grant(t, "pod-exec", "app", 30*time.Minute)
 		other := e.grant(t, "pod-exec", "other", 30*time.Minute)
-		editGrant(t, "pod-exec", func(g *v1alpha1.CatalogGrant) { g.Target.Forbidden = append(g.Target.Forbidden, "app") })
+		editGrant(t, "pod-exec", func(g *v1alpha1.CatalogGrant) {
+			g.Config = &apiextensionsv1.JSON{
+				Raw: []byte(`{"clusterRole":"jita-pod-exec","namespaceSelector":{"matchExpressions":[{"key":"kubernetes.io/metadata.name","operator":"NotIn","values":["app"]}]}}`),
+			}
+		})
 		wantRevoked(t, granted)
 		if cur := e.wait(t, client.ObjectKeyFromObject(&other), v1alpha1.PhaseGranted, ""); cur.Status.GrantRef == "" {
 			t.Fatal("the grant for namespace other should stay Granted")
@@ -234,12 +238,9 @@ func TestNamespaceSelectorLifecycle(t *testing.T) {
 		Provider:        k8sprovider.ProviderName,
 		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
 		MaxDuration:     metav1.Duration{Duration: time.Hour},
-		Scope:           v1alpha1.GrantScopeNamespace,
-		Target: &v1alpha1.TargetPolicy{
-			Forbidden: []string{"jita", "jita-system", "kube-system"},
-		},
+		Target:          v1alpha1.TargetRequired,
 		Config: &apiextensionsv1.JSON{
-			Raw: []byte(`{"clusterRole":"admin","namespaceSelector":{"matchExpressions":[{"key":"jita.axolotl.cloud/protected","operator":"DoesNotExist"}]}}`),
+			Raw: []byte(`{"clusterRole":"admin","namespaceSelector":{"matchExpressions":[{"key":"jita.axolotl.cloud/protected","operator":"DoesNotExist"},{"key":"kubernetes.io/metadata.name","operator":"NotIn","values":["kube-public","kube-node-lease","cilium-secrets"]}]}}`),
 		},
 	}
 	labeledGrant := v1alpha1.CatalogGrant{
@@ -247,10 +248,7 @@ func TestNamespaceSelectorLifecycle(t *testing.T) {
 		Provider:        k8sprovider.ProviderName,
 		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
 		MaxDuration:     metav1.Duration{Duration: time.Hour},
-		Scope:           v1alpha1.GrantScopeNamespace,
-		Target: &v1alpha1.TargetPolicy{
-			Allowed: []string{"dev-a", "dev-b"},
-		},
+		Target:          v1alpha1.TargetRequired,
 		Config: &apiextensionsv1.JSON{
 			Raw: []byte(`{"clusterRole":"admin","namespaceSelector":{"matchLabels":{"env":"dev"}}}`),
 		},
@@ -260,6 +258,7 @@ func TestNamespaceSelectorLifecycle(t *testing.T) {
 
 	for _, ns := range []*corev1.Namespace{
 		{ObjectMeta: metav1.ObjectMeta{Name: "protected-ns", Labels: map[string]string{"jita.axolotl.cloud/protected": "true"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "cilium-secrets"}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "dev-a", Labels: map[string]string{"env": "dev"}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "dev-b"}},
 	} {
@@ -309,9 +308,13 @@ func TestNamespaceSelectorLifecycle(t *testing.T) {
 			t.Fatalf("expected denial message mentioning missing namespace, got %+v", cond)
 		}
 
-		// Allowed by target.allowed, but fails namespaceSelector: denied before approval.
-		allowedButUnlabeled := create("dev-admin", "dev-b")
-		e.wait(t, allowedButUnlabeled, v1alpha1.PhaseDenied, "ProviderValidationFailed")
+		// Excluded by kubernetes.io/metadata.name NotIn: denied before approval.
+		excludedByName := create("unprotected-admin", "cilium-secrets")
+		e.wait(t, excludedByName, v1alpha1.PhaseDenied, "ProviderValidationFailed")
+
+		// Unlabeled namespace fails matchLabels selector: denied before approval.
+		unlabeled := create("dev-admin", "dev-b")
+		e.wait(t, unlabeled, v1alpha1.PhaseDenied, "ProviderValidationFailed")
 	})
 
 	t.Run("labeling a namespace as protected denies pending requests before approval", func(t *testing.T) {

@@ -31,6 +31,7 @@ func TestReconcileRefusesApprovalAfterPendingDeadline(t *testing.T) {
 			Grants: []v1alpha1.CatalogGrant{{
 				Name:            "mock-deploy",
 				Provider:        "mock-cloud",
+				Target:          v1alpha1.TargetNone,
 				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 				MaxDuration:     metav1.Duration{Duration: time.Hour},
 			}},
@@ -96,7 +97,7 @@ func TestReconcileRetriesTransientNamespaceGetError(t *testing.T) {
 				Provider:        k8sprovider.ProviderName,
 				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 				MaxDuration:     metav1.Duration{Duration: time.Hour},
-				Scope:           v1alpha1.GrantScopeNamespace,
+				Target:          v1alpha1.TargetRequired,
 				Config: &apiextensionsv1.JSON{
 					Raw: []byte(`{"clusterRole":"admin","namespaceSelector":{"matchExpressions":[{"key":"jita.axolotl.cloud/protected","operator":"DoesNotExist"}]}}`),
 				},

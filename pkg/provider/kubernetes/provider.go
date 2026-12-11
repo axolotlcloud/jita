@@ -79,8 +79,8 @@ func parseConfig(grant v1alpha1.CatalogGrant) (parsedConfig, error) {
 	}
 	out := parsedConfig{clusterRole: cfg.ClusterRole}
 	if cfg.NamespaceSelector != nil {
-		if grant.Scope != v1alpha1.GrantScopeNamespace {
-			return parsedConfig{}, fmt.Errorf("grant %q: config.namespaceSelector applies only to Namespace-scoped grants", grant.Name)
+		if grant.Target != v1alpha1.TargetRequired {
+			return parsedConfig{}, fmt.Errorf("grant %q: config.namespaceSelector applies only to grants with target Required", grant.Name)
 		}
 		sel, err := metav1.LabelSelectorAsSelector(cfg.NamespaceSelector)
 		if err != nil {
@@ -135,17 +135,17 @@ func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, gr
 	if err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
-	switch grant.Scope {
-	case v1alpha1.GrantScopeNamespace:
+	switch grant.Target {
+	case v1alpha1.TargetRequired:
 		if req.Spec.Target == "" {
 			return fmt.Errorf("%w: grant %q requires a target namespace", provider.ErrRejected, grant.Name)
 		}
-	case v1alpha1.GrantScopeCluster:
+	case v1alpha1.TargetNone:
 		if req.Spec.Target != "" {
-			return fmt.Errorf("%w: grant %q is cluster-scoped and forbids a target namespace", provider.ErrRejected, grant.Name)
+			return fmt.Errorf("%w: grant %q has target None and forbids a target namespace", provider.ErrRejected, grant.Name)
 		}
 	default:
-		return fmt.Errorf("%w: grant %q has unknown scope %q", provider.ErrRejected, grant.Name, grant.Scope)
+		return fmt.Errorf("%w: grant %q has unknown target mode %q", provider.ErrRejected, grant.Name, grant.Target)
 	}
 
 	if req.Spec.Target != "" && p.forbidden(req.Spec.Target) {
@@ -194,8 +194,11 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 	}
 
 	target := gctx.Request.Spec.Target
-	switch {
-	case gctx.Grant.Scope == v1alpha1.GrantScopeNamespace && target != "":
+	switch gctx.Grant.Target {
+	case v1alpha1.TargetRequired:
+		if target == "" {
+			return fmt.Errorf("%w: grant %q requires a target namespace", provider.ErrPermanent, gctx.Grant.Name)
+		}
 		if p.forbidden(target) {
 			return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrPermanent, target)
 		}
@@ -206,10 +209,13 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 			return err
 		}
 		return p.ensureRoleBinding(ctx, gctx, cfg.clusterRole)
-	case gctx.Grant.Scope == v1alpha1.GrantScopeCluster && target == "":
+	case v1alpha1.TargetNone:
+		if target != "" {
+			return fmt.Errorf("%w: grant %q has target None and forbids target %q", provider.ErrPermanent, gctx.Grant.Name, target)
+		}
 		return p.ensureClusterRoleBinding(ctx, gctx, cfg.clusterRole)
 	default:
-		return fmt.Errorf("%w: grant %q has scope %q, which doesn't fit target %q", provider.ErrPermanent, gctx.Grant.Name, gctx.Grant.Scope, target)
+		return fmt.Errorf("%w: grant %q has unknown target mode %q", provider.ErrPermanent, gctx.Grant.Name, gctx.Grant.Target)
 	}
 }
 
@@ -247,8 +253,16 @@ func (p *Provider) IsActive(ctx context.Context, gctx provider.GrantContext) (bo
 	var subjects []rbacv1.Subject
 	switch b := obj.(type) {
 	case *rbacv1.RoleBinding:
+		if gctx.Grant.Target != v1alpha1.TargetRequired {
+			return false, fmt.Errorf("%w: binding %s is a RoleBinding, but grant %q has target %q",
+				provider.ErrGrantChanged, gctx.GrantRef, gctx.Grant.Name, gctx.Grant.Target)
+		}
 		roleRef, subjects = b.RoleRef, b.Subjects
 	case *rbacv1.ClusterRoleBinding:
+		if gctx.Grant.Target != v1alpha1.TargetNone {
+			return false, fmt.Errorf("%w: binding %s is a ClusterRoleBinding, but grant %q has target %q",
+				provider.ErrGrantChanged, gctx.GrantRef, gctx.Grant.Name, gctx.Grant.Target)
+		}
 		roleRef, subjects = b.RoleRef, b.Subjects
 	}
 	if !matchesExistingBinding(gctx, cfg.clusterRole, obj.GetLabels(), roleRef, subjects) {

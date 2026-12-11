@@ -43,7 +43,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 		},
@@ -53,7 +53,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "cluster-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeCluster,
+				Target:   v1alpha1.TargetNone,
 				Config:   rawJSON(`{"clusterRole":"cluster-admin"}`),
 			},
 		},
@@ -73,7 +73,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec","unexpected":true}`),
 			},
 			wantErr: true,
@@ -84,7 +84,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 			},
 			wantErr: true,
 		},
@@ -94,7 +94,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":""}`),
 			},
 			wantErr: true,
@@ -105,7 +105,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"admin"}{"extra":1}`),
 			},
 			wantErr: true,
@@ -116,7 +116,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			wantErr: true,
@@ -127,7 +127,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			wantErr: true,
@@ -138,7 +138,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			wantErr: true,
@@ -149,7 +149,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			provider: New("other-requests", "other-system"),
@@ -160,7 +160,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			provider: New("other-requests", "other-system"),
@@ -172,7 +172,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			provider: New(),
@@ -184,7 +184,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "cluster-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeCluster,
+				Target:   v1alpha1.TargetNone,
 				Config:   rawJSON(`{"clusterRole":"cluster-admin"}`),
 			},
 			wantErr: true,
@@ -195,7 +195,7 @@ func TestValidate(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "pod-exec",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"jita-pod-exec"}`),
 			},
 			wantErr: true,
@@ -264,7 +264,7 @@ func TestGrantTreatsAForbiddenBindAsPermanent(t *testing.T) {
 		},
 		Grant: v1alpha1.CatalogGrant{
 			Name:   "pod-exec",
-			Scope:  v1alpha1.GrantScopeNamespace,
+			Target: v1alpha1.TargetRequired,
 			Config: rawJSON(`{"clusterRole":"unlisted"}`),
 		},
 		Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"},
@@ -321,7 +321,7 @@ func TestNamespaceSelector(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(protectedSelector),
 			},
 		},
@@ -331,7 +331,7 @@ func TestNamespaceSelector(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(envSelector),
 			},
 		},
@@ -341,7 +341,7 @@ func TestNamespaceSelector(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(protectedSelector),
 			},
 			wantErrPart: "does not match namespaceSelector",
@@ -352,7 +352,7 @@ func TestNamespaceSelector(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(envSelector),
 			},
 			wantErrPart: "does not match namespaceSelector",
@@ -363,7 +363,7 @@ func TestNamespaceSelector(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(protectedSelector),
 			},
 			wantErrPart: "does not exist",
@@ -374,7 +374,7 @@ func TestNamespaceSelector(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"admin","namespaceSelector":{}}`),
 			},
 		},
@@ -384,21 +384,21 @@ func TestNamespaceSelector(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"admin","namespaceSelector":{}}`),
 			},
 			wantErrPart: "does not exist",
 		},
 		{
-			name: "selector on a Cluster grant is rejected",
+			name: "selector on a TargetNone grant is rejected",
 			req:  &v1alpha1.AccessRequest{Spec: v1alpha1.AccessRequestSpec{Grant: "cluster-admin"}},
 			grant: v1alpha1.CatalogGrant{
 				Name:     "cluster-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeCluster,
+				Target:   v1alpha1.TargetNone,
 				Config:   rawJSON(protectedSelector),
 			},
-			wantErrPart: "applies only to Namespace-scoped grants",
+			wantErrPart: "applies only to grants with target Required",
 		},
 		{
 			name: "invalid operator in selector is rejected",
@@ -406,7 +406,7 @@ func TestNamespaceSelector(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"admin","namespaceSelector":{"matchExpressions":[{"key":"env","operator":"Bogus"}]}}`),
 			},
 			wantErrPart: "invalid config.namespaceSelector",
@@ -417,7 +417,7 @@ func TestNamespaceSelector(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"admin","namespaceSelector":{"matchExpressions":[{"key":"env","operator":"DoesNotExist","values":["prod"]}]}}`),
 			},
 			wantErrPart: "invalid config.namespaceSelector",
@@ -428,7 +428,7 @@ func TestNamespaceSelector(t *testing.T) {
 			grant: v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(`{"clusterRole":"admin","namespaceSelector":{"bogus":true}}`),
 			},
 			wantErrPart: "invalid kubernetes config",
@@ -466,7 +466,7 @@ func TestNamespaceSelector(t *testing.T) {
 			v1alpha1.CatalogGrant{
 				Name:     "ns-admin",
 				Provider: ProviderName,
-				Scope:    v1alpha1.GrantScopeNamespace,
+				Target:   v1alpha1.TargetRequired,
 				Config:   rawJSON(protectedSelector),
 			},
 		)
@@ -488,7 +488,7 @@ func TestNamespaceSelector(t *testing.T) {
 				Grant: v1alpha1.CatalogGrant{
 					Name:     "ns-admin",
 					Provider: ProviderName,
-					Scope:    v1alpha1.GrantScopeNamespace,
+					Target:   v1alpha1.TargetRequired,
 					Config:   rawJSON(protectedSelector),
 				},
 				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"},
