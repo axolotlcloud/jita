@@ -2,11 +2,15 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -18,15 +22,27 @@ import (
 	"github.com/axolotlcloud/jita/internal/catalog"
 )
 
-// ReasonReservedSourceName is the Warning event reason emitted on the
-// default AccessCatalog when an IdentitySource uses the reserved name
-// "kubernetes".
-const ReasonReservedSourceName = "ReservedSourceName"
+const (
+	// ReasonReservedSourceName is the Warning event reason emitted on the
+	// default AccessCatalog when an IdentitySource uses the reserved name
+	// "kubernetes".
+	ReasonReservedSourceName = "ReservedSourceName"
+
+	// ReasonProvidersCapExceeded is the condition and Warning event reason used
+	// when active AccessProviders exceed MaxCatalogStatusRegistrations.
+	ReasonProvidersCapExceeded = "ProvidersCapExceeded"
+
+	// ReasonSourcesCapExceeded is the condition and Warning event reason used
+	// when active IdentitySources exceed MaxCatalogStatusRegistrations.
+	ReasonSourcesCapExceeded = "SourcesCapExceeded"
+)
 
 // ProviderSyncReconciler watches AccessProviders and IdentitySources and
 // copies accepted bindings into the default AccessCatalog's status.providers
 // and status.sources so ValidatingAdmissionPolicy rules can read them from
-// params.
+// params. Providers and sources are synced independently; if either exceeds
+// MaxCatalogStatusRegistrations, that map is written empty (fail closed) with
+// a condition and Warning event so revocations on both sides always propagate.
 type ProviderSyncReconciler struct {
 	client.Client
 
@@ -57,73 +73,140 @@ func (r *ProviderSyncReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
+	want := v1alpha1.AccessCatalogStatus{
+		Providers:  ac.Status.Providers,
+		Sources:    ac.Status.Sources,
+		Conditions: slices.Clone(ac.Status.Conditions),
+	}
+
 	var providerList v1alpha1.AccessProviderList
-	if err := r.reader().List(ctx, &providerList); err != nil {
-		return ctrl.Result{}, err
-	}
-	var sourceList v1alpha1.IdentitySourceList
-	if err := r.reader().List(ctx, &sourceList); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	want := v1alpha1.AccessCatalogStatus{}
-	for i := range providerList.Items {
-		ap := &providerList.Items[i]
-		if !ap.DeletionTimestamp.IsZero() {
-			continue
-		}
-		if ap.Spec.ServiceAccount.Namespace == "" || ap.Spec.ServiceAccount.Name == "" || len(ap.Spec.Target.Modes) == 0 {
-			continue
-		}
-		modes := slices.Clone(ap.Spec.Target.Modes)
-		slices.Sort(modes)
-		modes = slices.Compact(modes)
-		if want.Providers == nil {
-			want.Providers = make(map[string]v1alpha1.AccessProviderBinding, len(providerList.Items))
-		}
-		want.Providers[ap.Name] = v1alpha1.AccessProviderBinding{
-			Username:    catalog.ServiceAccountUsername(ap.Spec.ServiceAccount),
-			TargetModes: modes,
-		}
-	}
-	for i := range sourceList.Items {
-		src := &sourceList.Items[i]
-		if !src.DeletionTimestamp.IsZero() {
-			continue
-		}
-		if src.Name == catalog.KubernetesSource {
-			if r.Recorder != nil {
-				r.Recorder.Eventf(&ac, nil, corev1.EventTypeWarning, ReasonReservedSourceName, "SyncProviders",
-					"ignoring IdentitySource %q: the built-in kubernetes identity source cannot be registered", src.Name)
+	provErr := r.reader().List(ctx, &providerList)
+	if provErr == nil {
+		var providers map[string]v1alpha1.AccessProviderBinding
+		for i := range providerList.Items {
+			ap := &providerList.Items[i]
+			if !ap.DeletionTimestamp.IsZero() {
+				continue
 			}
-			continue
+			if ap.Spec.ServiceAccount.Namespace == "" || ap.Spec.ServiceAccount.Name == "" || len(ap.Spec.Target.Modes) == 0 {
+				continue
+			}
+			modes := slices.Clone(ap.Spec.Target.Modes)
+			slices.Sort(modes)
+			modes = slices.Compact(modes)
+			if providers == nil {
+				providers = make(map[string]v1alpha1.AccessProviderBinding, len(providerList.Items))
+			}
+			providers[ap.Name] = v1alpha1.AccessProviderBinding{
+				Username:    catalog.ServiceAccountUsername(ap.Spec.ServiceAccount),
+				TargetModes: modes,
+			}
 		}
-		if src.Spec.ServiceAccount.Namespace == "" || src.Spec.ServiceAccount.Name == "" {
-			continue
+		if len(providers) > v1alpha1.MaxCatalogStatusRegistrations {
+			want.Providers = nil
+			msg := fmt.Sprintf("%d AccessProviders exceed the %d-entry status cap; cleared status.providers until count is within limit",
+				len(providers), v1alpha1.MaxCatalogStatusRegistrations)
+			meta.SetStatusCondition(&want.Conditions, metav1.Condition{
+				Type:               v1alpha1.ConditionProvidersSynced,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: ac.Generation,
+				Reason:             ReasonProvidersCapExceeded,
+				Message:            msg,
+			})
+			if r.Recorder != nil {
+				r.Recorder.Eventf(&ac, nil, corev1.EventTypeWarning, ReasonProvidersCapExceeded, "SyncProviders", "%s", msg)
+			}
+		} else {
+			want.Providers = providers
+			meta.SetStatusCondition(&want.Conditions, metav1.Condition{
+				Type:               v1alpha1.ConditionProvidersSynced,
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: ac.Generation,
+				Reason:             "Synced",
+				Message:            fmt.Sprintf("synced %d AccessProviders", len(providers)),
+			})
 		}
-		if want.Sources == nil {
-			want.Sources = make(map[string]string, len(sourceList.Items))
-		}
-		want.Sources[src.Name] = catalog.ServiceAccountUsername(src.Spec.ServiceAccount)
 	}
 
-	if catalogStatusEqual(ac.Status, want) {
-		return ctrl.Result{}, nil
+	var sourceList v1alpha1.IdentitySourceList
+	srcErr := r.reader().List(ctx, &sourceList)
+	if srcErr == nil {
+		var sources map[string]string
+		for i := range sourceList.Items {
+			src := &sourceList.Items[i]
+			if !src.DeletionTimestamp.IsZero() {
+				continue
+			}
+			if src.Name == catalog.KubernetesSource {
+				if r.Recorder != nil {
+					r.Recorder.Eventf(&ac, nil, corev1.EventTypeWarning, ReasonReservedSourceName, "SyncSources",
+						"ignoring IdentitySource %q: the built-in kubernetes identity source cannot be registered", src.Name)
+				}
+				continue
+			}
+			if src.Spec.ServiceAccount.Namespace == "" || src.Spec.ServiceAccount.Name == "" {
+				continue
+			}
+			if sources == nil {
+				sources = make(map[string]string, len(sourceList.Items))
+			}
+			sources[src.Name] = catalog.ServiceAccountUsername(src.Spec.ServiceAccount)
+		}
+		if len(sources) > v1alpha1.MaxCatalogStatusRegistrations {
+			want.Sources = nil
+			msg := fmt.Sprintf("%d IdentitySources exceed the %d-entry status cap; cleared status.sources until count is within limit",
+				len(sources), v1alpha1.MaxCatalogStatusRegistrations)
+			meta.SetStatusCondition(&want.Conditions, metav1.Condition{
+				Type:               v1alpha1.ConditionSourcesSynced,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: ac.Generation,
+				Reason:             ReasonSourcesCapExceeded,
+				Message:            msg,
+			})
+			if r.Recorder != nil {
+				r.Recorder.Eventf(&ac, nil, corev1.EventTypeWarning, ReasonSourcesCapExceeded, "SyncSources", "%s", msg)
+			}
+		} else {
+			want.Sources = sources
+			meta.SetStatusCondition(&want.Conditions, metav1.Condition{
+				Type:               v1alpha1.ConditionSourcesSynced,
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: ac.Generation,
+				Reason:             "Synced",
+				Message:            fmt.Sprintf("synced %d IdentitySources", len(sources)),
+			})
+		}
 	}
-	ac.Status = want
-	if err := r.Status().Update(ctx, &ac); err != nil {
-		return ctrl.Result{}, err
+
+	if !catalogStatusEqual(ac.Status, want) {
+		ac.Status = want
+		if err := r.Status().Update(ctx, &ac); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, errors.Join(provErr, srcErr)
 }
 
 func catalogStatusEqual(a, b v1alpha1.AccessCatalogStatus) bool {
 	if !maps.Equal(a.Sources, b.Sources) {
 		return false
 	}
-	return maps.EqualFunc(a.Providers, b.Providers, func(x, y v1alpha1.AccessProviderBinding) bool {
+	if !maps.EqualFunc(a.Providers, b.Providers, func(x, y v1alpha1.AccessProviderBinding) bool {
 		return x.Username == y.Username && slices.Equal(x.TargetModes, y.TargetModes)
-	})
+	}) {
+		return false
+	}
+	if len(a.Conditions) != len(b.Conditions) {
+		return false
+	}
+	for i := range a.Conditions {
+		ca, cb := a.Conditions[i], b.Conditions[i]
+		if ca.Type != cb.Type || ca.Status != cb.Status || ca.Reason != cb.Reason ||
+			ca.Message != cb.Message || ca.ObservedGeneration != cb.ObservedGeneration {
+			return false
+		}
+	}
+	return true
 }
 
 func enqueueDefaultCatalog(_ context.Context, _ client.Object) []reconcile.Request {

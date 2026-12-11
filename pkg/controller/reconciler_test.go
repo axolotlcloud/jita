@@ -1473,6 +1473,14 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 	if err := c.Update(ctx, &accessCatalog); err != nil {
 		t.Fatalf("update AccessCatalog: %v", err)
 	}
+	if err := c.Create(ctx, &v1alpha1.IdentitySource{
+		ObjectMeta: metav1.ObjectMeta{Name: testSource},
+		Spec: v1alpha1.IdentitySourceSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-web"},
+		},
+	}); err != nil {
+		t.Fatalf("create sso IdentitySource: %v", err)
+	}
 	setCatalogBindings(t, ctx, c,
 		map[string]v1alpha1.AccessProviderBinding{
 			k8sprovider.ProviderName: {Username: testControllerUsername, TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
@@ -2074,7 +2082,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass VAP",
 				},
-				approval: func() *v1alpha1.Approval { a := aliceApproval(time.Now()); return &a }(),
+				denyEarly: true,
+				reason:    "CatalogValidationFailed",
 			},
 			{
 				name: "Approved with no approvals recorded",

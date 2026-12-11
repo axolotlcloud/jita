@@ -309,6 +309,14 @@ spec:
                 x-kubernetes-list-map-keys:
                 - by
                 x-kubernetes-list-type: map
+              approvedAt:
+                description: |-
+                  ApprovedAt is when the controller moved the request from Pending to
+                  Approved. Only the controller sets it, and it is immutable once set.
+                  Provisioning retries rely on this controller-owned timestamp rather than
+                  writer-supplied approval times or provider retry markers.
+                format: date-time
+                type: string
               conditions:
                 description: Conditions describe the latest observations of the request.
                 items:
@@ -453,6 +461,9 @@ spec:
           rule: '!has(oldSelf.status) || !has(oldSelf.status.provider) || size(oldSelf.status.provider)
             == 0 || (has(self.status) && has(self.status.provider) && self.status.provider
             == oldSelf.status.provider)'
+        - message: status.approvedAt is immutable once set
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.approvedAt) || (has(self.status)
+            && has(self.status.approvedAt) && self.status.approvedAt == oldSelf.status.approvedAt)'
     served: true
     storage: true
     subresources:

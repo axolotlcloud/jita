@@ -8,6 +8,20 @@ import (
 // DefaultAccessCatalogName is the name of the singleton AccessCatalog jita reads.
 const DefaultAccessCatalogName = "default"
 
+const (
+	// MaxCatalogStatusRegistrations is the maximum number of AccessProvider or
+	// IdentitySource entries mirrored in AccessCatalog.status.
+	MaxCatalogStatusRegistrations = 64
+
+	// ConditionProvidersSynced reports whether AccessProvider registrations were
+	// mirrored into AccessCatalog.status.providers.
+	ConditionProvidersSynced = "ProvidersSynced"
+
+	// ConditionSourcesSynced reports whether IdentitySource registrations were
+	// mirrored into AccessCatalog.status.sources.
+	ConditionSourcesSynced = "SourcesSynced"
+)
+
 // TargetMode says whether requests for a grant name a target.
 // +kubebuilder:validation:Enum=Required;None
 type TargetMode string
@@ -218,6 +232,13 @@ type AccessCatalogStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxProperties=64
 	Sources map[string]string `json:"sources,omitempty"`
+
+	// Conditions describe sync status for the AccessCatalog, including whether
+	// AccessProvider or IdentitySource registrations exceeded the status map cap.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // AccessCatalogSpec defines who may request access and the grants they may request.

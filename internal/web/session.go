@@ -14,14 +14,16 @@ import (
 )
 
 const (
-	sessionCookie  = "__Host-jita-session"
-	loginCookie    = "__Host-jita-login"
-	loginMaxAge    = 10 * time.Minute
-	maxCookieBytes = 4096
+	sessionCookie        = "__Host-jita-session"
+	loginCookie          = "__Host-jita-login"
+	sessionFormatVersion = 2
+	loginMaxAge          = 10 * time.Minute
+	maxCookieBytes       = 4096
 )
 
 // session is the signed-in approver, stored in a sealed cookie.
 type session struct {
+	Version           int                          `json:"v"`
 	Source            string                       `json:"src"`
 	Issuer            string                       `json:"iss"`
 	ConfigFingerprint string                       `json:"cfg"`
@@ -54,8 +56,8 @@ func (s *session) claimData(ac *v1alpha1.AccessCatalog) map[string]catalog.Claim
 		}
 		if claimName == "auth_time" && s.AuthTime > 0 {
 			out[claimName] = catalog.ClaimData{
-				Timestamp: time.Unix(s.AuthTime, 0).UTC().Format(time.RFC3339),
-				Unknown:   catalog.ClaimUnknownStale,
+				Timestamps: []string{time.Unix(s.AuthTime, 0).UTC().Format(time.RFC3339)},
+				Unknown:    catalog.ClaimUnknownStale,
 			}
 			continue
 		}
@@ -151,6 +153,9 @@ func readCookie(r *http.Request, sl *sealer, name string, v any) bool {
 func (s *Server) currentSession(r *http.Request) *session {
 	var sess session
 	if !readCookie(r, s.sessions, sessionCookie, &sess) {
+		return nil
+	}
+	if sess.Version != sessionFormatVersion {
 		return nil
 	}
 	srcCfg, ok := s.cfg.Source(sess.Source)

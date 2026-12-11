@@ -104,6 +104,13 @@ type AccessRequestStatus struct {
 	// +optional
 	Decision *Decision `json:"decision,omitempty"`
 
+	// ApprovedAt is when the controller moved the request from Pending to
+	// Approved. Only the controller sets it, and it is immutable once set.
+	// Provisioning retries rely on this controller-owned timestamp rather than
+	// writer-supplied approval times or provider retry markers.
+	// +optional
+	ApprovedAt *metav1.Time `json:"approvedAt,omitempty"`
+
 	// Provider is the provider that provisions the grant. Only the controller
 	// sets it, together with GrantRef, and it routes revocation and expiry by
 	// it rather than by the current AccessCatalog.
@@ -254,6 +261,7 @@ type Decision struct {
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63",message="the name must be at most 63 characters, so it fits in a label"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || !(oldSelf.status.phase in ['Denied', 'Released', 'Revoked', 'Expired']) || (has(self.status) && has(self.status.phase) && self.status.phase == oldSelf.status.phase)",message="a request in a terminal phase can't change phase"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.provider) || size(oldSelf.status.provider) == 0 || (has(self.status) && has(self.status.provider) && self.status.provider == oldSelf.status.provider)",message="status.provider is immutable once set"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.approvedAt) || (has(self.status) && has(self.status.approvedAt) && self.status.approvedAt == oldSelf.status.approvedAt)",message="status.approvedAt is immutable once set"
 type AccessRequest struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

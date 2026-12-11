@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/catalog"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
 
@@ -332,13 +333,13 @@ func TestStatusIntegrity(t *testing.T) {
 		}), "before the pending deadline")
 	})
 
-	t.Run("only jita-controller may update AccessCatalog status.providers and status.sources", func(t *testing.T) {
+	t.Run("only jita-controller may update AccessCatalog status.providers, status.sources, and status.conditions", func(t *testing.T) {
 		var ac v1alpha1.AccessCatalog
 		if err := e.alice.Get(e.ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
 			t.Fatalf("get AccessCatalog: %v", err)
 		}
 		ac.Status.Sources["evil"] = "system:serviceaccount:default:evil"
-		wantRejected(t, e.alice.Status().Update(e.ctx, &ac), "only jita-controller may update AccessCatalog status.providers and status.sources")
+		wantRejected(t, e.alice.Status().Update(e.ctx, &ac), "only jita-controller may update AccessCatalog status.providers, status.sources, and status.conditions")
 	})
 
 	t.Run("provider controller authority is scoped to its own requests and status.provider is immutable", func(t *testing.T) {
@@ -469,6 +470,201 @@ func TestStatusIntegrity(t *testing.T) {
 		ar := e.waitPhase(t, key, v1alpha1.PhasePending)
 		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"requesterUID":"00000000-0000-0000-0000-000000000000","released":true}}`))
 		wantRejected(t, e.requester.Patch(e.ctx, ar.DeepCopy(), patch), "immutable")
+	})
+
+	t.Run("status.approvedAt is controller-only and immutable once set", func(t *testing.T) {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, key, v1alpha1.PhasePending)
+
+		ts := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+		// Approver cannot set status.approvedAt.
+		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.ApprovedAt = &ts
+		}), "only a registered AccessProvider controller for this request can set status.approvedAt")
+
+		// Approve and wait for controller to grant (which sets status.approvedAt
+		// during Pending -> Approved).
+		if err := e.writeStatus(t, e.alice, key, approveAs("kubernetes:alice")); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		granted := e.waitPhase(t, key, v1alpha1.PhaseGranted)
+		if granted.Status.ApprovedAt == nil {
+			t.Fatal("expected controller to set status.approvedAt on Pending -> Approved")
+		}
+
+		// Even the controller cannot mutate or clear status.approvedAt once set.
+		later := metav1.NewTime(granted.Status.ApprovedAt.Add(time.Minute))
+		wantRejected(t, e.writeStatus(t, e.controller, key, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.ApprovedAt = &later
+		}), "immutable")
+		wantRejected(t, e.writeStatus(t, e.controller, key, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.ApprovedAt = nil
+		}), "immutable")
+	})
+
+	t.Run("AccessCatalog status.conditions is protected by jita-accesscatalog-status", func(t *testing.T) {
+		var ac v1alpha1.AccessCatalog
+		if err := e.admin.Get(e.ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+		tampered := ac.DeepCopy()
+		meta.SetStatusCondition(&tampered.Status.Conditions, metav1.Condition{
+			Type:               v1alpha1.ConditionProvidersSynced,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: ac.Generation,
+			Reason:             "Spoofed",
+			Message:            "tampered by non-controller",
+		})
+		wantRejected(t, e.alice.Status().Update(e.ctx, tampered), "only jita-controller")
+	})
+
+	t.Run("ownerless request whose grant was removed can be ended only by jita-controller", func(t *testing.T) {
+		otherCtrl := impersonatedClient(t, e.cfg, e.scheme, "system:serviceaccount:jita-system:other-controller", "system:masters")
+
+		// Add a disposable grant to the catalog so we can create requests and then remove it.
+		const tempGrant = "temp-cleanup-grant"
+		addGrant := func() {
+			err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var ac v1alpha1.AccessCatalog
+				if err := e.admin.Get(e.ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+					return err
+				}
+				ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+					Name:            tempGrant,
+					Provider:        k8sprovider.ProviderName,
+					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+					MaxDuration:     metav1.Duration{Duration: time.Hour},
+					Target:          v1alpha1.TargetRequired,
+					Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"jita-pod-exec"}`)},
+				})
+				return e.admin.Update(e.ctx, &ac)
+			})
+			if err != nil {
+				t.Fatalf("add temp grant: %v", err)
+			}
+			waitUntil(t, 10*time.Second, "temp grant accepted", func() bool {
+				var ac v1alpha1.AccessCatalog
+				var ap v1alpha1.AccessProvider
+				if e.admin.Get(e.ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac) != nil ||
+					e.admin.Get(e.ctx, types.NamespacedName{Name: k8sprovider.ProviderName}, &ap) != nil {
+					return false
+				}
+				if g, ok := catalog.FindGrant(&ac, tempGrant); ok {
+					accepted, _, _ := catalog.GrantAccepted(&ap, g, &ac)
+					return accepted
+				}
+				return false
+			})
+		}
+		removeGrant := func() {
+			err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var ac v1alpha1.AccessCatalog
+				if err := e.admin.Get(e.ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+					return err
+				}
+				filtered := ac.Spec.Grants[:0]
+				for _, g := range ac.Spec.Grants {
+					if g.Name != tempGrant {
+						filtered = append(filtered, g)
+					}
+				}
+				ac.Spec.Grants = filtered
+				return e.admin.Update(e.ctx, &ac)
+			})
+			if err != nil {
+				t.Fatalf("remove temp grant: %v", err)
+			}
+		}
+
+		addGrant()
+		// Create four Pending requests (all ownerless: status.provider == "").
+		keyRelease := e.create(t, v1alpha1.AccessRequestSpec{Grant: tempGrant, Target: "app"})
+		keyExpire := e.create(t, v1alpha1.AccessRequestSpec{Grant: tempGrant, Target: "app"})
+		keyDeny := e.create(t, v1alpha1.AccessRequestSpec{Grant: tempGrant, Target: "app"})
+		keyGuard := e.create(t, v1alpha1.AccessRequestSpec{Grant: tempGrant, Target: "app"})
+		for _, k := range []types.NamespacedName{keyRelease, keyExpire, keyDeny, keyGuard} {
+			ar := e.waitPhase(t, k, v1alpha1.PhasePending)
+			if ar.Status.Provider != "" {
+				t.Fatalf("expected ownerless Pending request, got status.provider=%q", ar.Status.Provider)
+			}
+		}
+
+		// Remove the grant from the AccessCatalog so all four requests are ownerless
+		// and their grant no longer exists in the catalog.
+		removeGrant()
+
+		// Wait until the VAP observes the removed grant (other-provider and
+		// jita-controller cannot move keyGuard to Approved).
+		waitUntil(t, 10*time.Second, "VAP observes removed grant", func() bool {
+			err := e.writeStatus(t, e.controller, keyGuard, func(ar *v1alpha1.AccessRequest) {
+				ar.Status.Phase = v1alpha1.PhaseApproved
+			})
+			return err != nil
+		})
+
+		// Another registered provider cannot end the ownerless request.
+		wantRejected(t, e.writeStatus(t, otherCtrl, keyGuard, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseDenied
+		}), "only approvers in the default AccessCatalog may deny or revoke")
+		wantRejected(t, e.writeStatus(t, otherCtrl, keyGuard, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseExpired
+		}), "approvers may only")
+
+		// jita-controller cannot abuse the narrow escape hatch to approve, grant,
+		// or set status.provider / status.grantRef / status.approvedAt.
+		wantRejected(t, e.writeStatus(t, e.controller, keyGuard, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseApproved
+		}), "approvers may only")
+		wantRejected(t, e.writeStatus(t, e.controller, keyGuard, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseDenied
+			ar.Status.Provider = k8sprovider.ProviderName
+		}), "only approvers in the default AccessCatalog may deny or revoke")
+		ts := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+		wantRejected(t, e.writeStatus(t, e.controller, keyGuard, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseDenied
+			ar.Status.ApprovedAt = &ts
+		}), "only approvers in the default AccessCatalog may deny or revoke")
+
+		// jita-controller CAN end ownerless requests as Expired or Denied with its condition.
+		if err := e.writeStatus(t, e.controller, keyExpire, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseExpired
+			meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{
+				Type:               v1alpha1.ConditionGranted,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: ar.Generation,
+				Reason:             "ApprovalTimedOut",
+				Message:            "request expired without approval",
+			})
+		}); err != nil {
+			t.Fatalf("jita-controller ending ownerless request as Expired failed: %v", err)
+		}
+		if err := e.writeStatus(t, e.controller, keyDeny, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseDenied
+			meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{
+				Type:               v1alpha1.ConditionGranted,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: ar.Generation,
+				Reason:             "GrantRemoved",
+				Message:            "grant no longer exists in AccessCatalog",
+			})
+		}); err != nil {
+			t.Fatalf("jita-controller ending ownerless request as Denied failed: %v", err)
+		}
+
+		// Live end-to-end path: requester releases keyRelease while its grant is
+		// missing, and the running jita-controller transitions it to Released!
+		var relAR v1alpha1.AccessRequest
+		if err := e.admin.Get(e.ctx, keyRelease, &relAR); err != nil {
+			t.Fatalf("get keyRelease: %v", err)
+		}
+		relAR.Spec.Released = true
+		if err := e.requester.Update(e.ctx, &relAR); err != nil {
+			t.Fatalf("requester release ownerless request: %v", err)
+		}
+		released := e.waitPhase(t, keyRelease, v1alpha1.PhaseReleased)
+		if cond := meta.FindStatusCondition(released.Status.Conditions, v1alpha1.ConditionGranted); cond == nil || cond.Reason != "Released" {
+			t.Fatalf("released ownerless request condition = %+v, want Reason=Released", cond)
+		}
 	})
 }
 

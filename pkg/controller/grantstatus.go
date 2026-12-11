@@ -65,6 +65,7 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	var wantStatus v1alpha1.AccessProviderStatus
 	if err == nil {
+		wantStatus.ObservedCatalogUID = string(ac.UID)
 		wantStatus.ObservedCatalogGeneration = ac.Generation
 		validator, hasValidator := r.Provider.(provider.GrantConfigValidator)
 		for _, g := range ac.Spec.Grants {
@@ -93,8 +94,9 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			conds := prevByName[g.Name]
 			meta.SetStatusCondition(&conds, cond)
 			wantStatus.Grants = append(wantStatus.Grants, v1alpha1.GrantValidationStatus{
-				Name:       g.Name,
-				Conditions: conds,
+				Name:               g.Name,
+				ObservedCatalogUID: string(ac.UID),
+				Conditions:         conds,
 			})
 		}
 	}
@@ -110,11 +112,15 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 }
 
 func accessProviderStatusEqual(a, b v1alpha1.AccessProviderStatus) bool {
-	if a.ObservedCatalogGeneration != b.ObservedCatalogGeneration || len(a.Grants) != len(b.Grants) {
+	if a.ObservedCatalogUID != b.ObservedCatalogUID ||
+		a.ObservedCatalogGeneration != b.ObservedCatalogGeneration ||
+		len(a.Grants) != len(b.Grants) {
 		return false
 	}
 	for i := range a.Grants {
-		if a.Grants[i].Name != b.Grants[i].Name || len(a.Grants[i].Conditions) != len(b.Grants[i].Conditions) {
+		if a.Grants[i].Name != b.Grants[i].Name ||
+			a.Grants[i].ObservedCatalogUID != b.Grants[i].ObservedCatalogUID ||
+			len(a.Grants[i].Conditions) != len(b.Grants[i].Conditions) {
 			return false
 		}
 		for j := range a.Grants[i].Conditions {

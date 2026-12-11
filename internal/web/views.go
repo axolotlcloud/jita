@@ -144,11 +144,7 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 		rv.GrantUnavailable = true
 		rv.GrantUnavailableReason = "This grant is no longer in the AccessCatalog."
 	} else {
-		var catalogGen int64
-		if ac != nil {
-			catalogGen = ac.Generation
-		}
-		if accepted, acceptReason, acceptMsg := catalog.GrantAccepted(ap, grant, catalogGen); !accepted {
+		if accepted, acceptReason, acceptMsg := catalog.GrantAccepted(ap, grant, ac); !accepted {
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = formatGrantUnavailableReason(grant.Provider, acceptReason, acceptMsg)
 		}

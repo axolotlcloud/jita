@@ -228,6 +228,7 @@ func (e *testEnv) session(sub string, authAge time.Duration) *session {
 		fp = s.OIDC.fingerprint()
 	}
 	return &session{
+		Version:           sessionFormatVersion,
 		Source:            testSource,
 		ConfigFingerprint: fp,
 		Issuer:            testIssuer,
@@ -1062,6 +1063,7 @@ func TestMaxAgeOnlyClaimEvidenceDoesNotSatisfyNewNotValues(t *testing.T) {
 	}}
 	ar := testRequest("pod-exec-recency", "pod-exec", "app", v1alpha1.PhasePending, "check recency separation")
 	e := newTestEnv(t, ac, testAccessProvider(), ar)
+	staleTS := testNow.Add(-20 * time.Minute).Format(time.RFC3339)
 	recentTS := testNow.Add(-time.Minute).Format(time.RFC3339)
 	e.auth.claims = idClaims{
 		Issuer:   testIssuer,
@@ -1069,7 +1071,7 @@ func TestMaxAgeOnlyClaimEvidenceDoesNotSatisfyNewNotValues(t *testing.T) {
 		AuthTime: testNow.Add(-time.Minute).Unix(),
 		Claims: map[string]catalog.ClaimData{
 			"sub":      {Values: []string{"sub-erin"}, Complete: true},
-			"login_ts": {Values: []string{recentTS}, Complete: true},
+			"login_ts": {Values: []string{staleTS, recentTS}, Complete: true},
 		},
 	}
 
@@ -1102,9 +1104,25 @@ func TestMaxAgeOnlyClaimEvidenceDoesNotSatisfyNewNotValues(t *testing.T) {
 	if !readCookie(probe, e.srv.sessions, sessionCookie, &sess) {
 		t.Fatal("could not read session cookie")
 	}
+	if sess.Version != sessionFormatVersion {
+		t.Fatalf("session version = %d, want %d", sess.Version, sessionFormatVersion)
+	}
 	cd := sess.Claims["login_ts"]
-	if cd.Timestamp != recentTS || cd.Complete || len(cd.Values) != 0 || len(cd.Checked) != 0 || cd.Unknown != catalog.ClaimUnknownStale {
-		t.Fatalf("recency-only claim stored in session = %+v, want Timestamp=%q with Complete=false and Unknown=stale", cd, recentTS)
+	if len(cd.Timestamps) != 2 || cd.Timestamps[0] != staleTS || cd.Timestamps[1] != recentTS || cd.Complete || len(cd.Values) != 0 || len(cd.Checked) != 0 || cd.Unknown != catalog.ClaimUnknownStale {
+		t.Fatalf("recency-only claim stored in session = %+v, want Timestamps=[%q %q] with Complete=false and Unknown=stale", cd, staleTS, recentTS)
+	}
+
+	// Approving under maxAge considers every recorded timestamp and matches recentTS.
+	if rr := e.post("/requests/pod-exec-recency/approve", &sess, confirmed(&sess)); rr.Code != http.StatusSeeOther {
+		t.Fatalf("POST approve with multi-valued maxAge claim = %d, want 303: %s", rr.Code, rr.Body.String())
+	}
+	arRec := e.request(t, "pod-exec-recency")
+	if len(arRec.Status.Approvals) != 1 || arRec.Status.Approvals[0].Claims["login_ts"].Matched != recentTS {
+		t.Fatalf("approval claims = %+v, want login_ts.matched=%q", arRec.Status.Approvals, recentTS)
+	}
+	arRec.Status.Approvals = nil
+	if err := e.c.Status().Update(context.Background(), arRec); err != nil {
+		t.Fatal(err)
 	}
 
 	// Now switch login_ts to a notValues condition in the catalog (a new
@@ -1122,13 +1140,39 @@ func TestMaxAgeOnlyClaimEvidenceDoesNotSatisfyNewNotValues(t *testing.T) {
 	}
 
 	// Attempting to approve with the old recency-only session must refuse and
-	// require a fresh sign-in rather than treating Timestamp as complete evidence.
+	// require a fresh sign-in rather than treating Timestamps as complete evidence.
 	approveRR := e.post("/requests/pod-exec-recency/approve", &sess, confirmed(&sess))
 	if approveRR.Code != http.StatusForbidden {
 		t.Fatalf("POST approve with recency-only session after new notValues = %d, want 403", approveRR.Code)
 	}
 	if !strings.Contains(approveRR.Body.String(), "Sign in again") && !strings.Contains(approveRR.Body.String(), "fresh") {
 		t.Fatalf("expected fresh sign-in guidance in 403 body, got: %s", approveRR.Body.String())
+	}
+}
+
+func TestSessionCookieVersionRejected(t *testing.T) {
+	e := newTestEnv(t)
+	for _, tc := range []struct {
+		name    string
+		version int
+	}{
+		{name: "legacy unversioned cookie (v=0)", version: 0},
+		{name: "older format version (v=1)", version: 1},
+		{name: "unknown newer format version", version: sessionFormatVersion + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldSess := e.session("sub-erin", time.Minute)
+			oldSess.Version = tc.version
+			if rr := e.get("/", oldSess); rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/signin") {
+				t.Fatalf("GET / with %s = %d %q, want redirect to /signin", tc.name, rr.Code, rr.Header().Get("Location"))
+			}
+			if rr := e.post("/requests/pod-exec-a1/approve", oldSess, confirmed(oldSess)); rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/signin") {
+				t.Fatalf("POST approve with %s = %d %q, want redirect to /signin", tc.name, rr.Code, rr.Header().Get("Location"))
+			}
+			if got := e.request(t, "pod-exec-a1").Status.Approvals; len(got) != 0 {
+				t.Fatalf("%s modified approvals: %+v", tc.name, got)
+			}
+		})
 	}
 }
 

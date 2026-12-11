@@ -101,16 +101,16 @@ const (
 // When Complete is true, Values is the claim's full set and any other value is
 // known absent. When Complete is false and Checked is non-empty, only values in
 // Checked (and not in Values) are known absent; unchecked values require a
-// fresh sign-in. Timestamp carries an RFC 3339 UTC timestamp kept strictly for
+// fresh sign-in. Timestamps carries RFC 3339 UTC timestamps kept strictly for
 // maxAge recency checks and never counts as complete value or absence evidence.
 // Otherwise the claim is unknown (Unknown explains why) and no value may be
 // attested as absent.
 type ClaimData struct {
-	Values    []string           `json:"v,omitempty"`
-	Complete  bool               `json:"c,omitempty"`
-	Checked   []string           `json:"k,omitempty"`
-	Timestamp string             `json:"t,omitempty"`
-	Unknown   ClaimUnknownReason `json:"u,omitempty"`
+	Values     []string           `json:"v,omitempty"`
+	Complete   bool               `json:"c,omitempty"`
+	Checked    []string           `json:"k,omitempty"`
+	Timestamps []string           `json:"t,omitempty"`
+	Unknown    ClaimUnknownReason `json:"u,omitempty"`
 }
 
 // ConditionFailureKind explains why one ClaimCondition didn't match.
@@ -314,7 +314,7 @@ func matchConditions(entryName string, when []v1alpha1.ClaimCondition, claims ma
 		}
 
 		if w.MaxAge != nil {
-			if cd.Timestamp == "" && cd.Unknown == ClaimUnknownStale {
+			if len(cd.Timestamps) == 0 && len(cd.Values) == 0 && cd.Unknown == ClaimUnknownStale {
 				failures = append(failures, ConditionFailure{
 					Claim:         w.Claim,
 					Kind:          FailureClaimUnknown,
@@ -329,9 +329,17 @@ func matchConditions(entryName string, when []v1alpha1.ClaimCondition, claims ma
 				hadStale   bool
 				hadFuture  bool
 			)
-			candidates := cd.Values
-			if cd.Timestamp != "" {
-				candidates = []string{cd.Timestamp}
+			candidates := cd.Timestamps
+			if len(candidates) == 0 {
+				candidates = cd.Values
+			} else if len(cd.Values) > 0 {
+				candidates = make([]string, 0, len(cd.Timestamps)+len(cd.Values))
+				candidates = append(candidates, cd.Timestamps...)
+				for _, v := range cd.Values {
+					if !slices.Contains(candidates, v) {
+						candidates = append(candidates, v)
+					}
+				}
 			}
 			for _, v := range candidates {
 				if _, valid := ParseRFC3339UTC(v); !valid {

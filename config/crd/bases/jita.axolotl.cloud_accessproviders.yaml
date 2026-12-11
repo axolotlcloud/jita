@@ -194,6 +194,12 @@ spec:
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
+                    observedCatalogUID:
+                      description: |-
+                        ObservedCatalogUID is the UID of the default AccessCatalog validated for
+                        this grant entry.
+                      maxLength: 64
+                      type: string
                   required:
                   - name
                   type: object
@@ -208,6 +214,14 @@ spec:
                   recently validated by this provider.
                 format: int64
                 type: integer
+              observedCatalogUID:
+                description: |-
+                  ObservedCatalogUID is the UID of the default AccessCatalog most recently
+                  validated by this provider. Together with ObservedCatalogGeneration, it
+                  prevents stale Accepted status from qualifying if the default
+                  AccessCatalog is deleted and recreated with the same generation.
+                maxLength: 64
+                type: string
             type: object
         required:
         - spec

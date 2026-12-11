@@ -505,6 +505,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	now := s.now()
 	sess := &session{
+		Version:           sessionFormatVersion,
 		Source:            pathSource,
 		Issuer:            claims.Issuer,
 		ConfigFingerprint: srcCfg.OIDC.fingerprint(),
@@ -552,12 +553,11 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 				present = append(present, v)
 			}
 		}
-		var ts string
+		var timestamps []string
 		if tracked.MaxAge {
 			for _, v := range cd.Values {
-				if _, valid := catalog.ParseRFC3339UTC(v); valid {
-					ts = v
-					break
+				if _, valid := catalog.ParseRFC3339UTC(v); valid && !slices.Contains(timestamps, v) {
+					timestamps = append(timestamps, v)
 				}
 			}
 		}
@@ -566,16 +566,16 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 			if reason == "" {
 				reason = catalog.ClaimUnknownMissing
 			}
-			sess.Claims[claimName] = catalog.ClaimData{Values: present, Timestamp: ts, Unknown: reason}
+			sess.Claims[claimName] = catalog.ClaimData{Values: present, Timestamps: timestamps, Unknown: reason}
 			continue
 		}
 		if tracked.MaxAge && len(tracked.Values) == 0 {
 			// Kept strictly for maxAge recency; never counts as complete value
 			// or absence evidence if values or notValues are added later.
-			sess.Claims[claimName] = catalog.ClaimData{Timestamp: ts, Unknown: catalog.ClaimUnknownStale}
+			sess.Claims[claimName] = catalog.ClaimData{Timestamps: timestamps, Unknown: catalog.ClaimUnknownStale}
 			continue
 		}
-		sess.Claims[claimName] = catalog.ClaimData{Values: present, Checked: tracked.Values, Timestamp: ts}
+		sess.Claims[claimName] = catalog.ClaimData{Values: present, Checked: tracked.Values, Timestamps: timestamps}
 	}
 	if !s.fitSessionCookie(sess, ac) {
 		s.log.Warn("session cookie exceeds size limit", "source", pathSource)

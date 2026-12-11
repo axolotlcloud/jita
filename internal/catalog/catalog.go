@@ -59,8 +59,8 @@ func TargetDisplayName(ap *v1alpha1.AccessProvider) string {
 
 // GrantAccepted reports whether ap is registered, supports grant's target
 // mode, and reports a current Accepted=True condition for grant matching
-// catalogGeneration (when catalogGeneration > 0).
-func GrantAccepted(ap *v1alpha1.AccessProvider, grant v1alpha1.CatalogGrant, catalogGeneration int64) (accepted bool, reason, message string) {
+// ac's UID and generation.
+func GrantAccepted(ap *v1alpha1.AccessProvider, grant v1alpha1.CatalogGrant, ac *v1alpha1.AccessCatalog) (accepted bool, reason, message string) {
 	if ap == nil {
 		return false, "ProviderNotRegistered", fmt.Sprintf("access provider %q is not registered", grant.Provider)
 	}
@@ -68,16 +68,28 @@ func GrantAccepted(ap *v1alpha1.AccessProvider, grant v1alpha1.CatalogGrant, cat
 	if !ok || !slices.Contains(ap.Spec.Target.Modes, mode) {
 		return false, "UnsupportedTargetMode", fmt.Sprintf("access provider %q does not support target mode %q", grant.Provider, mode)
 	}
+	if ac == nil {
+		return false, "StaleValidation", "access catalog is missing"
+	}
+	if ac.UID != "" && ap.Status.ObservedCatalogUID != string(ac.UID) {
+		return false, "StaleValidation", fmt.Sprintf("access provider %q validated catalog UID %q, waiting for UID %q", grant.Provider, ap.Status.ObservedCatalogUID, ac.UID)
+	}
+	if ac.Generation > 0 && ap.Status.ObservedCatalogGeneration != ac.Generation {
+		return false, "StaleValidation", fmt.Sprintf("access provider %q validated catalog generation %d, waiting for generation %d", grant.Provider, ap.Status.ObservedCatalogGeneration, ac.Generation)
+	}
 	for _, gs := range ap.Status.Grants {
 		if gs.Name != grant.Name {
 			continue
+		}
+		if ac.UID != "" && gs.ObservedCatalogUID != string(ac.UID) {
+			return false, "StaleValidation", fmt.Sprintf("access provider %q validated grant %q for catalog UID %q, waiting for UID %q", grant.Provider, grant.Name, gs.ObservedCatalogUID, ac.UID)
 		}
 		for _, c := range gs.Conditions {
 			if c.Type != v1alpha1.ConditionAccepted {
 				continue
 			}
-			if catalogGeneration > 0 && c.ObservedGeneration != catalogGeneration {
-				return false, "StaleValidation", fmt.Sprintf("access provider %q validated catalog generation %d, waiting for generation %d", grant.Provider, c.ObservedGeneration, catalogGeneration)
+			if ac.Generation > 0 && c.ObservedGeneration != ac.Generation {
+				return false, "StaleValidation", fmt.Sprintf("access provider %q validated catalog generation %d, waiting for generation %d", grant.Provider, c.ObservedGeneration, ac.Generation)
 			}
 			return c.Status == "True", c.Reason, c.Message
 		}

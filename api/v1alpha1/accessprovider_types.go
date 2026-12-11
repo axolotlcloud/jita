@@ -45,6 +45,12 @@ type GrantValidationStatus struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
 
+	// ObservedCatalogUID is the UID of the default AccessCatalog validated for
+	// this grant entry.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	ObservedCatalogUID string `json:"observedCatalogUID,omitempty"`
+
 	// Conditions report validation state for this grant, including Accepted.
 	// +optional
 	// +listType=map
@@ -55,6 +61,14 @@ type GrantValidationStatus struct {
 // AccessProviderStatus holds per-grant validation results written by the
 // provider controller.
 type AccessProviderStatus struct {
+	// ObservedCatalogUID is the UID of the default AccessCatalog most recently
+	// validated by this provider. Together with ObservedCatalogGeneration, it
+	// prevents stale Accepted status from qualifying if the default
+	// AccessCatalog is deleted and recreated with the same generation.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	ObservedCatalogUID string `json:"observedCatalogUID,omitempty"`
+
 	// ObservedCatalogGeneration is the default AccessCatalog generation most
 	// recently validated by this provider.
 	// +optional

@@ -440,7 +440,10 @@ func TestSubjectMatchingAndApprovalExclusion(t *testing.T) {
 
 func TestGrantAccepted(t *testing.T) {
 	g := v1alpha1.CatalogGrant{Name: "secrets-reader", Provider: "kubernetes", Target: v1alpha1.TargetRequired}
-	if ok, reason, _ := GrantAccepted(nil, g, 1); ok || reason != "ProviderNotRegistered" {
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "cat-uid-1", Generation: 3},
+	}
+	if ok, reason, _ := GrantAccepted(nil, g, ac); ok || reason != "ProviderNotRegistered" {
 		t.Fatalf("nil provider: ok=%v reason=%q", ok, reason)
 	}
 	ap := &v1alpha1.AccessProvider{
@@ -455,15 +458,21 @@ func TestGrantAccepted(t *testing.T) {
 	if got := TargetDisplayName(nil); got != "target" {
 		t.Fatalf("TargetDisplayName(nil) = %q, want target", got)
 	}
-	if ok, reason, _ := GrantAccepted(ap, g, 1); ok || reason != "UnsupportedTargetMode" {
+	if ok, reason, _ := GrantAccepted(ap, g, ac); ok || reason != "UnsupportedTargetMode" {
 		t.Fatalf("unsupported mode: ok=%v reason=%q", ok, reason)
 	}
 	ap.Spec.Target.Modes = []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}
-	if ok, reason, _ := GrantAccepted(ap, g, 1); ok || reason != "NotValidated" {
+	if ok, reason, _ := GrantAccepted(ap, g, ac); ok || reason != "StaleValidation" {
+		t.Fatalf("uninitialized provider status: ok=%v reason=%q, want false/StaleValidation", ok, reason)
+	}
+	ap.Status.ObservedCatalogGeneration = 3
+	ap.Status.ObservedCatalogUID = "cat-uid-1"
+	if ok, reason, _ := GrantAccepted(ap, g, ac); ok || reason != "NotValidated" {
 		t.Fatalf("not validated: ok=%v reason=%q", ok, reason)
 	}
 	ap.Status.Grants = []v1alpha1.GrantValidationStatus{{
-		Name: "secrets-reader",
+		Name:               "secrets-reader",
+		ObservedCatalogUID: "cat-uid-1",
 		Conditions: []metav1.Condition{{
 			Type:               v1alpha1.ConditionAccepted,
 			Status:             metav1.ConditionFalse,
@@ -472,15 +481,50 @@ func TestGrantAccepted(t *testing.T) {
 			Message:            "bad clusterRole",
 		}},
 	}}
-	if ok, reason, msg := GrantAccepted(ap, g, 3); ok || reason != "InvalidConfig" || msg != "bad clusterRole" {
+	if ok, reason, msg := GrantAccepted(ap, g, ac); ok || reason != "InvalidConfig" || msg != "bad clusterRole" {
 		t.Fatalf("rejected: ok=%v reason=%q msg=%q", ok, reason, msg)
 	}
 	ap.Status.Grants[0].Conditions[0].Status = metav1.ConditionTrue
 	ap.Status.Grants[0].Conditions[0].Reason = "Accepted"
-	if ok, _, _ := GrantAccepted(ap, g, 3); !ok {
-		t.Fatal("expected Accepted=True with matching observedGeneration to pass")
+	if ok, _, _ := GrantAccepted(ap, g, ac); !ok {
+		t.Fatal("expected Accepted=True with matching catalog UID and generation to pass")
 	}
-	if ok, reason, _ := GrantAccepted(ap, g, 4); ok || reason != "StaleValidation" {
+
+	// Per-grant condition observedGeneration mismatch -> StaleValidation.
+	acGen4 := ac.DeepCopy()
+	acGen4.Generation = 4
+	if ok, reason, _ := GrantAccepted(ap, g, acGen4); ok || reason != "StaleValidation" {
 		t.Fatalf("stale observedGeneration: ok=%v reason=%q, want false/StaleValidation", ok, reason)
+	}
+
+	// Summary observedCatalogGeneration mismatch -> StaleValidation even when grant condition matches.
+	apStaleSummaryGen := ap.DeepCopy()
+	apStaleSummaryGen.Status.ObservedCatalogGeneration = 2
+	if ok, reason, _ := GrantAccepted(apStaleSummaryGen, g, ac); ok || reason != "StaleValidation" {
+		t.Fatalf("stale summary observedCatalogGeneration: ok=%v reason=%q, want false/StaleValidation", ok, reason)
+	}
+
+	// Summary observedCatalogUID mismatch -> StaleValidation.
+	apStaleSummaryUID := ap.DeepCopy()
+	apStaleSummaryUID.Status.ObservedCatalogUID = "cat-uid-old"
+	if ok, reason, _ := GrantAccepted(apStaleSummaryUID, g, ac); ok || reason != "StaleValidation" {
+		t.Fatalf("stale summary observedCatalogUID: ok=%v reason=%q, want false/StaleValidation", ok, reason)
+	}
+
+	// Per-grant observedCatalogUID mismatch (e.g. catalog recreated at same generation) -> StaleValidation.
+	acRecreated := ac.DeepCopy()
+	acRecreated.UID = "cat-uid-2"
+	if ok, reason, _ := GrantAccepted(ap, g, acRecreated); ok || reason != "StaleValidation" {
+		t.Fatalf("recreated catalog UID mismatch: ok=%v reason=%q, want false/StaleValidation", ok, reason)
+	}
+	apStaleGrantUID := ap.DeepCopy()
+	apStaleGrantUID.Status.Grants[0].ObservedCatalogUID = "cat-uid-old"
+	if ok, reason, _ := GrantAccepted(apStaleGrantUID, g, ac); ok || reason != "StaleValidation" {
+		t.Fatalf("stale per-grant observedCatalogUID: ok=%v reason=%q, want false/StaleValidation", ok, reason)
+	}
+
+	// Nil catalog is rejected as StaleValidation.
+	if ok, reason, _ := GrantAccepted(ap, g, nil); ok || reason != "StaleValidation" {
+		t.Fatalf("nil catalog: ok=%v reason=%q, want false/StaleValidation", ok, reason)
 	}
 }

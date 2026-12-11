@@ -506,15 +506,16 @@ func TestTimestampOnlyClaimEvidenceNotCompleteForValuesOrNotValues(t *testing.T)
 			},
 		},
 	}
+	staleTS := testTime.Add(-20 * time.Minute).Format(time.RFC3339)
 	recentTS := testTime.Add(-time.Minute).Format(time.RFC3339)
 	tsOnly := map[string]ClaimData{
 		"sub":       {Values: []string{"u1"}, Complete: true},
-		"auth_time": {Timestamp: recentTS, Unknown: ClaimUnknownStale},
+		"auth_time": {Timestamps: []string{staleTS, recentTS}, Unknown: ClaimUnknownStale},
 	}
-	// maxAge succeeds using Timestamp.
+	// maxAge considers every value in Timestamps and picks the fresh one.
 	m, _, ok := MatchSourceApprover(ac, "sso", tsOnly, "pod-exec", testTime)
-	if !ok || m.Approver.Name != "sso-maxage" {
-		t.Fatalf("expected sso-maxage to match timestamp-only claim, got ok=%v m=%+v", ok, m)
+	if !ok || m.Approver.Name != "sso-maxage" || m.Claims["auth_time"].Matched != recentTS {
+		t.Fatalf("expected sso-maxage to match fresh timestamp in multi-valued Timestamps, got ok=%v m=%+v", ok, m)
 	}
 	// Remove maxAge entry: neither notValues nor values may match timestamp-only evidence.
 	ac.Spec.Approvers = ac.Spec.Approvers[:2]

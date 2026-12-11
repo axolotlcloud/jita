@@ -291,7 +291,7 @@ func (a *App) createRequest(ctx context.Context, c client.Client, cfg *rest.Conf
 	if ac != nil {
 		if g, found := catalog.FindGrant(ac, p.Grant); found {
 			if ap := loadAccessProvider(ctx, c, g.Provider); ap != nil {
-				if ok, _, msg := catalog.GrantAccepted(ap, g, ac.Generation); !ok {
+				if ok, _, msg := catalog.GrantAccepted(ap, g, ac); !ok {
 					return nil, fmt.Errorf("grant %q is unavailable: %s", safe(p.Grant), safe(msg))
 				}
 			}
@@ -671,7 +671,7 @@ func (a *App) newGrantsCmd() *cobra.Command {
 					targetDesc = catalog.TargetDisplayName(ap)
 				}
 				status := "available"
-				if ok, _, msg := catalog.GrantAccepted(ap, g, ac.Generation); !ok {
+				if ok, _, msg := catalog.GrantAccepted(ap, g, &ac); !ok {
 					status = "unavailable (" + msg + ")"
 				}
 				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -726,7 +726,7 @@ func (a *App) newApproveCmd() *cobra.Command {
 			if ac != nil {
 				if g, found := catalog.FindGrant(ac, ar.Spec.Grant); found {
 					if ap := loadAccessProvider(cmd.Context(), c, g.Provider); ap != nil {
-						if ok, _, msg := catalog.GrantAccepted(ap, g, ac.Generation); !ok {
+						if ok, _, msg := catalog.GrantAccepted(ap, g, ac); !ok {
 							return fmt.Errorf("grant %q is unavailable: %s", safe(ar.Spec.Grant), safe(msg))
 						}
 					}

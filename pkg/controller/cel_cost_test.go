@@ -484,7 +484,9 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 	newApprovedAtBound := func(t *testing.T, grantName, target string) *v1alpha1.AccessRequest {
 		t.Helper()
 		ar := newPendingWithApprovals(t, grantName, target, maxApprovals)
+		now := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 		ar.Status.Phase = v1alpha1.PhaseApproved
+		ar.Status.ApprovedAt = &now
 		if err := controllerClient.Status().Update(ctx, ar); err != nil {
 			t.Fatalf("set Approved: %v", err)
 		}
@@ -494,11 +496,12 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 	newGrantedAtBound := func(t *testing.T, grantName, target string) *v1alpha1.AccessRequest {
 		t.Helper()
 		ar := newPendingWithApprovals(t, grantName, target, maxApprovals)
-		now := metav1.NewTime(time.Now().Truncate(time.Second))
+		now := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 		exp := metav1.NewTime(now.Add(15 * time.Minute))
 		ar.Status.Phase = v1alpha1.PhaseGranted
 		ar.Status.Provider = "kubernetes"
 		ar.Status.GrantRef = "jita-g-31-12345678"
+		ar.Status.ApprovedAt = &now
 		ar.Status.GrantedAt = &now
 		ar.Status.ExpiresAt = &exp
 		if err := controllerClient.Status().Update(ctx, ar); err != nil {
@@ -557,19 +560,53 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 			t.Fatalf("expected catalog-status policy denial for provider tamper, got: %v", err)
 		}
 
-		// CRD maxProperties=64 rejects 65 providers and 65 sources.
+		// Non-controller modifying status.conditions is denied by policy (not cost budget).
+		curCondMod := cur.DeepCopy()
+		curCondMod.Status.Conditions = []metav1.Condition{{
+			Type:               v1alpha1.ConditionProvidersSynced,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: cur.Generation,
+			Reason:             "Spoofed",
+			Message:            "tampered",
+			LastTransitionTime: metav1.Now(),
+		}}
+		err = nonControllerClient.Status().Update(ctx, curCondMod)
+		checkBudget(t, "catalog-status condition tamper", err)
+		if err == nil || !strings.Contains(err.Error(), "only jita-controller") {
+			t.Fatalf("expected catalog-status policy denial for condition tamper, got: %v", err)
+		}
+
+		// CRD maxProperties=64 rejects 65 providers and 65 sources with schema errors.
 		curOverProv := cur.DeepCopy()
 		curOverProv.Status.Providers["prov-overflow"] = v1alpha1.AccessProviderBinding{
 			Username:    "system:serviceaccount:jita-system:prov-overflow",
 			TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired},
 		}
-		if err := controllerClient.Status().Update(ctx, curOverProv); err == nil {
-			t.Fatal("expected CRD maxProperties=64 rejection for 65 providers")
+		err = controllerClient.Status().Update(ctx, curOverProv)
+		checkBudget(t, "65 providers cap", err)
+		if err == nil || !strings.Contains(err.Error(), "status.providers") || !strings.Contains(err.Error(), "64") {
+			t.Fatalf("expected CRD maxProperties=64 schema error for 65 providers, got: %v", err)
 		}
+
 		curOverSrc := cur.DeepCopy()
 		curOverSrc.Status.Sources["src-overflow"] = "system:serviceaccount:jita-system:src-overflow"
-		if err := controllerClient.Status().Update(ctx, curOverSrc); err == nil {
-			t.Fatal("expected CRD maxProperties=64 rejection for 65 sources")
+		err = controllerClient.Status().Update(ctx, curOverSrc)
+		checkBudget(t, "65 sources cap", err)
+		if err == nil || !strings.Contains(err.Error(), "status.sources") || !strings.Contains(err.Error(), "64") {
+			t.Fatalf("expected CRD maxProperties=64 schema error for 65 sources, got: %v", err)
+		}
+
+		// CRD XValidation enforces the 64-value cap on Subject claim conditions
+		// (even though the shared ClaimCondition schema has maxItems: 256).
+		curOverSubjVals := cur.DeepCopy()
+		curOverSubjVals.Spec.Subjects[0].When[0].Values = append(
+			append([]string(nil), curOverSubjVals.Spec.Subjects[0].When[0].Values...),
+			"v-overflow",
+		)
+		err = adminClient.Update(ctx, curOverSubjVals)
+		checkBudget(t, "65 subject condition values cap", err)
+		if err == nil || !strings.Contains(err.Error(), "subject claim conditions may list at most 64 values") {
+			t.Fatalf("expected CRD XValidation rejection for 65 subject condition values, got: %v", err)
 		}
 	})
 
@@ -637,8 +674,8 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		arOtherProv.Status.Phase = v1alpha1.PhaseRevoked
 		err = otherProviderClient.Status().Update(ctx, arOtherProv)
 		checkBudget(t, "cross-provider status write", err)
-		if err == nil {
-			t.Fatal("expected cross-provider status write to be denied")
+		if err == nil || !strings.Contains(err.Error(), "only approvers in the default AccessCatalog may deny or revoke") {
+			t.Fatalf("expected policy denial for cross-provider status write, got: %v", err)
 		}
 
 		arRevokeGranted := newGrantedAtBound(t, targetRequiredGrant, "app")
@@ -871,6 +908,47 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		}
 		if err := k8sClient.Status().Update(ctx, arRevokeGranted); err != nil {
 			t.Fatalf("max-bounds kubernetes revoke from Granted failed (check CEL cost budget): %v", err)
+		}
+	})
+
+	// 7. Ownerless Pending request cleanup by jita-controller after its grant is
+	// removed from a saturated catalog.
+	t.Run("ownerless Pending request cleanup at maximum bounds", func(t *testing.T) {
+		ar := newPendingWithApprovals(t, targetRequiredGrant, "app", maxApprovals)
+
+		// Remove targetRequiredGrant from the saturated catalog (31 grants remain).
+		var cur v1alpha1.AccessCatalog
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(ac), &cur); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+		cur.Spec.Grants = cur.Spec.Grants[:len(cur.Spec.Grants)-1]
+		if err := adminClient.Update(ctx, &cur); err != nil {
+			t.Fatalf("remove grant from catalog: %v", err)
+		}
+
+		// Wait until VAP observes the removal (Approved is now rejected), then
+		// verify jita-controller can end the ownerless request as Expired with its
+		// condition without hitting the CEL cost budget.
+		waitUntil(t, 10*time.Second, "VAP observes grant removal", func() bool {
+			probe := ar.DeepCopy()
+			probe.Status.Phase = v1alpha1.PhaseApproved
+			err := controllerClient.Status().Update(ctx, probe)
+			checkBudget(t, "ownerless Approved rejection", err)
+			return err != nil && strings.Contains(err.Error(), "approvers may only")
+		})
+		ar.Status.Phase = v1alpha1.PhaseExpired
+		ar.Status.Conditions = []metav1.Condition{{
+			Type:               v1alpha1.ConditionGranted,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: ar.Generation,
+			Reason:             "ApprovalTimedOut",
+			Message:            "request expired after grant removal",
+			LastTransitionTime: metav1.Now(),
+		}}
+		err := controllerClient.Status().Update(ctx, ar)
+		checkBudget(t, "ownerless cleanup Expired", err)
+		if err != nil {
+			t.Fatalf("max-bounds ownerless cleanup failed: %v", err)
 		}
 	})
 }

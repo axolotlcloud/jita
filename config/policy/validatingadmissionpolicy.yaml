@@ -178,8 +178,11 @@ spec:
               w.notValues.all(v, v in variables.subjectClaims[w.claim].?absent.orValue([])))))
     # The status field groups below are only meaningful on status writes,
     # which are always UPDATEs.
+    - name: builtInControllerUsername
+      expression: "'system:serviceaccount:jita-system:jita-controller'"
     - name: controllerFieldsChanged
       expression: >-
+        object.?status.?approvedAt != oldObject.?status.?approvedAt ||
         object.?status.?provider != oldObject.?status.?provider ||
         object.?status.?grantRef != oldObject.?status.?grantRef ||
         object.?status.?grantedAt != oldObject.?status.?grantedAt ||
@@ -204,6 +207,23 @@ spec:
         !(variables.addedApprovals[0].by in variables.oldApprovals.map(o, o.by))
     - name: decisionFieldsChanged
       expression: "object.?status.?decision != oldObject.?status.?decision"
+    # Narrow allowance for the built-in jita-controller to end an ownerless
+    # request (no status.provider and grant absent from the catalog) with its
+    # terminal condition, without granting or taking provider ownership.
+    - name: isOwnerlessEnd
+      expression: >-
+        variables.isStatus &&
+        request.userInfo.username == variables.builtInControllerUsername &&
+        variables.oldProvider == '' &&
+        variables.newProvider == '' &&
+        variables.matchingGrants.size() == 0 &&
+        variables.newPhase in ['Denied', 'Released', 'Expired'] &&
+        object.?status.?approvedAt == oldObject.?status.?approvedAt &&
+        object.?status.?grantRef == oldObject.?status.?grantRef &&
+        object.?status.?grantedAt == oldObject.?status.?grantedAt &&
+        object.?status.?expiresAt == oldObject.?status.?expiresAt &&
+        !variables.approvalsChanged &&
+        !variables.decisionFieldsChanged
     - name: isDecision
       expression: >-
         variables.isStatus && variables.oldPhase != variables.newPhase &&
@@ -392,7 +412,7 @@ spec:
     - expression: >-
         !(variables.isStatus && (
           variables.isRequester ||
-          (!variables.isController && !variables.isIdentitySource && variables.isSubjectForGrant)))
+          (!variables.isController && !variables.isOwnerlessEnd && !variables.isIdentitySource && variables.isSubjectForGrant)))
       message: "subjects for this grant and requesters cannot write AccessRequest status"
     - expression: "variables.isRequester || !(variables.isSpecUpdate && !variables.isController && !variables.isIdentitySource && variables.isSubjectForGrant)"
       message: "a subject may only update its own AccessRequests"
@@ -446,7 +466,7 @@ spec:
         !(variables.isIdentitySource && variables.isApprovalAppend) || variables.approvalRecordsSourceApprover
       message: "status.approvals[].by must be <source>:<identity> for an approver in the default AccessCatalog bound to this identity source"
     - expression: >-
-        !variables.isDecision || variables.isController || variables.isIdentitySource || variables.isKubernetesApprover
+        !variables.isDecision || variables.isController || variables.isOwnerlessEnd || variables.isIdentitySource || variables.isKubernetesApprover
       message: "only approvers in the default AccessCatalog may deny or revoke requests for this grant"
     - expression: "!variables.isIdentitySource || variables.isStatus"
       message: "an identity source may only write AccessRequest status"
@@ -466,10 +486,10 @@ spec:
         )
       message: "status.provider is immutable once set and may only be set to the catalog grant's provider by that provider's controller"
     - expression: >-
-        !variables.isStatus || variables.isController || !variables.controllerFieldsChanged
-      message: "only a registered AccessProvider controller for this request can set status.provider, status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
+        !variables.isStatus || variables.isController || variables.isOwnerlessEnd || !variables.controllerFieldsChanged
+      message: "only a registered AccessProvider controller for this request can set status.approvedAt, status.provider, status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
     - expression: >-
-        !variables.isStatus || variables.isController ||
+        !variables.isStatus || variables.isController || variables.isOwnerlessEnd ||
         variables.oldPhase == variables.newPhase ||
         (variables.oldPhase in ['', 'Pending'] && variables.newPhase == 'Denied') ||
         (variables.oldPhase in ['Approved', 'Granted'] && variables.newPhase == 'Revoked')
@@ -479,7 +499,7 @@ spec:
         !variables.decisionFieldsChanged
       message: "status.decision can only be set when denying or revoking"
     - expression: >-
-        !variables.isDecision || variables.isController ||
+        !variables.isDecision || variables.isController || variables.isOwnerlessEnd ||
         (variables.isIdentitySource ? variables.decidedBySourceApprover : variables.decidedByCaller)
       message: "status.decision.by must match the user denying or revoking the request"
 ---
@@ -518,8 +538,9 @@ spec:
     - expression: >-
         request.userInfo.username == variables.controllerUsername ||
         (object.?status.?providers == oldObject.?status.?providers &&
-         object.?status.?sources == oldObject.?status.?sources)
-      message: "only jita-controller may update AccessCatalog status.providers and status.sources"
+         object.?status.?sources == oldObject.?status.?sources &&
+         object.?status.?conditions == oldObject.?status.?conditions)
+      message: "only jita-controller may update AccessCatalog status.providers, status.sources, and status.conditions"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
