@@ -67,7 +67,8 @@ func (e *catalogEnv) approve(t *testing.T, key types.NamespacedName) {
 			return err
 		}
 		ar.Status.Phase = v1alpha1.PhaseApproved
-		ar.Status.ApprovedBy = "alice"
+		ar.Status.ApprovedBy = "kubernetes:alice"
+		ar.Status.Approver = aliceApprover()
 		return e.c.Status().Update(e.ctx, &ar)
 	})
 	if err != nil {
@@ -221,7 +222,7 @@ func TestApproverRemoval(t *testing.T) {
 
 	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
 		ac.Spec.Approvers = slices.DeleteFunc(ac.Spec.Approvers, func(a v1alpha1.Approver) bool {
-			return a.Kubernetes != nil && a.Kubernetes.Username == "alice"
+			return a.Source == "kubernetes" && len(a.When) == 1 && a.When[0].Claim == "username" && slices.Contains(a.When[0].Values, "alice")
 		})
 	})
 	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
@@ -361,4 +362,89 @@ func TestNamespaceSelectorLifecycle(t *testing.T) {
 			t.Fatalf("expected revocation message mentioning namespaceSelector, got %+v", cond)
 		}
 	})
+}
+
+func TestApproverGrantsNarrowed(t *testing.T) {
+	e := startCatalogEnv(t)
+	podGranted := e.grant(t, "pod-exec", "app", 30*time.Minute)
+	secGranted := e.grant(t, "secrets-reader", "app", 30*time.Minute)
+	secPending := e.request(t, "secrets-reader", "app", 30*time.Minute)
+
+	// Restrict alice to pod-exec only: secrets-reader active grant is revoked
+	// and pending approval is denied, while pod-exec stays active.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		for i := range ac.Spec.Approvers {
+			a := &ac.Spec.Approvers[i]
+			if a.Source == "kubernetes" && len(a.When) == 1 && a.When[0].Claim == "username" && slices.Contains(a.When[0].Values, "alice") {
+				a.Grants = []string{"pod-exec"}
+			}
+		}
+	})
+	e.wait(t, client.ObjectKeyFromObject(&secGranted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
+	e.waitBindingGone(t, secGranted)
+	if cur := e.wait(t, client.ObjectKeyFromObject(&podGranted), v1alpha1.PhaseGranted, ""); cur.Status.GrantRef == "" {
+		t.Fatal("pod-exec grant should stay Granted when still in alice's grants")
+	}
+
+	e.approve(t, secPending)
+	e.wait(t, secPending, v1alpha1.PhaseDenied, ReasonApproverNotListed)
+
+	// Adding a second required condition to alice's entry revokes her active pod-exec grant.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		for i := range ac.Spec.Approvers {
+			a := &ac.Spec.Approvers[i]
+			if a.Source == "kubernetes" && len(a.When) == 1 && a.When[0].Claim == "username" && slices.Contains(a.When[0].Values, "alice") {
+				a.When = append(a.When, v1alpha1.ClaimCondition{Claim: "groups", Values: []string{"mfa-verified"}})
+			}
+		}
+	})
+	e.wait(t, client.ObjectKeyFromObject(&podGranted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
+	e.waitBindingGone(t, podGranted)
+}
+
+func TestApproverNotValueAddedRevokes(t *testing.T) {
+	e := startCatalogEnv(t)
+
+	// Grant and pending request approved via sso groups=[approvers].
+	approveAsApprovers := func(key types.NamespacedName) {
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var ar v1alpha1.AccessRequest
+			if err := e.c.Get(e.ctx, key, &ar); err != nil {
+				return err
+			}
+			ar.Status.Phase = v1alpha1.PhaseApproved
+			ar.Status.ApprovedBy = testSource + ":sub-frank"
+			ar.Status.Approver = &v1alpha1.ApproverDetails{
+				DisplayName: "Frank",
+				Claims:      map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"approvers"}}},
+			}
+			return e.c.Status().Update(e.ctx, &ar)
+		})
+		if err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+	}
+
+	grantedKey := e.request(t, "pod-exec", "app", 30*time.Minute)
+	approveAsApprovers(grantedKey)
+	granted := e.wait(t, grantedKey, v1alpha1.PhaseGranted, "")
+
+	pendingKey := e.request(t, "pod-exec", "app", 30*time.Minute)
+
+	// Adding notValues: [contractors] to the sso approvers entry revokes active
+	// grants whose record didn't prove contractors absent, and denies a pending
+	// approval with the old record.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		for i := range ac.Spec.Approvers {
+			a := &ac.Spec.Approvers[i]
+			if a.Source == testSource && len(a.When) == 1 && a.When[0].Claim == "groups" && slices.Contains(a.When[0].Values, "approvers") {
+				a.When[0].NotValues = []string{"contractors"}
+			}
+		}
+	})
+	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
+	e.waitBindingGone(t, granted)
+
+	approveAsApprovers(pendingKey)
+	e.wait(t, pendingKey, v1alpha1.PhaseDenied, ReasonApproverNotListed)
 }

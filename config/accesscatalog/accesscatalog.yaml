@@ -10,14 +10,20 @@ spec:
   subjects:
     - namespace: jita
       name: jita-requester
-  # Replace these placeholders with your approvers. Kubernetes usernames
-  # approve with the CLI; OIDC identities approve in the web interface.
+  # Replace these placeholders with your approvers. source: kubernetes
+  # approvers use the CLI; external sources such as sso are bound in the
+  # admission policy's approverSources variable.
   approvers:
-    - kubernetes:
-        username: jita-approver
-    # - oidc:
-    #     issuer: https://login.example.com
-    #     group: jita-approvers
+    - source: kubernetes
+      when:
+        - claim: username
+          values:
+            - jita-approver
+    # - source: sso
+    #   when:
+    #     - claim: groups
+    #       values:
+    #         - jita-approvers
   grants:
     - name: secrets-reader
       provider: kubernetes

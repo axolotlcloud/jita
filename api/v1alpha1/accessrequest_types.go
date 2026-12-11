@@ -78,13 +78,15 @@ type AccessRequestStatus struct {
 	// +optional
 	Phase Phase `json:"phase,omitempty"`
 
-	// ApprovedBy identifies the approver: a Kubernetes username for CLI
-	// approvals, or oidc:<issuer>#<subject> for web approvals.
+	// ApprovedBy identifies the approver as <source>:<identity>, such as
+	// kubernetes:<username> for CLI approvals or sso:<subject> for web
+	// approvals.
 	// +optional
 	ApprovedBy string `json:"approvedBy,omitempty"`
 
-	// Approver describes the approver. Name is for display only; email and
-	// group record how the approver matched the AccessCatalog's approvers.
+	// Approver describes the approver. DisplayName is optional and
+	// informational only; claims record only the matched and verified-absent
+	// claim values that satisfied the matched AccessCatalog entry.
 	// +optional
 	Approver *ApproverDetails `json:"approver,omitempty"`
 
@@ -92,8 +94,8 @@ type AccessRequestStatus struct {
 	// +optional
 	ApprovedAt *metav1.Time `json:"approvedAt,omitempty"`
 
-	// DecidedBy is the username of whoever denied or revoked the request.
-	// It's empty when the controller ended the request.
+	// DecidedBy identifies who denied or revoked the request as
+	// <source>:<identity>. It's empty when the controller ended the request.
 	// +optional
 	DecidedBy string `json:"decidedBy,omitempty"`
 
@@ -136,23 +138,44 @@ type AccessRequestStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
+// ClaimRecord records the matched and verified-absent values for one claim.
+//
+// +kubebuilder:validation:XValidation:rule="(has(self.matched) && self.matched.size() > 0) || (has(self.absent) && self.absent.size() > 0)",message="set at least one of matched or absent"
+// +kubebuilder:validation:XValidation:rule="!has(self.matched) || !has(self.absent) || self.matched.all(v, !(v in self.absent))",message="a value can't be both matched and absent"
+type ClaimRecord struct {
+	// Matched holds the claim values that satisfied values conditions.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	Matched []string `json:"matched,omitempty"`
+
+	// Absent holds the values verified absent from the claim for notValues
+	// conditions.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	Absent []string `json:"absent,omitempty"`
+}
+
 // ApproverDetails describes the identity behind status.approvedBy.
 type ApproverDetails struct {
-	// Name is the approver's display name.
+	// DisplayName is an optional, informational display name for the approver,
+	// set only by external approval sources. It is never used for matching or
+	// re-checks; UIs fall back to status.approvedBy when it is omitted.
 	// +optional
 	// +kubebuilder:validation:MaxLength=256
-	Name string `json:"name,omitempty"`
+	DisplayName string `json:"displayName,omitempty"`
 
-	// Email is the approver's verified email, when the approver matched by email.
+	// Claims holds only the matched and verified-absent claim values that
+	// satisfied the matched AccessCatalog approver entry.
 	// +optional
-	// +kubebuilder:validation:MaxLength=320
-	Email string `json:"email,omitempty"`
-
-	// Group is the OIDC or Kubernetes group the approver matched by, when
-	// the approver matched by group.
-	// +optional
-	// +kubebuilder:validation:MaxLength=256
-	Group string `json:"group,omitempty"`
+	// +kubebuilder:validation:MaxProperties=4
+	// +kubebuilder:validation:XValidation:rule="self.all(k, size(k) >= 1 && size(k) <= 128 && k.matches('^[A-Za-z0-9_./:-]+$'))",message="claim names must be 1-128 characters matching ^[A-Za-z0-9_./:-]+$"
+	Claims map[string]ClaimRecord `json:"claims,omitempty"`
 }
 
 // AccessRequest asks for a grant from the AccessCatalog for a limited time.

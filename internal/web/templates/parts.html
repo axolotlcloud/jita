@@ -54,6 +54,7 @@
   {{if eq .Action "approve"}}
     <h2 class="confirm-title" id="{{.Action}}-{{$r.Name}}-title">Approve {{$r.Grant}}?</h2>
     <p class="confirm-text"><span class="mono">{{$r.Requester}}</span> gets <strong>{{$r.Grant}}</strong> {{template "scope" $r}} for <strong>{{$r.Duration}}</strong>.</p>
+    {{if $r.MatchedClaims}}<p class="muted">Approving via <span class="mono">{{$r.MatchedClaims}}</span>.</p>{{end}}
     {{if $r.HighImpact}}
       <div class="callout callout-high">{{template "i-alert"}}<div><strong>{{if $r.ClusterWide}}This grant reaches the whole cluster.{{else}}This grant is marked high impact.{{end}}</strong>
       {{if $r.NeedsStepUp}}<p>You'll sign in again first, since your last sign-in was more than {{.P.StepUpMinutes}} minutes ago.</p>{{end}}</div></div>

@@ -39,10 +39,10 @@ type pageData struct {
 	ErrorTitle string
 	Error      string
 
-	Next         string
-	ProviderName string
-	Identity     string
-	Snippet      string
+	Next     string
+	Sources  []SourceConfig
+	Identity string
+	Snippet  string
 
 	Filter  historyFilter
 	Grants  []string
@@ -84,6 +84,8 @@ type requestView struct {
 	// ApproverName is the display name the identity provider reported. It's
 	// only ever shown next to ApprovedBy, never instead of it.
 	ApproverName   string
+	ApprovedClaims string
+	MatchedClaims  string
 	DecidedBy      string
 	DecidedAt      *time.Time
 	DecisionReason string
@@ -150,7 +152,8 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	}
 	rv.ApprovedBy = notify.Clean(ar.Status.ApprovedBy, 300)
 	if a := ar.Status.Approver; a != nil {
-		rv.ApproverName = notify.Clean(a.Name, 128)
+		rv.ApproverName = notify.Clean(a.DisplayName, 128)
+		rv.ApprovedClaims = notify.Clean(catalog.FormatClaims(a.Claims), 300)
 	}
 	rv.DecidedBy = notify.Clean(ar.Status.DecidedBy, 300)
 	if v != nil && ar.Status.DecidedBy == v.sess.approvedBy() {
@@ -167,8 +170,15 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	if c := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); c != nil {
 		rv.Message = notify.Clean(c.Message, 300)
 	}
-	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && found
-	rv.CanRevoke = ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved
+	canAct := false
+	if v != nil {
+		if m, ok := catalog.MatchSourceApprover(ac, v.sess.Source, v.sess.claims(), ar.Spec.Grant); ok {
+			canAct = true
+			rv.MatchedClaims = notify.Clean(catalog.FormatClaims(m.Claims), 300)
+		}
+	}
+	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && found && canAct
+	rv.CanRevoke = (ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved) && canAct
 	if v != nil && rv.HighImpact {
 		rv.NeedsStepUp = !v.sess.recentAuth(s.now(), s.cfg.StepUpMaxAge.Duration)
 	}

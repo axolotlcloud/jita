@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
 )
 
@@ -152,7 +153,7 @@ func matchesQuery(ar *v1alpha1.AccessRequest, needle string) bool {
 		}
 	}
 	if a := ar.Status.Approver; a != nil {
-		return strings.Contains(strings.ToLower(a.Name+" "+a.Email), needle)
+		return strings.Contains(strings.ToLower(a.DisplayName+" "+catalog.FormatClaims(a.Claims)), needle)
 	}
 	return false
 }
@@ -212,6 +213,12 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderError(w, r, http.StatusServiceUnavailable, "Request unavailable", "jita can't read this request right now. Try again shortly.")
 		return
 	}
+	match, canAct := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claims(), ar.Spec.Grant)
+	if !canAct {
+		s.metrics.decisions.WithLabelValues(action, "forbidden").Inc()
+		s.renderError(w, r, http.StatusForbidden, "Not allowed", "You aren't listed as an approver for this grant.")
+		return
+	}
 	rv := s.viewRequest(&ar, v.catalog, v, detailReasonRunes)
 
 	switch {
@@ -240,7 +247,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.metrics.decisions.WithLabelValues(action, "step_up").Inc()
 		d := s.page(r, v, "Sign in again")
 		d.Request = &rv
-		d.Next = "/login?stepup=1&next=" + url.QueryEscape("/requests/"+url.PathEscape(ar.Name)+"?reauth=1")
+		d.Next = "/login?source=" + url.QueryEscape(v.sess.Source) + "&stepup=1&next=" + url.QueryEscape("/requests/"+url.PathEscape(ar.Name)+"?reauth=1")
 		s.render(w, r, http.StatusOK, "stepup", d)
 		return
 	}
@@ -252,7 +259,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		ar.Status.Phase = v1alpha1.PhaseApproved
 		ar.Status.ApprovedBy = v.sess.approvedBy()
 		ar.Status.ApprovedAt = &now
-		ar.Status.Approver = &v1alpha1.ApproverDetails{Name: v.sess.displayName(), Email: v.match.Email, Group: v.match.Group}
+		ar.Status.Approver = &v1alpha1.ApproverDetails{DisplayName: v.sess.approverDisplayName(), Claims: match.Claims}
 	case "deny", "revoke":
 		ar.Status.Phase = v1alpha1.PhaseDenied
 		if action == "revoke" {
@@ -265,8 +272,8 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 	logAttrs := []any{
 		"action", action, "request", ar.Name, "grant", ar.Spec.Grant, "target", ar.Spec.Target,
 		"requester", rv.Requester, "highImpact", rv.HighImpact,
-		"approvedBy", v.sess.approvedBy(), "approverName", v.sess.displayName(), "approverEmail", v.sess.Email,
-		"matchedGroup", v.match.Group,
+		"source", v.sess.Source, "approvedBy", v.sess.approvedBy(), "approverName", v.sess.displayName(), "approverEmail", v.sess.Email,
+		"matchedClaims", catalog.FormatClaims(match.Claims),
 	}
 	if err := s.store.Writer.Status().Update(r.Context(), &ar); err != nil {
 		s.metrics.decisions.WithLabelValues(action, "error").Inc()

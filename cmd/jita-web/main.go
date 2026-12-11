@@ -95,9 +95,13 @@ func run() error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 
-	auth, err := web.NewOIDCAuthenticator(cfg)
+	oidcAuths, err := web.NewOIDCAuthenticators(cfg)
 	if err != nil {
 		return err
+	}
+	auths := make(map[string]web.Authenticator, len(oidcAuths))
+	for name, a := range oidcAuths {
+		auths[name] = a
 	}
 	notifiers, err := buildNotifiers(cfg)
 	if err != nil {
@@ -110,13 +114,13 @@ func run() error {
 		srv.NotificationResult(name, kind, err)
 	}, notifiers...)
 	srv, err = web.New(web.Options{
-		Config:        cfg,
-		Logger:        log,
-		Store:         web.Store{Cache: cl.GetClient(), API: cl.GetAPIReader(), Writer: cl.GetClient()},
-		Authenticator: auth,
-		Notifier:      dispatcher,
-		Registry:      reg,
-		SessionKeys:   keys,
+		Config:         cfg,
+		Logger:         log,
+		Store:          web.Store{Cache: cl.GetClient(), API: cl.GetAPIReader(), Writer: cl.GetClient()},
+		Authenticators: auths,
+		Notifier:       dispatcher,
+		Registry:       reg,
+		SessionKeys:    keys,
 		Ready: func() bool {
 			select {
 			case <-synced:
@@ -142,9 +146,15 @@ func run() error {
 			log.Info("cache synced")
 		}
 	}()
-	go func() {
-		_ = auth.Discover(ctx, func(err error) { log.Warn("OIDC discovery failed; retrying", "error", err.Error()) })
-	}()
+	for name, a := range oidcAuths {
+		go func(source string, auth interface {
+			Discover(context.Context, func(error)) error
+		}) {
+			_ = auth.Discover(ctx, func(err error) {
+				log.Warn("OIDC discovery failed; retrying", "source", source, "error", err.Error())
+			})
+		}(name, a)
+	}
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()

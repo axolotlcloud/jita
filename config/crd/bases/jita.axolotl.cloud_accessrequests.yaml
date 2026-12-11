@@ -149,27 +149,63 @@ spec:
                 type: string
               approvedBy:
                 description: |-
-                  ApprovedBy identifies the approver: a Kubernetes username for CLI
-                  approvals, or oidc:<issuer>#<subject> for web approvals.
+                  ApprovedBy identifies the approver as <source>:<identity>, such as
+                  kubernetes:<username> for CLI approvals or sso:<subject> for web
+                  approvals.
                 type: string
               approver:
                 description: |-
-                  Approver describes the approver. Name is for display only; email and
-                  group record how the approver matched the AccessCatalog's approvers.
+                  Approver describes the approver. DisplayName is optional and
+                  informational only; claims record only the matched and verified-absent
+                  claim values that satisfied the matched AccessCatalog entry.
                 properties:
-                  email:
-                    description: Email is the approver's verified email, when the
-                      approver matched by email.
-                    maxLength: 320
-                    type: string
-                  group:
+                  claims:
+                    additionalProperties:
+                      description: ClaimRecord records the matched and verified-absent
+                        values for one claim.
+                      properties:
+                        absent:
+                          description: |-
+                            Absent holds the values verified absent from the claim for notValues
+                            conditions.
+                          items:
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                          maxItems: 8
+                          type: array
+                          x-kubernetes-list-type: set
+                        matched:
+                          description: Matched holds the claim values that satisfied
+                            values conditions.
+                          items:
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                          maxItems: 4
+                          type: array
+                          x-kubernetes-list-type: set
+                      type: object
+                      x-kubernetes-validations:
+                      - message: set at least one of matched or absent
+                        rule: (has(self.matched) && self.matched.size() > 0) || (has(self.absent)
+                          && self.absent.size() > 0)
+                      - message: a value can't be both matched and absent
+                        rule: '!has(self.matched) || !has(self.absent) || self.matched.all(v,
+                          !(v in self.absent))'
                     description: |-
-                      Group is the OIDC or Kubernetes group the approver matched by, when
-                      the approver matched by group.
-                    maxLength: 256
-                    type: string
-                  name:
-                    description: Name is the approver's display name.
+                      Claims holds only the matched and verified-absent claim values that
+                      satisfied the matched AccessCatalog approver entry.
+                    maxProperties: 4
+                    type: object
+                    x-kubernetes-validations:
+                    - message: claim names must be 1-128 characters matching ^[A-Za-z0-9_./:-]+$
+                      rule: self.all(k, size(k) >= 1 && size(k) <= 128 && k.matches('^[A-Za-z0-9_./:-]+$'))
+                  displayName:
+                    description: |-
+                      DisplayName is an optional, informational display name for the approver,
+                      set only by external approval sources. It is never used for matching or
+                      re-checks; UIs fall back to status.approvedBy when it is omitted.
                     maxLength: 256
                     type: string
                 type: object
@@ -239,8 +275,8 @@ spec:
                 type: string
               decidedBy:
                 description: |-
-                  DecidedBy is the username of whoever denied or revoked the request.
-                  It's empty when the controller ended the request.
+                  DecidedBy identifies who denied or revoked the request as
+                  <source>:<identity>. It's empty when the controller ended the request.
                 type: string
               decisionReason:
                 description: DecisionReason is the optional reason given for denying

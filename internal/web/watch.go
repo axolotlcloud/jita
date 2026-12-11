@@ -61,7 +61,7 @@ func (s *Server) event(kind notify.EventKind, ar *v1alpha1.AccessRequest) notify
 	case v1alpha1.PhaseApproved:
 		ev.DecidedBy = ar.Status.ApprovedBy
 		if a := ar.Status.Approver; a != nil {
-			ev.DecidedByName = a.Name
+			ev.DecidedByName = a.DisplayName
 		}
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseRevoked:
 		ev.DecidedBy = ar.Status.DecidedBy

@@ -380,6 +380,8 @@ textarea { resize: vertical; min-height: 64px; }
 .signin-mark .logo { width: 56px; height: 56px; }
 .signin .lede { max-width: 40ch; }
 .signin .btn { width: auto; }
+.signin-actions { display: grid; gap: 10px; justify-items: center; }
+.signin-actions p { margin: 0; }
 
 .code { margin: 0; padding: 12px 14px; border-radius: var(--radius-sm); background: var(--surface-2); overflow-x: auto; font-size: 0.85rem; }
 

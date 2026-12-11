@@ -44,12 +44,12 @@ type Store struct {
 
 // Options configure a Server.
 type Options struct {
-	Config        *Config
-	Logger        *slog.Logger
-	Store         Store
-	Authenticator Authenticator
-	Notifier      *notify.Dispatcher
-	Registry      prometheus.Registerer
+	Config         *Config
+	Logger         *slog.Logger
+	Store          Store
+	Authenticators map[string]Authenticator
+	Notifier       *notify.Dispatcher
+	Registry       prometheus.Registerer
 	// SessionKeys is the content of the session key file.
 	SessionKeys []byte
 	// Ready reports whether the cache has synced.
@@ -62,7 +62,7 @@ type Server struct {
 	cfg      *Config
 	log      *slog.Logger
 	store    Store
-	auth     Authenticator
+	auths    map[string]Authenticator
 	notifier *notify.Dispatcher
 	metrics  *metrics
 	hub      *hub
@@ -83,8 +83,16 @@ type Server struct {
 
 // New returns a Server.
 func New(opts Options) (*Server, error) {
-	if opts.Config == nil || opts.Authenticator == nil || opts.Store.Cache == nil || opts.Store.API == nil || opts.Store.Writer == nil {
-		return nil, errors.New("web: config, authenticator, and store are required")
+	if opts.Config == nil || len(opts.Authenticators) == 0 || opts.Store.Cache == nil || opts.Store.API == nil || opts.Store.Writer == nil {
+		return nil, errors.New("web: config, authenticators, and store are required")
+	}
+	auths := make(map[string]Authenticator, len(opts.Config.Sources))
+	for _, src := range opts.Config.Sources {
+		a := opts.Authenticators[src.Name]
+		if a == nil {
+			return nil, fmt.Errorf("web: missing authenticator for source %q", src.Name)
+		}
+		auths[src.Name] = a
 	}
 	sessions, err := newSealer(opts.SessionKeys, "session")
 	if err != nil {
@@ -102,7 +110,7 @@ func New(opts Options) (*Server, error) {
 		cfg:             opts.Config,
 		log:             opts.Logger,
 		store:           opts.Store,
-		auth:            opts.Authenticator,
+		auths:           auths,
 		notifier:        opts.Notifier,
 		hub:             newHub(),
 		revoked:         newRevocations(),
@@ -200,7 +208,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /static/", s.static)
 	mux.HandleFunc("GET /signin", s.handleSignIn)
 	mux.HandleFunc("GET /login", s.handleLogin)
-	mux.HandleFunc("GET /callback", s.handleCallback)
+	mux.HandleFunc("GET /callback/{source}", s.handleCallback)
 	mux.HandleFunc("POST /logout", s.handleLogout)
 	mux.HandleFunc("GET /{$}", s.approver(s.handlePending))
 	mux.HandleFunc("GET /active", s.approver(s.handleActive))
@@ -213,9 +221,15 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
-	if !s.ready() || !s.auth.Ready() {
+	if !s.ready() {
 		http.Error(w, "not ready", http.StatusServiceUnavailable)
 		return
+	}
+	for _, src := range s.cfg.Sources {
+		if a := s.auths[src.Name]; a == nil || !a.Ready() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	_, _ = w.Write([]byte("ok"))
 }
@@ -302,7 +316,6 @@ func (s *Server) sameOrigin(r *http.Request) bool {
 // viewer is a signed-in approver.
 type viewer struct {
 	sess    *session
-	match   catalog.OIDCMatch
 	catalog *v1alpha1.AccessCatalog
 }
 
@@ -329,8 +342,7 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 			s.renderError(w, r, http.StatusServiceUnavailable, "Catalog unavailable", "jita can't read the AccessCatalog right now, so it can't check who may approve. Try again shortly.")
 			return
 		}
-		m, ok := catalog.MatchOIDCApprover(ac, sess.identity())
-		if !ok {
+		if _, ok := catalog.MatchSourceApprover(ac, sess.Source, sess.claims(), ""); !ok {
 			if r.URL.Path == "/events" {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
@@ -342,16 +354,16 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 			s.render(w, r, http.StatusForbidden, "notapprover", data)
 			return
 		}
-		h(w, r, &viewer{sess: sess, match: m, catalog: ac})
+		h(w, r, &viewer{sess: sess, catalog: ac})
 	}
 }
 
 // approverSnippet returns a catalog entry for sess. JSON strings are valid
 // YAML scalars, so json.Marshal quotes both values safely.
 func approverSnippet(sess *session) string {
-	issuer, _ := json.Marshal(sess.Issuer)
+	src, _ := json.Marshal(sess.Source)
 	subject, _ := json.Marshal(sess.Subject)
-	return fmt.Sprintf("approvers:\n  - oidc:\n      issuer: %s\n      subject: %s", issuer, subject)
+	return fmt.Sprintf("approvers:\n  - source: %s\n    when:\n      - claim: sub\n        values:\n          - %s", src, subject)
 }
 
 func (s *Server) catalog(ctx context.Context) (*v1alpha1.AccessCatalog, error) {

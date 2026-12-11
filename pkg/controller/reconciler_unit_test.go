@@ -50,7 +50,8 @@ func TestReconcileRefusesApprovalAfterPendingDeadline(t *testing.T) {
 		Spec: v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: "mock-deploy", Reason: "test"},
 		Status: v1alpha1.AccessRequestStatus{
 			Phase:      v1alpha1.PhaseApproved,
-			ApprovedBy: "alice",
+			ApprovedBy: "kubernetes:alice",
+			Approver:   aliceApprover(),
 			ApprovedAt: &approvedAt,
 		},
 	}

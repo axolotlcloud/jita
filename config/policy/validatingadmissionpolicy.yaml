@@ -27,12 +27,21 @@ spec:
       expression: "['system:serviceaccount:jita-system:jita-controller']"
     - name: isController
       expression: "request.userInfo.username in variables.controllerUsernames"
-    # The jita-web ServiceAccount. Change this if you deploy jita-web under
-    # another name or namespace.
-    - name: webServiceAccount
-      expression: "'system:serviceaccount:jita-system:jita-web'"
-    - name: isWeb
-      expression: "request.userInfo.username == variables.webServiceAccount"
+    # Maps each external approver source name to the ServiceAccount allowed to
+    # record approvals, denials, and revocations for it. Multiple sources may
+    # share one ServiceAccount (such as jita-web). The built-in kubernetes
+    # source cannot be bound here.
+    - name: approverSources
+      expression: >-
+        {
+          'sso': 'system:serviceaccount:jita-system:jita-web'
+        }
+    - name: callerSources
+      expression: >-
+        variables.approverSources.filter(s,
+          s != 'kubernetes' && variables.approverSources[s] == request.userInfo.username)
+    - name: isApproverSource
+      expression: "variables.callerSources.size() > 0"
     # Keep this equal to the controller's --pending-timeout.
     - name: pendingTimeout
       expression: "duration('1h')"
@@ -93,63 +102,114 @@ spec:
       expression: >-
         variables.isStatus && variables.oldPhase != variables.newPhase &&
         variables.newPhase in ['Denied', 'Revoked']
-    # Whether status.decidedBy names the identity writing it.
+    # Whether status.decidedBy names the Kubernetes identity writing it.
     - name: decidedByCaller
-      expression: "object.?status.?decidedBy.orValue('') == request.userInfo.username"
+      expression: "object.?status.?decidedBy.orValue('') == 'kubernetes:' + request.userInfo.username"
     - name: approvedBy
       expression: "object.?status.?approvedBy.orValue('')"
-    - name: approverEmail
-      expression: "object.?status.?approver.?email.orValue('')"
-    - name: approverGroup
-      expression: "object.?status.?approver.?group.orValue('')"
-    # A Kubernetes approver: listed by username, or a member of a listed group.
-    # ServiceAccounts are approvers only when listed by username.
+    - name: approverClaims
+      expression: "object.?status.?approver.?claims.orValue({})"
+    # Verifies every claim recorded by a direct Kubernetes approver against
+    # request.userInfo, so a user cannot claim a username, uid, group, or extra
+    # value they do not hold, nor claim a value they hold is absent.
+    - name: kubernetesClaimsMatchUserInfo
+      expression: >-
+        size(variables.approverClaims) > 0 &&
+        variables.approverClaims.all(k,
+          k == 'username'
+            ? (variables.approverClaims[k].?matched.orValue([]).size() == 0 ||
+                variables.approverClaims[k].?matched.orValue([]) == [request.userInfo.username]) &&
+              !(request.userInfo.username in variables.approverClaims[k].?absent.orValue([]))
+          : k == 'uid'
+            ? (variables.approverClaims[k].?matched.orValue([]).size() == 0 ||
+                (has(request.userInfo.uid) && request.userInfo.uid != '' &&
+                  variables.approverClaims[k].?matched.orValue([]) == [request.userInfo.uid])) &&
+              (!has(request.userInfo.uid) || request.userInfo.uid == '' ||
+                !(request.userInfo.uid in variables.approverClaims[k].?absent.orValue([])))
+          : k == 'groups'
+            ? variables.approverClaims[k].?matched.orValue([]).all(v, v in request.userInfo.?groups.orValue([])) &&
+              variables.approverClaims[k].?absent.orValue([]).all(v, !(v in request.userInfo.?groups.orValue([])))
+          : k.startsWith('extra.') && size(k) > 6 && (
+            k.substring(6) in request.userInfo.?extra.orValue({})
+              ? variables.approverClaims[k].?matched.orValue([]).all(v, v in request.userInfo.extra[k.substring(6)]) &&
+                variables.approverClaims[k].?absent.orValue([]).all(v, !(v in request.userInfo.extra[k.substring(6)]))
+              : variables.approverClaims[k].?matched.orValue([]).size() == 0))
+    # A direct Kubernetes approver (used for deny/revoke): checked directly
+    # against request.userInfo. ServiceAccounts match only entries naming their
+    # username in values.
     - name: isKubernetesApprover
       expression: >-
         has(params.spec.approvers) &&
-        params.spec.approvers.exists(a, has(a.kubernetes) && (
-          (has(a.kubernetes.username) && a.kubernetes.username == request.userInfo.username) ||
-          (has(a.kubernetes.group) &&
-            !request.userInfo.username.startsWith('system:serviceaccount:') &&
-            a.kubernetes.group in request.userInfo.?groups.orValue([]))
-        ))
-    # Whether a Kubernetes approval records how its approver matched: listed
-    # by username with no status.approver.group, or by the group in it.
+        params.spec.approvers.exists(a,
+          a.source == 'kubernetes' &&
+          (!has(a.grants) || a.grants.size() == 0 || object.spec.grant in a.grants) &&
+          (!request.userInfo.username.startsWith('system:serviceaccount:') ||
+            a.when.exists(w, w.claim == 'username' && has(w.values) && w.values.size() > 0)) &&
+          a.when.all(w,
+            w.claim == 'username'
+              ? (!has(w.values) || w.values.size() == 0 || request.userInfo.username in w.values) &&
+                (!has(w.notValues) || !(request.userInfo.username in w.notValues))
+            : w.claim == 'uid'
+              ? (!has(w.values) || w.values.size() == 0 || (has(request.userInfo.uid) && request.userInfo.uid in w.values)) &&
+                (!has(w.notValues) || !has(request.userInfo.uid) || !(request.userInfo.uid in w.notValues))
+            : w.claim == 'groups'
+              ? (!has(w.values) || w.values.size() == 0 || request.userInfo.?groups.orValue([]).exists(g, g in w.values)) &&
+                (!has(w.notValues) || w.notValues.all(v, !(v in request.userInfo.?groups.orValue([]))))
+            : w.claim.startsWith('extra.') && size(w.claim) > 6 && (
+              w.claim.substring(6) in request.userInfo.?extra.orValue({})
+                ? (!has(w.values) || w.values.size() == 0 || request.userInfo.extra[w.claim.substring(6)].exists(v, v in w.values)) &&
+                  (!has(w.notValues) || w.notValues.all(v, !(v in request.userInfo.extra[w.claim.substring(6)])))
+                : (!has(w.values) || w.values.size() == 0))))
+    # Whether a Kubernetes approval records verified claims that satisfy an
+    # approver entry for source kubernetes and this grant.
     - name: approvalRecordsKubernetesApprover
       expression: >-
+        variables.kubernetesClaimsMatchUserInfo &&
         has(params.spec.approvers) &&
-        params.spec.approvers.exists(a, has(a.kubernetes) && (
-          (has(a.kubernetes.username) && a.kubernetes.username == request.userInfo.username &&
-            variables.approverGroup == '') ||
-          (has(a.kubernetes.group) &&
-            !request.userInfo.username.startsWith('system:serviceaccount:') &&
-            a.kubernetes.group in request.userInfo.?groups.orValue([]) &&
-            variables.approverGroup == a.kubernetes.group)
-        ))
-    # Whether status.approvedBy is oidc:<issuer>#<subject> for an OIDC approver.
-    # Email and group approvers are matched through status.approver, which
-    # records only the email or group that matched.
-    - name: approvalRecordsOIDCApprover
+        params.spec.approvers.exists(a,
+          a.source == 'kubernetes' &&
+          (!has(a.grants) || a.grants.size() == 0 || object.spec.grant in a.grants) &&
+          (!request.userInfo.username.startsWith('system:serviceaccount:') ||
+            a.when.exists(w, w.claim == 'username' && has(w.values) && w.values.size() > 0)) &&
+          a.when.all(w,
+            w.claim in variables.approverClaims &&
+            (!has(w.values) || w.values.size() == 0 ||
+              variables.approverClaims[w.claim].?matched.orValue([]).exists(v, v in w.values)) &&
+            (!has(w.notValues) || w.notValues.size() == 0 ||
+              w.notValues.all(v, v in variables.approverClaims[w.claim].?absent.orValue([])))))
+    # Whether status.approvedBy is <source>:<identity> for a source bound to
+    # this caller and status.approver.claims satisfies an entry for that source
+    # and grant.
+    - name: approvalRecordsSourceApprover
+      expression: >-
+        size(variables.approverClaims) > 0 &&
+        has(params.spec.approvers) &&
+        params.spec.approvers.exists(a,
+          a.source in variables.callerSources &&
+          (!has(a.grants) || a.grants.size() == 0 || object.spec.grant in a.grants) &&
+          variables.approvedBy.startsWith(a.source + ':') &&
+          size(variables.approvedBy) > size(a.source + ':') &&
+          (!('sub' in variables.approverClaims) || (
+            (variables.approverClaims['sub'].?matched.orValue([]).size() == 0 ||
+              variables.approverClaims['sub'].?matched.orValue([]) == [variables.approvedBy.substring(size(a.source) + 1)]) &&
+            !(variables.approvedBy.substring(size(a.source) + 1) in variables.approverClaims['sub'].?absent.orValue([]))
+          )) &&
+          a.when.all(w,
+            w.claim in variables.approverClaims &&
+            (!has(w.values) || w.values.size() == 0 ||
+              variables.approverClaims[w.claim].?matched.orValue([]).exists(v, v in w.values)) &&
+            (!has(w.notValues) || w.notValues.size() == 0 ||
+              w.notValues.all(v, v in variables.approverClaims[w.claim].?absent.orValue([])))))
+    # Whether status.decidedBy is <source>:<identity> for a source bound to
+    # this caller that has an approver covering this grant.
+    - name: decidedBySourceApprover
       expression: >-
         has(params.spec.approvers) &&
-        params.spec.approvers.exists(a, has(a.oidc) &&
-          variables.approvedBy.startsWith('oidc:' + a.oidc.issuer + '#') &&
-          size(variables.approvedBy) > size('oidc:' + a.oidc.issuer + '#') &&
-          (has(a.oidc.subject)
-            ? variables.approvedBy == 'oidc:' + a.oidc.issuer + '#' + a.oidc.subject &&
-              variables.approverEmail == '' && variables.approverGroup == ''
-            : has(a.oidc.email)
-            ? variables.approverEmail != '' && variables.approverEmail.lowerAscii() == a.oidc.email.lowerAscii() &&
-              variables.approverGroup == ''
-            : has(a.oidc.group) && variables.approverGroup == a.oidc.group && variables.approverEmail == ''))
-    # Whether status.decidedBy is oidc:<issuer>#<subject> for an issuer with
-    # OIDC approvers.
-    - name: decidedByOIDCApprover
-      expression: >-
-        has(params.spec.approvers) &&
-        params.spec.approvers.exists(a, has(a.oidc) &&
-          object.?status.?decidedBy.orValue('').startsWith('oidc:' + a.oidc.issuer + '#') &&
-          size(object.?status.?decidedBy.orValue('')) > size('oidc:' + a.oidc.issuer + '#'))
+        params.spec.approvers.exists(a,
+          a.source in variables.callerSources &&
+          (!has(a.grants) || a.grants.size() == 0 || object.spec.grant in a.grants) &&
+          object.?status.?decidedBy.orValue('').startsWith(a.source + ':') &&
+          size(object.?status.?decidedBy.orValue('')) > size(a.source + ':'))
     - name: checkCatalog
       expression: "variables.isCreate || variables.isTransitionToApproved"
     - name: matchingGrants
@@ -206,40 +266,31 @@ spec:
         )
       message: "a request can only be approved while Pending, with status.approvedAt before its pending deadline"
     - expression: >-
-        !variables.isTransitionToApproved || variables.isWeb ||
-        variables.approvedBy == request.userInfo.username
-      message: "status.approvedBy must match the approving user on transition to Approved"
+        !variables.isTransitionToApproved || variables.isApproverSource ||
+        variables.approvedBy == 'kubernetes:' + request.userInfo.username
+      message: "status.approvedBy must be kubernetes:<username> for the approving user on transition to Approved"
     - expression: >-
-        !variables.isTransitionToApproved || variables.isWeb ||
+        !variables.isTransitionToApproved || variables.isApproverSource ||
         variables.approvalRecordsKubernetesApprover
-      message: "only approvers in the default AccessCatalog may approve requests"
-    # oidc:<issuer URL>#<subject> identities come only from the web
-    # interface, even if a Kubernetes username has that form.
+      message: "only approvers in the default AccessCatalog may approve requests for this grant"
+    # A display name only comes from an external approval source.
     - expression: >-
-        variables.isWeb || variables.isController || !(
-          (variables.isTransitionToApproved && variables.approvedBy.matches('^oidc:https?://[^#]*#')) ||
-          (variables.isDecision && object.?status.?decidedBy.orValue('').matches('^oidc:https?://[^#]*#'))
-        )
-      message: "only the web interface may record oidc:<issuer>#<subject> identities"
-    # A display name or email from the identity provider only comes from the
-    # web interface.
+        !variables.isTransitionToApproved || variables.isApproverSource ||
+        object.?status.?approver.?displayName.orValue('') == ''
+      message: "only an approver source service may set status.approver.displayName"
     - expression: >-
-        !variables.isTransitionToApproved || variables.isWeb ||
-        (object.?status.?approver.?name.orValue('') == '' && variables.approverEmail == '')
-      message: "only the web interface may set status.approver.name and status.approver.email"
+        !(variables.isApproverSource && variables.isTransitionToApproved) || variables.approvalRecordsSourceApprover
+      message: "status.approvedBy must be <source>:<identity> for an approver in the default AccessCatalog bound to this source"
     - expression: >-
-        !(variables.isWeb && variables.isTransitionToApproved) || variables.approvalRecordsOIDCApprover
-      message: "status.approvedBy must be oidc:<issuer>#<subject> for an OIDC approver in the default AccessCatalog"
+        !variables.isDecision || variables.isController || variables.isApproverSource || variables.isKubernetesApprover
+      message: "only approvers in the default AccessCatalog may deny or revoke requests for this grant"
+    - expression: "!variables.isApproverSource || variables.isStatus"
+      message: "an approver source service may only write AccessRequest status"
     - expression: >-
-        !variables.isDecision || variables.isController || variables.isWeb || variables.isKubernetesApprover
-      message: "only approvers in the default AccessCatalog may deny or revoke requests"
-    - expression: "!variables.isWeb || variables.isStatus"
-      message: "the web interface may only write AccessRequest status"
-    - expression: >-
-        !(variables.isWeb && variables.isStatus) ||
+        !(variables.isApproverSource && variables.isStatus) ||
         (variables.oldPhase == 'Pending' && variables.newPhase in ['Approved', 'Denied']) ||
         (variables.oldPhase in ['Approved', 'Granted'] && variables.newPhase == 'Revoked')
-      message: "the web interface may only approve or deny Pending requests and revoke Approved or Granted requests"
+      message: "an approver source service may only approve or deny Pending requests and revoke Approved or Granted requests"
     - expression: >-
         !variables.isStatus || variables.isController || !variables.controllerFieldsChanged
       message: "only the jita controller can set status.provider, status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
@@ -259,7 +310,7 @@ spec:
       message: "status.decidedBy, status.decidedAt, and status.decisionReason can only be set when denying or revoking"
     - expression: >-
         !variables.isDecision || variables.isController ||
-        (variables.isWeb ? variables.decidedByOIDCApprover : variables.decidedByCaller)
+        (variables.isApproverSource ? variables.decidedBySourceApprover : variables.decidedByCaller)
       message: "status.decidedBy must match the user denying or revoking the request"
     - expression: >-
         !(

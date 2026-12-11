@@ -76,71 +76,70 @@ type ServiceAccountReference struct {
 	Name string `json:"name"`
 }
 
-// Approver identifies who may approve, deny, and revoke requests. Set exactly
-// one of oidc or kubernetes.
+// ClaimCondition matches when the named claim holds at least one value from
+// Values (when set) and none of the values in NotValues (when set). Matching
+// is exact and case-sensitive.
 //
-// +kubebuilder:validation:XValidation:rule="has(self.oidc) != has(self.kubernetes)",message="set exactly one of oidc or kubernetes"
+// +kubebuilder:validation:XValidation:rule="(has(self.values) && self.values.size() > 0) || (has(self.notValues) && self.notValues.size() > 0)",message="set at least one of values or notValues"
+type ClaimCondition struct {
+	// Claim names a top-level claim for the approver's source: for kubernetes,
+	// username, uid, groups, or extra.<key>; for OIDC sources, any top-level
+	// ID token claim (such as sub, email, groups, or amr).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_./:-]+$`
+	Claim string `json:"claim"`
+
+	// Values is a set of accepted values for Claim (any one matches).
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	Values []string `json:"values,omitempty"`
+
+	// NotValues is a set of disallowed values for Claim (none may be present).
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	NotValues []string `json:"notValues,omitempty"`
+}
+
+// Approver identifies who may approve, deny, and revoke requests. All
+// conditions in When must hold.
+//
+// +kubebuilder:validation:XValidation:rule="self.source != 'kubernetes' || self.when.all(w, w.claim in ['username', 'uid', 'groups'] || (w.claim.startsWith('extra.') && size(w.claim) > 6))",message="kubernetes approver claims must be username, uid, groups, or extra.<key>"
 type Approver struct {
-	// OIDC matches identities that sign in to the web interface.
-	// +optional
-	OIDC *OIDCApprover `json:"oidc,omitempty"`
-
-	// Kubernetes matches a Kubernetes user or group that approves with the CLI.
-	// +optional
-	Kubernetes *KubernetesApprover `json:"kubernetes,omitempty"`
-}
-
-// OIDCApprover matches web interface identities from one issuer by their
-// subject, verified email, or group. Set exactly one of subject, email, or
-// group.
-//
-// +kubebuilder:validation:XValidation:rule="(has(self.subject) ? 1 : 0) + (has(self.email) ? 1 : 0) + (has(self.group) ? 1 : 0) == 1",message="set exactly one of subject, email, or group"
-type OIDCApprover struct {
-	// Issuer is the identity provider's issuer URL, exactly as it appears in
-	// the iss claim.
+	// Source names the approval source: kubernetes for direct Kubernetes
+	// users, or an external source bound in the admission policy (for example
+	// sso or slack).
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=512
-	// +kubebuilder:validation:Pattern=`^https?://[^\s#?]+$`
-	Issuer string `json:"issuer"`
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`
+	Source string `json:"source"`
 
-	// Subject matches the sub claim.
-	// +optional
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=256
-	Subject string `json:"subject,omitempty"`
+	// When lists the claim conditions that must all hold for this entry to match.
+	// +listType=atomic
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=4
+	When []ClaimCondition `json:"when"`
 
-	// Email matches a verified email claim, ignoring ASCII case.
+	// Grants restricts this approver to the named catalog grants. When empty,
+	// the approver may act on any grant.
 	// +optional
-	// +kubebuilder:validation:MaxLength=320
-	// +kubebuilder:validation:Pattern=`^[^@\s]+@[^@\s]+$`
-	Email string `json:"email,omitempty"`
-
-	// Group matches one value of the groups claim.
-	// +optional
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=256
-	Group string `json:"group,omitempty"`
-}
-
-// KubernetesApprover matches a Kubernetes user by username or group. Set
-// exactly one. A ServiceAccount is an approver only when listed by username.
-//
-// +kubebuilder:validation:XValidation:rule="has(self.username) != has(self.group)",message="set exactly one of username or group"
-type KubernetesApprover struct {
-	// Username is the approver's Kubernetes username.
-	// +optional
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=512
-	Username string `json:"username,omitempty"`
-
-	// Group is a Kubernetes group whose members are approvers.
-	// +optional
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=512
-	Group string `json:"group,omitempty"`
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=40
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Grants []string `json:"grants,omitempty"`
 }
 
 // AccessCatalogSpec defines who may request access and the grants they may request.
+//
+// +kubebuilder:validation:XValidation:rule="self.approvers.all(a, !has(a.grants) || a.grants.all(gn, self.grants.exists(g, g.name == gn)))",message="every name in approvers[].grants must match a grant in spec.grants"
 type AccessCatalogSpec struct {
 	// Subjects are the ServiceAccounts that may create AccessRequests. A grant
 	// is bound only to the subject that requested it.
@@ -155,7 +154,7 @@ type AccessCatalogSpec struct {
 	// and the controllers refuse approvals from anyone else.
 	// +listType=atomic
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=32
 	Approvers []Approver `json:"approvers"`
 
 	// Grants are the capabilities subjects can ask for.

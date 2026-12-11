@@ -175,6 +175,7 @@ func TestCLIIntegration(t *testing.T) {
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
 		ErrorIfCRDPathMissing: true,
 	}
+	env.ControlPlane.GetAPIServer().Configure().Set("authorization-mode", "Node,RBAC")
 	baseCfg, err := env.Start()
 	if err != nil {
 		t.Fatalf("start envtest: %v", err)
@@ -199,8 +200,9 @@ func TestCLIIntegration(t *testing.T) {
 	var accessCatalog v1alpha1.AccessCatalog
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
 	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers,
-		v1alpha1.Approver{Kubernetes: &v1alpha1.KubernetesApprover{Username: "alice"}},
-		v1alpha1.Approver{Kubernetes: &v1alpha1.KubernetesApprover{Group: "platform-admins"}},
+		v1alpha1.Approver{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}},
+		v1alpha1.Approver{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform-admins"}, NotValues: []string{"contractors"}}}},
+		v1alpha1.Approver{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
 	)
 	if err := adminClient.Update(ctx, &accessCatalog); err != nil {
 		t.Fatalf("add approver to AccessCatalog: %v", err)
@@ -214,7 +216,8 @@ func TestCLIIntegration(t *testing.T) {
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "requester_rbac.yaml"), &requesterRole, &requesterBinding)
 
 	var approverRole rbacv1.Role
-	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "approver_rbac.yaml"), &approverRole)
+	var approverClusterRole rbacv1.ClusterRole
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "approver_rbac.yaml"), &approverRole, &approverClusterRole)
 	approverBinding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-alice", Namespace: "jita"},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
@@ -225,18 +228,12 @@ func TestCLIIntegration(t *testing.T) {
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
 		Subjects:   []rbacv1.Subject{{Kind: "Group", Name: "platform-admins", APIGroup: rbacv1.GroupName}},
 	}
-	catalogReader := &rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{Name: "jita-catalog-reader"},
-		Rules: []rbacv1.PolicyRule{
-			{APIGroups: []string{"jita.axolotl.cloud"}, Resources: []string{"accesscatalogs"}, Verbs: []string{"get"}},
-		},
-	}
 	catalogReaderBinding := &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "jita-catalog-reader-platform-admins"},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "jita-catalog-reader"},
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-catalog-platform-admins"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "jita-approver"},
 		Subjects:   []rbacv1.Subject{{Kind: "Group", Name: "platform-admins", APIGroup: rbacv1.GroupName}},
 	}
-	for _, obj := range []client.Object{groupApproverBinding, catalogReader, catalogReaderBinding} {
+	for _, obj := range []client.Object{groupApproverBinding, catalogReaderBinding} {
 		if err := adminClient.Create(ctx, obj); err != nil {
 			t.Fatalf("create %T: %v", obj, err)
 		}
@@ -318,7 +315,7 @@ func TestCLIIntegration(t *testing.T) {
 		return ""
 	}
 
-	t.Run("a group approver's approval records the group", func(t *testing.T) {
+	t.Run("a group approver's approval records matched and absent claims", func(t *testing.T) {
 		done := make(chan error, 1)
 		go func() {
 			_, _, err := runCLI(t, ctx, requesterCfg, "request", "pod-exec", "app", "15m", "group approval")
@@ -335,10 +332,123 @@ func TestCLIIntegration(t *testing.T) {
 		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err != nil {
 			t.Fatalf("get request: %v", err)
 		}
-		if ar.Status.ApprovedBy != "heidi" || ar.Status.Approver == nil || ar.Status.Approver.Group != "platform-admins" {
-			t.Fatalf("approval = %q %+v, want heidi via platform-admins", ar.Status.ApprovedBy, ar.Status.Approver)
+		rec := ar.Status.Approver.Claims["groups"]
+		if ar.Status.ApprovedBy != "kubernetes:heidi" || ar.Status.Approver == nil ||
+			len(rec.Matched) != 1 || rec.Matched[0] != "platform-admins" ||
+			len(rec.Absent) != 1 || rec.Absent[0] != "contractors" {
+			t.Fatalf("approval = %q %+v, want kubernetes:heidi via groups={matched:[platform-admins] absent:[contractors]}", ar.Status.ApprovedBy, ar.Status.Approver)
 		}
 		if _, _, err := runCLI(t, ctx, requesterCfg, "release", reqName); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+	})
+
+	t.Run("fallback to username explains catalog read failure when policy rejects", func(t *testing.T) {
+		noCatalogBinding := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-nocatalog", Namespace: "jita"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
+			Subjects:   []rbacv1.Subject{{Kind: "User", Name: "no-catalog-group-user", APIGroup: rbacv1.GroupName}},
+		}
+		if err := adminClient.Create(ctx, noCatalogBinding); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		noCatalogCfg := rest.CopyConfig(baseCfg)
+		noCatalogCfg.Impersonate = rest.ImpersonationConfig{
+			UserName: "no-catalog-group-user",
+			Groups:   []string{"system:authenticated", "pod-leads"},
+		}
+		req := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "pod-exec-", Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				Grant:     "pod-exec",
+				Target:    "app",
+				Reason:    "fallback test",
+			},
+		}
+		reqClient, err := client.New(requesterCfg, client.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatalf("create requester client: %v", err)
+		}
+		if err := reqClient.Create(ctx, req); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		reqName := findNewestRequest(t, req.Name)
+		_, _, err = runCLI(t, ctx, noCatalogCfg, "approve", "--yes", reqName)
+		if err == nil || !strings.Contains(err.Error(), "could not read AccessCatalog") || !strings.Contains(err.Error(), "fell back to username claim only") {
+			t.Fatalf("expected clear catalog-read fallback error, got %v", err)
+		}
+		if _, _, err := runCLI(t, ctx, requesterCfg, "release", reqName); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+	})
+
+	t.Run("a grant-scoped CLI group approver can approve only its grants", func(t *testing.T) {
+		podLeadBinding := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-pod-leads", Namespace: "jita"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
+			Subjects:   []rbacv1.Subject{{Kind: "Group", Name: "pod-leads", APIGroup: rbacv1.GroupName}},
+		}
+		podLeadCatalog := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-catalog-pod-leads"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "jita-approver"},
+			Subjects:   []rbacv1.Subject{{Kind: "Group", Name: "pod-leads", APIGroup: rbacv1.GroupName}},
+		}
+		for _, obj := range []client.Object{podLeadBinding, podLeadCatalog} {
+			if err := adminClient.Create(ctx, obj); err != nil {
+				t.Fatalf("create %T: %v", obj, err)
+			}
+		}
+		leadCfg := rest.CopyConfig(baseCfg)
+		leadCfg.Impersonate = rest.ImpersonationConfig{
+			UserName: "ivan",
+			Groups:   []string{"system:authenticated", "pod-leads"},
+		}
+		// Cannot approve cluster-admin.
+		reqCluster := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "cluster-admin-", Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				Grant:     "cluster-admin",
+				Reason:    "check",
+			},
+		}
+		reqClient, err := client.New(requesterCfg, client.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatalf("create requester client: %v", err)
+		}
+		if err := reqClient.Create(ctx, reqCluster); err != nil {
+			t.Fatalf("create cluster-admin request: %v", err)
+		}
+		clusterName := findNewestRequest(t, reqCluster.Name)
+		if _, _, err := runCLI(t, ctx, leadCfg, "approve", "--yes", clusterName); err == nil {
+			t.Fatal("expected pod-leads to be refused approving cluster-admin")
+		}
+		if _, _, err := runCLI(t, ctx, requesterCfg, "release", clusterName); err != nil {
+			t.Fatalf("release cluster request: %v", err)
+		}
+
+		// Can approve pod-exec and records group pod-leads.
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := runCLI(t, ctx, requesterCfg, "request", "pod-exec", "app", "15m", "lead approval")
+			done <- err
+		}()
+		podName := findNewestRequest(t, "pod-exec-")
+		if _, _, err := runCLI(t, ctx, leadCfg, "approve", "--yes", podName); err != nil {
+			t.Fatalf("pod-leads approve pod-exec failed: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		var ar v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: podName}, &ar); err != nil {
+			t.Fatalf("get request: %v", err)
+		}
+		if ar.Status.ApprovedBy != "kubernetes:ivan" || ar.Status.Approver == nil || len(ar.Status.Approver.Claims["groups"].Matched) != 1 || ar.Status.Approver.Claims["groups"].Matched[0] != "pod-leads" {
+			t.Fatalf("approval = %q %+v, want kubernetes:ivan via groups={matched:[pod-leads]}", ar.Status.ApprovedBy, ar.Status.Approver)
+		}
+		if _, _, err := runCLI(t, ctx, requesterCfg, "release", podName); err != nil {
 			t.Fatalf("release: %v", err)
 		}
 	})
@@ -362,7 +472,7 @@ func TestCLIIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("jita approve failed: %v", err)
 		}
-		if !strings.Contains(out, "approved "+reqName+" as alice") {
+		if !strings.Contains(out, "approved "+reqName+" as kubernetes:alice") {
 			t.Fatalf("unexpected approve output: %q", out)
 		}
 		for _, want := range []string{"jita/jita-requester", "secrets-reader", "app", "30m0s", "read config", "Approve this request? [y/N]"} {
@@ -392,7 +502,7 @@ func TestCLIIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("jita ls failed: %v", err)
 		}
-		if !strings.Contains(lsOut, reqName) || !strings.Contains(lsOut, "jita/jita-requester") || !strings.Contains(lsOut, "Granted") || !strings.Contains(lsOut, "alice") {
+		if !strings.Contains(lsOut, reqName) || !strings.Contains(lsOut, "jita/jita-requester") || !strings.Contains(lsOut, "Granted") || !strings.Contains(lsOut, "kubernetes:alice") {
 			t.Fatalf("unexpected ls output:\n%s", lsOut)
 		}
 

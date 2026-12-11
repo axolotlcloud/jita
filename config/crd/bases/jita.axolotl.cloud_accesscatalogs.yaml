@@ -50,68 +50,90 @@ spec:
                   and the controllers refuse approvals from anyone else.
                 items:
                   description: |-
-                    Approver identifies who may approve, deny, and revoke requests. Set exactly
-                    one of oidc or kubernetes.
+                    Approver identifies who may approve, deny, and revoke requests. All
+                    conditions in When must hold.
                   properties:
-                    kubernetes:
-                      description: Kubernetes matches a Kubernetes user or group that
-                        approves with the CLI.
-                      properties:
-                        group:
-                          description: Group is a Kubernetes group whose members are
-                            approvers.
-                          maxLength: 512
-                          minLength: 1
-                          type: string
-                        username:
-                          description: Username is the approver's Kubernetes username.
-                          maxLength: 512
-                          minLength: 1
-                          type: string
-                      type: object
-                      x-kubernetes-validations:
-                      - message: set exactly one of username or group
-                        rule: has(self.username) != has(self.group)
-                    oidc:
-                      description: OIDC matches identities that sign in to the web
-                        interface.
-                      properties:
-                        email:
-                          description: Email matches a verified email claim, ignoring
-                            ASCII case.
-                          maxLength: 320
-                          pattern: ^[^@\s]+@[^@\s]+$
-                          type: string
-                        group:
-                          description: Group matches one value of the groups claim.
-                          maxLength: 256
-                          minLength: 1
-                          type: string
-                        issuer:
-                          description: |-
-                            Issuer is the identity provider's issuer URL, exactly as it appears in
-                            the iss claim.
-                          maxLength: 512
-                          minLength: 1
-                          pattern: ^https?://[^\s#?]+$
-                          type: string
-                        subject:
-                          description: Subject matches the sub claim.
-                          maxLength: 256
-                          minLength: 1
-                          type: string
-                      required:
-                      - issuer
-                      type: object
-                      x-kubernetes-validations:
-                      - message: set exactly one of subject, email, or group
-                        rule: '(has(self.subject) ? 1 : 0) + (has(self.email) ? 1
-                          : 0) + (has(self.group) ? 1 : 0) == 1'
+                    grants:
+                      description: |-
+                        Grants restricts this approver to the named catalog grants. When empty,
+                        the approver may act on any grant.
+                      items:
+                        maxLength: 40
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      maxItems: 32
+                      type: array
+                      x-kubernetes-list-type: set
+                    source:
+                      description: |-
+                        Source names the approval source: kubernetes for direct Kubernetes
+                        users, or an external source bound in the admission policy (for example
+                        sso or slack).
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
+                      type: string
+                    when:
+                      description: When lists the claim conditions that must all hold
+                        for this entry to match.
+                      items:
+                        description: |-
+                          ClaimCondition matches when the named claim holds at least one value from
+                          Values (when set) and none of the values in NotValues (when set). Matching
+                          is exact and case-sensitive.
+                        properties:
+                          claim:
+                            description: |-
+                              Claim names a top-level claim for the approver's source: for kubernetes,
+                              username, uid, groups, or extra.<key>; for OIDC sources, any top-level
+                              ID token claim (such as sub, email, groups, or amr).
+                            maxLength: 128
+                            minLength: 1
+                            pattern: ^[A-Za-z0-9_./:-]+$
+                            type: string
+                          notValues:
+                            description: NotValues is a set of disallowed values for
+                              Claim (none may be present).
+                            items:
+                              maxLength: 256
+                              minLength: 1
+                              type: string
+                            maxItems: 8
+                            type: array
+                            x-kubernetes-list-type: set
+                          values:
+                            description: Values is a set of accepted values for Claim
+                              (any one matches).
+                            items:
+                              maxLength: 256
+                              minLength: 1
+                              type: string
+                            maxItems: 8
+                            type: array
+                            x-kubernetes-list-type: set
+                        required:
+                        - claim
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at least one of values or notValues
+                          rule: (has(self.values) && self.values.size() > 0) || (has(self.notValues)
+                            && self.notValues.size() > 0)
+                      maxItems: 4
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-type: atomic
+                  required:
+                  - source
+                  - when
                   type: object
                   x-kubernetes-validations:
-                  - message: set exactly one of oidc or kubernetes
-                    rule: has(self.oidc) != has(self.kubernetes)
-                maxItems: 64
+                  - message: kubernetes approver claims must be username, uid, groups,
+                      or extra.<key>
+                    rule: self.source != 'kubernetes' || self.when.all(w, w.claim
+                      in ['username', 'uid', 'groups'] || (w.claim.startsWith('extra.')
+                      && size(w.claim) > 6))
+                maxItems: 32
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: atomic
@@ -214,6 +236,10 @@ spec:
             - grants
             - subjects
             type: object
+            x-kubernetes-validations:
+            - message: every name in approvers[].grants must match a grant in spec.grants
+              rule: self.approvers.all(a, !has(a.grants) || a.grants.all(gn, self.grants.exists(g,
+                g.name == gn)))
         required:
         - spec
         type: object

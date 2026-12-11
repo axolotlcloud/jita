@@ -141,35 +141,49 @@ func (a *App) kubeClient() (client.WithWatch, *rest.Config, error) {
 }
 
 func (a *App) whoami(ctx context.Context, cfg *rest.Config) (string, error) {
-	username, _, err := a.userInfo(ctx, cfg)
-	return username, err
+	ui, err := a.userInfo(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
+	return ui.Username, nil
 }
 
-func (a *App) userInfo(ctx context.Context, cfg *rest.Config) (string, []string, error) {
+func (a *App) userInfo(ctx context.Context, cfg *rest.Config) (authenticationv1.UserInfo, error) {
 	clientset, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
-		return "", nil, fmt.Errorf("create authentication client: %w", err)
+		return authenticationv1.UserInfo{}, fmt.Errorf("create authentication client: %w", err)
 	}
 	review, err := clientset.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
 	if err != nil {
-		return "", nil, fmt.Errorf("determine authenticated user via SelfSubjectReview: %w", err)
+		return authenticationv1.UserInfo{}, fmt.Errorf("determine authenticated user via SelfSubjectReview: %w", err)
 	}
-	username := strings.TrimSpace(review.Status.UserInfo.Username)
-	if username == "" {
-		return "", nil, errors.New("SelfSubjectReview returned an empty username")
+	ui := review.Status.UserInfo
+	ui.Username = strings.TrimSpace(ui.Username)
+	if ui.Username == "" {
+		return authenticationv1.UserInfo{}, errors.New("SelfSubjectReview returned an empty username")
 	}
-	return username, review.Status.UserInfo.Groups, nil
+	return ui, nil
 }
 
-// approverGroup returns the catalog group the user approves through, or ""
-// when the user is listed by username or the catalog can't be read.
-func approverGroup(ctx context.Context, c client.Client, username string, groups []string) string {
+// approverClaims reads the default AccessCatalog and returns the matched and
+// verified-absent claims for ui on grant. If the catalog can't be read, it
+// falls back to username alone and returns the read error so a policy
+// rejection can be explained.
+func approverClaims(ctx context.Context, c client.Client, ui authenticationv1.UserInfo, grant string) (claims map[string]v1alpha1.ClaimRecord, catalogErr error, err error) {
 	var ac v1alpha1.AccessCatalog
-	if err := c.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
-		return ""
+	if readErr := c.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); readErr != nil {
+		return map[string]v1alpha1.ClaimRecord{"username": {Matched: []string{ui.Username}}}, readErr, nil
 	}
-	k, _ := catalog.MatchKubernetesApprover(&ac, username, groups)
-	return k.Group
+	extra := make(map[string][]string, len(ui.Extra))
+	for k, v := range ui.Extra {
+		extra[k] = []string(v)
+	}
+	m, ok := catalog.MatchKubernetesApprover(&ac, ui.Username, ui.UID, ui.Groups, extra, grant)
+	if !ok {
+		return nil, nil, fmt.Errorf("you (%s) do not match any kubernetes approver entry in AccessCatalog %q for grant %q",
+			safe(ui.Username), v1alpha1.DefaultAccessCatalogName, safe(grant))
+	}
+	return m.Claims, nil, nil
 }
 
 // requester returns the ServiceAccount the CLI is authenticated as, which the
@@ -567,7 +581,7 @@ func (a *App) newApproveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			username, groups, err := a.userInfo(cmd.Context(), cfg)
+			ui, err := a.userInfo(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -581,6 +595,11 @@ func (a *App) newApproveCmd() *cobra.Command {
 			}
 			if ar.Status.Phase != "" && ar.Status.Phase != v1alpha1.PhasePending {
 				return fmt.Errorf("request %s is in phase %s and cannot be approved", safe(ar.Name), safe(string(ar.Status.Phase)))
+			}
+
+			claims, catalogErr, err := approverClaims(cmd.Context(), c, ui, ar.Spec.Grant)
+			if err != nil {
+				return err
 			}
 
 			// The request name is chosen by the requester, so show what the
@@ -597,16 +616,19 @@ func (a *App) newApproveCmd() *cobra.Command {
 			}
 
 			now := metav1.NewTime(a.now().UTC())
+			approvedBy := catalog.ApprovedBy(catalog.KubernetesSource, ui.Username)
 			ar.Status.Phase = v1alpha1.PhaseApproved
-			ar.Status.ApprovedBy = username
+			ar.Status.ApprovedBy = approvedBy
 			ar.Status.ApprovedAt = &now
-			if group := approverGroup(cmd.Context(), c, username, groups); group != "" {
-				ar.Status.Approver = &v1alpha1.ApproverDetails{Group: group}
-			}
+			ar.Status.Approver = &v1alpha1.ApproverDetails{Claims: claims}
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
+				if catalogErr != nil {
+					return fmt.Errorf("%w (could not read AccessCatalog %q to determine matching claims: %w; fell back to username claim only)",
+						err, v1alpha1.DefaultAccessCatalogName, catalogErr)
+				}
 				return err
 			}
-			_, _ = fmt.Fprintf(a.Stdout, "approved %s as %s\n", safe(ar.Name), safe(username))
+			_, _ = fmt.Fprintf(a.Stdout, "approved %s as %s\n", safe(ar.Name), safe(approvedBy))
 			return nil
 		},
 	}
@@ -698,7 +720,7 @@ func (a *App) newDenyCmd() *cobra.Command {
 
 			now := metav1.NewTime(a.now().UTC())
 			ar.Status.Phase = v1alpha1.PhaseDenied
-			ar.Status.DecidedBy = username
+			ar.Status.DecidedBy = catalog.ApprovedBy(catalog.KubernetesSource, username)
 			ar.Status.DecidedAt = &now
 			ar.Status.DecisionReason = strings.TrimSpace(reason)
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
@@ -746,7 +768,7 @@ func (a *App) newRevokeCmd() *cobra.Command {
 
 			now := metav1.NewTime(a.now().UTC())
 			ar.Status.Phase = v1alpha1.PhaseRevoked
-			ar.Status.DecidedBy = username
+			ar.Status.DecidedBy = catalog.ApprovedBy(catalog.KubernetesSource, username)
 			ar.Status.DecidedAt = &now
 			ar.Status.DecisionReason = strings.TrimSpace(reason)
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {

@@ -22,18 +22,22 @@ func TestLoadConfig(t *testing.T) {
 	if err := os.WriteFile(idFile, []byte("jita-from-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	base := "baseURL: https://jita.example.com/\noidc:\n  issuer: https://idp.example.com\n"
+	base := "baseURL: https://jita.example.com/\nsources:\n  - name: sso\n    oidc:\n      issuer: https://idp.example.com\n"
 	session := "session:\n  keyFile: /keys\n"
 
-	cfg, err := LoadConfig(writeConfig(t, dir, base+"  clientIDFile: "+idFile+"\n"+session))
+	cfg, err := LoadConfig(writeConfig(t, dir, base+"      clientIDFile: "+idFile+"\n"+session))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.OIDC.ClientID != "jita-from-secret" {
-		t.Fatalf("clientID = %q, want it read from the file", cfg.OIDC.ClientID)
+	if len(cfg.Sources) != 1 || cfg.Sources[0].Name != "sso" || cfg.Sources[0].DisplayName != "sso" {
+		t.Fatalf("sources = %+v", cfg.Sources)
+	}
+	oidcCfg := cfg.Sources[0].OIDC
+	if oidcCfg.ClientID != "jita-from-secret" {
+		t.Fatalf("clientID = %q, want it read from the file", oidcCfg.ClientID)
 	}
 	if cfg.BaseURL != "https://jita.example.com" || cfg.Namespace != "jita" || cfg.Session.MaxAge.Hours() != 1 ||
-		cfg.StepUpMaxAge.Minutes() != 5 || !*cfg.OIDC.RequireVerifiedEmail || cfg.OIDC.Scopes[0] != "openid" {
+		cfg.StepUpMaxAge.Minutes() != 5 || !*oidcCfg.RequireVerifiedEmail || oidcCfg.Scopes[0] != "openid" {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
 
@@ -42,20 +46,25 @@ func TestLoadConfig(t *testing.T) {
 		"https://jita.example.com:8443": "https://jita.example.com:8443",
 		"http://localhost:8080":         "http://localhost:8080",
 	} {
-		cfg, err := LoadConfig(writeConfig(t, t.TempDir(), "baseURL: "+in+"\noidc:\n  issuer: https://idp.example.com\n  clientID: jita\n"+session))
+		cfg, err := LoadConfig(writeConfig(t, t.TempDir(), "baseURL: "+in+"\nsources:\n  - name: sso\n    oidc:\n      issuer: https://idp.example.com\n      clientID: jita\n"+session))
 		if err != nil || cfg.BaseURL != want {
 			t.Errorf("baseURL %s = %q, %v; want %s", in, cfg.BaseURL, err, want)
 		}
 	}
 
 	for name, tc := range map[string]struct{ body, want string }{
-		"both client ID sources": {base + "  clientID: jita\n  clientIDFile: " + idFile + "\n" + session, "only one of"},
+		"no sources":             {"baseURL: https://jita.example.com\n" + session, "at least one entry in sources"},
+		"reserved kubernetes":    {"baseURL: https://jita.example.com\nsources:\n  - name: kubernetes\n    oidc:\n      issuer: https://idp.example.com\n      clientID: jita\n" + session, "reserved"},
+		"invalid source name":    {"baseURL: https://jita.example.com\nsources:\n  - name: bad:name\n    oidc:\n      issuer: https://idp.example.com\n      clientID: jita\n" + session, "must match"},
+		"duplicate source name":  {"baseURL: https://jita.example.com\nsources:\n  - name: sso\n    oidc:\n      issuer: https://idp.example.com\n      clientID: jita\n  - name: sso\n    oidc:\n      issuer: https://idp2.example.com\n      clientID: jita\n" + session, "duplicated"},
+		"missing oidc":           {"baseURL: https://jita.example.com\nsources:\n  - name: sso\n" + session, "oidc is required"},
+		"both client ID sources": {base + "      clientID: jita\n      clientIDFile: " + idFile + "\n" + session, "only one of"},
 		"no client ID":           {base + session, "clientID or oidc.clientIDFile is required"},
-		"missing client ID file": {base + "  clientIDFile: " + filepath.Join(dir, "nope") + "\n" + session, "read secret file"},
-		"plain HTTP base URL":    {"baseURL: http://jita.example.com\noidc:\n  issuer: https://idp.example.com\n  clientID: jita\n" + session, "must use https"},
-		"base URL with a path":   {"baseURL: https://jita.example.com/jita\noidc:\n  issuer: https://idp.example.com\n  clientID: jita\n" + session, "must not have a path"},
-		"unknown field":          {base + "  clientID: jita\n  clientSecret: oops\n" + session, "unknown field"},
-		"bad notifier":           {base + "  clientID: jita\n" + session + "notifications:\n  - type: email\n    urlFile: /x\n", "discord or webhook"},
+		"missing client ID file": {base + "      clientIDFile: " + filepath.Join(dir, "nope") + "\n" + session, "read secret file"},
+		"plain HTTP base URL":    {"baseURL: http://jita.example.com\nsources:\n  - name: sso\n    oidc:\n      issuer: https://idp.example.com\n      clientID: jita\n" + session, "must use https"},
+		"base URL with a path":   {"baseURL: https://jita.example.com/jita\nsources:\n  - name: sso\n    oidc:\n      issuer: https://idp.example.com\n      clientID: jita\n" + session, "must not have a path"},
+		"unknown field":          {base + "      clientID: jita\n      clientSecret: oops\n" + session, "unknown field"},
+		"bad notifier":           {base + "      clientID: jita\n" + session + "notifications:\n  - type: email\n    urlFile: /x\n", "discord or webhook"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := LoadConfig(writeConfig(t, t.TempDir(), tc.body))

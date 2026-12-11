@@ -109,20 +109,25 @@ func (e *policyEnv) writeStatus(t *testing.T, c client.Client, key types.Namespa
 	})
 }
 
-func approveAs(username string) func(*v1alpha1.AccessRequest) {
+func approveAs(identity string) func(*v1alpha1.AccessRequest) {
 	return func(ar *v1alpha1.AccessRequest) {
 		now := metav1.NewTime(time.Now())
 		ar.Status.Phase = v1alpha1.PhaseApproved
-		ar.Status.ApprovedBy = username
+		ar.Status.ApprovedBy = identity
 		ar.Status.ApprovedAt = &now
+		if user, ok := strings.CutPrefix(identity, "kubernetes:"); ok {
+			ar.Status.Approver = &v1alpha1.ApproverDetails{
+				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: []string{user}}},
+			}
+		}
 	}
 }
 
-func decideAs(username string, phase v1alpha1.Phase, reason string) func(*v1alpha1.AccessRequest) {
+func decideAs(identity string, phase v1alpha1.Phase, reason string) func(*v1alpha1.AccessRequest) {
 	return func(ar *v1alpha1.AccessRequest) {
 		now := metav1.NewTime(time.Now())
 		ar.Status.Phase = phase
-		ar.Status.DecidedBy = username
+		ar.Status.DecidedBy = identity
 		ar.Status.DecidedAt = &now
 		ar.Status.DecisionReason = reason
 	}
@@ -152,7 +157,7 @@ func TestStatusIntegrity(t *testing.T) {
 			},
 		} {
 			err := e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
-				approveAs("alice")(ar)
+				approveAs("kubernetes:alice")(ar)
 				mutate(ar)
 			})
 			if err == nil || !strings.Contains(err.Error(), "only the jita controller can set") {
@@ -160,7 +165,7 @@ func TestStatusIntegrity(t *testing.T) {
 			}
 		}
 
-		if err := e.writeStatus(t, e.alice, key, approveAs("alice")); err != nil {
+		if err := e.writeStatus(t, e.alice, key, approveAs("kubernetes:alice")); err != nil {
 			t.Fatalf("approve: %v", err)
 		}
 		granted := e.waitPhase(t, key, v1alpha1.PhaseGranted)
@@ -186,12 +191,12 @@ func TestStatusIntegrity(t *testing.T) {
 		}
 		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "cluster-admin"})
 		e.waitPhase(t, key, v1alpha1.PhasePending)
-		if err := e.writeStatus(t, e.alice, key, approveAs("alice")); err != nil {
+		if err := e.writeStatus(t, e.alice, key, approveAs("kubernetes:alice")); err != nil {
 			t.Fatalf("approve: %v", err)
 		}
 		e.waitPhase(t, key, v1alpha1.PhaseGranted)
 		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
-			decideAs("alice", v1alpha1.PhaseRevoked, "")(ar)
+			decideAs("kubernetes:alice", v1alpha1.PhaseRevoked, "")(ar)
 			ar.Status.GrantRef = victim.Name
 		}), "only the jita controller can set")
 		if err := e.admin.Get(e.ctx, client.ObjectKeyFromObject(victim), &rbacv1.ClusterRoleBinding{}); err != nil {
@@ -203,7 +208,7 @@ func TestStatusIntegrity(t *testing.T) {
 		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "cluster-admin"})
 		e.waitPhase(t, key, v1alpha1.PhasePending)
 		for _, phase := range []v1alpha1.Phase{v1alpha1.PhaseGranted, v1alpha1.PhaseExpired, v1alpha1.PhaseReleased, v1alpha1.PhaseRevoked} {
-			err := e.writeStatus(t, e.alice, key, decideAs("alice", phase, ""))
+			err := e.writeStatus(t, e.alice, key, decideAs("kubernetes:alice", phase, ""))
 			wantRejected(t, err, "approvers may only")
 		}
 	})
@@ -213,42 +218,42 @@ func TestStatusIntegrity(t *testing.T) {
 		e.waitPhase(t, key, v1alpha1.PhasePending)
 
 		wantRejected(t, e.writeStatus(t, e.alice, key, decideAs("", v1alpha1.PhaseDenied, "")), "decidedBy must match")
-		wantRejected(t, e.writeStatus(t, e.alice, key, decideAs("bob", v1alpha1.PhaseDenied, "")), "decidedBy must match")
+		wantRejected(t, e.writeStatus(t, e.alice, key, decideAs("kubernetes:bob", v1alpha1.PhaseDenied, "")), "decidedBy must match")
 		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
-			decideAs("alice", v1alpha1.PhaseDenied, "")(ar)
-			ar.Status.ApprovedBy = "alice"
+			decideAs("kubernetes:alice", v1alpha1.PhaseDenied, "")(ar)
+			ar.Status.ApprovedBy = "kubernetes:alice"
 		}), "only be set when approving")
 
-		if err := e.writeStatus(t, e.alice, key, decideAs("alice", v1alpha1.PhaseDenied, "not needed")); err != nil {
+		if err := e.writeStatus(t, e.alice, key, decideAs("kubernetes:alice", v1alpha1.PhaseDenied, "not needed")); err != nil {
 			t.Fatalf("deny: %v", err)
 		}
 		waitUntil(t, 10*time.Second, "the controller records the decision", func() bool {
 			ar := e.get(t, key)
 			cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted)
-			return cond != nil && cond.Reason == "Denied" && cond.Message == "denied by alice: not needed"
+			return cond != nil && cond.Reason == "Denied" && cond.Message == "denied by kubernetes:alice: not needed"
 		})
 
 		granted := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
 		e.waitPhase(t, granted, v1alpha1.PhasePending)
-		if err := e.writeStatus(t, e.alice, granted, approveAs("alice")); err != nil {
+		if err := e.writeStatus(t, e.alice, granted, approveAs("kubernetes:alice")); err != nil {
 			t.Fatalf("approve: %v", err)
 		}
 		e.waitPhase(t, granted, v1alpha1.PhaseGranted)
-		wantRejected(t, e.writeStatus(t, e.alice, granted, decideAs("bob", v1alpha1.PhaseRevoked, "")), "decidedBy must match")
-		if err := e.writeStatus(t, e.alice, granted, decideAs("alice", v1alpha1.PhaseRevoked, "")); err != nil {
+		wantRejected(t, e.writeStatus(t, e.alice, granted, decideAs("kubernetes:bob", v1alpha1.PhaseRevoked, "")), "decidedBy must match")
+		if err := e.writeStatus(t, e.alice, granted, decideAs("kubernetes:alice", v1alpha1.PhaseRevoked, "")); err != nil {
 			t.Fatalf("revoke: %v", err)
 		}
 		waitUntil(t, 10*time.Second, "the controller records the revocation", func() bool {
 			ar := e.get(t, granted)
 			cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted)
-			return cond != nil && cond.Reason == "Revoked" && cond.Message == "revoked by alice"
+			return cond != nil && cond.Reason == "Revoked" && cond.Message == "revoked by kubernetes:alice"
 		})
 	})
 
 	t.Run("terminal phases are final", func(t *testing.T) {
 		denied := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
 		e.waitPhase(t, denied, v1alpha1.PhasePending)
-		if err := e.writeStatus(t, e.alice, denied, decideAs("alice", v1alpha1.PhaseDenied, "")); err != nil {
+		if err := e.writeStatus(t, e.alice, denied, decideAs("kubernetes:alice", v1alpha1.PhaseDenied, "")); err != nil {
 			t.Fatalf("deny: %v", err)
 		}
 
@@ -263,17 +268,17 @@ func TestStatusIntegrity(t *testing.T) {
 
 		revoked := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
 		e.waitPhase(t, revoked, v1alpha1.PhasePending)
-		if err := e.writeStatus(t, e.alice, revoked, approveAs("alice")); err != nil {
+		if err := e.writeStatus(t, e.alice, revoked, approveAs("kubernetes:alice")); err != nil {
 			t.Fatalf("approve: %v", err)
 		}
 		e.waitPhase(t, revoked, v1alpha1.PhaseGranted)
-		if err := e.writeStatus(t, e.alice, revoked, decideAs("alice", v1alpha1.PhaseRevoked, "")); err != nil {
+		if err := e.writeStatus(t, e.alice, revoked, decideAs("kubernetes:alice", v1alpha1.PhaseRevoked, "")); err != nil {
 			t.Fatalf("revoke: %v", err)
 		}
 		e.waitPhase(t, revoked, v1alpha1.PhaseRevoked)
 
 		for _, key := range []types.NamespacedName{denied, timedOut, revoked} {
-			wantRejected(t, e.writeStatus(t, e.alice, key, approveAs("alice")), "terminal phase")
+			wantRejected(t, e.writeStatus(t, e.alice, key, approveAs("kubernetes:alice")), "terminal phase")
 			wantRejected(t, e.writeStatus(t, e.controller, key, func(ar *v1alpha1.AccessRequest) {
 				ar.Status.Phase = v1alpha1.PhaseGranted
 			}), "terminal phase")
@@ -281,23 +286,23 @@ func TestStatusIntegrity(t *testing.T) {
 
 		granted := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
 		e.waitPhase(t, granted, v1alpha1.PhasePending)
-		if err := e.writeStatus(t, e.alice, granted, approveAs("alice")); err != nil {
+		if err := e.writeStatus(t, e.alice, granted, approveAs("kubernetes:alice")); err != nil {
 			t.Fatalf("approve: %v", err)
 		}
 		e.waitPhase(t, granted, v1alpha1.PhaseGranted)
-		wantRejected(t, e.writeStatus(t, e.controller, granted, approveAs(testControllerUsername)), "only be approved while Pending")
+		wantRejected(t, e.writeStatus(t, e.controller, granted, approveAs("kubernetes:"+testControllerUsername)), "only be approved while Pending")
 	})
 
 	t.Run("approval needs approvedAt before the pending deadline", func(t *testing.T) {
 		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
 		ar := e.waitPhase(t, key, v1alpha1.PhasePending)
 		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
-			approveAs("alice")(ar)
+			approveAs("kubernetes:alice")(ar)
 			ar.Status.ApprovedAt = nil
 		}), "approvedAt before its pending deadline")
 		late := metav1.NewTime(ar.CreationTimestamp.Add(2 * time.Hour))
 		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
-			approveAs("alice")(ar)
+			approveAs("kubernetes:alice")(ar)
 			ar.Status.ApprovedAt = &late
 		}), "approvedAt before its pending deadline")
 	})

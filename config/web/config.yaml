@@ -2,23 +2,25 @@
 # in the jita-web Secret, which is mounted at /var/run/secrets/jita-web.
 baseURL: https://jita.example.com
 namespace: jita
-oidc:
-  # Microsoft Entra ID: https://login.microsoftonline.com/<tenant-id>/v2.0
-  # Google: https://accounts.google.com
-  issuer: https://login.example.com
-  clientID: jita
-  # Or read the client ID from the jita-web Secret instead:
-  # clientIDFile: /var/run/secrets/jita-web/oidc-client-id
-  clientSecretFile: /var/run/secrets/jita-web/oidc-client-secret
-  scopes:
-    - openid
-    - profile
-    - email
-  providerName: your identity provider
-  claims:
-    email: email
-    groups: groups
-    name: name
+sources:
+  - name: sso
+    displayName: SSO
+    oidc:
+      # Microsoft Entra ID: https://login.microsoftonline.com/<tenant-id>/v2.0
+      # Google: https://accounts.google.com
+      issuer: https://login.example.com
+      clientID: jita
+      # Or read the client ID from the jita-web Secret instead:
+      # clientIDFile: /var/run/secrets/jita-web/oidc-client-id
+      clientSecretFile: /var/run/secrets/jita-web/oidc-client-secret
+      scopes:
+        - openid
+        - profile
+        - email
+      claims:
+        email: email
+        groups: groups
+        name: name
 session:
   # One or more keys, one per line, each at least 32 bytes. The first seals
   # new sessions; the others still open existing ones during a rotation.

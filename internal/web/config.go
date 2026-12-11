@@ -27,7 +27,11 @@ type Config struct {
 	// Namespace holds the AccessRequests. Defaults to jita.
 	Namespace string `json:"namespace,omitempty"`
 
-	OIDC    OIDCConfig    `json:"oidc"`
+	// Sources lists the sign-in sources jita-web serves. Each source name is
+	// referenced in AccessCatalog approvers and bound to jita-web in the
+	// admission policy's approverSources variable.
+	Sources []SourceConfig `json:"sources"`
+
 	Session SessionConfig `json:"session"`
 
 	// StepUpMaxAge is how recently an approver must have signed in to
@@ -49,7 +53,17 @@ type Config struct {
 	Notifications []NotifierConfig `json:"notifications,omitempty"`
 }
 
-// OIDCConfig configures sign-in.
+// SourceConfig configures one sign-in source served by jita-web.
+type SourceConfig struct {
+	// Name identifies this source in AccessCatalog approvers and status.approvedBy.
+	Name string `json:"name"`
+	// DisplayName is shown on the sign-in button, for example Microsoft. Defaults to Name.
+	DisplayName string `json:"displayName,omitempty"`
+	// OIDC configures an OpenID Connect sign-in method for this source.
+	OIDC *OIDCConfig `json:"oidc,omitempty"`
+}
+
+// OIDCConfig configures OIDC sign-in for one source.
 type OIDCConfig struct {
 	// Issuer is the OpenID Connect issuer URL.
 	Issuer string `json:"issuer"`
@@ -63,8 +77,6 @@ type OIDCConfig struct {
 	// Scopes to request. Defaults to openid, profile, and email. openid is
 	// always added.
 	Scopes []string `json:"scopes,omitempty"`
-	// ProviderName is shown on the sign-in button, for example Microsoft.
-	ProviderName string `json:"providerName,omitempty"`
 	// Claims names the ID token claims to read.
 	Claims ClaimsConfig `json:"claims,omitempty"`
 	// RequireVerifiedEmail ignores the email claim unless email_verified is
@@ -114,6 +126,16 @@ const (
 	defaultSessionMaxAge = time.Hour
 )
 
+// Source looks up a configured sign-in source by name.
+func (c *Config) Source(name string) (*SourceConfig, bool) {
+	for i := range c.Sources {
+		if c.Sources[i].Name == name {
+			return &c.Sources[i], true
+		}
+	}
+	return nil, false
+}
+
 // LoadConfig reads and validates the configuration file at path.
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path) //nolint:gosec // The path comes from a flag set by the operator.
@@ -124,15 +146,18 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.UnmarshalStrict(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if cfg.OIDC.ClientIDFile != "" {
-		if cfg.OIDC.ClientID != "" {
-			return nil, errors.New("set only one of oidc.clientID and oidc.clientIDFile")
+	for i := range cfg.Sources {
+		o := cfg.Sources[i].OIDC
+		if o != nil && o.ClientIDFile != "" {
+			if o.ClientID != "" {
+				return nil, fmt.Errorf("sources[%d]: set only one of oidc.clientID and oidc.clientIDFile", i)
+			}
+			id, err := readSecretFile(o.ClientIDFile)
+			if err != nil {
+				return nil, err
+			}
+			o.ClientID = string(id)
 		}
-		id, err := readSecretFile(cfg.OIDC.ClientIDFile)
-		if err != nil {
-			return nil, err
-		}
-		cfg.OIDC.ClientID = string(id)
 	}
 	if err := cfg.setDefaultsAndValidate(); err != nil {
 		return nil, err
@@ -170,37 +195,59 @@ func (c *Config) setDefaultsAndValidate() error {
 	if c.Namespace == "" {
 		c.Namespace = catalog.DefaultNamespace
 	}
-	if c.OIDC.Issuer == "" {
-		errs = append(errs, errors.New("oidc.issuer is required"))
+	if len(c.Sources) == 0 {
+		errs = append(errs, errors.New("at least one entry in sources is required"))
 	}
-	if c.OIDC.ClientID == "" {
-		errs = append(errs, errors.New("oidc.clientID or oidc.clientIDFile is required"))
-	}
-	if len(c.OIDC.Scopes) == 0 {
-		c.OIDC.Scopes = []string{"openid", "profile", "email"}
-	}
-	hasOpenID := false
-	for _, s := range c.OIDC.Scopes {
-		hasOpenID = hasOpenID || s == "openid"
-	}
-	if !hasOpenID {
-		c.OIDC.Scopes = append([]string{"openid"}, c.OIDC.Scopes...)
-	}
-	if c.OIDC.ProviderName == "" {
-		c.OIDC.ProviderName = "your identity provider"
-	}
-	if c.OIDC.Claims.Email == "" {
-		c.OIDC.Claims.Email = "email"
-	}
-	if c.OIDC.Claims.Groups == "" {
-		c.OIDC.Claims.Groups = "groups"
-	}
-	if c.OIDC.Claims.Name == "" {
-		c.OIDC.Claims.Name = "name"
-	}
-	if c.OIDC.RequireVerifiedEmail == nil {
-		t := true
-		c.OIDC.RequireVerifiedEmail = &t
+	seenSources := map[string]bool{}
+	for i := range c.Sources {
+		src := &c.Sources[i]
+		switch {
+		case !catalog.ValidSourceName(src.Name):
+			errs = append(errs, fmt.Errorf("sources[%d].name %q must match ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ and be at most 63 characters", i, src.Name))
+		case src.Name == catalog.KubernetesSource:
+			errs = append(errs, fmt.Errorf("sources[%d].name %q is reserved for direct Kubernetes approvers", i, src.Name))
+		case seenSources[src.Name]:
+			errs = append(errs, fmt.Errorf("sources[%d].name %q is duplicated", i, src.Name))
+		default:
+			seenSources[src.Name] = true
+		}
+		if src.DisplayName == "" {
+			src.DisplayName = src.Name
+		}
+		if src.OIDC == nil {
+			errs = append(errs, fmt.Errorf("sources[%d].oidc is required", i))
+			continue
+		}
+		o := src.OIDC
+		if o.Issuer == "" {
+			errs = append(errs, fmt.Errorf("sources[%d].oidc.issuer is required", i))
+		}
+		if o.ClientID == "" {
+			errs = append(errs, fmt.Errorf("sources[%d].oidc.clientID or oidc.clientIDFile is required", i))
+		}
+		if len(o.Scopes) == 0 {
+			o.Scopes = []string{"openid", "profile", "email"}
+		}
+		hasOpenID := false
+		for _, s := range o.Scopes {
+			hasOpenID = hasOpenID || s == "openid"
+		}
+		if !hasOpenID {
+			o.Scopes = append([]string{"openid"}, o.Scopes...)
+		}
+		if o.Claims.Email == "" {
+			o.Claims.Email = "email"
+		}
+		if o.Claims.Groups == "" {
+			o.Claims.Groups = "groups"
+		}
+		if o.Claims.Name == "" {
+			o.Claims.Name = "name"
+		}
+		if o.RequireVerifiedEmail == nil {
+			t := true
+			o.RequireVerifiedEmail = &t
+		}
 	}
 	if c.Session.KeyFile == "" {
 		errs = append(errs, errors.New("session.keyFile is required"))

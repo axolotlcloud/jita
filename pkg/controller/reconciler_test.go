@@ -48,20 +48,53 @@ var (
 	agentB        = v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent-b"}
 )
 
-const testIssuer = "https://login.example.com"
+const testSource = "sso"
+
+func matchedClaim(vals ...string) v1alpha1.ClaimRecord {
+	return v1alpha1.ClaimRecord{Matched: vals}
+}
+
+func aliceApprover() *v1alpha1.ApproverDetails {
+	return &v1alpha1.ApproverDetails{
+		Claims: map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+	}
+}
 
 // testApprovers are the approvers the tests approve as.
 func testApprovers() []v1alpha1.Approver {
 	return []v1alpha1.Approver{
-		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "alice"}},
-		{Kubernetes: &v1alpha1.KubernetesApprover{Group: "platform-admins"}},
-		{Kubernetes: &v1alpha1.KubernetesApprover{Group: "system:serviceaccounts"}},
-		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Subject: "sub-erin"}},
-		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Group: "approvers"}},
-		{OIDC: &v1alpha1.OIDCApprover{Issuer: testIssuer, Email: "Grace@Example.com"}},
-		// A Kubernetes username in the web identity form, which only the web
-		// interface may record.
-		{Kubernetes: &v1alpha1.KubernetesApprover{Username: "oidc:" + testIssuer + "#sub-kube"}},
+		{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}},
+		{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform-admins", "sre"}}}},
+		{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"system:serviceaccounts"}}}},
+		{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
+		{Source: "kubernetes", When: []v1alpha1.ClaimCondition{
+			{Claim: "groups", Values: []string{"ops"}},
+			{Claim: "extra.env", Values: []string{"prod"}},
+		}},
+		{Source: "kubernetes", When: []v1alpha1.ClaimCondition{
+			{Claim: "groups", Values: []string{"oncall"}, NotValues: []string{"contractors"}},
+		}},
+		{Source: "kubernetes", When: []v1alpha1.ClaimCondition{
+			{Claim: "username", NotValues: []string{"blocked-user"}},
+		}, Grants: []string{"namespace-admin"}},
+		{Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-erin"}}}},
+		{Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}},
+		{Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"grace@example.com"}}}},
+		{Source: testSource, When: []v1alpha1.ClaimCondition{
+			{Claim: "groups", Values: []string{"sec-team"}},
+			{Claim: "amr", Values: []string{"mfa", "hwk"}},
+		}},
+		{Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"web-pod-leads"}}}, Grants: []string{"pod-exec"}},
+		{Source: testSource, When: []v1alpha1.ClaimCondition{
+			{Claim: "groups", Values: []string{"staff"}, NotValues: []string{"suspended"}},
+		}},
+		{Source: testSource, When: []v1alpha1.ClaimCondition{
+			{Claim: "groups", NotValues: []string{"external"}},
+		}, Grants: []string{"pod-operator"}},
+		// An unbound external source: jita-web is not bound to slack in approverSources.
+		{Source: "slack", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"U12345"}}}},
+		// A Kubernetes username that looks like an external source identity.
+		{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{testSource + ":sub-kube"}}}},
 	}
 }
 
@@ -527,7 +560,8 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		})
 		approve := bPending.DeepCopy()
 		approve.Status.Phase = v1alpha1.PhaseApproved
-		approve.Status.ApprovedBy = "alice"
+		approve.Status.ApprovedBy = "kubernetes:alice"
+		approve.Status.Approver = aliceApprover()
 		approve.Status.ApprovedAt = &metav1.Time{Time: time.Now()}
 		if err := aliceClient.Status().Update(ctx, approve); err == nil || !strings.Contains(err.Error(), "subjects") {
 			t.Fatalf("expected approving a removed subject's request to be rejected, got %v", err)
@@ -565,15 +599,24 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 
 		bad2 := ar.DeepCopy()
 		bad2.Status.Phase = v1alpha1.PhaseApproved
-		bad2.Status.ApprovedBy = "bob"
+		bad2.Status.ApprovedBy = "kubernetes:bob"
 		bad2.Status.ApprovedAt = &metav1.Time{Time: time.Now()}
 		if err := aliceClient.Status().Update(ctx, bad2); err == nil {
 			t.Fatal("expected approval with mismatched approvedBy to be denied")
 		}
 
+		badUnprefixed := ar.DeepCopy()
+		badUnprefixed.Status.Phase = v1alpha1.PhaseApproved
+		badUnprefixed.Status.ApprovedBy = "alice"
+		badUnprefixed.Status.ApprovedAt = &metav1.Time{Time: time.Now()}
+		if err := aliceClient.Status().Update(ctx, badUnprefixed); err == nil {
+			t.Fatal("expected unprefixed kubernetes approvedBy to be denied")
+		}
+
 		good := ar.DeepCopy()
 		good.Status.Phase = v1alpha1.PhaseApproved
-		good.Status.ApprovedBy = "alice"
+		good.Status.ApprovedBy = "kubernetes:alice"
+		good.Status.Approver = aliceApprover()
 		good.Status.ApprovedAt = &metav1.Time{Time: time.Now()}
 		if err := aliceClient.Status().Update(ctx, good); err != nil {
 			t.Fatalf("expected approval with matching approvedBy to succeed: %v", err)
@@ -590,7 +633,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 
 		tamper := step1.DeepCopy()
-		tamper.Status.ApprovedBy = "bob"
+		tamper.Status.ApprovedBy = "kubernetes:bob"
 		if err := controllerClient.Status().Update(ctx, tamper); err == nil {
 			t.Fatal("expected modifying approvedBy while Approved to be denied")
 		}
@@ -602,14 +645,43 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("restricts the web interface to approver decisions", func(t *testing.T) {
+	t.Run("validates AccessCatalog approver rules via CRD CEL", func(t *testing.T) {
+		for name, bad := range map[string]v1alpha1.Approver{
+			"empty when":                    {Source: testSource},
+			"empty values":                  {Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups"}}},
+			"email claim on kubernetes":     {Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"alice@example.com"}}}},
+			"empty extra key on kubernetes": {Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "extra.", Values: []string{"x"}}}},
+			"invalid source":                {Source: "bad:source", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}},
+			"unknown grant in list":         {Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"team"}}}, Grants: []string{"no-such-grant"}},
+		} {
+			var ac v1alpha1.AccessCatalog
+			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
+				t.Fatalf("get AccessCatalog: %v", err)
+			}
+			ac.Spec.Approvers = append(ac.Spec.Approvers, bad)
+			if err := adminClient.Update(ctx, &ac); err == nil {
+				t.Fatalf("expected invalid approver (%s) to be rejected", name)
+			}
+		}
+	})
+
+	t.Run("restricts approver sources to their bound sources and decisions", func(t *testing.T) {
 		webClient := impersonatedClient(t, cfg, scheme, webUsername, "system:masters")
 		bobClient := impersonatedClient(t, cfg, scheme, "bob", "system:masters")
 
 		// newRequest creates a request and moves it to phase as the controller.
-		newRequest := func(t *testing.T, phase v1alpha1.Phase) *v1alpha1.AccessRequest {
+		newRequestForGrant := func(t *testing.T, grant, target string, phase v1alpha1.Phase) *v1alpha1.AccessRequest {
 			t.Helper()
-			ar := podExecRequest("web-", testRequester)
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "web-", Namespace: "jita"},
+				Spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     grant,
+					Target:    target,
+					Duration:  dur(15 * time.Minute),
+					Reason:    "test",
+				},
+			}
 			if err := requesterClient.Create(ctx, ar); err != nil {
 				t.Fatalf("create request: %v", err)
 			}
@@ -618,8 +690,9 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			}
 			ar.Status.Phase = phase
 			if phase == v1alpha1.PhaseGranted {
-				ar.Status.ApprovedBy = "alice"
-				ar.Status.GrantRef = "jita-pod-exec-12345678"
+				ar.Status.ApprovedBy = "kubernetes:alice"
+				ar.Status.Approver = aliceApprover()
+				ar.Status.GrantRef = "jita-" + grant + "-12345678"
 				exp := metav1.NewTime(time.Now().Add(15 * time.Minute).Truncate(time.Second))
 				ar.Status.ExpiresAt = &exp
 			}
@@ -627,6 +700,9 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				t.Fatalf("set phase %s: %v", phase, err)
 			}
 			return ar
+		}
+		newRequest := func(t *testing.T, phase v1alpha1.Phase) *v1alpha1.AccessRequest {
+			return newRequestForGrant(t, "pod-exec", "app", phase)
 		}
 		decide := func(ar *v1alpha1.AccessRequest, phase v1alpha1.Phase, decidedBy string) *v1alpha1.AccessRequest {
 			out := ar.DeepCopy()
@@ -636,7 +712,8 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			out.Status.DecidedAt = &now
 			return out
 		}
-		webID := "oidc:" + testIssuer + "#sub-erin"
+		webID := testSource + ":sub-erin"
+		webDetails := &v1alpha1.ApproverDetails{DisplayName: "Erin", Claims: map[string]v1alpha1.ClaimRecord{"sub": matchedClaim("sub-erin")}}
 		approveAs := func(ar *v1alpha1.AccessRequest, approvedBy string, details *v1alpha1.ApproverDetails) *v1alpha1.AccessRequest {
 			out := ar.DeepCopy()
 			out.Status.Phase = v1alpha1.PhaseApproved
@@ -653,18 +730,23 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			}
 		}
 
-		t.Run("approves a Pending request as a listed OIDC approver", func(t *testing.T) {
+		t.Run("approves a Pending request as a listed source approver", func(t *testing.T) {
 			for _, tc := range []struct {
 				name       string
+				grant      string
 				approvedBy string
 				details    *v1alpha1.ApproverDetails
 			}{
-				{name: "subject", approvedBy: "oidc:" + testIssuer + "#sub-erin", details: &v1alpha1.ApproverDetails{Name: "Erin"}},
-				{name: "group", approvedBy: "oidc:" + testIssuer + "#sub-frank", details: &v1alpha1.ApproverDetails{Name: "Frank", Group: "approvers"}},
-				{name: "email ignoring ASCII case", approvedBy: "oidc:" + testIssuer + "#sub-grace", details: &v1alpha1.ApproverDetails{Name: "Grace", Email: "grace@example.COM"}},
+				{name: "sub", grant: "pod-exec", approvedBy: testSource + ":sub-erin", details: &v1alpha1.ApproverDetails{DisplayName: "Erin", Claims: map[string]v1alpha1.ClaimRecord{"sub": matchedClaim("sub-erin")}}},
+				{name: "groups", grant: "pod-exec", approvedBy: testSource + ":sub-frank", details: &v1alpha1.ApproverDetails{DisplayName: "Frank", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("approvers")}}},
+				{name: "multi-condition AND with any-of values", grant: "pod-exec", approvedBy: testSource + ":sub-sec", details: &v1alpha1.ApproverDetails{DisplayName: "Sec", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("sec-team"), "amr": matchedClaim("hwk")}}},
+				{name: "grant-scoped group on listed grant", grant: "pod-exec", approvedBy: testSource + ":sub-lead", details: &v1alpha1.ApproverDetails{DisplayName: "Lead", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("web-pod-leads")}}},
+				{name: "exact email", grant: "pod-exec", approvedBy: testSource + ":sub-grace", details: &v1alpha1.ApproverDetails{DisplayName: "Grace", Claims: map[string]v1alpha1.ClaimRecord{"email": matchedClaim("grace@example.com")}}},
+				{name: "values and notValues", grant: "pod-exec", approvedBy: testSource + ":sub-staff", details: &v1alpha1.ApproverDetails{DisplayName: "Staff", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"staff"}, Absent: []string{"suspended"}}}}},
+				{name: "notValues only", grant: "pod-operator", approvedBy: testSource + ":sub-int", details: &v1alpha1.ApproverDetails{DisplayName: "Int", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Absent: []string{"external"}}}}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					ar := newRequest(t, v1alpha1.PhasePending)
+					ar := newRequestForGrant(t, tc.grant, "app", v1alpha1.PhasePending)
 					if err := webClient.Status().Update(ctx, approveAs(ar, tc.approvedBy, tc.details)); err != nil {
 						t.Fatalf("expected web approval to be allowed: %v", err)
 					}
@@ -672,25 +754,37 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			}
 		})
 
-		t.Run("rejects approvals that don't identify an OIDC approver", func(t *testing.T) {
+		t.Run("rejects approvals that don't identify an approver bound to this source", func(t *testing.T) {
 			for _, tc := range []struct {
 				name       string
+				grant      string
+				target     string
 				approvedBy string
 				details    *v1alpha1.ApproverDetails
+				wantMsg    string
 			}{
-				{name: "own username", approvedBy: webUsername},
-				{name: "Kubernetes approver username", approvedBy: "alice"},
-				{name: "unlisted subject", approvedBy: "oidc:" + testIssuer + "#sub-mallory"},
-				{name: "empty subject", approvedBy: "oidc:" + testIssuer + "#", details: &v1alpha1.ApproverDetails{Group: "approvers"}},
-				{name: "unlisted group", approvedBy: "oidc:" + testIssuer + "#sub-mallory", details: &v1alpha1.ApproverDetails{Group: "developers"}},
-				{name: "group from another issuer", approvedBy: "oidc:https://evil.example.com#sub-erin", details: &v1alpha1.ApproverDetails{Group: "approvers"}},
-				{name: "unlisted email", approvedBy: "oidc:" + testIssuer + "#sub-mallory", details: &v1alpha1.ApproverDetails{Email: "mallory@example.com"}},
-				{name: "name that looks like a group", approvedBy: "oidc:" + testIssuer + "#sub-mallory", details: &v1alpha1.ApproverDetails{Name: "approvers"}},
+				{name: "own username", grant: "pod-exec", target: "app", approvedBy: webUsername, details: webDetails},
+				{name: "Kubernetes approver username", grant: "pod-exec", target: "app", approvedBy: "kubernetes:alice", details: aliceApprover()},
+				{name: "unbound external source", grant: "pod-exec", target: "app", approvedBy: "slack:U12345", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"sub": matchedClaim("U12345")}}},
+				{name: "missing claims", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-erin"},
+				{name: "tampered sub claim", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-mallory", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"sub": matchedClaim("sub-erin")}}},
+				{name: "empty subject", grant: "pod-exec", target: "app", approvedBy: testSource + ":", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("approvers")}}},
+				{name: "unlisted group", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-mallory", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("developers")}}},
+				{name: "multi-condition missing one claim", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-sec", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("sec-team")}}},
+				{name: "values and notValues missing absent proof", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-staff", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("staff")}}},
+				{name: "overlapping matched and absent rejected by CRD", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-staff", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"staff"}, Absent: []string{"staff", "suspended"}}}}, wantMsg: "both matched and absent"},
+				{name: "grant-scoped group on unlisted grant", grant: "cluster-admin", target: "", approvedBy: testSource + ":sub-lead", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("web-pod-leads")}}},
+				{name: "case-mismatched email rejected", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-grace", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"email": matchedClaim("Grace@Example.com")}}},
+				{name: "displayName alone without claims", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-mallory", details: &v1alpha1.ApproverDetails{DisplayName: "approvers"}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					ar := newRequest(t, v1alpha1.PhasePending)
+					ar := newRequestForGrant(t, tc.grant, tc.target, v1alpha1.PhasePending)
 					err := webClient.Status().Update(ctx, approveAs(ar, tc.approvedBy, tc.details))
-					expectDenied(t, err, "OIDC approver")
+					msg := tc.wantMsg
+					if msg == "" {
+						msg = "bound to this source"
+					}
+					expectDenied(t, err, msg)
 				})
 			}
 		})
@@ -717,7 +811,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 					var next *v1alpha1.AccessRequest
 					switch tc.to {
 					case v1alpha1.PhaseApproved:
-						next = approveAs(ar, webID, nil)
+						next = approveAs(ar, webID, webDetails)
 					case v1alpha1.PhaseDenied, v1alpha1.PhaseRevoked:
 						next = decide(ar, tc.to, webID)
 					default:
@@ -737,7 +831,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 
 		t.Run("revokes an Approved request", func(t *testing.T) {
 			ar := newRequest(t, v1alpha1.PhasePending)
-			approved := approveAs(ar, "alice", nil)
+			approved := approveAs(ar, "kubernetes:alice", aliceApprover())
 			if err := aliceClient.Status().Update(ctx, approved); err != nil {
 				t.Fatalf("approve: %v", err)
 			}
@@ -754,7 +848,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 
 			granted := newRequest(t, v1alpha1.PhaseGranted)
 			revoke := decide(granted, v1alpha1.PhaseRevoked, webID)
-			revoke.Status.Approver = &v1alpha1.ApproverDetails{Group: "approvers"}
+			revoke.Status.Approver = &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("approvers")}}
 			expectDenied(t, webClient.Status().Update(ctx, revoke), "can only be set when approving")
 
 			revoke = decide(granted, v1alpha1.PhaseRevoked, webID)
@@ -762,7 +856,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			expectDenied(t, webClient.Status().Update(ctx, revoke), "only the jita controller can set")
 
 			pending := newRequest(t, v1alpha1.PhasePending)
-			approve := approveAs(pending, webID, nil)
+			approve := approveAs(pending, webID, webDetails)
 			exp := metav1.NewTime(time.Now().Add(24 * time.Hour).Truncate(time.Second))
 			approve.Status.ExpiresAt = &exp
 			expectDenied(t, webClient.Status().Update(ctx, approve), "only the jita controller can set")
@@ -771,13 +865,18 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		t.Run("decisions name an approver", func(t *testing.T) {
 			ar := newRequest(t, v1alpha1.PhasePending)
 			expectDenied(t, webClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, webUsername)), "status.decidedBy must match")
-			expectDenied(t, webClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "oidc:https://evil.example.com#x")), "status.decidedBy must match")
-			expectDenied(t, bobClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "bob")), "only approvers in the default AccessCatalog may deny")
+			expectDenied(t, webClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "slack:U12345")), "status.decidedBy must match")
+			expectDenied(t, bobClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "kubernetes:bob")), "only approvers in the default AccessCatalog may deny")
 			saClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita:intruder", "system:masters", "platform-admins")
-			expectDenied(t, saClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "system:serviceaccount:jita:intruder")), "only approvers in the default AccessCatalog may deny")
-			heidiClient := impersonatedClient(t, cfg, scheme, "heidi", "system:masters", "platform-admins")
-			if err := heidiClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "heidi")); err != nil {
-				t.Fatalf("expected a group approver to deny: %v", err)
+			expectDenied(t, saClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "kubernetes:system:serviceaccount:jita:intruder")), "only approvers in the default AccessCatalog may deny")
+			// Grant-scoped Kubernetes group cannot deny an unlisted grant.
+			clusterReq := newRequestForGrant(t, "cluster-admin", "", v1alpha1.PhasePending)
+			podLeadClient := impersonatedClient(t, cfg, scheme, "ivan", "system:masters", "pod-leads")
+			expectDenied(t, podLeadClient.Status().Update(ctx, decide(clusterReq, v1alpha1.PhaseDenied, "kubernetes:ivan")), "only approvers in the default AccessCatalog may deny")
+
+			heidiClient := impersonatedClient(t, cfg, scheme, "heidi", "system:masters", "sre")
+			if err := heidiClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "kubernetes:heidi")); err != nil {
+				t.Fatalf("expected an any-of group approver to deny: %v", err)
 			}
 		})
 
@@ -791,53 +890,100 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			expectDenied(t, webClient.Patch(ctx, ar, labelPatch), "may only write AccessRequest status")
 		})
 
-		t.Run("CLI group approvers record the group, and ServiceAccounts never match by group", func(t *testing.T) {
+		t.Run("Kubernetes claims are verified against userInfo, honor multi-condition AND, notValues, and grants, and ServiceAccounts match only by username", func(t *testing.T) {
 			heidiClient := impersonatedClient(t, cfg, scheme, "heidi", "system:masters", "platform-admins")
 			ar := newRequest(t, v1alpha1.PhasePending)
-			expectDenied(t, heidiClient.Status().Update(ctx, approveAs(ar, "heidi", nil)), "only approvers in the default AccessCatalog")
-			expectDenied(t, heidiClient.Status().Update(ctx, approveAs(ar, "heidi", &v1alpha1.ApproverDetails{Group: "developers"})), "only approvers in the default AccessCatalog")
+			expectDenied(t, heidiClient.Status().Update(ctx, approveAs(ar, "kubernetes:heidi", nil)), "only approvers in the default AccessCatalog")
+			// Claiming a group heidi is not in (sre) fails userInfo verification.
+			expectDenied(t, heidiClient.Status().Update(ctx, approveAs(ar, "kubernetes:heidi", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("sre")}})), "only approvers in the default AccessCatalog")
+			// Claiming another user's username fails userInfo verification.
+			expectDenied(t, heidiClient.Status().Update(ctx, approveAs(ar, "kubernetes:heidi", aliceApprover())), "only approvers in the default AccessCatalog")
+			// Claiming an extra value heidi doesn't hold fails userInfo verification.
+			expectDenied(t, heidiClient.Status().Update(ctx, approveAs(ar, "kubernetes:heidi", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("platform-admins"), "extra.env": matchedClaim("prod")}})), "only approvers in the default AccessCatalog")
+
+			// Claiming contractors is absent when caller IS in contractors fails userInfo verification.
+			contractorClient := impersonatedClient(t, cfg, scheme, "con", "system:masters", "oncall", "contractors")
+			expectDenied(t, contractorClient.Status().Update(ctx, approveAs(ar, "kubernetes:con", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"oncall"}, Absent: []string{"contractors"}}}})), "only approvers in the default AccessCatalog")
+			// Contractor also cannot deny via the oncall-not-contractors entry.
+			expectDenied(t, contractorClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, "kubernetes:con")), "only approvers in the default AccessCatalog")
+			// Oncall without contractors succeeds on approve.
+			oncallClient := impersonatedClient(t, cfg, scheme, "oncall-user", "system:masters", "oncall")
+			arOncall := newRequest(t, v1alpha1.PhasePending)
+			if err := oncallClient.Status().Update(ctx, approveAs(arOncall, "kubernetes:oncall-user", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"oncall"}, Absent: []string{"contractors"}}}})); err != nil {
+				t.Fatalf("expected oncall without contractors to approve: %v", err)
+			}
+
+			// notValues-only on username: blocked-user rejected, other human allowed, ServiceAccount rejected!
+			nsAdminReq := newRequestForGrant(t, "namespace-admin", "app", v1alpha1.PhasePending)
+			blockedClient := impersonatedClient(t, cfg, scheme, "blocked-user", "system:masters")
+			expectDenied(t, blockedClient.Status().Update(ctx, approveAs(nsAdminReq, "kubernetes:blocked-user", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}})), "only approvers in the default AccessCatalog")
+			saNotValClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:ops:other-bot", "system:masters")
+			expectDenied(t, saNotValClient.Status().Update(ctx, approveAs(nsAdminReq, "kubernetes:system:serviceaccount:ops:other-bot", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}})), "only approvers in the default AccessCatalog")
+			expectDenied(t, saNotValClient.Status().Update(ctx, decide(nsAdminReq, v1alpha1.PhaseDenied, "kubernetes:system:serviceaccount:ops:other-bot")), "only approvers in the default AccessCatalog")
+			if err := bobClient.Status().Update(ctx, approveAs(nsAdminReq, "kubernetes:bob", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}})); err != nil {
+				t.Fatalf("expected non-blocked human to approve via username notValues: %v", err)
+			}
+
+			podLeadClient := impersonatedClient(t, cfg, scheme, "ivan", "system:masters", "pod-leads")
+			clusterReq := newRequestForGrant(t, "cluster-admin", "", v1alpha1.PhasePending)
+			expectDenied(t, podLeadClient.Status().Update(ctx, approveAs(clusterReq, "kubernetes:ivan", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("pod-leads")}})), "only approvers in the default AccessCatalog")
 
 			saClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:jita-system:jita-controller", "system:masters", "system:serviceaccounts", "platform-admins")
 			for _, group := range []string{"system:serviceaccounts", "platform-admins"} {
-				err := saClient.Status().Update(ctx, approveAs(ar, "system:serviceaccount:jita-system:jita-controller", &v1alpha1.ApproverDetails{Group: group}))
+				err := saClient.Status().Update(ctx, approveAs(ar, "kubernetes:system:serviceaccount:jita-system:jita-controller", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim(group)}}))
 				expectDenied(t, err, "only approvers in the default AccessCatalog")
 			}
 
-			if err := heidiClient.Status().Update(ctx, approveAs(ar, "heidi", &v1alpha1.ApproverDetails{Group: "platform-admins"})); err != nil {
+			// Multi-condition Kubernetes entry with groups + extra.env verified against userInfo.
+			opsCfg := rest.CopyConfig(cfg)
+			opsCfg.Impersonate = rest.ImpersonationConfig{
+				UserName: "ops-user",
+				Groups:   []string{"system:masters", "ops"},
+				Extra:    map[string][]string{"env": {"prod"}},
+			}
+			opsClient, err := client.New(opsCfg, client.Options{Scheme: scheme})
+			if err != nil {
+				t.Fatalf("create ops client: %v", err)
+			}
+			// Missing extra.env fails multi-condition AND.
+			expectDenied(t, opsClient.Status().Update(ctx, approveAs(ar, "kubernetes:ops-user", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("ops")}})), "only approvers in the default AccessCatalog")
+			// Recording both verified claims succeeds.
+			if err := opsClient.Status().Update(ctx, approveAs(ar, "kubernetes:ops-user", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("ops"), "extra.env": matchedClaim("prod")}})); err != nil {
+				t.Fatalf("expected multi-condition kubernetes approver with extra claim to succeed: %v", err)
+			}
+
+			ar2 := newRequest(t, v1alpha1.PhasePending)
+			if err := heidiClient.Status().Update(ctx, approveAs(ar2, "kubernetes:heidi", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("platform-admins")}})); err != nil {
 				t.Fatalf("expected a group approver to approve: %v", err)
 			}
 		})
 
-		t.Run("approver details record only how the approver matched", func(t *testing.T) {
+		t.Run("CLI approvers cannot set status.approver.displayName", func(t *testing.T) {
 			ar := newRequest(t, v1alpha1.PhasePending)
-			for _, details := range []*v1alpha1.ApproverDetails{
-				{Name: "Erin Example (Security)", Email: "erin@example.com"},
-				{Name: "Erin Example (Security)"},
-				{Email: "erin@example.com"},
-				{Group: "platform-admins"},
-			} {
-				err := aliceClient.Status().Update(ctx, approveAs(ar, "alice", details))
-				if err == nil {
-					t.Fatalf("admission accepted a CLI approval recording %+v", *details)
-				}
-			}
-			expectDenied(t, webClient.Status().Update(ctx, approveAs(ar, webID, &v1alpha1.ApproverDetails{Name: "Erin", Email: "mallory@example.com"})), "OIDC approver")
-			expectDenied(t, webClient.Status().Update(ctx, approveAs(ar, webID, &v1alpha1.ApproverDetails{Group: "approvers", Email: "x@example.com"})), "OIDC approver")
+			err := aliceClient.Status().Update(ctx, approveAs(ar, "kubernetes:alice", &v1alpha1.ApproverDetails{
+				DisplayName: "Erin Example (Security)",
+				Claims:      map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+			}))
+			expectDenied(t, err, "status.approver.displayName")
 		})
 
-		t.Run("Kubernetes users can't record web identities", func(t *testing.T) {
-			lookalike := "oidc:" + testIssuer + "#sub-kube"
+		t.Run("Kubernetes users can't record external source identities", func(t *testing.T) {
+			lookalike := testSource + ":sub-kube"
 			kubeClient := impersonatedClient(t, cfg, scheme, lookalike, "system:masters")
 			ar := newRequest(t, v1alpha1.PhasePending)
-			expectDenied(t, kubeClient.Status().Update(ctx, approveAs(ar, lookalike, nil)), "only the web interface may record")
-			expectDenied(t, kubeClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, lookalike)), "only the web interface may record")
+			expectDenied(t, kubeClient.Status().Update(ctx, approveAs(ar, lookalike, &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matchedClaim(lookalike)}})), "kubernetes:<username>")
+			expectDenied(t, kubeClient.Status().Update(ctx, decide(ar, v1alpha1.PhaseDenied, lookalike)), "decidedBy must match")
+			// Recording under kubernetes: succeeds for a listed kubernetes username.
+			if err := kubeClient.Status().Update(ctx, approveAs(ar, "kubernetes:"+lookalike, &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matchedClaim(lookalike)}})); err != nil {
+				t.Fatalf("expected kubernetes-prefixed lookalike username to succeed: %v", err)
+			}
 		})
 
-		t.Run("CLI approvers must be listed and can't claim an OIDC identity", func(t *testing.T) {
+		t.Run("CLI approvers must be listed and can't claim an external identity", func(t *testing.T) {
 			ar := newRequest(t, v1alpha1.PhasePending)
-			expectDenied(t, bobClient.Status().Update(ctx, approveAs(ar, "bob", nil)), "only approvers in the default AccessCatalog")
-			expectDenied(t, aliceClient.Status().Update(ctx, approveAs(ar, "oidc:"+testIssuer+"#sub-erin", nil)), "must match the approving user")
-			if err := aliceClient.Status().Update(ctx, approveAs(ar, "alice", nil)); err != nil {
+			expectDenied(t, bobClient.Status().Update(ctx, approveAs(ar, "kubernetes:bob", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matchedClaim("bob")}})), "only approvers in the default AccessCatalog")
+			expectDenied(t, aliceClient.Status().Update(ctx, approveAs(ar, webID, webDetails)), "kubernetes:<username>")
+			if err := aliceClient.Status().Update(ctx, approveAs(ar, "kubernetes:alice", aliceApprover())); err != nil {
 				t.Fatalf("expected a listed CLI approver to approve: %v", err)
 			}
 		})
@@ -915,7 +1061,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
 		})
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "alice"
+		cur.Status.ApprovedBy = "kubernetes:alice"
+		cur.Status.Approver = aliceApprover()
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
@@ -951,7 +1098,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("get request: %v", err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "alice"
+		cur.Status.ApprovedBy = "kubernetes:alice"
+		cur.Status.Approver = aliceApprover()
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
@@ -1108,7 +1256,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("get request: %v", err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "alice"
+		cur.Status.ApprovedBy = "kubernetes:alice"
+		cur.Status.Approver = aliceApprover()
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
@@ -1177,7 +1326,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("get request: %v", err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "alice"
+		cur.Status.ApprovedBy = "kubernetes:alice"
+		cur.Status.Approver = aliceApprover()
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
@@ -1223,7 +1373,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("get request: %v", err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "alice"
+		cur.Status.ApprovedBy = "kubernetes:alice"
+		cur.Status.Approver = aliceApprover()
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
@@ -1323,7 +1474,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			t.Fatalf("get request: %v", err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "alice"
+		cur.Status.ApprovedBy = "kubernetes:alice"
+		cur.Status.Approver = aliceApprover()
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve request: %v", err)
 		}
@@ -1444,7 +1596,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass VAP",
 				},
-				approvedBy: "alice",
+				approvedBy: "kubernetes:alice",
+				approver:   aliceApprover(),
 			},
 			{
 				name: "invalid provider config rejected",
@@ -1478,7 +1631,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "self approve",
 				},
-				approvedBy: testRequesterUsername,
+				approvedBy: "kubernetes:" + testRequesterUsername,
+				reason:     "SubjectApprovalForbidden",
 			},
 			{
 				name: "approval by another subject",
@@ -1489,7 +1643,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "approved by a peer",
 				},
-				approvedBy: agentBUsername,
+				approvedBy: "kubernetes:" + agentBUsername,
+				reason:     "SubjectApprovalForbidden",
 			},
 			{
 				name: "approval by a user who isn't an approver",
@@ -1500,11 +1655,11 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "approved by a stranger",
 				},
-				approvedBy: "mallory",
+				approvedBy: "kubernetes:mallory",
 				reason:     ReasonApproverNotListed,
 			},
 			{
-				name: "web approval by an unlisted OIDC subject",
+				name: "source approval by an unlisted subject",
 				spec: v1alpha1.AccessRequestSpec{
 					Requester: testRequester,
 					Grant:     "pod-exec",
@@ -1512,11 +1667,11 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "approved by a stranger",
 				},
-				approvedBy: "oidc:" + testIssuer + "#sub-mallory",
+				approvedBy: testSource + ":sub-mallory",
 				reason:     ReasonApproverNotListed,
 			},
 			{
-				name: "web approval claiming a group that isn't an approver",
+				name: "source approval claiming a group that isn't an approver",
 				spec: v1alpha1.AccessRequestSpec{
 					Requester: testRequester,
 					Grant:     "pod-exec",
@@ -1524,12 +1679,12 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "approved by a stranger",
 				},
-				approvedBy: "oidc:" + testIssuer + "#sub-mallory",
-				approver:   &v1alpha1.ApproverDetails{Name: "Mallory", Group: "developers"},
+				approvedBy: testSource + ":sub-mallory",
+				approver:   &v1alpha1.ApproverDetails{DisplayName: "Mallory", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("developers")}},
 				reason:     ReasonApproverNotListed,
 			},
 			{
-				name: "web approval for an approver group from another issuer",
+				name: "source approval for an approver group from another source",
 				spec: v1alpha1.AccessRequestSpec{
 					Requester: testRequester,
 					Grant:     "pod-exec",
@@ -1537,8 +1692,20 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "approved by a stranger",
 				},
-				approvedBy: "oidc:https://evil.example.com#sub-erin",
-				approver:   &v1alpha1.ApproverDetails{Group: "approvers"},
+				approvedBy: "evil:sub-erin",
+				approver:   &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("approvers")}},
+				reason:     ReasonApproverNotListed,
+			},
+			{
+				name: "source approval by a grant-scoped group for an unlisted grant",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "cluster-admin",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "out of scope",
+				},
+				approvedBy: testSource + ":sub-lead",
+				approver:   &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("web-pod-leads")}},
 				reason:     ReasonApproverNotListed,
 			},
 			{
@@ -1550,8 +1717,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "approved by a workload",
 				},
-				approvedBy: "system:serviceaccount:jita-system:jita-controller",
-				approver:   &v1alpha1.ApproverDetails{Group: "system:serviceaccounts"},
+				approvedBy: "kubernetes:system:serviceaccount:jita-system:jita-controller",
+				approver:   &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("system:serviceaccounts")}},
 				reason:     ReasonApproverNotListed,
 			},
 			{
@@ -1575,7 +1742,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "typo ns",
 				},
-				approvedBy: "alice",
+				approvedBy: "kubernetes:alice",
+				approver:   aliceApprover(),
 			},
 		}
 
@@ -1630,14 +1798,17 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		}
 	})
 
-	t.Run("grants web approvals by a listed OIDC subject or group", func(t *testing.T) {
+	t.Run("grants source approvals by a listed subject or group", func(t *testing.T) {
 		for _, tc := range []struct {
 			name       string
 			approvedBy string
 			approver   *v1alpha1.ApproverDetails
 		}{
-			{name: "subject", approvedBy: "oidc:" + testIssuer + "#sub-erin", approver: &v1alpha1.ApproverDetails{Name: "Erin"}},
-			{name: "group", approvedBy: "oidc:" + testIssuer + "#sub-frank", approver: &v1alpha1.ApproverDetails{Name: "Frank", Group: "approvers"}},
+			{name: "sub", approvedBy: testSource + ":sub-erin", approver: &v1alpha1.ApproverDetails{DisplayName: "Erin", Claims: map[string]v1alpha1.ClaimRecord{"sub": matchedClaim("sub-erin")}}},
+			{name: "groups", approvedBy: testSource + ":sub-frank", approver: &v1alpha1.ApproverDetails{DisplayName: "Frank", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("approvers")}}},
+			{name: "multi-condition AND", approvedBy: testSource + ":sub-sec", approver: &v1alpha1.ApproverDetails{DisplayName: "Sec", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("sec-team"), "amr": matchedClaim("mfa")}}},
+			{name: "grant-scoped group", approvedBy: testSource + ":sub-lead", approver: &v1alpha1.ApproverDetails{DisplayName: "Lead", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("web-pod-leads")}}},
+			{name: "values and notValues", approvedBy: testSource + ":sub-staff", approver: &v1alpha1.ApproverDetails{DisplayName: "Staff", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"staff"}, Absent: []string{"suspended"}}}}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ar := podExecRequest("oidc-ok-", testRequester)
@@ -1695,7 +1866,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		grantedAt := metav1.NewTime(time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
 		fixedExp := metav1.NewTime(time.Now().UTC().Add(10 * time.Minute).Truncate(time.Second))
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "alice"
+		cur.Status.ApprovedBy = "kubernetes:alice"
+		cur.Status.Approver = aliceApprover()
 		cur.Status.Provider = k8sprovider.ProviderName
 		cur.Status.GrantRef = fixedRef
 		cur.Status.GrantedAt = &grantedAt
@@ -1748,7 +1920,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		grantedAt := metav1.NewTime(time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second))
 		past := metav1.NewTime(time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "alice"
+		cur.Status.ApprovedBy = "kubernetes:alice"
+		cur.Status.Approver = aliceApprover()
 		cur.Status.Provider = k8sprovider.ProviderName
 		cur.Status.GrantRef = "jita-pod-exec-00000001"
 		cur.Status.GrantedAt = &grantedAt
@@ -1781,7 +1954,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 		})
 		farFuture := metav1.NewTime(time.Now().Add(365 * 24 * time.Hour))
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "alice"
+		cur.Status.ApprovedBy = "kubernetes:alice"
+		cur.Status.Approver = aliceApprover()
 		cur.Status.GrantRef = "someone-elses-binding"
 		cur.Status.ExpiresAt = &farFuture
 		if err := c.Status().Update(ctx, &cur); err != nil {
@@ -2068,7 +2242,8 @@ func TestMultiProviderIsolation(t *testing.T) {
 			t.Fatalf("get %s: %v", key.Name, err)
 		}
 		cur.Status.Phase = v1alpha1.PhaseApproved
-		cur.Status.ApprovedBy = "alice"
+		cur.Status.ApprovedBy = "kubernetes:alice"
+		cur.Status.Approver = aliceApprover()
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatalf("approve %s: %v", key.Name, err)
 		}
@@ -2164,7 +2339,7 @@ func TestRBACManifests(t *testing.T) {
 
 	statusAttempt := ar.DeepCopy()
 	statusAttempt.Status.Phase = v1alpha1.PhaseApproved
-	statusAttempt.Status.ApprovedBy = "alice"
+	statusAttempt.Status.ApprovedBy = "kubernetes:alice"
 	if err := requesterClient.Status().Update(ctx, statusAttempt); !apierrors.IsForbidden(err) {
 		t.Fatalf("expected Forbidden on requester status update, got %v", err)
 	}

@@ -20,6 +20,7 @@
     <div><dt>Duration</dt><dd>{{$r.Duration}}</dd></div>
     <div><dt>Requested</dt><dd class="num"><time datetime="{{iso $r.Created}}">{{clock $r.Created}}</time> <span class="muted">(<span data-since="{{iso $r.Created}}">{{ago $r.Created}}</span>)</span></dd></div>
     {{if $r.ApprovedAt}}<div><dt>Approved</dt><dd class="num"><time datetime="{{iso $r.ApprovedAt}}">{{clock $r.ApprovedAt}}</time> by {{template "approver" $r}}</dd></div>{{end}}
+    {{if $r.ApprovedClaims}}<div><dt>Matched claims</dt><dd class="mono">{{$r.ApprovedClaims}}</dd></div>{{end}}
     {{if $r.ExpiresAt}}<div><dt>{{if eq $r.Phase "Granted"}}Ends{{else}}Ended by{{end}}</dt><dd class="num"><time datetime="{{iso $r.ExpiresAt}}">{{clock $r.ExpiresAt}}</time>{{if eq $r.Phase "Granted"}} <span class="muted">(<span data-until="{{iso $r.ExpiresAt}}">{{left $r.ExpiresAt}}</span>)</span>{{end}}</dd></div>{{end}}
     {{if $r.DecidedAt}}<div><dt>{{$r.PhaseLabel}}</dt><dd class="num"><time datetime="{{iso $r.DecidedAt}}">{{clock $r.DecidedAt}}</time>{{if $r.DecidedBy}} by {{$r.DecidedBy}}{{end}}</dd></div>{{end}}
     {{if $r.DecisionReason}}<div><dt>Note</dt><dd>{{$r.DecisionReason}}</dd></div>{{end}}

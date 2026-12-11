@@ -20,13 +20,13 @@ const (
 
 // session is the signed-in approver, stored in a sealed cookie.
 type session struct {
-	Issuer        string   `json:"iss"`
-	Subject       string   `json:"sub"`
-	Name          string   `json:"name,omitempty"`
-	Email         string   `json:"email,omitempty"`
-	EmailVerified bool     `json:"ev,omitempty"`
-	Groups        []string `json:"groups,omitempty"`
-	GroupsOverage bool     `json:"go,omitempty"`
+	Source        string              `json:"src"`
+	Issuer        string              `json:"iss"`
+	Subject       string              `json:"sub"`
+	Name          string              `json:"name,omitempty"`
+	Email         string              `json:"email,omitempty"`
+	Claims        map[string][]string `json:"claims,omitempty"`
+	GroupsOverage bool                `json:"go,omitempty"`
 	// AuthTime is when the identity provider last authenticated the user,
 	// in Unix seconds, or 0 when it didn't say.
 	AuthTime int64 `json:"at,omitempty"`
@@ -37,17 +37,18 @@ type session struct {
 	CSRF      string `json:"csrf"`
 }
 
-func (s *session) identity() catalog.OIDCIdentity {
-	return catalog.OIDCIdentity{
-		Issuer:        s.Issuer,
-		Subject:       s.Subject,
-		Email:         s.Email,
-		EmailVerified: s.EmailVerified,
-		Groups:        s.Groups,
+func (s *session) claims() map[string][]string {
+	out := make(map[string][]string, len(s.Claims)+1)
+	for k, v := range s.Claims {
+		out[k] = v
 	}
+	if s.Subject != "" {
+		out["sub"] = []string{s.Subject}
+	}
+	return out
 }
 
-func (s *session) approvedBy() string { return catalog.OIDCApprovedBy(s.Issuer, s.Subject) }
+func (s *session) approvedBy() string { return catalog.ApprovedBy(s.Source, s.Subject) }
 
 // displayName is how the approver appears in the UI and notifications.
 func (s *session) displayName() string {
@@ -61,6 +62,15 @@ func (s *session) displayName() string {
 	}
 }
 
+// approverDisplayName returns the optional display name to record in
+// status.approver.displayName, omitting it when only the subject is known.
+func (s *session) approverDisplayName() string {
+	if s.Name != "" {
+		return s.Name
+	}
+	return s.Email
+}
+
 func (s *session) recentAuth(now time.Time, maxAge time.Duration) bool {
 	if s.AuthTime == 0 {
 		return false
@@ -69,9 +79,10 @@ func (s *session) recentAuth(now time.Time, maxAge time.Duration) bool {
 	return now.Sub(at) <= maxAge && at.Before(now.Add(time.Minute))
 }
 
-// loginState carries the OAuth state, nonce, and PKCE verifier from the
-// sign-in redirect to the callback.
+// loginState carries the source, OAuth state, nonce, and PKCE verifier from
+// the sign-in redirect to the callback.
 type loginState struct {
+	Source    string `json:"src"`
 	State     string `json:"state"`
 	Nonce     string `json:"nonce"`
 	Verifier  string `json:"verifier"`
@@ -133,10 +144,14 @@ func (s *Server) currentSession(r *http.Request) *session {
 	if !readCookie(r, s.sessions, sessionCookie, &sess) {
 		return nil
 	}
+	src, ok := s.cfg.Source(sess.Source)
+	if !ok || src.OIDC == nil || sess.Issuer != src.OIDC.Issuer {
+		return nil
+	}
 	now := s.now().Unix()
 	// The creation time bounds the session too, so lowering maxAge also
 	// shortens sessions that already exist.
-	if sess.Subject == "" || sess.Issuer != s.cfg.OIDC.Issuer || sess.ExpiresAt <= now || sess.CSRF == "" || sess.ID == "" ||
+	if sess.Subject == "" || sess.ExpiresAt <= now || sess.CSRF == "" || sess.ID == "" ||
 		sess.CreatedAt+int64(s.cfg.Session.MaxAge.Seconds()) <= now || s.revoked.has(sess.ID) {
 		return nil
 	}
