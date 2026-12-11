@@ -115,7 +115,7 @@ jobs:
       id-token: write # request a Sigstore signing certificate
       attestations: write # publish build provenance and SBOM attestations
       artifact-metadata: write # create artifact storage records for the image
-    uses: axolotlcloud/workflows/.github/workflows/container-image.yaml@ee2d24ada702e522cad29c2e8d28fd22ed03bea4 # v1.0.0
+    uses: axolotlcloud/workflows/.github/workflows/container-image.yaml@83c8d3451177e3516281b8e90645ebe8d8f32f33 # v1.0.1
     with:
       image: ghcr.io/axolotlcloud/jita
       ref: ${{ needs.draft.outputs.sha }}
@@ -129,7 +129,7 @@ jobs:
       contents: read
       id-token: write # request a Sigstore signing certificate
       attestations: write # publish build provenance attestations
-    uses: axolotlcloud/workflows/.github/workflows/go-binaries.yaml@ee2d24ada702e522cad29c2e8d28fd22ed03bea4 # v1.0.0
+    uses: axolotlcloud/workflows/.github/workflows/go-binaries.yaml@83c8d3451177e3516281b8e90645ebe8d8f32f33 # v1.0.1
     with:
       ref: ${{ needs.draft.outputs.sha }}
       package: ./cmd/jita
