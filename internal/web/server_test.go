@@ -97,7 +97,13 @@ func testCatalog() *v1alpha1.AccessCatalog {
 	return &v1alpha1.AccessCatalog{
 		ObjectMeta: metav1.ObjectMeta{Name: "default"},
 		Spec: v1alpha1.AccessCatalogSpec{
-			Subjects: []v1alpha1.ServiceAccountReference{{Namespace: "agents", Name: "build-agent"}},
+			Subjects: []v1alpha1.Subject{
+				{
+					Name:   "build-agent",
+					Source: catalog.KubernetesSource,
+					When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:build-agent"}}},
+				},
+			},
 			Approvers: []v1alpha1.Approver{
 				{Name: "sso-erin", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-erin"}}}},
 				{Name: "sso-approvers", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}},
@@ -112,22 +118,58 @@ func testCatalog() *v1alpha1.AccessCatalog {
 	}
 }
 
+func testAccessProvider(grants ...string) *v1alpha1.AccessProvider {
+	if len(grants) == 0 {
+		grants = []string{"pod-exec", "cluster-admin", "namespace-admin"}
+	}
+	statuses := make([]v1alpha1.GrantValidationStatus, 0, len(grants))
+	for _, g := range grants {
+		statuses = append(statuses, v1alpha1.GrantValidationStatus{
+			Name: g,
+			Conditions: []metav1.Condition{{
+				Type:   v1alpha1.ConditionAccepted,
+				Status: metav1.ConditionTrue,
+				Reason: "Accepted",
+			}},
+		})
+	}
+	return &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubernetes"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target: v1alpha1.AccessProviderTarget{
+				Modes:       []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone},
+				DisplayName: "Namespace",
+			},
+		},
+		Status: v1alpha1.AccessProviderStatus{Grants: statuses},
+	}
+}
+
 func testRequest(name, grant, target string, phase v1alpha1.Phase, reason string) *v1alpha1.AccessRequest {
 	ar := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "jita", CreationTimestamp: metav1.NewTime(testNow.Add(-5 * time.Minute))},
 		Spec: v1alpha1.AccessRequestSpec{
 			Requester: v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
-			Grant:     grant,
-			Target:    target,
-			Reason:    reason,
+			Subject: v1alpha1.SubjectDetails{
+				Entry:  "build-agent",
+				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:build-agent"}},
+			},
+			Grant:  grant,
+			Target: target,
+			Reason: reason,
 		},
 		Status: v1alpha1.AccessRequestStatus{Phase: phase},
 	}
 	if phase == v1alpha1.PhaseGranted {
 		approved := metav1.NewTime(testNow.Add(-10 * time.Minute))
 		expires := metav1.NewTime(testNow.Add(20 * time.Minute))
-		ar.Status.ApprovedBy = "kubernetes:alice"
-		ar.Status.ApprovedAt = &approved
+		ar.Status.Approvals = []v1alpha1.Approval{{
+			By:     "kubernetes:alice",
+			At:     approved,
+			Entry:  "k8s-alice",
+			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+		}}
 		ar.Status.ExpiresAt = &expires
 	}
 	return ar
@@ -142,12 +184,13 @@ func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
 	if objs == nil {
 		objs = []client.Object{
 			testCatalog(),
+			testAccessProvider(),
 			testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug the failing pod"),
 			testRequest("cluster-admin-b2", "cluster-admin", "", v1alpha1.PhasePending, hostile),
 			testRequest("pod-exec-c3", "pod-exec", "web", v1alpha1.PhaseGranted, "rotate a secret"),
 		}
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&v1alpha1.AccessRequest{}).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).Build()
 	cfg := &Config{
 		BaseURL: testBaseURL,
 		Sources: []SourceConfig{{
@@ -180,8 +223,8 @@ func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
 
 func (e *testEnv) session(sub string, authAge time.Duration) *session {
 	fp := ""
-	if src, ok := e.srv.cfg.Source(testSource); ok && src.OIDC != nil {
-		fp = src.OIDC.fingerprint()
+	if s, ok := e.srv.cfg.Source(testSource); ok && s.OIDC != nil {
+		fp = s.OIDC.fingerprint()
 	}
 	return &session{
 		Source:            testSource,
@@ -424,9 +467,10 @@ func TestApproveDenyRevoke(t *testing.T) {
 		t.Fatalf("approve = %d %q", rr.Code, rr.Header().Get("Location"))
 	}
 	ar := e.request(t, "pod-exec-a1")
-	if ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.ApprovedBy != "sso:sub-erin" ||
-		ar.Status.Approver == nil || ar.Status.Approver.Entry != "sso-erin" || ar.Status.Approver.DisplayName != "Erin Example" ||
-		ar.Status.Approver.Claims["sub"].Matched != "sub-erin" || ar.Status.ApprovedAt == nil {
+	if ar.Status.Phase != v1alpha1.PhasePending || len(ar.Status.Approvals) != 1 ||
+		ar.Status.Approvals[0].By != "sso:sub-erin" || ar.Status.Approvals[0].Entry != "sso-erin" ||
+		ar.Status.Approvals[0].DisplayName != "Erin Example" ||
+		ar.Status.Approvals[0].Claims["sub"].Matched != "sub-erin" || ar.Status.Approvals[0].At.IsZero() {
 		t.Fatalf("status after approve = %+v", ar.Status)
 	}
 	if body := e.get("/?done=approve&r=pod-exec-a1", erin).Body.String(); !strings.Contains(body, "Approved pod-exec for agents/build-agent.") {
@@ -436,20 +480,26 @@ func TestApproveDenyRevoke(t *testing.T) {
 		t.Fatalf("approving twice = %d, want 409", rr.Code)
 	}
 
+	// Simulate controller moving pod-exec-a1 to Approved so it can be revoked below.
+	ar.Status.Phase = v1alpha1.PhaseApproved
+	if err := e.c.Status().Update(context.Background(), ar); err != nil {
+		t.Fatal(err)
+	}
+
 	rr = e.post("/requests/cluster-admin-b2/deny", erin, confirmed(erin, "note", "not now", "return", "detail"))
 	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/requests/cluster-admin-b2?done=deny&r=cluster-admin-b2" {
 		t.Fatalf("deny = %d %q", rr.Code, rr.Header().Get("Location"))
 	}
 	ar = e.request(t, "cluster-admin-b2")
-	if ar.Status.Phase != v1alpha1.PhaseDenied || ar.Status.DecidedBy != "sso:sub-erin" ||
-		ar.Status.DecisionReason != "not now" || ar.Status.ApprovedBy != "" {
+	if ar.Status.Phase != v1alpha1.PhaseDenied || ar.Status.Decision == nil || ar.Status.Decision.By != "sso:sub-erin" ||
+		ar.Status.Decision.Reason != "not now" || len(ar.Status.Approvals) != 0 {
 		t.Fatalf("status after deny = %+v", ar.Status)
 	}
 
 	if rr := e.post("/requests/pod-exec-c3/revoke", erin, confirmed(erin, "return", "active")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("revoke = %d", rr.Code)
 	}
-	if ar := e.request(t, "pod-exec-c3"); ar.Status.Phase != v1alpha1.PhaseRevoked || ar.Status.DecidedBy == "" || ar.Status.ApprovedBy != "kubernetes:alice" {
+	if ar := e.request(t, "pod-exec-c3"); ar.Status.Phase != v1alpha1.PhaseRevoked || ar.Status.Decision == nil || ar.Status.Decision.By == "" || len(ar.Status.Approvals) != 1 || ar.Status.Approvals[0].By != "kubernetes:alice" {
 		t.Fatalf("status after revoke = %+v", ar.Status)
 	}
 	if rr := e.post("/requests/pod-exec-a1/revoke", erin, confirmed(erin, "note", "changed my mind")); rr.Code != http.StatusSeeOther {
@@ -492,6 +542,7 @@ func TestStepUp(t *testing.T) {
 	}
 	e := newTestEnv(t,
 		ac,
+		testAccessProvider(),
 		testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"),
 		testRequest("cluster-admin-b2", "cluster-admin", "", v1alpha1.PhasePending, "emergency"),
 		testRequest("namespace-admin-d4", "namespace-admin", "app", v1alpha1.PhasePending, "ops"),
@@ -517,7 +568,7 @@ func TestStepUp(t *testing.T) {
 	if rr := e.post("/requests/cluster-admin-b2/approve", bg, confirmed(bg, "ack", "1")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("multi-entry satisfiable approve = %d, want 303: %s", rr.Code, rr.Body.String())
 	}
-	if ar := e.request(t, "cluster-admin-b2"); ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.Approver.Entry != "sso-breakglass" {
+	if ar := e.request(t, "cluster-admin-b2"); ar.Status.Phase != v1alpha1.PhasePending || len(ar.Status.Approvals) != 1 || ar.Status.Approvals[0].Entry != "sso-breakglass" {
 		t.Fatalf("multi-entry approval = %+v, want sso-breakglass", ar.Status)
 	}
 
@@ -552,7 +603,7 @@ func TestStepUp(t *testing.T) {
 		t.Fatalf("ordinary approve = %d %q", rr.Code, rr.Header().Get("Location"))
 	}
 
-	// The step-up sign-in redirect asks the provider to authenticate again.
+	// The step-up sign-in redirect asks the source to authenticate again.
 	rr = e.get("/login?source="+testSource+"&stepup=1&next=%2Frequests%2Fnamespace-admin-d4%3Freauth%3D1", nil)
 	if rr.Code != http.StatusFound || !e.auth.stepUp {
 		t.Fatalf("step-up login = %d, stepUp = %v", rr.Code, e.auth.stepUp)
@@ -566,8 +617,8 @@ func TestStepUp(t *testing.T) {
 	}
 	ar := e.request(t, "namespace-admin-d4")
 	wantAuthTime := testNow.Add(-time.Minute).UTC().Format(time.RFC3339)
-	if ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.Approver.Entry != "sso-admin-fresh" ||
-		ar.Status.Approver.Claims["auth_time"].Matched != wantAuthTime || ar.Status.Approver.Claims["amr"].Matched != "mfa" {
+	if ar.Status.Phase != v1alpha1.PhasePending || len(ar.Status.Approvals) != 1 || ar.Status.Approvals[0].Entry != "sso-admin-fresh" ||
+		ar.Status.Approvals[0].Claims["auth_time"].Matched != wantAuthTime || ar.Status.Approvals[0].Claims["amr"].Matched != "mfa" {
 		t.Fatalf("fresh approval status = %+v, want auth_time=%s amr=mfa", ar.Status, wantAuthTime)
 	}
 }
@@ -772,23 +823,31 @@ func TestEscapesRequesterText(t *testing.T) {
 
 func TestApproverIdentityShownFirst(t *testing.T) {
 	ar := testRequest("pod-exec-d5", "pod-exec", "app", v1alpha1.PhaseGranted, "x")
-	ar.Status.ApprovedBy = "sso:sub-frank"
-	ar.Status.Approver = &v1alpha1.ApproverDetails{DisplayName: "Erin Example (Security)"}
-	e := newTestEnv(t, testCatalog(), ar)
+	ar.Status.Approvals = []v1alpha1.Approval{{
+		By:          "sso:sub-frank",
+		At:          metav1.NewTime(testNow.Add(-10 * time.Minute)),
+		Entry:       "sso-frank",
+		DisplayName: "Erin Example (Security)",
+	}}
+	e := newTestEnv(t, testCatalog(), testAccessProvider(), ar)
 	body := e.get("/requests/pod-exec-d5", e.session("sub-erin", time.Minute)).Body.String()
 	want := `<span class="mono">sso:sub-frank</span> <span class="muted">(Erin Example (Security))</span>`
 	if !strings.Contains(body, want) {
-		t.Fatalf("detail page doesn't show the approvedBy identity before the display name")
+		t.Fatalf("detail page doesn't show the approval identity before the display name")
 	}
 
-	// Without displayName, the UI falls back to status.approvedBy alone.
+	// Without displayName, the UI falls back to approval.by alone.
 	arNoName := testRequest("pod-exec-d6", "pod-exec", "app", v1alpha1.PhaseGranted, "x")
-	arNoName.Status.ApprovedBy = "kubernetes:alice"
-	arNoName.Status.Approver = &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}}}
-	e2 := newTestEnv(t, testCatalog(), arNoName)
+	arNoName.Status.Approvals = []v1alpha1.Approval{{
+		By:     "kubernetes:alice",
+		At:     metav1.NewTime(testNow.Add(-10 * time.Minute)),
+		Entry:  "k8s-alice",
+		Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+	}}
+	e2 := newTestEnv(t, testCatalog(), testAccessProvider(), arNoName)
 	body2 := e2.get("/requests/pod-exec-d6", e2.session("sub-erin", time.Minute)).Body.String()
 	if !strings.Contains(body2, `<span class="mono">kubernetes:alice</span>`) || strings.Contains(body2, `<span class="mono">kubernetes:alice</span> <span class="muted">(`) {
-		t.Fatalf("detail page should show approvedBy alone when displayName is empty")
+		t.Fatalf("detail page should show approval.by alone when displayName is empty")
 	}
 }
 
@@ -1010,8 +1069,12 @@ func TestNotificationsFromEvents(t *testing.T) {
 	e.srv.OnRequestEvent(nil, pending, false)
 	approved := pending.DeepCopy()
 	approved.Status.Phase = v1alpha1.PhaseApproved
-	approved.Status.ApprovedBy = "sso:sub-erin"
-	approved.Status.Approver = &v1alpha1.ApproverDetails{DisplayName: "Erin"}
+	approved.Status.Approvals = []v1alpha1.Approval{{
+		By:          "sso:sub-erin",
+		At:          metav1.NewTime(testNow),
+		Entry:       "sso-erin",
+		DisplayName: "Erin",
+	}}
 	e.srv.OnRequestEvent(pending, approved, false)
 	granted := approved.DeepCopy()
 	granted.Status.Phase = v1alpha1.PhaseGranted
@@ -1089,9 +1152,10 @@ func TestMultiSourceAndMixUpDefense(t *testing.T) {
 	})
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
 		ac,
+		testAccessProvider(),
 		testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"),
 		testRequest("cluster-admin-b2", "cluster-admin", "", v1alpha1.PhasePending, "admin"),
-	).WithStatusSubresource(&v1alpha1.AccessRequest{}).Build()
+	).WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).Build()
 
 	cfg := &Config{
 		BaseURL: testBaseURL,
@@ -1228,7 +1292,7 @@ func TestGrantScopedApproverInWeb(t *testing.T) {
 		t.Fatalf("approve in-scope grant = %d, want 303", rr.Code)
 	}
 	ar := e.request(t, "pod-exec-a1")
-	if ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.Approver == nil || ar.Status.Approver.Entry != "sso-pod-leads" || ar.Status.Approver.Claims["groups"].Matched != "pod-leads" {
+	if ar.Status.Phase != v1alpha1.PhasePending || len(ar.Status.Approvals) != 1 || ar.Status.Approvals[0].Entry != "sso-pod-leads" || ar.Status.Approvals[0].Claims["groups"].Matched != "pod-leads" {
 		t.Fatalf("pod-exec approval = %+v, want entry=sso-pod-leads claims groups={matched:pod-leads}", ar.Status)
 	}
 
@@ -1239,7 +1303,7 @@ func TestGrantScopedApproverInWeb(t *testing.T) {
 		t.Fatalf("approve cluster-admin as dual-group approver = %d, want 303", rr.Code)
 	}
 	ar2 := e.request(t, "cluster-admin-b2")
-	if ar2.Status.Phase != v1alpha1.PhaseApproved || ar2.Status.Approver == nil || ar2.Status.Approver.Entry != "sso-approvers" || ar2.Status.Approver.Claims["groups"].Matched != "approvers" {
+	if ar2.Status.Phase != v1alpha1.PhasePending || len(ar2.Status.Approvals) != 1 || ar2.Status.Approvals[0].Entry != "sso-approvers" || ar2.Status.Approvals[0].Claims["groups"].Matched != "approvers" {
 		t.Fatalf("cluster-admin approval = %+v, want entry=sso-approvers claims groups={matched:approvers}", ar2.Status)
 	}
 }
@@ -1252,6 +1316,7 @@ func TestNotValuesInWeb(t *testing.T) {
 	}
 	e := newTestEnv(t,
 		ac,
+		testAccessProvider(),
 		testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"),
 		testRequest("cluster-admin-b2", "cluster-admin", "", v1alpha1.PhasePending, "admin"),
 	)
@@ -1302,7 +1367,7 @@ func TestNotValuesInWeb(t *testing.T) {
 		t.Fatalf("staff approve = %d, want 303", rr.Code)
 	}
 	ar := e.request(t, "cluster-admin-b2")
-	rec := ar.Status.Approver.Claims["groups"]
+	rec := ar.Status.Approvals[0].Claims["groups"]
 	if rec.Matched != "staff" || len(rec.Absent) != 1 || rec.Absent[0] != "contractors" {
 		t.Fatalf("staff approval claims = %+v, want matched:staff absent:[contractors]", rec)
 	}
@@ -1314,7 +1379,7 @@ func TestNotValuesInWeb(t *testing.T) {
 		t.Fatalf("notValues-only approve = %d, want 303", rr.Code)
 	}
 	ar2 := e.request(t, "pod-exec-a1")
-	rec2 := ar2.Status.Approver.Claims["groups"]
+	rec2 := ar2.Status.Approvals[0].Claims["groups"]
 	if rec2.Matched != "" || len(rec2.Absent) != 1 || rec2.Absent[0] != "external" {
 		t.Fatalf("notValues-only approval claims = %+v, want absent:[external]", rec2)
 	}
@@ -1357,7 +1422,7 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 				{Claim: "groups", NotValues: []string{"contractors"}},
 			}},
 		}
-		e := newTestEnv(t, ac, testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
+		e := newTestEnv(t, ac, testAccessProvider(), testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
 		_, sess := signInWith(t, e, idClaims{
 			Issuer:        testIssuer,
 			Subject:       "sub-alice",
@@ -1376,8 +1441,8 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "left your groups out") {
 			t.Fatalf("POST approve with groups overage = %d, body=%s", rr.Code, rr.Body.String())
 		}
-		if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
-			t.Fatalf("groups overage approved request (phase=%s)", got)
+		if got := e.request(t, "pod-exec-a1").Status.Approvals; len(got) != 0 {
+			t.Fatalf("groups overage recorded approvals (%+v)", got)
 		}
 	})
 
@@ -1389,7 +1454,7 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 				{Claim: "email", NotValues: []string{"blocked@example.com"}},
 			}},
 		}
-		e := newTestEnv(t, ac, testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
+		e := newTestEnv(t, ac, testAccessProvider(), testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
 		_, sess := signInWith(t, e, idClaims{
 			Issuer:  testIssuer,
 			Subject: "sub-alice",
@@ -1404,8 +1469,8 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "email_verified") {
 			t.Fatalf("POST approve with unverified email = %d, body=%s", rr.Code, rr.Body.String())
 		}
-		if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
-			t.Fatalf("unverified email approved request (phase=%s)", got)
+		if got := e.request(t, "pod-exec-a1").Status.Approvals; len(got) != 0 {
+			t.Fatalf("unverified email recorded approvals (%+v)", got)
 		}
 	})
 
@@ -1417,7 +1482,7 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 				{Claim: "dept", NotValues: []string{"temp"}},
 			}},
 		}
-		e := newTestEnv(t, ac, testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
+		e := newTestEnv(t, ac, testAccessProvider(), testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
 		_, missingSess := signInWith(t, e, idClaims{
 			Issuer:  testIssuer,
 			Subject: "sub-alice",
@@ -1430,8 +1495,8 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "dept") {
 			t.Fatalf("POST approve with missing dept claim = %d, body=%s", rr.Code, rr.Body.String())
 		}
-		if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
-			t.Fatalf("missing claim approved request (phase=%s)", got)
+		if got := e.request(t, "pod-exec-a1").Status.Approvals; len(got) != 0 {
+			t.Fatalf("missing claim recorded approvals (%+v)", got)
 		}
 
 		// Explicit empty list is known complete and satisfies notValues.
@@ -1448,7 +1513,7 @@ func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
 			t.Fatalf("POST approve with explicit empty dept array = %d, want 303: %s", rr.Code, rr.Body.String())
 		}
 		ar := e.request(t, "pod-exec-a1")
-		if ar.Status.Phase != v1alpha1.PhaseApproved || len(ar.Status.Approver.Claims["dept"].Absent) != 1 || ar.Status.Approver.Claims["dept"].Absent[0] != "temp" {
+		if ar.Status.Phase != v1alpha1.PhasePending || len(ar.Status.Approvals) != 1 || len(ar.Status.Approvals[0].Claims["dept"].Absent) != 1 || ar.Status.Approvals[0].Claims["dept"].Absent[0] != "temp" {
 			t.Fatalf("approval status = %+v, want dept absent=[temp]", ar.Status)
 		}
 	})
@@ -1461,7 +1526,7 @@ func TestSessionCheckedValuesAndStaleNotValues(t *testing.T) {
 			{Claim: "groups", Values: []string{"staff"}},
 		}},
 	}
-	e := newTestEnv(t, ac, testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
+	e := newTestEnv(t, ac, testAccessProvider(), testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
 
 	signIn := func(sub string, groups []string) *session {
 		e.auth.claims = idClaims{
@@ -1518,8 +1583,8 @@ func TestSessionCheckedValuesAndStaleNotValues(t *testing.T) {
 	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "Sign in again") {
 		t.Fatalf("stale session approve = %d, want 403 prompting sign-in again: %s", rr.Code, rr.Body.String())
 	}
-	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
-		t.Fatalf("stale session approved request (phase=%s)", got)
+	if got := e.request(t, "pod-exec-a1").Status.Approvals; len(got) != 0 {
+		t.Fatalf("stale session recorded approvals (%+v)", got)
 	}
 
 	// After a fresh sign-in, contractors IS checked and present, so Alice is
@@ -1536,8 +1601,8 @@ func TestSessionCheckedValuesAndStaleNotValues(t *testing.T) {
 		t.Fatalf("bob approve = %d, want 303: %s", rr.Code, rr.Body.String())
 	}
 	ar := e.request(t, "pod-exec-a1")
-	if ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.Approver.Claims["groups"].Matched != "staff" ||
-		len(ar.Status.Approver.Claims["groups"].Absent) != 1 || ar.Status.Approver.Claims["groups"].Absent[0] != "contractors" {
+	if ar.Status.Phase != v1alpha1.PhasePending || len(ar.Status.Approvals) != 1 || ar.Status.Approvals[0].Claims["groups"].Matched != "staff" ||
+		len(ar.Status.Approvals[0].Claims["groups"].Absent) != 1 || ar.Status.Approvals[0].Claims["groups"].Absent[0] != "contractors" {
 		t.Fatalf("bob approval = %+v, want matched=staff absent=[contractors]", ar.Status)
 	}
 
@@ -1569,8 +1634,8 @@ func TestUncachedCatalogInActionAndCallback(t *testing.T) {
 	freshCat.Spec.Approvers[1].When[0].NotValues = []string{"contractors"}
 
 	reqObj := testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug")
-	cacheClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(staleCat, reqObj.DeepCopy()).WithStatusSubresource(&v1alpha1.AccessRequest{}).Build()
-	apiClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(freshCat, reqObj.DeepCopy()).WithStatusSubresource(&v1alpha1.AccessRequest{}).Build()
+	cacheClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(staleCat, testAccessProvider(), reqObj.DeepCopy()).WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).Build()
+	apiClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(freshCat, testAccessProvider(), reqObj.DeepCopy()).WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).Build()
 
 	cfg := &Config{
 		BaseURL: testBaseURL,
@@ -1604,8 +1669,8 @@ func TestUncachedCatalogInActionAndCallback(t *testing.T) {
 	if rr.Code != http.StatusForbidden || !strings.HasPrefix(stepUpLink(rr.Body.String()), "/login?source="+testSource+"&stepup=1") {
 		t.Fatalf("handleAction with stale cache and fresh maxAge = %d, want 403 prompting step-up: %s", rr.Code, rr.Body.String())
 	}
-	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
-		t.Fatalf("stale cache bypassed maxAge (phase=%s)", got)
+	if got := e.request(t, "pod-exec-a1").Status.Approvals; len(got) != 0 {
+		t.Fatalf("stale cache bypassed maxAge (approvals=%+v)", got)
 	}
 
 	// handleCallback reads the uncached API catalog so newly added notValues are
@@ -1642,5 +1707,76 @@ func TestUncachedCatalogInActionAndCallback(t *testing.T) {
 	if !strings.Contains(strings.Join(sess.Claims["groups"].Values, ","), "contractors") ||
 		!strings.Contains(strings.Join(sess.Claims["groups"].Checked, ","), "contractors") {
 		t.Fatalf("handleCallback used stale cache: session groups = %+v, want contractors in Values and Checked", sess.Claims["groups"])
+	}
+}
+
+func TestGrantUnavailableAndTargetDisplayName(t *testing.T) {
+	ap := testAccessProvider("cluster-admin")
+	ap.Status.Grants = append(ap.Status.Grants, v1alpha1.GrantValidationStatus{
+		Name: "pod-exec",
+		Conditions: []metav1.Condition{{
+			Type:    v1alpha1.ConditionAccepted,
+			Status:  metav1.ConditionFalse,
+			Reason:  "InvalidConfig",
+			Message: "clusterRole is required",
+		}},
+	})
+	e := newTestEnv(t,
+		testCatalog(),
+		ap,
+		testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"),
+	)
+	erin := e.session("sub-erin", time.Minute)
+
+	// Detail page uses the AccessProvider's target.displayName ("Namespace") and
+	// marks the unaccepted grant as unavailable while still allowing deny.
+	body := e.get("/requests/pod-exec-a1", erin).Body.String()
+	if !strings.Contains(body, "<dt>Namespace</dt>") {
+		t.Fatalf("detail page doesn't show target displayName 'Namespace': %s", body)
+	}
+	if !strings.Contains(body, "This grant is unavailable") || !strings.Contains(body, "clusterRole is required") {
+		t.Fatalf("detail page doesn't explain unavailable grant: %s", body)
+	}
+	if strings.Contains(body, "/requests/pod-exec-a1/approve") {
+		t.Fatal("detail page offered approve button for unavailable grant")
+	}
+	if !strings.Contains(body, "/requests/pod-exec-a1/deny") {
+		t.Fatal("detail page should still offer deny button for unavailable grant")
+	}
+	// POST approve is refused with 409 and does not append an approval.
+	if rr := e.post("/requests/pod-exec-a1/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve unavailable grant = %d, want 409", rr.Code)
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Approvals; len(got) != 0 {
+		t.Fatalf("unavailable grant recorded approvals: %+v", got)
+	}
+	// POST deny still works.
+	if rr := e.post("/requests/pod-exec-a1/deny", erin, confirmed(erin, "note", "broken grant")); rr.Code != http.StatusSeeOther {
+		t.Fatalf("deny unavailable grant = %d, want 303", rr.Code)
+	}
+}
+
+func TestMultipleApprovalsAppendOnly(t *testing.T) {
+	e := newTestEnv(t)
+	erin := e.session("sub-erin", time.Minute)
+	frank := e.session("sub-frank", time.Minute)
+	frank.Name = "Frank Example"
+	frank.Claims = map[string]catalog.ClaimData{"groups": {Values: []string{"approvers"}, Complete: true}}
+
+	if rr := e.post("/requests/pod-exec-a1/approve", erin, confirmed(erin)); rr.Code != http.StatusSeeOther {
+		t.Fatalf("erin approve = %d", rr.Code)
+	}
+	if rr := e.post("/requests/pod-exec-a1/approve", frank, confirmed(frank)); rr.Code != http.StatusSeeOther {
+		t.Fatalf("frank approve = %d", rr.Code)
+	}
+	ar := e.request(t, "pod-exec-a1")
+	if ar.Status.Phase != v1alpha1.PhasePending || len(ar.Status.Approvals) != 2 ||
+		ar.Status.Approvals[0].By != "sso:sub-erin" || ar.Status.Approvals[1].By != "sso:sub-frank" {
+		t.Fatalf("status after two approvals = %+v", ar.Status)
+	}
+	// Erin sees already-approved callout on detail page and cannot approve again.
+	body := e.get("/requests/pod-exec-a1", erin).Body.String()
+	if !strings.Contains(body, "You approved this request") || strings.Contains(body, "/requests/pod-exec-a1/approve") {
+		t.Fatalf("detail page after own approval missing callout or still shows approve button")
 	}
 }

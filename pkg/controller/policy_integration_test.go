@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -47,12 +46,24 @@ func startPolicyEnv(t *testing.T, pendingTimeout time.Duration, extraGrants ...v
 	if err := admin.Update(ctx, &ac); err != nil {
 		t.Fatalf("add grants and approvers to the AccessCatalog: %v", err)
 	}
-	var vap admissionv1.ValidatingAdmissionPolicy
-	var vapb admissionv1.ValidatingAdmissionPolicyBinding
-	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"), &vap, &vapb)
+	var k8sAP v1alpha1.AccessProvider
+	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
+	var ssoSrc v1alpha1.IdentitySource
+	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "config", "web", "identitysource.yaml"), &ssoSrc)
+
+	applyPolicies(t, ctx, admin)
 	waitForVAPActive(t, ctx, admin)
 
-	startController(t, cfg, scheme, pendingTimeout, k8sprovider.New("jita", "jita-system"))
+	startControllerWithSync(t, cfg, scheme, pendingTimeout, true, k8sprovider.New("jita", "jita-system"))
+	waitUntil(t, 15*time.Second, "AccessCatalog status.providers and AccessProvider status populated", func() bool {
+		var curAC v1alpha1.AccessCatalog
+		var curAP v1alpha1.AccessProvider
+		return admin.Get(ctx, types.NamespacedName{Name: "default"}, &curAC) == nil &&
+			curAC.Status.Providers["kubernetes"].Username != "" &&
+			curAC.Status.Sources["sso"] != "" &&
+			admin.Get(ctx, types.NamespacedName{Name: "kubernetes"}, &curAP) == nil &&
+			len(curAP.Status.Grants) > 0
+	})
 
 	return &policyEnv{
 		ctx:        ctx,
@@ -68,6 +79,9 @@ func startPolicyEnv(t *testing.T, pendingTimeout time.Duration, extraGrants ...v
 func (e *policyEnv) create(t *testing.T, spec v1alpha1.AccessRequestSpec) types.NamespacedName {
 	t.Helper()
 	spec.Requester = testRequester
+	if spec.Subject.Entry == "" {
+		spec.Subject = testRequesterSubject()
+	}
 	if spec.Reason == "" {
 		spec.Reason = "test"
 	}
@@ -111,27 +125,27 @@ func (e *policyEnv) writeStatus(t *testing.T, c client.Client, key types.Namespa
 
 func approveAs(identity string) func(*v1alpha1.AccessRequest) {
 	return func(ar *v1alpha1.AccessRequest) {
-		now := metav1.NewTime(time.Now())
-		ar.Status.Phase = v1alpha1.PhaseApproved
-		ar.Status.ApprovedBy = identity
-		ar.Status.ApprovedAt = &now
-		if user, ok := strings.CutPrefix(identity, "kubernetes:"); ok {
-			ar.Status.Approver = &v1alpha1.ApproverDetails{
-				Entry:  "alice",
-				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: user}},
-			}
+		ap := v1alpha1.Approval{
+			By: identity,
+			At: metav1.NewTime(time.Now()),
 		}
+		if user, ok := strings.CutPrefix(identity, "kubernetes:"); ok {
+			ap.Entry = "alice"
+			ap.Claims = map[string]v1alpha1.ClaimRecord{"username": {Matched: user}}
+		}
+		ar.Status.Approvals = append(ar.Status.Approvals, ap)
 	}
 }
 
 func decideAs(identity string, phase v1alpha1.Phase, reason string) func(*v1alpha1.AccessRequest) {
 	return func(ar *v1alpha1.AccessRequest) {
-		now := metav1.NewTime(time.Now())
 		ar.Status.Phase = phase
-		ar.Status.DecidedBy = identity
-		ar.Status.DecidedAt = &now
-		ar.Status.DecisionReason = reason
-		ar.Status.DecisionEntry = "alice"
+		ar.Status.Decision = &v1alpha1.Decision{
+			By:     identity,
+			At:     metav1.NewTime(time.Now()),
+			Entry:  "alice",
+			Reason: reason,
+		}
 	}
 }
 
@@ -145,7 +159,7 @@ func wantRejected(t *testing.T, err error, substr string) {
 func TestStatusIntegrity(t *testing.T) {
 	e := startPolicyEnv(t, time.Hour)
 
-	t.Run("only the controller sets grantRef, grantedAt, expiresAt, and conditions", func(t *testing.T) {
+	t.Run("only a registered AccessProvider controller sets grantRef, grantedAt, expiresAt, and conditions", func(t *testing.T) {
 		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "cluster-admin"})
 		e.waitPhase(t, key, v1alpha1.PhasePending)
 
@@ -162,7 +176,7 @@ func TestStatusIntegrity(t *testing.T) {
 				approveAs("kubernetes:alice")(ar)
 				mutate(ar)
 			})
-			if err == nil || !strings.Contains(err.Error(), "only the jita controller can set") {
+			if err == nil || !strings.Contains(err.Error(), "only a registered AccessProvider controller can set") {
 				t.Fatalf("expected an approver setting %s to be rejected, got %v", name, err)
 			}
 		}
@@ -200,31 +214,34 @@ func TestStatusIntegrity(t *testing.T) {
 		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
 			decideAs("kubernetes:alice", v1alpha1.PhaseRevoked, "")(ar)
 			ar.Status.GrantRef = victim.Name
-		}), "only the jita controller can set")
+		}), "only a registered AccessProvider controller can set")
 		if err := e.admin.Get(e.ctx, client.ObjectKeyFromObject(victim), &rbacv1.ClusterRoleBinding{}); err != nil {
 			t.Fatalf("victim ClusterRoleBinding must survive: %v", err)
 		}
 	})
 
-	t.Run("approvers can't set controller-owned phases", func(t *testing.T) {
+	t.Run("approvers can't set controller-owned phases including Approved", func(t *testing.T) {
 		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "cluster-admin"})
 		e.waitPhase(t, key, v1alpha1.PhasePending)
-		for _, phase := range []v1alpha1.Phase{v1alpha1.PhaseGranted, v1alpha1.PhaseExpired, v1alpha1.PhaseReleased, v1alpha1.PhaseRevoked} {
-			err := e.writeStatus(t, e.alice, key, decideAs("kubernetes:alice", phase, ""))
+		for _, phase := range []v1alpha1.Phase{v1alpha1.PhaseApproved, v1alpha1.PhaseGranted, v1alpha1.PhaseExpired, v1alpha1.PhaseReleased} {
+			err := e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
+				ar.Status.Phase = phase
+			})
 			wantRejected(t, err, "approvers may only")
 		}
+		// Revoking a Pending request is also disallowed even with a valid decision.
+		wantRejected(t, e.writeStatus(t, e.alice, key, decideAs("kubernetes:alice", v1alpha1.PhaseRevoked, "")), "approvers may only")
 	})
 
-	t.Run("deny and revoke record who decided", func(t *testing.T) {
+	t.Run("deny and revoke record status.decision", func(t *testing.T) {
 		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
 		e.waitPhase(t, key, v1alpha1.PhasePending)
 
-		wantRejected(t, e.writeStatus(t, e.alice, key, decideAs("", v1alpha1.PhaseDenied, "")), "decidedBy must match")
-		wantRejected(t, e.writeStatus(t, e.alice, key, decideAs("kubernetes:bob", v1alpha1.PhaseDenied, "")), "decidedBy must match")
+		wantRejected(t, e.writeStatus(t, e.alice, key, decideAs("kubernetes:bob", v1alpha1.PhaseDenied, "")), "status.decision.by must match")
 		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
 			decideAs("kubernetes:alice", v1alpha1.PhaseDenied, "")(ar)
-			ar.Status.ApprovedBy = "kubernetes:alice"
-		}), "only be set when approving")
+			approveAs("kubernetes:alice")(ar)
+		}), "without changing status.phase")
 
 		if err := e.writeStatus(t, e.alice, key, decideAs("kubernetes:alice", v1alpha1.PhaseDenied, "not needed")); err != nil {
 			t.Fatalf("deny: %v", err)
@@ -241,7 +258,7 @@ func TestStatusIntegrity(t *testing.T) {
 			t.Fatalf("approve: %v", err)
 		}
 		e.waitPhase(t, granted, v1alpha1.PhaseGranted)
-		wantRejected(t, e.writeStatus(t, e.alice, granted, decideAs("kubernetes:bob", v1alpha1.PhaseRevoked, "")), "decidedBy must match")
+		wantRejected(t, e.writeStatus(t, e.alice, granted, decideAs("kubernetes:bob", v1alpha1.PhaseRevoked, "")), "status.decision.by must match")
 		if err := e.writeStatus(t, e.alice, granted, decideAs("kubernetes:alice", v1alpha1.PhaseRevoked, "")); err != nil {
 			t.Fatalf("revoke: %v", err)
 		}
@@ -279,8 +296,11 @@ func TestStatusIntegrity(t *testing.T) {
 		}
 		e.waitPhase(t, revoked, v1alpha1.PhaseRevoked)
 
+		for _, key := range []types.NamespacedName{denied, timedOut} {
+			wantRejected(t, e.writeStatus(t, e.alice, key, approveAs("kubernetes:alice")), "while Pending")
+		}
+		wantRejected(t, e.writeStatus(t, e.alice, revoked, approveAs("kubernetes:bob")), "while Pending")
 		for _, key := range []types.NamespacedName{denied, timedOut, revoked} {
-			wantRejected(t, e.writeStatus(t, e.alice, key, approveAs("kubernetes:alice")), "terminal phase")
 			wantRejected(t, e.writeStatus(t, e.controller, key, func(ar *v1alpha1.AccessRequest) {
 				ar.Status.Phase = v1alpha1.PhaseGranted
 			}), "terminal phase")
@@ -292,21 +312,26 @@ func TestStatusIntegrity(t *testing.T) {
 			t.Fatalf("approve: %v", err)
 		}
 		e.waitPhase(t, granted, v1alpha1.PhaseGranted)
-		wantRejected(t, e.writeStatus(t, e.controller, granted, approveAs("kubernetes:"+testControllerUsername)), "only be approved while Pending")
+		wantRejected(t, e.writeStatus(t, e.controller, granted, approveAs("kubernetes:"+testControllerUsername)), "append a single approval")
 	})
 
-	t.Run("approval needs approvedAt before the pending deadline", func(t *testing.T) {
+	t.Run("approval needs at before the pending deadline", func(t *testing.T) {
 		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
 		ar := e.waitPhase(t, key, v1alpha1.PhasePending)
-		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
-			approveAs("kubernetes:alice")(ar)
-			ar.Status.ApprovedAt = nil
-		}), "approvedAt before its pending deadline")
 		late := metav1.NewTime(ar.CreationTimestamp.Add(2 * time.Hour))
 		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
-			approveAs("kubernetes:alice")(ar)
-			ar.Status.ApprovedAt = &late
-		}), "approvedAt before its pending deadline")
+			ap := aliceApproval(late.Time)
+			ar.Status.Approvals = append(ar.Status.Approvals, ap)
+		}), "before the pending deadline")
+	})
+
+	t.Run("only jita-controller may update AccessCatalog status.providers and status.sources", func(t *testing.T) {
+		var ac v1alpha1.AccessCatalog
+		if err := e.alice.Get(e.ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
+			t.Fatalf("get AccessCatalog: %v", err)
+		}
+		ac.Status.Sources["evil"] = "system:serviceaccount:default:evil"
+		wantRejected(t, e.alice.Status().Update(e.ctx, &ac), "only jita-controller may update AccessCatalog status.providers and status.sources")
 	})
 }
 

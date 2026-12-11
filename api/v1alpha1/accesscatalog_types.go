@@ -72,13 +72,13 @@ type ServiceAccountReference struct {
 
 // ClaimCondition matches when the named claim satisfies Values (when set),
 // NotValues (when set), or MaxAge (when set). Matching is exact and
-// case-sensitive; MaxAge compares an RFC 3339 UTC timestamp against
-// status.approvedAt and cannot be combined with Values or NotValues.
+// case-sensitive; MaxAge compares an RFC 3339 UTC timestamp against the
+// approval's at timestamp and cannot be combined with Values or NotValues.
 //
 // +kubebuilder:validation:XValidation:rule="(has(self.values) && self.values.size() > 0) || (has(self.notValues) && self.notValues.size() > 0) || has(self.maxAge)",message="set at least one of values, notValues, or maxAge"
 // +kubebuilder:validation:XValidation:rule="!has(self.maxAge) || ((!has(self.values) || self.values.size() == 0) && (!has(self.notValues) || self.notValues.size() == 0))",message="maxAge cannot be combined with values or notValues"
 type ClaimCondition struct {
-	// Claim names a top-level claim for the approver's source: for kubernetes,
+	// Claim names a top-level claim for the entry's source: for kubernetes,
 	// username, uid, groups, or extra.<key>; for OIDC sources, any top-level
 	// ID token claim (such as sub, email, groups, amr, or auth_time).
 	// +kubebuilder:validation:MinLength=1
@@ -103,10 +103,50 @@ type ClaimCondition struct {
 	NotValues []string `json:"notValues,omitempty"`
 
 	// MaxAge requires Claim to record an RFC 3339 UTC timestamp no older than
-	// this duration at status.approvedAt.
+	// this duration at the approval's at timestamp.
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s') && duration(self) <= duration('24h')",message="maxAge must be positive and at most 24h"
 	MaxAge *metav1.Duration `json:"maxAge,omitempty"`
+}
+
+// Subject identifies who may create AccessRequests. All conditions in When
+// must hold. Only the kubernetes identity source is supported.
+//
+// +kubebuilder:validation:XValidation:rule="self.when.all(w, w.claim in ['username', 'uid', 'groups'] || (w.claim.startsWith('extra.') && size(w.claim) > 6))",message="kubernetes subject claims must be username, uid, groups, or extra.<key>"
+// +kubebuilder:validation:XValidation:rule="self.when.all(w, !has(w.maxAge))",message="kubernetes subjects cannot use maxAge"
+// +kubebuilder:validation:XValidation:rule="self.when.all(w, !has(w.values) || size(w.values) <= 64)",message="subject claim conditions may list at most 64 values"
+type Subject struct {
+	// Name uniquely identifies this subject entry in the catalog and in
+	// spec.subject.entry.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=40
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Source names the subject identity source. Only kubernetes is supported.
+	// +optional
+	// +kubebuilder:default=kubernetes
+	// +kubebuilder:validation:Enum=kubernetes
+	Source string `json:"source,omitempty"`
+
+	// When lists the claim conditions that must all hold for this entry to
+	// match. Each claim appears at most once.
+	// +listType=map
+	// +listMapKey=claim
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=8
+	When []ClaimCondition `json:"when"`
+
+	// Grants restricts this subject to the named catalog grants. When empty,
+	// the subject may request any grant. Entries referencing an unknown grant
+	// match nothing.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=40
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Grants []string `json:"grants,omitempty"`
 }
 
 // Approver identifies who may approve, deny, and revoke requests. All
@@ -116,15 +156,14 @@ type ClaimCondition struct {
 // +kubebuilder:validation:XValidation:rule="self.source != 'kubernetes' || self.when.all(w, !has(w.maxAge))",message="kubernetes approvers cannot use maxAge"
 type Approver struct {
 	// Name uniquely identifies this approver entry in the catalog and in
-	// status.approver.entry and status.decisionEntry.
+	// status.approvals[].entry and status.decision.entry.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=40
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
 
-	// Source names the approval source: kubernetes for direct Kubernetes
-	// users, or an external source bound in the admission policy (for example
-	// sso or slack).
+	// Source names the identity source: kubernetes for direct Kubernetes
+	// users, or an external IdentitySource name (for example sso or entra).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`
@@ -150,16 +189,40 @@ type Approver struct {
 	Grants []string `json:"grants,omitempty"`
 }
 
+// AccessProviderBinding is the controller-synced summary of an AccessProvider
+// read by the AccessRequest admission policy.
+type AccessProviderBinding struct {
+	// Username is the provider ServiceAccount's Kubernetes username.
+	Username string `json:"username"`
+
+	// TargetModes lists the target modes this provider supports.
+	// +listType=set
+	TargetModes []TargetMode `json:"targetModes"`
+}
+
+// AccessCatalogStatus holds controller-synced AccessProvider and
+// IdentitySource registrations read by the admission policy.
+type AccessCatalogStatus struct {
+	// Providers maps each registered AccessProvider name to its ServiceAccount
+	// username and supported target modes.
+	// +optional
+	Providers map[string]AccessProviderBinding `json:"providers,omitempty"`
+
+	// Sources maps each registered IdentitySource name (never kubernetes) to
+	// its ServiceAccount username.
+	// +optional
+	Sources map[string]string `json:"sources,omitempty"`
+}
+
 // AccessCatalogSpec defines who may request access and the grants they may request.
 type AccessCatalogSpec struct {
-	// Subjects are the ServiceAccounts that may create AccessRequests. A grant
-	// is bound only to the subject that requested it.
+	// Subjects define who may create AccessRequests. A grant is bound only to
+	// the requester that created it.
 	// +listType=map
-	// +listMapKey=namespace
 	// +listMapKey=name
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=64
-	Subjects []ServiceAccountReference `json:"subjects"`
+	Subjects []Subject `json:"subjects"`
 
 	// Approvers may approve, deny, and revoke requests. The admission policy
 	// and the controllers refuse approvals from anyone else.
@@ -182,13 +245,15 @@ type AccessCatalogSpec struct {
 // AccessRequests. jita reads only the AccessCatalog named default.
 //
 // +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:validation:XValidation:rule="self.metadata.name == 'default'",message="the AccessCatalog must be named default"
 type AccessCatalog struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec AccessCatalogSpec `json:"spec"`
+	Spec   AccessCatalogSpec   `json:"spec"`
+	Status AccessCatalogStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true

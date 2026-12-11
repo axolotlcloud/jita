@@ -1,0 +1,144 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"slices"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/pkg/provider"
+)
+
+// GrantStatusReconciler validates every default AccessCatalog grant that names
+// Provider and writes per-grant Accepted conditions to that provider's own
+// AccessProvider status.
+type GrantStatusReconciler struct {
+	client.Client
+
+	APIReader client.Reader
+	Provider  provider.Provider
+}
+
+func (r *GrantStatusReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.Provider == nil || req.Name != r.Provider.Name() {
+		return ctrl.Result{}, nil
+	}
+
+	var ap v1alpha1.AccessProvider
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: r.Provider.Name()}, &ap); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if !ap.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
+	var ac v1alpha1.AccessCatalog
+	err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+
+	prevByName := make(map[string][]metav1.Condition, len(ap.Status.Grants))
+	for _, g := range ap.Status.Grants {
+		prevByName[g.Name] = slices.Clone(g.Conditions)
+	}
+
+	var wantStatus v1alpha1.AccessProviderStatus
+	if err == nil {
+		wantStatus.ObservedCatalogGeneration = ac.Generation
+		validator, hasValidator := r.Provider.(provider.GrantConfigValidator)
+		for _, g := range ac.Spec.Grants {
+			if g.Provider != r.Provider.Name() {
+				continue
+			}
+			cond := metav1.Condition{
+				Type:               v1alpha1.ConditionAccepted,
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: ac.Generation,
+				Reason:             "Accepted",
+				Message:            "grant configuration accepted",
+			}
+			mode, ok := catalog.GrantTargetMode(g)
+			if !ok || !slices.Contains(ap.Spec.Target.Modes, mode) {
+				cond.Status = metav1.ConditionFalse
+				cond.Reason = "UnsupportedTargetMode"
+				cond.Message = fmt.Sprintf("provider %q does not support target mode %q", ap.Name, mode)
+			} else if hasValidator {
+				if valErr := validator.ValidateGrantConfig(ctx, g); valErr != nil {
+					cond.Status = metav1.ConditionFalse
+					cond.Reason = "InvalidConfig"
+					cond.Message = valErr.Error()
+				}
+			}
+			conds := prevByName[g.Name]
+			meta.SetStatusCondition(&conds, cond)
+			wantStatus.Grants = append(wantStatus.Grants, v1alpha1.GrantValidationStatus{
+				Name:       g.Name,
+				Conditions: conds,
+			})
+		}
+	}
+
+	if accessProviderStatusEqual(ap.Status, wantStatus) {
+		return ctrl.Result{}, nil
+	}
+	ap.Status = wantStatus
+	if err := r.Status().Update(ctx, &ap); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+func accessProviderStatusEqual(a, b v1alpha1.AccessProviderStatus) bool {
+	if a.ObservedCatalogGeneration != b.ObservedCatalogGeneration || len(a.Grants) != len(b.Grants) {
+		return false
+	}
+	for i := range a.Grants {
+		if a.Grants[i].Name != b.Grants[i].Name || len(a.Grants[i].Conditions) != len(b.Grants[i].Conditions) {
+			return false
+		}
+		for j := range a.Grants[i].Conditions {
+			ca, cb := a.Grants[i].Conditions[j], b.Grants[i].Conditions[j]
+			if ca.Type != cb.Type || ca.Status != cb.Status || ca.Reason != cb.Reason ||
+				ca.Message != cb.Message || ca.ObservedGeneration != cb.ObservedGeneration {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (r *GrantStatusReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	name := r.Provider.Name()
+	enqueueSelf := func(_ context.Context, obj client.Object) []reconcile.Request {
+		if obj.GetName() != v1alpha1.DefaultAccessCatalogName {
+			return nil
+		}
+		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name}}}
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("accessprovider-grants-"+name).
+		For(&v1alpha1.AccessProvider{}).
+		Watches(&v1alpha1.AccessCatalog{}, handler.EnqueueRequestsFromMapFunc(enqueueSelf)).
+		Complete(r)
+}

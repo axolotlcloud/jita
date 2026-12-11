@@ -366,7 +366,7 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 					data.BlockMessage = msg
 					data.Next = actionURL
 					data.ActionLabel = actionLabel
-				} else if hasProviderClaimBlock(failure) {
+				} else if hasSourceClaimBlock(failure) {
 					data.BlockMessage = msg
 				}
 			}
@@ -401,6 +401,28 @@ func (s *Server) catalogAPI(ctx context.Context) (*v1alpha1.AccessCatalog, error
 		return nil, err
 	}
 	return &ac, nil
+}
+
+func (s *Server) accessProviders(ctx context.Context) map[string]*v1alpha1.AccessProvider {
+	var list v1alpha1.AccessProviderList
+	if err := s.store.Cache.List(ctx, &list); err != nil {
+		s.log.Warn("list AccessProviders", "error", err.Error())
+		return nil
+	}
+	out := make(map[string]*v1alpha1.AccessProvider, len(list.Items))
+	for i := range list.Items {
+		ap := list.Items[i]
+		out[ap.Name] = &ap
+	}
+	return out
+}
+
+func (s *Server) accessProviderAPI(ctx context.Context, name string) (*v1alpha1.AccessProvider, error) {
+	var ap v1alpha1.AccessProvider
+	if err := s.store.API.Get(ctx, types.NamespacedName{Name: name}, &ap); err != nil {
+		return nil, err
+	}
+	return &ap, nil
 }
 
 func (s *Server) listRequests(ctx context.Context) ([]v1alpha1.AccessRequest, error) {

@@ -271,10 +271,21 @@ func watch(ctx context.Context, cl cluster.Cluster, srv *web.Server) error {
 	if err != nil {
 		return fmt.Errorf("watch AccessCatalogs: %w", err)
 	}
-	_, err = catInformer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+	if _, err := catInformer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
 		AddFunc:    func(any) { srv.OnCatalogEvent() },
 		UpdateFunc: func(any, any) { srv.OnCatalogEvent() },
 		DeleteFunc: func(any) { srv.OnCatalogEvent() },
+	}); err != nil {
+		return err
+	}
+	provInformer, err := cl.GetCache().GetInformer(ctx, &v1alpha1.AccessProvider{})
+	if err != nil {
+		return fmt.Errorf("watch AccessProviders: %w", err)
+	}
+	_, err = provInformer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		AddFunc:    func(any) { srv.OnProviderEvent() },
+		UpdateFunc: func(any, any) { srv.OnProviderEvent() },
+		DeleteFunc: func(any) { srv.OnProviderEvent() },
 	})
 	return err
 }

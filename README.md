@@ -1,26 +1,28 @@
 # jita
 
-jita provides just-in-time access for low-privilege workloads and coding agents using two Kubernetes CRDs:
+jita provides just-in-time access for low-privilege workloads and coding agents using four Kubernetes CRDs:
 
-- `AccessCatalog` lists who may request access (its subjects) and what they may request, within which limits. It doesn't grant or enforce anything by itself; the admission policy and the provider controllers read it to validate requests.
+- `AccessCatalog` lists who may request access (its subjects), who may approve requests (its approvers), and what may be requested, within which limits. It doesn't grant or enforce anything by itself; the admission policies and provider controllers read it to validate requests.
 - `AccessRequest` is one subject asking for one grant from the catalog, with an optional target, a duration, and a reason.
+- `AccessProvider` registers a grant-fulfilling provider controller's `ServiceAccount`, the target modes its grants support, an optional target label (such as `Namespace`), and per-grant validation status (`Accepted`) in its `status`.
+- `IdentitySource` registers the `ServiceAccount` trusted to speak for a group of external identities recorded as `<source>:<identity>` (such as `jita-web` for `sso`). The built-in `kubernetes` identity source needs no registration object.
 
-After an approver approves a request, the provider controller that owns the grant provisions temporary access for the subject that made the request, and revokes it automatically when it expires, is released, or is revoked.
+After an approver approves a request, the provider controller that owns the grant moves it to `Approved`, provisions temporary access for the subject that made the request, and revokes it automatically when it expires, is released, or is revoked.
 
 jita uses a multi-provider external-reconciler architecture: multiple in-tree or out-of-tree provider controllers can coexist on the same cluster, each reconciling only the `AccessRequest`s whose resolved grant names its provider. The built-in `kubernetes` provider manages time-limited Kubernetes `RoleBinding` and `ClusterRoleBinding` grants.
 
 ## How it works
 
-1. A cluster administrator lists the subjects (`ServiceAccount`s) and grantable capabilities in a cluster-scoped `AccessCatalog` named `default`. Each grant specifies a `provider`, duration limits, a `target` mode (`Required` or `None`), and an opaque `config` object owned by the provider (including any target filtering rules).
-2. A subject creates an `AccessRequest` in the `jita` namespace (`jita request` or `jita run`), naming itself in `spec.requester`.
-3. The provider-agnostic `ValidatingAdmissionPolicy` validates the request against the `default` `AccessCatalog`: `spec.requester` must be the identity creating the request and one of the catalog's subjects, and the grant, target, and duration must fit the catalog.
-4. An approver reviews the pending request and approves or denies it through the `status` subresource (`jita approve` or `jita deny`). Approving records `status.approvedBy`; denying or revoking records `status.decidedBy`. Both must name the approver.
-5. On approval, the controller responsible for `grant.provider` (running in `jita-system`) re-validates the request against the uncached `default` `AccessCatalog` (including that the requester is still a subject) and its provider rules, writes `status.provider`, `status.grantRef`, `status.grantedAt`, and `status.expiresAt` (`grantedAt` plus the validated duration) with optimistic concurrency, and calls `Provider.Grant`. From then on, release, revocation, and expiry go to the provider recorded in `status.provider`, even if the catalog later names another one. The grant is bound to `spec.requester` only, never to the other subjects.
-6. Access ends when the requester sets `spec.released: true` (`jita release`), when an approver revokes it (`jita revoke`), when the requester is removed from the catalog's subjects, or when `status.expiresAt` is reached. Expiration is enforced solely by the provider controller at `status.expiresAt` across all providers.
+1. A cluster administrator installs `AccessProvider` and `IdentitySource` registration objects and configures a cluster-scoped `AccessCatalog` named `default`. Each grant specifies a `provider`, duration limits, a `target` mode (`Required` or `None`), and an opaque `config` object owned by the provider (including any target filtering rules). `jita-controller` watches those registration objects and copies accepted bindings into `AccessCatalog.status.providers` and `AccessCatalog.status.sources` (a second `ValidatingAdmissionPolicy`, `jita-accesscatalog-status`, ensures only `jita-controller` may write `AccessCatalog` status). Each `AccessProvider` validates the `config` of the catalog grants that name it and reports an `Accepted` condition per grant in its own `status.grants[]`.
+2. A subject creates an `AccessRequest` in the `jita` namespace (`jita request` or `jita run`), naming itself in `spec.requester` and recording the matched subject entry and claims in `spec.subject`.
+3. The provider-agnostic `jita-accessrequest` `ValidatingAdmissionPolicy` validates the request against the `default` `AccessCatalog` and its `status`: `spec.requester` must be the creating `ServiceAccount`, `spec.subject` must satisfy a catalog subject entry covering `spec.grant` verified against `request.userInfo`, the grant's provider must be registered and support the grant's target mode, and the target and duration must fit the catalog.
+4. An approver reviews the pending request and appends an approval to `status.approvals` (`jita approve` or `jita-web`), or denies it by writing `status.decision` and `status.phase: Denied` (`jita deny` or `jita-web`). Approvers and identity sources never set `status.phase: Approved` directly and can never edit or remove another approver's entry.
+5. When a pending request's `status.approvals` satisfies the requirement (currently one valid approval), `jita-controller` moves it to `Approved`, re-validates every recorded approval, the subject entry, the uncached `default` `AccessCatalog`, the `AccessProvider`'s `Accepted` condition for the grant, and its provider rules, then writes `status.provider`, `status.grantRef`, `status.grantedAt`, and `status.expiresAt` (`grantedAt` plus the validated duration) with optimistic concurrency and calls `Provider.Grant`. From then on, release, revocation, and expiry go to the provider recorded in `status.provider`, even if the catalog later names another one. The grant is bound to `spec.requester` only.
+6. Access ends when the requester sets `spec.released: true` (`jita release`), when an approver revokes it (`jita revoke`), when the requester's subject entry or any approver's entry is removed or narrowed, when the catalog or provider rules no longer allow the grant, or when `status.expiresAt` is reached. Expiration is enforced solely by the provider controller at `status.expiresAt` across all providers.
 
 ## AccessCatalog
 
-`spec.subjects` lists the `ServiceAccount`s that may create requests (at least one). `spec.approvers` lists who may approve, deny, and revoke them (at least one; see [Approvers](#approvers)). Each entry in `spec.grants` defines one requestable grant:
+`spec.subjects` lists who may create requests (at least one; see [Subjects](#subjects)). `spec.approvers` lists who may approve, deny, and revoke them (at least one; see [Approvers](#approvers)). Each entry in `spec.grants` defines one requestable grant:
 
 ```yaml
 apiVersion: jita.axolotl.cloud/v1alpha1
@@ -29,10 +31,20 @@ metadata:
   name: default
 spec:
   subjects:
-    - namespace: jita
-      name: jita-requester
-    - namespace: agents
-      name: build-agent
+    - name: jita-requester
+      source: kubernetes
+      when:
+        - claim: username
+          values:
+            - system:serviceaccount:jita:jita-requester
+    - name: agents
+      source: kubernetes
+      when:
+        - claim: groups
+          values:
+            - system:serviceaccounts:agents
+      grants:
+        - pod-exec
   approvers:
     - name: platform-admins
       source: kubernetes
@@ -107,7 +119,7 @@ spec:
 
 Every grant states its `target` mode explicitly:
 
-- `Required`: each request must name a `spec.target`. For the `kubernetes` provider, the target is the namespace to bind in (`RoleBinding`). Other providers define their own targets, such as a repository or cloud account.
+- `Required`: each request must name a `spec.target`. For the `kubernetes` provider, the target is the namespace to bind in (`RoleBinding`). Other providers define their own targets, such as a repository or cloud account, and set `spec.target.displayName` on their `AccessProvider` so the CLI and web UI use that label instead of "Target".
 - `None`: requests must not name a `spec.target`. For the `kubernetes` provider, the grant binds cluster-wide (`ClusterRoleBinding`). Because the binding type comes from the grant's `target` mode rather than whether a request happens to name a target, omitting a target can never widen a `Required` grant.
 
 Target filtering belongs to each provider's `config`. For the `kubernetes` provider, `config` requires `clusterRole` and accepts an optional `namespaceSelector` (a standard Kubernetes label selector, strictly decoded with unknown fields rejected). `namespaceSelector` applies only to `Required` grants and is rejected on `None` grants. You can match namespaces by label or by name using the immutable `kubernetes.io/metadata.name` label (with `In` for an allowlist, or `NotIn` together with a protection label like `jita.axolotl.cloud/protected` `DoesNotExist` to exclude protected and system namespaces). Prefer allowlists (`In` or positive label matches) over exclusions: an exclusion selector lets a grant reach every other namespace, including ones created later. If you use exclusions, exclude every namespace that holds subjects (like `agents` above) or credentials (for example `flux-system`, `cilium-secrets`, or the sealed-secrets controller's namespace). A missing namespace fails `namespaceSelector` validation. Whatever the catalog says, the `kubernetes` provider always refuses `kube-system`, the namespace holding `AccessRequest`s (`--namespace`), and its own namespace (`--controller-namespace`).
@@ -118,37 +130,54 @@ A `Required` grant creates a `RoleBinding` in the target namespace; a `None` gra
 
 The catalog only describes what may be requested. Listing a subject doesn't give it any access: each grant still needs an approved `AccessRequest` from that subject, and is bound to that subject alone.
 
-Subjects are `ServiceAccount`s for now. Users and groups could be added later.
+### Subjects
+
+`spec.subjects` uses the same named-entry shape as `spec.approvers` (keyed as a map by `name`, up to `64` entries). For now, `source` must be `kubernetes`. Each entry specifies one or more `when` conditions over `username`, `uid`, `groups`, and `extra.<key>` (`values`, `notValues`, or both; no `maxAge`) and an optional `grants` list (empty means all grants).
+
+- `spec.requester` remains a `ServiceAccountReference` (`namespace` and `name`), because providers bind grants to a single Kubernetes `ServiceAccount` identity. Generalizing `spec.requester` to arbitrary Kubernetes usernames is deferred to keep provider binding simple and unambiguous.
+- Creating a request sets `spec.subject` (`entry` and `claims`) to the matched subject entry and the claims from `SelfSubjectReview` that satisfied it. The admission policy checks `spec.subject` against `request.userInfo` and requires the creating identity to be the `ServiceAccount` in `spec.requester`. `spec.subject` is immutable.
+- Narrowing or removing a subject entry (removing a value, adding a condition or `notValues`, narrowing `grants`, or deleting the entry) revokes active grants created under that entry (`SubjectRemoved`) and denies ungranted approvals (`CatalogValidationFailed`), just like approvers.
+- Any identity that matches a subject entry covering the request's grant (or matches `spec.requester`) cannot approve, deny, or revoke that request.
+
+### Registration (`AccessProvider` and `IdentitySource`)
+
+Grant providers and identity sources are registered with two cluster-scoped CRDs shipped in their own manifests:
+
+- **`AccessProvider`** registers a grant provider's `spec.serviceAccount` (`namespace` and `name`) and `spec.target` (`modes`: `Required`, `None`, or both; optional `displayName`, for example `Namespace`). The provider controller validates the `config` of every grant in the `default` `AccessCatalog` that names it and writes per-grant `Accepted` conditions to its own `AccessProvider.status.grants[]`. Grants that aren't `Accepted` are shown as unavailable in `jita grants`, `jita approve`, and `jita-web`, and the controller denies requests for them early (`GrantNotAccepted`).
+- **`IdentitySource`** registers the `ServiceAccount` (`namespace` and `name`) trusted to speak for a group of external identities recorded as `<source>:<identity>`. `jita-web` ships one per configured source (the sample is `sso`). The built-in `kubernetes` identity source has no object.
+
+`jita-controller` watches `AccessProvider` and `IdentitySource` objects and copies the bindings it accepts into `AccessCatalog.status.providers` and `AccessCatalog.status.sources`. The `jita-accessrequest` `ValidatingAdmissionPolicy` reads those status maps rather than hardcoded policy variables, and fails closed if a provider or source hasn't been copied yet or a provider doesn't support a grant's target mode.
+
+**Cluster-admin-only registration:** only cluster administrators should be allowed to create, update, or delete `AccessProvider` and `IdentitySource` objects. Registering an `AccessProvider` grants its `ServiceAccount` authority to write controller-owned `AccessRequest` status fields; registering an `IdentitySource` grants its `ServiceAccount` authority to record approvals, denials, and revocations for identities from that source. Each provider's `ServiceAccount` should only be granted `update`/`patch` on its own `AccessProvider`'s `status` subresource via `resourceNames`.
 
 ### Approvers
 
 Each entry in `spec.approvers` has a unique `name` (up to 40 lowercase alphanumeric/hyphen characters, keyed as a map), a `source`, one or more claim conditions in `when` (all conditions must hold, each `claim` appearing at most once), and an optional `grants` list (grant names from `spec.grants`; empty means all grants). Each condition in `when` names a top-level `claim` and checks either value membership (`values`, `notValues`, or both) or recency (`maxAge`, a positive duration up to `24h`, mutually exclusive with `values` and `notValues`). Value matching is exact and case-sensitive. Lists are bounded (`256` approver entries, `8` conditions per entry, `256` `values` and `32` `notValues` per condition, `256`-character values, `32` grants per entry) so admission CEL stays well within Kubernetes cost limits. If an entry's `grants` lists a grant name not present in `spec.grants`, the controller emits a `Warning` event (`InvalidApproverGrants`) on the `AccessCatalog` and both the policy and controller treat that entry as matching nothing.
 
 - `source: kubernetes` is built in for direct Kubernetes users approving with the CLI. Valid claims come from `request.userInfo`: `username`, `uid`, `groups`, and `extra.<key>`. A `ServiceAccount` matches a `source: kubernetes` entry only when that entry includes a condition on `claim: username` with `values` naming its exact username; groups such as `system:serviceaccounts`, extra claims, or `notValues` alone never make workloads approvers. Because Kubernetes user info has no time claims, `source: kubernetes` entries can't use `maxAge`.
-- Any other `source` (such as `sso`, `entra`, `google`, or an out-of-tree approval bot like `slack`) is an external approval service that authenticates people and records decisions on their behalf. The cluster binds each source name to the `ServiceAccount` allowed to write approvals for it in the `ValidatingAdmissionPolicy`'s `approverSources` map (by default `{'sso': 'system:serviceaccount:jita-system:jita-web'}`). For `jita-web` OIDC sources, claims are top-level string or string-list claims from the verified ID token (such as `sub`, `email`, `groups`, or `amr`), plus `auth_time` normalized from OIDC `NumericDate` to an RFC 3339 UTC timestamp. Authentication details (such as OIDC issuers and client credentials) live in the approval service's own config, never in the `AccessCatalog`.
-- **One source name per identity provider:** a source name stands for one identity provider. Because recorded approvals (`status.approvedBy`), active grants, and audit trails reference the source name rather than the issuer URL, don't repoint an existing source name at a different identity provider. To migrate providers, add a new source name (for example `okta`, bound in `approverSources`), add catalog entries for the new source, and remove the old source's catalog entries so any active grants from the old provider are revoked cleanly.
+- Any other `source` (such as `sso`, `entra`, `google`, or an out-of-tree approval bot like `slack`) is an external identity source registered with an `IdentitySource` object. For `jita-web` OIDC sources, claims are top-level string or string-list claims from the verified ID token (such as `sub`, `email`, `groups`, or `amr`), plus `auth_time` normalized from OIDC `NumericDate` to an RFC 3339 UTC timestamp. Authentication details (such as OIDC issuers and client credentials) live in the identity source's own config, never in the `AccessCatalog`.
+- **One source name per identity provider:** a source name stands for one identity provider. Because recorded approvals (`status.approvals[].by`), active grants, and audit trails reference the source name rather than the issuer URL, don't repoint an existing source name at a different identity provider. To migrate providers, register a new `IdentitySource` (for example `okta`), add catalog entries for the new source, and remove the old source's catalog entries so any active grants from the old source are revoked cleanly.
 
-For grants without a target (such as `cluster-admin`) and admin grants (such as `namespace-admin`), the recommended default is a separate approver entry that requires MFA and a fresh sign-in—for example, `claim: amr` with `values: [mfa]` and `claim: auth_time` with `maxAge: 5m`. When a condition sets `maxAge`, the recorded `matched` value is an RFC 3339 UTC timestamp string (for example `2026-04-17T12:00:00Z`), and both the admission policy and the controller verify that it's no more than `1m` ahead of `status.approvedAt` (clock skew) and no older than `maxAge` at `status.approvedAt`.
+For grants without a target (such as `cluster-admin`) and admin grants (such as `namespace-admin`), the recommended default is a separate approver entry that requires MFA and a fresh sign-in—for example, `claim: amr` with `values: [mfa]` and `claim: auth_time` with `maxAge: 5m`. When a condition sets `maxAge`, the recorded `matched` value is an RFC 3339 UTC timestamp string (for example `2026-04-17T12:00:00Z`), and both the admission policy and the controller verify that it's no more than `1m` ahead of `approval.at` (clock skew) and no older than `maxAge` at `approval.at`.
 
-How an approval or decision names its approver (`<source>:<identity>` across all sources):
+How an approval or decision is recorded (`<source>:<identity>` across all sources):
 
-- CLI approvals set `status.approvedBy` to `kubernetes:<username>`, `status.approver.entry` to the matched catalog entry name, and `status.approver.claims` to the single matched value (`matched`) and verified-absent values (`absent`) per claim from the user's `SelfSubjectReview` (bind both the shipped `jita-approver` `Role` and `ClusterRole` so the CLI can read the `default` `AccessCatalog`; if it can't read the catalog, it falls back to `username` alone and explains why if admission rejects it). The admission policy verifies every recorded `matched` and `absent` value directly against `request.userInfo`, so a user cannot claim a value they don't hold or claim a value they hold is absent. CLI approvals can't set `status.approver.displayName`.
-- External source approvals set `status.approvedBy` to `<source>:<identity>` (for OIDC sources, `<source>:<sub>`), `status.approver.entry` to the matched catalog entry name, `status.approver.claims` strictly to the evidence that entry relied on (per claim `{matched: "<value>", absent: [...]}`—bounded by the catalog, never the person's full group list, with RFC 3339 UTC strings for `maxAge` claims), and optionally `status.approver.displayName`.
-- `status.approver.displayName` is optional and informational only: it is never used for matching or re-checks. UIs and notifications always show `status.approvedBy` and fall back to it when `displayName` is omitted; `displayName` only appears next to `approvedBy`. The approval confirmation screen also shows which claims matched.
-- Only a `ServiceAccount` bound to `<source>` in `approverSources` may record `<source>:<identity>` (and `kubernetes` cannot be bound there). Direct Kubernetes users may only record `kubernetes:<username>`, so external identities never match `source: kubernetes` entries and Kubernetes usernames never collide with external sources.
-- Denials and revocations set `status.decidedBy` (`kubernetes:<username>` from the CLI, or `<source>:<identity>` from an external source) and `status.decisionEntry` to the catalog entry authorizing the decision.
+- Approvals are appended to `status.approvals` (up to `8` entries, keyed by `by`, at most one per identity). Each entry holds `by` (`<source>:<identity>`), `at` (timestamp), `entry` (matched catalog entry name), `claims` (strictly the evidence that entry relied on: per claim `{matched: "<value>", absent: [...]}`—bounded by the catalog, never the person's full group list, with RFC 3339 UTC strings for `maxAge` claims), and optional informational `displayName`.
+- CLI approvals append `by: kubernetes:<username>` with claims from the user's `SelfSubjectReview` (bind both the shipped `jita-approver` `Role` and `ClusterRole` so the CLI can read the `default` `AccessCatalog` and `AccessProvider`s; if it can't read the catalog, it falls back to `username` alone and explains why if admission rejects it). The admission policy verifies every recorded `matched` and `absent` value directly against `request.userInfo`, so a user cannot claim a value they don't hold or claim a value they hold is absent. CLI approvals can't set `displayName`.
+- External identity sources append `by: <source>:<identity>` (for OIDC sources, `<source>:<sub>`), `entry`, `claims`, and optionally `displayName`. Only the `ServiceAccount` registered in the `<source>` `IdentitySource` (and copied into `AccessCatalog.status.sources`) may record `<source>:<identity>`, and `kubernetes` cannot be registered as an `IdentitySource`. Direct Kubernetes users may only record `kubernetes:<username>`.
+- `displayName` is optional and informational only: it is never used for matching or re-checks. UIs and notifications always show `by` and fall back to it when `displayName` is omitted; `displayName` only appears next to `by`. The approval confirmation screen also shows which claims matched.
+- Denials and revocations set `status.phase` (`Denied` or `Revoked`) and `status.decision` (`by`, `at`, `entry`, and optional `reason`).
+- Neither CLI approvers nor identity sources set `status.phase: Approved`. `jita-controller` moves a `Pending` request to `Approved` once `status.approvals` satisfies the requirement (currently one valid approval).
 
-The admission policy and the controller check only the named entry (`status.approver.entry` for approvals, `status.decisionEntry` for denials and revocations): the entry must exist, have the approval's source, list only known grants, cover the request's grant, and be satisfied by the recorded claims (for each condition, `matched` is in `values` when set, all `notValues` are in `absent` when set, and for `maxAge`, `matched` is an RFC 3339 UTC timestamp within `maxAge` of `status.approvedAt`). Before granting, the controller re-checks the recorded entry and claims against the current catalog and denies the request with the reason `ApproverNotListed` if that entry no longer qualifies. Removing or renaming the entry, removing a claim value, adding a condition, adding a `notValue`, adding or lowering a `maxAge`, or narrowing `grants` also ends the affected active grants it approved, with the reason `ApproverRemoved` (adding a `notValue` or `maxAge` is conservative: existing approvals that didn't record that evidence are denied or revoked).
+The admission policy and the controller check every recorded approval against its named entry (`approval.entry`, and `decision.entry` for denials and revocations): the entry must exist, have the approval's source, list only known grants, cover the request's grant, and be satisfied by the recorded claims (for each condition, `matched` is in `values` when set, all `notValues` are in `absent` when set, and for `maxAge`, `matched` is an RFC 3339 UTC timestamp within `maxAge` of `approval.at`). Before moving a request to `Approved` or granting it, the controller re-checks every recorded approval against the current catalog and denies the request with the reason `ApproverNotListed` if any approval no longer qualifies. Removing or renaming the entry, removing a claim value, adding a condition, adding a `notValue`, adding or lowering a `maxAge`, or narrowing `grants` also ends the affected active grants, with the reason `ApproverRemoved` (adding a `notValue` or `maxAge` is conservative: existing approvals that didn't record that evidence are denied or revoked).
 
-#### Migrating from `oidc:` and `kubernetes:` keys
+#### Migrating from earlier pre-deployment catalogs
 
-Earlier pre-deployment versions keyed `spec.approvers` entries under `kubernetes:` or `oidc:` (with `issuer` in the catalog) and bound `jita-web` through `webServiceAccount`. Update manifests as follows:
+If upgrading from an earlier pre-deployment version:
 
-- Give every entry in `spec.approvers` a unique `name`.
-- Replace `kubernetes: {username: <u...>}` with `source: kubernetes` and `when: [{claim: username, values: [<u...>]}]`, and `kubernetes: {group: <g...>}` with `source: kubernetes` and `when: [{claim: groups, values: [<g...>]}]`.
-- Replace `oidc: {issuer: <url>, subject|email|group: <v>}` with `source: <name>` (for example `sso`) and `when: [{claim: sub|email|groups, values: [<v>]}]` (lowercase email values, since matching is exact and `jita-web` lowercases the verified email claim), and move the OIDC issuer and client settings into `jita-web`'s `sources[]` config.
-- Replace the `webServiceAccount` variable in `config/policy/validatingadmissionpolicy.yaml` with `approverSources` mapping each external source name to its `ServiceAccount` username.
-- Update OIDC client redirect URIs from `https://<host>/callback` to `https://<host>/callback/<source>`.
+- Replace `spec.subjects[]` `{namespace, name}` entries with named `source: kubernetes` entries (for example `{name: jita-requester, source: kubernetes, when: [{claim: username, values: [system:serviceaccount:jita:jita-requester]}]}`).
+- Replace hardcoded `controllerUsernames` and `approverSources` policy variables with `AccessProvider` and `IdentitySource` objects (shipped in `config/controller/accessprovider.yaml` and `config/web/identitysource.yaml`), and apply the `jita-accesscatalog-status` `ValidatingAdmissionPolicy`.
+- Update OIDC client redirect URIs to `https://<host>/callback/<source>`.
 
 ### Removing a subject
 
@@ -188,13 +217,18 @@ spec:
   requester:
     namespace: jita
     name: jita-requester
+  subject:
+    entry: jita-requester
+    claims:
+      username:
+        matched: system:serviceaccount:jita:jita-requester
   grant: pod-exec
   target: app
   duration: 30m
   reason: debug a failing pod
 ```
 
-Every `spec` field except `released` is immutable. `spec.requester` must match the creating identity (`system:serviceaccount:<namespace>:<name>`) exactly. The CLI fills it in from its own identity using a `SelfSubjectReview`.
+Every `spec` field except `released` is immutable. `spec.requester` must match the creating identity (`system:serviceaccount:<namespace>:<name>`) exactly, and `spec.subject` must name a matching subject entry in the catalog with claims verified against `request.userInfo`. The CLI fills both in from its own identity using a `SelfSubjectReview`.
 
 ## CLI
 
@@ -203,13 +237,16 @@ Build with Go (`go build ./cmd/jita`) or Nix (`nix build .#jita`). `jita` uses t
 Requester commands:
 
 ```sh
+jita grants
 jita request <grant> [target] <duration> "<reason>"
 jita run <grant> [target] <duration> "<reason>" -- <command...>
 jita release <request-name>
 jita ls
 ```
 
-Approver commands (require an entry in the catalog's `spec.approvers`, permission to update `accessrequests/status`, and `get` on the `default` `AccessCatalog`, for example through the shipped `jita-approver` `Role` and `ClusterRole`):
+`jita grants` lists the catalog's grants together with their provider, target label, duration limits, and availability (`Available` or `Unavailable` with the `AccessProvider`'s reason when not `Accepted`).
+
+Approver commands (require an entry in the catalog's `spec.approvers`, permission to update `accessrequests/status`, and `get` on the `default` `AccessCatalog` and `AccessProvider`s, for example through the shipped `jita-approver` `Role` and `ClusterRole`):
 
 ```sh
 jita approve <request-name> [--yes]
@@ -217,9 +254,9 @@ jita deny <request-name> [--reason "<reason>"]
 jita revoke <request-name> [--reason "<reason>"]
 ```
 
-`jita approve` shows the request's requester, grant, target, duration, reason, and age, and asks for confirmation before approving; `--yes` skips the question for scripts. The request name is chosen by the requester, so check the grant, not the name. The CLI escapes any non-printable characters in values it prints, and `spec.target` only accepts printable ASCII characters other than space.
+`jita approve` shows the request's requester, grant, target (using the `AccessProvider`'s `target.displayName` when set), duration, reason, and age, and asks for confirmation before appending an approval to `status.approvals`; `--yes` skips the question for scripts. It refuses to approve a grant that isn't `Accepted` by its `AccessProvider`. The request name is chosen by the requester, so check the grant, not the name. The CLI escapes any non-printable characters in values it prints, and `spec.target` only accepts printable ASCII characters other than space.
 
-`jita request` and `jita run` must run as a `ServiceAccount` listed in the catalog's subjects; they set `spec.requester` to that identity. `jita run` requests a grant, waits for approval, runs the command, always releases the grant afterward, and exits with the command's exit code (128 plus the signal number if a signal killed it). On SIGINT, SIGTERM, SIGHUP, or SIGQUIT it sends the command SIGTERM, kills it if it hasn't exited after 10 seconds, and then releases the grant.
+`jita request` and `jita run` must run as a `ServiceAccount` matching an entry in the catalog's `spec.subjects`; they set `spec.requester` and `spec.subject` from that identity. `jita run` requests a grant, waits for approval, runs the command, always releases the grant afterward, and exits with the command's exit code (128 plus the signal number if a signal killed it). On SIGINT, SIGTERM, SIGHUP, or SIGQUIT it sends the command SIGTERM, kills it if it hasn't exited after 10 seconds, and then releases the grant.
 
 ## Container image
 
@@ -244,13 +281,13 @@ docker buildx bake --set default.platform=linux/amd64 --set default.tags=jita:de
 - **History:** every request, searchable and filterable by phase and grant.
 - **Request:** one request in full.
 
-Pages update live over server-sent events. Grants without a target stand out on every page and require an explicit acknowledgment before approving. When an approver's current session doesn't satisfy an entry covering a request (for example, a stale `auth_time` against a `maxAge` condition or a missing `amr` value), jita-web explains what's missing and offers a fresh sign-in on that source (sending `max_age=0`, `prompt=login`, and any configured `acrValues`) or prompts to switch to another configured source that covers the grant. The interface follows the system's light or dark theme and works without JavaScript, falling back to a confirmation page.
+Pages update live over server-sent events. Grants without a target stand out on every page and require an explicit acknowledgment before approving. Grants that aren't `Accepted` by their `AccessProvider` are marked unavailable. When an approver's current session doesn't satisfy an entry covering a request (for example, a stale `auth_time` against a `maxAge` condition or a missing `amr` value), jita-web explains what's missing and offers a fresh sign-in on that source (sending `max_age=0`, `prompt=login`, and any configured `acrValues`) or prompts to switch to another configured source that covers the grant. The interface follows the system's light or dark theme and works without JavaScript, falling back to a confirmation page.
 
 `jita-web` can also post to a Discord webhook or a generic JSON webhook when a request arrives and when it's approved, denied, or revoked.
 
 ### Deploying
 
-`config/web/` is a separate Kustomize directory, so the base in `config/` deploys without it. It holds the `jita-web` `ServiceAccount`, RBAC, `Deployment`, `Service`, and an example `config.yaml`. jita-web ships in the same image as the controller (`/jita-web`).
+`config/web/` is a separate Kustomize directory, so the base in `config/` deploys without it. It holds the `jita-web` `ServiceAccount`, RBAC, sample `sso` `IdentitySource`, `Deployment`, `Service`, and an example `config.yaml`. jita-web ships in the same image as the controller (`/jita-web`).
 
 1. Register an OIDC client (see below) for each sign-in source with the redirect URI `https://<your host>/callback/<source>` (for example `https://<your host>/callback/sso`).
 2. Create the `jita-web` `Secret` in `jita-system` with the session keys, the client secret, and any webhook URLs:
@@ -263,10 +300,8 @@ Pages update live over server-sent events. Grants without a target stand out on 
    ```
 
 3. Fill in `config/web/config.yaml` in your overlay: `baseURL` and one or more `sources[]` entries (`name`, optional `displayName`, `oidc.issuer`, `oidc.clientID` or `oidc.clientIDFile`, and optional `oidc.acrValues` or `oidc.displayNameClaim`).
-4. Add approvers for those source names to the `default` `AccessCatalog`, and bind every source name to `jita-web`'s `ServiceAccount` in the `ValidatingAdmissionPolicy`'s `approverSources` variable (by default `{'sso': 'system:serviceaccount:jita-system:jita-web'}`).
+4. Ship an `IdentitySource` object for each configured source name (pointing `spec.serviceAccount` at `jita-web`'s `ServiceAccount`, as in `config/web/identitysource.yaml`), and add approvers for those source names to the `default` `AccessCatalog`. Multiple sources in `jita-web` share the same `ServiceAccount` by each having their own `IdentitySource` pointing to it.
 5. Expose the `jita-web` `Service` with your own ingress or gateway, with TLS, at the host in `baseURL`. Metrics are on the separate `jita-web-metrics` `Service`; don't expose it. Consider a `NetworkPolicy` that admits traffic only from your ingress controller and Prometheus, and pin the image to a version or digest in your overlay. Serve jita-web at the root of its own host: its cookies use the `__Host-` prefix.
-
-The `ValidatingAdmissionPolicy` binds each external source name to its `ServiceAccount` in the `approverSources` map variable. Multiple sources in `jita-web` share the same `ServiceAccount` by listing each source name in `approverSources`. Change the value if you deploy `jita-web` under another name or namespace.
 
 ### Configuration
 
@@ -274,13 +309,13 @@ The `ValidatingAdmissionPolicy` binds each external source name to its `ServiceA
 | --- | --- | --- |
 | `baseURL` | required | External URL, used for redirects, the `Origin` check, and links in notifications. |
 | `namespace` | `jita` | Namespace of the `AccessRequest`s. |
-| `sources[]` | required (at least one) | Sign-in sources served by jita-web. Each entry has a unique `name` (not `kubernetes`), an optional `displayName` (defaults to `name`, shown on the sign-in button), and `oidc`. |
+| `sources[]` | required (at least one) | Sign-in identity sources served by jita-web. Each entry has a unique `name` (not `kubernetes`), an optional `displayName` (defaults to `name`, shown on the sign-in button), and `oidc`. Ship a matching `IdentitySource` object for each entry. |
 | `sources[].oidc.issuer` | required | The OIDC provider. |
 | `sources[].oidc.clientID` or `.clientIDFile` | required | The OAuth client ID, inline or from a file such as a mounted `Secret` key. |
 | `sources[].oidc.clientSecretFile` | none | File with the client secret. Omit it for a public client, which relies on PKCE. |
 | `sources[].oidc.scopes` | `openid`, `profile`, `email` | Scopes to request; `openid` is always added. |
 | `sources[].oidc.acrValues` | none | Optional Authentication Context Class Reference values sent as the space-separated `acr_values` parameter during sign-in. |
-| `sources[].oidc.displayNameClaim` | `name` | Optional ID token claim to show as the approver's informational `status.approver.displayName`, falling back to `preferred_username`, then `email`. Catalog `when` conditions always match ID token claims by their real names. |
+| `sources[].oidc.displayNameClaim` | `name` | Optional ID token claim to show as the approver's informational `displayName` on the approval record, falling back to `preferred_username`, then `email`. Catalog `when` conditions always match ID token claims by their real names. |
 | `sources[].oidc.requireVerifiedEmail` | `true` | Require `email_verified: true` before exposing the standard `email` claim for matching, and lowercase ASCII letters before matching since catalog matching is exact. Disable it only when the provider guarantees users can't choose their own `email` claim. An unverified `email` claim is treated as unknown, never as absent. |
 | `session.keyFile` | required | Session keys, one per line, each at least 32 bytes. The first seals new cookies; all of them open existing ones, so you can rotate keys by adding a new first line. |
 | `session.maxAge` | `1h` | Session length. Claims are read at sign-in, so changes at the identity provider apply within this time. |
@@ -291,7 +326,7 @@ Flags: `--config`, `--listen-address` (`:8080`, the interface plus `/healthz` an
 
 ### Setting up an OIDC client
 
-Any provider that supports the authorization code flow with PKCE works. jita-web needs the `sub` claim, `auth_time` for approver entries that check `auth_time` with `maxAge`, and whichever claims (`email`, `email_verified`, `groups`, `amr`, and so on) your catalog's `when` conditions match on. Each source uses its own callback path `https://<your host>/callback/<source>`.
+Any provider that supports the authorization code flow with PKCE works. jita-web needs the `sub` claim, `auth_time` for approver entries that check `auth_time` with `maxAge`, and whichever claims (`email`, `email_verified`, `groups`, `amr`, and so on) your catalog's `when` conditions match on. Each source uses its own callback path `https://<your host>/callback/<source>` and needs a matching `IdentitySource` object in the cluster.
 
 **Microsoft Entra ID:**
 
@@ -307,9 +342,9 @@ A user who signs in but isn't listed sees their exact `<source>:<subject>` ident
 
 ### Security model
 
-- **Least privilege:** jita-web's `ServiceAccount` can read `AccessRequest`s and the `AccessCatalog` and update `accessrequests/status`, nothing else: no RBAC objects, no `bind`, and no `Secret`s beyond the one mounted into its pod. All grant power stays with the controller.
-- **Admission control:** the policy lets each bound source `ServiceAccount` only move `Pending` requests to `Approved` or `Denied` and `Approved` or `Granted` requests to `Revoked`, never write spec or controller-owned fields, and only record approvals as `<source>:<identity>` for an approver in the catalog whose `source` is bound to it and whose `grants` list covers the request. The controller re-checks every approval against the catalog before granting.
-- **Trust in approval sources:** the policy and the controller can't verify that a person signed in, or that they signed in recently: they trust each bound source `ServiceAccount` (such as `jita-web`) to attest both. Anything that holds that `ServiceAccount`'s token can approve any request allowed for its bound sources in the catalog, in the name of any listed approver and without a fresh sign-in, including grants without a target. So treat the ability to run pods as `jita-web` in `jita-system`, or to read its token, as equivalent to the most powerful grant its sources can approve (often `cluster-admin`), and restrict who can create pods or read tokens there. Having `jita-web` pass the identity provider's signed ID token to the controller for verification is possible future work.
+- **Least privilege:** jita-web's `ServiceAccount` can read `AccessRequest`s, the `AccessCatalog`, and `AccessProvider`s, and update `accessrequests/status`, nothing else: no RBAC objects, no `bind`, and no `Secret`s beyond the one mounted into its pod. All grant power stays with the controller.
+- **Admission control:** the policy lets each registered `IdentitySource` `ServiceAccount` only append an approval to `status.approvals` on a `Pending` request, deny a `Pending` request (`status.decision`), or revoke an `Approved` or `Granted` request (`status.decision`), never write spec or controller-owned fields, never edit or remove existing approvals, and only record approvals as `<source>:<identity>` for an approver in the catalog whose `source` is registered to it and whose `grants` list covers the request. The controller re-checks every recorded approval against the catalog before moving a request to `Approved` or granting it.
+- **Trust in identity sources:** the policy and the controller can't verify that a person signed in, or that they signed in recently: they trust each registered `IdentitySource` `ServiceAccount` (such as `jita-web`) to attest both. Anything that holds that `ServiceAccount`'s token can approve any request allowed for its registered sources in the catalog, in the name of any listed approver and without a fresh sign-in, including grants without a target. So treat the ability to run pods as `jita-web` in `jita-system`, or to read its token, as equivalent to the most powerful grant its sources can approve (often `cluster-admin`), and restrict who can create pods or read tokens there. Having `jita-web` pass the identity provider's signed ID token to the controller for verification is possible future work.
 - **Sign-in:** the OIDC authorization code flow with PKCE, `state`, `nonce`, per-source callback paths (`/callback/<source>` matched against the sealed login cookie), RFC 9207 `iss` response validation (rejecting duplicate `iss` parameters and requiring `iss` when discovery advertises `authorization_response_iss_parameter_supported`), and full ID token verification. The sealed login-state cookie also records a fingerprint of the source's security-relevant configuration (issuer, client ID, `displayNameClaim`, `requireVerifiedEmail`, `acrValues`, and `scopes`), and the callback rejects a mismatch before exchanging the authorization code so an in-flight login never sends its code and PKCE verifier to a repointed provider. When a session doesn't satisfy an approver entry covering a request (such as a stale `auth_time` or missing `amr` value), jita-web offers a fresh sign-in on that source with `max_age=0` and `prompt=login` (plus any configured `acrValues`).
 - **Sessions:** AES-256-GCM sealed `__Host-` cookies (`HttpOnly`, `Secure`, `SameSite=Lax`), 1 hour by default. Sign-in and approval decisions read the `AccessCatalog` directly from the API server (uncached). The cookie stores the source name, its configured issuer, the same source config fingerprint, the subject, and for each claim referenced by that source's catalog entries, the present values and the exact set of values checked at sign-in (sign-in fails closed if the catalog can't be read). Any distributed claim listed in `_claim_names` (such as Entra's `groups` overage), the `hasgroups: true` overage signal, an unverified `email` claim, or a claim omitted from the ID token is recorded as unknown and never satisfies `notValues`. Removing a source or changing its security-relevant configuration invalidates existing sessions for it. Signing out revokes the session in the replica's memory, which doesn't survive a restart; to end every session at once, replace the session keys (drop the old key from the `Secret`) and restart jita-web. Removing someone from the catalog's approvers takes effect on their next request; adding a new `notValues` entry or claim condition requires existing sessions to sign in again before they can attest absence for it.
 - **Requests from the browser:** every change is a `POST` with a per-session CSRF token and a same-origin `Origin` (or `Referer`) check. Responses carry a strict Content Security Policy (`default-src 'self'`, no inline scripts or styles, `frame-ancestors 'none'`, `form-action 'self'`), HSTS, `X-Content-Type-Options`, and `Referrer-Policy`. All assets are embedded in the binary; there are no CDNs or third-party scripts. Sign-ins and decisions are rate-limited.
@@ -325,16 +360,16 @@ jita separates the control plane from request objects across two namespaces:
 `config/` is a Kustomize base containing:
 
 - `namespaces/`: the `jita` and `jita-system` `Namespace`s
-- `crd/`: `AccessRequest` and `AccessCatalog` CRDs (`jita.axolotl.cloud/v1alpha1`)
+- `crd/`: `AccessRequest`, `AccessCatalog`, `AccessProvider`, and `IdentitySource` CRDs (`jita.axolotl.cloud/v1alpha1`)
 - `accesscatalog/`: a default `AccessCatalog` with built-in `kubernetes` grants
-- `policy/`: the provider-agnostic `jita-accessrequest` `ValidatingAdmissionPolicy` and binding
-- `rbac/`: controller (`jita-system` + `jita` + cluster `bind`), requester (`jita`), and approver (`jita-approver` `Role` in `jita` and `ClusterRole` for `get` on the `default` `AccessCatalog`, for you to bind) RBAC, plus the `jita-secrets-reader`, `jita-pod-operator`, and `jita-pod-exec` `ClusterRole`s the sample catalog grants
-- `controller/`: hardened `jita-controller` Deployment in `jita-system` (`--provider=kubernetes`, `--namespace=jita`, `--controller-namespace` set to the pod's namespace, `--leader-elect=true`, `--leader-election-namespace=jita-system`)
+- `policy/`: the provider-agnostic `jita-accessrequest` and `jita-accesscatalog-status` `ValidatingAdmissionPolicy` objects and bindings
+- `rbac/`: controller (`jita-system` + `jita` + cluster `bind`, `accesscatalogs/status`, and `accessproviders/status` for `kubernetes`), requester (`jita` + `ClusterRole` for reading `default` `AccessCatalog` and `AccessProvider`s), and approver (`jita-approver` `Role` in `jita` and `ClusterRole` for `get` on the `default` `AccessCatalog` and `AccessProvider`s, for you to bind) RBAC, plus the `jita-secrets-reader`, `jita-pod-operator`, and `jita-pod-exec` `ClusterRole`s the sample catalog grants
+- `controller/`: hardened `jita-controller` Deployment in `jita-system` (`--provider=kubernetes`, `--namespace=jita`, `--controller-namespace` set to the pod's namespace, `--leader-elect=true`, `--leader-election-namespace=jita-system`) and the `kubernetes` `AccessProvider` registration
 
 In your cluster overlay, configure each requester `ServiceAccount` in two places:
 
 - `spec.subjects` in `config/accesscatalog/accesscatalog.yaml` (read by the provider controllers and the `ValidatingAdmissionPolicy`), and
-- the subjects of the requester `RoleBinding` in `config/rbac/requester_rbac.yaml`.
+- the subjects of the requester `RoleBinding` and `ClusterRoleBinding` in `config/rbac/requester_rbac.yaml`.
 
 The base manifests default to a single subject, `ServiceAccount` `jita-requester` in namespace `jita`, and a single controller replica (`replicas: 1`). Leader election is enabled by default using a per-provider `Lease` (`jita-controller-<providers>`) in namespace `jita-system` with release-on-cancel, so rolling updates and multi-replica HA deployments (`replicas > 1`) work safely without separate provider Deployments colliding on the same `Lease`. Customize the `default` `AccessCatalog` and the controller's `bind` `resourceNames` list to match the exact `ClusterRole`s you want grantable in your cluster.
 
@@ -342,10 +377,11 @@ The base manifests default to a single subject, `ServiceAccount` `jita-requester
 
 External providers run as separate Deployments in `jita-system` alongside `jita-controller` and reuse `pkg/provider` and `pkg/controller`:
 
-1. Implement `provider.Provider` (`Name`, `Validate`, `NewGrantRef`, `Grant`, `Revoke`, `IsActive`). `Validate` wraps `provider.ErrRejected` to deny or revoke a request; any other error is treated as transient and retried with backoff. `Grant` receives a `provider.GrantContext` whose `Requester` is the only identity the grant may be bound to. `Revoke` and `IsActive` must act only on grants your provider created for that request (match the request's UID, not just `grantRef`), and `IsActive` returns an error wrapping `provider.ErrGrantChanged` when the grant no longer matches the catalog. Optionally implement `provider.WatchRegistrar`, `provider.OrphanCleaner`, or `provider.CacheConfigurer` if your provider watches Kubernetes resources.
-2. Wire your provider into `controller.AccessRequestReconciler` with `controller.CacheOptions(namespace, myProvider)`, `LeaderElectionNamespace: "jita-system"`, and a distinct `LeaderElectionID` (for example, `jita-controller-<provider>`) in your own `main.go`.
-3. Grant your provider's `ServiceAccount` (in `jita-system`) `get/list/watch` on `accessrequests` and `update` on `accessrequests/status` in `jita`, `get/list/watch` on `accesscatalogs`, namespaced `coordination.k8s.io/leases` and `events` in `jita-system` for leader election, plus only the external credentials it needs. Add its username to the `controllerUsernames` variable of the `jita-accessrequest` `ValidatingAdmissionPolicy`, so it can write the controller-owned status fields.
-4. Add grants with `provider: <your-provider-name>` to the `default` `AccessCatalog`. Each controller ignores `AccessRequest`s whose grant belongs to another provider: before granting, by the catalog's `provider`; after, by `status.provider`.
+1. Implement `provider.Provider` (`Name`, `Validate`, `NewGrantRef`, `Grant`, `Revoke`, `IsActive`). `Validate` wraps `provider.ErrRejected` to deny or revoke a request; any other error is treated as transient and retried with backoff. `Grant` receives a `provider.GrantContext` whose `Requester` is the only identity the grant may be bound to. `Revoke` and `IsActive` must act only on grants your provider created for that request (match the request's UID, not just `grantRef`), and `IsActive` returns an error wrapping `provider.ErrGrantChanged` when the grant no longer matches the catalog. Optionally implement `provider.GrantConfigValidator`, `provider.WatchRegistrar`, `provider.OrphanCleaner`, or `provider.CacheConfigurer` if your provider validates grant config ahead of time or watches Kubernetes resources.
+2. Wire your provider into `controller.AccessRequestReconciler` and `controller.GrantStatusReconciler` with `controller.CacheOptions(namespace, myProvider)`, `LeaderElectionNamespace: "jita-system"`, and a distinct `LeaderElectionID` (for example, `jita-controller-<provider>`) in your own `main.go`.
+3. Ship an `AccessProvider` object named `<your-provider-name>` pointing `spec.serviceAccount` at your provider's `ServiceAccount` (in `jita-system`) and listing its supported `spec.target.modes` and optional `spec.target.displayName`. `jita-controller` automatically copies registered `AccessProvider`s into `AccessCatalog.status.providers`; no admission policy edits are needed.
+4. Grant your provider's `ServiceAccount` `get/list/watch` on `accessrequests` and `update` on `accessrequests/status` in `jita`, `get/list/watch` on `accesscatalogs` and `accessproviders`, `update/patch` on `accessproviders/status` restricted with `resourceNames: [<your-provider-name>]`, namespaced `coordination.k8s.io/leases` and `events` in `jita-system` for leader election, plus only the external credentials it needs.
+5. Add grants with `provider: <your-provider-name>` to the `default` `AccessCatalog`. Each controller ignores `AccessRequest`s whose grant belongs to another provider: before granting, by the catalog's `provider`; after, by `status.provider`.
 
 ## Security
 
@@ -354,11 +390,13 @@ External providers run as separate Deployments in `jita-system` alongside `jita-
 - Runs in `jita-system`, isolated from `AccessRequest` objects in `jita`.
 - Read and watch `AccessRequest` objects in the `jita` namespace and update only their `status` subresource. It cannot create, update, patch, or delete `AccessRequest` specs, and it uses no finalizers.
 - Manage leader-election `Lease` objects (`coordination.k8s.io/leases`) and leader-election `events` strictly within `jita-system` (supporting safe rolling updates and HA replicas).
+- Read and watch `AccessProvider` and `IdentitySource` registrations and copy accepted bindings into `AccessCatalog.status.providers` and `AccessCatalog.status.sources` (enforced by the `jita-accesscatalog-status` `ValidatingAdmissionPolicy`).
+- Validate the config of `kubernetes` grants and write per-grant `Accepted` conditions to the `kubernetes` `AccessProvider`'s `status` only (`resourceNames: [kubernetes]`).
 - Read and watch the `default` `AccessCatalog`, re-reconciling every `AccessRequest` when it changes.
 - With the `kubernetes` provider, read and watch `Namespace` objects, create, read, watch, and delete `RoleBinding` and `ClusterRoleBinding` objects, and `bind` only the exact `ClusterRole`s listed by `resourceNames` in its `ClusterRole`.
-- Re-validate every approved request against uncached API server state (the request, the `default` `AccessCatalog`, and provider state), including that `spec.requester` is still a subject. The `kubernetes` provider always refuses `kube-system`, the `--namespace` holding `AccessRequest`s, and its own `--controller-namespace` (by default `jita` and `jita-system`), even if the `AccessCatalog` allows them.
+- Re-validate every approved request against uncached API server state (the request, the `default` `AccessCatalog`, the `AccessProvider`, and provider state), including that `spec.subject` still satisfies the catalog and every recorded approval in `status.approvals` still qualifies. The `kubernetes` provider always refuses `kube-system`, the `--namespace` holding `AccessRequest`s, and its own `--controller-namespace` (by default `jita` and `jita-system`), even if the `AccessCatalog` allows them.
 - Bind each grant to the request's `spec.requester` only.
-- Revoke active grants whose requester is no longer a subject, whose approver became a subject, or that the catalog no longer allows.
+- Revoke active grants whose subject entry or approver entry was removed or narrowed, whose approver became a subject, or that the catalog no longer allows.
 - Revoke grants itself at `status.expiresAt`, so expiration is enforced consistently across all providers.
 
 ### What a time limit can't guarantee
@@ -375,28 +413,28 @@ When you restrict targets with `config.namespaceSelector`, custom namespace labe
 
 ### Who can write status
 
-The `status` subresource has two kinds of writers, and the `ValidatingAdmissionPolicy` tells them apart by username:
+The `AccessRequest` `status` subresource has three kinds of writers, and the `jita-accessrequest` `ValidatingAdmissionPolicy` tells them apart using `AccessCatalog.status.providers` and `AccessCatalog.status.sources`:
 
-- **Controllers** are the usernames in the policy's `controllerUsernames` variable (by default `system:serviceaccount:jita-system:jita-controller`). Only they can set `status.provider`, `status.grantRef`, `status.grantedAt`, `status.expiresAt`, and `status.conditions`, and only they can move a request to `Pending`, `Granted`, `Released`, or `Expired`.
-- **Approvers** listed under `source: kubernetes` in the catalog's `spec.approvers` can only approve or deny a `Pending` request, or revoke an `Approved` or `Granted` one, for grants they cover, and must leave the controller-owned fields unchanged. Approving sets `status.approvedBy`, `status.approvedAt`, and optionally `status.approver`; denying or revoking sets `status.decidedBy`, `status.decidedAt`, and optionally `status.decisionReason`. `approvedBy` and `decidedBy` must equal `kubernetes:<username>`. Anyone else with `update` on `accessrequests/status` can't approve, deny, or revoke.
-- **Approval source services** (mapped in the policy's `approverSources` variable, such as `jita-web` for `sso`) can only approve or deny a `Pending` request or revoke an `Approved` or `Granted` one, and record approvers as `<source>:<identity>` only for sources bound to them (see [Approvers](#approvers)).
+- **Grant provider controllers** are the `ServiceAccount` usernames copied from `AccessProvider` objects into `AccessCatalog.status.providers` (by default `kubernetes` → `system:serviceaccount:jita-system:jita-controller`). Only they can set `status.provider`, `status.grantRef`, `status.grantedAt`, `status.expiresAt`, and `status.conditions`, and only they can move a request to `Pending`, `Approved`, `Granted`, `Released`, or `Expired`.
+- **Direct Kubernetes approvers** listed under `source: kubernetes` in `spec.approvers` can append their own approval (`by: kubernetes:<username>`) to `status.approvals` on a `Pending` request, deny a `Pending` request (`status.decision`), or revoke an `Approved` or `Granted` request (`status.decision`), for grants they cover, leaving controller-owned fields and other approvals unchanged. Anyone else with `update` on `accessrequests/status` can't approve, deny, or revoke.
+- **External identity sources** registered with `IdentitySource` objects and copied into `AccessCatalog.status.sources` (such as `jita-web` for `sso`) can append an approval (`by: <source>:<identity>`) to `status.approvals` on a `Pending` request, deny a `Pending` request, or revoke an `Approved` or `Granted` request, only for sources registered to them (see [Approvers](#approvers)).
 
-`Denied`, `Released`, `Revoked`, and `Expired` are terminal: CRD validation rejects any status write that moves a request out of them, whoever writes it. A request can only be approved from `Pending` (or before the controller has set any phase), and the approval must record `status.approvedAt` before the pending deadline (`metadata.creationTimestamp` plus the policy's `pendingTimeout` variable, which must equal the controller's `--pending-timeout`, `1h` by default). The policy has no clock, so it can only check the time the approver records; the controller also refuses to grant an approval it first sees after the deadline, and expires it with the reason `ApprovalTimedOut`.
+`Denied`, `Released`, `Revoked`, and `Expired` are terminal: CRD validation rejects any status write that moves a request out of them, whoever writes it. Approvals can only be appended while `status.phase` is `Pending` (or before the controller has set any phase), and each approval must record `at` before the pending deadline (`metadata.creationTimestamp` plus the policy's `pendingTimeout` variable, which must equal the controller's `--pending-timeout`, `1h` by default). The policy has no clock, so it can only check the time recorded in `approval.at`; the controller also refuses to approve or grant an approval it first sees after the deadline, and expires it with the reason `ApprovalTimedOut`.
 
 The controller doesn't rely on the policy alone: it computes `grantRef`, `grantedAt`, and `expiresAt` itself when it grants, ignoring any values it didn't write, and revokes a `Granted` request whose `expiresAt` is more than the grant's `maxDuration` after `grantedAt` (reason `MaxDurationExceeded`).
 
 ### What a subject can do
 
-- Each subject `ServiceAccount` has a namespaced `RoleBinding` in the `jita` namespace granting `create`, `get`, `list`, `watch`, and `patch` on `accessrequests` only.
-- It has no access to `accessrequests/status`, no `delete` permission on `accessrequests`, no permissions in `jita-system`, and no permissions on `AccessCatalog` or RBAC resources beyond any active, approved grant of its own.
-- The `jita-accessrequest` `ValidatingAdmissionPolicy` only accepts a new request whose `spec.requester` is exactly the creating identity and one of the catalog's subjects, so a subject can't request access for another subject.
+- Each subject `ServiceAccount` has a namespaced `RoleBinding` in the `jita` namespace granting `create`, `get`, `list`, `watch`, and `patch` on `accessrequests` only, plus read-only access to the `default` `AccessCatalog` and `AccessProvider`s so the CLI can build `spec.subject` and list available grants.
+- It has no access to `accessrequests/status`, no `delete` permission on `accessrequests`, no permissions in `jita-system`, and no permissions on RBAC resources beyond any active, approved grant of its own.
+- The `jita-accessrequest` `ValidatingAdmissionPolicy` only accepts a new request whose `spec.requester` is exactly the creating `ServiceAccount` and whose `spec.subject` satisfies a catalog subject entry covering `spec.grant` verified against `request.userInfo`, so a subject can't request access for another subject.
 - CRD CEL validation and the `ValidatingAdmissionPolicy` restrict a subject's updates to setting `spec.released` from `false` to `true` on its own requests. It can't release, or otherwise change, another subject's requests.
 
 ### Why a subject cannot approve requests
 
-1. **RBAC:** Subject `ServiceAccount`s can't write to `accessrequests/status`, which is the only way to set `status.phase: Approved`.
-2. **Admission control:** The `ValidatingAdmissionPolicy` denies any `status` subresource write from a subject or from a request's requester, and requires `status.approvedBy == 'kubernetes:' + request.userInfo.username` on any direct Kubernetes transition to `Approved`.
-3. **Controller enforcement:** The controller refuses to grant any `Approved` request whose `status.approvedBy` is empty, is one of the catalog's subjects, or doesn't name an approver in the current catalog, revokes active grants if their approver is later added to `spec.subjects`, and re-checks the uncached `AccessCatalog` and provider validation before provisioning access.
+1. **RBAC:** Subject `ServiceAccount`s can't write to `accessrequests/status`.
+2. **Admission control:** The `jita-accessrequest` `ValidatingAdmissionPolicy` denies any `status` subresource write from the request's requester or from any identity matching a catalog subject entry for `spec.grant`, and requires direct Kubernetes approvals to record `by == 'kubernetes:' + request.userInfo.username`.
+3. **Controller enforcement:** The controller refuses to approve or grant any request whose `status.approvals` is empty, contains an identity matching a subject entry for the grant or `spec.requester`, or contains an entry that no longer satisfies the current catalog; it revokes active grants if their approver is later matched by a subject entry, and re-checks the uncached `AccessCatalog`, `AccessProvider`, and provider validation before provisioning access.
 
 ## Releases
 

@@ -207,13 +207,20 @@ func TestCLIIntegration(t *testing.T) {
 	if err := adminClient.Update(ctx, &accessCatalog); err != nil {
 		t.Fatalf("add approver to AccessCatalog: %v", err)
 	}
-	var vap admissionv1.ValidatingAdmissionPolicy
-	var vapBinding admissionv1.ValidatingAdmissionPolicyBinding
-	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"), &vap, &vapBinding)
+	var k8sAP v1alpha1.AccessProvider
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
+
+	var vap, catalogStatusVAP admissionv1.ValidatingAdmissionPolicy
+	var vapBinding, catalogStatusBinding admissionv1.ValidatingAdmissionPolicyBinding
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"),
+		&vap, &vapBinding, &catalogStatusVAP, &catalogStatusBinding)
 
 	var requesterRole rbacv1.Role
 	var requesterBinding rbacv1.RoleBinding
-	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "requester_rbac.yaml"), &requesterRole, &requesterBinding)
+	var requesterClusterRole rbacv1.ClusterRole
+	var requesterClusterBinding rbacv1.ClusterRoleBinding
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "requester_rbac.yaml"),
+		&requesterRole, &requesterBinding, &requesterClusterRole, &requesterClusterBinding)
 
 	var approverRole rbacv1.Role
 	var approverClusterRole rbacv1.ClusterRole
@@ -221,6 +228,11 @@ func TestCLIIntegration(t *testing.T) {
 	approverBinding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-alice", Namespace: "jita"},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
+		Subjects:   []rbacv1.Subject{{Kind: "User", Name: "alice", APIGroup: rbacv1.GroupName}},
+	}
+	approverCatalogBinding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-catalog-alice"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "jita-approver"},
 		Subjects:   []rbacv1.Subject{{Kind: "User", Name: "alice", APIGroup: rbacv1.GroupName}},
 	}
 	groupApproverBinding := &rbacv1.RoleBinding{
@@ -233,13 +245,10 @@ func TestCLIIntegration(t *testing.T) {
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "jita-approver"},
 		Subjects:   []rbacv1.Subject{{Kind: "Group", Name: "platform-admins", APIGroup: rbacv1.GroupName}},
 	}
-	for _, obj := range []client.Object{groupApproverBinding, catalogReaderBinding} {
+	for _, obj := range []client.Object{approverBinding, approverCatalogBinding, groupApproverBinding, catalogReaderBinding} {
 		if err := adminClient.Create(ctx, obj); err != nil {
 			t.Fatalf("create %T: %v", obj, err)
 		}
-	}
-	if err := adminClient.Create(ctx, approverBinding); err != nil {
-		t.Fatalf("create approver binding: %v", err)
 	}
 
 	k8sProv := k8sprovider.New("jita", "jita-system")
@@ -257,6 +266,12 @@ func TestCLIIntegration(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("create manager: %v", err)
+	}
+	if err := (&controller.ProviderSyncReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+	}).SetupWithManager(mgr); err != nil {
+		t.Fatalf("setup provider sync reconciler: %v", err)
 	}
 	reconciler := &controller.AccessRequestReconciler{
 		Client:    mgr.GetClient(),
@@ -278,6 +293,23 @@ func TestCLIIntegration(t *testing.T) {
 	})
 	if !mgr.GetCache().WaitForCacheSync(mgrCtx) {
 		t.Fatal("cache sync failed")
+	}
+
+	// Wait for ProviderSyncReconciler and GrantStatusReconciler to sync status.
+	syncDeadline := time.Now().Add(10 * time.Second)
+	for {
+		var curAC v1alpha1.AccessCatalog
+		var curAP v1alpha1.AccessProvider
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &curAC); err == nil &&
+			curAC.Status.Providers["kubernetes"].Username != "" &&
+			adminClient.Get(ctx, types.NamespacedName{Name: "kubernetes"}, &curAP) == nil &&
+			len(curAP.Status.Grants) == len(accessCatalog.Spec.Grants) {
+			break
+		}
+		if time.Now().After(syncDeadline) {
+			t.Fatal("timed out waiting for AccessCatalog.status.providers and AccessProvider.status.grants sync")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	requesterCfg := rest.CopyConfig(baseCfg)
@@ -315,6 +347,61 @@ func TestCLIIntegration(t *testing.T) {
 		return ""
 	}
 
+	requesterSubject := v1alpha1.SubjectDetails{
+		Entry: "jita-requester",
+		Claims: map[string]v1alpha1.ClaimRecord{
+			"username": {Matched: "system:serviceaccount:jita:jita-requester"},
+		},
+	}
+
+	t.Run("grants lists catalog grants with target displayName and availability", func(t *testing.T) {
+		out, _, err := runCLI(t, ctx, requesterCfg, "grants")
+		if err != nil {
+			t.Fatalf("jita grants failed: %v", err)
+		}
+		for _, want := range []string{"pod-exec", "kubernetes", "Namespace", "available", "cluster-admin"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("jita grants missing %q:\n%s", want, out)
+			}
+		}
+
+		// Adding a grant with invalid provider config marks it unavailable in
+		// jita grants.
+		var curAC v1alpha1.AccessCatalog
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &curAC); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+		origGrants := append([]v1alpha1.CatalogGrant(nil), curAC.Spec.Grants...)
+		curAC.Spec.Grants = append(curAC.Spec.Grants, v1alpha1.CatalogGrant{
+			Name:            "broken-grant",
+			Provider:        "kubernetes",
+			Target:          v1alpha1.TargetRequired,
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		})
+		if err := adminClient.Update(ctx, &curAC); err != nil {
+			t.Fatalf("add broken grant: %v", err)
+		}
+		t.Cleanup(func() {
+			var restore v1alpha1.AccessCatalog
+			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &restore); err == nil {
+				restore.Spec.Grants = origGrants
+				_ = adminClient.Update(ctx, &restore)
+			}
+		})
+		waitBroken := time.Now().Add(10 * time.Second)
+		for {
+			out, _, err = runCLI(t, ctx, requesterCfg, "grants")
+			if err == nil && strings.Contains(out, "broken-grant") && strings.Contains(out, "unavailable") {
+				break
+			}
+			if time.Now().After(waitBroken) {
+				t.Fatalf("timed out waiting for broken-grant unavailable in jita grants:\n%s (err=%v)", out, err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+
 	t.Run("a group approver's approval records matched and absent claims", func(t *testing.T) {
 		done := make(chan error, 1)
 		go func() {
@@ -332,12 +419,16 @@ func TestCLIIntegration(t *testing.T) {
 		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err != nil {
 			t.Fatalf("get request: %v", err)
 		}
-		rec := ar.Status.Approver.Claims["groups"]
-		if ar.Status.ApprovedBy != "kubernetes:heidi" || ar.Status.Approver == nil ||
-			ar.Status.Approver.Entry != "platform-admins" ||
+		if len(ar.Status.Approvals) != 1 {
+			t.Fatalf("approvals = %+v, want 1 entry", ar.Status.Approvals)
+		}
+		ap := ar.Status.Approvals[0]
+		rec := ap.Claims["groups"]
+		if ap.By != "kubernetes:heidi" ||
+			ap.Entry != "platform-admins" ||
 			rec.Matched != "platform-admins" ||
 			len(rec.Absent) != 1 || rec.Absent[0] != "contractors" {
-			t.Fatalf("approval = %q %+v, want kubernetes:heidi entry=platform-admins via groups={matched:platform-admins absent:[contractors]}", ar.Status.ApprovedBy, ar.Status.Approver)
+			t.Fatalf("approval = %+v, want kubernetes:heidi entry=platform-admins via groups={matched:platform-admins absent:[contractors]}", ap)
 		}
 		if _, _, err := runCLI(t, ctx, requesterCfg, "release", reqName); err != nil {
 			t.Fatalf("release: %v", err)
@@ -362,6 +453,7 @@ func TestCLIIntegration(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "pod-exec-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
 				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				Subject:   requesterSubject,
 				Grant:     "pod-exec",
 				Target:    "app",
 				Reason:    "fallback test",
@@ -410,6 +502,7 @@ func TestCLIIntegration(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "cluster-admin-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
 				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				Subject:   requesterSubject,
 				Grant:     "cluster-admin",
 				Reason:    "check",
 			},
@@ -446,8 +539,8 @@ func TestCLIIntegration(t *testing.T) {
 		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: podName}, &ar); err != nil {
 			t.Fatalf("get request: %v", err)
 		}
-		if ar.Status.ApprovedBy != "kubernetes:ivan" || ar.Status.Approver == nil || ar.Status.Approver.Entry != "pod-leads" || ar.Status.Approver.Claims["groups"].Matched != "pod-leads" {
-			t.Fatalf("approval = %q %+v, want kubernetes:ivan entry=pod-leads via groups={matched:pod-leads}", ar.Status.ApprovedBy, ar.Status.Approver)
+		if len(ar.Status.Approvals) != 1 || ar.Status.Approvals[0].By != "kubernetes:ivan" || ar.Status.Approvals[0].Entry != "pod-leads" || ar.Status.Approvals[0].Claims["groups"].Matched != "pod-leads" {
+			t.Fatalf("approvals = %+v, want kubernetes:ivan entry=pod-leads via groups={matched:pod-leads}", ar.Status.Approvals)
 		}
 		if _, _, err := runCLI(t, ctx, requesterCfg, "release", podName); err != nil {
 			t.Fatalf("release: %v", err)
@@ -476,7 +569,7 @@ func TestCLIIntegration(t *testing.T) {
 		if !strings.Contains(out, "approved "+reqName+" as kubernetes:alice") {
 			t.Fatalf("unexpected approve output: %q", out)
 		}
-		for _, want := range []string{"jita/jita-requester", "secrets-reader", "app", "30m0s", "read config", "Approve this request? [y/N]"} {
+		for _, want := range []string{"jita/jita-requester", "secrets-reader", "Namespace:", "app", "30m0s", "read config", "Approve this request? [y/N]"} {
 			if !strings.Contains(prompt, want) {
 				t.Fatalf("approve prompt is missing %q:\n%s", want, prompt)
 			}
@@ -529,6 +622,7 @@ func TestCLIIntegration(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "pod-exec-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
 				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				Subject:   requesterSubject,
 				Grant:     "pod-exec",
 				Target:    "app",
 				Reason:    "fix\x1b[2K\rapproved by everyone",

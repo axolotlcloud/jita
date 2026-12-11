@@ -69,16 +69,15 @@ spec:
                     name:
                       description: |-
                         Name uniquely identifies this approver entry in the catalog and in
-                        status.approver.entry and status.decisionEntry.
+                        status.approvals[].entry and status.decision.entry.
                       maxLength: 40
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     source:
                       description: |-
-                        Source names the approval source: kubernetes for direct Kubernetes
-                        users, or an external source bound in the admission policy (for example
-                        sso or slack).
+                        Source names the identity source: kubernetes for direct Kubernetes
+                        users, or an external IdentitySource name (for example sso or entra).
                       maxLength: 63
                       minLength: 1
                       pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
@@ -91,12 +90,12 @@ spec:
                         description: |-
                           ClaimCondition matches when the named claim satisfies Values (when set),
                           NotValues (when set), or MaxAge (when set). Matching is exact and
-                          case-sensitive; MaxAge compares an RFC 3339 UTC timestamp against
-                          status.approvedAt and cannot be combined with Values or NotValues.
+                          case-sensitive; MaxAge compares an RFC 3339 UTC timestamp against the
+                          approval's at timestamp and cannot be combined with Values or NotValues.
                         properties:
                           claim:
                             description: |-
-                              Claim names a top-level claim for the approver's source: for kubernetes,
+                              Claim names a top-level claim for the entry's source: for kubernetes,
                               username, uid, groups, or extra.<key>; for OIDC sources, any top-level
                               ID token claim (such as sub, email, groups, amr, or auth_time).
                             maxLength: 128
@@ -106,7 +105,7 @@ spec:
                           maxAge:
                             description: |-
                               MaxAge requires Claim to record an RFC 3339 UTC timestamp no older than
-                              this duration at status.approvedAt.
+                              this duration at the approval's at timestamp.
                             type: string
                             x-kubernetes-validations:
                             - message: maxAge must be positive and at most 24h
@@ -227,39 +226,173 @@ spec:
                 x-kubernetes-list-type: map
               subjects:
                 description: |-
-                  Subjects are the ServiceAccounts that may create AccessRequests. A grant
-                  is bound only to the subject that requested it.
+                  Subjects define who may create AccessRequests. A grant is bound only to
+                  the requester that created it.
                 items:
-                  description: ServiceAccountReference identifies a ServiceAccount
-                    by namespace and name.
+                  description: |-
+                    Subject identifies who may create AccessRequests. All conditions in When
+                    must hold. Only the kubernetes identity source is supported.
                   properties:
+                    grants:
+                      description: |-
+                        Grants restricts this subject to the named catalog grants. When empty,
+                        the subject may request any grant. Entries referencing an unknown grant
+                        match nothing.
+                      items:
+                        maxLength: 40
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      maxItems: 32
+                      type: array
+                      x-kubernetes-list-type: set
                     name:
-                      description: Name is the ServiceAccount's name.
-                      maxLength: 253
-                      minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
-                      type: string
-                    namespace:
-                      description: Namespace is the ServiceAccount's namespace.
-                      maxLength: 63
+                      description: |-
+                        Name uniquely identifies this subject entry in the catalog and in
+                        spec.subject.entry.
+                      maxLength: 40
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
+                    source:
+                      default: kubernetes
+                      description: Source names the subject identity source. Only
+                        kubernetes is supported.
+                      enum:
+                      - kubernetes
+                      type: string
+                    when:
+                      description: |-
+                        When lists the claim conditions that must all hold for this entry to
+                        match. Each claim appears at most once.
+                      items:
+                        description: |-
+                          ClaimCondition matches when the named claim satisfies Values (when set),
+                          NotValues (when set), or MaxAge (when set). Matching is exact and
+                          case-sensitive; MaxAge compares an RFC 3339 UTC timestamp against the
+                          approval's at timestamp and cannot be combined with Values or NotValues.
+                        properties:
+                          claim:
+                            description: |-
+                              Claim names a top-level claim for the entry's source: for kubernetes,
+                              username, uid, groups, or extra.<key>; for OIDC sources, any top-level
+                              ID token claim (such as sub, email, groups, amr, or auth_time).
+                            maxLength: 128
+                            minLength: 1
+                            pattern: ^[A-Za-z0-9_./:-]+$
+                            type: string
+                          maxAge:
+                            description: |-
+                              MaxAge requires Claim to record an RFC 3339 UTC timestamp no older than
+                              this duration at the approval's at timestamp.
+                            type: string
+                            x-kubernetes-validations:
+                            - message: maxAge must be positive and at most 24h
+                              rule: duration(self) > duration('0s') && duration(self)
+                                <= duration('24h')
+                          notValues:
+                            description: NotValues is a set of disallowed values for
+                              Claim (none may be present).
+                            items:
+                              maxLength: 256
+                              minLength: 1
+                              type: string
+                            maxItems: 32
+                            type: array
+                            x-kubernetes-list-type: set
+                          values:
+                            description: Values is a set of accepted values for Claim
+                              (any one matches).
+                            items:
+                              maxLength: 256
+                              minLength: 1
+                              type: string
+                            maxItems: 256
+                            type: array
+                            x-kubernetes-list-type: set
+                        required:
+                        - claim
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at least one of values, notValues, or maxAge
+                          rule: (has(self.values) && self.values.size() > 0) || (has(self.notValues)
+                            && self.notValues.size() > 0) || has(self.maxAge)
+                        - message: maxAge cannot be combined with values or notValues
+                          rule: '!has(self.maxAge) || ((!has(self.values) || self.values.size()
+                            == 0) && (!has(self.notValues) || self.notValues.size()
+                            == 0))'
+                      maxItems: 8
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - claim
+                      x-kubernetes-list-type: map
                   required:
                   - name
-                  - namespace
+                  - when
                   type: object
+                  x-kubernetes-validations:
+                  - message: kubernetes subject claims must be username, uid, groups,
+                      or extra.<key>
+                    rule: self.when.all(w, w.claim in ['username', 'uid', 'groups']
+                      || (w.claim.startsWith('extra.') && size(w.claim) > 6))
+                  - message: kubernetes subjects cannot use maxAge
+                    rule: self.when.all(w, !has(w.maxAge))
+                  - message: subject claim conditions may list at most 64 values
+                    rule: self.when.all(w, !has(w.values) || size(w.values) <= 64)
                 maxItems: 64
                 minItems: 1
                 type: array
                 x-kubernetes-list-map-keys:
-                - namespace
                 - name
                 x-kubernetes-list-type: map
             required:
             - approvers
             - grants
             - subjects
+            type: object
+          status:
+            description: |-
+              AccessCatalogStatus holds controller-synced AccessProvider and
+              IdentitySource registrations read by the admission policy.
+            properties:
+              providers:
+                additionalProperties:
+                  description: |-
+                    AccessProviderBinding is the controller-synced summary of an AccessProvider
+                    read by the AccessRequest admission policy.
+                  properties:
+                    targetModes:
+                      description: TargetModes lists the target modes this provider
+                        supports.
+                      items:
+                        description: TargetMode says whether requests for a grant
+                          name a target.
+                        enum:
+                        - Required
+                        - None
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: set
+                    username:
+                      description: Username is the provider ServiceAccount's Kubernetes
+                        username.
+                      type: string
+                  required:
+                  - targetModes
+                  - username
+                  type: object
+                description: |-
+                  Providers maps each registered AccessProvider name to its ServiceAccount
+                  username and supported target modes.
+                type: object
+              sources:
+                additionalProperties:
+                  type: string
+                description: |-
+                  Sources maps each registered IdentitySource name (never kubernetes) to
+                  its ServiceAccount username.
+                type: object
             type: object
         required:
         - spec
@@ -269,3 +402,5 @@ spec:
           rule: self.metadata.name == 'default'
     served: true
     storage: true
+    subresources:
+      status: {}

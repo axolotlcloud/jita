@@ -133,6 +133,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	providerSync := &controller.ProviderSyncReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+	}
+	if err := providerSync.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "register provider sync controller")
+		os.Exit(1)
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "register healthz check")
 		os.Exit(1)

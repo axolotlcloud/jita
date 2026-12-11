@@ -42,7 +42,13 @@ func startCatalogEnv(t *testing.T, extraGrants ...v1alpha1.CatalogGrant) *catalo
 	if err := c.Update(ctx, &ac); err != nil {
 		t.Fatalf("add grants and approvers to the AccessCatalog: %v", err)
 	}
+	var k8sAP v1alpha1.AccessProvider
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
 	startController(t, cfg, scheme, time.Hour, k8sprovider.New("jita", "jita-system"))
+	waitUntil(t, 15*time.Second, "kubernetes AccessProvider status populated", func() bool {
+		var ap v1alpha1.AccessProvider
+		return c.Get(ctx, types.NamespacedName{Name: "kubernetes"}, &ap) == nil && len(ap.Status.Grants) > 0
+	})
 	return &catalogEnv{ctx: ctx, c: c}
 }
 
@@ -50,7 +56,14 @@ func (e *catalogEnv) request(t *testing.T, grant, target string, d time.Duration
 	t.Helper()
 	ar := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{GenerateName: grant + "-", Namespace: "jita"},
-		Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: grant, Target: target, Duration: dur(d), Reason: "test"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester: testRequester,
+			Subject:   testRequesterSubject(),
+			Grant:     grant,
+			Target:    target,
+			Duration:  dur(d),
+			Reason:    "test",
+		},
 	}
 	if err := e.c.Create(e.ctx, ar); err != nil {
 		t.Fatalf("create request: %v", err)
@@ -67,9 +80,7 @@ func (e *catalogEnv) approve(t *testing.T, key types.NamespacedName) {
 		if err := e.c.Get(e.ctx, key, &ar); err != nil {
 			return err
 		}
-		ar.Status.Phase = v1alpha1.PhaseApproved
-		ar.Status.ApprovedBy = "kubernetes:alice"
-		ar.Status.Approver = aliceApprover()
+		ar.Status.Approvals = append(ar.Status.Approvals, aliceApproval(time.Now()))
 		return e.c.Status().Update(e.ctx, &ar)
 	})
 	if err != nil {
@@ -288,7 +299,7 @@ func TestNamespaceSelectorLifecycle(t *testing.T) {
 		create := func(grant, target string) types.NamespacedName {
 			ar := &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{GenerateName: grant + "-", Namespace: "jita"},
-				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: grant, Target: target, Duration: dur(30 * time.Minute), Reason: "test"},
+				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Subject: testRequesterSubject(), Grant: grant, Target: target, Duration: dur(30 * time.Minute), Reason: "test"},
 			}
 			if err := e.c.Create(e.ctx, ar); err != nil {
 				t.Fatalf("create request: %v", err)
@@ -413,13 +424,13 @@ func TestApproverNotValueAddedRevokes(t *testing.T) {
 			if err := e.c.Get(e.ctx, key, &ar); err != nil {
 				return err
 			}
-			ar.Status.Phase = v1alpha1.PhaseApproved
-			ar.Status.ApprovedBy = testSource + ":sub-frank"
-			ar.Status.Approver = &v1alpha1.ApproverDetails{
+			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+				By:          testSource + ":sub-frank",
+				At:          metav1.Now(),
 				Entry:       "sso-approvers",
 				DisplayName: "Frank",
 				Claims:      map[string]v1alpha1.ClaimRecord{"groups": {Matched: "approvers"}},
-			}
+			})
 			return e.c.Status().Update(e.ctx, &ar)
 		})
 		if err != nil {
@@ -490,12 +501,12 @@ func TestInvalidApproverGrantsEmitsWarningEventAndMatchesNothing(t *testing.T) {
 		if err := e.c.Get(e.ctx, pendingKey, &ar); err != nil {
 			return err
 		}
-		ar.Status.Phase = v1alpha1.PhaseApproved
-		ar.Status.ApprovedBy = "kubernetes:charlie"
-		ar.Status.Approver = &v1alpha1.ApproverDetails{
+		ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+			By:     "kubernetes:charlie",
+			At:     metav1.Now(),
 			Entry:  "broken-entry",
 			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "charlie"}},
-		}
+		})
 		return e.c.Status().Update(e.ctx, &ar)
 	})
 	if err != nil {
@@ -523,12 +534,12 @@ func TestApproverAddedToSubjectsRevokesGrant(t *testing.T) {
 		if err := e.c.Get(e.ctx, key, &ar); err != nil {
 			return err
 		}
-		ar.Status.Phase = v1alpha1.PhaseApproved
-		ar.Status.ApprovedBy = "kubernetes:" + botUser
-		ar.Status.Approver = &v1alpha1.ApproverDetails{
+		ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+			By:     "kubernetes:" + botUser,
+			At:     metav1.Now(),
 			Entry:  "k8s-bot",
 			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: botUser}},
-		}
+		})
 		return e.c.Status().Update(e.ctx, &ar)
 	})
 	if err != nil {
@@ -539,9 +550,9 @@ func TestApproverAddedToSubjectsRevokesGrant(t *testing.T) {
 	// Adding the approving ServiceAccount to spec.subjects while leaving it in
 	// spec.approvers revokes its active grant.
 	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
-		ac.Spec.Subjects = append(ac.Spec.Subjects, botSA)
+		ac.Spec.Subjects = append(ac.Spec.Subjects, saSubjectEntry("approver-bot", botSA))
 	})
-	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, "SubjectApprovalForbidden")
+	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonSubjectApprovalForbidden)
 	e.waitBindingGone(t, granted)
 }
 
@@ -555,17 +566,16 @@ func TestApproverMaxAgeLoweredRevokes(t *testing.T) {
 				return err
 			}
 			now := metav1.Now()
-			ar.Status.Phase = v1alpha1.PhaseApproved
-			ar.Status.ApprovedBy = testSource + ":sub-fresh"
-			ar.Status.ApprovedAt = &now
-			ar.Status.Approver = &v1alpha1.ApproverDetails{
+			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+				By:          testSource + ":sub-fresh",
+				At:          now,
 				Entry:       "sso-fresh",
 				DisplayName: "Fresh",
 				Claims: map[string]v1alpha1.ClaimRecord{
 					"groups":    {Matched: "fresh-admins"},
 					"auth_time": {Matched: now.Add(-authAge).UTC().Format(time.RFC3339)},
 				},
-			}
+			})
 			return e.c.Status().Update(e.ctx, &ar)
 		})
 		if err != nil {
@@ -580,7 +590,7 @@ func TestApproverMaxAgeLoweredRevokes(t *testing.T) {
 	pendingKey := e.request(t, "pod-exec", "app", 30*time.Minute)
 
 	// Lowering maxAge from 5m to 2m revokes the active grant (whose auth_time
-	// was 3m old at approvedAt) and denies a new approval with a 3m-old auth_time.
+	// was 3m old at approvals[].at) and denies a new approval with a 3m-old auth_time.
 	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
 		for i := range ac.Spec.Approvers {
 			a := &ac.Spec.Approvers[i]
@@ -594,4 +604,78 @@ func TestApproverMaxAgeLoweredRevokes(t *testing.T) {
 
 	approveFresh(pendingKey, 3*time.Minute)
 	e.wait(t, pendingKey, v1alpha1.PhaseDenied, ReasonApproverNotListed)
+}
+
+func TestSubjectNarrowedRevokes(t *testing.T) {
+	e := startCatalogEnv(t)
+
+	podGranted := e.grant(t, "pod-exec", "app", 30*time.Minute)
+	secGranted := e.grant(t, "secrets-reader", "app", 30*time.Minute)
+
+	// Restrict the subject entry to pod-exec only: secrets-reader is revoked
+	// with SubjectRemoved while pod-exec stays Granted.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		for i := range ac.Spec.Subjects {
+			if ac.Spec.Subjects[i].Name == "jita-requester" {
+				ac.Spec.Subjects[i].Grants = []string{"pod-exec"}
+			}
+		}
+	})
+	e.wait(t, client.ObjectKeyFromObject(&secGranted), v1alpha1.PhaseRevoked, ReasonSubjectRemoved)
+	e.waitBindingGone(t, secGranted)
+	if cur := e.wait(t, client.ObjectKeyFromObject(&podGranted), v1alpha1.PhaseGranted, ""); cur.Status.GrantRef == "" {
+		t.Fatal("pod-exec grant should stay Granted when still in subject's grants")
+	}
+
+	// Adding an unmet condition revokes pod-exec as well.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		for i := range ac.Spec.Subjects {
+			if ac.Spec.Subjects[i].Name == "jita-requester" {
+				ac.Spec.Subjects[i].When = append(ac.Spec.Subjects[i].When, v1alpha1.ClaimCondition{
+					Claim:  "groups",
+					Values: []string{"extra-required-group"},
+				})
+			}
+		}
+	})
+	e.wait(t, client.ObjectKeyFromObject(&podGranted), v1alpha1.PhaseRevoked, ReasonSubjectRemoved)
+	e.waitBindingGone(t, podGranted)
+}
+
+func TestMultipleApprovalsRechecked(t *testing.T) {
+	e := startCatalogEnv(t)
+
+	// Record two valid approvals (alice and sso-erin) on one request.
+	key := e.request(t, "pod-exec", "app", 30*time.Minute)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var ar v1alpha1.AccessRequest
+		if err := e.c.Get(e.ctx, key, &ar); err != nil {
+			return err
+		}
+		ar.Status.Approvals = []v1alpha1.Approval{
+			aliceApproval(time.Now()),
+			{
+				By:          testSource + ":sub-erin",
+				At:          metav1.Now(),
+				Entry:       "sso-erin",
+				DisplayName: "Erin",
+				Claims:      map[string]v1alpha1.ClaimRecord{"sub": {Matched: "sub-erin"}},
+			},
+		}
+		return e.c.Status().Update(e.ctx, &ar)
+	})
+	if err != nil {
+		t.Fatalf("record two approvals: %v", err)
+	}
+	granted := e.wait(t, key, v1alpha1.PhaseGranted, "")
+
+	// Removing the second approver (sso-erin) revokes the grant even though
+	// alice is still listed.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		ac.Spec.Approvers = slices.DeleteFunc(ac.Spec.Approvers, func(a v1alpha1.Approver) bool {
+			return a.Name == "sso-erin"
+		})
+	})
+	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
+	e.waitBindingGone(t, granted)
 }

@@ -38,15 +38,47 @@ func ParseServiceAccountUsername(username string) (v1alpha1.ServiceAccountRefere
 	return v1alpha1.ServiceAccountReference{Namespace: namespace, Name: name}, true
 }
 
-// IsSubject reports whether ref is one of the catalog's subjects.
-func IsSubject(ac *v1alpha1.AccessCatalog, ref v1alpha1.ServiceAccountReference) bool {
-	return ac != nil && slices.Contains(ac.Spec.Subjects, ref)
+// GrantTargetMode returns g.Target when it is a recognized TargetMode.
+func GrantTargetMode(g v1alpha1.CatalogGrant) (v1alpha1.TargetMode, bool) {
+	switch g.Target {
+	case v1alpha1.TargetRequired, v1alpha1.TargetNone:
+		return g.Target, true
+	default:
+		return "", false
+	}
 }
 
-// IsSubjectUsername reports whether username belongs to one of the catalog's subjects.
-func IsSubjectUsername(ac *v1alpha1.AccessCatalog, username string) bool {
-	ref, ok := ParseServiceAccountUsername(username)
-	return ok && IsSubject(ac, ref)
+// TargetDisplayName returns the AccessProvider's target display label, or
+// "target" when none is configured.
+func TargetDisplayName(ap *v1alpha1.AccessProvider) string {
+	if ap != nil && ap.Spec.Target.DisplayName != "" {
+		return ap.Spec.Target.DisplayName
+	}
+	return "target"
+}
+
+// GrantAccepted reports whether ap is registered, supports grant's target
+// mode, and reports Accepted=True for grant in its status.
+func GrantAccepted(ap *v1alpha1.AccessProvider, grant v1alpha1.CatalogGrant) (accepted bool, reason, message string) {
+	if ap == nil {
+		return false, "ProviderNotRegistered", fmt.Sprintf("access provider %q is not registered", grant.Provider)
+	}
+	mode, ok := GrantTargetMode(grant)
+	if !ok || !slices.Contains(ap.Spec.Target.Modes, mode) {
+		return false, "UnsupportedTargetMode", fmt.Sprintf("access provider %q does not support target mode %q", grant.Provider, mode)
+	}
+	for _, gs := range ap.Status.Grants {
+		if gs.Name != grant.Name {
+			continue
+		}
+		for _, c := range gs.Conditions {
+			if c.Type != v1alpha1.ConditionAccepted {
+				continue
+			}
+			return c.Status == "True", c.Reason, c.Message
+		}
+	}
+	return false, "NotValidated", fmt.Sprintf("access provider %q has not validated grant %q yet", grant.Provider, grant.Name)
 }
 
 func FindGrant(ac *v1alpha1.AccessCatalog, name string) (v1alpha1.CatalogGrant, bool) {
@@ -74,9 +106,6 @@ func ValidateRequest(spec v1alpha1.AccessRequestSpec, ac *v1alpha1.AccessCatalog
 	if spec.Requester.Name == "" || spec.Requester.Namespace == "" {
 		return nil, errors.New("spec.requester must specify both name and namespace")
 	}
-	if !IsSubject(ac, spec.Requester) {
-		return nil, fmt.Errorf("requester %s/%s is not a subject of the AccessCatalog", spec.Requester.Namespace, spec.Requester.Name)
-	}
 
 	grant, found := FindGrant(ac, spec.Grant)
 	if !found {
@@ -84,6 +113,10 @@ func ValidateRequest(spec v1alpha1.AccessRequestSpec, ac *v1alpha1.AccessCatalog
 	}
 	if grant.Provider == "" {
 		return nil, fmt.Errorf("grant %q has an empty provider in the AccessCatalog", grant.Name)
+	}
+	if !IsSubject(ac, spec.Grant, spec.Requester, spec.Subject) {
+		return nil, fmt.Errorf("requester %s/%s does not satisfy subject entry %q for grant %q in the AccessCatalog",
+			spec.Requester.Namespace, spec.Requester.Name, spec.Subject.Entry, spec.Grant)
 	}
 
 	switch grant.Target {

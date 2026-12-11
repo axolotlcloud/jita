@@ -30,9 +30,9 @@ type Config struct {
 	// Namespace holds the AccessRequests. Defaults to jita.
 	Namespace string `json:"namespace,omitempty"`
 
-	// Sources lists the sign-in sources jita-web serves. Each source name is
-	// referenced in AccessCatalog approvers and bound to jita-web in the
-	// admission policy's approverSources variable.
+	// Sources lists the sign-in identity sources jita-web serves. Each source
+	// name is referenced in AccessCatalog approvers and registered via an
+	// IdentitySource object pointing to jita-web's ServiceAccount.
 	Sources []SourceConfig `json:"sources"`
 
 	Session SessionConfig `json:"session"`
@@ -52,9 +52,9 @@ type Config struct {
 	Notifications []NotifierConfig `json:"notifications,omitempty"`
 }
 
-// SourceConfig configures one sign-in source served by jita-web.
+// SourceConfig configures one sign-in identity source served by jita-web.
 type SourceConfig struct {
-	// Name identifies this source in AccessCatalog approvers and status.approvedBy.
+	// Name identifies this identity source in AccessCatalog approvers and status.approvals[].by.
 	Name string `json:"name"`
 	// DisplayName is shown on the sign-in button, for example Microsoft. Defaults to Name.
 	DisplayName string `json:"displayName,omitempty"`
@@ -62,7 +62,7 @@ type SourceConfig struct {
 	OIDC *OIDCConfig `json:"oidc,omitempty"`
 }
 
-// OIDCConfig configures OIDC sign-in for one source.
+// OIDCConfig configures OIDC sign-in for one identity source.
 type OIDCConfig struct {
 	// Issuer is the OpenID Connect issuer URL.
 	Issuer string `json:"issuer"`
@@ -151,7 +151,7 @@ type NotifierConfig struct {
 
 const defaultSessionMaxAge = time.Hour
 
-// Source looks up a configured sign-in source by name.
+// Source looks up a configured sign-in identity source by name.
 func (c *Config) Source(name string) (*SourceConfig, bool) {
 	for i := range c.Sources {
 		if c.Sources[i].Name == name {

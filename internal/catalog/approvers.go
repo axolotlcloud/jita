@@ -12,10 +12,10 @@ import (
 )
 
 const (
-	// KubernetesSource is the built-in approver source for direct Kubernetes users.
+	// KubernetesSource is the built-in identity source for direct Kubernetes users.
 	KubernetesSource = "kubernetes"
 	// MaxAgeClockSkew allows a recorded time claim to be slightly ahead of
-	// status.approvedAt to absorb clock skew between the IdP and cluster.
+	// the approval's at timestamp to absorb clock skew between the IdP and cluster.
 	MaxAgeClockSkew = time.Minute
 	// MaxAgeLimit is the longest allowed maxAge duration on a ClaimCondition.
 	MaxAgeLimit = 24 * time.Hour
@@ -26,19 +26,18 @@ var (
 	entryNamePattern  = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 )
 
-// ValidSourceName reports whether name matches the AccessCatalog source pattern.
+// ValidSourceName reports whether name matches the AccessCatalog identity source pattern.
 func ValidSourceName(name string) bool {
 	return len(name) >= 1 && len(name) <= 63 && sourceNamePattern.MatchString(name)
 }
 
-// ValidEntryName reports whether name matches the AccessCatalog approver entry
-// name pattern.
+// ValidEntryName reports whether name matches the AccessCatalog entry name pattern.
 func ValidEntryName(name string) bool {
 	return len(name) >= 1 && len(name) <= 40 && entryNamePattern.MatchString(name)
 }
 
-// ApprovedBy returns the <source>:<identity> value stored in status.approvedBy
-// and status.decidedBy.
+// ApprovedBy returns the <source>:<identity> value stored in
+// status.approvals[].by and status.decision.by.
 func ApprovedBy(source, identity string) string {
 	return source + ":" + identity
 }
@@ -50,13 +49,6 @@ func ParseApprovedBy(s string) (source, identity string, ok bool) {
 		return "", "", false
 	}
 	return source, identity, true
-}
-
-// IsSubjectApprovedBy reports whether approvedBy names one of ac's subjects
-// under the kubernetes source.
-func IsSubjectApprovedBy(ac *v1alpha1.AccessCatalog, approvedBy string) bool {
-	src, id, ok := ParseApprovedBy(approvedBy)
-	return ok && src == KubernetesSource && IsSubjectUsername(ac, id)
 }
 
 // FindApprover looks up an approver entry in ac by its unique name.
@@ -258,14 +250,18 @@ type ApproverMatch struct {
 	Claims   map[string]v1alpha1.ClaimRecord
 }
 
-func grantMatches(a v1alpha1.Approver, grant string, allowAny bool) bool {
-	if len(a.Grants) == 0 {
+func grantsListMatches(grants []string, grant string, allowAny bool) bool {
+	if len(grants) == 0 {
 		return true
 	}
 	if allowAny && grant == "" {
 		return true
 	}
-	return slices.Contains(a.Grants, grant)
+	return slices.Contains(grants, grant)
+}
+
+func grantMatches(a v1alpha1.Approver, grant string, allowAny bool) bool {
+	return grantsListMatches(a.Grants, grant, allowAny)
 }
 
 func hasUsernameValuesCondition(when []v1alpha1.ClaimCondition) bool {
@@ -500,18 +496,18 @@ func entryFailureScore(ef *EntryFailure) (tier, matched, negFailures int) {
 	if ef.CanFixWithFreshSignIn() {
 		return 4, ef.Matched, -len(ef.Failures)
 	}
-	hasProviderBlock := false
+	hasSourceBlock := false
 	hasDisallowed := false
 	for _, f := range ef.Failures {
 		if f.Kind == FailureClaimUnknown && (f.UnknownReason == ClaimUnknownOverage || f.UnknownReason == ClaimUnknownUnverified || f.UnknownReason == ClaimUnknownMissing) {
-			hasProviderBlock = true
+			hasSourceBlock = true
 		}
 		if f.Kind == FailureDisallowedValue {
 			hasDisallowed = true
 		}
 	}
 	switch {
-	case hasProviderBlock && !hasDisallowed:
+	case hasSourceBlock && !hasDisallowed:
 		return 3, ef.Matched, -len(ef.Failures)
 	case !hasDisallowed:
 		return 2, ef.Matched, -len(ef.Failures)
@@ -532,10 +528,10 @@ func betterFailure(a, b *EntryFailure) bool {
 	return fa > fb
 }
 
-// MatchSourceApprover returns the first approver in ac for source that matches
-// claims at now and covers grant (or any grant when grant is empty). If no
-// entry matches, it returns the most actionable EntryFailure among the entries
-// covering grant on source, if any.
+// MatchSourceApprover returns the first approver in ac for source that
+// matches claims at now and covers grant (or any grant when grant is empty).
+// If no entry matches, it returns the most actionable EntryFailure among the
+// entries covering grant on source, if any.
 func MatchSourceApprover(ac *v1alpha1.AccessCatalog, source string, claims map[string]ClaimData, grant string, now time.Time) (ApproverMatch, *EntryFailure, bool) {
 	if ac == nil || !ValidSourceName(source) || source == KubernetesSource {
 		return ApproverMatch{}, nil, false
@@ -556,9 +552,9 @@ func MatchSourceApprover(ac *v1alpha1.AccessCatalog, source string, claims map[s
 	return ApproverMatch{}, bestFailure, false
 }
 
-// ApproverSourcesForGrant returns the unique source names in ac that have at
-// least one valid approver entry covering grant (or any grant when grant is
-// empty), preserving catalog order.
+// ApproverSourcesForGrant returns the unique identity source names in ac
+// that have at least one valid approver entry covering grant (or any grant
+// when grant is empty), preserving catalog order.
 func ApproverSourcesForGrant(ac *v1alpha1.AccessCatalog, grant string) []string {
 	if ac == nil {
 		return nil
@@ -736,31 +732,31 @@ func validClaimRecords(claims map[string]v1alpha1.ClaimRecord, kubernetes bool) 
 	return true
 }
 
-// IsApprover reports whether an approval recorded as approvedBy, details, and
-// approvedAt satisfies the named approver entry (details.Entry) in ac for
-// grant. It mirrors the admission policy so a stale or edited approval can't
-// grant access after its entry is removed, narrowed, or loses access to grant.
-func IsApprover(ac *v1alpha1.AccessCatalog, grant, approvedBy string, details *v1alpha1.ApproverDetails, approvedAt time.Time) bool {
-	if ac == nil || details == nil || details.Entry == "" {
+// IsApprover reports whether approval satisfies its named approver entry in ac
+// for grant. It mirrors the admission policy so a stale or edited approval
+// can't grant access after its entry is removed, narrowed, or loses access to
+// grant.
+func IsApprover(ac *v1alpha1.AccessCatalog, grant string, ap v1alpha1.Approval) bool {
+	if ac == nil || ap.Entry == "" {
 		return false
 	}
-	src, id, ok := ParseApprovedBy(approvedBy)
+	src, id, ok := ParseApprovedBy(ap.By)
 	if !ok {
 		return false
 	}
-	if !validClaimRecords(details.Claims, src == KubernetesSource) {
+	if !validClaimRecords(ap.Claims, src == KubernetesSource) {
 		return false
 	}
 	if src == KubernetesSource {
-		if !recordConsistentWithIdentity(details.Claims, "username", id) {
+		if !recordConsistentWithIdentity(ap.Claims, "username", id) {
 			return false
 		}
 	} else {
-		if !recordConsistentWithIdentity(details.Claims, "sub", id) {
+		if !recordConsistentWithIdentity(ap.Claims, "sub", id) {
 			return false
 		}
 	}
-	a, found := FindApprover(ac, details.Entry)
+	a, found := FindApprover(ac, ap.Entry)
 	if !found || a.Source != src || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, false) {
 		return false
 	}
@@ -770,7 +766,7 @@ func IsApprover(ac *v1alpha1.AccessCatalog, grant, approvedBy string, details *v
 	if src == KubernetesSource && isServiceAccount(id) && !hasUsernameValuesCondition(a.When) {
 		return false
 	}
-	return satisfiesConditions(a.When, details.Claims, approvedAt)
+	return satisfiesConditions(a.When, ap.Claims, ap.At.Time)
 }
 
 // FormatClaims renders recorded claim values as a sorted summary.

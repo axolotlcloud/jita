@@ -36,6 +36,9 @@ func (s *Server) OnRequestEvent(old, cur *v1alpha1.AccessRequest, initialList bo
 // OnCatalogEvent wakes live pages when the catalog changes.
 func (s *Server) OnCatalogEvent() { s.hub.broadcast() }
 
+// OnProviderEvent wakes live pages when an AccessProvider changes.
+func (s *Server) OnProviderEvent() { s.hub.broadcast() }
+
 func (s *Server) event(kind notify.EventKind, ar *v1alpha1.AccessRequest) notify.Event {
 	ev := notify.Event{
 		Kind:      kind,
@@ -59,12 +62,15 @@ func (s *Server) event(kind notify.EventKind, ar *v1alpha1.AccessRequest) notify
 	ev.HighImpact = noTarget(ar, grant)
 	switch ar.Status.Phase {
 	case v1alpha1.PhaseApproved:
-		ev.DecidedBy = ar.Status.ApprovedBy
-		if a := ar.Status.Approver; a != nil {
-			ev.DecidedByName = a.DisplayName
+		if n := len(ar.Status.Approvals); n > 0 {
+			last := ar.Status.Approvals[n-1]
+			ev.DecidedBy = last.By
+			ev.DecidedByName = last.DisplayName
 		}
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseRevoked:
-		ev.DecidedBy = ar.Status.DecidedBy
+		if ar.Status.Decision != nil {
+			ev.DecidedBy = ar.Status.Decision.By
+		}
 		if ev.DecidedBy == "" {
 			ev.DecidedBy = "jita controller"
 		}

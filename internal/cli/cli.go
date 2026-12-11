@@ -97,6 +97,7 @@ func (a *App) NewRootCommand() *cobra.Command {
 		a.newReleaseCmd(),
 		a.newRunCmd(),
 		a.newLsCmd(),
+		a.newGrantsCmd(),
 		a.newApproveCmd(),
 		a.newDenyCmd(),
 		a.newRevokeCmd(),
@@ -140,14 +141,6 @@ func (a *App) kubeClient() (client.WithWatch, *rest.Config, error) {
 	return c, cfg, nil
 }
 
-func (a *App) whoami(ctx context.Context, cfg *rest.Config) (string, error) {
-	ui, err := a.userInfo(ctx, cfg)
-	if err != nil {
-		return "", err
-	}
-	return ui.Username, nil
-}
-
 func (a *App) userInfo(ctx context.Context, cfg *rest.Config) (authenticationv1.UserInfo, error) {
 	clientset, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
@@ -169,39 +162,78 @@ func (a *App) userInfo(ctx context.Context, cfg *rest.Config) (authenticationv1.
 // approver entry name and claim records for ui on grant. If the catalog can't
 // be read, it falls back to username alone and returns the read error so a
 // policy rejection can be explained.
-func approverMatch(ctx context.Context, c client.Client, ui authenticationv1.UserInfo, grant string) (entry string, claims map[string]v1alpha1.ClaimRecord, catalogErr error, err error) {
-	var ac v1alpha1.AccessCatalog
-	if readErr := c.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); readErr != nil {
+func approverMatch(ctx context.Context, c client.Client, ui authenticationv1.UserInfo, grant string) (entry string, claims map[string]v1alpha1.ClaimRecord, ac *v1alpha1.AccessCatalog, catalogErr error, err error) {
+	var cat v1alpha1.AccessCatalog
+	if readErr := c.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &cat); readErr != nil {
 		fallbackEntry := ""
 		if catalog.ValidEntryName(ui.Username) {
 			fallbackEntry = ui.Username
 		}
-		return fallbackEntry, map[string]v1alpha1.ClaimRecord{"username": {Matched: ui.Username}}, readErr, nil
+		return fallbackEntry, map[string]v1alpha1.ClaimRecord{"username": {Matched: ui.Username}}, nil, readErr, nil
 	}
 	extra := make(map[string][]string, len(ui.Extra))
 	for k, v := range ui.Extra {
 		extra[k] = []string(v)
 	}
-	m, ok := catalog.MatchKubernetesApprover(&ac, ui.Username, ui.UID, ui.Groups, extra, grant)
+	m, ok := catalog.MatchKubernetesApprover(&cat, ui.Username, ui.UID, ui.Groups, extra, grant)
 	if !ok {
-		return "", nil, nil, fmt.Errorf("you (%s) do not match any kubernetes approver entry in AccessCatalog %q for grant %q",
+		return "", nil, &cat, nil, fmt.Errorf("you (%s) do not match any kubernetes approver entry in AccessCatalog %q for grant %q",
 			safe(ui.Username), v1alpha1.DefaultAccessCatalogName, safe(grant))
 	}
-	return m.Approver.Name, m.Claims, nil, nil
+	return m.Approver.Name, m.Claims, &cat, nil, nil
 }
 
-// requester returns the ServiceAccount the CLI is authenticated as, which the
-// admission policy requires in spec.requester.
-func (a *App) requester(ctx context.Context, cfg *rest.Config) (v1alpha1.ServiceAccountReference, error) {
-	username, err := a.whoami(ctx, cfg)
-	if err != nil {
-		return v1alpha1.ServiceAccountReference{}, err
+// subjectMatch reads the default AccessCatalog and returns the matching
+// subject entry and claim records for ui on grant. If the catalog can't be
+// read, it falls back to username alone and returns the read error.
+func subjectMatch(ctx context.Context, c client.Client, ui authenticationv1.UserInfo, ref v1alpha1.ServiceAccountReference, grant string) (v1alpha1.SubjectDetails, *v1alpha1.AccessCatalog, error, error) {
+	var ac v1alpha1.AccessCatalog
+	if readErr := c.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); readErr != nil {
+		fallbackEntry := ""
+		if catalog.ValidEntryName(ref.Name) {
+			fallbackEntry = ref.Name
+		}
+		return v1alpha1.SubjectDetails{
+			Entry:  fallbackEntry,
+			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: ui.Username}},
+		}, nil, readErr, nil
 	}
-	ref, ok := catalog.ParseServiceAccountUsername(username)
+	extra := make(map[string][]string, len(ui.Extra))
+	for k, v := range ui.Extra {
+		extra[k] = []string(v)
+	}
+	m, ok := catalog.MatchKubernetesSubject(&ac, ui.Username, ui.UID, ui.Groups, extra, grant)
 	if !ok {
-		return v1alpha1.ServiceAccountReference{}, fmt.Errorf("requests must be created by a ServiceAccount, but you are authenticated as %q", username)
+		return v1alpha1.SubjectDetails{}, &ac, nil, fmt.Errorf("you (%s) do not match any subject entry in AccessCatalog %q for grant %q",
+			safe(ui.Username), v1alpha1.DefaultAccessCatalogName, safe(grant))
 	}
-	return ref, nil
+	return v1alpha1.SubjectDetails{Entry: m.Subject.Name, Claims: m.Claims}, &ac, nil, nil
+}
+
+// loadAccessProvider reads the AccessProvider for name, returning nil when it
+// doesn't exist or can't be read.
+func loadAccessProvider(ctx context.Context, c client.Client, name string) *v1alpha1.AccessProvider {
+	if name == "" {
+		return nil
+	}
+	var ap v1alpha1.AccessProvider
+	if err := c.Get(ctx, types.NamespacedName{Name: name}, &ap); err != nil {
+		return nil
+	}
+	return &ap
+}
+
+// grantTargetDisplayName returns the AccessProvider's target displayName for
+// grant, capitalized for labels, falling back to "Target".
+func grantTargetDisplayName(ctx context.Context, c client.Client, ac *v1alpha1.AccessCatalog, grantName string) string {
+	if ac != nil {
+		if g, ok := catalog.FindGrant(ac, grantName); ok {
+			if ap := loadAccessProvider(ctx, c, g.Provider); ap != nil && ap.Spec.Target.DisplayName != "" {
+				return ap.Spec.Target.DisplayName
+			}
+		}
+	}
+	return "Target"
 }
 
 type requestParams struct {
@@ -244,9 +276,26 @@ func parseRequestArgs(args []string) (requestParams, error) {
 }
 
 func (a *App) createRequest(ctx context.Context, c client.Client, cfg *rest.Config, p requestParams) (*v1alpha1.AccessRequest, error) {
-	requester, err := a.requester(ctx, cfg)
+	ui, err := a.userInfo(ctx, cfg)
 	if err != nil {
 		return nil, err
+	}
+	requester, ok := catalog.ParseServiceAccountUsername(ui.Username)
+	if !ok {
+		return nil, fmt.Errorf("requests must be created by a ServiceAccount, but you are authenticated as %q", ui.Username)
+	}
+	subject, ac, catalogErr, err := subjectMatch(ctx, c, ui, requester, p.Grant)
+	if err != nil {
+		return nil, err
+	}
+	if ac != nil {
+		if g, found := catalog.FindGrant(ac, p.Grant); found {
+			if ap := loadAccessProvider(ctx, c, g.Provider); ap != nil {
+				if ok, _, msg := catalog.GrantAccepted(ap, g); !ok {
+					return nil, fmt.Errorf("grant %q is unavailable: %s", safe(p.Grant), safe(msg))
+				}
+			}
+		}
 	}
 	dur := metav1.Duration{Duration: p.Duration}
 	ar := &v1alpha1.AccessRequest{
@@ -256,6 +305,7 @@ func (a *App) createRequest(ctx context.Context, c client.Client, cfg *rest.Conf
 		},
 		Spec: v1alpha1.AccessRequestSpec{
 			Requester: requester,
+			Subject:   subject,
 			Grant:     p.Grant,
 			Target:    p.Target,
 			Duration:  &dur,
@@ -263,6 +313,10 @@ func (a *App) createRequest(ctx context.Context, c client.Client, cfg *rest.Conf
 		},
 	}
 	if err := c.Create(ctx, ar); err != nil {
+		if catalogErr != nil {
+			return nil, fmt.Errorf("%w (could not read AccessCatalog %q to determine matching subject entry and claims: %w; fell back to username claim only)",
+				err, v1alpha1.DefaultAccessCatalogName, catalogErr)
+		}
 		return nil, err
 	}
 	return ar, nil
@@ -343,10 +397,10 @@ func formatResult(ar *v1alpha1.AccessRequest) string {
 		return fmt.Sprintf("granted: %s%s", safe(ar.Status.GrantRef), expires)
 	default:
 		msg := ""
-		if ar.Status.DecidedBy != "" {
-			msg = fmt.Sprintf(": %s by %s", strings.ToLower(string(ar.Status.Phase)), safe(ar.Status.DecidedBy))
-			if ar.Status.DecisionReason != "" {
-				msg += ": " + safe(ar.Status.DecisionReason)
+		if ar.Status.Decision != nil && ar.Status.Decision.By != "" {
+			msg = fmt.Sprintf(": %s by %s", strings.ToLower(string(ar.Status.Phase)), safe(ar.Status.Decision.By))
+			if ar.Status.Decision.Reason != "" {
+				msg += ": " + safe(ar.Status.Decision.Reason)
 			}
 		} else if cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); cond != nil && cond.Message != "" {
 			msg = ": " + safe(cond.Message)
@@ -551,10 +605,7 @@ func (a *App) newLsCmd() *cobra.Command {
 				if phase == "" {
 					phase = string(v1alpha1.PhasePending)
 				}
-				approvedBy := ar.Status.ApprovedBy
-				if approvedBy == "" {
-					approvedBy = "-"
-				}
+				approvedBy := formatApprovedBy(ar.Status.Approvals)
 				expires := "-"
 				if ar.Status.ExpiresAt != nil {
 					rem := ar.Status.ExpiresAt.Sub(now)
@@ -568,6 +619,63 @@ func (a *App) newLsCmd() *cobra.Command {
 				requester := ar.Spec.Requester.Namespace + "/" + ar.Spec.Requester.Name
 				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 					safe(ar.Name), safe(requester), safe(ar.Spec.Grant), safe(target), dur, safe(phase), safe(approvedBy), expires, age)
+			}
+			return tw.Flush()
+		},
+	}
+}
+
+func formatApprovedBy(approvals []v1alpha1.Approval) string {
+	if len(approvals) == 0 {
+		return "-"
+	}
+	names := make([]string, len(approvals))
+	for i, ap := range approvals {
+		names[i] = ap.By
+	}
+	return strings.Join(names, ",")
+}
+
+func (a *App) newGrantsCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "grants",
+		Short: "List catalog grants and whether each provider accepts them",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			c, _, err := a.kubeClient()
+			if err != nil {
+				return err
+			}
+			var ac v1alpha1.AccessCatalog
+			if err := c.Get(cmd.Context(), types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+				return err
+			}
+			providers := map[string]*v1alpha1.AccessProvider{}
+			var apList v1alpha1.AccessProviderList
+			if err := c.List(cmd.Context(), &apList); err == nil {
+				for i := range apList.Items {
+					providers[apList.Items[i].Name] = &apList.Items[i]
+				}
+			}
+
+			tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
+			_, _ = fmt.Fprintln(tw, "NAME\tPROVIDER\tTARGET\tDEFAULT\tMAX\tSTATUS")
+			for _, g := range ac.Spec.Grants {
+				ap := providers[g.Provider]
+				if ap == nil {
+					ap = loadAccessProvider(cmd.Context(), c, g.Provider)
+				}
+				targetDesc := "none"
+				if mode, ok := catalog.GrantTargetMode(g); ok && mode == v1alpha1.TargetRequired {
+					targetDesc = catalog.TargetDisplayName(ap)
+				}
+				status := "available"
+				if ok, _, msg := catalog.GrantAccepted(ap, g); !ok {
+					status = "unavailable (" + msg + ")"
+				}
+				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+					safe(g.Name), safe(g.Provider), safe(targetDesc),
+					g.DefaultDuration.Duration.String(), g.MaxDuration.Duration.String(), safe(status))
 			}
 			return tw.Flush()
 		},
@@ -601,14 +709,32 @@ func (a *App) newApproveCmd() *cobra.Command {
 				return fmt.Errorf("request %s is in phase %s and cannot be approved", safe(ar.Name), safe(string(ar.Status.Phase)))
 			}
 
-			entry, claims, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant)
+			approvedBy := catalog.ApprovedBy(catalog.KubernetesSource, ui.Username)
+			for _, existing := range ar.Status.Approvals {
+				if existing.By == approvedBy {
+					return fmt.Errorf("request %s is already approved by %s", safe(ar.Name), safe(approvedBy))
+				}
+			}
+
+			entry, claims, ac, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant)
 			if err != nil {
 				return err
 			}
 
+			targetLabel := grantTargetDisplayName(cmd.Context(), c, ac, ar.Spec.Grant)
+			if ac != nil {
+				if g, found := catalog.FindGrant(ac, ar.Spec.Grant); found {
+					if ap := loadAccessProvider(cmd.Context(), c, g.Provider); ap != nil {
+						if ok, _, msg := catalog.GrantAccepted(ap, g); !ok {
+							return fmt.Errorf("grant %q is unavailable: %s", safe(ar.Spec.Grant), safe(msg))
+						}
+					}
+				}
+			}
+
 			// The request name is chosen by the requester, so show what the
 			// approval actually grants.
-			a.describeRequest(&ar)
+			a.describeRequest(&ar, targetLabel)
 			if !yes {
 				ok, err := a.confirm("Approve this request?")
 				if err != nil {
@@ -620,11 +746,12 @@ func (a *App) newApproveCmd() *cobra.Command {
 			}
 
 			now := metav1.NewTime(a.now().UTC())
-			approvedBy := catalog.ApprovedBy(catalog.KubernetesSource, ui.Username)
-			ar.Status.Phase = v1alpha1.PhaseApproved
-			ar.Status.ApprovedBy = approvedBy
-			ar.Status.ApprovedAt = &now
-			ar.Status.Approver = &v1alpha1.ApproverDetails{Entry: entry, Claims: claims}
+			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+				By:     approvedBy,
+				At:     now,
+				Entry:  entry,
+				Claims: claims,
+			})
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
 				if catalogErr != nil {
 					return fmt.Errorf("%w (could not read AccessCatalog %q to determine matching entry and claims: %w; fell back to username claim only)",
@@ -641,10 +768,13 @@ func (a *App) newApproveCmd() *cobra.Command {
 }
 
 // describeRequest prints what approving ar would grant.
-func (a *App) describeRequest(ar *v1alpha1.AccessRequest) {
+func (a *App) describeRequest(ar *v1alpha1.AccessRequest, targetLabel string) {
+	if targetLabel == "" {
+		targetLabel = "Target"
+	}
 	target := ar.Spec.Target
 	if target == "" {
-		target = "(none, cluster-wide)"
+		target = "(none)"
 	}
 	dur := "the grant's default"
 	if ar.Spec.Duration != nil {
@@ -655,7 +785,7 @@ func (a *App) describeRequest(ar *v1alpha1.AccessRequest) {
 		{"Request:", safe(ar.Name)},
 		{"Requester:", safe(ar.Spec.Requester.Namespace + "/" + ar.Spec.Requester.Name)},
 		{"Grant:", safe(ar.Spec.Grant)},
-		{"Target:", safe(target)},
+		{safe(targetLabel) + ":", safe(target)},
 		{"Duration:", dur},
 		{"Reason:", safe(ar.Spec.Reason)},
 		{"Age:", formatShortDuration(a.now().Sub(ar.CreationTimestamp.Time))},
@@ -722,17 +852,19 @@ func (a *App) newDenyCmd() *cobra.Command {
 				return fmt.Errorf("request %s is already in terminal phase %s", safe(ar.Name), safe(string(ar.Status.Phase)))
 			}
 
-			entry, _, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant)
+			entry, _, _, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant)
 			if err != nil {
 				return err
 			}
 
 			now := metav1.NewTime(a.now().UTC())
 			ar.Status.Phase = v1alpha1.PhaseDenied
-			ar.Status.DecidedBy = catalog.ApprovedBy(catalog.KubernetesSource, ui.Username)
-			ar.Status.DecidedAt = &now
-			ar.Status.DecisionReason = strings.TrimSpace(reason)
-			ar.Status.DecisionEntry = entry
+			ar.Status.Decision = &v1alpha1.Decision{
+				By:     catalog.ApprovedBy(catalog.KubernetesSource, ui.Username),
+				At:     now,
+				Entry:  entry,
+				Reason: strings.TrimSpace(reason),
+			}
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
 				if catalogErr != nil {
 					return fmt.Errorf("%w (could not read AccessCatalog %q to determine matching entry: %w)",
@@ -780,17 +912,19 @@ func (a *App) newRevokeCmd() *cobra.Command {
 				return fmt.Errorf("request %s is already in terminal phase %s", safe(ar.Name), safe(string(ar.Status.Phase)))
 			}
 
-			entry, _, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant)
+			entry, _, _, catalogErr, err := approverMatch(cmd.Context(), c, ui, ar.Spec.Grant)
 			if err != nil {
 				return err
 			}
 
 			now := metav1.NewTime(a.now().UTC())
 			ar.Status.Phase = v1alpha1.PhaseRevoked
-			ar.Status.DecidedBy = catalog.ApprovedBy(catalog.KubernetesSource, ui.Username)
-			ar.Status.DecidedAt = &now
-			ar.Status.DecisionReason = strings.TrimSpace(reason)
-			ar.Status.DecisionEntry = entry
+			ar.Status.Decision = &v1alpha1.Decision{
+				By:     catalog.ApprovedBy(catalog.KubernetesSource, ui.Username),
+				At:     now,
+				Entry:  entry,
+				Reason: strings.TrimSpace(reason),
+			}
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
 				if catalogErr != nil {
 					return fmt.Errorf("%w (could not read AccessCatalog %q to determine matching entry: %w)",

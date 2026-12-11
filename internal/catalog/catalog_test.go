@@ -13,9 +13,21 @@ func testAccessCatalog() *v1alpha1.AccessCatalog {
 	return &v1alpha1.AccessCatalog{
 		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
 		Spec: v1alpha1.AccessCatalogSpec{
-			Subjects: []v1alpha1.ServiceAccountReference{
-				{Namespace: "jita", Name: "agent-a"},
-				{Namespace: "jita", Name: "agent-b"},
+			Subjects: []v1alpha1.Subject{
+				{
+					Name:   "agent-a",
+					Source: KubernetesSource,
+					When: []v1alpha1.ClaimCondition{
+						{Claim: "username", Values: []string{"system:serviceaccount:jita:agent-a"}},
+					},
+				},
+				{
+					Name:   "agent-b",
+					Source: KubernetesSource,
+					When: []v1alpha1.ClaimCondition{
+						{Claim: "username", Values: []string{"system:serviceaccount:jita:agent-b"}},
+					},
+				},
 			},
 			Grants: []v1alpha1.CatalogGrant{
 				{
@@ -44,6 +56,15 @@ func testAccessCatalog() *v1alpha1.AccessCatalog {
 	}
 }
 
+func subjectFor(entry string, ref v1alpha1.ServiceAccountReference) v1alpha1.SubjectDetails {
+	return v1alpha1.SubjectDetails{
+		Entry: entry,
+		Claims: map[string]v1alpha1.ClaimRecord{
+			"username": {Matched: ServiceAccountUsername(ref)},
+		},
+	}
+}
+
 func durPtr(d time.Duration) *metav1.Duration {
 	return &metav1.Duration{Duration: d}
 }
@@ -52,6 +73,8 @@ func TestValidateRequest(t *testing.T) {
 	ap := testAccessCatalog()
 	agentA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent-a"}
 	agentB := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent-b"}
+	subjA := subjectFor("agent-a", agentA)
+	subjB := subjectFor("agent-b", agentB)
 	acWithoutB := testAccessCatalog()
 	acWithoutB.Spec.Subjects = acWithoutB.Spec.Subjects[:1]
 
@@ -67,6 +90,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "valid namespace-scoped grant with explicit duration",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
+				Subject:   subjA,
 				Grant:     "secrets-reader",
 				Target:    "app",
 				Duration:  durPtr(45 * time.Minute),
@@ -80,6 +104,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "uses default duration when omitted",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
+				Subject:   subjA,
 				Grant:     "secrets-reader",
 				Target:    "app",
 				Reason:    "debug",
@@ -92,6 +117,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "target None accepts empty target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
+				Subject:   subjA,
 				Grant:     "cluster-admin",
 				Duration:  durPtr(time.Hour),
 				Reason:    "inspect node",
@@ -104,6 +130,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "target None rejects non-empty target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
+				Subject:   subjA,
 				Grant:     "cluster-admin",
 				Target:    "app",
 				Reason:    "unexpected target",
@@ -115,6 +142,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "target Required rejects empty target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
+				Subject:   subjA,
 				Grant:     "secrets-reader",
 				Reason:    "missing target",
 			},
@@ -125,6 +153,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "target Required accepts non-empty target for custom provider",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
+				Subject:   subjA,
 				Grant:     "custom-targeted",
 				Target:    "staging",
 				Reason:    "targeted grant",
@@ -137,6 +166,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "unknown grant rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
+				Subject:   subjA,
 				Grant:     "unknown",
 				Target:    "app",
 				Reason:    "nope",
@@ -148,6 +178,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "duration over maxDuration rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
+				Subject:   subjA,
 				Grant:     "secrets-reader",
 				Target:    "app",
 				Duration:  durPtr(2*time.Hour + time.Second),
@@ -160,6 +191,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "zero duration rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
+				Subject:   subjA,
 				Grant:     "secrets-reader",
 				Target:    "app",
 				Duration:  durPtr(0),
@@ -172,6 +204,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "second subject is accepted as requester",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentB,
+				Subject:   subjB,
 				Grant:     "secrets-reader",
 				Target:    "app",
 				Reason:    "debug",
@@ -184,6 +217,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "requester removed from subjects rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentB,
+				Subject:   subjB,
 				Grant:     "secrets-reader",
 				Target:    "app",
 				Reason:    "removed subject",
@@ -195,6 +229,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "requester that was never a subject rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: v1alpha1.ServiceAccountReference{Namespace: "other", Name: "agent-a"},
+				Subject:   subjectFor("agent-a", v1alpha1.ServiceAccountReference{Namespace: "other", Name: "agent-a"}),
 				Grant:     "secrets-reader",
 				Target:    "app",
 				Reason:    "not a subject",
@@ -205,9 +240,10 @@ func TestValidateRequest(t *testing.T) {
 		{
 			name: "missing requester rejected",
 			spec: v1alpha1.AccessRequestSpec{
-				Grant:  "secrets-reader",
-				Target: "app",
-				Reason: "missing requester",
+				Subject: subjA,
+				Grant:   "secrets-reader",
+				Target:  "app",
+				Reason:  "missing requester",
 			},
 			catalog: ap,
 			wantErr: true,
@@ -216,6 +252,7 @@ func TestValidateRequest(t *testing.T) {
 			name: "nil access catalog rejected",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
+				Subject:   subjA,
 				Grant:     "secrets-reader",
 				Target:    "app",
 				Reason:    "nil",
@@ -279,17 +316,113 @@ func TestParseServiceAccountUsername(t *testing.T) {
 	}
 }
 
-func TestIsSubjectUsername(t *testing.T) {
+func TestSubjectMatchingAndApprovalExclusion(t *testing.T) {
 	ac := testAccessCatalog()
-	if !IsSubjectUsername(ac, "system:serviceaccount:jita:agent-b") {
-		t.Fatal("expected agent-b to be a subject")
+	ac.Spec.Subjects = append(ac.Spec.Subjects,
+		v1alpha1.Subject{
+			Name: "agents-group",
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "groups", Values: []string{"system:serviceaccounts:agents"}, NotValues: []string{"blocked"}},
+			},
+			Grants: []string{"secrets-reader"},
+		},
+		v1alpha1.Subject{
+			Name: "bad-grant-subj",
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "username", Values: []string{"system:serviceaccount:agents:bad"}},
+			},
+			Grants: []string{"no-such-grant"},
+		},
+	)
+
+	// Group-based subject matches listed grant and records matched + absent claims.
+	m, ok := MatchKubernetesSubject(ac, "system:serviceaccount:agents:bot", "uid-1", []string{"system:serviceaccounts:agents"}, nil, "secrets-reader")
+	if !ok || m.Subject.Name != "agents-group" || m.Claims["groups"].Matched != "system:serviceaccounts:agents" || len(m.Claims["groups"].Absent) != 1 || m.Claims["groups"].Absent[0] != "blocked" {
+		t.Fatalf("MatchKubernetesSubject = %+v, %v", m, ok)
 	}
-	for _, username := range []string{"alice", "system:serviceaccount:jita:agent-c", "system:serviceaccount:other:agent-a"} {
-		if IsSubjectUsername(ac, username) {
-			t.Fatalf("expected %q not to be a subject", username)
-		}
+	// Grant-scoped subject doesn't match unlisted grant.
+	if _, ok := MatchKubernetesSubject(ac, "system:serviceaccount:agents:bot", "", []string{"system:serviceaccounts:agents"}, nil, "cluster-admin"); ok {
+		t.Fatal("grant-scoped subject matched unlisted grant")
 	}
-	if IsSubjectUsername(nil, "system:serviceaccount:jita:agent-a") {
-		t.Fatal("expected nil catalog to have no subjects")
+	// Subject referencing an unknown grant matches nothing.
+	if _, ok := MatchKubernetesSubject(ac, "system:serviceaccount:agents:bad", "", nil, nil, "secrets-reader"); ok {
+		t.Fatal("subject referencing unknown grant matched")
+	}
+
+	// IsSubject validates recorded entry + claims and revokes on narrowing.
+	bot := v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "bot"}
+	details := v1alpha1.SubjectDetails{Entry: m.Subject.Name, Claims: m.Claims}
+	if !IsSubject(ac, "secrets-reader", bot, details) {
+		t.Fatal("IsSubject rejected valid group subject")
+	}
+	if IsSubject(ac, "cluster-admin", bot, details) {
+		t.Fatal("IsSubject accepted grant outside subject.grants")
+	}
+	// Narrowing subject by adding another notValue invalidates old claims.
+	ac.Spec.Subjects[2].When[0].NotValues = append(ac.Spec.Subjects[2].When[0].NotValues, "suspended")
+	if IsSubject(ac, "secrets-reader", bot, details) {
+		t.Fatal("IsSubject did not reject after notValues narrowed")
+	}
+
+	// IsSubjectApproval blocks a ServiceAccount matching a subject entry for that grant,
+	// even if its approval only recorded username (implicit SA groups).
+	ac.Spec.Subjects[2].When[0].NotValues = []string{"blocked"}
+	saApproval := v1alpha1.Approval{
+		By:     "kubernetes:system:serviceaccount:agents:bot",
+		Entry:  "bot-approver",
+		Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:bot"}},
+	}
+	if !IsSubjectApproval(ac, "secrets-reader", saApproval) {
+		t.Fatal("expected SA in agents namespace to be blocked from approving secrets-reader")
+	}
+	if IsSubjectApproval(ac, "cluster-admin", saApproval) {
+		t.Fatal("SA subject scoped only to secrets-reader should not be treated as a subject for cluster-admin")
+	}
+	// External provider approval never matches a kubernetes subject.
+	if IsSubjectApproval(ac, "secrets-reader", v1alpha1.Approval{By: "sso:sub-1", Entry: "sso-a", Claims: map[string]v1alpha1.ClaimRecord{"sub": {Matched: "sub-1"}}}) {
+		t.Fatal("external approval should never match a kubernetes subject")
+	}
+}
+
+func TestGrantAccepted(t *testing.T) {
+	g := v1alpha1.CatalogGrant{Name: "secrets-reader", Provider: "kubernetes", Target: v1alpha1.TargetRequired}
+	if ok, reason, _ := GrantAccepted(nil, g); ok || reason != "ProviderNotRegistered" {
+		t.Fatalf("nil provider: ok=%v reason=%q", ok, reason)
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubernetes"},
+		Spec: v1alpha1.AccessProviderSpec{
+			Target: v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}, DisplayName: "Namespace"},
+		},
+	}
+	if got := TargetDisplayName(ap); got != "Namespace" {
+		t.Fatalf("TargetDisplayName = %q, want Namespace", got)
+	}
+	if got := TargetDisplayName(nil); got != "target" {
+		t.Fatalf("TargetDisplayName(nil) = %q, want target", got)
+	}
+	if ok, reason, _ := GrantAccepted(ap, g); ok || reason != "UnsupportedTargetMode" {
+		t.Fatalf("unsupported mode: ok=%v reason=%q", ok, reason)
+	}
+	ap.Spec.Target.Modes = []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}
+	if ok, reason, _ := GrantAccepted(ap, g); ok || reason != "NotValidated" {
+		t.Fatalf("not validated: ok=%v reason=%q", ok, reason)
+	}
+	ap.Status.Grants = []v1alpha1.GrantValidationStatus{{
+		Name: "secrets-reader",
+		Conditions: []metav1.Condition{{
+			Type:    v1alpha1.ConditionAccepted,
+			Status:  metav1.ConditionFalse,
+			Reason:  "InvalidConfig",
+			Message: "bad clusterRole",
+		}},
+	}}
+	if ok, reason, msg := GrantAccepted(ap, g); ok || reason != "InvalidConfig" || msg != "bad clusterRole" {
+		t.Fatalf("rejected: ok=%v reason=%q msg=%q", ok, reason, msg)
+	}
+	ap.Status.Grants[0].Conditions[0].Status = metav1.ConditionTrue
+	ap.Status.Grants[0].Conditions[0].Reason = "Accepted"
+	if ok, _, _ := GrantAccepted(ap, g); !ok {
+		t.Fatal("expected Accepted=True to pass")
 	}
 }

@@ -7,14 +7,17 @@ import (
 // AccessRequestSpec is what the requester asks for. Apart from released, every
 // field is immutable once the request exists.
 //
-// +kubebuilder:validation:XValidation:rule="self.requester == oldSelf.requester",message="requester is immutable"
+// +kubebuilder:validation:XValidation:rule="self.requester == oldSelf.requester && self.subject == oldSelf.subject",message="requester and subject are immutable"
 // +kubebuilder:validation:XValidation:rule="self.grant == oldSelf.grant && self.reason == oldSelf.reason && has(self.target) == has(oldSelf.target) && (!has(self.target) || self.target == oldSelf.target) && has(self.duration) == has(oldSelf.duration) && (!has(self.duration) || self.duration == oldSelf.duration)",message="grant, target, duration, and reason are immutable"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.released) || !oldSelf.released || (has(self.released) && self.released)",message="released can't be set back to false"
 type AccessRequestSpec struct {
 	// Requester is the ServiceAccount that creates the request and receives the
-	// grant. It must be the identity creating the request and one of the
-	// AccessCatalog's subjects.
+	// grant. It must be the identity creating the request.
 	Requester ServiceAccountReference `json:"requester"`
+
+	// Subject records the AccessCatalog subject entry and verified claim values
+	// that authorized creating this request.
+	Subject SubjectDetails `json:"subject"`
 
 	// Grant is the name of a grant in the AccessCatalog.
 	// +kubebuilder:validation:MinLength=1
@@ -71,50 +74,26 @@ func (p Phase) IsTerminal() bool {
 const ConditionGranted = "Granted"
 
 // AccessRequestStatus is written through the status subresource. Approvers
-// approve, deny, or revoke, and record who decided; the controller owns
-// everything else.
+// append approvals or record a deny/revoke decision; the controller owns
+// phase Approved and every other field.
 type AccessRequestStatus struct {
 	// Phase is the state of the request.
 	// +optional
 	Phase Phase `json:"phase,omitempty"`
 
-	// ApprovedBy identifies the approver as <source>:<identity>, such as
-	// kubernetes:<username> for CLI approvals or sso:<subject> for web
-	// approvals.
+	// Approvals records approvals appended by approvers while the request is
+	// Pending. jita-controller transitions the request to Approved once the
+	// recorded approvals satisfy the requirement.
 	// +optional
-	ApprovedBy string `json:"approvedBy,omitempty"`
+	// +listType=map
+	// +listMapKey=by
+	// +kubebuilder:validation:MaxItems=8
+	Approvals []Approval `json:"approvals,omitempty"`
 
-	// Approver describes the approver. DisplayName is optional and
-	// informational only; claims record only the matched and verified-absent
-	// claim values that satisfied the matched AccessCatalog entry.
+	// Decision records an approver's Deny or Revoke decision. Empty when the
+	// controller ended the request.
 	// +optional
-	Approver *ApproverDetails `json:"approver,omitempty"`
-
-	// ApprovedAt is when the request was approved.
-	// +optional
-	ApprovedAt *metav1.Time `json:"approvedAt,omitempty"`
-
-	// DecidedBy identifies who denied or revoked the request as
-	// <source>:<identity>. It's empty when the controller ended the request.
-	// +optional
-	DecidedBy string `json:"decidedBy,omitempty"`
-
-	// DecidedAt is when the request was denied or revoked.
-	// +optional
-	DecidedAt *metav1.Time `json:"decidedAt,omitempty"`
-
-	// DecisionReason is the optional reason given for denying or revoking.
-	// +optional
-	// +kubebuilder:validation:MaxLength=1024
-	DecisionReason string `json:"decisionReason,omitempty"`
-
-	// DecisionEntry names the AccessCatalog approver entry used to deny or
-	// revoke the request. Empty when the controller ended the request.
-	// +optional
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=40
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	DecisionEntry string `json:"decisionEntry,omitempty"`
+	Decision *Decision `json:"decision,omitempty"`
 
 	// Provider is the provider that provisions the grant. Only the controller
 	// sets it, together with GrantRef, and it routes revocation and expiry by
@@ -168,29 +147,78 @@ type ClaimRecord struct {
 	Absent []string `json:"absent,omitempty"`
 }
 
-// ApproverDetails describes the identity behind status.approvedBy.
-type ApproverDetails struct {
-	// Entry names the AccessCatalog approver entry that authorized this
-	// approval.
-	// +optional
+// SubjectDetails records the AccessCatalog subject entry and verified claim
+// values that authorized creating the request.
+type SubjectDetails struct {
+	// Entry names the AccessCatalog subject entry matched at creation.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=40
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Entry string `json:"entry,omitempty"`
+	Entry string `json:"entry"`
+
+	// Claims holds only the matched value and verified-absent values that
+	// satisfied the named AccessCatalog subject entry.
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:MaxProperties=8
+	// +kubebuilder:validation:XValidation:rule="self.all(k, k in ['username', 'uid', 'groups'] || (k.startsWith('extra.') && size(k) > 6 && size(k) <= 128 && k.matches('^[A-Za-z0-9_./:-]+$')))",message="subject claim names must be username, uid, groups, or extra.<key>"
+	Claims map[string]ClaimRecord `json:"claims"`
+}
+
+// Approval records one approver's approval of an AccessRequest.
+type Approval struct {
+	// By identifies the approver as <source>:<identity>, such as
+	// kubernetes:<username> for CLI approvals or sso:<subject> for web
+	// approvals.
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=320
+	By string `json:"by"`
+
+	// At is when the request was approved.
+	At metav1.Time `json:"at"`
+
+	// Entry names the AccessCatalog approver entry that authorized this
+	// approval.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=40
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Entry string `json:"entry"`
 
 	// DisplayName is an optional, informational display name for the approver,
-	// set only by external approval sources. It is never used for matching or
-	// re-checks; UIs fall back to status.approvedBy when it is omitted.
+	// set only by external identity sources. It is never used for matching or
+	// re-checks; UIs fall back to By when it is omitted.
 	// +optional
 	// +kubebuilder:validation:MaxLength=256
 	DisplayName string `json:"displayName,omitempty"`
 
 	// Claims holds only the matched value and verified-absent values that
 	// satisfied the named AccessCatalog approver entry.
-	// +optional
+	// +kubebuilder:validation:MinProperties=1
 	// +kubebuilder:validation:MaxProperties=8
 	// +kubebuilder:validation:XValidation:rule="self.all(k, size(k) >= 1 && size(k) <= 128 && k.matches('^[A-Za-z0-9_./:-]+$'))",message="claim names must be 1-128 characters matching ^[A-Za-z0-9_./:-]+$"
-	Claims map[string]ClaimRecord `json:"claims,omitempty"`
+	Claims map[string]ClaimRecord `json:"claims"`
+}
+
+// Decision records an approver's Deny or Revoke decision.
+type Decision struct {
+	// By identifies who denied or revoked the request as <source>:<identity>.
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=320
+	By string `json:"by"`
+
+	// At is when the request was denied or revoked.
+	At metav1.Time `json:"at"`
+
+	// Entry names the AccessCatalog approver entry used to deny or revoke the
+	// request.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=40
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Entry string `json:"entry"`
+
+	// Reason is the optional reason given for denying or revoking.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Reason string `json:"reason,omitempty"`
 }
 
 // AccessRequest asks for a grant from the AccessCatalog for a limited time.
@@ -203,7 +231,7 @@ type ApproverDetails struct {
 // +kubebuilder:printcolumn:name="Target",type=string,JSONPath=`.spec.target`
 // +kubebuilder:printcolumn:name="Duration",type=string,JSONPath=`.spec.duration`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
-// +kubebuilder:printcolumn:name="Approved By",type=string,JSONPath=`.status.approvedBy`
+// +kubebuilder:printcolumn:name="Approved By",type=string,JSONPath=`.status.approvals[0].by`
 // +kubebuilder:printcolumn:name="Expires",type=date,JSONPath=`.status.expiresAt`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63",message="the name must be at most 63 characters, so it fits in a label"

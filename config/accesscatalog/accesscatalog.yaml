@@ -8,11 +8,15 @@ metadata:
   name: default
 spec:
   subjects:
-    - namespace: jita
-      name: jita-requester
+    - name: jita-requester
+      source: kubernetes
+      when:
+        - claim: username
+          values:
+            - system:serviceaccount:jita:jita-requester
   # Replace these placeholders with your approvers. source: kubernetes
-  # approvers use the CLI; external sources such as sso are bound in the
-  # admission policy's approverSources variable.
+  # approvers use the CLI; external sources such as sso are registered with
+  # IdentitySource objects.
   approvers:
     - name: jita-approver
       source: kubernetes

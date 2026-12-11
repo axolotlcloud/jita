@@ -1,0 +1,12 @@
+# Registers the sso identity source served by jita-web. Add one IdentitySource
+# per entry in jita-web's sources[] config. Only cluster administrators should
+# create IdentitySource objects: registering one lets its ServiceAccount record
+# approvals, denials, and revocations for identities from that source.
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: IdentitySource
+metadata:
+  name: sso
+spec:
+  serviceAccount:
+    namespace: jita-system
+    name: jita-web

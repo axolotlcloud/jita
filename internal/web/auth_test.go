@@ -389,7 +389,7 @@ func TestOIDCSignInEndToEnd(t *testing.T) {
 	idp := newTestIdP(t)
 	a := idp.authenticator(t, nil)
 	ac := testCatalog()
-	e := newTestEnv(t, ac)
+	e := newTestEnv(t, ac, testAccessProvider())
 	e.srv.auths[testSource] = a
 	e.srv.cfg.Sources[0].OIDC.Issuer = idp.srv.URL
 
@@ -424,7 +424,7 @@ func TestOIDCIssuerParameterEnforcement(t *testing.T) {
 	}
 
 	ac := testCatalog()
-	e := newTestEnv(t, ac)
+	e := newTestEnv(t, ac, testAccessProvider())
 	e.srv.auths[testSource] = a
 	e.srv.cfg.Sources[0].OIDC.Issuer = idp.srv.URL
 

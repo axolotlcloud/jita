@@ -79,7 +79,7 @@ func (s *session) displayName() string {
 }
 
 // approverDisplayName returns the optional display name to record in
-// status.approver.displayName, omitting it when only the subject is known.
+// status.approvals[].displayName, omitting it when only the subject is known.
 func (s *session) approverDisplayName() string {
 	if s.Name != "" {
 		return s.Name
@@ -87,8 +87,8 @@ func (s *session) approverDisplayName() string {
 	return s.Email
 }
 
-// loginState carries the source, config fingerprint, OAuth state, nonce, and
-// PKCE verifier from the sign-in redirect to the callback.
+// loginState carries the identity source, config fingerprint, OAuth state,
+// nonce, and PKCE verifier from the sign-in redirect to the callback.
 type loginState struct {
 	Source            string `json:"src"`
 	ConfigFingerprint string `json:"cfg"`
@@ -153,8 +153,8 @@ func (s *Server) currentSession(r *http.Request) *session {
 	if !readCookie(r, s.sessions, sessionCookie, &sess) {
 		return nil
 	}
-	src, ok := s.cfg.Source(sess.Source)
-	if !ok || src.OIDC == nil || sess.Issuer != src.OIDC.Issuer || !tokensEqual(sess.ConfigFingerprint, src.OIDC.fingerprint()) {
+	srcCfg, ok := s.cfg.Source(sess.Source)
+	if !ok || srcCfg.OIDC == nil || sess.Issuer != srcCfg.OIDC.Issuer || !tokensEqual(sess.ConfigFingerprint, srcCfg.OIDC.fingerprint()) {
 		return nil
 	}
 	now := s.now().Unix()

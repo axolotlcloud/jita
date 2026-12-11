@@ -60,28 +60,42 @@ type pageData struct {
 	NotificationsEnabled bool
 }
 
+// approvalView is one recorded approval prepared for display.
+type approvalView struct {
+	By          string
+	DisplayName string
+	At          time.Time
+	Claims      string
+	IsSelf      bool
+}
+
 // requestView is an AccessRequest prepared for display. Every string that
 // came from the requester has been cleaned of control and bidirectional
 // formatting characters and is escaped by html/template.
 type requestView struct {
-	Name            string
-	Requester       string
-	Grant           string
-	Provider        string
-	GrantMissing    bool
-	Target          string
-	Duration        string
-	DurationSeconds int64
-	Reason          string
-	ReasonTruncated bool
-	Phase           string
-	PhaseLabel      string
-	PhaseClass      string
-	NoTarget        bool
-	Created         time.Time
-	ApprovedAt      *time.Time
-	ExpiresAt       *time.Time
-	// ApprovedBy is the approver identity from status.approvedBy, or "you".
+	Name                   string
+	Requester              string
+	Grant                  string
+	Provider               string
+	GrantMissing           bool
+	GrantUnavailable       bool
+	GrantUnavailableReason string
+	Target                 string
+	TargetLabel            string
+	Duration               string
+	DurationSeconds        int64
+	Reason                 string
+	ReasonTruncated        bool
+	Phase                  string
+	PhaseLabel             string
+	PhaseClass             string
+	NoTarget               bool
+	Created                time.Time
+	ApprovedAt             *time.Time
+	ExpiresAt              *time.Time
+	// Approvals lists every recorded approval from status.approvals.
+	Approvals []approvalView
+	// ApprovedBy is the latest approver identity from status.approvals, or "you".
 	ApprovedBy string
 	// ApproverName is the display name the identity provider reported. It's
 	// only ever shown next to ApprovedBy, never instead of it.
@@ -94,22 +108,25 @@ type requestView struct {
 	Message            string
 	Released           bool
 	Waiting            bool
+	AlreadyApproved    bool
 	CanApprove         bool
+	CanDeny            bool
 	CanRevoke          bool
 	BlockedReason      string
 	BlockedActionURL   string
 	BlockedActionLabel string
 }
 
-func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, v *viewer, reasonRunes int) requestView {
+func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, providers map[string]*v1alpha1.AccessProvider, v *viewer, reasonRunes int) requestView {
 	rv := requestView{
-		Name:      ar.Name,
-		Requester: notify.Clean(ar.Spec.Requester.Namespace+"/"+ar.Spec.Requester.Name, 200),
-		Grant:     ar.Spec.Grant,
-		Target:    notify.Clean(ar.Spec.Target, 63),
-		Phase:     string(ar.Status.Phase),
-		Created:   ar.CreationTimestamp.Time,
-		Released:  ar.Spec.Released,
+		Name:        ar.Name,
+		Requester:   notify.Clean(ar.Spec.Requester.Namespace+"/"+ar.Spec.Requester.Name, 200),
+		Grant:       ar.Spec.Grant,
+		Target:      notify.Clean(ar.Spec.Target, 63),
+		TargetLabel: "Target",
+		Phase:       string(ar.Status.Phase),
+		Created:     ar.CreationTimestamp.Time,
+		Released:    ar.Spec.Released,
 	}
 	reason := notify.Clean(ar.Spec.Reason, reasonRunes)
 	rv.Reason = reason
@@ -118,6 +135,18 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
 	rv.GrantMissing = !found
 	rv.Provider = grant.Provider
+	var ap *v1alpha1.AccessProvider
+	if found && providers != nil {
+		ap = providers[grant.Provider]
+	}
+	rv.TargetLabel = notify.Clean(catalog.TargetDisplayName(ap), 64)
+	if !found {
+		rv.GrantUnavailable = true
+		rv.GrantUnavailableReason = "This grant is no longer in the AccessCatalog."
+	} else if accepted, acceptReason, acceptMsg := catalog.GrantAccepted(ap, grant); !accepted {
+		rv.GrantUnavailable = true
+		rv.GrantUnavailableReason = formatGrantUnavailableReason(grant.Provider, acceptReason, acceptMsg)
+	}
 	d := grant.DefaultDuration.Duration
 	if ar.Spec.Duration != nil {
 		d = ar.Spec.Duration.Duration
@@ -146,30 +175,43 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	default:
 		rv.PhaseLabel, rv.PhaseClass = notify.Clean(string(ar.Status.Phase), 20), "ended"
 	}
-	if ar.Status.ApprovedAt != nil {
-		t := ar.Status.ApprovedAt.Time
+	for _, rec := range ar.Status.Approvals {
+		isSelf := v != nil && rec.By == v.sess.approvedBy()
+		if isSelf {
+			rv.AlreadyApproved = true
+		}
+		av := approvalView{
+			By:          notify.Clean(rec.By, 300),
+			DisplayName: notify.Clean(rec.DisplayName, 128),
+			At:          rec.At.Time,
+			Claims:      notify.Clean(catalog.FormatClaims(rec.Claims), 300),
+			IsSelf:      isSelf,
+		}
+		if isSelf {
+			av.By, av.DisplayName = "you", ""
+		}
+		rv.Approvals = append(rv.Approvals, av)
+	}
+	if len(rv.Approvals) > 0 {
+		last := rv.Approvals[len(rv.Approvals)-1]
+		t := last.At
 		rv.ApprovedAt = &t
+		rv.ApprovedBy = last.By
+		rv.ApproverName = last.DisplayName
+		rv.ApprovedClaims = last.Claims
 	}
 	if ar.Status.ExpiresAt != nil {
 		t := ar.Status.ExpiresAt.Time
 		rv.ExpiresAt = &t
 	}
-	rv.ApprovedBy = notify.Clean(ar.Status.ApprovedBy, 300)
-	if a := ar.Status.Approver; a != nil {
-		rv.ApproverName = notify.Clean(a.DisplayName, 128)
-		rv.ApprovedClaims = notify.Clean(catalog.FormatClaims(a.Claims), 300)
-	}
-	rv.DecidedBy = notify.Clean(ar.Status.DecidedBy, 300)
-	if v != nil && ar.Status.DecidedBy == v.sess.approvedBy() {
-		rv.DecidedBy = "you"
-	}
-	if ar.Status.DecidedAt != nil {
-		t := ar.Status.DecidedAt.Time
+	if dec := ar.Status.Decision; dec != nil {
+		rv.DecidedBy = notify.Clean(dec.By, 300)
+		if v != nil && dec.By == v.sess.approvedBy() {
+			rv.DecidedBy = "you"
+		}
+		t := dec.At.Time
 		rv.DecidedAt = &t
-	}
-	rv.DecisionReason = notify.Clean(ar.Status.DecisionReason, 300)
-	if v != nil && ar.Status.ApprovedBy == v.sess.approvedBy() {
-		rv.ApprovedBy, rv.ApproverName = "you", ""
+		rv.DecisionReason = notify.Clean(dec.Reason, 300)
 	}
 	if c := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); c != nil {
 		rv.Message = notify.Clean(c.Message, 300)
@@ -183,9 +225,21 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 			_, rv.BlockedReason, rv.BlockedActionURL, rv.BlockedActionLabel = s.explainApproverFailure(ac, v.sess.Source, ar.Spec.Grant, failure, "/requests/"+url.PathEscape(ar.Name))
 		}
 	}
-	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && found && canAct
+	rv.CanDeny = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canAct
+	rv.CanApprove = rv.CanDeny && !rv.GrantUnavailable && !rv.AlreadyApproved
 	rv.CanRevoke = (ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved) && canAct
 	return rv
+}
+
+func formatGrantUnavailableReason(provider, reason, message string) string {
+	cleanMsg := notify.Clean(message, 200)
+	if cleanMsg != "" {
+		return "This grant is unavailable: " + cleanMsg
+	}
+	if reason != "" {
+		return fmt.Sprintf("This grant is unavailable (%s).", notify.Clean(reason, 64))
+	}
+	return fmt.Sprintf("This grant isn't accepted by AccessProvider %q.", notify.Clean(provider, 64))
 }
 
 // noTarget reports whether a request has no target (reaches the whole cluster).
@@ -274,8 +328,8 @@ func (s *Server) otherWebSourceForGrant(ac *v1alpha1.AccessCatalog, curSource, g
 }
 
 // explainApproverFailure formats why the current session can't act on grant
-// and, when a fresh sign-in or another source could satisfy a covering entry,
-// returns the login URL and button label.
+// and, when a fresh sign-in or another identity source could satisfy a
+// covering entry, returns the login URL and button label.
 func (s *Server) explainApproverFailure(ac *v1alpha1.AccessCatalog, source, grant string, failure *catalog.EntryFailure, next string) (title, msg, actionURL, actionLabel string) {
 	safe := safeNext(next)
 	if failure != nil && failure.CanFixWithFreshSignIn() {
@@ -415,7 +469,7 @@ func formatExpectedValues(values []string) string {
 	}
 }
 
-func hasProviderClaimBlock(failure *catalog.EntryFailure) bool {
+func hasSourceClaimBlock(failure *catalog.EntryFailure) bool {
 	if failure == nil {
 		return false
 	}

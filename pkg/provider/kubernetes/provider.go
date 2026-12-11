@@ -130,6 +130,20 @@ func (p *Provider) reader() client.Reader {
 	return p.Client
 }
 
+// ValidateGrantConfig checks that grant's target mode and provider config are
+// valid for the kubernetes provider.
+func (p *Provider) ValidateGrantConfig(_ context.Context, grant v1alpha1.CatalogGrant) error {
+	if _, err := parseConfig(grant); err != nil {
+		return err
+	}
+	switch grant.Target {
+	case v1alpha1.TargetRequired, v1alpha1.TargetNone:
+		return nil
+	default:
+		return fmt.Errorf("grant %q has unknown target mode %q", grant.Name, grant.Target)
+	}
+}
+
 func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) error {
 	cfg, err := parseConfig(grant)
 	if err != nil {
