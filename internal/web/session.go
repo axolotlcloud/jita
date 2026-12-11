@@ -9,24 +9,26 @@ import (
 	"sync"
 	"time"
 
+	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 )
 
 const (
-	sessionCookie = "__Host-jita-session"
-	loginCookie   = "__Host-jita-login"
-	loginMaxAge   = 10 * time.Minute
+	sessionCookie  = "__Host-jita-session"
+	loginCookie    = "__Host-jita-login"
+	loginMaxAge    = 10 * time.Minute
+	maxCookieBytes = 4096
 )
 
 // session is the signed-in approver, stored in a sealed cookie.
 type session struct {
-	Source        string              `json:"src"`
-	Issuer        string              `json:"iss"`
-	Subject       string              `json:"sub"`
-	Name          string              `json:"name,omitempty"`
-	Email         string              `json:"email,omitempty"`
-	Claims        map[string][]string `json:"claims,omitempty"`
-	GroupsOverage bool                `json:"go,omitempty"`
+	Source        string                       `json:"src"`
+	Issuer        string                       `json:"iss"`
+	Subject       string                       `json:"sub"`
+	Name          string                       `json:"name,omitempty"`
+	Email         string                       `json:"email,omitempty"`
+	Claims        map[string]catalog.ClaimData `json:"claims,omitempty"`
+	GroupsOverage bool                         `json:"go,omitempty"`
 	// AuthTime is when the identity provider last authenticated the user,
 	// in Unix seconds, or 0 when it didn't say.
 	AuthTime int64 `json:"at,omitempty"`
@@ -37,13 +39,18 @@ type session struct {
 	CSRF      string `json:"csrf"`
 }
 
-func (s *session) claims() map[string][]string {
-	out := make(map[string][]string, len(s.Claims)+1)
+func (s *session) claimData(ac *v1alpha1.AccessCatalog) map[string]catalog.ClaimData {
+	out := make(map[string]catalog.ClaimData, len(s.Claims)+1)
 	for k, v := range s.Claims {
 		out[k] = v
 	}
 	if s.Subject != "" {
-		out["sub"] = []string{s.Subject}
+		out["sub"] = catalog.ClaimData{Values: []string{s.Subject}, Complete: true}
+	}
+	for claimName := range catalog.ApproverClaimValues(ac, s.Source) {
+		if _, ok := out[claimName]; !ok {
+			out[claimName] = catalog.ClaimData{Unknown: catalog.ClaimUnknownStale}
+		}
 	}
 	return out
 }
@@ -128,7 +135,7 @@ func clearCookie(w http.ResponseWriter, name string) {
 
 func readCookie(r *http.Request, sl *sealer, name string, v any) bool {
 	c, err := r.Cookie(name)
-	if err != nil || c.Value == "" || len(c.Value) > 4096 {
+	if err != nil || c.Value == "" || len(c.Value) > maxCookieBytes {
 		return false
 	}
 	data, err := sl.open(name, c.Value)
@@ -184,6 +191,28 @@ func (rv *revocations) has(id string) bool {
 	defer rv.mu.Unlock()
 	_, ok := rv.ids[id]
 	return ok
+}
+
+// fitSessionCookie checks that sess fits in the sealed session cookie limit.
+// If recording all tracked values exceeds maxCookieBytes, it trims Checked down
+// to only notValues (leaving values still fail-closed on refresh) and re-checks.
+func (s *Server) fitSessionCookie(sess *session, ac *v1alpha1.AccessCatalog) bool {
+	fits := func() bool {
+		data, err := json.Marshal(sess)
+		return err == nil && len(s.sessions.seal(sessionCookie, data)) <= maxCookieBytes
+	}
+	if fits() {
+		return true
+	}
+	notVals := catalog.ApproverNotValues(ac, sess.Source)
+	for k, cd := range sess.Claims {
+		if k == "sub" || cd.Complete || cd.Unknown != "" {
+			continue
+		}
+		cd.Checked = notVals[k]
+		sess.Claims[k] = cd
+	}
+	return fits()
 }
 
 func (s *Server) saveSession(w http.ResponseWriter, sess *session) {

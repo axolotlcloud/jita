@@ -28,6 +28,7 @@
     {{if $r.Released}}<div><dt>Released</dt><dd>The requester ended this request.</dd></div>{{end}}
     <div><dt>Name</dt><dd class="mono">{{$r.Name}}</dd></div>
   </dl>
+  {{if $r.BlockedReason}}<p class="callout callout-high">{{template "i-alert"}}<span>{{$r.BlockedReason}}{{if $r.BlockedReauthURL}} <a href="{{$r.BlockedReauthURL}}">Sign in again</a>{{end}}</span></p>{{end}}
   {{template "actions" (dict "P" $ "R" $r "Return" "detail")}}
 </article>
 </div>

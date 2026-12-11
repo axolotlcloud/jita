@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -39,10 +40,11 @@ type pageData struct {
 	ErrorTitle string
 	Error      string
 
-	Next     string
-	Sources  []SourceConfig
-	Identity string
-	Snippet  string
+	Next         string
+	Sources      []SourceConfig
+	Identity     string
+	Snippet      string
+	BlockMessage string
 
 	Filter  historyFilter
 	Grants  []string
@@ -83,18 +85,20 @@ type requestView struct {
 	ApprovedBy string
 	// ApproverName is the display name the identity provider reported. It's
 	// only ever shown next to ApprovedBy, never instead of it.
-	ApproverName   string
-	ApprovedClaims string
-	MatchedClaims  string
-	DecidedBy      string
-	DecidedAt      *time.Time
-	DecisionReason string
-	Message        string
-	Released       bool
-	Waiting        bool
-	CanApprove     bool
-	CanRevoke      bool
-	NeedsStepUp    bool
+	ApproverName     string
+	ApprovedClaims   string
+	MatchedClaims    string
+	DecidedBy        string
+	DecidedAt        *time.Time
+	DecisionReason   string
+	Message          string
+	Released         bool
+	Waiting          bool
+	CanApprove       bool
+	CanRevoke        bool
+	NeedsStepUp      bool
+	BlockedReason    string
+	BlockedReauthURL string
 }
 
 func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, v *viewer, reasonRunes int) requestView {
@@ -172,9 +176,11 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	}
 	canAct := false
 	if v != nil {
-		if m, ok := catalog.MatchSourceApprover(ac, v.sess.Source, v.sess.claims(), ar.Spec.Grant); ok {
+		if m, block, ok := catalog.MatchSourceApprover(ac, v.sess.Source, v.sess.claimData(ac), ar.Spec.Grant); ok {
 			canAct = true
 			rv.MatchedClaims = notify.Clean(catalog.FormatClaims(m.Claims), 300)
+		} else if block != nil && (ar.Status.Phase == v1alpha1.PhasePending || ar.Status.Phase == v1alpha1.PhaseApproved || ar.Status.Phase == v1alpha1.PhaseGranted) {
+			_, rv.BlockedReason, rv.BlockedReauthURL = claimBlockMessage(block, v.sess.Source, "/requests/"+url.PathEscape(ar.Name))
 		}
 	}
 	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && found && canAct
@@ -242,10 +248,36 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, status int, name
 }
 
 func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int, title, msg string) {
+	s.renderErrorWithAction(w, r, status, title, msg, "")
+}
+
+func (s *Server) renderErrorWithAction(w http.ResponseWriter, r *http.Request, status int, title, msg, next string) {
 	d := s.page(r, nil, title)
 	d.ErrorTitle = title
 	d.Error = msg
+	d.Next = next
 	s.render(w, r, status, "error", d)
+}
+
+func claimBlockMessage(block *catalog.ClaimBlock, source, next string) (title, msg, reauthURL string) {
+	switch block.Reason {
+	case catalog.ClaimUnknownStale:
+		return "Sign in again",
+			"The access catalog changed since you signed in, so jita needs a fresh sign-in to check your claims.",
+			"/login?source=" + url.QueryEscape(source) + "&next=" + url.QueryEscape(safeNext(next))
+	case catalog.ClaimUnknownOverage:
+		return "Can't verify your groups",
+			"Your identity provider left your groups out of the sign-in because you belong to too many, so jita can't check group conditions. Ask an administrator to emit only the groups assigned to this application, or to list you by subject.",
+			""
+	case catalog.ClaimUnknownUnverified:
+		return "Email address isn't verified",
+			"Your identity provider didn't verify your email address (email_verified wasn't true), so jita can't check email conditions.",
+			""
+	default:
+		return "Missing claim from sign-in",
+			fmt.Sprintf("Your identity provider didn't include the %q claim in your sign-in, so jita can't verify it.", notify.Clean(block.Claim, 128)),
+			""
+	}
 }
 
 func templateFuncs(s *Server) template.FuncMap {

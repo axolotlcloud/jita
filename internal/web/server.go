@@ -336,13 +336,21 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 			http.Redirect(w, r, target, http.StatusSeeOther)
 			return
 		}
-		ac, err := s.catalog(r.Context())
+		var (
+			ac  *v1alpha1.AccessCatalog
+			err error
+		)
+		if r.Method == http.MethodPost {
+			ac, err = s.catalogAPI(r.Context())
+		} else {
+			ac, err = s.catalog(r.Context())
+		}
 		if err != nil {
 			s.log.Error("read AccessCatalog", "error", err.Error())
 			s.renderError(w, r, http.StatusServiceUnavailable, "Catalog unavailable", "jita can't read the AccessCatalog right now, so it can't check who may approve. Try again shortly.")
 			return
 		}
-		if _, ok := catalog.MatchSourceApprover(ac, sess.Source, sess.claims(), ""); !ok {
+		if _, block, ok := catalog.MatchSourceApprover(ac, sess.Source, sess.claimData(ac), ""); !ok {
 			if r.URL.Path == "/events" {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
@@ -351,6 +359,14 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 			data.Session = sess
 			data.Identity = sess.approvedBy()
 			data.Snippet = approverSnippet(sess)
+			if block != nil {
+				title, msg, reauthURL := claimBlockMessage(block, sess.Source, safeNext(r.URL.RequestURI()))
+				data.BlockMessage = msg
+				if reauthURL != "" {
+					data.Title = title
+					data.Next = reauthURL
+				}
+			}
 			s.render(w, r, http.StatusForbidden, "notapprover", data)
 			return
 		}
@@ -369,6 +385,16 @@ func approverSnippet(sess *session) string {
 func (s *Server) catalog(ctx context.Context) (*v1alpha1.AccessCatalog, error) {
 	var ac v1alpha1.AccessCatalog
 	if err := s.store.Cache.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+		return nil, err
+	}
+	return &ac, nil
+}
+
+// catalogAPI reads the AccessCatalog directly from the API server, bypassing
+// the informer cache for sign-in snapshots and approval decisions.
+func (s *Server) catalogAPI(ctx context.Context) (*v1alpha1.AccessCatalog, error) {
+	var ac v1alpha1.AccessCatalog
+	if err := s.store.API.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
 		return nil, err
 	}
 	return &ac, nil

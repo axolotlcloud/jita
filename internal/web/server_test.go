@@ -24,6 +24,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
 )
 
@@ -37,14 +38,16 @@ const (
 var testNow = time.Date(2026, 3, 4, 12, 0, 0, 0, time.UTC)
 
 type fakeAuth struct {
-	mu       sync.Mutex
-	claims   idClaims
-	nonce    string
-	verifier string
-	stepUp   bool
+	mu           sync.Mutex
+	claims       idClaims
+	nonce        string
+	verifier     string
+	stepUp       bool
+	issSupported bool
 }
 
-func (f *fakeAuth) Ready() bool { return true }
+func (f *fakeAuth) Ready() bool                { return true }
+func (f *fakeAuth) IssuerParamSupported() bool { return f.issSupported }
 
 func (f *fakeAuth) AuthCodeURL(state, nonce, verifier string, stepUp bool) (string, error) {
 	f.mu.Lock()
@@ -297,7 +300,7 @@ func TestSessionEnds(t *testing.T) {
 	// Group membership is read at sign-in, so a session can't outlive maxAge
 	// even if its cookie claims a later expiry.
 	bob := e.session("sub-bob", time.Hour)
-	bob.Claims = map[string][]string{"groups": {"approvers"}}
+	bob.Claims = map[string]catalog.ClaimData{"groups": {Values: []string{"approvers"}, Complete: true}}
 	bob.CreatedAt = testNow.Add(-time.Hour).Unix()
 	if rr := e.post("/requests/pod-exec-a1/approve", bob, confirmed(bob)); rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/signin") {
 		t.Fatalf("approve with a session older than maxAge = %d %q", rr.Code, rr.Header().Get("Location"))
@@ -336,13 +339,14 @@ func TestNonApproverForbidden(t *testing.T) {
 
 	overage := e.session("sub-mallory", time.Minute)
 	overage.GroupsOverage = true
+	overage.Claims = map[string]catalog.ClaimData{"groups": {Unknown: catalog.ClaimUnknownOverage}}
 	if body := e.get("/", overage).Body.String(); !strings.Contains(body, "left your groups out") {
 		t.Error("the not-an-approver page doesn't explain a groups overage")
 	}
 
 	// Group membership makes an approver.
 	grouped := e.session("sub-frank", time.Minute)
-	grouped.Claims = map[string][]string{"groups": {"approvers"}}
+	grouped.Claims = map[string]catalog.ClaimData{"groups": {Values: []string{"approvers"}, Complete: true}}
 	if rr := e.get("/", grouped); rr.Code != http.StatusOK {
 		t.Fatalf("GET / as a group approver = %d", rr.Code)
 	}
@@ -541,7 +545,17 @@ func TestSignInCallback(t *testing.T) {
 		return e.do(req)
 	}
 
-	e.auth.claims = idClaims{Issuer: testIssuer, Subject: "sub-frank", Name: "Frank", Claims: map[string][]string{"sub": {"sub-frank"}, "groups": {"approvers", "unrelated"}, "unused": {"x"}}, AuthTime: testNow.Unix()}
+	e.auth.claims = idClaims{
+		Issuer:  testIssuer,
+		Subject: "sub-frank",
+		Name:    "Frank",
+		Claims: map[string]catalog.ClaimData{
+			"sub":    {Values: []string{"sub-frank"}, Complete: true},
+			"groups": {Values: []string{"approvers", "unrelated"}, Complete: true},
+			"unused": {Values: []string{"x"}, Complete: true},
+		},
+		AuthTime: testNow.Unix(),
+	}
 	c, state := login("?next=%2Factive")
 	rr := callback(c, "?code=good-code&state="+url.QueryEscape(state))
 	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/active" {
@@ -563,8 +577,9 @@ func TestSignInCallback(t *testing.T) {
 	}
 	var sess session
 	if !readCookie(req, e.srv.sessions, sessionCookie, &sess) || sess.Source != testSource || sess.Issuer != testIssuer ||
-		len(sess.Claims["groups"]) != 1 || sess.Claims["groups"][0] != "approvers" || len(sess.Claims["unused"]) != 0 {
-		t.Fatalf("session = %+v, want source %q issuer %q and only catalog-referenced claim values", sess, testSource, testIssuer)
+		len(sess.Claims["groups"].Values) != 1 || sess.Claims["groups"].Values[0] != "approvers" ||
+		len(sess.Claims["groups"].Checked) != 2 || len(sess.Claims["unused"].Values) != 0 {
+		t.Fatalf("session = %+v, want source %q issuer %q, only catalog-referenced present values, and checked values recorded", sess, testSource, testIssuer)
 	}
 
 	c, state = login("")
@@ -963,8 +978,8 @@ func TestMultiSourceAndMixUpDefense(t *testing.T) {
 	if err := cfg.setDefaultsAndValidate(); err != nil {
 		t.Fatal(err)
 	}
-	entraAuth := &fakeAuth{claims: idClaims{Issuer: "https://entra.example.com", Subject: "sub-1", Claims: map[string][]string{"sub": {"sub-1"}}, AuthTime: testNow.Unix()}}
-	googleAuth := &fakeAuth{claims: idClaims{Issuer: "https://accounts.google.com", Subject: "sub-2", Email: "bob@example.com", Claims: map[string][]string{"sub": {"sub-2"}, "email": {"bob@example.com"}}, AuthTime: testNow.Unix()}}
+	entraAuth := &fakeAuth{claims: idClaims{Issuer: "https://entra.example.com", Subject: "sub-1", Claims: map[string]catalog.ClaimData{"sub": {Values: []string{"sub-1"}, Complete: true}}, AuthTime: testNow.Unix()}}
+	googleAuth := &fakeAuth{claims: idClaims{Issuer: "https://accounts.google.com", Subject: "sub-2", Email: "bob@example.com", Claims: map[string]catalog.ClaimData{"sub": {Values: []string{"sub-2"}, Complete: true}, "email": {Values: []string{"bob@example.com"}, Complete: true}}, AuthTime: testNow.Unix()}}
 	srv, err := New(Options{
 		Config:         cfg,
 		Store:          Store{Cache: c, API: c, Writer: c},
@@ -1066,7 +1081,7 @@ func TestGrantScopedApproverInWeb(t *testing.T) {
 	// A user in pod-leads (grants: [pod-exec]) can sign in and approve pod-exec,
 	// but cannot approve or deny cluster-admin.
 	podLead := e.session("sub-lead", time.Minute)
-	podLead.Claims = map[string][]string{"groups": {"pod-leads"}}
+	podLead.Claims = map[string]catalog.ClaimData{"groups": {Values: []string{"pod-leads"}, Complete: true}}
 
 	if rr := e.get("/", podLead); rr.Code != http.StatusOK {
 		t.Fatalf("GET / as pod-lead = %d, want 200", rr.Code)
@@ -1093,7 +1108,7 @@ func TestGrantScopedApproverInWeb(t *testing.T) {
 
 	// A user in both pod-leads and approvers (all grants) records groups={matched:approvers} when approving cluster-admin.
 	dual := e.session("sub-dual", time.Minute)
-	dual.Claims = map[string][]string{"groups": {"pod-leads", "approvers"}}
+	dual.Claims = map[string]catalog.ClaimData{"groups": {Values: []string{"pod-leads", "approvers"}, Complete: true}}
 	if rr := e.post("/requests/cluster-admin-b2/approve", dual, confirmed(dual, "ack", "1")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("approve cluster-admin as dual-group approver = %d, want 303", rr.Code)
 	}
@@ -1118,7 +1133,15 @@ func TestNotValuesInWeb(t *testing.T) {
 	// Sign-in keeps notValues-referenced groups in the session cookie so a
 	// contractor in staff is rejected rather than falsely treated as absent.
 	signIn := func(sub string, groups []string) *http.Cookie {
-		e.auth.claims = idClaims{Issuer: testIssuer, Subject: sub, Claims: map[string][]string{"sub": {sub}, "groups": groups}, AuthTime: testNow.Unix()}
+		e.auth.claims = idClaims{
+			Issuer:  testIssuer,
+			Subject: sub,
+			Claims: map[string]catalog.ClaimData{
+				"sub":    {Values: []string{sub}, Complete: true},
+				"groups": {Values: groups, Complete: true},
+			},
+			AuthTime: testNow.Unix(),
+		}
 		rr := e.get("/login", nil)
 		u, _ := url.Parse(rr.Header().Get("Location"))
 		req := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(u.Query().Get("state")), nil)
@@ -1148,7 +1171,7 @@ func TestNotValuesInWeb(t *testing.T) {
 
 	// Staff member without contractors approves cluster-admin and records matched+absent.
 	staff := e.session("sub-staff", time.Minute)
-	staff.Claims = map[string][]string{"groups": {"staff"}}
+	staff.Claims = map[string]catalog.ClaimData{"groups": {Values: []string{"staff"}, Checked: []string{"staff", "contractors", "external"}}}
 	if rr := e.post("/requests/cluster-admin-b2/approve", staff, confirmed(staff, "ack", "1")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("staff approve = %d, want 303", rr.Code)
 	}
@@ -1160,7 +1183,7 @@ func TestNotValuesInWeb(t *testing.T) {
 
 	// Non-external user without staff matches the notValues-only entry for pod-exec.
 	internal := e.session("sub-internal", time.Minute)
-	internal.Claims = map[string][]string{"groups": {"eng"}}
+	internal.Claims = map[string]catalog.ClaimData{"groups": {Values: []string{"eng"}, Checked: []string{"staff", "contractors", "external"}}}
 	if rr := e.post("/requests/pod-exec-a1/approve", internal, confirmed(internal)); rr.Code != http.StatusSeeOther {
 		t.Fatalf("notValues-only approve = %d, want 303", rr.Code)
 	}
@@ -1168,5 +1191,327 @@ func TestNotValuesInWeb(t *testing.T) {
 	rec2 := ar2.Status.Approver.Claims["groups"]
 	if rec2.Matched != "" || len(rec2.Absent) != 1 || rec2.Absent[0] != "external" {
 		t.Fatalf("notValues-only approval claims = %+v, want absent:[external]", rec2)
+	}
+}
+
+func TestUnknownClaimsFailClosedOnNotValues(t *testing.T) {
+	signInWith := func(t *testing.T, e *testEnv, c idClaims) (*http.Cookie, *session) {
+		t.Helper()
+		e.auth.claims = c
+		rr := e.get("/login", nil)
+		u, _ := url.Parse(rr.Header().Get("Location"))
+		req := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(u.Query().Get("state")), nil)
+		for _, ck := range rr.Result().Cookies() {
+			req.AddCookie(ck)
+		}
+		cb := e.do(req)
+		if cb.Code != http.StatusSeeOther {
+			t.Fatalf("callback = %d: %s", cb.Code, cb.Body.String())
+		}
+		for _, ck := range cb.Result().Cookies() {
+			if ck.Name == sessionCookie {
+				var sess session
+				checkReq := httptest.NewRequest(http.MethodGet, "/", nil)
+				checkReq.AddCookie(ck)
+				if !readCookie(checkReq, e.srv.sessions, sessionCookie, &sess) {
+					t.Fatal("failed to read sealed session cookie")
+				}
+				return ck, &sess
+			}
+		}
+		t.Fatal("missing session cookie")
+		return nil, nil
+	}
+
+	t.Run("groups overage never attests notValues absent", func(t *testing.T) {
+		ac := testCatalog()
+		ac.Spec.Approvers = []v1alpha1.Approver{
+			{Name: "sso-no-contractors", Source: testSource, When: []v1alpha1.ClaimCondition{
+				{Claim: "sub", Values: []string{"sub-alice"}},
+				{Claim: "groups", NotValues: []string{"contractors"}},
+			}},
+		}
+		e := newTestEnv(t, ac, testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
+		_, sess := signInWith(t, e, idClaims{
+			Issuer:        testIssuer,
+			Subject:       "sub-alice",
+			GroupsOverage: true,
+			Claims: map[string]catalog.ClaimData{
+				"sub":    {Values: []string{"sub-alice"}, Complete: true},
+				"groups": {Unknown: catalog.ClaimUnknownOverage},
+			},
+			AuthTime: testNow.Unix(),
+		})
+		rr := e.get("/", sess)
+		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "left your groups out") {
+			t.Fatalf("GET / with groups overage = %d, body=%s", rr.Code, rr.Body.String())
+		}
+		rr = e.post("/requests/pod-exec-a1/approve", sess, confirmed(sess))
+		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "left your groups out") {
+			t.Fatalf("POST approve with groups overage = %d, body=%s", rr.Code, rr.Body.String())
+		}
+		if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+			t.Fatalf("groups overage approved request (phase=%s)", got)
+		}
+	})
+
+	t.Run("unverified email never attests notValues absent", func(t *testing.T) {
+		ac := testCatalog()
+		ac.Spec.Approvers = []v1alpha1.Approver{
+			{Name: "sso-staff-email", Source: testSource, When: []v1alpha1.ClaimCondition{
+				{Claim: "groups", Values: []string{"staff"}},
+				{Claim: "email", NotValues: []string{"blocked@example.com"}},
+			}},
+		}
+		e := newTestEnv(t, ac, testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
+		_, sess := signInWith(t, e, idClaims{
+			Issuer:  testIssuer,
+			Subject: "sub-alice",
+			Claims: map[string]catalog.ClaimData{
+				"sub":    {Values: []string{"sub-alice"}, Complete: true},
+				"groups": {Values: []string{"staff"}, Complete: true},
+				"email":  {Unknown: catalog.ClaimUnknownUnverified},
+			},
+			AuthTime: testNow.Unix(),
+		})
+		rr := e.post("/requests/pod-exec-a1/approve", sess, confirmed(sess))
+		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "email_verified") {
+			t.Fatalf("POST approve with unverified email = %d, body=%s", rr.Code, rr.Body.String())
+		}
+		if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+			t.Fatalf("unverified email approved request (phase=%s)", got)
+		}
+	})
+
+	t.Run("missing claim never attests notValues absent, explicit empty array does", func(t *testing.T) {
+		ac := testCatalog()
+		ac.Spec.Approvers = []v1alpha1.Approver{
+			{Name: "sso-dept", Source: testSource, When: []v1alpha1.ClaimCondition{
+				{Claim: "sub", Values: []string{"sub-alice"}},
+				{Claim: "dept", NotValues: []string{"temp"}},
+			}},
+		}
+		e := newTestEnv(t, ac, testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
+		_, missingSess := signInWith(t, e, idClaims{
+			Issuer:  testIssuer,
+			Subject: "sub-alice",
+			Claims: map[string]catalog.ClaimData{
+				"sub": {Values: []string{"sub-alice"}, Complete: true},
+			},
+			AuthTime: testNow.Unix(),
+		})
+		rr := e.post("/requests/pod-exec-a1/approve", missingSess, confirmed(missingSess))
+		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "dept") {
+			t.Fatalf("POST approve with missing dept claim = %d, body=%s", rr.Code, rr.Body.String())
+		}
+		if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+			t.Fatalf("missing claim approved request (phase=%s)", got)
+		}
+
+		// Explicit empty list is known complete and satisfies notValues.
+		_, emptySess := signInWith(t, e, idClaims{
+			Issuer:  testIssuer,
+			Subject: "sub-alice",
+			Claims: map[string]catalog.ClaimData{
+				"sub":  {Values: []string{"sub-alice"}, Complete: true},
+				"dept": {Values: nil, Complete: true},
+			},
+			AuthTime: testNow.Unix(),
+		})
+		if rr := e.post("/requests/pod-exec-a1/approve", emptySess, confirmed(emptySess)); rr.Code != http.StatusSeeOther {
+			t.Fatalf("POST approve with explicit empty dept array = %d, want 303: %s", rr.Code, rr.Body.String())
+		}
+		ar := e.request(t, "pod-exec-a1")
+		if ar.Status.Phase != v1alpha1.PhaseApproved || len(ar.Status.Approver.Claims["dept"].Absent) != 1 || ar.Status.Approver.Claims["dept"].Absent[0] != "temp" {
+			t.Fatalf("approval status = %+v, want dept absent=[temp]", ar.Status)
+		}
+	})
+}
+
+func TestSessionCheckedValuesAndStaleNotValues(t *testing.T) {
+	ac := testCatalog()
+	ac.Spec.Approvers = []v1alpha1.Approver{
+		{Name: "sso-staff", Source: testSource, When: []v1alpha1.ClaimCondition{
+			{Claim: "groups", Values: []string{"staff"}},
+		}},
+	}
+	e := newTestEnv(t, ac, testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"))
+
+	signIn := func(sub string, groups []string) *session {
+		e.auth.claims = idClaims{
+			Issuer:  testIssuer,
+			Subject: sub,
+			Claims: map[string]catalog.ClaimData{
+				"sub":    {Values: []string{sub}, Complete: true},
+				"groups": {Values: groups, Complete: true},
+			},
+			AuthTime: testNow.Unix(),
+		}
+		rr := e.get("/login", nil)
+		u, _ := url.Parse(rr.Header().Get("Location"))
+		req := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(u.Query().Get("state")), nil)
+		for _, ck := range rr.Result().Cookies() {
+			req.AddCookie(ck)
+		}
+		cb := e.do(req)
+		if cb.Code != http.StatusSeeOther {
+			t.Fatalf("callback = %d", cb.Code)
+		}
+		for _, ck := range cb.Result().Cookies() {
+			if ck.Name == sessionCookie {
+				var sess session
+				checkReq := httptest.NewRequest(http.MethodGet, "/", nil)
+				checkReq.AddCookie(ck)
+				if !readCookie(checkReq, e.srv.sessions, sessionCookie, &sess) {
+					t.Fatal("read session cookie failed")
+				}
+				return &sess
+			}
+		}
+		t.Fatal("missing session cookie")
+		return nil
+	}
+
+	// Alice signs in while holding both staff and contractors; the catalog only
+	// tracks "staff", so "contractors" is not in Checked.
+	aliceOld := signIn("sub-alice", []string{"staff", "contractors"})
+
+	// Admin adds notValues: ["contractors"] to exclude contractors.
+	var cur v1alpha1.AccessCatalog
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: "default"}, &cur); err != nil {
+		t.Fatal(err)
+	}
+	cur.Spec.Approvers[0].When[0].NotValues = []string{"contractors"}
+	if err := e.c.Update(context.Background(), &cur); err != nil {
+		t.Fatal(err)
+	}
+
+	// Alice's existing session cannot attest contractors as absent; it fails
+	// closed and prompts a fresh sign-in.
+	rr := e.post("/requests/pod-exec-a1/approve", aliceOld, confirmed(aliceOld))
+	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "Sign in again") {
+		t.Fatalf("stale session approve = %d, want 403 prompting sign-in again: %s", rr.Code, rr.Body.String())
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("stale session approved request (phase=%s)", got)
+	}
+
+	// After a fresh sign-in, contractors IS checked and present, so Alice is
+	// definitively rejected without a re-sign-in prompt.
+	aliceFresh := signIn("sub-alice", []string{"staff", "contractors"})
+	rr = e.post("/requests/pod-exec-a1/approve", aliceFresh, confirmed(aliceFresh))
+	if rr.Code != http.StatusForbidden || strings.Contains(rr.Body.String(), "/login?source=") {
+		t.Fatalf("fresh contractor session approve = %d, want 403 without reauth link: %s", rr.Code, rr.Body.String())
+	}
+
+	// Bob (not a contractor) signs in after notValues is added and can approve.
+	bob := signIn("sub-bob", []string{"staff"})
+	if rr := e.post("/requests/pod-exec-a1/approve", bob, confirmed(bob)); rr.Code != http.StatusSeeOther {
+		t.Fatalf("bob approve = %d, want 303: %s", rr.Code, rr.Body.String())
+	}
+	ar := e.request(t, "pod-exec-a1")
+	if ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.Approver.Claims["groups"].Matched != "staff" ||
+		len(ar.Status.Approver.Claims["groups"].Absent) != 1 || ar.Status.Approver.Claims["groups"].Absent[0] != "contractors" {
+		t.Fatalf("bob approval = %+v, want matched=staff absent=[contractors]", ar.Status)
+	}
+
+	// Adding a brand-new claim condition requires Bob to sign in again too.
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: "default"}, &cur); err != nil {
+		t.Fatal(err)
+	}
+	cur.Spec.Approvers[0].When = append(cur.Spec.Approvers[0].When, v1alpha1.ClaimCondition{Claim: "dept", NotValues: []string{"temp"}})
+	if err := e.c.Update(context.Background(), &cur); err != nil {
+		t.Fatal(err)
+	}
+	if rr := e.get("/", bob); rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "Sign in again") {
+		t.Fatalf("GET / after new claim added = %d, want 403 prompting sign-in again: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestUncachedCatalogInActionAndCallback(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	staleCat := testCatalog()
+	freshCat := testCatalog()
+	// Flip requireRecentAuth on pod-exec and add notValues on sso-approvers ONLY in API (fresh), not Cache (stale).
+	freshCat.Spec.Grants[0].RequireRecentAuth = true
+	freshCat.Spec.Approvers[1].When[0].NotValues = []string{"contractors"}
+
+	reqObj := testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug")
+	cacheClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(staleCat, reqObj.DeepCopy()).WithStatusSubresource(&v1alpha1.AccessRequest{}).Build()
+	apiClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(freshCat, reqObj.DeepCopy()).WithStatusSubresource(&v1alpha1.AccessRequest{}).Build()
+
+	cfg := &Config{
+		BaseURL: testBaseURL,
+		Sources: []SourceConfig{{
+			Name: testSource,
+			OIDC: &OIDCConfig{Issuer: testIssuer, ClientID: "jita"},
+		}},
+		Session: SessionConfig{KeyFile: "unused"},
+	}
+	if err := cfg.setDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	auth := &fakeAuth{}
+	srv, err := New(Options{
+		Config:         cfg,
+		Store:          Store{Cache: cacheClient, API: apiClient, Writer: apiClient},
+		Authenticators: map[string]Authenticator{testSource: auth},
+		Notifier:       notify.NewDispatcher(slog.New(slog.DiscardHandler), nil),
+		SessionKeys:    []byte("0123456789abcdef0123456789abcdef-test-key"),
+		Now:            func() time.Time { return testNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &testEnv{srv: srv, h: srv.Handler(), c: apiClient, auth: auth}
+
+	// handleAction reads the uncached API catalog and enforces requireRecentAuth
+	// even though Cache still has requireRecentAuth: false.
+	erinOldAuth := e.session("sub-erin", 30*time.Minute)
+	rr := e.post("/requests/pod-exec-a1/approve", erinOldAuth, confirmed(erinOldAuth, "ack", "1"))
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Sign in again to approve") {
+		t.Fatalf("handleAction with stale cache and fresh requireRecentAuth = %d, want 200 step-up page: %s", rr.Code, rr.Body.String())
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("stale cache bypassed requireRecentAuth (phase=%s)", got)
+	}
+
+	// handleCallback reads the uncached API catalog so newly added notValues are
+	// captured in the session snapshot even while Cache is stale.
+	auth.claims = idClaims{
+		Issuer:  testIssuer,
+		Subject: "sub-contractor",
+		Claims: map[string]catalog.ClaimData{
+			"sub":    {Values: []string{"sub-contractor"}, Complete: true},
+			"groups": {Values: []string{"approvers", "contractors"}, Complete: true},
+		},
+		AuthTime: testNow.Unix(),
+	}
+	loginRR := e.get("/login", nil)
+	u, _ := url.Parse(loginRR.Header().Get("Location"))
+	cbReq := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(u.Query().Get("state")), nil)
+	for _, ck := range loginRR.Result().Cookies() {
+		cbReq.AddCookie(ck)
+	}
+	cbRR := e.do(cbReq)
+	if cbRR.Code != http.StatusSeeOther {
+		t.Fatalf("callback = %d", cbRR.Code)
+	}
+	var sess session
+	for _, ck := range cbRR.Result().Cookies() {
+		if ck.Name == sessionCookie {
+			checkReq := httptest.NewRequest(http.MethodGet, "/", nil)
+			checkReq.AddCookie(ck)
+			if !readCookie(checkReq, srv.sessions, sessionCookie, &sess) {
+				t.Fatal("failed to read session cookie")
+			}
+		}
+	}
+	if !strings.Contains(strings.Join(sess.Claims["groups"].Values, ","), "contractors") ||
+		!strings.Contains(strings.Join(sess.Claims["groups"].Checked, ","), "contractors") {
+		t.Fatalf("handleCallback used stale cache: session groups = %+v, want contractors in Values and Checked", sess.Claims["groups"])
 	}
 }

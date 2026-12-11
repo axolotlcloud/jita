@@ -503,3 +503,44 @@ func TestInvalidApproverGrantsEmitsWarningEventAndMatchesNothing(t *testing.T) {
 	}
 	e.wait(t, pendingKey, v1alpha1.PhaseDenied, ReasonApproverNotListed)
 }
+
+func TestApproverAddedToSubjectsRevokesGrant(t *testing.T) {
+	e := startCatalogEnv(t)
+
+	botSA := v1alpha1.ServiceAccountReference{Namespace: "ops", Name: "approver-bot"}
+	botUser := "system:serviceaccount:ops:approver-bot"
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		ac.Spec.Approvers = append(ac.Spec.Approvers, v1alpha1.Approver{
+			Name:   "k8s-bot",
+			Source: "kubernetes",
+			When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{botUser}}},
+		})
+	})
+
+	key := e.request(t, "pod-exec", "app", 30*time.Minute)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var ar v1alpha1.AccessRequest
+		if err := e.c.Get(e.ctx, key, &ar); err != nil {
+			return err
+		}
+		ar.Status.Phase = v1alpha1.PhaseApproved
+		ar.Status.ApprovedBy = "kubernetes:" + botUser
+		ar.Status.Approver = &v1alpha1.ApproverDetails{
+			Entry:  "k8s-bot",
+			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: botUser}},
+		}
+		return e.c.Status().Update(e.ctx, &ar)
+	})
+	if err != nil {
+		t.Fatalf("approve as bot SA: %v", err)
+	}
+	granted := e.wait(t, key, v1alpha1.PhaseGranted, "")
+
+	// Adding the approving ServiceAccount to spec.subjects while leaving it in
+	// spec.approvers revokes its active grant.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		ac.Spec.Subjects = append(ac.Spec.Subjects, botSA)
+	})
+	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, "SubjectApprovalForbidden")
+	e.waitBindingGone(t, granted)
+}

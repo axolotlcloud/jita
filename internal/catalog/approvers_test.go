@@ -85,21 +85,30 @@ func TestParseApprovedBy(t *testing.T) {
 	}
 }
 
+func completeClaims(raw map[string][]string) map[string]ClaimData {
+	out := make(map[string]ClaimData, len(raw))
+	for k, v := range raw {
+		out[k] = ClaimData{Values: v, Complete: true}
+	}
+	return out
+}
+
 func TestMatchSourceApprover(t *testing.T) {
 	ac := approverCatalog()
 	cases := []struct {
 		name       string
 		source     string
-		claims     map[string][]string
+		claims     map[string]ClaimData
 		grant      string
 		ok         bool
 		wantEntry  string
 		wantClaims map[string]v1alpha1.ClaimRecord
+		wantBlock  *ClaimBlock
 	}{
 		{
 			name:       "single sub condition",
 			source:     "sso",
-			claims:     map[string][]string{"sub": {"sub-bob"}},
+			claims:     completeClaims(map[string][]string{"sub": {"sub-bob"}}),
 			grant:      "pod-exec",
 			ok:         true,
 			wantEntry:  "sso-bob",
@@ -108,19 +117,19 @@ func TestMatchSourceApprover(t *testing.T) {
 		{
 			name:   "entry referencing unknown grant matches nothing",
 			source: "sso",
-			claims: map[string][]string{"sub": {"sub-bad-grant"}, "groups": {"external"}},
+			claims: completeClaims(map[string][]string{"sub": {"sub-bad-grant"}, "groups": {"external"}}),
 			grant:  "pod-exec",
 		},
 		{
 			name:   "subject from another source",
 			source: "sso",
-			claims: map[string][]string{"sub": {"sub-dave"}, "groups": {"external"}},
+			claims: completeClaims(map[string][]string{"sub": {"sub-dave"}, "groups": {"external"}}),
 			grant:  "pod-exec",
 		},
 		{
 			name:       "exact email match",
 			source:     "sso",
-			claims:     map[string][]string{"sub": {"x"}, "email": {"carol@example.com"}},
+			claims:     completeClaims(map[string][]string{"sub": {"x"}, "email": {"carol@example.com"}}),
 			grant:      "pod-exec",
 			ok:         true,
 			wantEntry:  "sso-carol",
@@ -129,13 +138,13 @@ func TestMatchSourceApprover(t *testing.T) {
 		{
 			name:   "email matching is exact (case-sensitive)",
 			source: "sso",
-			claims: map[string][]string{"sub": {"x"}, "email": {"Carol@Example.com"}, "groups": {"external"}},
+			claims: completeClaims(map[string][]string{"sub": {"x"}, "email": {"Carol@Example.com"}, "groups": {"external"}}),
 			grant:  "pod-exec",
 		},
 		{
 			name:       "multi-condition AND with any-of values",
 			source:     "sso",
-			claims:     map[string][]string{"sub": {"x"}, "groups": {"dev", "sec-team"}, "amr": {"pwd", "hwk"}},
+			claims:     completeClaims(map[string][]string{"sub": {"x"}, "groups": {"dev", "sec-team"}, "amr": {"pwd", "hwk"}}),
 			grant:      "cluster-admin",
 			ok:         true,
 			wantEntry:  "sso-sec",
@@ -144,19 +153,19 @@ func TestMatchSourceApprover(t *testing.T) {
 		{
 			name:   "multi-condition AND fails when one condition is missing",
 			source: "sso",
-			claims: map[string][]string{"sub": {"x"}, "groups": {"sec-team"}, "amr": {"pwd"}},
+			claims: completeClaims(map[string][]string{"sub": {"x"}, "groups": {"sec-team"}, "amr": {"pwd"}}),
 			grant:  "cluster-admin",
 		},
 		{
 			name:   "kubernetes source rejected by MatchSourceApprover",
 			source: KubernetesSource,
-			claims: map[string][]string{"username": {"alice"}},
+			claims: completeClaims(map[string][]string{"username": {"alice"}}),
 			grant:  "pod-exec",
 		},
 		{
 			name:       "grant-scoped group matches listed grant",
 			source:     "sso",
-			claims:     map[string][]string{"groups": {"app-leads"}},
+			claims:     completeClaims(map[string][]string{"groups": {"app-leads"}}),
 			grant:      "pod-exec",
 			ok:         true,
 			wantEntry:  "sso-app-leads",
@@ -165,13 +174,13 @@ func TestMatchSourceApprover(t *testing.T) {
 		{
 			name:   "grant-scoped group rejects unlisted grant",
 			source: "sso",
-			claims: map[string][]string{"groups": {"app-leads"}},
+			claims: completeClaims(map[string][]string{"groups": {"app-leads"}}),
 			grant:  "cluster-admin",
 		},
 		{
 			name:       "grant-scoped group matches empty grant for sign-in",
 			source:     "sso",
-			claims:     map[string][]string{"groups": {"app-leads"}},
+			claims:     completeClaims(map[string][]string{"groups": {"app-leads"}}),
 			grant:      "",
 			ok:         true,
 			wantEntry:  "sso-app-leads",
@@ -180,7 +189,7 @@ func TestMatchSourceApprover(t *testing.T) {
 		{
 			name:       "multi-group user picks matching entry for cluster-admin",
 			source:     "sso",
-			claims:     map[string][]string{"groups": {"app-leads", "approvers"}},
+			claims:     completeClaims(map[string][]string{"groups": {"app-leads", "approvers"}}),
 			grant:      "cluster-admin",
 			ok:         true,
 			wantEntry:  "sso-approvers",
@@ -189,7 +198,7 @@ func TestMatchSourceApprover(t *testing.T) {
 		{
 			name:       "values and notValues both satisfied",
 			source:     "sso",
-			claims:     map[string][]string{"groups": {"staff", "eng"}},
+			claims:     completeClaims(map[string][]string{"groups": {"staff", "eng"}}),
 			grant:      "cluster-admin",
 			ok:         true,
 			wantEntry:  "sso-staff",
@@ -198,13 +207,13 @@ func TestMatchSourceApprover(t *testing.T) {
 		{
 			name:   "values and notValues rejected when disallowed value present",
 			source: "sso",
-			claims: map[string][]string{"groups": {"staff", "suspended"}},
+			claims: completeClaims(map[string][]string{"groups": {"staff", "suspended"}}),
 			grant:  "cluster-admin",
 		},
 		{
-			name:       "notValues only matches when claim is absent or lacks value",
+			name:       "notValues only matches when claim is known complete and lacks value",
 			source:     "sso",
-			claims:     map[string][]string{"groups": {"eng"}},
+			claims:     completeClaims(map[string][]string{"groups": {"eng"}}),
 			grant:      "pod-exec",
 			ok:         true,
 			wantEntry:  "sso-internal",
@@ -213,20 +222,104 @@ func TestMatchSourceApprover(t *testing.T) {
 		{
 			name:   "notValues only rejects when disallowed value is present",
 			source: "sso",
-			claims: map[string][]string{"groups": {"eng", "external"}},
+			claims: completeClaims(map[string][]string{"groups": {"eng", "external"}}),
 			grant:  "pod-exec",
+		},
+		{
+			name:      "notValues fails closed when claim is missing",
+			source:    "sso",
+			claims:    map[string]ClaimData{"sub": {Values: []string{"sub-nobody"}, Complete: true}},
+			grant:     "pod-exec",
+			wantBlock: &ClaimBlock{Claim: "groups", Reason: ClaimUnknownMissing},
+		},
+		{
+			name:   "notValues fails closed on groups overage",
+			source: "sso",
+			claims: map[string]ClaimData{
+				"sub":    {Values: []string{"sub-nobody"}, Complete: true},
+				"groups": {Unknown: ClaimUnknownOverage},
+			},
+			grant:     "pod-exec",
+			wantBlock: &ClaimBlock{Claim: "groups", Reason: ClaimUnknownOverage},
+		},
+		{
+			name:   "checked snapshot satisfies notValues when checked",
+			source: "sso",
+			claims: map[string]ClaimData{
+				"groups": {Values: []string{"staff"}, Checked: []string{"staff", "suspended"}},
+			},
+			grant:      "cluster-admin",
+			ok:         true,
+			wantEntry:  "sso-staff",
+			wantClaims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: "staff", Absent: []string{"suspended"}}},
+		},
+		{
+			name:   "checked snapshot fails closed with stale reason when notValue unchecked",
+			source: "sso",
+			claims: map[string]ClaimData{
+				"sub":    {Values: []string{"sub-nobody"}, Complete: true},
+				"groups": {Values: []string{"staff"}, Checked: []string{"staff"}},
+			},
+			grant:     "cluster-admin",
+			wantBlock: &ClaimBlock{Claim: "groups", Reason: ClaimUnknownStale},
+		},
+		{
+			name:   "definitive disallowed value beats stale check",
+			source: "sso",
+			claims: map[string]ClaimData{
+				"sub":    {Values: []string{"sub-nobody"}, Complete: true},
+				"groups": {Values: []string{"staff", "suspended"}, Checked: []string{"staff", "suspended"}},
+			},
+			grant: "cluster-admin",
+		},
+		{
+			name:   "another matching entry succeeds despite overage on groups",
+			source: "sso",
+			claims: map[string]ClaimData{
+				"sub":    {Values: []string{"sub-bob"}, Complete: true},
+				"groups": {Unknown: ClaimUnknownOverage},
+			},
+			grant:      "pod-exec",
+			ok:         true,
+			wantEntry:  "sso-bob",
+			wantClaims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob")},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			m, ok := MatchSourceApprover(ac, tc.source, tc.claims, tc.grant)
+			m, block, ok := MatchSourceApprover(ac, tc.source, tc.claims, tc.grant)
 			if ok != tc.ok {
-				t.Fatalf("ok = %v, want %v", ok, tc.ok)
+				t.Fatalf("ok = %v (block=%+v), want %v", ok, block, tc.ok)
 			}
 			if ok && (m.Approver.Name != tc.wantEntry || !claimsEqual(m.Claims, tc.wantClaims)) {
 				t.Fatalf("got entry=%q claims=%+v, want entry=%q claims=%+v", m.Approver.Name, m.Claims, tc.wantEntry, tc.wantClaims)
 			}
+			if tc.wantBlock != nil {
+				if block == nil || *block != *tc.wantBlock {
+					t.Fatalf("block = %+v, want %+v", block, tc.wantBlock)
+				}
+			}
 		})
+	}
+
+	// Unverified email blocks email notValues rather than treating email as absent.
+	emailCat := approverCatalog()
+	emailCat.Spec.Approvers = []v1alpha1.Approver{
+		{
+			Name:   "sso-email-not-blocked",
+			Source: "sso",
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "groups", Values: []string{"staff"}},
+				{Claim: "email", NotValues: []string{"blocked@example.com"}},
+			},
+		},
+	}
+	_, block, ok := MatchSourceApprover(emailCat, "sso", map[string]ClaimData{
+		"groups": {Values: []string{"staff"}, Complete: true},
+		"email":  {Unknown: ClaimUnknownUnverified},
+	}, "pod-exec")
+	if ok || block == nil || block.Claim != "email" || block.Reason != ClaimUnknownUnverified {
+		t.Fatalf("unverified email notValues: ok=%v block=%+v, want blocked on email unverified_email", ok, block)
 	}
 }
 
@@ -267,6 +360,12 @@ func TestIsApprover(t *testing.T) {
 		{name: "sso values and notValues satisfied", grant: "cluster-admin", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Entry: "sso-staff", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: "staff", Absent: []string{"suspended"}}}}, want: true},
 		{name: "sso notValues only satisfied", grant: "pod-exec", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Entry: "sso-internal", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Absent: []string{"external"}}}}, want: true},
 		{name: "sso group from another source rejected", grant: "pod-exec", approvedBy: "other-idp:x", details: &v1alpha1.ApproverDetails{Entry: "sso-approvers", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("approvers")}}},
+		{name: "kubernetes non-kubernetes claim key rejected", grant: "pod-exec", approvedBy: "kubernetes:alice", details: &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice"), "email": matched("alice@example.com")}}},
+		{name: "kubernetes empty extra key suffix rejected", grant: "pod-exec", approvedBy: "kubernetes:alice", details: &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice"), "extra.": matched("x")}}},
+		{name: "kubernetes empty claim record rejected", grant: "pod-exec", approvedBy: "kubernetes:alice", details: &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice"), "groups": {}}}},
+		{name: "external empty claim record rejected", grant: "pod-exec", approvedBy: "sso:sub-bob", details: &v1alpha1.ApproverDetails{Entry: "sso-bob", Claims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob"), "groups": {}}}},
+		{name: "empty string in absent rejected", grant: "pod-exec", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Entry: "sso-internal", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Absent: []string{"external", ""}}}}},
+		{name: "empty claim key rejected", grant: "pod-exec", approvedBy: "sso:sub-bob", details: &v1alpha1.ApproverDetails{Entry: "sso-bob", Claims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob"), "": matched("x")}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

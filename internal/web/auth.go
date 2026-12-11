@@ -25,10 +25,10 @@ type idClaims struct {
 	Subject string
 	Name    string
 	Email   string
-	// Claims holds top-level string and []string ID token claims eligible for
-	// catalog matching. The configured email claim is lowercased and included
-	// only when verified (or requireVerifiedEmail is false).
-	Claims map[string][]string
+	// Claims holds top-level ID token claims eligible for catalog matching,
+	// tracking whether each claim is known complete or unknown (such as groups
+	// overage or an unverified email).
+	Claims map[string]catalog.ClaimData
 	// GroupsOverage is set when the provider left groups out of the token
 	// because the user has too many (Microsoft Entra ID does this).
 	GroupsOverage bool
@@ -40,6 +40,9 @@ type idClaims struct {
 type Authenticator interface {
 	// Ready reports whether the provider's discovery document is loaded.
 	Ready() bool
+	// IssuerParamSupported reports whether discovery advertises RFC 9207
+	// authorization_response_iss_parameter_supported.
+	IssuerParamSupported() bool
 	// AuthCodeURL returns the provider URL to send the browser to. With
 	// stepUp, it asks the provider to authenticate the user again.
 	AuthCodeURL(state, nonce, verifier string, stepUp bool) (string, error)
@@ -53,9 +56,10 @@ type oidcAuthenticator struct {
 	redirectURL  string
 	httpClient   *http.Client
 
-	mu       sync.RWMutex
-	oauth    *oauth2.Config
-	verifier *oidc.IDTokenVerifier
+	mu           sync.RWMutex
+	oauth        *oauth2.Config
+	verifier     *oidc.IDTokenVerifier
+	issSupported bool
 }
 
 // NewOIDCAuthenticator returns an Authenticator for one configured OIDC source.
@@ -119,9 +123,10 @@ func (a *oidcAuthenticator) discoverOnce(ctx context.Context) error {
 		return fmt.Errorf("discover OIDC provider: %w", err)
 	}
 	var meta struct {
-		AuthURL string   `json:"authorization_endpoint"`
-		JWKSURL string   `json:"jwks_uri"`
-		Algs    []string `json:"id_token_signing_alg_values_supported"`
+		AuthURL      string   `json:"authorization_endpoint"`
+		JWKSURL      string   `json:"jwks_uri"`
+		Algs         []string `json:"id_token_signing_alg_values_supported"`
+		IssSupported bool     `json:"authorization_response_iss_parameter_supported"`
 	}
 	if err := p.Claims(&meta); err != nil {
 		return fmt.Errorf("read OIDC discovery document: %w", err)
@@ -142,6 +147,7 @@ func (a *oidcAuthenticator) discoverOnce(ctx context.Context) error {
 		Scopes:       a.cfg.Scopes,
 	}
 	a.verifier = verifier
+	a.issSupported = meta.IssSupported
 	return nil
 }
 
@@ -149,6 +155,12 @@ func (a *oidcAuthenticator) Ready() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.oauth != nil
+}
+
+func (a *oidcAuthenticator) IssuerParamSupported() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.issSupported
 }
 
 func (a *oidcAuthenticator) AuthCodeURL(state, nonce, verifier string, stepUp bool) (string, error) {
@@ -199,37 +211,68 @@ func (a *oidcAuthenticator) Exchange(ctx context.Context, code, verifier string)
 		Subject:  idt.Subject,
 		Nonce:    idt.Nonce,
 		AuthTime: numberClaim(claims["auth_time"]),
-		Claims:   map[string][]string{},
+		Claims:   map[string]catalog.ClaimData{},
 	}
 	out.Email = stringClaim(claims[a.cfg.Claims.Email])
-	// email_verified only vouches for the standard email claim.
-	emailVerified := (a.cfg.Claims.Email == "email" && boolClaim(claims["email_verified"])) || !*a.cfg.RequireVerifiedEmail
+	requireVerified := *a.cfg.RequireVerifiedEmail
+	// email_verified only vouches for the standard email claim; apply the
+	// verification gate and ASCII lowercasing to it regardless of claims.email.
+	stdEmailVerified := boolClaim(claims["email_verified"]) || !requireVerified
+	customEmailVerified := !requireVerified
 	out.Name = stringClaim(claims[a.cfg.Claims.Name])
 	if out.Name == "" {
 		out.Name = stringClaim(claims["preferred_username"])
 	}
 	for k, v := range claims {
-		vals := stringsClaim(v)
-		if len(vals) == 0 {
-			continue
-		}
-		if k == a.cfg.Claims.Email {
-			if !emailVerified {
+		if k == "email" {
+			if !stdEmailVerified {
+				out.Claims[k] = catalog.ClaimData{Unknown: catalog.ClaimUnknownUnverified}
 				continue
 			}
+			vals, complete := parseStringClaim(v)
 			for i := range vals {
 				vals[i] = catalog.LowerASCII(vals[i])
 			}
+			if complete {
+				out.Claims[k] = catalog.ClaimData{Values: vals, Complete: true}
+			} else {
+				out.Claims[k] = catalog.ClaimData{Values: vals, Unknown: catalog.ClaimUnknownMissing}
+			}
+			continue
 		}
-		out.Claims[k] = vals
+		if k == a.cfg.Claims.Email {
+			if !customEmailVerified {
+				out.Claims[k] = catalog.ClaimData{Unknown: catalog.ClaimUnknownUnverified}
+				continue
+			}
+			vals, complete := parseStringClaim(v)
+			for i := range vals {
+				vals[i] = catalog.LowerASCII(vals[i])
+			}
+			if complete {
+				out.Claims[k] = catalog.ClaimData{Values: vals, Complete: true}
+			} else {
+				out.Claims[k] = catalog.ClaimData{Values: vals, Unknown: catalog.ClaimUnknownMissing}
+			}
+			continue
+		}
+		vals, complete := parseStringClaim(v)
+		if complete {
+			out.Claims[k] = catalog.ClaimData{Values: vals, Complete: true}
+		} else if len(vals) > 0 {
+			out.Claims[k] = catalog.ClaimData{Values: vals, Unknown: catalog.ClaimUnknownMissing}
+		}
 	}
 	if idt.Subject != "" {
-		out.Claims["sub"] = []string{idt.Subject}
+		out.Claims["sub"] = catalog.ClaimData{Values: []string{idt.Subject}, Complete: true}
 	}
 	if names, ok := claims["_claim_names"].(map[string]any); ok {
 		_, out.GroupsOverage = names[a.cfg.Claims.Groups]
 	}
 	out.GroupsOverage = out.GroupsOverage || boolClaim(claims["hasgroups"])
+	if out.GroupsOverage {
+		out.Claims[a.cfg.Claims.Groups] = catalog.ClaimData{Unknown: catalog.ClaimUnknownOverage}
+	}
 	return out, nil
 }
 
@@ -282,23 +325,32 @@ func numberClaim(v any) int64 {
 	return 0
 }
 
-func stringsClaim(v any) []string {
+// parseStringClaim extracts string values from a JSON claim value. complete is
+// true when v is a non-empty string or a JSON array containing only strings
+// (including an empty array).
+func parseStringClaim(v any) (vals []string, complete bool) {
 	switch g := v.(type) {
 	case string:
 		if g == "" {
-			return nil
+			return nil, false
 		}
-		return []string{g}
+		return []string{g}, true
 	case []any:
 		out := make([]string, 0, len(g))
+		allStrings := true
 		for _, x := range g {
-			if s, ok := x.(string); ok && s != "" {
+			s, ok := x.(string)
+			if !ok {
+				allStrings = false
+				continue
+			}
+			if s != "" {
 				out = append(out, s)
 			}
 		}
-		return out
+		return out, allStrings
 	}
-	return nil
+	return nil, false
 }
 
 // safeNext returns next if it's a path on this site, or /.
@@ -389,9 +441,15 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		fail("bad_state", "Sign-in expired", "The sign-in took too long or started in another tab. Start again.")
 		return
 	}
-	// Check the RFC 9207 iss parameter when the provider sends it.
-	if iss := q.Get("iss"); iss != "" && iss != srcCfg.OIDC.Issuer {
-		fail("bad_issuer", "Sign-in failed", "The authorization response came from an unexpected issuer.")
+	// Check the RFC 9207 iss parameter: reject duplicates or mismatches, and
+	// require it when the provider advertises support in discovery.
+	if issVals, hasIss := q["iss"]; hasIss {
+		if len(issVals) != 1 || issVals[0] != srcCfg.OIDC.Issuer {
+			fail("bad_issuer", "Sign-in failed", "The authorization response came from an unexpected issuer.")
+			return
+		}
+	} else if auth.IssuerParamSupported() {
+		fail("bad_issuer", "Sign-in failed", "The authorization response is missing the expected issuer parameter.")
 		return
 	}
 	if e := q.Get("error"); e != "" {
@@ -429,7 +487,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		Subject:       claims.Subject,
 		Name:          notify.Clean(claims.Name, 128),
 		Email:         notify.Clean(claims.Email, 320),
-		Claims:        map[string][]string{"sub": {claims.Subject}},
+		Claims:        map[string]catalog.ClaimData{"sub": {Values: []string{claims.Subject}, Complete: true}},
 		AuthTime:      claims.AuthTime,
 		GroupsOverage: claims.GroupsOverage,
 		ID:            randomToken(),
@@ -437,11 +495,9 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:     now.Add(s.cfg.Session.MaxAge.Duration).Unix(),
 		CSRF:          randomToken(),
 	}
-	// Keep only the claim values the catalog references (in values or
-	// notValues) for this source, so the cookie stays small. Fail closed if the
-	// catalog can't be read so notValues conditions are never evaluated against
-	// an incomplete claim snapshot.
-	ac, err := s.catalog(r.Context())
+	// Read the catalog uncached so claim snapshotting reflects current values
+	// and notValues. Fail closed if the catalog can't be read.
+	ac, err := s.catalogAPI(r.Context())
 	if err != nil {
 		s.log.Warn("read AccessCatalog on sign-in", "source", pathSource, "error", err.Error())
 		s.metrics.signIns.WithLabelValues("catalog_unavailable").Inc()
@@ -452,11 +508,32 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		if claimName == "sub" {
 			continue
 		}
-		for _, v := range claims.Claims[claimName] {
-			if slices.Contains(tracked, v) && !slices.Contains(sess.Claims[claimName], v) {
-				sess.Claims[claimName] = append(sess.Claims[claimName], v)
+		cd, exists := claims.Claims[claimName]
+		if !exists {
+			sess.Claims[claimName] = catalog.ClaimData{Unknown: catalog.ClaimUnknownMissing}
+			continue
+		}
+		var present []string
+		for _, v := range cd.Values {
+			if slices.Contains(tracked, v) && !slices.Contains(present, v) {
+				present = append(present, v)
 			}
 		}
+		if !cd.Complete {
+			reason := cd.Unknown
+			if reason == "" {
+				reason = catalog.ClaimUnknownMissing
+			}
+			sess.Claims[claimName] = catalog.ClaimData{Values: present, Unknown: reason}
+			continue
+		}
+		sess.Claims[claimName] = catalog.ClaimData{Values: present, Checked: tracked}
+	}
+	if !s.fitSessionCookie(sess, ac) {
+		s.log.Warn("session cookie exceeds size limit", "source", pathSource)
+		s.metrics.signIns.WithLabelValues("session_too_large").Inc()
+		s.renderError(w, r, http.StatusServiceUnavailable, "Sign-in is unavailable", "Your sign-in claims are too large for a session cookie. Ask an administrator to reduce the number of catalog claim values for this source.")
+		return
 	}
 	s.saveSession(w, sess)
 	s.metrics.signIns.WithLabelValues("success").Inc()

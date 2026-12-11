@@ -77,6 +77,44 @@ func UnknownApproverGrants(ac *v1alpha1.AccessCatalog, a v1alpha1.Approver) []st
 	return unknown
 }
 
+// ClaimUnknownReason explains why an approval source couldn't verify a claim.
+type ClaimUnknownReason string
+
+const (
+	// ClaimUnknownMissing means the claim wasn't present in the token or had an
+	// unsupported value type.
+	ClaimUnknownMissing ClaimUnknownReason = "missing"
+	// ClaimUnknownOverage means the provider omitted groups because the user
+	// belongs to too many (such as Microsoft Entra ID overage).
+	ClaimUnknownOverage ClaimUnknownReason = "groups_overage"
+	// ClaimUnknownUnverified means the email claim was ignored because
+	// email_verified wasn't true.
+	ClaimUnknownUnverified ClaimUnknownReason = "unverified_email"
+	// ClaimUnknownStale means the claim or value wasn't checked at sign-in
+	// because the catalog changed since then, so a fresh sign-in is required.
+	ClaimUnknownStale ClaimUnknownReason = "stale_session"
+)
+
+// ClaimData describes what an approval source knows about a single claim.
+// When Complete is true, Values is the claim's full set and any other value is
+// known absent. When Complete is false and Checked is non-empty, only values in
+// Checked (and not in Values) are known absent; unchecked values require a
+// fresh sign-in. Otherwise the claim is unknown (Unknown explains why) and no
+// value may be attested as absent.
+type ClaimData struct {
+	Values   []string           `json:"v,omitempty"`
+	Complete bool               `json:"c,omitempty"`
+	Checked  []string           `json:"k,omitempty"`
+	Unknown  ClaimUnknownReason `json:"u,omitempty"`
+}
+
+// ClaimBlock explains why an approver entry couldn't be verified against the
+// caller's claims.
+type ClaimBlock struct {
+	Claim  string
+	Reason ClaimUnknownReason
+}
+
 // ApproverMatch is the approver entry an identity matched and the minimal
 // matched and verified-absent claim values to record in status.approver.claims.
 type ApproverMatch struct {
@@ -105,45 +143,100 @@ func hasUsernameValuesCondition(when []v1alpha1.ClaimCondition) bool {
 
 // matchConditions checks that every condition in when holds against claims
 // (exact match) and returns one matched value and all verified-absent values
-// per claim.
-func matchConditions(when []v1alpha1.ClaimCondition, claims map[string][]string) (map[string]v1alpha1.ClaimRecord, bool) {
+// per claim. When completeByDefault is false, claims not proven complete or
+// checked never satisfy notValues.
+func matchConditions(when []v1alpha1.ClaimCondition, claims map[string]ClaimData, completeByDefault bool) (map[string]v1alpha1.ClaimRecord, *ClaimBlock, bool) {
 	if len(when) == 0 {
-		return nil, false
+		return nil, nil, false
 	}
 	out := make(map[string]v1alpha1.ClaimRecord, len(when))
+	var firstBlock *ClaimBlock
+	recordBlock := func(claim string, reason ClaimUnknownReason) {
+		if firstBlock == nil {
+			firstBlock = &ClaimBlock{Claim: claim, Reason: reason}
+		}
+	}
 	for _, w := range when {
 		if len(w.Values) == 0 && len(w.NotValues) == 0 {
-			return nil, false
+			return nil, nil, false
 		}
 		if _, dup := out[w.Claim]; dup {
-			return nil, false
+			return nil, nil, false
 		}
-		vals := claims[w.Claim]
+		cd, exists := claims[w.Claim]
+		if !exists {
+			if completeByDefault {
+				cd = ClaimData{Complete: true}
+			} else {
+				cd = ClaimData{Unknown: ClaimUnknownMissing}
+			}
+		}
+		// Any disallowed value actually present is a definitive mismatch.
+		for _, nv := range w.NotValues {
+			if slices.Contains(cd.Values, nv) {
+				return nil, nil, false
+			}
+		}
 		var rec v1alpha1.ClaimRecord
 		if len(w.Values) > 0 {
-			for _, v := range vals {
+			for _, v := range cd.Values {
 				if slices.Contains(w.Values, v) {
 					rec.Matched = v
 					break
 				}
 			}
 			if rec.Matched == "" {
-				return nil, false
+				switch {
+				case cd.Complete:
+					return nil, nil, false
+				case cd.Unknown == ClaimUnknownMissing:
+					// A missing claim simply doesn't hold any required positive value.
+					return nil, nil, false
+				case cd.Unknown != "":
+					recordBlock(w.Claim, cd.Unknown)
+				default:
+					allChecked := len(cd.Checked) > 0
+					for _, v := range w.Values {
+						if !slices.Contains(cd.Checked, v) {
+							allChecked = false
+							break
+						}
+					}
+					if allChecked {
+						return nil, nil, false
+					}
+					if len(cd.Checked) > 0 {
+						recordBlock(w.Claim, ClaimUnknownStale)
+					} else {
+						return nil, nil, false
+					}
+				}
 			}
 		}
 		if len(w.NotValues) > 0 {
 			for _, nv := range w.NotValues {
-				if slices.Contains(vals, nv) {
-					return nil, false
+				if cd.Complete || slices.Contains(cd.Checked, nv) {
+					if !slices.Contains(rec.Absent, nv) {
+						rec.Absent = append(rec.Absent, nv)
+					}
+					continue
 				}
-				if !slices.Contains(rec.Absent, nv) {
-					rec.Absent = append(rec.Absent, nv)
+				switch {
+				case cd.Unknown != "":
+					recordBlock(w.Claim, cd.Unknown)
+				case len(cd.Checked) > 0:
+					recordBlock(w.Claim, ClaimUnknownStale)
+				default:
+					recordBlock(w.Claim, ClaimUnknownMissing)
 				}
 			}
 		}
 		out[w.Claim] = rec
 	}
-	return out, true
+	if firstBlock != nil {
+		return nil, firstBlock, false
+	}
+	return out, nil, true
 }
 
 func satisfiesConditions(when []v1alpha1.ClaimCondition, recorded map[string]v1alpha1.ClaimRecord) bool {
@@ -172,21 +265,41 @@ func satisfiesConditions(when []v1alpha1.ClaimCondition, recorded map[string]v1a
 	return true
 }
 
-// MatchSourceApprover returns the first approver in ac for source that matches
-// claims and covers grant (or any grant when grant is empty).
-func MatchSourceApprover(ac *v1alpha1.AccessCatalog, source string, claims map[string][]string, grant string) (ApproverMatch, bool) {
-	if ac == nil || !ValidSourceName(source) || source == KubernetesSource {
-		return ApproverMatch{}, false
+func blockPriority(r ClaimUnknownReason) int {
+	switch r {
+	case ClaimUnknownStale:
+		return 3
+	case ClaimUnknownOverage, ClaimUnknownUnverified:
+		return 2
+	case ClaimUnknownMissing:
+		return 1
+	default:
+		return 0
 	}
+}
+
+// MatchSourceApprover returns the first approver in ac for source that matches
+// claims and covers grant (or any grant when grant is empty). If no entry
+// matches but at least one couldn't be verified because a claim was unknown or
+// unchecked at sign-in, it returns that ClaimBlock.
+func MatchSourceApprover(ac *v1alpha1.AccessCatalog, source string, claims map[string]ClaimData, grant string) (ApproverMatch, *ClaimBlock, bool) {
+	if ac == nil || !ValidSourceName(source) || source == KubernetesSource {
+		return ApproverMatch{}, nil, false
+	}
+	var bestBlock *ClaimBlock
 	for _, a := range ac.Spec.Approvers {
 		if a.Source != source || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) {
 			continue
 		}
-		if matched, ok := matchConditions(a.When, claims); ok {
-			return ApproverMatch{Approver: a, Claims: matched}, true
+		matched, block, ok := matchConditions(a.When, claims, false)
+		if ok {
+			return ApproverMatch{Approver: a, Claims: matched}, nil, true
+		}
+		if block != nil && (bestBlock == nil || blockPriority(block.Reason) > blockPriority(bestBlock.Reason)) {
+			bestBlock = block
 		}
 	}
-	return ApproverMatch{}, false
+	return ApproverMatch{}, bestBlock, false
 }
 
 // KubernetesUserClaims converts Kubernetes userInfo fields into the top-level
@@ -223,7 +336,11 @@ func MatchKubernetesApprover(
 	if ac == nil || username == "" {
 		return ApproverMatch{}, false
 	}
-	claims := KubernetesUserClaims(username, uid, groups, extra)
+	raw := KubernetesUserClaims(username, uid, groups, extra)
+	claims := make(map[string]ClaimData, len(raw))
+	for k, v := range raw {
+		claims[k] = ClaimData{Values: v, Complete: true}
+	}
 	isSA := isServiceAccount(username)
 	for _, a := range ac.Spec.Approvers {
 		if a.Source != KubernetesSource || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) {
@@ -232,7 +349,7 @@ func MatchKubernetesApprover(
 		if isSA && !hasUsernameValuesCondition(a.When) {
 			continue
 		}
-		if matched, ok := matchConditions(a.When, claims); ok {
+		if matched, _, ok := matchConditions(a.When, claims, true); ok {
 			return ApproverMatch{Approver: a, Claims: matched}, true
 		}
 	}
@@ -266,6 +383,28 @@ func ApproverClaimValues(ac *v1alpha1.AccessCatalog, source string) map[string][
 	return out
 }
 
+// ApproverNotValues returns, for each claim referenced in notValues by source
+// in ac, the unique disallowed values across all entries for source.
+func ApproverNotValues(ac *v1alpha1.AccessCatalog, source string) map[string][]string {
+	if ac == nil || source == "" {
+		return nil
+	}
+	out := map[string][]string{}
+	for _, a := range ac.Spec.Approvers {
+		if a.Source != source {
+			continue
+		}
+		for _, w := range a.When {
+			for _, v := range w.NotValues {
+				if !slices.Contains(out[w.Claim], v) {
+					out[w.Claim] = append(out[w.Claim], v)
+				}
+			}
+		}
+	}
+	return out
+}
+
 func recordConsistentWithIdentity(claims map[string]v1alpha1.ClaimRecord, claim, id string) bool {
 	rec, ok := claims[claim]
 	if !ok {
@@ -277,10 +416,25 @@ func recordConsistentWithIdentity(claims map[string]v1alpha1.ClaimRecord, claim,
 	return !slices.Contains(rec.Absent, id)
 }
 
-func recordsDisjoint(claims map[string]v1alpha1.ClaimRecord) bool {
-	for _, rec := range claims {
-		if rec.Matched != "" && slices.Contains(rec.Absent, rec.Matched) {
+func validKubernetesClaimKey(k string) bool {
+	return k == "username" || k == "uid" || k == "groups" || (strings.HasPrefix(k, "extra.") && len(k) > len("extra."))
+}
+
+func validClaimRecords(claims map[string]v1alpha1.ClaimRecord, kubernetes bool) bool {
+	if len(claims) == 0 {
+		return false
+	}
+	for k, rec := range claims {
+		if k == "" || (kubernetes && !validKubernetesClaimKey(k)) {
 			return false
+		}
+		if rec.Matched == "" && len(rec.Absent) == 0 {
+			return false
+		}
+		for _, v := range rec.Absent {
+			if v == "" || v == rec.Matched {
+				return false
+			}
 		}
 	}
 	return true
@@ -291,11 +445,14 @@ func recordsDisjoint(claims map[string]v1alpha1.ClaimRecord) bool {
 // mirrors the admission policy so a stale or edited approval can't grant
 // access after its entry is removed, narrowed, or loses access to grant.
 func IsApprover(ac *v1alpha1.AccessCatalog, grant, approvedBy string, details *v1alpha1.ApproverDetails) bool {
-	if ac == nil || details == nil || details.Entry == "" || len(details.Claims) == 0 || !recordsDisjoint(details.Claims) {
+	if ac == nil || details == nil || details.Entry == "" {
 		return false
 	}
 	src, id, ok := ParseApprovedBy(approvedBy)
 	if !ok {
+		return false
+	}
+	if !validClaimRecords(details.Claims, src == KubernetesSource) {
 		return false
 	}
 	if src == KubernetesSource {

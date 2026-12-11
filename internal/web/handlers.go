@@ -202,7 +202,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		ret = "pending"
 	}
 
-	// Decide on fresh state, not the cache.
+	// Decide on fresh state, not the cache (v.catalog was also read from API).
 	var ar v1alpha1.AccessRequest
 	if err := s.store.API.Get(r.Context(), types.NamespacedName{Namespace: s.cfg.Namespace, Name: name}, &ar); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -213,9 +213,14 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderError(w, r, http.StatusServiceUnavailable, "Request unavailable", "jita can't read this request right now. Try again shortly.")
 		return
 	}
-	match, canAct := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claims(), ar.Spec.Grant)
+	match, block, canAct := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant)
 	if !canAct {
 		s.metrics.decisions.WithLabelValues(action, "forbidden").Inc()
+		if block != nil {
+			title, msg, reauthURL := claimBlockMessage(block, v.sess.Source, "/requests/"+url.PathEscape(ar.Name))
+			s.renderErrorWithAction(w, r, http.StatusForbidden, title, msg, reauthURL)
+			return
+		}
 		s.renderError(w, r, http.StatusForbidden, "Not allowed", "You aren't listed as an approver for this grant.")
 		return
 	}
