@@ -51,6 +51,18 @@ spec:
           - staging
       config:
         clusterRole: jita-pod-exec
+    - name: namespace-admin
+      provider: kubernetes
+      defaultDuration: 1h
+      maxDuration: 4h
+      scope: Namespace
+      config:
+        clusterRole: admin
+        namespaceSelector:
+          matchExpressions:
+            - key: jita.axolotl.cloud/protected
+              operator: DoesNotExist
+      requireRecentAuth: true
     - name: cluster-admin
       provider: kubernetes
       defaultDuration: 15m
@@ -67,7 +79,9 @@ Every grant states its `scope` explicitly:
 
 Prefer `allowed` lists over `forbidden` lists: a `forbidden` list lets a grant reach every namespace not on it, including ones created later. If you use `forbidden`, include every namespace that holds subjects (like `agents` above) or credentials (for example `flux-system` or the sealed-secrets controller's namespace). The `kubernetes` provider also always refuses `kube-system`, the namespace holding `AccessRequest`s (`--namespace`), and its own namespace (`--controller-namespace`), whatever the catalog says.
 
-For the `kubernetes` provider, `config` requires `clusterRole` (strictly decoded with unknown fields rejected). A `Namespace` grant creates a `RoleBinding` in the target namespace; a `Cluster` grant creates a `ClusterRoleBinding`. Either binding has a single subject: the request's `spec.requester`. Each binding is labeled with the request's namespace, name, and UID (`jita.axolotl.cloud/request-namespace`, `jita.axolotl.cloud/request`, and `jita.axolotl.cloud/request-uid`), and the provider only ever revokes, or reports as active, a binding whose labels match the request exactly. It deletes with a UID precondition, so it never touches a binding it didn't create for that request, including one belonging to another jita install.
+For the `kubernetes` provider, `config` requires `clusterRole` and accepts an optional `namespaceSelector` (a standard Kubernetes label selector, strictly decoded with unknown fields rejected). `namespaceSelector` applies only to `Namespace` grants and is rejected on `Cluster` grants. Both `target` rules (`allowed`, `forbidden`) and `namespaceSelector` must pass, and a missing namespace fails the check. Because the admission policy can't read other namespaces' labels, a request for a non-matching namespace passes admission and is denied by the controller after approval. The controller watches `Namespace` objects and revokes active grants right away if a namespace's labels stop matching.
+
+A `Namespace` grant creates a `RoleBinding` in the target namespace; a `Cluster` grant creates a `ClusterRoleBinding`. Either binding has a single subject: the request's `spec.requester`. Each binding is labeled with the request's namespace, name, and UID (`jita.axolotl.cloud/request-namespace`, `jita.axolotl.cloud/request`, and `jita.axolotl.cloud/request-uid`), and the provider only ever revokes, or reports as active, a binding whose labels match the request exactly. It deletes with a UID precondition, so it never touches a binding it didn't create for that request, including one belonging to another jita install.
 
 The catalog only describes what may be requested. Listing a subject doesn't give it any access: each grant still needs an approved `AccessRequest` from that subject, and is bound to that subject alone.
 
@@ -105,10 +119,10 @@ Remove the subject from the requester `RoleBinding` too, so it can no longer cre
 
 ### Changing the catalog under active grants
 
-The controllers re-check every `Granted` request against the current catalog whenever the catalog changes, as well as at approval. A grant is revoked right away, moving to `Revoked` with the condition reason `CatalogChanged`, when any of these is no longer true:
+The controllers re-check every `Granted` request against the current catalog whenever the catalog changes, as well as at approval (and when a target `Namespace`'s labels change, for the `kubernetes` provider). A grant is revoked right away, moving to `Revoked` with the condition reason `CatalogChanged`, when any of these is no longer true:
 
 - The grant is still in the catalog, with the same `provider`.
-- The request's target still passes the grant's target rules (`allowed`, `forbidden`, and the provider's own checks).
+- The request's target still passes the grant's target rules (`allowed`, `forbidden`, and the provider's own checks such as `config.namespaceSelector`).
 - The request's duration is still within the grant's `maxDuration`.
 - The provider's grant still matches the catalog. For the `kubernetes` provider, the binding still names the grant's `config.clusterRole`.
 
@@ -297,7 +311,7 @@ External providers run as separate Deployments in `jita-system` alongside `jita-
 - Read and watch `AccessRequest` objects in the `jita` namespace and update only their `status` subresource. It cannot create, update, patch, or delete `AccessRequest` specs, and it uses no finalizers.
 - Manage leader-election `Lease` objects (`coordination.k8s.io/leases`) and leader-election `events` strictly within `jita-system` (supporting safe rolling updates and HA replicas).
 - Read and watch the `default` `AccessCatalog`, re-reconciling every `AccessRequest` when it changes.
-- With the `kubernetes` provider, create, read, watch, and delete `RoleBinding` and `ClusterRoleBinding` objects, and `bind` only the exact `ClusterRole`s listed by `resourceNames` in its `ClusterRole`.
+- With the `kubernetes` provider, read and watch `Namespace` objects, create, read, watch, and delete `RoleBinding` and `ClusterRoleBinding` objects, and `bind` only the exact `ClusterRole`s listed by `resourceNames` in its `ClusterRole`.
 - Re-validate every approved request against uncached API server state (the request, the `default` `AccessCatalog`, and provider state), including that `spec.requester` is still a subject. The `kubernetes` provider always refuses `kube-system`, the `--namespace` holding `AccessRequest`s, and its own `--controller-namespace` (by default `jita` and `jita-system`), even if the `AccessCatalog` allows them.
 - Bind each grant to the request's `spec.requester` only.
 - Revoke active grants whose requester is no longer a subject, or that the catalog no longer allows.
@@ -312,6 +326,8 @@ jita removes a grant when it ends, but a grant is only as time-limited as its ro
 - `cluster-admin` can do anything, including deleting the admission policy, editing the catalog, or creating a permanent ClusterRoleBinding.
 
 So treat each grant as access to everything its role can reach, for longer than its duration. Prefer purpose-built ClusterRoles without `rolebindings`, `serviceaccounts/token`, `secrets`, or impersonation, use `allowed` lists, and keep subjects and credentials in namespaces that no grant can target.
+
+When you restrict targets with `config.namespaceSelector`, the selector is only as trustworthy as whoever can label `Namespace` objects. Anyone allowed to update or patch `Namespace` labels can remove a protection label or add an allowed one; Kubernetes' built-in `admin` `ClusterRole` (bound in a namespace) cannot change `Namespace` labels.
 
 ### Who can write status
 

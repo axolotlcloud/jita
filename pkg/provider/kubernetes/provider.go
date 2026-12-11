@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -22,7 +24,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -48,26 +52,43 @@ const (
 var AlwaysForbiddenNamespaces = []string{"kube-system"}
 
 type grantConfig struct {
-	ClusterRole string `json:"clusterRole"`
+	ClusterRole       string                `json:"clusterRole"`
+	NamespaceSelector *metav1.LabelSelector `json:"namespaceSelector,omitempty"`
 }
 
-func parseConfig(grant v1alpha1.CatalogGrant) (grantConfig, error) {
+type parsedConfig struct {
+	clusterRole       string
+	namespaceSelector labels.Selector
+}
+
+func parseConfig(grant v1alpha1.CatalogGrant) (parsedConfig, error) {
 	if grant.Config == nil || len(bytes.TrimSpace(grant.Config.Raw)) == 0 {
-		return grantConfig{}, fmt.Errorf("grant %q requires config.clusterRole", grant.Name)
+		return parsedConfig{}, fmt.Errorf("grant %q requires config.clusterRole", grant.Name)
 	}
 	var cfg grantConfig
 	dec := json.NewDecoder(bytes.NewReader(grant.Config.Raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
-		return grantConfig{}, fmt.Errorf("grant %q has invalid kubernetes config: %w", grant.Name, err)
+		return parsedConfig{}, fmt.Errorf("grant %q has invalid kubernetes config: %w", grant.Name, err)
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return grantConfig{}, fmt.Errorf("grant %q has trailing data in kubernetes config", grant.Name)
+		return parsedConfig{}, fmt.Errorf("grant %q has trailing data in kubernetes config", grant.Name)
 	}
 	if cfg.ClusterRole == "" {
-		return grantConfig{}, fmt.Errorf("grant %q has empty config.clusterRole", grant.Name)
+		return parsedConfig{}, fmt.Errorf("grant %q has empty config.clusterRole", grant.Name)
 	}
-	return cfg, nil
+	out := parsedConfig{clusterRole: cfg.ClusterRole}
+	if cfg.NamespaceSelector != nil {
+		if grant.Scope != v1alpha1.GrantScopeNamespace {
+			return parsedConfig{}, fmt.Errorf("grant %q: config.namespaceSelector applies only to Namespace-scoped grants", grant.Name)
+		}
+		sel, err := metav1.LabelSelectorAsSelector(cfg.NamespaceSelector)
+		if err != nil {
+			return parsedConfig{}, fmt.Errorf("grant %q has invalid config.namespaceSelector: %w", grant.Name, err)
+		}
+		out.namespaceSelector = sel
+	}
+	return out, nil
 }
 
 // BindingName returns jita-<grant>-<short id> derived from the request UID so
@@ -109,8 +130,9 @@ func (p *Provider) reader() client.Reader {
 	return p.Client
 }
 
-func (p *Provider) Validate(_ context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) error {
-	if _, err := parseConfig(grant); err != nil {
+func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) error {
+	cfg, err := parseConfig(grant)
+	if err != nil {
 		return err
 	}
 	switch grant.Scope {
@@ -129,7 +151,33 @@ func (p *Provider) Validate(_ context.Context, req *v1alpha1.AccessRequest, gran
 	if req.Spec.Target != "" && p.forbidden(req.Spec.Target) {
 		return fmt.Errorf("namespace %q is forbidden", req.Spec.Target)
 	}
+	if _, err := p.checkNamespace(ctx, req.Spec.Target, cfg.namespaceSelector); err != nil {
+		return err
+	}
 	return nil
+}
+
+// checkNamespace verifies that target exists and its labels match sel. It
+// reports rejected=true for missing namespaces and label mismatches.
+func (p *Provider) checkNamespace(ctx context.Context, target string, sel labels.Selector) (rejected bool, err error) {
+	if sel == nil {
+		return false, nil
+	}
+	r := p.reader()
+	if r == nil {
+		return false, errors.New("kubernetes client is not configured")
+	}
+	var ns corev1.Namespace
+	if err := r.Get(ctx, types.NamespacedName{Name: target}, &ns); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, fmt.Errorf("namespace %q does not exist", target)
+		}
+		return false, fmt.Errorf("get namespace %q: %w", target, err)
+	}
+	if !sel.Matches(labels.Set(ns.Labels)) {
+		return true, fmt.Errorf("namespace %q does not match namespaceSelector %q", target, sel.String())
+	}
+	return false, nil
 }
 
 func (p *Provider) NewGrantRef(req *v1alpha1.AccessRequest, _ v1alpha1.CatalogGrant) string {
@@ -148,9 +196,15 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 		if p.forbidden(target) {
 			return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrPermanent, target)
 		}
-		return p.ensureRoleBinding(ctx, gctx, cfg.ClusterRole)
+		if rejected, err := p.checkNamespace(ctx, target, cfg.namespaceSelector); err != nil {
+			if rejected {
+				return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+			}
+			return err
+		}
+		return p.ensureRoleBinding(ctx, gctx, cfg.clusterRole)
 	case gctx.Grant.Scope == v1alpha1.GrantScopeCluster && target == "":
-		return p.ensureClusterRoleBinding(ctx, gctx, cfg.ClusterRole)
+		return p.ensureClusterRoleBinding(ctx, gctx, cfg.clusterRole)
 	default:
 		return fmt.Errorf("%w: grant %q has scope %q, which doesn't fit target %q", provider.ErrPermanent, gctx.Grant.Name, gctx.Grant.Scope, target)
 	}
@@ -194,9 +248,9 @@ func (p *Provider) IsActive(ctx context.Context, gctx provider.GrantContext) (bo
 	case *rbacv1.ClusterRoleBinding:
 		roleRef, subjects = b.RoleRef, b.Subjects
 	}
-	if !matchesExistingBinding(gctx, cfg.ClusterRole, obj.GetLabels(), roleRef, subjects) {
+	if !matchesExistingBinding(gctx, cfg.clusterRole, obj.GetLabels(), roleRef, subjects) {
 		return false, fmt.Errorf("%w: binding %s binds ClusterRole %s, but the grant now names %s",
-			provider.ErrGrantChanged, gctx.GrantRef, roleRef.Name, cfg.ClusterRole)
+			provider.ErrGrantChanged, gctx.GrantRef, roleRef.Name, cfg.clusterRole)
 	}
 	return true, nil
 }
@@ -290,8 +344,44 @@ func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func
 		return obj.GetLabels()[LabelManagedBy] == ManagedByValue
 	})
 
+	nsMapFn := func(ctx context.Context, obj client.Object) []reconcile.Request {
+		var list v1alpha1.AccessRequestList
+		if err := p.Client.List(ctx, &list); err != nil {
+			log.FromContext(ctx).Error(err, "list AccessRequests after Namespace change")
+			return nil
+		}
+		nsName := obj.GetName()
+		var reqs []reconcile.Request
+		for i := range list.Items {
+			ar := &list.Items[i]
+			if ar.Spec.Target != nsName {
+				continue
+			}
+			if ar.Status.Provider != "" && ar.Status.Provider != ProviderName {
+				continue
+			}
+			if ar.Status.Phase != v1alpha1.PhaseApproved && ar.Status.Phase != v1alpha1.PhaseGranted {
+				continue
+			}
+			reqs = append(reqs, enqueue(client.ObjectKeyFromObject(ar)))
+		}
+		return reqs
+	}
+	nsChanged := predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			return !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+
 	b.Watches(&rbacv1.RoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapFn), builder.WithPredicates(managed))
 	b.Watches(&rbacv1.ClusterRoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapFn), builder.WithPredicates(managed))
+	b.Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(nsMapFn), builder.WithPredicates(nsChanged))
 	return nil
 }
 

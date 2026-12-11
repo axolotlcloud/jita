@@ -4,9 +4,11 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -224,4 +226,113 @@ func TestApproverRemoval(t *testing.T) {
 	// An approval recorded by the removed approver is denied instead of granted.
 	e.approve(t, pending)
 	e.wait(t, pending, v1alpha1.PhaseDenied, ReasonApproverNotListed)
+}
+
+func TestNamespaceSelectorLifecycle(t *testing.T) {
+	unprotectedGrant := v1alpha1.CatalogGrant{
+		Name:            "unprotected-admin",
+		Provider:        k8sprovider.ProviderName,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Scope:           v1alpha1.GrantScopeNamespace,
+		Target: &v1alpha1.TargetPolicy{
+			Forbidden: []string{"jita", "jita-system", "kube-system"},
+		},
+		Config: &apiextensionsv1.JSON{
+			Raw: []byte(`{"clusterRole":"admin","namespaceSelector":{"matchExpressions":[{"key":"jita.axolotl.cloud/protected","operator":"DoesNotExist"}]}}`),
+		},
+	}
+	labeledGrant := v1alpha1.CatalogGrant{
+		Name:            "dev-admin",
+		Provider:        k8sprovider.ProviderName,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Scope:           v1alpha1.GrantScopeNamespace,
+		Target: &v1alpha1.TargetPolicy{
+			Allowed: []string{"dev-a", "dev-b"},
+		},
+		Config: &apiextensionsv1.JSON{
+			Raw: []byte(`{"clusterRole":"admin","namespaceSelector":{"matchLabels":{"env":"dev"}}}`),
+		},
+	}
+
+	e := startCatalogEnv(t, unprotectedGrant, labeledGrant)
+
+	for _, ns := range []*corev1.Namespace{
+		{ObjectMeta: metav1.ObjectMeta{Name: "protected-ns", Labels: map[string]string{"jita.axolotl.cloud/protected": "true"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "dev-a", Labels: map[string]string{"env": "dev"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "dev-b"}},
+	} {
+		if err := e.c.Create(e.ctx, ns); err != nil {
+			t.Fatalf("create namespace %s: %v", ns.Name, err)
+		}
+	}
+
+	setLabels := func(t *testing.T, name string, lbls map[string]string) {
+		t.Helper()
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var ns corev1.Namespace
+			if err := e.c.Get(e.ctx, types.NamespacedName{Name: name}, &ns); err != nil {
+				return err
+			}
+			ns.Labels = lbls
+			return e.c.Update(e.ctx, &ns)
+		})
+		if err != nil {
+			t.Fatalf("update namespace %s labels: %v", name, err)
+		}
+	}
+
+	t.Run("non-matching and missing namespaces are denied with clear reasons", func(t *testing.T) {
+		nonMatching := e.request(t, "unprotected-admin", "protected-ns", 30*time.Minute)
+		e.approve(t, nonMatching)
+		denied := e.wait(t, nonMatching, v1alpha1.PhaseDenied, "ProviderValidationFailed")
+		cond := meta.FindStatusCondition(denied.Status.Conditions, v1alpha1.ConditionGranted)
+		if cond == nil || !strings.Contains(cond.Message, "namespaceSelector") {
+			t.Fatalf("expected denial message mentioning namespaceSelector, got %+v", cond)
+		}
+
+		missing := e.request(t, "unprotected-admin", "does-not-exist", 30*time.Minute)
+		e.approve(t, missing)
+		deniedMissing := e.wait(t, missing, v1alpha1.PhaseDenied, "ProviderValidationFailed")
+		cond = meta.FindStatusCondition(deniedMissing.Status.Conditions, v1alpha1.ConditionGranted)
+		if cond == nil || !strings.Contains(cond.Message, "does not exist") {
+			t.Fatalf("expected denial message mentioning missing namespace, got %+v", cond)
+		}
+
+		// Allowed by target.allowed, but fails namespaceSelector: still denied.
+		allowedButUnlabeled := e.request(t, "dev-admin", "dev-b", 30*time.Minute)
+		e.approve(t, allowedButUnlabeled)
+		e.wait(t, allowedButUnlabeled, v1alpha1.PhaseDenied, "ProviderValidationFailed")
+	})
+
+	t.Run("labeling a namespace as protected revokes active grants there promptly", func(t *testing.T) {
+		appGrant := e.grant(t, "unprotected-admin", "app", 30*time.Minute)
+		otherGrant := e.grant(t, "unprotected-admin", "other", 30*time.Minute)
+
+		setLabels(t, "app", map[string]string{"jita.axolotl.cloud/protected": "true"})
+
+		revoked := e.wait(t, client.ObjectKeyFromObject(&appGrant), v1alpha1.PhaseRevoked, ReasonCatalogChanged)
+		e.waitBindingGone(t, appGrant)
+		cond := meta.FindStatusCondition(revoked.Status.Conditions, v1alpha1.ConditionGranted)
+		if cond == nil || !strings.Contains(cond.Message, "namespaceSelector") {
+			t.Fatalf("expected revocation message mentioning namespaceSelector, got %+v", cond)
+		}
+		if cur := e.wait(t, client.ObjectKeyFromObject(&otherGrant), v1alpha1.PhaseGranted, ""); cur.Status.GrantRef == "" {
+			t.Fatal("grant for other namespace should stay Granted")
+		}
+	})
+
+	t.Run("removing a required label while active revokes the grant promptly", func(t *testing.T) {
+		granted := e.grant(t, "dev-admin", "dev-a", 30*time.Minute)
+
+		setLabels(t, "dev-a", nil)
+
+		revoked := e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonCatalogChanged)
+		e.waitBindingGone(t, granted)
+		cond := meta.FindStatusCondition(revoked.Status.Conditions, v1alpha1.ConditionGranted)
+		if cond == nil || !strings.Contains(cond.Message, "namespaceSelector") {
+			t.Fatalf("expected revocation message mentioning namespaceSelector, got %+v", cond)
+		}
+	})
 }

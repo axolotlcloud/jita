@@ -8,7 +8,9 @@ import (
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -299,4 +301,54 @@ func TestStatusIntegrity(t *testing.T) {
 			ar.Status.ApprovedAt = &late
 		}), "approvedAt before its pending deadline")
 	})
+}
+
+func TestNamespaceSelectorWithAdmissionPolicy(t *testing.T) {
+	e := startPolicyEnv(t, time.Hour, v1alpha1.CatalogGrant{
+		Name:            "unprotected-admin",
+		Provider:        k8sprovider.ProviderName,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Scope:           v1alpha1.GrantScopeNamespace,
+		Target: &v1alpha1.TargetPolicy{
+			Forbidden: []string{"jita", "jita-system", "kube-system", "forbidden-ns"},
+		},
+		Config: &apiextensionsv1.JSON{
+			Raw: []byte(`{"clusterRole":"admin","namespaceSelector":{"matchExpressions":[{"key":"jita.axolotl.cloud/protected","operator":"DoesNotExist"}]}}`),
+		},
+	})
+
+	for _, ns := range []*corev1.Namespace{
+		{ObjectMeta: metav1.ObjectMeta{Name: "protected-ns", Labels: map[string]string{"jita.axolotl.cloud/protected": "true"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "forbidden-ns"}},
+	} {
+		if err := e.admin.Create(e.ctx, ns); err != nil {
+			t.Fatalf("create namespace %s: %v", ns.Name, err)
+		}
+	}
+
+	// Target rules still apply at admission even when namespace labels match.
+	err := e.requester.Create(e.ctx, &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "forb-", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester: testRequester,
+			Grant:     "unprotected-admin",
+			Target:    "forbidden-ns",
+			Reason:    "test",
+		},
+	})
+	wantRejected(t, err, "forbidden")
+
+	// Admission can't read namespace labels, so a request for a non-matching
+	// namespace passes admission and is denied by the controller after approval.
+	key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "unprotected-admin", Target: "protected-ns"})
+	e.waitPhase(t, key, v1alpha1.PhasePending)
+	if err := e.writeStatus(t, e.alice, key, approveAs("alice")); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	denied := e.waitPhase(t, key, v1alpha1.PhaseDenied)
+	cond := meta.FindStatusCondition(denied.Status.Conditions, v1alpha1.ConditionGranted)
+	if cond == nil || cond.Reason != "ProviderValidationFailed" || !strings.Contains(cond.Message, "namespaceSelector") {
+		t.Fatalf("expected ProviderValidationFailed mentioning namespaceSelector, got %+v", cond)
+	}
 }
