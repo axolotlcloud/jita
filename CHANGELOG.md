@@ -1,1 +1,79 @@
 # Changelog
+
+## 0.1.0 (2026-12-11)
+
+
+### Features
+
+* **api:** add catalog approvers, requireRecentAuth, and approver details ([ab44e8d](https://github.com/axolotlcloud/jita/commit/ab44e8d016a78f3107bad0e96178185103ea96f9))
+* **api:** add the accessrequest and catalog types and crds ([3b026d6](https://github.com/axolotlcloud/jita/commit/3b026d631ee44fd2a1910cf145ff23abce3e7b34))
+* **catalog:** match approvers against the access catalog ([78fa6e0](https://github.com/axolotlcloud/jita/commit/78fa6e01c116c60e52f2884fd88c29ffca243074))
+* **cli:** add the jita command-line interface ([0046313](https://github.com/axolotlcloud/jita/commit/00463135767bf2f49ed0493284a415c9d13a22b7))
+* **config:** add the jita-web deployment, service, rbac, and example config ([de2adba](https://github.com/axolotlcloud/jita/commit/de2adbababda7003eb3a59be0f894bde9b27c67d))
+* **config:** add the kustomize base, admission policy, and rbac manifests ([fd630ed](https://github.com/axolotlcloud/jita/commit/fd630ed11b7ca6faf334d1ef864cf79444bd9349))
+* **config:** give jita-web metrics their own service and set GOMEMLIMIT ([acaf8a8](https://github.com/axolotlcloud/jita/commit/acaf8a8dac9c900f8640406bf908faa65ac2402f))
+* **controller:** add the accessrequest controller and policy validation ([e99d5e6](https://github.com/axolotlcloud/jita/commit/e99d5e67426e4bd67a8b05c7ddebf95812a38e61))
+* **controller:** deny approvals from anyone who isn't a catalog approver ([b810b39](https://github.com/axolotlcloud/jita/commit/b810b39e0fe998a17aacca041976ad6c75d27204))
+* **controller:** revoke active grants whose approver leaves the catalog ([dd6c01a](https://github.com/axolotlcloud/jita/commit/dd6c01a4883d69644fda7b6f706512587283ba68))
+* let kubernetes groups approve and list service accounts by name only ([85c6e7f](https://github.com/axolotlcloud/jita/commit/85c6e7f0491991a12c634af594eda139729bc817))
+* make cluster scope an explicit catalog choice ([e14ca82](https://github.com/axolotlcloud/jita/commit/e14ca82e2cd2337b1e5f81a57cec103170335d60))
+* **notify:** add discord and json webhook notifiers ([b935638](https://github.com/axolotlcloud/jita/commit/b935638d86c85e02d47260ee11b818f84bcc741f))
+* **notify:** sign webhook deliveries with a timestamp and delivery id ([5b5c281](https://github.com/axolotlcloud/jita/commit/5b5c2816726e29d8588b37dc48573c2094a4e165))
+* **policy:** restrict the web interface and require listed approvers ([90f1213](https://github.com/axolotlcloud/jita/commit/90f12136f94cc43161186ad3ba6fb1c0f00787a7))
+* replace catalog subject with subjects and bind grants to the requester ([27791aa](https://github.com/axolotlcloud/jita/commit/27791aacf4a112a46205048c2fd88fdfa4cabbae))
+* ship the sample grant roles, namespaces, and an approver role ([4d6e496](https://github.com/axolotlcloud/jita/commit/4d6e496f491f571901aea0005d2b484de8450224))
+* show requests before approval and escape untrusted cli output ([f52a765](https://github.com/axolotlcloud/jita/commit/f52a76536e3da3ee8240ebeae1aee33d0e4c51ec))
+* **web:** accept the asymmetric id token algorithms the provider advertises ([7af8f6d](https://github.com/axolotlcloud/jita/commit/7af8f6d029b713790baf5edc0a92fd2dd83a160a))
+* **web:** add oidc sign-in, sealed sessions, and server scaffolding ([2f3544c](https://github.com/axolotlcloud/jita/commit/2f3544c8158186a7438623a86750b350b6e56646))
+* **web:** add the jita-web command ([f22a7b2](https://github.com/axolotlcloud/jita/commit/f22a7b27eb3a19d25ad8bb9af822583e22a25db5))
+* **web:** add the pending, active, history, and request pages ([a3f76cf](https://github.com/axolotlcloud/jita/commit/a3f76cfc6b53bf4dc614de65cdee59a84045dcf8))
+* **web:** explain when the identity provider omits groups ([de38b9c](https://github.com/axolotlcloud/jita/commit/de38b9c5041fd6d0f44f4734fa4f6f05c8bdcb28))
+* **web:** let approvers revoke approved requests before they're granted ([ac11256](https://github.com/axolotlcloud/jita/commit/ac11256b87053e91abff3b351d323dabce18091a))
+* **web:** read the oidc client id from a file ([0bc1258](https://github.com/axolotlcloud/jita/commit/0bc12580a5bf617391b19878a1f1d3cbb85f74d8))
+* **web:** shorten sessions to an hour and revoke them on sign-out ([1169e99](https://github.com/axolotlcloud/jita/commit/1169e995c7b06031fad88c36ee2d8c05023d19ea))
+
+
+### Bug Fixes
+
+* compute grant expiry in the controller and reserve grant fields for it ([a5d48e4](https://github.com/axolotlcloud/jita/commit/a5d48e4e294753d24a379afff186ae183106210a))
+* **config:** pin the jita-web image to the release version ([f4f50dd](https://github.com/axolotlcloud/jita/commit/f4f50dd6153edfc495e2c4a129c0b0457bb936de))
+* derive forbidden namespaces from the controller's flags ([2bd458d](https://github.com/axolotlcloud/jita/commit/2bd458dfcab1672f7f0c816c73ae50d7a6950912))
+* end grants before reading the catalog and fail closed without it ([854fcf5](https://github.com/axolotlcloud/jita/commit/854fcf59a9f75c880bb568e1861faeb8a6a0e758))
+* give providers a copy of the request and deny unbindable roles ([f837cb5](https://github.com/axolotlcloud/jita/commit/f837cb56f3632b7a7672654a9612254191ece019))
+* keep terminal phases final and approvals within the pending deadline ([7f4b948](https://github.com/axolotlcloud/jita/commit/7f4b9485b5ce841f03a1ad52a0cd0e1d8420d7ad))
+* keep web identities and kubernetes approver entries apart ([4d96390](https://github.com/axolotlcloud/jita/commit/4d96390b42fd67213c8293266d8e81070f4e75a8))
+* **notify:** drop events sent after the dispatcher closes ([bb6f0cf](https://github.com/axolotlcloud/jita/commit/bb6f0cf11ce89247463751cf0f9ef0452427b2ae))
+* record approver details only as the approver matched, and show approvedBy first ([6e5e4e9](https://github.com/axolotlcloud/jita/commit/6e5e4e9f0fc7b3ee91bf3982597eb2d67996d436))
+* release the jita run grant on hangup and stop the command gracefully ([b32c6f0](https://github.com/axolotlcloud/jita/commit/b32c6f04dc808b6763df91af5d430a714f99e107))
+* remove a deleted request's bindings when its name is reused ([8f5d409](https://github.com/axolotlcloud/jita/commit/8f5d409a9d15997f412aba79852be15d92414268))
+* revoke active grants the catalog no longer allows ([90ca418](https://github.com/axolotlcloud/jita/commit/90ca418a182163520b84bea6b6bef6abb2aa469c))
+* revoke only bindings created for the request ([0472af2](https://github.com/axolotlcloud/jita/commit/0472af29ae1bae2c92080be60019c60fa613f49d))
+* route revocation and expiry by the provider that granted ([5d78796](https://github.com/axolotlcloud/jita/commit/5d78796b0120d1122d23af968f24209d63b02daf))
+* **web:** announce only connectivity changes to screen readers ([44db7f6](https://github.com/axolotlcloud/jita/commit/44db7f6b86045c93094c0682555f708a157885bb))
+* **web:** apply email_verified only to the standard email claim ([7e2e005](https://github.com/axolotlcloud/jita/commit/7e2e0058de840f6502e461ea93029ab91ef4c789))
+* **web:** keep phone buttons on one line and show tabs on request pages ([642cb72](https://github.com/axolotlcloud/jita/commit/642cb72c1d0880a2353402bb09244c2047cda044))
+* **web:** limit failed sign-ins per client instead of every sign-in ([37e143c](https://github.com/axolotlcloud/jita/commit/37e143ca09a15f52c5194b5f704479c0aae67ec2))
+* **web:** quote the issuer and subject in the suggested approver entry ([59d90ec](https://github.com/axolotlcloud/jita/commit/59d90ec6c7647e12ff8466a352e07bbbfaf9af1a))
+* **web:** require https for the base url and drop default ports ([c13070d](https://github.com/axolotlcloud/jita/commit/c13070db169e233d8aa91020b9f5e10fdbc09050))
+* **web:** start step-up sign-in from a link instead of a redirect ([a1c539b](https://github.com/axolotlcloud/jita/commit/a1c539b72e8afa2c6e34c49568e237244c2fb14b))
+
+
+### Refactoring
+
+* configure requester subject via catalog spec and trim redundant comments ([a338301](https://github.com/axolotlcloud/jita/commit/a338301d4e289ccca6a5fb59f45cd39d59067445))
+* introduce multi-provider architecture, lease leader election, and jita-system namespace split ([392328a](https://github.com/axolotlcloud/jita/commit/392328ac5a79e8d0477e7291388a31d0c7e6c9a4))
+* rename accesspolicy to accesscatalog ([49ad30c](https://github.com/axolotlcloud/jita/commit/49ad30ccfa5594ab8d8d2996817c8662e5eb9196))
+* rename catalog crd and references to accesspolicy ([3d895e7](https://github.com/axolotlcloud/jita/commit/3d895e788cd8b12d504cc7fa659e8f5f3a828aa4))
+
+
+### Documentation
+
+* add a readme ([8cd2684](https://github.com/axolotlcloud/jita/commit/8cd2684efe25735e46791ac3f525f2f98b66ebba))
+* add a security section to the readme ([5b2a914](https://github.com/axolotlcloud/jita/commit/5b2a9142fbcb63fa7d0264a463bae9910c41916e))
+* document approvers and the web interface ([44c8756](https://github.com/axolotlcloud/jita/commit/44c8756215c464475bc7f48863a6dfcbdde2fd61))
+* make README general-audience and document CLI and deployment ([7fbfd5d](https://github.com/axolotlcloud/jita/commit/7fbfd5de2840505c331e95c45a01fed06833e650))
+* note that jita-web logs approver names and emails ([16bf6cb](https://github.com/axolotlcloud/jita/commit/16bf6cb105281018f36135a04f3ecf9d763204d8))
+* state the trust placed in the jita-web service account ([757c03a](https://github.com/axolotlcloud/jita/commit/757c03aea3b04940f4d6059fa9066ebeea4cb1ad))
+* update readme for catalog-configured requester subject ([7db8c5e](https://github.com/axolotlcloud/jita/commit/7db8c5e509682b6ae953c473185fd2712f9b4911))
+
+## Changelog
