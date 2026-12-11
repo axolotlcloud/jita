@@ -117,7 +117,8 @@ func approveAs(identity string) func(*v1alpha1.AccessRequest) {
 		ar.Status.ApprovedAt = &now
 		if user, ok := strings.CutPrefix(identity, "kubernetes:"); ok {
 			ar.Status.Approver = &v1alpha1.ApproverDetails{
-				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: []string{user}}},
+				Entry:  "alice",
+				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: user}},
 			}
 		}
 	}
@@ -130,6 +131,7 @@ func decideAs(identity string, phase v1alpha1.Phase, reason string) func(*v1alph
 		ar.Status.DecidedBy = identity
 		ar.Status.DecidedAt = &now
 		ar.Status.DecisionReason = reason
+		ar.Status.DecisionEntry = "alice"
 	}
 }
 

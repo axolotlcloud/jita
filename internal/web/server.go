@@ -363,7 +363,7 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 func approverSnippet(sess *session) string {
 	src, _ := json.Marshal(sess.Source)
 	subject, _ := json.Marshal(sess.Subject)
-	return fmt.Sprintf("approvers:\n  - source: %s\n    when:\n      - claim: sub\n        values:\n          - %s", src, subject)
+	return fmt.Sprintf("approvers:\n  - name: my-approver\n    source: %s\n    when:\n      - claim: sub\n        values:\n          - %s", src, subject)
 }
 
 func (s *Server) catalog(ctx context.Context) (*v1alpha1.AccessCatalog, error) {

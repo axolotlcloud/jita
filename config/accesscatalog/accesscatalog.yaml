@@ -14,12 +14,14 @@ spec:
   # approvers use the CLI; external sources such as sso are bound in the
   # admission policy's approverSources variable.
   approvers:
-    - source: kubernetes
+    - name: jita-approver
+      source: kubernetes
       when:
         - claim: username
           values:
             - jita-approver
-    # - source: sso
+    # - name: sso-approvers
+    #   source: sso
     #   when:
     #     - claim: groups
     #       values:

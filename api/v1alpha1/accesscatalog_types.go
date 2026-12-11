@@ -93,7 +93,7 @@ type ClaimCondition struct {
 	// Values is a set of accepted values for Claim (any one matches).
 	// +optional
 	// +listType=set
-	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:MaxItems=256
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=256
 	Values []string `json:"values,omitempty"`
@@ -101,7 +101,7 @@ type ClaimCondition struct {
 	// NotValues is a set of disallowed values for Claim (none may be present).
 	// +optional
 	// +listType=set
-	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:MaxItems=32
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=256
 	NotValues []string `json:"notValues,omitempty"`
@@ -112,6 +112,13 @@ type ClaimCondition struct {
 //
 // +kubebuilder:validation:XValidation:rule="self.source != 'kubernetes' || self.when.all(w, w.claim in ['username', 'uid', 'groups'] || (w.claim.startsWith('extra.') && size(w.claim) > 6))",message="kubernetes approver claims must be username, uid, groups, or extra.<key>"
 type Approver struct {
+	// Name uniquely identifies this approver entry in the catalog and in
+	// status.approver.entry and status.decisionEntry.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=40
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
 	// Source names the approval source: kubernetes for direct Kubernetes
 	// users, or an external source bound in the admission policy (for example
 	// sso or slack).
@@ -120,14 +127,17 @@ type Approver struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`
 	Source string `json:"source"`
 
-	// When lists the claim conditions that must all hold for this entry to match.
-	// +listType=atomic
+	// When lists the claim conditions that must all hold for this entry to
+	// match. Each claim appears at most once.
+	// +listType=map
+	// +listMapKey=claim
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:MaxItems=8
 	When []ClaimCondition `json:"when"`
 
 	// Grants restricts this approver to the named catalog grants. When empty,
-	// the approver may act on any grant.
+	// the approver may act on any grant. Entries referencing an unknown grant
+	// match nothing.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=32
@@ -138,8 +148,6 @@ type Approver struct {
 }
 
 // AccessCatalogSpec defines who may request access and the grants they may request.
-//
-// +kubebuilder:validation:XValidation:rule="self.approvers.all(a, !has(a.grants) || a.grants.all(gn, self.grants.exists(g, g.name == gn)))",message="every name in approvers[].grants must match a grant in spec.grants"
 type AccessCatalogSpec struct {
 	// Subjects are the ServiceAccounts that may create AccessRequests. A grant
 	// is bound only to the subject that requested it.
@@ -152,9 +160,10 @@ type AccessCatalogSpec struct {
 
 	// Approvers may approve, deny, and revoke requests. The admission policy
 	// and the controllers refuse approvals from anyone else.
-	// +listType=atomic
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:MaxItems=256
 	Approvers []Approver `json:"approvers"`
 
 	// Grants are the capabilities subjects can ask for.

@@ -8,13 +8,16 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -53,6 +56,10 @@ const ReasonApproverNotListed = "ApproverNotListed"
 // its approver is no longer an approver in the AccessCatalog.
 const ReasonApproverRemoved = "ApproverRemoved"
 
+// ReasonInvalidApproverGrants is the Warning event reason emitted on an
+// AccessCatalog when an approver entry references grants not in spec.grants.
+const ReasonInvalidApproverGrants = "InvalidApproverGrants"
+
 type AccessRequestReconciler struct {
 	client.Client
 
@@ -60,12 +67,17 @@ type AccessRequestReconciler struct {
 	// (before granting, before marking Expired, and during orphan cleanup).
 	APIReader client.Reader
 
+	// Recorder emits Warning events on the AccessCatalog for invalid entries.
+	Recorder events.EventRecorder
+
 	Providers      []provider.Provider
 	Namespace      string
 	PendingTimeout time.Duration
 	Clock          func() time.Time
 
-	providerMap map[string]provider.Provider
+	providerMap  map[string]provider.Provider
+	warnMu       sync.Mutex
+	lastWarnedRV string
 }
 
 // CacheOptions scopes AccessRequests to namespace, AccessCatalogs to the
@@ -704,9 +716,32 @@ func setGrantedCondition(ar *v1alpha1.AccessRequest, status metav1.ConditionStat
 	})
 }
 
+func (r *AccessRequestReconciler) warnInvalidApproverGrants(ac *v1alpha1.AccessCatalog) {
+	if ac == nil || r.Recorder == nil {
+		return
+	}
+	r.warnMu.Lock()
+	if ac.ResourceVersion != "" && ac.ResourceVersion == r.lastWarnedRV {
+		r.warnMu.Unlock()
+		return
+	}
+	r.lastWarnedRV = ac.ResourceVersion
+	r.warnMu.Unlock()
+
+	for _, a := range ac.Spec.Approvers {
+		if unknown := catalog.UnknownApproverGrants(ac, a); len(unknown) > 0 {
+			r.Recorder.Eventf(ac, nil, corev1.EventTypeWarning, ReasonInvalidApproverGrants, "ValidateCatalog",
+				"approver %q references unknown grants (%s) and matches nothing", a.Name, strings.Join(unknown, ", "))
+		}
+	}
+}
+
 func (r *AccessRequestReconciler) requestsForCatalog(ctx context.Context, obj client.Object) []reconcile.Request {
 	if obj.GetName() != v1alpha1.DefaultAccessCatalogName {
 		return nil
+	}
+	if ac, ok := obj.(*v1alpha1.AccessCatalog); ok {
+		r.warnInvalidApproverGrants(ac)
 	}
 	var list v1alpha1.AccessRequestList
 	if err := r.List(ctx, &list, client.InNamespace(r.namespace())); err != nil {
@@ -723,6 +758,9 @@ func (r *AccessRequestReconciler) requestsForCatalog(ctx context.Context, obj cl
 func (r *AccessRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if len(r.Providers) == 0 {
 		return errors.New("at least one provider must be configured")
+	}
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorder("jita-controller")
 	}
 	r.providerMap = make(map[string]provider.Provider, len(r.Providers))
 	names := make([]string, 0, len(r.Providers))

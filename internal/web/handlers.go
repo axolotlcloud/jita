@@ -259,7 +259,11 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		ar.Status.Phase = v1alpha1.PhaseApproved
 		ar.Status.ApprovedBy = v.sess.approvedBy()
 		ar.Status.ApprovedAt = &now
-		ar.Status.Approver = &v1alpha1.ApproverDetails{DisplayName: v.sess.approverDisplayName(), Claims: match.Claims}
+		ar.Status.Approver = &v1alpha1.ApproverDetails{
+			Entry:       match.Approver.Name,
+			DisplayName: v.sess.approverDisplayName(),
+			Claims:      match.Claims,
+		}
 	case "deny", "revoke":
 		ar.Status.Phase = v1alpha1.PhaseDenied
 		if action == "revoke" {
@@ -268,6 +272,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		ar.Status.DecidedBy = v.sess.approvedBy()
 		ar.Status.DecidedAt = &now
 		ar.Status.DecisionReason = note
+		ar.Status.DecisionEntry = match.Approver.Name
 	}
 	logAttrs := []any{
 		"action", action, "request", ar.Name, "grant", ar.Spec.Grant, "target", ar.Spec.Target,

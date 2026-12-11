@@ -56,7 +56,8 @@ spec:
                     grants:
                       description: |-
                         Grants restricts this approver to the named catalog grants. When empty,
-                        the approver may act on any grant.
+                        the approver may act on any grant. Entries referencing an unknown grant
+                        match nothing.
                       items:
                         maxLength: 40
                         minLength: 1
@@ -65,6 +66,14 @@ spec:
                       maxItems: 32
                       type: array
                       x-kubernetes-list-type: set
+                    name:
+                      description: |-
+                        Name uniquely identifies this approver entry in the catalog and in
+                        status.approver.entry and status.decisionEntry.
+                      maxLength: 40
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
                     source:
                       description: |-
                         Source names the approval source: kubernetes for direct Kubernetes
@@ -75,8 +84,9 @@ spec:
                       pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
                       type: string
                     when:
-                      description: When lists the claim conditions that must all hold
-                        for this entry to match.
+                      description: |-
+                        When lists the claim conditions that must all hold for this entry to
+                        match. Each claim appears at most once.
                       items:
                         description: |-
                           ClaimCondition matches when the named claim holds at least one value from
@@ -99,7 +109,7 @@ spec:
                               maxLength: 256
                               minLength: 1
                               type: string
-                            maxItems: 8
+                            maxItems: 32
                             type: array
                             x-kubernetes-list-type: set
                           values:
@@ -109,7 +119,7 @@ spec:
                               maxLength: 256
                               minLength: 1
                               type: string
-                            maxItems: 8
+                            maxItems: 256
                             type: array
                             x-kubernetes-list-type: set
                         required:
@@ -119,11 +129,14 @@ spec:
                         - message: set at least one of values or notValues
                           rule: (has(self.values) && self.values.size() > 0) || (has(self.notValues)
                             && self.notValues.size() > 0)
-                      maxItems: 4
+                      maxItems: 8
                       minItems: 1
                       type: array
-                      x-kubernetes-list-type: atomic
+                      x-kubernetes-list-map-keys:
+                      - claim
+                      x-kubernetes-list-type: map
                   required:
+                  - name
                   - source
                   - when
                   type: object
@@ -133,10 +146,12 @@ spec:
                     rule: self.source != 'kubernetes' || self.when.all(w, w.claim
                       in ['username', 'uid', 'groups'] || (w.claim.startsWith('extra.')
                       && size(w.claim) > 6))
-                maxItems: 32
+                maxItems: 256
                 minItems: 1
                 type: array
-                x-kubernetes-list-type: atomic
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               grants:
                 description: Grants are the capabilities subjects can ask for.
                 items:
@@ -236,10 +251,6 @@ spec:
             - grants
             - subjects
             type: object
-            x-kubernetes-validations:
-            - message: every name in approvers[].grants must match a grant in spec.grants
-              rule: self.approvers.all(a, !has(a.grants) || a.grants.all(gn, self.grants.exists(g,
-                g.name == gn)))
         required:
         - spec
         type: object

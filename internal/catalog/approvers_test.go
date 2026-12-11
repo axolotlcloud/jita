@@ -10,49 +10,56 @@ import (
 
 func approverCatalog() *v1alpha1.AccessCatalog {
 	ac := testAccessCatalog()
+	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:     "pod-exec",
+		Provider: "kubernetes",
+		Target:   v1alpha1.TargetRequired,
+	})
 	ac.Spec.Approvers = []v1alpha1.Approver{
-		{Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}},
-		{Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform-admins", "sre"}}}},
-		{Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"system:serviceaccounts"}}}},
-		{Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:ops:approver-bot"}}}},
-		{Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
-		{Source: KubernetesSource, When: []v1alpha1.ClaimCondition{
+		{Name: "k8s-alice", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}},
+		{Name: "k8s-admins", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform-admins", "sre"}}}},
+		{Name: "k8s-sa-group", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"system:serviceaccounts"}}}},
+		{Name: "k8s-bot", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:ops:approver-bot"}}}},
+		{Name: "k8s-pod-leads", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
+		{Name: "k8s-ops-prod", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"ops"}},
 			{Claim: "extra.env", Values: []string{"prod"}},
 		}},
-		{Source: KubernetesSource, When: []v1alpha1.ClaimCondition{
+		{Name: "k8s-oncall", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"oncall"}, NotValues: []string{"contractors", "interns"}},
 		}},
-		{Source: KubernetesSource, When: []v1alpha1.ClaimCondition{
+		{Name: "k8s-not-blocked", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "username", NotValues: []string{"blocked-user"}},
 		}, Grants: []string{"cluster-admin"}},
-		{Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-bob"}}}},
-		{Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"carol@example.com"}}}},
-		{Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}},
-		{Source: "sso", When: []v1alpha1.ClaimCondition{
+		{Name: "k8s-bad-grant", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"bad-grant-user"}}}, Grants: []string{"pod-exec", "no-such-grant"}},
+		{Name: "sso-bob", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-bob"}}}},
+		{Name: "sso-carol", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"carol@example.com"}}}},
+		{Name: "sso-approvers", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}},
+		{Name: "sso-sec", Source: "sso", When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"sec-team"}},
 			{Claim: "amr", Values: []string{"mfa", "hwk"}},
 		}, Grants: []string{"cluster-admin"}},
-		{Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"app-leads"}}}, Grants: []string{"pod-exec"}},
-		{Source: "sso", When: []v1alpha1.ClaimCondition{
+		{Name: "sso-app-leads", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"app-leads"}}}, Grants: []string{"pod-exec"}},
+		{Name: "sso-staff", Source: "sso", When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", Values: []string{"staff"}, NotValues: []string{"suspended"}},
 		}},
-		{Source: "sso", When: []v1alpha1.ClaimCondition{
+		{Name: "sso-internal", Source: "sso", When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", NotValues: []string{"external"}},
 		}, Grants: []string{"pod-exec"}},
-		{Source: "other-idp", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-dave"}}}},
+		{Name: "sso-bad-grant", Source: "sso", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-bad-grant"}}}, Grants: []string{"no-such-grant"}},
+		{Name: "other-dave", Source: "other-idp", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-dave"}}}},
 	}
 	return ac
 }
 
 func claimsEqual(a, b map[string]v1alpha1.ClaimRecord) bool {
 	return maps.EqualFunc(a, b, func(x, y v1alpha1.ClaimRecord) bool {
-		return slices.Equal(x.Matched, y.Matched) && slices.Equal(x.Absent, y.Absent)
+		return x.Matched == y.Matched && slices.Equal(x.Absent, y.Absent)
 	})
 }
 
-func matched(vals ...string) v1alpha1.ClaimRecord {
-	return v1alpha1.ClaimRecord{Matched: vals}
+func matched(val string) v1alpha1.ClaimRecord {
+	return v1alpha1.ClaimRecord{Matched: val}
 }
 
 func TestParseApprovedBy(t *testing.T) {
@@ -86,6 +93,7 @@ func TestMatchSourceApprover(t *testing.T) {
 		claims     map[string][]string
 		grant      string
 		ok         bool
+		wantEntry  string
 		wantClaims map[string]v1alpha1.ClaimRecord
 	}{
 		{
@@ -94,7 +102,14 @@ func TestMatchSourceApprover(t *testing.T) {
 			claims:     map[string][]string{"sub": {"sub-bob"}},
 			grant:      "pod-exec",
 			ok:         true,
+			wantEntry:  "sso-bob",
 			wantClaims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob")},
+		},
+		{
+			name:   "entry referencing unknown grant matches nothing",
+			source: "sso",
+			claims: map[string][]string{"sub": {"sub-bad-grant"}, "groups": {"external"}},
+			grant:  "pod-exec",
 		},
 		{
 			name:   "subject from another source",
@@ -108,6 +123,7 @@ func TestMatchSourceApprover(t *testing.T) {
 			claims:     map[string][]string{"sub": {"x"}, "email": {"carol@example.com"}},
 			grant:      "pod-exec",
 			ok:         true,
+			wantEntry:  "sso-carol",
 			wantClaims: map[string]v1alpha1.ClaimRecord{"email": matched("carol@example.com")},
 		},
 		{
@@ -122,6 +138,7 @@ func TestMatchSourceApprover(t *testing.T) {
 			claims:     map[string][]string{"sub": {"x"}, "groups": {"dev", "sec-team"}, "amr": {"pwd", "hwk"}},
 			grant:      "cluster-admin",
 			ok:         true,
+			wantEntry:  "sso-sec",
 			wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("sec-team"), "amr": matched("hwk")},
 		},
 		{
@@ -142,6 +159,7 @@ func TestMatchSourceApprover(t *testing.T) {
 			claims:     map[string][]string{"groups": {"app-leads"}},
 			grant:      "pod-exec",
 			ok:         true,
+			wantEntry:  "sso-app-leads",
 			wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("app-leads")},
 		},
 		{
@@ -156,6 +174,7 @@ func TestMatchSourceApprover(t *testing.T) {
 			claims:     map[string][]string{"groups": {"app-leads"}},
 			grant:      "",
 			ok:         true,
+			wantEntry:  "sso-app-leads",
 			wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("app-leads")},
 		},
 		{
@@ -164,6 +183,7 @@ func TestMatchSourceApprover(t *testing.T) {
 			claims:     map[string][]string{"groups": {"app-leads", "approvers"}},
 			grant:      "cluster-admin",
 			ok:         true,
+			wantEntry:  "sso-approvers",
 			wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("approvers")},
 		},
 		{
@@ -172,7 +192,8 @@ func TestMatchSourceApprover(t *testing.T) {
 			claims:     map[string][]string{"groups": {"staff", "eng"}},
 			grant:      "cluster-admin",
 			ok:         true,
-			wantClaims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"staff"}, Absent: []string{"suspended"}}},
+			wantEntry:  "sso-staff",
+			wantClaims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: "staff", Absent: []string{"suspended"}}},
 		},
 		{
 			name:   "values and notValues rejected when disallowed value present",
@@ -186,6 +207,7 @@ func TestMatchSourceApprover(t *testing.T) {
 			claims:     map[string][]string{"groups": {"eng"}},
 			grant:      "pod-exec",
 			ok:         true,
+			wantEntry:  "sso-internal",
 			wantClaims: map[string]v1alpha1.ClaimRecord{"groups": {Absent: []string{"external"}}},
 		},
 		{
@@ -201,8 +223,8 @@ func TestMatchSourceApprover(t *testing.T) {
 			if ok != tc.ok {
 				t.Fatalf("ok = %v, want %v", ok, tc.ok)
 			}
-			if ok && !claimsEqual(m.Claims, tc.wantClaims) {
-				t.Fatalf("claims = %+v, want %+v", m.Claims, tc.wantClaims)
+			if ok && (m.Approver.Name != tc.wantEntry || !claimsEqual(m.Claims, tc.wantClaims)) {
+				t.Fatalf("got entry=%q claims=%+v, want entry=%q claims=%+v", m.Approver.Name, m.Claims, tc.wantEntry, tc.wantClaims)
 			}
 		})
 	}
@@ -217,31 +239,34 @@ func TestIsApprover(t *testing.T) {
 		details    *v1alpha1.ApproverDetails
 		want       bool
 	}{
-		{name: "kubernetes username", grant: "pod-exec", approvedBy: "kubernetes:alice", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}, want: true},
+		{name: "kubernetes username", grant: "pod-exec", approvedBy: "kubernetes:alice", details: &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}, want: true},
+		{name: "missing entry rejected", grant: "pod-exec", approvedBy: "kubernetes:alice", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}},
+		{name: "wrong entry rejected even when another entry would match", grant: "pod-exec", approvedBy: "kubernetes:alice", details: &v1alpha1.ApproverDetails{Entry: "k8s-admins", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}},
+		{name: "entry with unknown grant rejected", grant: "pod-exec", approvedBy: "kubernetes:bad-grant-user", details: &v1alpha1.ApproverDetails{Entry: "k8s-bad-grant", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("bad-grant-user")}}},
 		{name: "missing claims rejected", grant: "pod-exec", approvedBy: "kubernetes:alice"},
-		{name: "unprefixed username rejected", grant: "pod-exec", approvedBy: "alice", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}},
-		{name: "tampered username claim rejected", grant: "pod-exec", approvedBy: "kubernetes:mallory", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}},
-		{name: "tampered absent username claim rejected", grant: "cluster-admin", approvedBy: "kubernetes:blocked-user", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}}},
-		{name: "kubernetes username notValues allows other human", grant: "cluster-admin", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}}, want: true},
-		{name: "service account rejected by username notValues only", grant: "cluster-admin", approvedBy: "kubernetes:system:serviceaccount:ops:other", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}}},
-		{name: "kubernetes any-of groups", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("sre")}}, want: true},
-		{name: "kubernetes multi-condition with extra claim", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("ops"), "extra.env": matched("prod")}}, want: true},
-		{name: "kubernetes multi-condition missing extra claim", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("ops")}}},
-		{name: "kubernetes values and notValues satisfied", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"oncall"}, Absent: []string{"contractors", "interns"}}}}, want: true},
-		{name: "kubernetes values and notValues missing one absent value", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"oncall"}, Absent: []string{"contractors"}}}}},
-		{name: "overlapping matched and absent rejected", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"oncall"}, Absent: []string{"oncall", "contractors", "interns"}}}}},
-		{name: "kubernetes grant-scoped group allowed", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("pod-leads")}}, want: true},
-		{name: "kubernetes grant-scoped group denied for other grant", grant: "cluster-admin", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("pod-leads")}}},
-		{name: "service account listed by username", grant: "pod-exec", approvedBy: "kubernetes:system:serviceaccount:ops:approver-bot", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matched("system:serviceaccount:ops:approver-bot")}}, want: true},
-		{name: "service account through system:serviceaccounts group rejected", grant: "pod-exec", approvedBy: "kubernetes:system:serviceaccount:jita-system:jita-controller", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("system:serviceaccounts")}}},
-		{name: "service account through named group rejected", grant: "pod-exec", approvedBy: "kubernetes:system:serviceaccount:jita-system:jita-controller", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("platform-admins")}}},
-		{name: "sso sub", grant: "pod-exec", approvedBy: "sso:sub-bob", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob")}}, want: true},
-		{name: "sso tampered sub claim rejected", grant: "pod-exec", approvedBy: "sso:sub-mallory", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob")}}},
-		{name: "sso multi-condition AND", grant: "cluster-admin", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("sec-team"), "amr": matched("mfa")}}, want: true},
-		{name: "sso multi-condition missing one claim", grant: "cluster-admin", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("sec-team")}}},
-		{name: "sso values and notValues satisfied", grant: "cluster-admin", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"staff"}, Absent: []string{"suspended"}}}}, want: true},
-		{name: "sso notValues only satisfied", grant: "pod-exec", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": {Absent: []string{"external"}}}}, want: true},
-		{name: "sso group from another source rejected", grant: "pod-exec", approvedBy: "other-idp:x", details: &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("approvers")}}},
+		{name: "unprefixed username rejected", grant: "pod-exec", approvedBy: "alice", details: &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}},
+		{name: "tampered username claim rejected", grant: "pod-exec", approvedBy: "kubernetes:mallory", details: &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}},
+		{name: "tampered absent username claim rejected", grant: "cluster-admin", approvedBy: "kubernetes:blocked-user", details: &v1alpha1.ApproverDetails{Entry: "k8s-not-blocked", Claims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}}},
+		{name: "kubernetes username notValues allows other human", grant: "cluster-admin", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Entry: "k8s-not-blocked", Claims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}}, want: true},
+		{name: "service account rejected by username notValues only", grant: "cluster-admin", approvedBy: "kubernetes:system:serviceaccount:ops:other", details: &v1alpha1.ApproverDetails{Entry: "k8s-not-blocked", Claims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}}},
+		{name: "kubernetes any-of groups", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Entry: "k8s-admins", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("sre")}}, want: true},
+		{name: "kubernetes multi-condition with extra claim", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Entry: "k8s-ops-prod", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("ops"), "extra.env": matched("prod")}}, want: true},
+		{name: "kubernetes multi-condition missing extra claim", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Entry: "k8s-ops-prod", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("ops")}}},
+		{name: "kubernetes values and notValues satisfied", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Entry: "k8s-oncall", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: "oncall", Absent: []string{"contractors", "interns"}}}}, want: true},
+		{name: "kubernetes values and notValues missing one absent value", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Entry: "k8s-oncall", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: "oncall", Absent: []string{"contractors"}}}}},
+		{name: "overlapping matched and absent rejected", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Entry: "k8s-oncall", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: "oncall", Absent: []string{"oncall", "contractors", "interns"}}}}},
+		{name: "kubernetes grant-scoped group allowed", grant: "pod-exec", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Entry: "k8s-pod-leads", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("pod-leads")}}, want: true},
+		{name: "kubernetes grant-scoped group denied for other grant", grant: "cluster-admin", approvedBy: "kubernetes:heidi", details: &v1alpha1.ApproverDetails{Entry: "k8s-pod-leads", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("pod-leads")}}},
+		{name: "service account listed by username", grant: "pod-exec", approvedBy: "kubernetes:system:serviceaccount:ops:approver-bot", details: &v1alpha1.ApproverDetails{Entry: "k8s-bot", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("system:serviceaccount:ops:approver-bot")}}, want: true},
+		{name: "service account through system:serviceaccounts group rejected", grant: "pod-exec", approvedBy: "kubernetes:system:serviceaccount:jita-system:jita-controller", details: &v1alpha1.ApproverDetails{Entry: "k8s-sa-group", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("system:serviceaccounts")}}},
+		{name: "service account through named group rejected", grant: "pod-exec", approvedBy: "kubernetes:system:serviceaccount:jita-system:jita-controller", details: &v1alpha1.ApproverDetails{Entry: "k8s-admins", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("platform-admins")}}},
+		{name: "sso sub", grant: "pod-exec", approvedBy: "sso:sub-bob", details: &v1alpha1.ApproverDetails{Entry: "sso-bob", Claims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob")}}, want: true},
+		{name: "sso tampered sub claim rejected", grant: "pod-exec", approvedBy: "sso:sub-mallory", details: &v1alpha1.ApproverDetails{Entry: "sso-bob", Claims: map[string]v1alpha1.ClaimRecord{"sub": matched("sub-bob")}}},
+		{name: "sso multi-condition AND", grant: "cluster-admin", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Entry: "sso-sec", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("sec-team"), "amr": matched("mfa")}}, want: true},
+		{name: "sso multi-condition missing one claim", grant: "cluster-admin", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Entry: "sso-sec", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("sec-team")}}},
+		{name: "sso values and notValues satisfied", grant: "cluster-admin", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Entry: "sso-staff", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: "staff", Absent: []string{"suspended"}}}}, want: true},
+		{name: "sso notValues only satisfied", grant: "pod-exec", approvedBy: "sso:x", details: &v1alpha1.ApproverDetails{Entry: "sso-internal", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Absent: []string{"external"}}}}, want: true},
+		{name: "sso group from another source rejected", grant: "pod-exec", approvedBy: "other-idp:x", details: &v1alpha1.ApproverDetails{Entry: "sso-approvers", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("approvers")}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -250,23 +275,23 @@ func TestIsApprover(t *testing.T) {
 			}
 		})
 	}
-	if IsApprover(nil, "pod-exec", "kubernetes:alice", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}) {
+	if IsApprover(nil, "pod-exec", "kubernetes:alice", &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}) {
 		t.Fatal("IsApprover with a nil catalog must be false")
 	}
 }
 
 func TestExternalIdentitiesNeverMatchKubernetesEntries(t *testing.T) {
 	ac := &v1alpha1.AccessCatalog{Spec: v1alpha1.AccessCatalogSpec{Approvers: []v1alpha1.Approver{
-		{Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform"}}}},
-		{Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"sso:sub-x"}}}},
+		{Name: "k8s-platform", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform"}}}},
+		{Name: "k8s-lookalike", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"sso:sub-x"}}}},
 	}}}
-	if IsApprover(ac, "pod-exec", "sso:anyone", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("platform")}}) {
+	if IsApprover(ac, "pod-exec", "sso:anyone", &v1alpha1.ApproverDetails{Entry: "k8s-platform", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("platform")}}) {
 		t.Fatal("an external source identity matched a kubernetes group approver")
 	}
-	if IsApprover(ac, "pod-exec", "sso:sub-x", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}) {
+	if IsApprover(ac, "pod-exec", "sso:sub-x", &v1alpha1.ApproverDetails{Entry: "k8s-lookalike", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}) {
 		t.Fatal("an external source identity matched a kubernetes username approver")
 	}
-	if !IsApprover(ac, "pod-exec", "kubernetes:sso:sub-x", &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}) {
+	if !IsApprover(ac, "pod-exec", "kubernetes:sso:sub-x", &v1alpha1.ApproverDetails{Entry: "k8s-lookalike", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}) {
 		t.Fatal("a kubernetes user whose username contains a colon should match under kubernetes:")
 	}
 }
@@ -275,15 +300,15 @@ func TestApproverClaimValues(t *testing.T) {
 	got := ApproverClaimValues(approverCatalog(), "sso")
 	if !slices.Equal(got["groups"], []string{"approvers", "sec-team", "app-leads", "staff", "suspended", "external"}) ||
 		!slices.Equal(got["amr"], []string{"mfa", "hwk"}) ||
-		!slices.Equal(got["sub"], []string{"sub-bob"}) {
+		!slices.Equal(got["sub"], []string{"sub-bob", "sub-bad-grant"}) {
 		t.Fatalf("ApproverClaimValues = %v", got)
 	}
 }
 
 func TestFormatClaims(t *testing.T) {
 	got := FormatClaims(map[string]v1alpha1.ClaimRecord{
-		"groups": {Matched: []string{"staff"}, Absent: []string{"suspended"}},
-		"amr":    {Matched: []string{"mfa"}},
+		"groups": {Matched: "staff", Absent: []string{"suspended"}},
+		"amr":    {Matched: "mfa"},
 	})
 	if got != "amr=mfa; groups=staff; groups!=suspended" {
 		t.Fatalf("FormatClaims = %q", got)
@@ -300,18 +325,20 @@ func TestMatchKubernetesApprover(t *testing.T) {
 		extra      map[string][]string
 		grant      string
 		ok         bool
+		wantEntry  string
 		wantClaims map[string]v1alpha1.ClaimRecord
 	}{
-		{name: "username", username: "alice", groups: []string{"platform-admins"}, grant: "pod-exec", ok: true, wantClaims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}},
-		{name: "group any-of", username: "heidi", groups: []string{"system:authenticated", "sre"}, grant: "pod-exec", ok: true, wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("sre")}},
-		{name: "multi-condition with extra", username: "heidi", groups: []string{"ops"}, extra: map[string][]string{"env": {"prod"}}, grant: "pod-exec", ok: true, wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("ops"), "extra.env": matched("prod")}},
-		{name: "values and notValues satisfied", username: "heidi", groups: []string{"oncall"}, grant: "pod-exec", ok: true, wantClaims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"oncall"}, Absent: []string{"contractors", "interns"}}}},
+		{name: "username", username: "alice", groups: []string{"platform-admins"}, grant: "pod-exec", ok: true, wantEntry: "k8s-alice", wantClaims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}},
+		{name: "entry with unknown grant skipped", username: "bad-grant-user", grant: "pod-exec"},
+		{name: "group any-of", username: "heidi", groups: []string{"system:authenticated", "sre"}, grant: "pod-exec", ok: true, wantEntry: "k8s-admins", wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("sre")}},
+		{name: "multi-condition with extra", username: "heidi", groups: []string{"ops"}, extra: map[string][]string{"env": {"prod"}}, grant: "pod-exec", ok: true, wantEntry: "k8s-ops-prod", wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("ops"), "extra.env": matched("prod")}},
+		{name: "values and notValues satisfied", username: "heidi", groups: []string{"oncall"}, grant: "pod-exec", ok: true, wantEntry: "k8s-oncall", wantClaims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: "oncall", Absent: []string{"contractors", "interns"}}}},
 		{name: "values and notValues rejected when contractor", username: "heidi", groups: []string{"oncall", "contractors"}, grant: "pod-exec"},
-		{name: "notValues only on username for human", username: "heidi", grant: "cluster-admin", ok: true, wantClaims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}},
+		{name: "notValues only on username for human", username: "heidi", grant: "cluster-admin", ok: true, wantEntry: "k8s-not-blocked", wantClaims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}},
 		{name: "notValues only on username rejects blocked user", username: "blocked-user", grant: "cluster-admin"},
-		{name: "grant-scoped group matches", username: "heidi", groups: []string{"pod-leads"}, grant: "pod-exec", ok: true, wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("pod-leads")}},
-		{name: "grant-scoped group skips unlisted grant", username: "heidi", groups: []string{"pod-leads"}, grant: "cluster-admin", ok: true, wantClaims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}},
-		{name: "service account by username", username: "system:serviceaccount:ops:approver-bot", grant: "pod-exec", ok: true, wantClaims: map[string]v1alpha1.ClaimRecord{"username": matched("system:serviceaccount:ops:approver-bot")}},
+		{name: "grant-scoped group matches", username: "heidi", groups: []string{"pod-leads"}, grant: "pod-exec", ok: true, wantEntry: "k8s-pod-leads", wantClaims: map[string]v1alpha1.ClaimRecord{"groups": matched("pod-leads")}},
+		{name: "grant-scoped group skips unlisted grant", username: "heidi", groups: []string{"pod-leads"}, grant: "cluster-admin", ok: true, wantEntry: "k8s-not-blocked", wantClaims: map[string]v1alpha1.ClaimRecord{"username": {Absent: []string{"blocked-user"}}}},
+		{name: "service account by username", username: "system:serviceaccount:ops:approver-bot", grant: "pod-exec", ok: true, wantEntry: "k8s-bot", wantClaims: map[string]v1alpha1.ClaimRecord{"username": matched("system:serviceaccount:ops:approver-bot")}},
 		{name: "service account never by group", username: "system:serviceaccount:jita-system:jita-controller", groups: []string{"system:serviceaccounts", "platform-admins"}, grant: "pod-exec"},
 		{name: "service account never by username notValues only", username: "system:serviceaccount:jita-system:jita-controller", grant: "cluster-admin"},
 	}
@@ -321,8 +348,8 @@ func TestMatchKubernetesApprover(t *testing.T) {
 			if ok != tc.ok {
 				t.Fatalf("ok = %v, want %v", ok, tc.ok)
 			}
-			if ok && !claimsEqual(m.Claims, tc.wantClaims) {
-				t.Fatalf("claims = %+v, want %+v", m.Claims, tc.wantClaims)
+			if ok && (m.Approver.Name != tc.wantEntry || !claimsEqual(m.Claims, tc.wantClaims)) {
+				t.Fatalf("got entry=%q claims=%+v, want entry=%q claims=%+v", m.Approver.Name, m.Claims, tc.wantEntry, tc.wantClaims)
 			}
 		})
 	}

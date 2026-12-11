@@ -94,9 +94,9 @@ func testCatalog() *v1alpha1.AccessCatalog {
 		Spec: v1alpha1.AccessCatalogSpec{
 			Subjects: []v1alpha1.ServiceAccountReference{{Namespace: "agents", Name: "build-agent"}},
 			Approvers: []v1alpha1.Approver{
-				{Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-erin"}}}},
-				{Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}},
-				{Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
+				{Name: "sso-erin", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-erin"}}}},
+				{Name: "sso-approvers", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}}},
+				{Name: "sso-pod-leads", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
 			},
 			Grants: []v1alpha1.CatalogGrant{
 				{Name: "pod-exec", Provider: "kubernetes", Target: v1alpha1.TargetRequired, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
@@ -413,8 +413,8 @@ func TestApproveDenyRevoke(t *testing.T) {
 	}
 	ar := e.request(t, "pod-exec-a1")
 	if ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.ApprovedBy != "sso:sub-erin" ||
-		ar.Status.Approver == nil || ar.Status.Approver.DisplayName != "Erin Example" ||
-		len(ar.Status.Approver.Claims["sub"].Matched) != 1 || ar.Status.Approver.Claims["sub"].Matched[0] != "sub-erin" || ar.Status.ApprovedAt == nil {
+		ar.Status.Approver == nil || ar.Status.Approver.Entry != "sso-erin" || ar.Status.Approver.DisplayName != "Erin Example" ||
+		ar.Status.Approver.Claims["sub"].Matched != "sub-erin" || ar.Status.ApprovedAt == nil {
 		t.Fatalf("status after approve = %+v", ar.Status)
 	}
 	if body := e.get("/?done=approve&r=pod-exec-a1", erin).Body.String(); !strings.Contains(body, "Approved pod-exec for agents/build-agent.") {
@@ -643,7 +643,7 @@ func TestApproverIdentityShownFirst(t *testing.T) {
 	// Without displayName, the UI falls back to status.approvedBy alone.
 	arNoName := testRequest("pod-exec-d6", "pod-exec", "app", v1alpha1.PhaseGranted, "x")
 	arNoName.Status.ApprovedBy = "kubernetes:alice"
-	arNoName.Status.Approver = &v1alpha1.ApproverDetails{Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: []string{"alice"}}}}
+	arNoName.Status.Approver = &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}}}
 	e2 := newTestEnv(t, testCatalog(), arNoName)
 	body2 := e2.get("/requests/pod-exec-d6", e2.session("sub-erin", time.Minute)).Body.String()
 	if !strings.Contains(body2, `<span class="mono">kubernetes:alice</span>`) || strings.Contains(body2, `<span class="mono">kubernetes:alice</span> <span class="muted">(`) {
@@ -942,6 +942,7 @@ func TestMultiSourceAndMixUpDefense(t *testing.T) {
 	}
 	ac := testCatalog()
 	ac.Spec.Approvers = append(ac.Spec.Approvers, v1alpha1.Approver{
+		Name:   "google-bob",
 		Source: "google",
 		When:   []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"bob@example.com"}}},
 	})
@@ -1086,27 +1087,27 @@ func TestGrantScopedApproverInWeb(t *testing.T) {
 		t.Fatalf("approve in-scope grant = %d, want 303", rr.Code)
 	}
 	ar := e.request(t, "pod-exec-a1")
-	if ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.Approver == nil || len(ar.Status.Approver.Claims["groups"].Matched) != 1 || ar.Status.Approver.Claims["groups"].Matched[0] != "pod-leads" {
-		t.Fatalf("pod-exec approval = %+v, want claims groups={matched:[pod-leads]}", ar.Status)
+	if ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.Approver == nil || ar.Status.Approver.Entry != "sso-pod-leads" || ar.Status.Approver.Claims["groups"].Matched != "pod-leads" {
+		t.Fatalf("pod-exec approval = %+v, want entry=sso-pod-leads claims groups={matched:pod-leads}", ar.Status)
 	}
 
-	// A user in both pod-leads and approvers (all grants) records groups={matched:[approvers]} when approving cluster-admin.
+	// A user in both pod-leads and approvers (all grants) records groups={matched:approvers} when approving cluster-admin.
 	dual := e.session("sub-dual", time.Minute)
 	dual.Claims = map[string][]string{"groups": {"pod-leads", "approvers"}}
 	if rr := e.post("/requests/cluster-admin-b2/approve", dual, confirmed(dual, "ack", "1")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("approve cluster-admin as dual-group approver = %d, want 303", rr.Code)
 	}
 	ar2 := e.request(t, "cluster-admin-b2")
-	if ar2.Status.Phase != v1alpha1.PhaseApproved || ar2.Status.Approver == nil || len(ar2.Status.Approver.Claims["groups"].Matched) != 1 || ar2.Status.Approver.Claims["groups"].Matched[0] != "approvers" {
-		t.Fatalf("cluster-admin approval = %+v, want claims groups={matched:[approvers]}", ar2.Status)
+	if ar2.Status.Phase != v1alpha1.PhaseApproved || ar2.Status.Approver == nil || ar2.Status.Approver.Entry != "sso-approvers" || ar2.Status.Approver.Claims["groups"].Matched != "approvers" {
+		t.Fatalf("cluster-admin approval = %+v, want entry=sso-approvers claims groups={matched:approvers}", ar2.Status)
 	}
 }
 
 func TestNotValuesInWeb(t *testing.T) {
 	ac := testCatalog()
 	ac.Spec.Approvers = []v1alpha1.Approver{
-		{Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"staff"}, NotValues: []string{"contractors"}}}},
-		{Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", NotValues: []string{"external"}}}, Grants: []string{"pod-exec"}},
+		{Name: "sso-staff", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"staff"}, NotValues: []string{"contractors"}}}},
+		{Name: "sso-internal", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", NotValues: []string{"external"}}}, Grants: []string{"pod-exec"}},
 	}
 	e := newTestEnv(t,
 		ac,
@@ -1153,8 +1154,8 @@ func TestNotValuesInWeb(t *testing.T) {
 	}
 	ar := e.request(t, "cluster-admin-b2")
 	rec := ar.Status.Approver.Claims["groups"]
-	if len(rec.Matched) != 1 || rec.Matched[0] != "staff" || len(rec.Absent) != 1 || rec.Absent[0] != "contractors" {
-		t.Fatalf("staff approval claims = %+v, want matched:[staff] absent:[contractors]", rec)
+	if rec.Matched != "staff" || len(rec.Absent) != 1 || rec.Absent[0] != "contractors" {
+		t.Fatalf("staff approval claims = %+v, want matched:staff absent:[contractors]", rec)
 	}
 
 	// Non-external user without staff matches the notValues-only entry for pod-exec.
@@ -1165,7 +1166,7 @@ func TestNotValuesInWeb(t *testing.T) {
 	}
 	ar2 := e.request(t, "pod-exec-a1")
 	rec2 := ar2.Status.Approver.Claims["groups"]
-	if len(rec2.Matched) != 0 || len(rec2.Absent) != 1 || rec2.Absent[0] != "external" {
+	if rec2.Matched != "" || len(rec2.Absent) != 1 || rec2.Absent[0] != "external" {
 		t.Fatalf("notValues-only approval claims = %+v, want absent:[external]", rec2)
 	}
 }

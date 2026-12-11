@@ -9,6 +9,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -415,8 +416,9 @@ func TestApproverNotValueAddedRevokes(t *testing.T) {
 			ar.Status.Phase = v1alpha1.PhaseApproved
 			ar.Status.ApprovedBy = testSource + ":sub-frank"
 			ar.Status.Approver = &v1alpha1.ApproverDetails{
+				Entry:       "sso-approvers",
 				DisplayName: "Frank",
-				Claims:      map[string]v1alpha1.ClaimRecord{"groups": {Matched: []string{"approvers"}}},
+				Claims:      map[string]v1alpha1.ClaimRecord{"groups": {Matched: "approvers"}},
 			}
 			return e.c.Status().Update(e.ctx, &ar)
 		})
@@ -446,5 +448,58 @@ func TestApproverNotValueAddedRevokes(t *testing.T) {
 	e.waitBindingGone(t, granted)
 
 	approveAsApprovers(pendingKey)
+	e.wait(t, pendingKey, v1alpha1.PhaseDenied, ReasonApproverNotListed)
+}
+
+func TestInvalidApproverGrantsEmitsWarningEventAndMatchesNothing(t *testing.T) {
+	e := startCatalogEnv(t)
+
+	// Add an approver entry referencing a grant not in spec.grants.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		ac.Spec.Approvers = append(ac.Spec.Approvers, v1alpha1.Approver{
+			Name:   "broken-entry",
+			Source: "kubernetes",
+			When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"charlie"}}},
+			Grants: []string{"pod-exec", "no-such-grant"},
+		})
+	})
+
+	// Controller emits a Warning event on the AccessCatalog.
+	waitUntil(t, 15*time.Second, "Warning event InvalidApproverGrants on AccessCatalog", func() bool {
+		var list eventsv1.EventList
+		if err := e.c.List(e.ctx, &list); err != nil {
+			return false
+		}
+		for _, ev := range list.Items {
+			if ev.Regarding.Kind == "AccessCatalog" &&
+				ev.Regarding.Name == v1alpha1.DefaultAccessCatalogName &&
+				ev.Type == corev1.EventTypeWarning &&
+				ev.Reason == ReasonInvalidApproverGrants &&
+				strings.Contains(ev.Note, "broken-entry") &&
+				strings.Contains(ev.Note, "no-such-grant") {
+				return true
+			}
+		}
+		return false
+	})
+
+	// An approval claiming that broken entry is denied even for pod-exec.
+	pendingKey := e.request(t, "pod-exec", "app", 30*time.Minute)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var ar v1alpha1.AccessRequest
+		if err := e.c.Get(e.ctx, pendingKey, &ar); err != nil {
+			return err
+		}
+		ar.Status.Phase = v1alpha1.PhaseApproved
+		ar.Status.ApprovedBy = "kubernetes:charlie"
+		ar.Status.Approver = &v1alpha1.ApproverDetails{
+			Entry:  "broken-entry",
+			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "charlie"}},
+		}
+		return e.c.Status().Update(e.ctx, &ar)
+	})
+	if err != nil {
+		t.Fatalf("approve with broken entry: %v", err)
+	}
 	e.wait(t, pendingKey, v1alpha1.PhaseDenied, ReasonApproverNotListed)
 }

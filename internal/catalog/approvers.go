@@ -11,11 +11,20 @@ import (
 // KubernetesSource is the built-in approver source for direct Kubernetes users.
 const KubernetesSource = "kubernetes"
 
-var sourceNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
+var (
+	sourceNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
+	entryNamePattern  = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+)
 
 // ValidSourceName reports whether name matches the AccessCatalog source pattern.
 func ValidSourceName(name string) bool {
 	return len(name) >= 1 && len(name) <= 63 && sourceNamePattern.MatchString(name)
+}
+
+// ValidEntryName reports whether name matches the AccessCatalog approver entry
+// name pattern.
+func ValidEntryName(name string) bool {
+	return len(name) >= 1 && len(name) <= 40 && entryNamePattern.MatchString(name)
 }
 
 // ApprovedBy returns the <source>:<identity> value stored in status.approvedBy
@@ -38,6 +47,34 @@ func ParseApprovedBy(s string) (source, identity string, ok bool) {
 func IsSubjectApprovedBy(ac *v1alpha1.AccessCatalog, approvedBy string) bool {
 	src, id, ok := ParseApprovedBy(approvedBy)
 	return ok && src == KubernetesSource && IsSubjectUsername(ac, id)
+}
+
+// FindApprover looks up an approver entry in ac by its unique name.
+func FindApprover(ac *v1alpha1.AccessCatalog, name string) (v1alpha1.Approver, bool) {
+	if ac == nil || name == "" {
+		return v1alpha1.Approver{}, false
+	}
+	for _, a := range ac.Spec.Approvers {
+		if a.Name == name {
+			return a, true
+		}
+	}
+	return v1alpha1.Approver{}, false
+}
+
+// UnknownApproverGrants returns any grant names in a.Grants that do not exist
+// in ac.Spec.Grants. Entries with unknown grants match nothing.
+func UnknownApproverGrants(ac *v1alpha1.AccessCatalog, a v1alpha1.Approver) []string {
+	if ac == nil || len(a.Grants) == 0 {
+		return nil
+	}
+	var unknown []string
+	for _, gn := range a.Grants {
+		if _, found := FindGrant(ac, gn); !found {
+			unknown = append(unknown, gn)
+		}
+	}
+	return unknown
 }
 
 // ApproverMatch is the approver entry an identity matched and the minimal
@@ -67,7 +104,8 @@ func hasUsernameValuesCondition(when []v1alpha1.ClaimCondition) bool {
 }
 
 // matchConditions checks that every condition in when holds against claims
-// (exact match) and returns only the matched and verified-absent values.
+// (exact match) and returns one matched value and all verified-absent values
+// per claim.
 func matchConditions(when []v1alpha1.ClaimCondition, claims map[string][]string) (map[string]v1alpha1.ClaimRecord, bool) {
 	if len(when) == 0 {
 		return nil, false
@@ -77,21 +115,20 @@ func matchConditions(when []v1alpha1.ClaimCondition, claims map[string][]string)
 		if len(w.Values) == 0 && len(w.NotValues) == 0 {
 			return nil, false
 		}
+		if _, dup := out[w.Claim]; dup {
+			return nil, false
+		}
 		vals := claims[w.Claim]
-		rec := out[w.Claim]
+		var rec v1alpha1.ClaimRecord
 		if len(w.Values) > 0 {
-			found := ""
 			for _, v := range vals {
 				if slices.Contains(w.Values, v) {
-					found = v
+					rec.Matched = v
 					break
 				}
 			}
-			if found == "" {
+			if rec.Matched == "" {
 				return nil, false
-			}
-			if !slices.Contains(rec.Matched, found) {
-				rec.Matched = append(rec.Matched, found)
 			}
 		}
 		if len(w.NotValues) > 0 {
@@ -122,14 +159,7 @@ func satisfiesConditions(when []v1alpha1.ClaimCondition, recorded map[string]v1a
 			return false
 		}
 		if len(w.Values) > 0 {
-			matched := false
-			for _, v := range rec.Matched {
-				if slices.Contains(w.Values, v) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
+			if rec.Matched == "" || !slices.Contains(w.Values, rec.Matched) {
 				return false
 			}
 		}
@@ -149,7 +179,7 @@ func MatchSourceApprover(ac *v1alpha1.AccessCatalog, source string, claims map[s
 		return ApproverMatch{}, false
 	}
 	for _, a := range ac.Spec.Approvers {
-		if a.Source != source || !grantMatches(a, grant, true) {
+		if a.Source != source || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) {
 			continue
 		}
 		if matched, ok := matchConditions(a.When, claims); ok {
@@ -196,7 +226,7 @@ func MatchKubernetesApprover(
 	claims := KubernetesUserClaims(username, uid, groups, extra)
 	isSA := isServiceAccount(username)
 	for _, a := range ac.Spec.Approvers {
-		if a.Source != KubernetesSource || !grantMatches(a, grant, true) {
+		if a.Source != KubernetesSource || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) {
 			continue
 		}
 		if isSA && !hasUsernameValuesCondition(a.When) {
@@ -241,7 +271,7 @@ func recordConsistentWithIdentity(claims map[string]v1alpha1.ClaimRecord, claim,
 	if !ok {
 		return true
 	}
-	if len(rec.Matched) > 0 && (len(rec.Matched) != 1 || rec.Matched[0] != id) {
+	if rec.Matched != "" && rec.Matched != id {
 		return false
 	}
 	return !slices.Contains(rec.Absent, id)
@@ -249,21 +279,19 @@ func recordConsistentWithIdentity(claims map[string]v1alpha1.ClaimRecord, claim,
 
 func recordsDisjoint(claims map[string]v1alpha1.ClaimRecord) bool {
 	for _, rec := range claims {
-		for _, v := range rec.Matched {
-			if slices.Contains(rec.Absent, v) {
-				return false
-			}
+		if rec.Matched != "" && slices.Contains(rec.Absent, rec.Matched) {
+			return false
 		}
 	}
 	return true
 }
 
 // IsApprover reports whether an approval recorded as approvedBy and details
-// satisfies an approver entry in ac for grant. It mirrors the admission policy
-// so a stale or edited approval can't grant access after its approver leaves
-// the catalog or loses access to grant.
+// satisfies the named approver entry (details.Entry) in ac for grant. It
+// mirrors the admission policy so a stale or edited approval can't grant
+// access after its entry is removed, narrowed, or loses access to grant.
 func IsApprover(ac *v1alpha1.AccessCatalog, grant, approvedBy string, details *v1alpha1.ApproverDetails) bool {
-	if ac == nil || details == nil || len(details.Claims) == 0 || !recordsDisjoint(details.Claims) {
+	if ac == nil || details == nil || details.Entry == "" || len(details.Claims) == 0 || !recordsDisjoint(details.Claims) {
 		return false
 	}
 	src, id, ok := ParseApprovedBy(approvedBy)
@@ -279,19 +307,14 @@ func IsApprover(ac *v1alpha1.AccessCatalog, grant, approvedBy string, details *v
 			return false
 		}
 	}
-	isSA := src == KubernetesSource && isServiceAccount(id)
-	for _, a := range ac.Spec.Approvers {
-		if a.Source != src || !grantMatches(a, grant, false) {
-			continue
-		}
-		if isSA && !hasUsernameValuesCondition(a.When) {
-			continue
-		}
-		if satisfiesConditions(a.When, details.Claims) {
-			return true
-		}
+	a, found := FindApprover(ac, details.Entry)
+	if !found || a.Source != src || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, false) {
+		return false
 	}
-	return false
+	if src == KubernetesSource && isServiceAccount(id) && !hasUsernameValuesCondition(a.When) {
+		return false
+	}
+	return satisfiesConditions(a.When, details.Claims)
 }
 
 // FormatClaims renders recorded claim values as a sorted summary.
@@ -307,8 +330,8 @@ func FormatClaims(claims map[string]v1alpha1.ClaimRecord) string {
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
 		rec := claims[k]
-		if len(rec.Matched) > 0 {
-			parts = append(parts, k+"="+strings.Join(rec.Matched, ", "))
+		if rec.Matched != "" {
+			parts = append(parts, k+"="+rec.Matched)
 		}
 		if len(rec.Absent) > 0 {
 			parts = append(parts, k+"!="+strings.Join(rec.Absent, ", "))

@@ -200,9 +200,9 @@ func TestCLIIntegration(t *testing.T) {
 	var accessCatalog v1alpha1.AccessCatalog
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
 	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers,
-		v1alpha1.Approver{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}},
-		v1alpha1.Approver{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform-admins"}, NotValues: []string{"contractors"}}}},
-		v1alpha1.Approver{Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
+		v1alpha1.Approver{Name: "alice", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}}},
+		v1alpha1.Approver{Name: "platform-admins", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform-admins"}, NotValues: []string{"contractors"}}}},
+		v1alpha1.Approver{Name: "pod-leads", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"pod-leads"}}}, Grants: []string{"pod-exec"}},
 	)
 	if err := adminClient.Update(ctx, &accessCatalog); err != nil {
 		t.Fatalf("add approver to AccessCatalog: %v", err)
@@ -334,9 +334,10 @@ func TestCLIIntegration(t *testing.T) {
 		}
 		rec := ar.Status.Approver.Claims["groups"]
 		if ar.Status.ApprovedBy != "kubernetes:heidi" || ar.Status.Approver == nil ||
-			len(rec.Matched) != 1 || rec.Matched[0] != "platform-admins" ||
+			ar.Status.Approver.Entry != "platform-admins" ||
+			rec.Matched != "platform-admins" ||
 			len(rec.Absent) != 1 || rec.Absent[0] != "contractors" {
-			t.Fatalf("approval = %q %+v, want kubernetes:heidi via groups={matched:[platform-admins] absent:[contractors]}", ar.Status.ApprovedBy, ar.Status.Approver)
+			t.Fatalf("approval = %q %+v, want kubernetes:heidi entry=platform-admins via groups={matched:platform-admins absent:[contractors]}", ar.Status.ApprovedBy, ar.Status.Approver)
 		}
 		if _, _, err := runCLI(t, ctx, requesterCfg, "release", reqName); err != nil {
 			t.Fatalf("release: %v", err)
@@ -445,8 +446,8 @@ func TestCLIIntegration(t *testing.T) {
 		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: podName}, &ar); err != nil {
 			t.Fatalf("get request: %v", err)
 		}
-		if ar.Status.ApprovedBy != "kubernetes:ivan" || ar.Status.Approver == nil || len(ar.Status.Approver.Claims["groups"].Matched) != 1 || ar.Status.Approver.Claims["groups"].Matched[0] != "pod-leads" {
-			t.Fatalf("approval = %q %+v, want kubernetes:ivan via groups={matched:[pod-leads]}", ar.Status.ApprovedBy, ar.Status.Approver)
+		if ar.Status.ApprovedBy != "kubernetes:ivan" || ar.Status.Approver == nil || ar.Status.Approver.Entry != "pod-leads" || ar.Status.Approver.Claims["groups"].Matched != "pod-leads" {
+			t.Fatalf("approval = %q %+v, want kubernetes:ivan entry=pod-leads via groups={matched:pod-leads}", ar.Status.ApprovedBy, ar.Status.Approver)
 		}
 		if _, _, err := runCLI(t, ctx, requesterCfg, "release", podName); err != nil {
 			t.Fatalf("release: %v", err)

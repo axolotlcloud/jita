@@ -97,7 +97,8 @@ spec:
       expression: >-
         object.?status.?decidedBy != oldObject.?status.?decidedBy ||
         object.?status.?decidedAt != oldObject.?status.?decidedAt ||
-        object.?status.?decisionReason != oldObject.?status.?decisionReason
+        object.?status.?decisionReason != oldObject.?status.?decisionReason ||
+        object.?status.?decisionEntry != oldObject.?status.?decisionEntry
     - name: isDecision
       expression: >-
         variables.isStatus && variables.oldPhase != variables.newPhase &&
@@ -109,6 +110,20 @@ spec:
       expression: "object.?status.?approvedBy.orValue('')"
     - name: approverClaims
       expression: "object.?status.?approver.?claims.orValue({})"
+    - name: approverEntryName
+      expression: "object.?status.?approver.?entry.orValue('')"
+    - name: approverEntries
+      expression: >-
+        variables.approverEntryName != '' && has(params.spec.approvers)
+          ? params.spec.approvers.filter(a, a.name == variables.approverEntryName)
+          : []
+    - name: decisionEntryName
+      expression: "object.?status.?decisionEntry.orValue('')"
+    - name: decisionEntries
+      expression: >-
+        variables.decisionEntryName != '' && has(params.spec.approvers)
+          ? params.spec.approvers.filter(a, a.name == variables.decisionEntryName)
+          : []
     # Verifies every claim recorded by a direct Kubernetes approver against
     # request.userInfo, so a user cannot claim a username, uid, group, or extra
     # value they do not hold, nor claim a value they hold is absent.
@@ -117,32 +132,37 @@ spec:
         size(variables.approverClaims) > 0 &&
         variables.approverClaims.all(k,
           k == 'username'
-            ? (variables.approverClaims[k].?matched.orValue([]).size() == 0 ||
-                variables.approverClaims[k].?matched.orValue([]) == [request.userInfo.username]) &&
+            ? (!has(variables.approverClaims[k].matched) ||
+                variables.approverClaims[k].matched == request.userInfo.username) &&
               !(request.userInfo.username in variables.approverClaims[k].?absent.orValue([]))
           : k == 'uid'
-            ? (variables.approverClaims[k].?matched.orValue([]).size() == 0 ||
+            ? (!has(variables.approverClaims[k].matched) ||
                 (has(request.userInfo.uid) && request.userInfo.uid != '' &&
-                  variables.approverClaims[k].?matched.orValue([]) == [request.userInfo.uid])) &&
+                  variables.approverClaims[k].matched == request.userInfo.uid)) &&
               (!has(request.userInfo.uid) || request.userInfo.uid == '' ||
                 !(request.userInfo.uid in variables.approverClaims[k].?absent.orValue([])))
           : k == 'groups'
-            ? variables.approverClaims[k].?matched.orValue([]).all(v, v in request.userInfo.?groups.orValue([])) &&
+            ? (!has(variables.approverClaims[k].matched) ||
+                variables.approverClaims[k].matched in request.userInfo.?groups.orValue([])) &&
               variables.approverClaims[k].?absent.orValue([]).all(v, !(v in request.userInfo.?groups.orValue([])))
           : k.startsWith('extra.') && size(k) > 6 && (
             k.substring(6) in request.userInfo.?extra.orValue({})
-              ? variables.approverClaims[k].?matched.orValue([]).all(v, v in request.userInfo.extra[k.substring(6)]) &&
+              ? (!has(variables.approverClaims[k].matched) ||
+                  variables.approverClaims[k].matched in request.userInfo.extra[k.substring(6)]) &&
                 variables.approverClaims[k].?absent.orValue([]).all(v, !(v in request.userInfo.extra[k.substring(6)]))
-              : variables.approverClaims[k].?matched.orValue([]).size() == 0))
-    # A direct Kubernetes approver (used for deny/revoke): checked directly
-    # against request.userInfo. ServiceAccounts match only entries naming their
-    # username in values.
+              : !has(variables.approverClaims[k].matched)))
+    # A direct Kubernetes approver (used for deny/revoke): checks only the
+    # named status.decisionEntry against request.userInfo. ServiceAccounts
+    # match only entries naming their username in values.
     - name: isKubernetesApprover
       expression: >-
-        has(params.spec.approvers) &&
-        params.spec.approvers.exists(a,
+        variables.decisionEntries.size() == 1 &&
+        variables.decisionEntries.exists(a,
           a.source == 'kubernetes' &&
-          (!has(a.grants) || a.grants.size() == 0 || object.spec.grant in a.grants) &&
+          (!has(a.grants) || a.grants.size() == 0 || (
+            object.spec.grant in a.grants &&
+            a.grants.all(gn, params.spec.grants.exists(g, g.name == gn))
+          )) &&
           (!request.userInfo.username.startsWith('system:serviceaccount:') ||
             a.when.exists(w, w.claim == 'username' && has(w.values) && w.values.size() > 0)) &&
           a.when.all(w,
@@ -160,54 +180,63 @@ spec:
                 ? (!has(w.values) || w.values.size() == 0 || request.userInfo.extra[w.claim.substring(6)].exists(v, v in w.values)) &&
                   (!has(w.notValues) || w.notValues.all(v, !(v in request.userInfo.extra[w.claim.substring(6)])))
                 : (!has(w.values) || w.values.size() == 0))))
-    # Whether a Kubernetes approval records verified claims that satisfy an
-    # approver entry for source kubernetes and this grant.
+    # Whether a Kubernetes approval records verified claims that satisfy the
+    # named status.approver.entry for source kubernetes and this grant.
     - name: approvalRecordsKubernetesApprover
       expression: >-
         variables.kubernetesClaimsMatchUserInfo &&
-        has(params.spec.approvers) &&
-        params.spec.approvers.exists(a,
+        variables.approverEntries.size() == 1 &&
+        variables.approverEntries.exists(a,
           a.source == 'kubernetes' &&
-          (!has(a.grants) || a.grants.size() == 0 || object.spec.grant in a.grants) &&
+          (!has(a.grants) || a.grants.size() == 0 || (
+            object.spec.grant in a.grants &&
+            a.grants.all(gn, params.spec.grants.exists(g, g.name == gn))
+          )) &&
           (!request.userInfo.username.startsWith('system:serviceaccount:') ||
             a.when.exists(w, w.claim == 'username' && has(w.values) && w.values.size() > 0)) &&
           a.when.all(w,
             w.claim in variables.approverClaims &&
             (!has(w.values) || w.values.size() == 0 ||
-              variables.approverClaims[w.claim].?matched.orValue([]).exists(v, v in w.values)) &&
+              (has(variables.approverClaims[w.claim].matched) && variables.approverClaims[w.claim].matched in w.values)) &&
             (!has(w.notValues) || w.notValues.size() == 0 ||
               w.notValues.all(v, v in variables.approverClaims[w.claim].?absent.orValue([])))))
     # Whether status.approvedBy is <source>:<identity> for a source bound to
-    # this caller and status.approver.claims satisfies an entry for that source
-    # and grant.
+    # this caller and status.approver.claims satisfies the named
+    # status.approver.entry for that source and grant.
     - name: approvalRecordsSourceApprover
       expression: >-
         size(variables.approverClaims) > 0 &&
-        has(params.spec.approvers) &&
-        params.spec.approvers.exists(a,
+        variables.approverEntries.size() == 1 &&
+        variables.approverEntries.exists(a,
           a.source in variables.callerSources &&
-          (!has(a.grants) || a.grants.size() == 0 || object.spec.grant in a.grants) &&
+          (!has(a.grants) || a.grants.size() == 0 || (
+            object.spec.grant in a.grants &&
+            a.grants.all(gn, params.spec.grants.exists(g, g.name == gn))
+          )) &&
           variables.approvedBy.startsWith(a.source + ':') &&
           size(variables.approvedBy) > size(a.source + ':') &&
           (!('sub' in variables.approverClaims) || (
-            (variables.approverClaims['sub'].?matched.orValue([]).size() == 0 ||
-              variables.approverClaims['sub'].?matched.orValue([]) == [variables.approvedBy.substring(size(a.source) + 1)]) &&
+            (!has(variables.approverClaims['sub'].matched) ||
+              variables.approverClaims['sub'].matched == variables.approvedBy.substring(size(a.source) + 1)) &&
             !(variables.approvedBy.substring(size(a.source) + 1) in variables.approverClaims['sub'].?absent.orValue([]))
           )) &&
           a.when.all(w,
             w.claim in variables.approverClaims &&
             (!has(w.values) || w.values.size() == 0 ||
-              variables.approverClaims[w.claim].?matched.orValue([]).exists(v, v in w.values)) &&
+              (has(variables.approverClaims[w.claim].matched) && variables.approverClaims[w.claim].matched in w.values)) &&
             (!has(w.notValues) || w.notValues.size() == 0 ||
               w.notValues.all(v, v in variables.approverClaims[w.claim].?absent.orValue([])))))
-    # Whether status.decidedBy is <source>:<identity> for a source bound to
-    # this caller that has an approver covering this grant.
+    # Whether status.decidedBy is <source>:<identity> for the named
+    # status.decisionEntry bound to this caller and covering this grant.
     - name: decidedBySourceApprover
       expression: >-
-        has(params.spec.approvers) &&
-        params.spec.approvers.exists(a,
+        variables.decisionEntries.size() == 1 &&
+        variables.decisionEntries.exists(a,
           a.source in variables.callerSources &&
-          (!has(a.grants) || a.grants.size() == 0 || object.spec.grant in a.grants) &&
+          (!has(a.grants) || a.grants.size() == 0 || (
+            object.spec.grant in a.grants &&
+            a.grants.all(gn, params.spec.grants.exists(g, g.name == gn))
+          )) &&
           object.?status.?decidedBy.orValue('').startsWith(a.source + ':') &&
           size(object.?status.?decidedBy.orValue('')) > size(a.source + ':'))
     - name: checkCatalog

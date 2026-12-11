@@ -161,7 +161,7 @@ spec:
                 properties:
                   claims:
                     additionalProperties:
-                      description: ClaimRecord records the matched and verified-absent
+                      description: ClaimRecord records the matched value and verified-absent
                         values for one claim.
                       properties:
                         absent:
@@ -172,31 +172,27 @@ spec:
                             maxLength: 256
                             minLength: 1
                             type: string
-                          maxItems: 8
+                          maxItems: 32
                           type: array
                           x-kubernetes-list-type: set
                         matched:
-                          description: Matched holds the claim values that satisfied
-                            values conditions.
-                          items:
-                            maxLength: 256
-                            minLength: 1
-                            type: string
-                          maxItems: 4
-                          type: array
-                          x-kubernetes-list-type: set
+                          description: Matched is the claim value that satisfied the
+                            condition's values set.
+                          maxLength: 256
+                          minLength: 1
+                          type: string
                       type: object
                       x-kubernetes-validations:
                       - message: set at least one of matched or absent
-                        rule: (has(self.matched) && self.matched.size() > 0) || (has(self.absent)
-                          && self.absent.size() > 0)
+                        rule: has(self.matched) || (has(self.absent) && self.absent.size()
+                          > 0)
                       - message: a value can't be both matched and absent
-                        rule: '!has(self.matched) || !has(self.absent) || self.matched.all(v,
-                          !(v in self.absent))'
+                        rule: '!has(self.matched) || !has(self.absent) || !(self.matched
+                          in self.absent)'
                     description: |-
-                      Claims holds only the matched and verified-absent claim values that
-                      satisfied the matched AccessCatalog approver entry.
-                    maxProperties: 4
+                      Claims holds only the matched value and verified-absent values that
+                      satisfied the named AccessCatalog approver entry.
+                    maxProperties: 8
                     type: object
                     x-kubernetes-validations:
                     - message: claim names must be 1-128 characters matching ^[A-Za-z0-9_./:-]+$
@@ -207,6 +203,14 @@ spec:
                       set only by external approval sources. It is never used for matching or
                       re-checks; UIs fall back to status.approvedBy when it is omitted.
                     maxLength: 256
+                    type: string
+                  entry:
+                    description: |-
+                      Entry names the AccessCatalog approver entry that authorized this
+                      approval.
+                    maxLength: 40
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                     type: string
                 type: object
               conditions:
@@ -277,6 +281,14 @@ spec:
                 description: |-
                   DecidedBy identifies who denied or revoked the request as
                   <source>:<identity>. It's empty when the controller ended the request.
+                type: string
+              decisionEntry:
+                description: |-
+                  DecisionEntry names the AccessCatalog approver entry used to deny or
+                  revoke the request. Empty when the controller ended the request.
+                maxLength: 40
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
               decisionReason:
                 description: DecisionReason is the optional reason given for denying

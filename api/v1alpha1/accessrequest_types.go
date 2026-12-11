@@ -108,6 +108,14 @@ type AccessRequestStatus struct {
 	// +kubebuilder:validation:MaxLength=1024
 	DecisionReason string `json:"decisionReason,omitempty"`
 
+	// DecisionEntry names the AccessCatalog approver entry used to deny or
+	// revoke the request. Empty when the controller ended the request.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=40
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	DecisionEntry string `json:"decisionEntry,omitempty"`
+
 	// Provider is the provider that provisions the grant. Only the controller
 	// sets it, together with GrantRef, and it routes revocation and expiry by
 	// it rather than by the current AccessCatalog.
@@ -138,24 +146,22 @@ type AccessRequestStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// ClaimRecord records the matched and verified-absent values for one claim.
+// ClaimRecord records the matched value and verified-absent values for one claim.
 //
-// +kubebuilder:validation:XValidation:rule="(has(self.matched) && self.matched.size() > 0) || (has(self.absent) && self.absent.size() > 0)",message="set at least one of matched or absent"
-// +kubebuilder:validation:XValidation:rule="!has(self.matched) || !has(self.absent) || self.matched.all(v, !(v in self.absent))",message="a value can't be both matched and absent"
+// +kubebuilder:validation:XValidation:rule="has(self.matched) || (has(self.absent) && self.absent.size() > 0)",message="set at least one of matched or absent"
+// +kubebuilder:validation:XValidation:rule="!has(self.matched) || !has(self.absent) || !(self.matched in self.absent)",message="a value can't be both matched and absent"
 type ClaimRecord struct {
-	// Matched holds the claim values that satisfied values conditions.
+	// Matched is the claim value that satisfied the condition's values set.
 	// +optional
-	// +listType=set
-	// +kubebuilder:validation:MaxItems=4
-	// +kubebuilder:validation:items:MinLength=1
-	// +kubebuilder:validation:items:MaxLength=256
-	Matched []string `json:"matched,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Matched string `json:"matched,omitempty"`
 
 	// Absent holds the values verified absent from the claim for notValues
 	// conditions.
 	// +optional
 	// +listType=set
-	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:MaxItems=32
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=256
 	Absent []string `json:"absent,omitempty"`
@@ -163,6 +169,14 @@ type ClaimRecord struct {
 
 // ApproverDetails describes the identity behind status.approvedBy.
 type ApproverDetails struct {
+	// Entry names the AccessCatalog approver entry that authorized this
+	// approval.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=40
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Entry string `json:"entry,omitempty"`
+
 	// DisplayName is an optional, informational display name for the approver,
 	// set only by external approval sources. It is never used for matching or
 	// re-checks; UIs fall back to status.approvedBy when it is omitted.
@@ -170,10 +184,10 @@ type ApproverDetails struct {
 	// +kubebuilder:validation:MaxLength=256
 	DisplayName string `json:"displayName,omitempty"`
 
-	// Claims holds only the matched and verified-absent claim values that
-	// satisfied the matched AccessCatalog approver entry.
+	// Claims holds only the matched value and verified-absent values that
+	// satisfied the named AccessCatalog approver entry.
 	// +optional
-	// +kubebuilder:validation:MaxProperties=4
+	// +kubebuilder:validation:MaxProperties=8
 	// +kubebuilder:validation:XValidation:rule="self.all(k, size(k) >= 1 && size(k) <= 128 && k.matches('^[A-Za-z0-9_./:-]+$'))",message="claim names must be 1-128 characters matching ^[A-Za-z0-9_./:-]+$"
 	Claims map[string]ClaimRecord `json:"claims,omitempty"`
 }

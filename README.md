@@ -34,19 +34,22 @@ spec:
     - namespace: agents
       name: build-agent
   approvers:
-    - source: kubernetes
+    - name: platform-admins
+      source: kubernetes
       when:
         - claim: groups
           values:
             - platform-admins
-    - source: sso
+    - name: sso-oncall
+      source: sso
       when:
         - claim: groups
           values:
             - 11111111-1111-1111-1111-111111111111
           notValues:
             - 33333333-3333-3333-3333-333333333333
-    - source: sso
+    - name: sso-pod-leads
+      source: sso
       when:
         - claim: groups
           values:
@@ -115,7 +118,7 @@ Subjects are `ServiceAccount`s for now. Users and groups could be added later.
 
 ### Approvers
 
-Each entry in `spec.approvers` names a `source`, one or more claim conditions in `when` (all conditions must hold), and an optional `grants` list (grant names from `spec.grants`; empty means all grants). Each condition in `when` names a top-level `claim` and sets `values` (any one value must be present), `notValues` (none of the values may be present), or both (at least one is required). Claim matching is exact and case-sensitive. Lists are bounded (`32` approvers, `4` conditions per approver, `8` `values` and `8` `notValues` per condition, `256`-character values) so admission CEL stays well within Kubernetes cost limits.
+Each entry in `spec.approvers` has a unique `name` (up to 40 lowercase alphanumeric/hyphen characters, keyed as a map), a `source`, one or more claim conditions in `when` (all conditions must hold, each `claim` appearing at most once), and an optional `grants` list (grant names from `spec.grants`; empty means all grants). Each condition in `when` names a top-level `claim` and sets `values` (any one value must be present), `notValues` (none of the values may be present), or both (at least one is required). Claim matching is exact and case-sensitive. Lists are bounded (`256` approver entries, `8` conditions per entry, `256` `values` and `32` `notValues` per condition, `256`-character values, `32` grants per entry) so admission CEL stays well within Kubernetes cost limits. If an entry's `grants` lists a grant name not present in `spec.grants`, the controller emits a `Warning` event (`InvalidApproverGrants`) on the `AccessCatalog` and both the policy and controller treat that entry as matching nothing.
 
 - `source: kubernetes` is built in for direct Kubernetes users approving with the CLI. Valid claims come from `request.userInfo`: `username`, `uid`, `groups`, and `extra.<key>`. A `ServiceAccount` matches a `source: kubernetes` entry only when that entry includes a condition on `claim: username` with `values` naming its exact username; groups such as `system:serviceaccounts`, extra claims, or `notValues` alone never make workloads approvers.
 - Any other `source` (such as `sso`, `entra`, `google`, or an out-of-tree approval bot like `slack`) is an external approval service that authenticates people and records decisions on their behalf. The cluster binds each source name to the `ServiceAccount` allowed to write approvals for it in the `ValidatingAdmissionPolicy`'s `approverSources` map (by default `{'sso': 'system:serviceaccount:jita-system:jita-web'}`). For `jita-web` OIDC sources, claims are top-level string or string-list claims from the verified ID token (such as `sub`, `email`, `groups`, or `amr`). Authentication details (such as OIDC issuers and client credentials) live in the approval service's own config, never in the `AccessCatalog`.
@@ -124,18 +127,19 @@ Each entry in `spec.approvers` names a `source`, one or more claim conditions in
 
 How an approval or decision names its approver (`<source>:<identity>` across all sources):
 
-- CLI approvals set `status.approvedBy` to `kubernetes:<username>` and `status.approver.claims` to the matched and verified-absent claim values from the user's `SelfSubjectReview` for the entry covering the request's grant (bind both the shipped `jita-approver` `Role` and `ClusterRole` so the CLI can read the `default` `AccessCatalog`; if it can't read the catalog, it falls back to `username` alone and explains why if admission rejects it). The admission policy verifies every recorded `matched` and `absent` value directly against `request.userInfo`, so a user cannot claim a value they don't hold or claim a value they hold is absent. CLI approvals can't set `status.approver.displayName`.
-- External source approvals set `status.approvedBy` to `<source>:<identity>` (for OIDC sources, `<source>:<sub>`), `status.approver.claims` strictly to the evidence the matched entry relied on (per claim `{matched: [...], absent: [...]}`—bounded by the catalog, never the person's full group list), and optionally `status.approver.displayName`.
+- CLI approvals set `status.approvedBy` to `kubernetes:<username>`, `status.approver.entry` to the matched catalog entry name, and `status.approver.claims` to the single matched value (`matched`) and verified-absent values (`absent`) per claim from the user's `SelfSubjectReview` (bind both the shipped `jita-approver` `Role` and `ClusterRole` so the CLI can read the `default` `AccessCatalog`; if it can't read the catalog, it falls back to `username` alone and explains why if admission rejects it). The admission policy verifies every recorded `matched` and `absent` value directly against `request.userInfo`, so a user cannot claim a value they don't hold or claim a value they hold is absent. CLI approvals can't set `status.approver.displayName`.
+- External source approvals set `status.approvedBy` to `<source>:<identity>` (for OIDC sources, `<source>:<sub>`), `status.approver.entry` to the matched catalog entry name, `status.approver.claims` strictly to the evidence that entry relied on (per claim `{matched: "<value>", absent: [...]}`—bounded by the catalog, never the person's full group list), and optionally `status.approver.displayName`.
 - `status.approver.displayName` is optional and informational only: it is never used for matching or re-checks. UIs and notifications always show `status.approvedBy` and fall back to it when `displayName` is omitted; `displayName` only appears next to `approvedBy`. The approval confirmation screen also shows which claims matched.
 - Only a `ServiceAccount` bound to `<source>` in `approverSources` may record `<source>:<identity>` (and `kubernetes` cannot be bound there). Direct Kubernetes users may only record `kubernetes:<username>`, so external identities never match `source: kubernetes` entries and Kubernetes usernames never collide with external sources.
-- Denials and revocations set `status.decidedBy` the same way: `kubernetes:<username>` from the CLI, or `<source>:<identity>` from an external source.
+- Denials and revocations set `status.decidedBy` (`kubernetes:<username>` from the CLI, or `<source>:<identity>` from an external source) and `status.decisionEntry` to the catalog entry authorizing the decision.
 
-The admission policy accepts an approval only when its recorded `status.approver.claims` satisfy an approver entry in the catalog for that source and grant (for each condition, at least one recorded `matched` value is in `values` when set, and all `notValues` are in recorded `absent` when set), and accepts a denial or revocation only from a matching approver, a bound approval source, or a controller. Before granting, the controller checks the recorded claims against the current catalog again and denies the request with the reason `ApproverNotListed` if its approver is no longer listed or no longer covers that grant. Removing an approver, removing a claim value, adding a condition, adding a `notValue`, or narrowing `grants` also ends the affected active grants they approved, with the reason `ApproverRemoved` (adding a `notValue` is conservative: existing approvals that didn't record that value as absent are denied or revoked).
+The admission policy and the controller check only the named entry (`status.approver.entry` for approvals, `status.decisionEntry` for denials and revocations): the entry must exist, have the approval's source, list only known grants, cover the request's grant, and be satisfied by the recorded claims (for each condition, `matched` is in `values` when set, and all `notValues` are in `absent` when set). Before granting, the controller re-checks the recorded entry and claims against the current catalog and denies the request with the reason `ApproverNotListed` if that entry no longer qualifies. Removing or renaming the entry, removing a claim value, adding a condition, adding a `notValue`, or narrowing `grants` also ends the affected active grants it approved, with the reason `ApproverRemoved` (adding a `notValue` is conservative: existing approvals that didn't record that value as absent are denied or revoked).
 
 #### Migrating from `oidc:` and `kubernetes:` keys
 
 Earlier pre-deployment versions keyed `spec.approvers` entries under `kubernetes:` or `oidc:` (with `issuer` in the catalog) and bound `jita-web` through `webServiceAccount`. Update manifests as follows:
 
+- Give every entry in `spec.approvers` a unique `name`.
 - Replace `kubernetes: {username: <u...>}` with `source: kubernetes` and `when: [{claim: username, values: [<u...>]}]`, and `kubernetes: {group: <g...>}` with `source: kubernetes` and `when: [{claim: groups, values: [<g...>]}]`.
 - Replace `oidc: {issuer: <url>, subject|email|group: <v>}` with `source: <name>` (for example `sso`) and `when: [{claim: sub|email|groups, values: [<v>]}]` (lowercase email values, since matching is exact and `jita-web` lowercases the verified email claim), and move the OIDC issuer and client settings into `jita-web`'s `sources[]` config.
 - Replace the `webServiceAccount` variable in `config/policy/validatingadmissionpolicy.yaml` with `approverSources` mapping each external source name to its `ServiceAccount` username.
