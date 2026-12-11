@@ -185,9 +185,9 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	switch ar.Status.Phase {
 	case "":
-		return r.reconcileNew(ctx, &ar)
+		return r.reconcileNew(ctx, &ar, grant, p)
 	case v1alpha1.PhasePending:
-		return r.reconcilePending(ctx, &ar)
+		return r.reconcilePending(ctx, &ar, grant, p)
 	case v1alpha1.PhaseApproved:
 		return r.reconcileApproved(ctx, &ar, ac, p)
 	default:
@@ -279,9 +279,9 @@ func (r *AccessRequestReconciler) reconcileWithoutOwner(ctx context.Context, ar 
 	}
 	switch ar.Status.Phase {
 	case "":
-		return r.reconcileNew(ctx, ar)
+		return r.reconcileNew(ctx, ar, v1alpha1.CatalogGrant{}, nil)
 	case v1alpha1.PhasePending:
-		return r.reconcilePending(ctx, ar)
+		return r.reconcilePending(ctx, ar, v1alpha1.CatalogGrant{}, nil)
 	case v1alpha1.PhaseApproved:
 		if err := r.revokeAll(ctx, ar); err != nil {
 			return ctrl.Result{}, err
@@ -298,7 +298,7 @@ func (r *AccessRequestReconciler) reconcileWithoutOwner(ctx context.Context, ar 
 	}
 }
 
-func (r *AccessRequestReconciler) reconcileNew(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
+func (r *AccessRequestReconciler) reconcileNew(ctx context.Context, ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant, p provider.Provider) (ctrl.Result, error) {
 	if ar.Spec.Released {
 		return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "request was released before approval")
 	}
@@ -309,13 +309,23 @@ func (r *AccessRequestReconciler) reconcileNew(ctx context.Context, ar *v1alpha1
 		return r.setApprovalTimedOut(ctx, ar)
 	}
 
+	if p != nil {
+		if err := p.Validate(ctx, ar, grant); err != nil {
+			if !errors.Is(err, provider.ErrRejected) {
+				return ctrl.Result{}, err
+			}
+			log.FromContext(ctx).Info("denying request that failed provider validation", "provider", p.Name(), "reason", err.Error())
+			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", err.Error())
+		}
+	}
+
 	if _, err := r.setPhase(ctx, ar, v1alpha1.PhasePending, metav1.ConditionFalse, "PendingApproval", "waiting for approval"); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: deadline.Sub(now)}, nil
 }
 
-func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
+func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant, p provider.Provider) (ctrl.Result, error) {
 	// Clean up any stale grant from a deleted request that reused this name.
 	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
 		return ctrl.Result{}, err
@@ -330,6 +340,17 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 	if !now.Before(deadline) {
 		return r.setApprovalTimedOut(ctx, ar)
 	}
+
+	if p != nil {
+		if err := p.Validate(ctx, ar, grant); err != nil {
+			if !errors.Is(err, provider.ErrRejected) {
+				return ctrl.Result{}, err
+			}
+			log.FromContext(ctx).Info("denying pending request that failed provider validation", "provider", p.Name(), "reason", err.Error())
+			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", err.Error())
+		}
+	}
+
 	return ctrl.Result{RequeueAfter: deadline.Sub(now)}, nil
 }
 
@@ -397,6 +418,9 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	}
 
 	if err := p.Validate(ctx, ar, validated.Grant); err != nil {
+		if !errors.Is(err, provider.ErrRejected) {
+			return ctrl.Result{}, err
+		}
 		logger.Info("denying approved request that failed provider validation", "provider", p.Name(), "reason", err.Error())
 		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
 			return ctrl.Result{}, revErr
@@ -518,10 +542,15 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	if err == nil && validated.Grant.Provider != p.Name() {
 		err = fmt.Errorf("grant %q is now fulfilled by provider %q", validated.Grant.Name, validated.Grant.Provider)
 	}
-	if err == nil {
-		err = p.Validate(ctx, ar, validated.Grant)
-	}
 	if err != nil {
+		return r.revokeCatalogChanged(ctx, ar, p, err)
+	}
+	if err := p.Validate(ctx, ar, validated.Grant); err != nil {
+		if !errors.Is(err, provider.ErrRejected) {
+			// Retry on a short interval, not error backoff, so expiry stays on time.
+			log.FromContext(ctx).Error(err, "provider validation failed; retrying", "provider", p.Name())
+			return ctrl.Result{RequeueAfter: min(catalogRetryInterval, ar.Status.ExpiresAt.Sub(r.now()))}, nil
+		}
 		return r.revokeCatalogChanged(ctx, ar, p, err)
 	}
 

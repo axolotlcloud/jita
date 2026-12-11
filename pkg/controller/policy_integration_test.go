@@ -8,7 +8,9 @@ import (
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -299,4 +301,38 @@ func TestStatusIntegrity(t *testing.T) {
 			ar.Status.ApprovedAt = &late
 		}), "approvedAt before its pending deadline")
 	})
+}
+
+func TestNamespaceSelectorWithAdmissionPolicy(t *testing.T) {
+	e := startPolicyEnv(t, time.Hour, v1alpha1.CatalogGrant{
+		Name:            "unprotected-admin",
+		Provider:        k8sprovider.ProviderName,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Target:          v1alpha1.TargetRequired,
+		Config: &apiextensionsv1.JSON{
+			Raw: []byte(`{"clusterRole":"admin","namespaceSelector":{"matchExpressions":[{"key":"jita.axolotl.cloud/protected","operator":"DoesNotExist"},{"key":"kubernetes.io/metadata.name","operator":"NotIn","values":["excluded-ns"]}]}}`),
+		},
+	})
+
+	for _, ns := range []*corev1.Namespace{
+		{ObjectMeta: metav1.ObjectMeta{Name: "protected-ns", Labels: map[string]string{"jita.axolotl.cloud/protected": "true"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "excluded-ns"}},
+	} {
+		if err := e.admin.Create(e.ctx, ns); err != nil {
+			t.Fatalf("create namespace %s: %v", ns.Name, err)
+		}
+	}
+
+	// Admission can't read namespace labels, so requests for protected or
+	// excluded namespaces pass admission and are denied by the controller
+	// before anyone approves them.
+	for _, target := range []string{"protected-ns", "excluded-ns"} {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "unprotected-admin", Target: target})
+		denied := e.waitPhase(t, key, v1alpha1.PhaseDenied)
+		cond := meta.FindStatusCondition(denied.Status.Conditions, v1alpha1.ConditionGranted)
+		if cond == nil || cond.Reason != "ProviderValidationFailed" || !strings.Contains(cond.Message, "namespaceSelector") {
+			t.Fatalf("target %s: expected ProviderValidationFailed mentioning namespaceSelector, got %+v", target, cond)
+		}
+	}
 }

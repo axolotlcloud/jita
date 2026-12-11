@@ -8,41 +8,21 @@ import (
 // DefaultAccessCatalogName is the name of the singleton AccessCatalog jita reads.
 const DefaultAccessCatalogName = "default"
 
-// GrantScope says whether requests for a grant name a target.
-// +kubebuilder:validation:Enum=Namespace;Cluster
-type GrantScope string
+// TargetMode says whether requests for a grant name a target.
+// +kubebuilder:validation:Enum=Required;None
+type TargetMode string
 
 const (
-	// GrantScopeNamespace grants require spec.target, which must pass the
-	// grant's target rules. The kubernetes provider binds in that namespace.
-	GrantScopeNamespace GrantScope = "Namespace"
-	// GrantScopeCluster grants forbid spec.target. The kubernetes provider
-	// binds cluster-wide.
-	GrantScopeCluster GrantScope = "Cluster"
+	// TargetRequired grants require spec.target. The kubernetes provider binds
+	// in that namespace.
+	TargetRequired TargetMode = "Required"
+	// TargetNone grants forbid spec.target. The kubernetes provider binds
+	// cluster-wide.
+	TargetNone TargetMode = "None"
 )
-
-// TargetPolicy constrains spec.target on AccessRequests for a Namespace grant.
-type TargetPolicy struct {
-	// Allowed restricts targets to this set when non-empty.
-	// +optional
-	// +listType=set
-	// +kubebuilder:validation:MaxItems=64
-	// +kubebuilder:validation:items:MaxLength=63
-	// +kubebuilder:validation:items:Pattern=`^[!-~]+$`
-	Allowed []string `json:"allowed,omitempty"`
-
-	// Forbidden disallows matching targets.
-	// +optional
-	// +listType=set
-	// +kubebuilder:validation:MaxItems=64
-	// +kubebuilder:validation:items:MaxLength=63
-	// +kubebuilder:validation:items:Pattern=`^[!-~]+$`
-	Forbidden []string `json:"forbidden,omitempty"`
-}
 
 // CatalogGrant defines a grantable capability backed by a provider.
 //
-// +kubebuilder:validation:XValidation:rule="self.scope == 'Namespace' || !has(self.target)",message="target applies only to grants with scope Namespace"
 // +kubebuilder:validation:XValidation:rule="duration(self.defaultDuration) > duration('0s') && duration(self.defaultDuration) <= duration(self.maxDuration)",message="defaultDuration must be positive and at most maxDuration"
 // +kubebuilder:validation:XValidation:rule="duration(self.maxDuration) <= duration('24h')",message="maxDuration must be at most 24h"
 type CatalogGrant struct {
@@ -64,14 +44,10 @@ type CatalogGrant struct {
 	// MaxDuration is the longest duration a request can have.
 	MaxDuration metav1.Duration `json:"maxDuration"`
 
-	// Scope is Namespace when each request names a target (a namespace for
-	// the kubernetes provider), or Cluster when requests name none and the
-	// grant applies cluster-wide.
-	Scope GrantScope `json:"scope"`
-
-	// Target constrains spec.target on requests for a Namespace grant.
-	// +optional
-	Target *TargetPolicy `json:"target,omitempty"`
+	// Target is Required when each request must name a spec.target (a
+	// namespace for the kubernetes provider), or None when requests must omit
+	// spec.target (cluster-wide for the kubernetes provider).
+	Target TargetMode `json:"target"`
 
 	// Config holds opaque provider-specific configuration validated by the provider.
 	// +optional

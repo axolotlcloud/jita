@@ -290,26 +290,21 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
 	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 
-	// Add extra grants exercising allowed and forbidden lists, and a custom
-	// cluster-scoped grant.
+	// Add custom grants exercising Required and None target modes.
 	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants,
 		v1alpha1.CatalogGrant{
-			Name:            "namespace-allowlist",
+			Name:            "custom-targeted",
 			Provider:        "custom",
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
-			Scope:           v1alpha1.GrantScopeNamespace,
-			Target: &v1alpha1.TargetPolicy{
-				Allowed:   []string{"staging", "prod"},
-				Forbidden: []string{"prod"},
-			},
+			Target:          v1alpha1.TargetRequired,
 		},
 		v1alpha1.CatalogGrant{
 			Name:            "custom-cluster",
 			Provider:        "custom",
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
-			Scope:           v1alpha1.GrantScopeCluster,
+			Target:          v1alpha1.TargetNone,
 		},
 	)
 	if err := adminClient.Update(ctx, &accessCatalog); err != nil {
@@ -359,40 +354,34 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
-	t.Run("enforces grant scope and target lists", func(t *testing.T) {
+	t.Run("enforces grant target mode", func(t *testing.T) {
 		create := func(prefix, grant, target string) error {
 			return requesterClient.Create(ctx, &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{GenerateName: prefix, Namespace: "jita"},
 				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Grant: grant, Target: target, Duration: dur(15 * time.Minute), Reason: "test"},
 			})
 		}
-		if err := create("ns-empty-", "pod-exec", ""); err == nil || !strings.Contains(err.Error(), "scope Namespace") {
-			t.Fatalf("expected a Namespace grant without target to be rejected, got %v", err)
+		if err := create("req-empty-", "pod-exec", ""); err == nil || !strings.Contains(err.Error(), "target Required") {
+			t.Fatalf("expected a Required grant without target to be rejected, got %v", err)
 		}
-		if err := create("allow-empty-", "namespace-allowlist", ""); err == nil || !strings.Contains(err.Error(), "scope Namespace") {
-			t.Fatalf("expected a Namespace grant with an allowed list and no target to be rejected, got %v", err)
+		if err := create("custom-req-empty-", "custom-targeted", ""); err == nil || !strings.Contains(err.Error(), "target Required") {
+			t.Fatalf("expected a custom Required grant without target to be rejected, got %v", err)
 		}
-		if err := create("cluster-target-", "cluster-admin", "app"); err == nil || !strings.Contains(err.Error(), "scope Cluster") {
-			t.Fatalf("expected a Cluster grant with target to be rejected, got %v", err)
+		if err := create("none-target-", "cluster-admin", "app"); err == nil || !strings.Contains(err.Error(), "target None") {
+			t.Fatalf("expected a None grant with target to be rejected, got %v", err)
 		}
-		if err := create("cluster-ok-", "cluster-admin", ""); err != nil {
-			t.Fatalf("expected a Cluster grant without target to succeed: %v", err)
+		if err := create("none-ok-", "cluster-admin", ""); err != nil {
+			t.Fatalf("expected a None grant without target to succeed: %v", err)
 		}
-		if err := create("custom-cluster-ok-", "custom-cluster", ""); err != nil {
-			t.Fatalf("expected a custom Cluster grant without target to succeed: %v", err)
+		if err := create("custom-none-ok-", "custom-cluster", ""); err != nil {
+			t.Fatalf("expected a custom None grant without target to succeed: %v", err)
 		}
-		if err := create("allow-ok-", "namespace-allowlist", "staging"); err != nil {
-			t.Fatalf("expected an allowed target to succeed: %v", err)
-		}
-		if err := create("allow-unlisted-", "namespace-allowlist", "dev"); err == nil || !strings.Contains(err.Error(), "allowed list") {
-			t.Fatalf("expected unlisted target to be rejected by allowlist, got %v", err)
-		}
-		if err := create("allow-forb-", "namespace-allowlist", "prod"); err == nil || !strings.Contains(err.Error(), "forbidden") {
-			t.Fatalf("expected forbidden target to be rejected, got %v", err)
+		if err := create("custom-req-ok-", "custom-targeted", "staging"); err != nil {
+			t.Fatalf("expected a custom Required grant with target to succeed: %v", err)
 		}
 	})
 
-	t.Run("targets and target lists accept only printable characters", func(t *testing.T) {
+	t.Run("spec.target accepts only printable characters", func(t *testing.T) {
 		for _, target := range []string{"app\x1b[1A\x1b[2K\rfake-row\tline\n", "app ns", "app\u202e"} {
 			ar := &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{GenerateName: "unprintable-", Namespace: "jita"},
@@ -402,28 +391,14 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				t.Fatalf("expected target %q to be rejected", target)
 			}
 		}
-		var ac v1alpha1.AccessCatalog
-		if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
-			t.Fatalf("get AccessCatalog: %v", err)
-		}
-		for i := range ac.Spec.Grants {
-			if ac.Spec.Grants[i].Target != nil {
-				ac.Spec.Grants[i].Target.Allowed = append(ac.Spec.Grants[i].Target.Allowed, "bad\nentry")
-				break
-			}
-		}
-		if err := adminClient.Update(ctx, &ac); err == nil {
-			t.Fatal("expected a target list entry with a newline to be rejected")
-		}
 	})
 
-	t.Run("catalog grants must state their scope, and only Namespace grants take target rules", func(t *testing.T) {
+	t.Run("catalog grants must state target mode Required or None", func(t *testing.T) {
 		for name, g := range map[string]v1alpha1.CatalogGrant{
-			"no scope": {Name: "no-scope", Provider: "custom",
+			"missing target": {Name: "no-target", Provider: "custom",
 				DefaultDuration: metav1.Duration{Duration: time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
-			"cluster with target": {Name: "cluster-target", Provider: "custom", Scope: v1alpha1.GrantScopeCluster,
-				DefaultDuration: metav1.Duration{Duration: time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour},
-				Target: &v1alpha1.TargetPolicy{Allowed: []string{"app"}}},
+			"invalid target": {Name: "opt-target", Provider: "custom", Target: v1alpha1.TargetMode("Optional"),
+				DefaultDuration: metav1.Duration{Duration: time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
 		} {
 			var ac v1alpha1.AccessCatalog
 			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
@@ -432,23 +407,6 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			ac.Spec.Grants = append(ac.Spec.Grants, g)
 			if err := adminClient.Update(ctx, &ac); err == nil {
 				t.Fatalf("expected a grant with %s to be rejected", name)
-			}
-		}
-	})
-
-	t.Run("rejects catalog forbidden targets", func(t *testing.T) {
-		for _, target := range []string{"jita", "jita-system", "kube-system"} {
-			ar := &v1alpha1.AccessRequest{
-				ObjectMeta: metav1.ObjectMeta{GenerateName: "bad-ns-", Namespace: "jita"},
-				Spec: v1alpha1.AccessRequestSpec{
-					Requester: testRequester,
-					Grant:     "secrets-reader",
-					Target:    target,
-					Reason:    "test",
-				},
-			}
-			if err := requesterClient.Create(ctx, ar); err == nil {
-				t.Fatalf("expected forbidden target %q to be rejected", target)
 			}
 		}
 	})
@@ -921,15 +879,16 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
 	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 
-	// Add a kubernetes grant with no forbidden list to verify provider-level hardcoded defense-in-depth,
-	// plus a grant with bad config to verify provider config validation.
+	// Add a kubernetes grant without a namespaceSelector to verify the
+	// provider's built-in forbidden namespace floor, plus a grant with bad
+	// config to verify provider config validation.
 	accessCatalog.Spec.Grants = append(accessCatalog.Spec.Grants,
 		v1alpha1.CatalogGrant{
 			Name:            "unrestricted-k8s",
 			Provider:        k8sprovider.ProviderName,
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
-			Scope:           v1alpha1.GrantScopeNamespace,
+			Target:          v1alpha1.TargetRequired,
 			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"jita-secrets-reader"}`)},
 		},
 		v1alpha1.CatalogGrant{
@@ -937,7 +896,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			Provider:        k8sprovider.ProviderName,
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
-			Scope:           v1alpha1.GrantScopeNamespace,
+			Target:          v1alpha1.TargetRequired,
 			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"admin","bogus":true}`)},
 		},
 	)
@@ -1438,6 +1397,7 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 			approvedBy string
 			approver   *v1alpha1.ApproverDetails
 			reason     string
+			denyEarly  bool
 		}{
 			{
 				name: "hardcoded forbidden jita even without a catalog forbidden list",
@@ -1448,7 +1408,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass catalog",
 				},
-				approvedBy: "alice",
+				denyEarly: true,
+				reason:    "ProviderValidationFailed",
 			},
 			{
 				name: "hardcoded forbidden jita-system",
@@ -1459,7 +1420,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass catalog",
 				},
-				approvedBy: "alice",
+				denyEarly: true,
+				reason:    "ProviderValidationFailed",
 			},
 			{
 				name: "hardcoded forbidden kube-system",
@@ -1470,7 +1432,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "bypass catalog",
 				},
-				approvedBy: "alice",
+				denyEarly: true,
+				reason:    "ProviderValidationFailed",
 			},
 			{
 				name: "unknown grant",
@@ -1492,7 +1455,8 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 					Duration:  dur(15 * time.Minute),
 					Reason:    "unknown config field",
 				},
-				approvedBy: "alice",
+				denyEarly: true,
+				reason:    "ProviderValidationFailed",
 			},
 			{
 				name: "missing approvedBy",
@@ -1591,10 +1555,22 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				reason:     ReasonApproverNotListed,
 			},
 			{
-				name: "nonexistent target namespace",
+				name: "nonexistent target namespace with selector denied early",
 				spec: v1alpha1.AccessRequestSpec{
 					Requester: testRequester,
 					Grant:     "pod-exec",
+					Target:    "does-not-exist-ns",
+					Duration:  dur(15 * time.Minute),
+					Reason:    "typo ns",
+				},
+				denyEarly: true,
+				reason:    "ProviderValidationFailed",
+			},
+			{
+				name: "nonexistent target namespace without selector denied on grant",
+				spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester,
+					Grant:     "unrestricted-k8s",
 					Target:    "does-not-exist-ns",
 					Duration:  dur(15 * time.Minute),
 					Reason:    "typo ns",
@@ -1614,20 +1590,22 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 				}
 				key := types.NamespacedName{Namespace: "jita", Name: ar.Name}
 
-				waitUntil(t, 10*time.Second, "phase Pending", func() bool {
-					var cur v1alpha1.AccessRequest
-					return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
-				})
+				if !tc.denyEarly {
+					waitUntil(t, 10*time.Second, "phase Pending", func() bool {
+						var cur v1alpha1.AccessRequest
+						return c.Get(ctx, key, &cur) == nil && cur.Status.Phase == v1alpha1.PhasePending
+					})
 
-				var cur v1alpha1.AccessRequest
-				if err := c.Get(ctx, key, &cur); err != nil {
-					t.Fatalf("get request: %v", err)
-				}
-				cur.Status.Phase = v1alpha1.PhaseApproved
-				cur.Status.ApprovedBy = tc.approvedBy
-				cur.Status.Approver = tc.approver
-				if err := c.Status().Update(ctx, &cur); err != nil {
-					t.Fatalf("update status: %v", err)
+					var cur v1alpha1.AccessRequest
+					if err := c.Get(ctx, key, &cur); err != nil {
+						t.Fatalf("get request: %v", err)
+					}
+					cur.Status.Phase = v1alpha1.PhaseApproved
+					cur.Status.ApprovedBy = tc.approvedBy
+					cur.Status.Approver = tc.approver
+					if err := c.Status().Update(ctx, &cur); err != nil {
+						t.Fatalf("update status: %v", err)
+					}
 				}
 
 				var latest v1alpha1.AccessRequest
@@ -2016,11 +1994,8 @@ func TestMultiProviderIsolation(t *testing.T) {
 		Provider:        "mock-cloud",
 		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 		MaxDuration:     metav1.Duration{Duration: time.Hour},
-		Scope:           v1alpha1.GrantScopeNamespace,
-		Target: &v1alpha1.TargetPolicy{
-			Allowed: []string{"staging", "prod"},
-		},
-		Config: &apiextensionsv1.JSON{Raw: []byte(`{"role":"deployer"}`)},
+		Target:          v1alpha1.TargetRequired,
+		Config:          &apiextensionsv1.JSON{Raw: []byte(`{"role":"deployer"}`)},
 	})
 	if err := c.Update(ctx, &accessCatalog); err != nil {
 		t.Fatalf("update AccessCatalog: %v", err)
@@ -2213,6 +2188,14 @@ func TestRBACManifests(t *testing.T) {
 	var apCheck v1alpha1.AccessCatalog
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: "default"}, &apCheck); err != nil {
 		t.Fatalf("controller should be able to read default AccessCatalog: %v", err)
+	}
+	var nsCheck corev1.Namespace
+	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: "app"}, &nsCheck); err != nil {
+		t.Fatalf("controller should be able to read Namespace: %v", err)
+	}
+	nsCheck.Labels = map[string]string{"tampered": "true"}
+	if err := ctrlClient.Update(ctx, &nsCheck); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected Forbidden on controller Namespace update, got %v", err)
 	}
 	var arForCtrl v1alpha1.AccessRequest
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: ar.Name}, &arForCtrl); err != nil {

@@ -1,6 +1,7 @@
-# A sample catalog. Prefer target.allowed lists in your own: a forbidden list
-# lets a grant reach every other namespace, including ones created later.
-# Forbid at least every namespace that holds subjects or credentials.
+# A sample catalog. Target filtering is configured per provider: for the
+# kubernetes provider, use config.namespaceSelector to exclude protected or
+# system namespaces (kube-system, the AccessRequests namespace, and the
+# controller's namespace are always refused by the provider).
 apiVersion: jita.axolotl.cloud/v1alpha1
 kind: AccessCatalog
 metadata:
@@ -22,55 +23,71 @@ spec:
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 2h
-      scope: Namespace
-      target:
-        forbidden:
-          - jita
-          - jita-system
-          - kube-system
+      target: Required
       config:
         clusterRole: jita-secrets-reader
+        namespaceSelector:
+          matchExpressions:
+            - key: jita.axolotl.cloud/protected
+              operator: DoesNotExist
+            - key: kubernetes.io/metadata.name
+              operator: NotIn
+              values:
+                - kube-public
+                - kube-node-lease
     - name: pod-operator
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 4h
-      scope: Namespace
-      target:
-        forbidden:
-          - jita
-          - jita-system
-          - kube-system
+      target: Required
       config:
         clusterRole: jita-pod-operator
+        namespaceSelector:
+          matchExpressions:
+            - key: jita.axolotl.cloud/protected
+              operator: DoesNotExist
+            - key: kubernetes.io/metadata.name
+              operator: NotIn
+              values:
+                - kube-public
+                - kube-node-lease
     - name: pod-exec
       provider: kubernetes
       defaultDuration: 30m
       maxDuration: 2h
-      scope: Namespace
-      target:
-        forbidden:
-          - jita
-          - jita-system
-          - kube-system
+      target: Required
       config:
         clusterRole: jita-pod-exec
+        namespaceSelector:
+          matchExpressions:
+            - key: jita.axolotl.cloud/protected
+              operator: DoesNotExist
+            - key: kubernetes.io/metadata.name
+              operator: NotIn
+              values:
+                - kube-public
+                - kube-node-lease
     - name: namespace-admin
       provider: kubernetes
       defaultDuration: 1h
       maxDuration: 4h
-      scope: Namespace
-      target:
-        forbidden:
-          - jita
-          - jita-system
-          - kube-system
+      target: Required
       config:
         clusterRole: admin
+        namespaceSelector:
+          matchExpressions:
+            - key: jita.axolotl.cloud/protected
+              operator: DoesNotExist
+            - key: kubernetes.io/metadata.name
+              operator: NotIn
+              values:
+                - kube-public
+                - kube-node-lease
       requireRecentAuth: true
     - name: cluster-admin
       provider: kubernetes
       defaultDuration: 15m
       maxDuration: 1h
-      scope: Cluster
+      target: None
       config:
         clusterRole: cluster-admin

@@ -23,28 +23,21 @@ func testAccessCatalog() *v1alpha1.AccessCatalog {
 					Provider:        "kubernetes",
 					DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
 					MaxDuration:     metav1.Duration{Duration: 2 * time.Hour},
-					Scope:           v1alpha1.GrantScopeNamespace,
-					Target: &v1alpha1.TargetPolicy{
-						Forbidden: []string{"jita", "kube-system"},
-					},
+					Target:          v1alpha1.TargetRequired,
 				},
 				{
-					Name:            "scoped-allowlist",
+					Name:            "custom-targeted",
 					Provider:        "custom",
 					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 					MaxDuration:     metav1.Duration{Duration: time.Hour},
-					Scope:           v1alpha1.GrantScopeNamespace,
-					Target: &v1alpha1.TargetPolicy{
-						Allowed:   []string{"staging", "prod"},
-						Forbidden: []string{"prod"},
-					},
+					Target:          v1alpha1.TargetRequired,
 				},
 				{
 					Name:            "cluster-admin",
 					Provider:        "kubernetes",
 					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 					MaxDuration:     metav1.Duration{Duration: time.Hour},
-					Scope:           v1alpha1.GrantScopeCluster,
+					Target:          v1alpha1.TargetNone,
 				},
 			},
 		},
@@ -96,7 +89,7 @@ func TestValidateRequest(t *testing.T) {
 			wantProv: "kubernetes",
 		},
 		{
-			name: "scope Cluster accepts empty target",
+			name: "target None accepts empty target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
 				Grant:     "cluster-admin",
@@ -108,7 +101,7 @@ func TestValidateRequest(t *testing.T) {
 			wantProv: "kubernetes",
 		},
 		{
-			name: "scope Cluster rejects non-empty target",
+			name: "target None rejects non-empty target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
 				Grant:     "cluster-admin",
@@ -119,7 +112,7 @@ func TestValidateRequest(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "scope Namespace rejects empty target",
+			name: "target Required rejects empty target",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
 				Grant:     "secrets-reader",
@@ -129,59 +122,16 @@ func TestValidateRequest(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "scope Namespace with an allowed list rejects empty target",
+			name: "target Required accepts non-empty target for custom provider",
 			spec: v1alpha1.AccessRequestSpec{
 				Requester: agentA,
-				Grant:     "scoped-allowlist",
-				Reason:    "no target",
-			},
-			catalog: ap,
-			wantErr: true,
-		},
-		{
-			name: "scope Namespace accepts allowed target",
-			spec: v1alpha1.AccessRequestSpec{
-				Requester: agentA,
-				Grant:     "scoped-allowlist",
+				Grant:     "custom-targeted",
 				Target:    "staging",
-				Reason:    "allowed target",
+				Reason:    "targeted grant",
 			},
 			catalog:  ap,
 			wantDur:  15 * time.Minute,
 			wantProv: "custom",
-		},
-		{
-			name: "target not in allowed list rejected",
-			spec: v1alpha1.AccessRequestSpec{
-				Requester: agentA,
-				Grant:     "scoped-allowlist",
-				Target:    "dev",
-				Reason:    "not allowed",
-			},
-			catalog: ap,
-			wantErr: true,
-		},
-		{
-			name: "forbidden takes precedence over allowed",
-			spec: v1alpha1.AccessRequestSpec{
-				Requester: agentA,
-				Grant:     "scoped-allowlist",
-				Target:    "prod",
-				Reason:    "forbidden",
-			},
-			catalog: ap,
-			wantErr: true,
-		},
-		{
-			name: "forbidden target rejected",
-			spec: v1alpha1.AccessRequestSpec{
-				Requester: agentA,
-				Grant:     "secrets-reader",
-				Target:    "kube-system",
-				Reason:    "forbidden",
-			},
-			catalog: ap,
-			wantErr: true,
 		},
 		{
 			name: "unknown grant rejected",
