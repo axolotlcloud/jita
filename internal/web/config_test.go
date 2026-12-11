@@ -37,8 +37,35 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatalf("clientID = %q, want it read from the file", oidcCfg.ClientID)
 	}
 	if cfg.BaseURL != "https://jita.example.com" || cfg.Namespace != "jita" || cfg.Session.MaxAge.Hours() != 1 ||
-		cfg.StepUpMaxAge.Minutes() != 5 || !*oidcCfg.RequireVerifiedEmail || oidcCfg.Scopes[0] != "openid" {
+		oidcCfg.DisplayNameClaim != "name" || !*oidcCfg.RequireVerifiedEmail || oidcCfg.Scopes[0] != "openid" {
 		t.Fatalf("defaults not applied: %+v", cfg)
+	}
+
+	// Custom displayNameClaim and acrValues are accepted.
+	cfg2, err := LoadConfig(writeConfig(t, dir, base+"      clientID: jita\n      displayNameClaim: nickname\n      acrValues:\n        - phr\n        - urn:mace:incommon:iap:silver\n"+session))
+	if err != nil {
+		t.Fatalf("custom displayNameClaim/acrValues: %v", err)
+	}
+	if cfg2.Sources[0].OIDC.DisplayNameClaim != "nickname" || len(cfg2.Sources[0].OIDC.ACRValues) != 2 {
+		t.Fatalf("got %+v", cfg2.Sources[0].OIDC)
+	}
+
+	// Fingerprint changes whenever any security-relevant OIDC field changes.
+	baseFP := oidcCfg.fingerprint()
+	f := false
+	for name, mutate := range map[string]func(*OIDCConfig){
+		"issuer":               func(o *OIDCConfig) { o.Issuer = "https://other.example.com" },
+		"clientID":             func(o *OIDCConfig) { o.ClientID = "other" },
+		"displayNameClaim":     func(o *OIDCConfig) { o.DisplayNameClaim = "nickname" },
+		"requireVerifiedEmail": func(o *OIDCConfig) { o.RequireVerifiedEmail = &f },
+		"acrValues":            func(o *OIDCConfig) { o.ACRValues = []string{"phr"} },
+		"scopes":               func(o *OIDCConfig) { o.Scopes = []string{"openid", "profile", "email", "groups"} },
+	} {
+		cp := *oidcCfg
+		mutate(&cp)
+		if cp.fingerprint() == baseFP {
+			t.Errorf("fingerprint unchanged after mutating %s", name)
+		}
 	}
 
 	for in, want := range map[string]string{
@@ -64,6 +91,10 @@ func TestLoadConfig(t *testing.T) {
 		"plain HTTP base URL":    {"baseURL: http://jita.example.com\nsources:\n  - name: sso\n    oidc:\n      issuer: https://idp.example.com\n      clientID: jita\n" + session, "must use https"},
 		"base URL with a path":   {"baseURL: https://jita.example.com/jita\nsources:\n  - name: sso\n    oidc:\n      issuer: https://idp.example.com\n      clientID: jita\n" + session, "must not have a path"},
 		"unknown field":          {base + "      clientID: jita\n      clientSecret: oops\n" + session, "unknown field"},
+		"removed stepUpMaxAge":   {base + "      clientID: jita\n" + session + "stepUpMaxAge: 5m\n", "unknown field"},
+		"removed oidc.claims":    {base + "      clientID: jita\n      claims:\n        email: upn\n" + session, "unknown field"},
+		"empty acrValue":         {base + "      clientID: jita\n      acrValues:\n        - \"\"\n" + session, "acrValues[0]"},
+		"whitespace acrValue":    {base + "      clientID: jita\n      acrValues:\n        - \"a b\"\n" + session, "acrValues[0]"},
 		"bad notifier":           {base + "      clientID: jita\n" + session + "notifications:\n  - type: email\n    urlFile: /x\n", "discord or webhook"},
 	} {
 		t.Run(name, func(t *testing.T) {

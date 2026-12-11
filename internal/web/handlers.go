@@ -169,7 +169,7 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request, v *viewer)
 			rv := s.viewRequest(&items[i], v.catalog, v, detailReasonRunes)
 			d.Request = &rv
 			d.Title = rv.Grant + " for " + rv.Requester
-			d.Reauth = r.URL.Query().Get("reauth") == "1" && !rv.NeedsStepUp
+			d.Reauth = r.URL.Query().Get("reauth") == "1" && rv.CanApprove
 			s.render(w, r, http.StatusOK, "detail", d)
 			return
 		}
@@ -213,15 +213,16 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderError(w, r, http.StatusServiceUnavailable, "Request unavailable", "jita can't read this request right now. Try again shortly.")
 		return
 	}
-	match, block, canAct := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant)
+	nowTime := s.now()
+	match, failure, canAct := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant, nowTime)
 	if !canAct {
-		s.metrics.decisions.WithLabelValues(action, "forbidden").Inc()
-		if block != nil {
-			title, msg, reauthURL := claimBlockMessage(block, v.sess.Source, "/requests/"+url.PathEscape(ar.Name))
-			s.renderErrorWithAction(w, r, http.StatusForbidden, title, msg, reauthURL)
-			return
+		if failure != nil && failure.CanFixWithFreshSignIn() {
+			s.metrics.decisions.WithLabelValues(action, "step_up").Inc()
+		} else {
+			s.metrics.decisions.WithLabelValues(action, "forbidden").Inc()
 		}
-		s.renderError(w, r, http.StatusForbidden, "Not allowed", "You aren't listed as an approver for this grant.")
+		title, msg, actionURL, actionLabel := s.explainApproverFailure(v.catalog, v.sess.Source, ar.Spec.Grant, failure, "/requests/"+url.PathEscape(ar.Name))
+		s.renderErrorWithAction(w, r, http.StatusForbidden, title, msg, actionURL, actionLabel)
 		return
 	}
 	rv := s.viewRequest(&ar, v.catalog, v, detailReasonRunes)
@@ -240,25 +241,14 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderConfirm(w, r, v, http.StatusOK, confirm)
 		return
 	}
-	if action == "approve" && rv.HighImpact && r.PostFormValue("ack") != "1" {
+	if action == "approve" && rv.NoTarget && r.PostFormValue("ack") != "1" {
 		confirm.Error = "Check the box to confirm you understand what this grants."
 		s.renderConfirm(w, r, v, http.StatusUnprocessableEntity, confirm)
 		return
 	}
-	if action == "approve" && rv.HighImpact && !v.sess.recentAuth(s.now(), s.cfg.StepUpMaxAge.Duration) {
-		// A page with a link, not a redirect: the sign-in then starts as a
-		// normal navigation, which CSP form-action doesn't restrict, so it
-		// works with identity providers that redirect to other origins.
-		s.metrics.decisions.WithLabelValues(action, "step_up").Inc()
-		d := s.page(r, v, "Sign in again")
-		d.Request = &rv
-		d.Next = "/login?source=" + url.QueryEscape(v.sess.Source) + "&stepup=1&next=" + url.QueryEscape("/requests/"+url.PathEscape(ar.Name)+"?reauth=1")
-		s.render(w, r, http.StatusOK, "stepup", d)
-		return
-	}
 
 	note := strings.TrimSpace(notify.Clean(r.PostFormValue("note"), maxDecisionReasonRunes))
-	now := metav1.NewTime(s.now().UTC().Truncate(time.Second))
+	now := metav1.NewTime(nowTime.UTC().Truncate(time.Second))
 	switch action {
 	case "approve":
 		ar.Status.Phase = v1alpha1.PhaseApproved
@@ -281,7 +271,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 	}
 	logAttrs := []any{
 		"action", action, "request", ar.Name, "grant", ar.Spec.Grant, "target", ar.Spec.Target,
-		"requester", rv.Requester, "highImpact", rv.HighImpact,
+		"requester", rv.Requester, "noTarget", rv.NoTarget,
 		"source", v.sess.Source, "approvedBy", v.sess.approvedBy(), "approverName", v.sess.displayName(), "approverEmail", v.sess.Email,
 		"matchedClaims", catalog.FormatClaims(match.Claims),
 	}

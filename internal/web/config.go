@@ -2,6 +2,9 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -33,10 +36,6 @@ type Config struct {
 	Sources []SourceConfig `json:"sources"`
 
 	Session SessionConfig `json:"session"`
-
-	// StepUpMaxAge is how recently an approver must have signed in to
-	// approve a high-impact grant. Defaults to 5m.
-	StepUpMaxAge metav1.Duration `json:"stepUpMaxAge,omitempty"`
 
 	// ClientIPHeader names a header set by a trusted reverse proxy, such as
 	// X-Forwarded-For or X-Real-IP, used to rate-limit sign-ins per client.
@@ -77,24 +76,53 @@ type OIDCConfig struct {
 	// Scopes to request. Defaults to openid, profile, and email. openid is
 	// always added.
 	Scopes []string `json:"scopes,omitempty"`
-	// Claims names the ID token claims to read.
-	Claims ClaimsConfig `json:"claims,omitempty"`
-	// RequireVerifiedEmail ignores the email claim unless email_verified is
-	// true. Defaults to true. email_verified only applies to the standard
-	// email claim, so with another Claims.Email, email approvers match only
-	// if this is false. Only disable it for a claim the provider guarantees
-	// the user can't choose.
+	// ACRValues lists Authentication Context Class Reference values to send
+	// as the space-separated acr_values parameter during sign-in.
+	ACRValues []string `json:"acrValues,omitempty"`
+	// DisplayNameClaim names the ID token claim to show as the approver's
+	// display name. Defaults to name, falling back to preferred_username,
+	// then email.
+	DisplayNameClaim string `json:"displayNameClaim,omitempty"`
+	// RequireVerifiedEmail ignores the standard email claim unless
+	// email_verified is true. Defaults to true. Only disable it when the
+	// provider guarantees users can't choose their own email claim.
 	RequireVerifiedEmail *bool `json:"requireVerifiedEmail,omitempty"`
 }
 
-// ClaimsConfig names ID token claims.
-type ClaimsConfig struct {
-	// Email defaults to email.
-	Email string `json:"email,omitempty"`
-	// Groups defaults to groups.
-	Groups string `json:"groups,omitempty"`
-	// Name defaults to name, falling back to preferred_username and email.
-	Name string `json:"name,omitempty"`
+// fingerprint returns a SHA-256 digest of the source's security-relevant OIDC
+// configuration, used to invalidate sessions and in-flight logins when config
+// changes.
+func (o *OIDCConfig) fingerprint() string {
+	requireVerified := true
+	if o.RequireVerifiedEmail != nil {
+		requireVerified = *o.RequireVerifiedEmail
+	}
+	displayName := o.DisplayNameClaim
+	if displayName == "" {
+		displayName = "name"
+	}
+	scopes := o.Scopes
+	if len(scopes) == 0 {
+		scopes = []string{"openid", "profile", "email"}
+	}
+	payload := struct {
+		Issuer               string   `json:"issuer"`
+		ClientID             string   `json:"clientID"`
+		DisplayNameClaim     string   `json:"displayNameClaim"`
+		RequireVerifiedEmail bool     `json:"requireVerifiedEmail"`
+		ACRValues            []string `json:"acrValues"`
+		Scopes               []string `json:"scopes"`
+	}{
+		Issuer:               o.Issuer,
+		ClientID:             o.ClientID,
+		DisplayNameClaim:     displayName,
+		RequireVerifiedEmail: requireVerified,
+		ACRValues:            o.ACRValues,
+		Scopes:               scopes,
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 // SessionConfig configures session cookies.
@@ -121,10 +149,7 @@ type NotifierConfig struct {
 	SecretFile string `json:"secretFile,omitempty"`
 }
 
-const (
-	defaultStepUpMaxAge  = 5 * time.Minute
-	defaultSessionMaxAge = time.Hour
-)
+const defaultSessionMaxAge = time.Hour
 
 // Source looks up a configured sign-in source by name.
 func (c *Config) Source(name string) (*SourceConfig, bool) {
@@ -235,14 +260,13 @@ func (c *Config) setDefaultsAndValidate() error {
 		if !hasOpenID {
 			o.Scopes = append([]string{"openid"}, o.Scopes...)
 		}
-		if o.Claims.Email == "" {
-			o.Claims.Email = "email"
+		for j, v := range o.ACRValues {
+			if v == "" || strings.ContainsAny(v, " \t\r\n") {
+				errs = append(errs, fmt.Errorf("sources[%d].oidc.acrValues[%d] must be non-empty and contain no whitespace", i, j))
+			}
 		}
-		if o.Claims.Groups == "" {
-			o.Claims.Groups = "groups"
-		}
-		if o.Claims.Name == "" {
-			o.Claims.Name = "name"
+		if o.DisplayNameClaim == "" {
+			o.DisplayNameClaim = "name"
 		}
 		if o.RequireVerifiedEmail == nil {
 			t := true
@@ -257,12 +281,6 @@ func (c *Config) setDefaultsAndValidate() error {
 	}
 	if c.Session.MaxAge.Duration < time.Minute || c.Session.MaxAge.Duration > 24*time.Hour {
 		errs = append(errs, errors.New("session.maxAge must be between 1m and 24h"))
-	}
-	if c.StepUpMaxAge.Duration == 0 {
-		c.StepUpMaxAge.Duration = defaultStepUpMaxAge
-	}
-	if c.StepUpMaxAge.Duration < 0 || c.StepUpMaxAge.Duration > time.Hour {
-		errs = append(errs, errors.New("stepUpMaxAge must be at most 1h"))
 	}
 	if c.ClientIPHeader != "" && len(c.TrustedProxies) == 0 {
 		errs = append(errs, errors.New("clientIPHeader needs trustedProxies, the CIDRs of the proxies allowed to set it"))

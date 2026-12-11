@@ -53,12 +53,6 @@ type CatalogGrant struct {
 	// +optional
 	// +kubebuilder:pruning:PreserveUnknownFields
 	Config *apiextensionsv1.JSON `json:"config,omitempty"`
-
-	// RequireRecentAuth makes web approvers sign in again before approving
-	// this grant unless they signed in within the last few minutes. Requests
-	// without a target always require it.
-	// +optional
-	RequireRecentAuth bool `json:"requireRecentAuth,omitempty"`
 }
 
 // ServiceAccountReference identifies a ServiceAccount by namespace and name.
@@ -76,15 +70,17 @@ type ServiceAccountReference struct {
 	Name string `json:"name"`
 }
 
-// ClaimCondition matches when the named claim holds at least one value from
-// Values (when set) and none of the values in NotValues (when set). Matching
-// is exact and case-sensitive.
+// ClaimCondition matches when the named claim satisfies Values (when set),
+// NotValues (when set), or MaxAge (when set). Matching is exact and
+// case-sensitive; MaxAge compares an RFC 3339 UTC timestamp against
+// status.approvedAt and cannot be combined with Values or NotValues.
 //
-// +kubebuilder:validation:XValidation:rule="(has(self.values) && self.values.size() > 0) || (has(self.notValues) && self.notValues.size() > 0)",message="set at least one of values or notValues"
+// +kubebuilder:validation:XValidation:rule="(has(self.values) && self.values.size() > 0) || (has(self.notValues) && self.notValues.size() > 0) || has(self.maxAge)",message="set at least one of values, notValues, or maxAge"
+// +kubebuilder:validation:XValidation:rule="!has(self.maxAge) || ((!has(self.values) || self.values.size() == 0) && (!has(self.notValues) || self.notValues.size() == 0))",message="maxAge cannot be combined with values or notValues"
 type ClaimCondition struct {
 	// Claim names a top-level claim for the approver's source: for kubernetes,
 	// username, uid, groups, or extra.<key>; for OIDC sources, any top-level
-	// ID token claim (such as sub, email, groups, or amr).
+	// ID token claim (such as sub, email, groups, amr, or auth_time).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_./:-]+$`
@@ -105,12 +101,19 @@ type ClaimCondition struct {
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=256
 	NotValues []string `json:"notValues,omitempty"`
+
+	// MaxAge requires Claim to record an RFC 3339 UTC timestamp no older than
+	// this duration at status.approvedAt.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s') && duration(self) <= duration('24h')",message="maxAge must be positive and at most 24h"
+	MaxAge *metav1.Duration `json:"maxAge,omitempty"`
 }
 
 // Approver identifies who may approve, deny, and revoke requests. All
 // conditions in When must hold.
 //
 // +kubebuilder:validation:XValidation:rule="self.source != 'kubernetes' || self.when.all(w, w.claim in ['username', 'uid', 'groups'] || (w.claim.startsWith('extra.') && size(w.claim) > 6))",message="kubernetes approver claims must be username, uid, groups, or extra.<key>"
+// +kubebuilder:validation:XValidation:rule="self.source != 'kubernetes' || self.when.all(w, !has(w.maxAge))",message="kubernetes approvers cannot use maxAge"
 type Approver struct {
 	// Name uniquely identifies this approver entry in the catalog and in
 	// status.approver.entry and status.decisionEntry.

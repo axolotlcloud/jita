@@ -4,7 +4,7 @@
     <div class="empty-icon empty-icon-warn">{{template "i-alert"}}</div>
     <h1>{{.ErrorTitle}}</h1>
     <p>{{.Error}}</p>
-    {{if .Next}}<p><a class="btn btn-primary" href="{{.Next}}">Sign in again</a></p>{{end}}
+    {{if .Next}}<p><a class="btn btn-primary" href="{{.Next}}">{{if .ActionLabel}}{{.ActionLabel}}{{else}}Sign in again{{end}}</a></p>{{end}}
     <p><a class="btn btn-secondary" href="/">Back to pending</a></p>
   </div>
 </div>

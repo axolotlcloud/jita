@@ -4,9 +4,14 @@ import (
 	"maps"
 	"slices"
 	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
+
+var testTime = time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
 
 func approverCatalog() *v1alpha1.AccessCatalog {
 	ac := testAccessCatalog()
@@ -96,14 +101,15 @@ func completeClaims(raw map[string][]string) map[string]ClaimData {
 func TestMatchSourceApprover(t *testing.T) {
 	ac := approverCatalog()
 	cases := []struct {
-		name       string
-		source     string
-		claims     map[string]ClaimData
-		grant      string
-		ok         bool
-		wantEntry  string
-		wantClaims map[string]v1alpha1.ClaimRecord
-		wantBlock  *ClaimBlock
+		name              string
+		source            string
+		claims            map[string]ClaimData
+		grant             string
+		ok                bool
+		wantEntry         string
+		wantClaims        map[string]v1alpha1.ClaimRecord
+		wantUnknownClaim  string
+		wantUnknownReason ClaimUnknownReason
 	}{
 		{
 			name:       "single sub condition",
@@ -226,11 +232,12 @@ func TestMatchSourceApprover(t *testing.T) {
 			grant:  "pod-exec",
 		},
 		{
-			name:      "notValues fails closed when claim is missing",
-			source:    "sso",
-			claims:    map[string]ClaimData{"sub": {Values: []string{"sub-nobody"}, Complete: true}},
-			grant:     "pod-exec",
-			wantBlock: &ClaimBlock{Claim: "groups", Reason: ClaimUnknownMissing},
+			name:              "notValues fails closed when claim is missing",
+			source:            "sso",
+			claims:            map[string]ClaimData{"sub": {Values: []string{"sub-nobody"}, Complete: true}},
+			grant:             "pod-exec",
+			wantUnknownClaim:  "groups",
+			wantUnknownReason: ClaimUnknownMissing,
 		},
 		{
 			name:   "notValues fails closed on groups overage",
@@ -239,8 +246,9 @@ func TestMatchSourceApprover(t *testing.T) {
 				"sub":    {Values: []string{"sub-nobody"}, Complete: true},
 				"groups": {Unknown: ClaimUnknownOverage},
 			},
-			grant:     "pod-exec",
-			wantBlock: &ClaimBlock{Claim: "groups", Reason: ClaimUnknownOverage},
+			grant:             "pod-exec",
+			wantUnknownClaim:  "groups",
+			wantUnknownReason: ClaimUnknownOverage,
 		},
 		{
 			name:   "checked snapshot satisfies notValues when checked",
@@ -260,8 +268,9 @@ func TestMatchSourceApprover(t *testing.T) {
 				"sub":    {Values: []string{"sub-nobody"}, Complete: true},
 				"groups": {Values: []string{"staff"}, Checked: []string{"staff"}},
 			},
-			grant:     "cluster-admin",
-			wantBlock: &ClaimBlock{Claim: "groups", Reason: ClaimUnknownStale},
+			grant:             "cluster-admin",
+			wantUnknownClaim:  "groups",
+			wantUnknownReason: ClaimUnknownStale,
 		},
 		{
 			name:   "definitive disallowed value beats stale check",
@@ -287,16 +296,18 @@ func TestMatchSourceApprover(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			m, block, ok := MatchSourceApprover(ac, tc.source, tc.claims, tc.grant)
+			m, failure, ok := MatchSourceApprover(ac, tc.source, tc.claims, tc.grant, testTime)
 			if ok != tc.ok {
-				t.Fatalf("ok = %v (block=%+v), want %v", ok, block, tc.ok)
+				t.Fatalf("ok = %v (failure=%+v), want %v", ok, failure, tc.ok)
 			}
 			if ok && (m.Approver.Name != tc.wantEntry || !claimsEqual(m.Claims, tc.wantClaims)) {
 				t.Fatalf("got entry=%q claims=%+v, want entry=%q claims=%+v", m.Approver.Name, m.Claims, tc.wantEntry, tc.wantClaims)
 			}
-			if tc.wantBlock != nil {
-				if block == nil || *block != *tc.wantBlock {
-					t.Fatalf("block = %+v, want %+v", block, tc.wantBlock)
+			if tc.wantUnknownClaim != "" {
+				if failure == nil || len(failure.Failures) == 0 ||
+					failure.Failures[0].Claim != tc.wantUnknownClaim ||
+					failure.Failures[0].UnknownReason != tc.wantUnknownReason {
+					t.Fatalf("failure = %+v, want claim=%q reason=%q", failure, tc.wantUnknownClaim, tc.wantUnknownReason)
 				}
 			}
 		})
@@ -314,12 +325,148 @@ func TestMatchSourceApprover(t *testing.T) {
 			},
 		},
 	}
-	_, block, ok := MatchSourceApprover(emailCat, "sso", map[string]ClaimData{
+	_, failure, ok := MatchSourceApprover(emailCat, "sso", map[string]ClaimData{
 		"groups": {Values: []string{"staff"}, Complete: true},
 		"email":  {Unknown: ClaimUnknownUnverified},
-	}, "pod-exec")
-	if ok || block == nil || block.Claim != "email" || block.Reason != ClaimUnknownUnverified {
-		t.Fatalf("unverified email notValues: ok=%v block=%+v, want blocked on email unverified_email", ok, block)
+	}, "pod-exec", testTime)
+	if ok || failure == nil || len(failure.Failures) != 1 || failure.Failures[0].Claim != "email" || failure.Failures[0].UnknownReason != ClaimUnknownUnverified {
+		t.Fatalf("unverified email notValues: ok=%v failure=%+v, want blocked on email unverified_email", ok, failure)
+	}
+}
+
+func TestMaxAgeMatchingAndVerification(t *testing.T) {
+	fiveMin := &metav1.Duration{Duration: 5 * time.Minute}
+	ac := testAccessCatalog()
+	ac.Spec.Approvers = []v1alpha1.Approver{
+		{
+			Name:   "sso-admin-fresh",
+			Source: "sso",
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "groups", Values: []string{"admins"}},
+				{Claim: "amr", Values: []string{"mfa"}},
+				{Claim: "auth_time", MaxAge: fiveMin},
+			},
+			Grants: []string{"cluster-admin"},
+		},
+		{
+			Name:   "sso-admin-fallback",
+			Source: "sso",
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "sub", Values: []string{"sub-breakglass"}},
+			},
+			Grants: []string{"cluster-admin"},
+		},
+		{
+			Name:   "k8s-illegal-maxage",
+			Source: KubernetesSource,
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "username", Values: []string{"alice"}},
+				{Claim: "auth_time", MaxAge: fiveMin},
+			},
+		},
+	}
+
+	recentTS := testTime.Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+	exactTS := testTime.Add(-5 * time.Minute).UTC().Format(time.RFC3339)
+	staleTS := testTime.Add(-5*time.Minute - time.Second).UTC().Format(time.RFC3339)
+	withinSkewTS := testTime.Add(30 * time.Second).UTC().Format(time.RFC3339)
+	futureTS := testTime.Add(time.Minute + time.Second).UTC().Format(time.RFC3339)
+	nonUTCTS := testTime.Add(-time.Minute).In(time.FixedZone("EST", -5*3600)).Format(time.RFC3339)
+
+	// MatchSourceApprover: satisfied within maxAge.
+	m, failure, ok := MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
+		"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {recentTS},
+	}), "cluster-admin", testTime)
+	if !ok || failure != nil || m.Approver.Name != "sso-admin-fresh" || m.Claims["auth_time"].Matched != recentTS {
+		t.Fatalf("recent auth_time: ok=%v failure=%+v match=%+v", ok, failure, m)
+	}
+
+	// MatchSourceApprover: exact maxAge boundary and within 1m clock skew both pass.
+	for _, ts := range []string{exactTS, withinSkewTS} {
+		if _, _, ok := MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
+			"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {ts},
+		}), "cluster-admin", testTime); !ok {
+			t.Fatalf("timestamp %s should satisfy maxAge 5m at %s", ts, testTime)
+		}
+	}
+
+	// MatchSourceApprover: stale auth_time reports FailureMaxAgeStale and CanFixWithFreshSignIn.
+	_, failure, ok = MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
+		"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {staleTS},
+	}), "cluster-admin", testTime)
+	if ok || failure == nil || !failure.CanFixWithFreshSignIn() || !failure.NeedsStepUpParams() ||
+		len(failure.Failures) != 1 || failure.Failures[0].Kind != FailureMaxAgeStale {
+		t.Fatalf("stale auth_time: ok=%v failure=%+v", ok, failure)
+	}
+
+	// MatchSourceApprover: future beyond clock skew reports FailureMaxAgeFuture.
+	_, failure, ok = MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
+		"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {futureTS},
+	}), "cluster-admin", testTime)
+	if ok || failure == nil || len(failure.Failures) != 1 || failure.Failures[0].Kind != FailureMaxAgeFuture {
+		t.Fatalf("future auth_time: ok=%v failure=%+v", ok, failure)
+	}
+
+	// MatchSourceApprover: non-UTC RFC 3339 rejected as missing/invalid.
+	_, failure, ok = MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
+		"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {nonUTCTS},
+	}), "cluster-admin", testTime)
+	if ok || failure == nil || len(failure.Failures) != 1 || failure.Failures[0].Kind != FailureMaxAgeMissing {
+		t.Fatalf("non-UTC auth_time: ok=%v failure=%+v", ok, failure)
+	}
+
+	// MatchSourceApprover: chooses a satisfiable entry when another has stale auth_time.
+	m, _, ok = MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
+		"sub": {"sub-breakglass"}, "groups": {"admins"}, "amr": {"mfa"}, "auth_time": {staleTS},
+	}), "cluster-admin", testTime)
+	if !ok || m.Approver.Name != "sso-admin-fallback" {
+		t.Fatalf("expected satisfiable fallback entry, got ok=%v match=%+v", ok, m)
+	}
+
+	// IsApprover checks maxAge against approvedAt.
+	details := func(ts string) *v1alpha1.ApproverDetails {
+		return &v1alpha1.ApproverDetails{
+			Entry: "sso-admin-fresh",
+			Claims: map[string]v1alpha1.ClaimRecord{
+				"groups":    matched("admins"),
+				"amr":       matched("mfa"),
+				"auth_time": matched(ts),
+			},
+		}
+	}
+	if !IsApprover(ac, "cluster-admin", "sso:sub-1", details(recentTS), testTime) {
+		t.Fatal("IsApprover rejected fresh maxAge")
+	}
+	if !IsApprover(ac, "cluster-admin", "sso:sub-1", details(withinSkewTS), testTime) {
+		t.Fatal("IsApprover rejected auth_time within clock skew")
+	}
+	if IsApprover(ac, "cluster-admin", "sso:sub-1", details(staleTS), testTime) {
+		t.Fatal("IsApprover accepted stale auth_time")
+	}
+	if IsApprover(ac, "cluster-admin", "sso:sub-1", details(futureTS), testTime) {
+		t.Fatal("IsApprover accepted auth_time beyond clock skew")
+	}
+	if IsApprover(ac, "cluster-admin", "sso:sub-1", details(nonUTCTS), testTime) {
+		t.Fatal("IsApprover accepted non-UTC timestamp")
+	}
+	if IsApprover(ac, "cluster-admin", "sso:sub-1", details(recentTS), time.Time{}) {
+		t.Fatal("IsApprover accepted zero approvedAt with maxAge")
+	}
+	// Lowering maxAge revokes previously valid approval.
+	ac.Spec.Approvers[0].When[2].MaxAge = &metav1.Duration{Duration: time.Minute}
+	if IsApprover(ac, "cluster-admin", "sso:sub-1", details(recentTS), testTime) {
+		t.Fatal("IsApprover did not revoke when maxAge was lowered below recorded age")
+	}
+	// Kubernetes source with maxAge is rejected defensively.
+	k8sDetails := &v1alpha1.ApproverDetails{
+		Entry: "k8s-illegal-maxage",
+		Claims: map[string]v1alpha1.ClaimRecord{
+			"username":  matched("alice"),
+			"auth_time": matched(recentTS),
+		},
+	}
+	if IsApprover(ac, "cluster-admin", "kubernetes:alice", k8sDetails, testTime) {
+		t.Fatal("IsApprover accepted kubernetes entry with maxAge")
 	}
 }
 
@@ -369,12 +516,12 @@ func TestIsApprover(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := IsApprover(ac, tc.grant, tc.approvedBy, tc.details); got != tc.want {
+			if got := IsApprover(ac, tc.grant, tc.approvedBy, tc.details, testTime); got != tc.want {
 				t.Fatalf("IsApprover(%q, %q) = %v, want %v", tc.grant, tc.approvedBy, got, tc.want)
 			}
 		})
 	}
-	if IsApprover(nil, "pod-exec", "kubernetes:alice", &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}) {
+	if IsApprover(nil, "pod-exec", "kubernetes:alice", &v1alpha1.ApproverDetails{Entry: "k8s-alice", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("alice")}}, testTime) {
 		t.Fatal("IsApprover with a nil catalog must be false")
 	}
 }
@@ -384,23 +531,35 @@ func TestExternalIdentitiesNeverMatchKubernetesEntries(t *testing.T) {
 		{Name: "k8s-platform", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"platform"}}}},
 		{Name: "k8s-lookalike", Source: KubernetesSource, When: []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"sso:sub-x"}}}},
 	}}}
-	if IsApprover(ac, "pod-exec", "sso:anyone", &v1alpha1.ApproverDetails{Entry: "k8s-platform", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("platform")}}) {
+	if IsApprover(ac, "pod-exec", "sso:anyone", &v1alpha1.ApproverDetails{Entry: "k8s-platform", Claims: map[string]v1alpha1.ClaimRecord{"groups": matched("platform")}}, testTime) {
 		t.Fatal("an external source identity matched a kubernetes group approver")
 	}
-	if IsApprover(ac, "pod-exec", "sso:sub-x", &v1alpha1.ApproverDetails{Entry: "k8s-lookalike", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}) {
+	if IsApprover(ac, "pod-exec", "sso:sub-x", &v1alpha1.ApproverDetails{Entry: "k8s-lookalike", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}, testTime) {
 		t.Fatal("an external source identity matched a kubernetes username approver")
 	}
-	if !IsApprover(ac, "pod-exec", "kubernetes:sso:sub-x", &v1alpha1.ApproverDetails{Entry: "k8s-lookalike", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}) {
+	if !IsApprover(ac, "pod-exec", "kubernetes:sso:sub-x", &v1alpha1.ApproverDetails{Entry: "k8s-lookalike", Claims: map[string]v1alpha1.ClaimRecord{"username": matched("sso:sub-x")}}, testTime) {
 		t.Fatal("a kubernetes user whose username contains a colon should match under kubernetes:")
 	}
 }
 
-func TestApproverClaimValues(t *testing.T) {
-	got := ApproverClaimValues(approverCatalog(), "sso")
-	if !slices.Equal(got["groups"], []string{"approvers", "sec-team", "app-leads", "staff", "suspended", "external"}) ||
-		!slices.Equal(got["amr"], []string{"mfa", "hwk"}) ||
-		!slices.Equal(got["sub"], []string{"sub-bob", "sub-bad-grant"}) {
-		t.Fatalf("ApproverClaimValues = %v", got)
+func TestApproverTrackedClaims(t *testing.T) {
+	ac := approverCatalog()
+	ac.Spec.Approvers = append(ac.Spec.Approvers, v1alpha1.Approver{
+		Name:   "sso-fresh",
+		Source: "sso",
+		When: []v1alpha1.ClaimCondition{
+			{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}},
+		},
+	})
+	got := ApproverTrackedClaims(ac, "sso")
+	if !slices.Equal(got["groups"].Values, []string{"approvers", "sec-team", "app-leads", "staff", "suspended", "external"}) ||
+		!slices.Equal(got["amr"].Values, []string{"mfa", "hwk"}) ||
+		!slices.Equal(got["sub"].Values, []string{"sub-bob", "sub-bad-grant"}) ||
+		!got["auth_time"].MaxAge {
+		t.Fatalf("ApproverTrackedClaims = %+v", got)
+	}
+	if srcs := ApproverSourcesForGrant(ac, "cluster-admin"); !slices.Contains(srcs, KubernetesSource) || !slices.Contains(srcs, "sso") || !slices.Contains(srcs, "other-idp") {
+		t.Fatalf("ApproverSourcesForGrant = %v", srcs)
 	}
 }
 

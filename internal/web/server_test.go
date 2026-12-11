@@ -38,12 +38,13 @@ const (
 var testNow = time.Date(2026, 3, 4, 12, 0, 0, 0, time.UTC)
 
 type fakeAuth struct {
-	mu           sync.Mutex
-	claims       idClaims
-	nonce        string
-	verifier     string
-	stepUp       bool
-	issSupported bool
+	mu            sync.Mutex
+	claims        idClaims
+	nonce         string
+	verifier      string
+	stepUp        bool
+	issSupported  bool
+	exchangeCalls int
 }
 
 func (f *fakeAuth) Ready() bool                { return true }
@@ -59,6 +60,7 @@ func (f *fakeAuth) AuthCodeURL(state, nonce, verifier string, stepUp bool) (stri
 func (f *fakeAuth) Exchange(_ context.Context, code, verifier string) (*idClaims, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.exchangeCalls++
 	c := f.claims
 	if c.Nonce == "" {
 		c.Nonce = f.nonce
@@ -104,7 +106,7 @@ func testCatalog() *v1alpha1.AccessCatalog {
 			Grants: []v1alpha1.CatalogGrant{
 				{Name: "pod-exec", Provider: "kubernetes", Target: v1alpha1.TargetRequired, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
 				{Name: "cluster-admin", Provider: "kubernetes", Target: v1alpha1.TargetNone, DefaultDuration: metav1.Duration{Duration: 15 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
-				{Name: "namespace-admin", Provider: "kubernetes", Target: v1alpha1.TargetRequired, RequireRecentAuth: true, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
+				{Name: "namespace-admin", Provider: "kubernetes", Target: v1alpha1.TargetRequired, DefaultDuration: metav1.Duration{Duration: 30 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour}},
 			},
 		},
 	}
@@ -177,17 +179,23 @@ func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
 }
 
 func (e *testEnv) session(sub string, authAge time.Duration) *session {
+	fp := ""
+	if src, ok := e.srv.cfg.Source(testSource); ok && src.OIDC != nil {
+		fp = src.OIDC.fingerprint()
+	}
 	return &session{
-		Source:    testSource,
-		Issuer:    testIssuer,
-		Subject:   sub,
-		Name:      "Erin Example",
-		Email:     "erin@example.com",
-		ID:        "session-" + sub,
-		AuthTime:  testNow.Add(-authAge).Unix(),
-		CreatedAt: testNow.Add(-time.Minute).Unix(),
-		ExpiresAt: testNow.Add(time.Hour).Unix(),
-		CSRF:      "csrf-" + sub,
+		Source:            testSource,
+		ConfigFingerprint: fp,
+		Issuer:            testIssuer,
+		Subject:           sub,
+		Name:              "Erin Example",
+		Email:             "erin@example.com",
+		Claims:            map[string]catalog.ClaimData{"groups": {Complete: true}},
+		ID:                "session-" + sub,
+		AuthTime:          testNow.Add(-authAge).Unix(),
+		CreatedAt:         testNow.Add(-time.Minute).Unix(),
+		ExpiresAt:         testNow.Add(time.Hour).Unix(),
+		CSRF:              "csrf-" + sub,
 	}
 }
 
@@ -456,54 +464,111 @@ func TestApproveDenyRevoke(t *testing.T) {
 }
 
 func TestStepUp(t *testing.T) {
-	e := newTestEnv(t)
-	stale := e.session("sub-erin", time.Hour)
-
-	rr := e.post("/requests/cluster-admin-b2/approve", stale, confirmed(stale))
-	if rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "Check the box") {
-		t.Fatalf("high-impact approve without ack = %d", rr.Code)
+	fiveMin := &metav1.Duration{Duration: 5 * time.Minute}
+	ac := testCatalog()
+	ac.Spec.Approvers = []v1alpha1.Approver{
+		{
+			Name:   "sso-pod",
+			Source: testSource,
+			When:   []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}},
+			Grants: []string{"pod-exec"},
+		},
+		{
+			Name:   "sso-admin-fresh",
+			Source: testSource,
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "groups", Values: []string{"approvers"}},
+				{Claim: "amr", Values: []string{"mfa"}},
+				{Claim: "auth_time", MaxAge: fiveMin},
+			},
+			Grants: []string{"cluster-admin", "namespace-admin"},
+		},
+		{
+			Name:   "sso-breakglass",
+			Source: testSource,
+			When:   []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-breakglass"}}},
+			Grants: []string{"cluster-admin"},
+		},
 	}
-	rr = e.post("/requests/cluster-admin-b2/approve", stale, confirmed(stale, "ack", "1"))
+	e := newTestEnv(t,
+		ac,
+		testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug"),
+		testRequest("cluster-admin-b2", "cluster-admin", "", v1alpha1.PhasePending, "emergency"),
+		testRequest("namespace-admin-d4", "namespace-admin", "app", v1alpha1.PhasePending, "ops"),
+	)
+
+	makeApprover := func(sub string, age time.Duration, amr []string) *session {
+		s := e.session(sub, age)
+		s.Claims = map[string]catalog.ClaimData{
+			"groups": {Values: []string{"approvers"}, Complete: true},
+			"amr":    {Values: amr, Complete: true},
+		}
+		return s
+	}
+
+	// Targetless grant still asks for explicit ack, even when the session
+	// satisfies an entry without maxAge (breakglass).
+	bg := makeApprover("sub-breakglass", time.Hour, nil)
+	if rr := e.post("/requests/cluster-admin-b2/approve", bg, confirmed(bg)); rr.Code != http.StatusUnprocessableEntity || !strings.Contains(rr.Body.String(), "Check the box") {
+		t.Fatalf("targetless approve without ack = %d", rr.Code)
+	}
+	// When several entries cover a grant, the session uses one it satisfies
+	// (sso-breakglass) without prompting step-up even though sso-admin-fresh is stale.
+	if rr := e.post("/requests/cluster-admin-b2/approve", bg, confirmed(bg, "ack", "1")); rr.Code != http.StatusSeeOther {
+		t.Fatalf("multi-entry satisfiable approve = %d, want 303: %s", rr.Code, rr.Body.String())
+	}
+	if ar := e.request(t, "cluster-admin-b2"); ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.Approver.Entry != "sso-breakglass" {
+		t.Fatalf("multi-entry approval = %+v, want sso-breakglass", ar.Status)
+	}
+
+	// Stale auth_time on sso-admin-fresh returns 403 explaining the requirement
+	// and offering a fresh sign-in on the same source.
+	stale := makeApprover("sub-erin", time.Hour, []string{"mfa"})
+	rr := e.post("/requests/namespace-admin-d4/approve", stale, confirmed(stale))
 	loc := stepUpLink(rr.Body.String())
-	if rr.Code != http.StatusOK || !strings.HasPrefix(loc, "/login?source="+testSource+"&stepup=1&next=") {
-		t.Fatalf("stale high-impact approve = %d, link %q, want a page linking to a step-up sign-in for the same source", rr.Code, loc)
+	if rr.Code != http.StatusForbidden || !strings.HasPrefix(loc, "/login?source="+testSource+"&stepup=1&next=") ||
+		!strings.Contains(rr.Body.String(), "auth_time") || !strings.Contains(rr.Body.String(), "5m") {
+		t.Fatalf("stale maxAge approve = %d, link %q, body: %s", rr.Code, loc, rr.Body.String())
 	}
 	u, _ := url.Parse(loc)
-	if next := u.Query().Get("next"); next != "/requests/cluster-admin-b2?reauth=1" {
+	if next := u.Query().Get("next"); next != "/requests/namespace-admin-d4?reauth=1" {
 		t.Fatalf("step-up next = %q", next)
 	}
-	if got := e.request(t, "cluster-admin-b2").Status.Phase; got != v1alpha1.PhasePending {
-		t.Fatalf("step-up redirect changed the phase to %s", got)
+	if got := e.request(t, "namespace-admin-d4").Status.Phase; got != v1alpha1.PhasePending {
+		t.Fatalf("stale approve changed phase to %s", got)
 	}
 
-	// requireRecentAuth marks a namespaced grant high impact too.
-	if err := e.c.Create(context.Background(), testRequest("namespace-admin-d4", "namespace-admin", "app", v1alpha1.PhasePending, "x")); err != nil {
-		t.Fatal(err)
+	// Missing amr=mfa with fresh auth_time explains the missing claim and offers
+	// a fresh sign-in on the same source.
+	noMFA := makeApprover("sub-erin", time.Minute, []string{"pwd"})
+	rr = e.post("/requests/namespace-admin-d4/approve", noMFA, confirmed(noMFA))
+	if rr.Code != http.StatusForbidden || !strings.HasPrefix(stepUpLink(rr.Body.String()), "/login?source="+testSource+"&stepup=1&next=") ||
+		!strings.Contains(rr.Body.String(), "amr") || !strings.Contains(rr.Body.String(), "mfa") {
+		t.Fatalf("missing amr approve = %d, body: %s", rr.Code, rr.Body.String())
 	}
-	if rr := e.post("/requests/namespace-admin-d4/approve", stale, confirmed(stale, "ack", "1")); !strings.HasPrefix(stepUpLink(rr.Body.String()), "/login?source="+testSource+"&stepup=1") {
-		t.Fatalf("requireRecentAuth approve = %d, want a step-up page", rr.Code)
-	}
-	if got := e.request(t, "namespace-admin-d4").Status.Phase; got != v1alpha1.PhasePending {
-		t.Fatalf("step-up page changed the phase to %s", got)
-	}
-	// An ordinary grant doesn't need a fresh sign-in.
-	if rr := e.post("/requests/pod-exec-a1/approve", stale, confirmed(stale)); rr.Code != http.StatusSeeOther || strings.HasPrefix(rr.Header().Get("Location"), "/login") {
+
+	// Ordinary grant covered by sso-pod succeeds with a stale session.
+	if rr := e.post("/requests/pod-exec-a1/approve", stale, confirmed(stale)); rr.Code != http.StatusSeeOther {
 		t.Fatalf("ordinary approve = %d %q", rr.Code, rr.Header().Get("Location"))
 	}
 
-	// The sign-in redirect asks the provider to authenticate again.
-	rr = e.get("/login?stepup=1&next=%2Frequests%2Fcluster-admin-b2%3Freauth%3D1", nil)
+	// The step-up sign-in redirect asks the provider to authenticate again.
+	rr = e.get("/login?source="+testSource+"&stepup=1&next=%2Frequests%2Fnamespace-admin-d4%3Freauth%3D1", nil)
 	if rr.Code != http.StatusFound || !e.auth.stepUp {
 		t.Fatalf("step-up login = %d, stepUp = %v", rr.Code, e.auth.stepUp)
 	}
 
-	fresh := e.session("sub-erin", time.Minute)
-	rr = e.post("/requests/cluster-admin-b2/approve", fresh, confirmed(fresh, "ack", "1"))
-	if rr.Code != http.StatusSeeOther || strings.HasPrefix(rr.Header().Get("Location"), "/login") {
-		t.Fatalf("fresh high-impact approve = %d %q", rr.Code, rr.Header().Get("Location"))
+	// Fresh session with mfa satisfies sso-admin-fresh and records RFC 3339 auth_time.
+	fresh := makeApprover("sub-erin", time.Minute, []string{"mfa"})
+	rr = e.post("/requests/namespace-admin-d4/approve", fresh, confirmed(fresh))
+	if rr.Code != http.StatusSeeOther {
+		t.Fatalf("fresh approve = %d: %s", rr.Code, rr.Body.String())
 	}
-	if got := e.request(t, "cluster-admin-b2").Status.Phase; got != v1alpha1.PhaseApproved {
-		t.Fatalf("phase = %s, want Approved", got)
+	ar := e.request(t, "namespace-admin-d4")
+	wantAuthTime := testNow.Add(-time.Minute).UTC().Format(time.RFC3339)
+	if ar.Status.Phase != v1alpha1.PhaseApproved || ar.Status.Approver.Entry != "sso-admin-fresh" ||
+		ar.Status.Approver.Claims["auth_time"].Matched != wantAuthTime || ar.Status.Approver.Claims["amr"].Matched != "mfa" {
+		t.Fatalf("fresh approval status = %+v, want auth_time=%s amr=mfa", ar.Status, wantAuthTime)
 	}
 }
 
@@ -602,18 +667,79 @@ func TestSignInCallback(t *testing.T) {
 		t.Errorf("open redirect: Location = %q", rr.Header().Get("Location"))
 	}
 
-	// A step-up sign-in without a recent auth_time is refused.
-	e.auth.claims.AuthTime = testNow.Add(-time.Hour).Unix()
-	c, state = login("?stepup=1")
-	if rr := callback(c, "?code=good-code&state="+url.QueryEscape(state)); rr.Code != http.StatusForbidden {
-		t.Errorf("stale step-up = %d, want 403", rr.Code)
-	}
-
 	// Logout clears the session.
 	erin := e.session("sub-erin", time.Minute)
 	rr = e.post("/logout", erin, url.Values{"csrf": {erin.CSRF}})
 	if rr.Code != http.StatusSeeOther || !strings.Contains(rr.Header().Get("Set-Cookie"), sessionCookie+"=;") {
 		t.Fatalf("logout = %d %q", rr.Code, rr.Header().Get("Set-Cookie"))
+	}
+}
+
+func TestConfigFingerprintBinding(t *testing.T) {
+	// Sessions are bound to the source's security-relevant OIDC config fingerprint.
+	f := false
+	for name, mutate := range map[string]func(*OIDCConfig){
+		"issuer":               func(o *OIDCConfig) { o.Issuer = "https://other.example.com" },
+		"clientID":             func(o *OIDCConfig) { o.ClientID = "jita-v2" },
+		"displayNameClaim":     func(o *OIDCConfig) { o.DisplayNameClaim = "nickname" },
+		"requireVerifiedEmail": func(o *OIDCConfig) { o.RequireVerifiedEmail = &f },
+		"acrValues":            func(o *OIDCConfig) { o.ACRValues = []string{"phr"} },
+		"scopes":               func(o *OIDCConfig) { o.Scopes = []string{"openid", "profile", "email", "groups"} },
+	} {
+		t.Run("session/"+name, func(t *testing.T) {
+			e := newTestEnv(t)
+			erin := e.session("sub-erin", time.Minute)
+			if rr := e.get("/", erin); rr.Code != http.StatusOK {
+				t.Fatalf("before config change GET / = %d, want 200", rr.Code)
+			}
+			mutate(e.srv.cfg.Sources[0].OIDC)
+			if rr := e.get("/", erin); rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/signin") {
+				t.Fatalf("after mutating %s GET / = %d %q, want redirect to /signin", name, rr.Code, rr.Header().Get("Location"))
+			}
+			if rr := e.post("/requests/pod-exec-a1/approve", erin, confirmed(erin)); rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/signin") {
+				t.Fatalf("after mutating %s POST approve = %d %q, want redirect to /signin", name, rr.Code, rr.Header().Get("Location"))
+			}
+		})
+	}
+
+	// Login state is bound to the same fingerprint and rejected before exchanging
+	// the authorization code with a repointed provider.
+	for name, mutate := range map[string]func(*OIDCConfig){
+		"issuer":               func(o *OIDCConfig) { o.Issuer = "https://new-idp.example.com" },
+		"clientID":             func(o *OIDCConfig) { o.ClientID = "jita-new" },
+		"requireVerifiedEmail": func(o *OIDCConfig) { o.RequireVerifiedEmail = &f },
+		"acrValues":            func(o *OIDCConfig) { o.ACRValues = []string{"phr"} },
+	} {
+		t.Run("login-state/"+name, func(t *testing.T) {
+			e := newTestEnv(t)
+			e.auth.claims = idClaims{Issuer: testIssuer, Subject: "sub-erin", AuthTime: testNow.Unix()}
+			rr := e.get("/login", nil)
+			if rr.Code != http.StatusFound {
+				t.Fatalf("login = %d", rr.Code)
+			}
+			u, _ := url.Parse(rr.Header().Get("Location"))
+			var loginCk *http.Cookie
+			for _, ck := range rr.Result().Cookies() {
+				if ck.Name == loginCookie {
+					loginCk = ck
+				}
+			}
+			if loginCk == nil {
+				t.Fatal("missing login cookie")
+			}
+
+			// Mutate source config before callback arrives.
+			mutate(e.srv.cfg.Sources[0].OIDC)
+			cbReq := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(u.Query().Get("state")), nil)
+			cbReq.AddCookie(loginCk)
+			cbRR := e.do(cbReq)
+			if cbRR.Code != http.StatusBadRequest {
+				t.Fatalf("callback after mutating %s = %d, want 400", name, cbRR.Code)
+			}
+			if e.auth.exchangeCalls != 0 {
+				t.Fatalf("callback called Exchange %d times after %s changed, want 0", e.auth.exchangeCalls, name)
+			}
+		})
 	}
 }
 
@@ -688,8 +814,8 @@ func TestPagesAndHeaders(t *testing.T) {
 	if rr := e.get("/nope", erin); rr.Code != http.StatusNotFound {
 		t.Errorf("unknown path = %d", rr.Code)
 	}
-	if body := e.get("/", erin).Body.String(); !strings.Contains(body, "Cluster-wide grant") {
-		t.Error("cluster-wide request isn't marked")
+	if body := e.get("/", erin).Body.String(); !strings.Contains(body, "Grant without a target") {
+		t.Error("targetless request isn't marked")
 	}
 
 	rr := e.get("/", erin)
@@ -1435,8 +1561,11 @@ func TestUncachedCatalogInActionAndCallback(t *testing.T) {
 	}
 	staleCat := testCatalog()
 	freshCat := testCatalog()
-	// Flip requireRecentAuth on pod-exec and add notValues on sso-approvers ONLY in API (fresh), not Cache (stale).
-	freshCat.Spec.Grants[0].RequireRecentAuth = true
+	// Add a maxAge condition on sso-erin and notValues on sso-approvers ONLY in API (fresh), not Cache (stale).
+	freshCat.Spec.Approvers[0].When = append(freshCat.Spec.Approvers[0].When, v1alpha1.ClaimCondition{
+		Claim:  "auth_time",
+		MaxAge: &metav1.Duration{Duration: 5 * time.Minute},
+	})
 	freshCat.Spec.Approvers[1].When[0].NotValues = []string{"contractors"}
 
 	reqObj := testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug")
@@ -1468,15 +1597,15 @@ func TestUncachedCatalogInActionAndCallback(t *testing.T) {
 	}
 	e := &testEnv{srv: srv, h: srv.Handler(), c: apiClient, auth: auth}
 
-	// handleAction reads the uncached API catalog and enforces requireRecentAuth
-	// even though Cache still has requireRecentAuth: false.
+	// handleAction reads the uncached API catalog and enforces the new maxAge
+	// condition even though Cache doesn't have it yet.
 	erinOldAuth := e.session("sub-erin", 30*time.Minute)
-	rr := e.post("/requests/pod-exec-a1/approve", erinOldAuth, confirmed(erinOldAuth, "ack", "1"))
-	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Sign in again to approve") {
-		t.Fatalf("handleAction with stale cache and fresh requireRecentAuth = %d, want 200 step-up page: %s", rr.Code, rr.Body.String())
+	rr := e.post("/requests/pod-exec-a1/approve", erinOldAuth, confirmed(erinOldAuth))
+	if rr.Code != http.StatusForbidden || !strings.HasPrefix(stepUpLink(rr.Body.String()), "/login?source="+testSource+"&stepup=1") {
+		t.Fatalf("handleAction with stale cache and fresh maxAge = %d, want 403 prompting step-up: %s", rr.Code, rr.Body.String())
 	}
 	if got := e.request(t, "pod-exec-a1").Status.Phase; got != v1alpha1.PhasePending {
-		t.Fatalf("stale cache bypassed requireRecentAuth (phase=%s)", got)
+		t.Fatalf("stale cache bypassed maxAge (phase=%s)", got)
 	}
 
 	// handleCallback reads the uncached API catalog so newly added notValues are

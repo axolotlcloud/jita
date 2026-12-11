@@ -186,7 +186,7 @@ func (s *Server) loadAssets() error {
 		return err
 	}
 	s.pages = map[string]*template.Template{}
-	for _, name := range []string{"signin", "notapprover", "pending", "active", "history", "detail", "confirm", "stepup", "error"} {
+	for _, name := range []string{"signin", "notapprover", "pending", "active", "history", "detail", "confirm", "error"} {
 		t, err := base.Clone()
 		if err != nil {
 			return err
@@ -350,7 +350,7 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 			s.renderError(w, r, http.StatusServiceUnavailable, "Catalog unavailable", "jita can't read the AccessCatalog right now, so it can't check who may approve. Try again shortly.")
 			return
 		}
-		if _, block, ok := catalog.MatchSourceApprover(ac, sess.Source, sess.claimData(ac), ""); !ok {
+		if _, failure, ok := catalog.MatchSourceApprover(ac, sess.Source, sess.claimData(ac), "", s.now()); !ok {
 			if r.URL.Path == "/events" {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
@@ -359,12 +359,15 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 			data.Session = sess
 			data.Identity = sess.approvedBy()
 			data.Snippet = approverSnippet(sess)
-			if block != nil {
-				title, msg, reauthURL := claimBlockMessage(block, sess.Source, safeNext(r.URL.RequestURI()))
-				data.BlockMessage = msg
-				if reauthURL != "" {
+			if failure != nil {
+				title, msg, actionURL, actionLabel := s.explainApproverFailure(ac, sess.Source, "", failure, r.URL.RequestURI())
+				if actionURL != "" {
 					data.Title = title
-					data.Next = reauthURL
+					data.BlockMessage = msg
+					data.Next = actionURL
+					data.ActionLabel = actionLabel
+				} else if hasProviderClaimBlock(failure) {
+					data.BlockMessage = msg
 				}
 			}
 			s.render(w, r, http.StatusForbidden, "notapprover", data)

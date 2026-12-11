@@ -89,19 +89,29 @@ spec:
                         match. Each claim appears at most once.
                       items:
                         description: |-
-                          ClaimCondition matches when the named claim holds at least one value from
-                          Values (when set) and none of the values in NotValues (when set). Matching
-                          is exact and case-sensitive.
+                          ClaimCondition matches when the named claim satisfies Values (when set),
+                          NotValues (when set), or MaxAge (when set). Matching is exact and
+                          case-sensitive; MaxAge compares an RFC 3339 UTC timestamp against
+                          status.approvedAt and cannot be combined with Values or NotValues.
                         properties:
                           claim:
                             description: |-
                               Claim names a top-level claim for the approver's source: for kubernetes,
                               username, uid, groups, or extra.<key>; for OIDC sources, any top-level
-                              ID token claim (such as sub, email, groups, or amr).
+                              ID token claim (such as sub, email, groups, amr, or auth_time).
                             maxLength: 128
                             minLength: 1
                             pattern: ^[A-Za-z0-9_./:-]+$
                             type: string
+                          maxAge:
+                            description: |-
+                              MaxAge requires Claim to record an RFC 3339 UTC timestamp no older than
+                              this duration at status.approvedAt.
+                            type: string
+                            x-kubernetes-validations:
+                            - message: maxAge must be positive and at most 24h
+                              rule: duration(self) > duration('0s') && duration(self)
+                                <= duration('24h')
                           notValues:
                             description: NotValues is a set of disallowed values for
                               Claim (none may be present).
@@ -126,9 +136,13 @@ spec:
                         - claim
                         type: object
                         x-kubernetes-validations:
-                        - message: set at least one of values or notValues
+                        - message: set at least one of values, notValues, or maxAge
                           rule: (has(self.values) && self.values.size() > 0) || (has(self.notValues)
-                            && self.notValues.size() > 0)
+                            && self.notValues.size() > 0) || has(self.maxAge)
+                        - message: maxAge cannot be combined with values or notValues
+                          rule: '!has(self.maxAge) || ((!has(self.values) || self.values.size()
+                            == 0) && (!has(self.notValues) || self.notValues.size()
+                            == 0))'
                       maxItems: 8
                       minItems: 1
                       type: array
@@ -146,6 +160,8 @@ spec:
                     rule: self.source != 'kubernetes' || self.when.all(w, w.claim
                       in ['username', 'uid', 'groups'] || (w.claim.startsWith('extra.')
                       && size(w.claim) > 6))
+                  - message: kubernetes approvers cannot use maxAge
+                    rule: self.source != 'kubernetes' || self.when.all(w, !has(w.maxAge))
                 maxItems: 256
                 minItems: 1
                 type: array
@@ -182,12 +198,6 @@ spec:
                       minLength: 1
                       pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
                       type: string
-                    requireRecentAuth:
-                      description: |-
-                        RequireRecentAuth makes web approvers sign in again before approving
-                        this grant unless they signed in within the last few minutes. Requests
-                        without a target always require it.
-                      type: boolean
                     target:
                       description: |-
                         Target is Required when each request must name a spec.target (a

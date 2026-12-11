@@ -56,7 +56,7 @@ func (s *Server) event(kind notify.EventKind, ar *v1alpha1.AccessRequest) notify
 	if ar.Spec.Duration != nil {
 		ev.Duration = ar.Spec.Duration.Duration
 	}
-	_, ev.HighImpact = impact(ar, grant)
+	ev.HighImpact = noTarget(ar, grant)
 	switch ar.Status.Phase {
 	case v1alpha1.PhaseApproved:
 		ev.DecidedBy = ar.Status.ApprovedBy

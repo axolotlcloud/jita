@@ -166,6 +166,7 @@ spec:
           (!request.userInfo.username.startsWith('system:serviceaccount:') ||
             a.when.exists(w, w.claim == 'username' && has(w.values) && w.values.size() > 0)) &&
           a.when.all(w,
+            !has(w.maxAge) && (
             w.claim == 'username'
               ? (!has(w.values) || w.values.size() == 0 || request.userInfo.username in w.values) &&
                 (!has(w.notValues) || !(request.userInfo.username in w.notValues))
@@ -173,13 +174,13 @@ spec:
               ? (!has(w.values) || w.values.size() == 0 || (has(request.userInfo.uid) && request.userInfo.uid in w.values)) &&
                 (!has(w.notValues) || !has(request.userInfo.uid) || !(request.userInfo.uid in w.notValues))
             : w.claim == 'groups'
-              ? (!has(w.values) || w.values.size() == 0 || request.userInfo.?groups.orValue([]).exists(g, g in w.values)) &&
+              ? (!has(w.values) || w.values.size() == 0 || w.values.exists(v, v in request.userInfo.?groups.orValue([]))) &&
                 (!has(w.notValues) || w.notValues.all(v, !(v in request.userInfo.?groups.orValue([]))))
             : w.claim.startsWith('extra.') && size(w.claim) > 6 && (
               w.claim.substring(6) in request.userInfo.?extra.orValue({})
-                ? (!has(w.values) || w.values.size() == 0 || request.userInfo.extra[w.claim.substring(6)].exists(v, v in w.values)) &&
+                ? (!has(w.values) || w.values.size() == 0 || w.values.exists(v, v in request.userInfo.extra[w.claim.substring(6)])) &&
                   (!has(w.notValues) || w.notValues.all(v, !(v in request.userInfo.extra[w.claim.substring(6)])))
-                : (!has(w.values) || w.values.size() == 0))))
+                : (!has(w.values) || w.values.size() == 0)))))
     # Whether a Kubernetes approval records verified claims that satisfy the
     # named status.approver.entry for source kubernetes and this grant.
     - name: approvalRecordsKubernetesApprover
@@ -195,6 +196,7 @@ spec:
           (!request.userInfo.username.startsWith('system:serviceaccount:') ||
             a.when.exists(w, w.claim == 'username' && has(w.values) && w.values.size() > 0)) &&
           a.when.all(w,
+            !has(w.maxAge) &&
             w.claim in variables.approverClaims &&
             (!has(w.values) || w.values.size() == 0 ||
               (has(variables.approverClaims[w.claim].matched) && variables.approverClaims[w.claim].matched in w.values)) &&
@@ -225,7 +227,13 @@ spec:
             (!has(w.values) || w.values.size() == 0 ||
               (has(variables.approverClaims[w.claim].matched) && variables.approverClaims[w.claim].matched in w.values)) &&
             (!has(w.notValues) || w.notValues.size() == 0 ||
-              w.notValues.all(v, v in variables.approverClaims[w.claim].?absent.orValue([])))))
+              w.notValues.all(v, v in variables.approverClaims[w.claim].?absent.orValue([]))) &&
+            (!has(w.maxAge) || (
+              has(object.status.approvedAt) &&
+              has(variables.approverClaims[w.claim].matched) &&
+              variables.approverClaims[w.claim].matched.endsWith('Z') &&
+              timestamp(variables.approverClaims[w.claim].matched) <= timestamp(object.status.approvedAt) + duration('1m') &&
+              timestamp(object.status.approvedAt) - timestamp(variables.approverClaims[w.claim].matched) <= duration(w.maxAge)))))
     # Whether status.decidedBy is <source>:<identity> for the named
     # status.decisionEntry bound to this caller and covering this grant.
     - name: decidedBySourceApprover

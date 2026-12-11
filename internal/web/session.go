@@ -22,13 +22,14 @@ const (
 
 // session is the signed-in approver, stored in a sealed cookie.
 type session struct {
-	Source        string                       `json:"src"`
-	Issuer        string                       `json:"iss"`
-	Subject       string                       `json:"sub"`
-	Name          string                       `json:"name,omitempty"`
-	Email         string                       `json:"email,omitempty"`
-	Claims        map[string]catalog.ClaimData `json:"claims,omitempty"`
-	GroupsOverage bool                         `json:"go,omitempty"`
+	Source            string                       `json:"src"`
+	Issuer            string                       `json:"iss"`
+	ConfigFingerprint string                       `json:"cfg"`
+	Subject           string                       `json:"sub"`
+	Name              string                       `json:"name,omitempty"`
+	Email             string                       `json:"email,omitempty"`
+	Claims            map[string]catalog.ClaimData `json:"claims,omitempty"`
+	GroupsOverage     bool                         `json:"go,omitempty"`
 	// AuthTime is when the identity provider last authenticated the user,
 	// in Unix seconds, or 0 when it didn't say.
 	AuthTime int64 `json:"at,omitempty"`
@@ -47,10 +48,18 @@ func (s *session) claimData(ac *v1alpha1.AccessCatalog) map[string]catalog.Claim
 	if s.Subject != "" {
 		out["sub"] = catalog.ClaimData{Values: []string{s.Subject}, Complete: true}
 	}
-	for claimName := range catalog.ApproverClaimValues(ac, s.Source) {
-		if _, ok := out[claimName]; !ok {
-			out[claimName] = catalog.ClaimData{Unknown: catalog.ClaimUnknownStale}
+	for claimName := range catalog.ApproverTrackedClaims(ac, s.Source) {
+		if _, ok := out[claimName]; ok {
+			continue
 		}
+		if claimName == "auth_time" && s.AuthTime > 0 {
+			out[claimName] = catalog.ClaimData{
+				Values:   []string{time.Unix(s.AuthTime, 0).UTC().Format(time.RFC3339)},
+				Complete: true,
+			}
+			continue
+		}
+		out[claimName] = catalog.ClaimData{Unknown: catalog.ClaimUnknownStale}
 	}
 	return out
 }
@@ -78,24 +87,17 @@ func (s *session) approverDisplayName() string {
 	return s.Email
 }
 
-func (s *session) recentAuth(now time.Time, maxAge time.Duration) bool {
-	if s.AuthTime == 0 {
-		return false
-	}
-	at := time.Unix(s.AuthTime, 0)
-	return now.Sub(at) <= maxAge && at.Before(now.Add(time.Minute))
-}
-
-// loginState carries the source, OAuth state, nonce, and PKCE verifier from
-// the sign-in redirect to the callback.
+// loginState carries the source, config fingerprint, OAuth state, nonce, and
+// PKCE verifier from the sign-in redirect to the callback.
 type loginState struct {
-	Source    string `json:"src"`
-	State     string `json:"state"`
-	Nonce     string `json:"nonce"`
-	Verifier  string `json:"verifier"`
-	Next      string `json:"next"`
-	StepUp    bool   `json:"stepUp,omitempty"`
-	ExpiresAt int64  `json:"exp"`
+	Source            string `json:"src"`
+	ConfigFingerprint string `json:"cfg"`
+	State             string `json:"state"`
+	Nonce             string `json:"nonce"`
+	Verifier          string `json:"verifier"`
+	Next              string `json:"next"`
+	StepUp            bool   `json:"stepUp,omitempty"`
+	ExpiresAt         int64  `json:"exp"`
 }
 
 func randomToken() string {
@@ -152,7 +154,7 @@ func (s *Server) currentSession(r *http.Request) *session {
 		return nil
 	}
 	src, ok := s.cfg.Source(sess.Source)
-	if !ok || src.OIDC == nil || sess.Issuer != src.OIDC.Issuer {
+	if !ok || src.OIDC == nil || sess.Issuer != src.OIDC.Issuer || !tokensEqual(sess.ConfigFingerprint, src.OIDC.fingerprint()) {
 		return nil
 	}
 	now := s.now().Unix()

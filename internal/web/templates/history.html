@@ -19,7 +19,7 @@
 {{if .Requests}}
 <p class="result-count">{{.Total}} {{if eq .Total 1}}request{{else}}requests{{end}}</p>
 <ol class="rows">
-{{range .Requests}}<li class="row{{if .HighImpact}} row-high{{end}}">
+{{range .Requests}}<li class="row{{if .NoTarget}} row-high{{end}}">
   <a class="row-link" href="/requests/{{.Name}}">
     <span class="row-main"><span class="row-title">{{.Grant}}</span> <span class="row-scope">{{template "scope" .}}</span></span>
     <span class="row-meta"><span class="mono">{{.Requester}}</span><span aria-hidden="true"> · </span><time datetime="{{iso .Created}}" data-since="{{iso .Created}}" title="{{clock .Created}}">{{ago .Created}}</time></span>

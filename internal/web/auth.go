@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -170,6 +171,9 @@ func (a *oidcAuthenticator) AuthCodeURL(state, nonce, verifier string, stepUp bo
 		return "", errors.New("identity provider isn't available yet")
 	}
 	opts := []oauth2.AuthCodeOption{oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier)}
+	if len(a.cfg.ACRValues) > 0 {
+		opts = append(opts, oauth2.SetAuthURLParam("acr_values", strings.Join(a.cfg.ACRValues, " ")))
+	}
 	if stepUp {
 		opts = append(opts, oauth2.SetAuthURLParam("max_age", "0"), oauth2.SetAuthURLParam("prompt", "login"))
 	}
@@ -206,42 +210,33 @@ func (a *oidcAuthenticator) Exchange(ctx context.Context, code, verifier string)
 			return nil, errors.New("ID token azp doesn't match the client ID")
 		}
 	}
+	authTimeSec, authTimeRFC3339, hasAuthTime := parseAuthTime(claims["auth_time"])
 	out := &idClaims{
 		Issuer:   idt.Issuer,
 		Subject:  idt.Subject,
 		Nonce:    idt.Nonce,
-		AuthTime: numberClaim(claims["auth_time"]),
+		AuthTime: authTimeSec,
 		Claims:   map[string]catalog.ClaimData{},
 	}
-	out.Email = stringClaim(claims[a.cfg.Claims.Email])
-	requireVerified := *a.cfg.RequireVerifiedEmail
-	// email_verified only vouches for the standard email claim; apply the
-	// verification gate and ASCII lowercasing to it regardless of claims.email.
-	stdEmailVerified := boolClaim(claims["email_verified"]) || !requireVerified
-	customEmailVerified := !requireVerified
-	out.Name = stringClaim(claims[a.cfg.Claims.Name])
+	out.Email = stringClaim(claims["email"])
+	out.Name = stringClaim(claims[a.cfg.DisplayNameClaim])
 	if out.Name == "" {
 		out.Name = stringClaim(claims["preferred_username"])
 	}
+	if out.Name == "" {
+		out.Name = out.Email
+	}
+	requireVerified := *a.cfg.RequireVerifiedEmail
+	emailVerified := boolClaim(claims["email_verified"]) || !requireVerified
 	for k, v := range claims {
-		if k == "email" {
-			if !stdEmailVerified {
-				out.Claims[k] = catalog.ClaimData{Unknown: catalog.ClaimUnknownUnverified}
-				continue
-			}
-			vals, complete := parseStringClaim(v)
-			for i := range vals {
-				vals[i] = catalog.LowerASCII(vals[i])
-			}
-			if complete {
-				out.Claims[k] = catalog.ClaimData{Values: vals, Complete: true}
-			} else {
-				out.Claims[k] = catalog.ClaimData{Values: vals, Unknown: catalog.ClaimUnknownMissing}
+		if k == "auth_time" {
+			if hasAuthTime {
+				out.Claims[k] = catalog.ClaimData{Values: []string{authTimeRFC3339}, Complete: true}
 			}
 			continue
 		}
-		if k == a.cfg.Claims.Email {
-			if !customEmailVerified {
+		if k == "email" {
+			if !emailVerified {
 				out.Claims[k] = catalog.ClaimData{Unknown: catalog.ClaimUnknownUnverified}
 				continue
 			}
@@ -266,12 +261,22 @@ func (a *oidcAuthenticator) Exchange(ctx context.Context, code, verifier string)
 	if idt.Subject != "" {
 		out.Claims["sub"] = catalog.ClaimData{Values: []string{idt.Subject}, Complete: true}
 	}
+	// Any distributed claim listed in _claim_names was omitted from the token
+	// (such as Entra's groups overage), so mark it unknown.
 	if names, ok := claims["_claim_names"].(map[string]any); ok {
-		_, out.GroupsOverage = names[a.cfg.Claims.Groups]
+		for claimName := range names {
+			if claimName == "" || claimName == "sub" {
+				continue
+			}
+			out.Claims[claimName] = catalog.ClaimData{Unknown: catalog.ClaimUnknownOverage}
+			if claimName == "groups" {
+				out.GroupsOverage = true
+			}
+		}
 	}
-	out.GroupsOverage = out.GroupsOverage || boolClaim(claims["hasgroups"])
-	if out.GroupsOverage {
-		out.Claims[a.cfg.Claims.Groups] = catalog.ClaimData{Unknown: catalog.ClaimUnknownOverage}
+	if boolClaim(claims["hasgroups"]) {
+		out.GroupsOverage = true
+		out.Claims["groups"] = catalog.ClaimData{Unknown: catalog.ClaimUnknownOverage}
 	}
 	return out, nil
 }
@@ -314,15 +319,25 @@ func boolClaim(v any) bool {
 	return false
 }
 
-func numberClaim(v any) int64 {
+// parseAuthTime normalizes an OIDC auth_time claim (NumericDate number/string
+// or RFC 3339 UTC string) to Unix seconds and an RFC 3339 UTC string.
+func parseAuthTime(v any) (int64, string, bool) {
 	switch n := v.(type) {
 	case float64:
-		return int64(n)
+		if math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
+			return 0, "", false
+		}
+		sec := int64(n)
+		return sec, time.Unix(sec, 0).UTC().Format(time.RFC3339), true
 	case string:
-		i, _ := strconv.ParseInt(n, 10, 64)
-		return i
+		if i, err := strconv.ParseInt(n, 10, 64); err == nil && i > 0 {
+			return i, time.Unix(i, 0).UTC().Format(time.RFC3339), true
+		}
+		if t, ok := catalog.ParseRFC3339UTC(n); ok {
+			return t.Unix(), n, true
+		}
 	}
-	return 0
+	return 0, "", false
 }
 
 // parseStringClaim extracts string values from a JSON claim value. complete is
@@ -390,19 +405,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if source == "" && len(s.cfg.Sources) == 1 {
 		source = s.cfg.Sources[0].Name
 	}
-	auth, ok := s.auths[source]
-	if !ok {
+	srcCfg, okCfg := s.cfg.Source(source)
+	auth, okAuth := s.auths[source]
+	if !okCfg || !okAuth || srcCfg.OIDC == nil {
 		s.renderError(w, r, http.StatusBadRequest, "Unknown sign-in source", "Choose a sign-in option from the sign-in page.")
 		return
 	}
 	st := loginState{
-		Source:    source,
-		State:     randomToken(),
-		Nonce:     randomToken(),
-		Verifier:  oauth2.GenerateVerifier(),
-		Next:      safeNext(r.URL.Query().Get("next")),
-		StepUp:    r.URL.Query().Get("stepup") == "1",
-		ExpiresAt: s.now().Add(loginMaxAge).Unix(),
+		Source:            source,
+		ConfigFingerprint: srcCfg.OIDC.fingerprint(),
+		State:             randomToken(),
+		Nonce:             randomToken(),
+		Verifier:          oauth2.GenerateVerifier(),
+		Next:              safeNext(r.URL.Query().Get("next")),
+		StepUp:            r.URL.Query().Get("stepup") == "1",
+		ExpiresAt:         s.now().Add(loginMaxAge).Unix(),
 	}
 	target, err := auth.AuthCodeURL(st.State, st.Nonce, st.Verifier, st.StepUp)
 	if err != nil {
@@ -439,6 +456,12 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	// end it, with an error or otherwise.
 	if !tokensEqual(q.Get("state"), st.State) {
 		fail("bad_state", "Sign-in expired", "The sign-in took too long or started in another tab. Start again.")
+		return
+	}
+	// Reject logins started before the source's config changed, before sending
+	// the authorization code and PKCE verifier to the token endpoint.
+	if !tokensEqual(st.ConfigFingerprint, srcCfg.OIDC.fingerprint()) {
+		fail("config_changed", "Sign-in expired", "The sign-in configuration changed while you were signing in. Start again.")
 		return
 	}
 	// Check the RFC 9207 iss parameter: reject duplicates or mismatches, and
@@ -482,21 +505,22 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	now := s.now()
 	sess := &session{
-		Source:        pathSource,
-		Issuer:        claims.Issuer,
-		Subject:       claims.Subject,
-		Name:          notify.Clean(claims.Name, 128),
-		Email:         notify.Clean(claims.Email, 320),
-		Claims:        map[string]catalog.ClaimData{"sub": {Values: []string{claims.Subject}, Complete: true}},
-		AuthTime:      claims.AuthTime,
-		GroupsOverage: claims.GroupsOverage,
-		ID:            randomToken(),
-		CreatedAt:     now.Unix(),
-		ExpiresAt:     now.Add(s.cfg.Session.MaxAge.Duration).Unix(),
-		CSRF:          randomToken(),
+		Source:            pathSource,
+		Issuer:            claims.Issuer,
+		ConfigFingerprint: srcCfg.OIDC.fingerprint(),
+		Subject:           claims.Subject,
+		Name:              notify.Clean(claims.Name, 128),
+		Email:             notify.Clean(claims.Email, 320),
+		Claims:            map[string]catalog.ClaimData{"sub": {Values: []string{claims.Subject}, Complete: true}},
+		AuthTime:          claims.AuthTime,
+		GroupsOverage:     claims.GroupsOverage,
+		ID:                randomToken(),
+		CreatedAt:         now.Unix(),
+		ExpiresAt:         now.Add(s.cfg.Session.MaxAge.Duration).Unix(),
+		CSRF:              randomToken(),
 	}
-	// Read the catalog uncached so claim snapshotting reflects current values
-	// and notValues. Fail closed if the catalog can't be read.
+	// Read the catalog uncached so claim snapshotting reflects current values,
+	// notValues, and maxAge claims. Fail closed if the catalog can't be read.
 	ac, err := s.catalogAPI(r.Context())
 	if err != nil {
 		s.log.Warn("read AccessCatalog on sign-in", "source", pathSource, "error", err.Error())
@@ -504,19 +528,38 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusServiceUnavailable, "Sign-in is unavailable", "jita can't read the access catalog right now. Try again shortly.")
 		return
 	}
-	for claimName, tracked := range catalog.ApproverClaimValues(ac, pathSource) {
+	for claimName, tracked := range catalog.ApproverTrackedClaims(ac, pathSource) {
 		if claimName == "sub" {
 			continue
 		}
 		cd, exists := claims.Claims[claimName]
+		if !exists {
+			if claimName == "auth_time" && claims.AuthTime > 0 {
+				cd = catalog.ClaimData{
+					Values:   []string{time.Unix(claims.AuthTime, 0).UTC().Format(time.RFC3339)},
+					Complete: true,
+				}
+				exists = true
+			}
+		}
 		if !exists {
 			sess.Claims[claimName] = catalog.ClaimData{Unknown: catalog.ClaimUnknownMissing}
 			continue
 		}
 		var present []string
 		for _, v := range cd.Values {
-			if slices.Contains(tracked, v) && !slices.Contains(present, v) {
+			if slices.Contains(tracked.Values, v) && !slices.Contains(present, v) {
 				present = append(present, v)
+			}
+		}
+		if tracked.MaxAge {
+			for _, v := range cd.Values {
+				if _, valid := catalog.ParseRFC3339UTC(v); valid {
+					if !slices.Contains(present, v) {
+						present = append(present, v)
+					}
+					break
+				}
 			}
 		}
 		if !cd.Complete {
@@ -527,7 +570,11 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 			sess.Claims[claimName] = catalog.ClaimData{Values: present, Unknown: reason}
 			continue
 		}
-		sess.Claims[claimName] = catalog.ClaimData{Values: present, Checked: tracked}
+		if tracked.MaxAge && len(tracked.Values) == 0 {
+			sess.Claims[claimName] = catalog.ClaimData{Values: present, Complete: true}
+			continue
+		}
+		sess.Claims[claimName] = catalog.ClaimData{Values: present, Checked: tracked.Values}
 	}
 	if !s.fitSessionCookie(sess, ac) {
 		s.log.Warn("session cookie exceeds size limit", "source", pathSource)
@@ -538,12 +585,6 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	s.saveSession(w, sess)
 	s.metrics.signIns.WithLabelValues("success").Inc()
 	s.log.Info("signed in", "source", sess.Source, "approvedBy", sess.approvedBy(), "name", sess.Name, "email", sess.Email, "stepUp", st.StepUp)
-
-	if st.StepUp && !sess.recentAuth(now, s.cfg.StepUpMaxAge.Duration) {
-		s.renderError(w, r, http.StatusForbidden, "Couldn't confirm a fresh sign-in",
-			"This approval needs a sign-in from the last few minutes, but the identity provider didn't report a recent auth_time. Ask an administrator to include the auth_time claim in ID tokens.")
-		return
-	}
 	http.Redirect(w, r, st.Next, http.StatusSeeOther)
 }
 

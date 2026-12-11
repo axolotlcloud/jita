@@ -93,6 +93,10 @@ func testApprovers() []v1alpha1.Approver {
 		{Name: "sso-internal", Source: testSource, When: []v1alpha1.ClaimCondition{
 			{Claim: "groups", NotValues: []string{"external"}},
 		}, Grants: []string{"pod-operator"}},
+		{Name: "sso-fresh", Source: testSource, When: []v1alpha1.ClaimCondition{
+			{Claim: "groups", Values: []string{"fresh-admins"}},
+			{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}},
+		}},
 		// An unbound external source: jita-web is not bound to slack in approverSources.
 		{Name: "slack-u12345", Source: "slack", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"U12345"}}}},
 		// A Kubernetes username that looks like an external source identity.
@@ -658,6 +662,12 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			"email claim on kubernetes":     {Name: "bad-k8s-email", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "email", Values: []string{"alice@example.com"}}}},
 			"empty extra key on kubernetes": {Name: "bad-k8s-extra", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "extra.", Values: []string{"x"}}}},
 			"invalid source":                {Name: "bad-source", Source: "bad:source", When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"a"}}}},
+			"maxAge with values":            {Name: "bad-maxage-vals", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", Values: []string{"2026-01-01T00:00:00Z"}, MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}},
+			"maxAge with notValues":         {Name: "bad-maxage-notvals", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", NotValues: []string{"x"}, MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}},
+			"maxAge zero":                   {Name: "bad-maxage-zero", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 0}}}},
+			"maxAge negative":               {Name: "bad-maxage-neg", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: -time.Minute}}}},
+			"maxAge over 24h":               {Name: "bad-maxage-over", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 25 * time.Hour}}}},
+			"maxAge on kubernetes":          {Name: "bad-k8s-maxage", Source: "kubernetes", When: []v1alpha1.ClaimCondition{{Claim: "username", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}}}},
 		} {
 			var ac v1alpha1.AccessCatalog
 			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
@@ -750,6 +760,8 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				{name: "exact email", grant: "pod-exec", approvedBy: testSource + ":sub-grace", details: &v1alpha1.ApproverDetails{Entry: "sso-grace", DisplayName: "Grace", Claims: map[string]v1alpha1.ClaimRecord{"email": matchedClaim("grace@example.com")}}},
 				{name: "values and notValues", grant: "pod-exec", approvedBy: testSource + ":sub-staff", details: &v1alpha1.ApproverDetails{Entry: "sso-staff", DisplayName: "Staff", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Matched: "staff", Absent: []string{"suspended"}}}}},
 				{name: "notValues only", grant: "pod-operator", approvedBy: testSource + ":sub-int", details: &v1alpha1.ApproverDetails{Entry: "sso-internal", DisplayName: "Int", Claims: map[string]v1alpha1.ClaimRecord{"groups": {Absent: []string{"external"}}}}},
+				{name: "maxAge satisfied", grant: "pod-exec", approvedBy: testSource + ":sub-fresh", details: &v1alpha1.ApproverDetails{Entry: "sso-fresh", DisplayName: "Fresh", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("fresh-admins"), "auth_time": matchedClaim(time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339))}}},
+				{name: "maxAge within clock skew", grant: "pod-exec", approvedBy: testSource + ":sub-fresh", details: &v1alpha1.ApproverDetails{Entry: "sso-fresh", DisplayName: "Fresh", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("fresh-admins"), "auth_time": matchedClaim(time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339))}}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					ar := newRequestForGrant(t, tc.grant, "app", v1alpha1.PhasePending)
@@ -784,6 +796,10 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 				{name: "grant-scoped group on unlisted grant", grant: "cluster-admin", target: "", approvedBy: testSource + ":sub-lead", details: &v1alpha1.ApproverDetails{Entry: "sso-pod-leads", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("web-pod-leads")}}},
 				{name: "case-mismatched email rejected", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-grace", details: &v1alpha1.ApproverDetails{Entry: "sso-grace", Claims: map[string]v1alpha1.ClaimRecord{"email": matchedClaim("Grace@Example.com")}}},
 				{name: "displayName alone without claims", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-mallory", details: &v1alpha1.ApproverDetails{Entry: "sso-approvers", DisplayName: "approvers"}},
+				{name: "maxAge stale", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-fresh", details: &v1alpha1.ApproverDetails{Entry: "sso-fresh", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("fresh-admins"), "auth_time": matchedClaim(time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339))}}},
+				{name: "maxAge future beyond clock skew", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-fresh", details: &v1alpha1.ApproverDetails{Entry: "sso-fresh", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("fresh-admins"), "auth_time": matchedClaim(time.Now().Add(2 * time.Minute).UTC().Format(time.RFC3339))}}},
+				{name: "maxAge non-UTC timestamp", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-fresh", details: &v1alpha1.ApproverDetails{Entry: "sso-fresh", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("fresh-admins"), "auth_time": matchedClaim(time.Now().Add(-time.Minute).In(time.FixedZone("EST", -5*3600)).Format(time.RFC3339))}}},
+				{name: "maxAge missing claim", grant: "pod-exec", target: "app", approvedBy: testSource + ":sub-fresh", details: &v1alpha1.ApproverDetails{Entry: "sso-fresh", Claims: map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("fresh-admins")}}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					ar := newRequestForGrant(t, tc.grant, tc.target, v1alpha1.PhasePending)

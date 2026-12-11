@@ -176,8 +176,9 @@ spec:
                           type: array
                           x-kubernetes-list-type: set
                         matched:
-                          description: Matched is the claim value that satisfied the
-                            condition's values set.
+                          description: |-
+                            Matched is the claim value that satisfied the condition's values set, or
+                            the RFC 3339 UTC timestamp string that satisfied a maxAge condition.
                           maxLength: 256
                           minLength: 1
                           type: string

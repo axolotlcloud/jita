@@ -2,8 +2,8 @@
 <p class="back">{{if or (eq $r.PhaseClass "pending") (eq $r.Phase "")}}<a href="/">{{template "i-back"}}<span>Pending</span></a>{{else if or (eq $r.Phase "Granted") (eq $r.Phase "Approved")}}<a href="/active">{{template "i-back"}}<span>Active</span></a>{{else}}<a href="/history">{{template "i-back"}}<span>History</span></a>{{end}}</p>
 {{template "flash" .}}
 <div id="live" data-live>
-<article class="card detail{{if $r.HighImpact}} card-high{{end}}" aria-labelledby="detail-title">
-  {{if $r.HighImpact}}<p class="impact">{{template "i-alert"}}<span>{{if $r.ClusterWide}}Cluster-wide grant: approving it reaches every namespace{{else}}High-impact grant{{end}}</span></p>{{end}}
+<article class="card detail{{if $r.NoTarget}} card-high{{end}}" aria-labelledby="detail-title">
+  {{if $r.NoTarget}}<p class="impact">{{template "i-alert"}}<span>Grant without a target: approving it reaches the whole cluster</span></p>{{end}}
   <header class="card-head">
     <div class="card-heading">
       <h1 class="card-title" id="detail-title">{{$r.Grant}}</h1>
@@ -28,7 +28,7 @@
     {{if $r.Released}}<div><dt>Released</dt><dd>The requester ended this request.</dd></div>{{end}}
     <div><dt>Name</dt><dd class="mono">{{$r.Name}}</dd></div>
   </dl>
-  {{if $r.BlockedReason}}<p class="callout callout-high">{{template "i-alert"}}<span>{{$r.BlockedReason}}{{if $r.BlockedReauthURL}} <a href="{{$r.BlockedReauthURL}}">Sign in again</a>{{end}}</span></p>{{end}}
+  {{if $r.BlockedReason}}<p class="callout callout-high">{{template "i-alert"}}<span>{{$r.BlockedReason}}{{if $r.BlockedActionURL}} <a href="{{$r.BlockedActionURL}}">{{if $r.BlockedActionLabel}}{{$r.BlockedActionLabel}}{{else}}Sign in again{{end}}</a>{{end}}</span></p>{{end}}
   {{template "actions" (dict "P" $ "R" $r "Return" "detail")}}
 </article>
 </div>

@@ -4,12 +4,22 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
 
-// KubernetesSource is the built-in approver source for direct Kubernetes users.
-const KubernetesSource = "kubernetes"
+const (
+	// KubernetesSource is the built-in approver source for direct Kubernetes users.
+	KubernetesSource = "kubernetes"
+	// MaxAgeClockSkew allows a recorded time claim to be slightly ahead of
+	// status.approvedAt to absorb clock skew between the IdP and cluster.
+	MaxAgeClockSkew = time.Minute
+	// MaxAgeLimit is the longest allowed maxAge duration on a ClaimCondition.
+	MaxAgeLimit = 24 * time.Hour
+)
 
 var (
 	sourceNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
@@ -84,9 +94,9 @@ const (
 	// ClaimUnknownMissing means the claim wasn't present in the token or had an
 	// unsupported value type.
 	ClaimUnknownMissing ClaimUnknownReason = "missing"
-	// ClaimUnknownOverage means the provider omitted groups because the user
-	// belongs to too many (such as Microsoft Entra ID overage).
-	ClaimUnknownOverage ClaimUnknownReason = "groups_overage"
+	// ClaimUnknownOverage means the provider omitted the claim as a
+	// distributed claim (_claim_names) or via the hasgroups overage signal.
+	ClaimUnknownOverage ClaimUnknownReason = "overage"
 	// ClaimUnknownUnverified means the email claim was ignored because
 	// email_verified wasn't true.
 	ClaimUnknownUnverified ClaimUnknownReason = "unverified_email"
@@ -108,11 +118,137 @@ type ClaimData struct {
 	Unknown  ClaimUnknownReason `json:"u,omitempty"`
 }
 
-// ClaimBlock explains why an approver entry couldn't be verified against the
-// caller's claims.
-type ClaimBlock struct {
-	Claim  string
-	Reason ClaimUnknownReason
+// ConditionFailureKind explains why one ClaimCondition didn't match.
+type ConditionFailureKind string
+
+const (
+	// FailureMissingValue means none of the condition's required values were present.
+	FailureMissingValue ConditionFailureKind = "missing_value"
+	// FailureDisallowedValue means a value from notValues was present.
+	FailureDisallowedValue ConditionFailureKind = "disallowed_value"
+	// FailureMaxAgeStale means the recorded timestamp was older than maxAge.
+	FailureMaxAgeStale ConditionFailureKind = "max_age_stale"
+	// FailureMaxAgeFuture means the recorded timestamp was ahead of now beyond clock skew.
+	FailureMaxAgeFuture ConditionFailureKind = "max_age_future"
+	// FailureMaxAgeMissing means the time claim wasn't present or wasn't a valid RFC 3339 UTC timestamp.
+	FailureMaxAgeMissing ConditionFailureKind = "max_age_missing"
+	// FailureClaimUnknown means the claim was unknown or unchecked at sign-in.
+	FailureClaimUnknown ConditionFailureKind = "claim_unknown"
+)
+
+// ConditionFailure describes one unmet ClaimCondition on an approver entry.
+type ConditionFailure struct {
+	Claim         string
+	Kind          ConditionFailureKind
+	UnknownReason ClaimUnknownReason
+	Values        []string
+	MaxAge        time.Duration
+	Age           time.Duration
+}
+
+// EntryFailure describes why a covering approver entry didn't match.
+type EntryFailure struct {
+	Entry    string
+	Matched  int
+	Failures []ConditionFailure
+}
+
+// CanFixWithFreshSignIn reports whether every failing condition on this entry
+// could be satisfied by a fresh sign-in on the same source.
+func (ef *EntryFailure) CanFixWithFreshSignIn() bool {
+	if ef == nil || len(ef.Failures) == 0 {
+		return false
+	}
+	for _, f := range ef.Failures {
+		switch f.Kind {
+		case FailureMaxAgeStale, FailureMaxAgeFuture:
+			continue
+		case FailureMaxAgeMissing:
+			if f.UnknownReason == ClaimUnknownOverage || f.UnknownReason == ClaimUnknownUnverified {
+				return false
+			}
+		case FailureClaimUnknown:
+			if f.UnknownReason != ClaimUnknownStale {
+				return false
+			}
+		case FailureMissingValue:
+			if f.Claim == "amr" || f.Claim == "acr" {
+				continue
+			}
+			// A custom authentication-context claim can be re-evaluated on
+			// step-up once the user already satisfies an identity condition.
+			if ef.Matched > 0 && f.Claim != "sub" && f.Claim != "email" && f.Claim != "groups" {
+				continue
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// NeedsStepUpParams reports whether a fresh sign-in for this failure should
+// send max_age=0 and prompt=login (as opposed to only refreshing catalog claims).
+func (ef *EntryFailure) NeedsStepUpParams() bool {
+	if ef == nil {
+		return false
+	}
+	for _, f := range ef.Failures {
+		switch f.Kind {
+		case FailureMaxAgeStale, FailureMaxAgeFuture, FailureMaxAgeMissing, FailureMissingValue:
+			return true
+		}
+	}
+	return false
+}
+
+// TrackedClaim describes what a source needs to snapshot at sign-in for one
+// claim referenced in the catalog.
+type TrackedClaim struct {
+	Values []string
+	MaxAge bool
+}
+
+// ParseRFC3339UTC parses an RFC 3339 UTC timestamp string (ending in 'Z').
+func ParseRFC3339UTC(s string) (time.Time, bool) {
+	if !strings.HasSuffix(s, "Z") {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
+func validMaxAge(d *metav1.Duration) bool {
+	return d != nil && d.Duration > 0 && d.Duration <= MaxAgeLimit
+}
+
+func validCondition(w v1alpha1.ClaimCondition) bool {
+	if w.MaxAge != nil {
+		return validMaxAge(w.MaxAge) && len(w.Values) == 0 && len(w.NotValues) == 0
+	}
+	return len(w.Values) > 0 || len(w.NotValues) > 0
+}
+
+func checkMaxAge(recorded string, at time.Time, maxAge time.Duration) (age time.Duration, ok, future bool) {
+	if at.IsZero() || maxAge <= 0 || maxAge > MaxAgeLimit {
+		return 0, false, false
+	}
+	recTime, valid := ParseRFC3339UTC(recorded)
+	if !valid {
+		return 0, false, false
+	}
+	if recTime.After(at.Add(MaxAgeClockSkew)) {
+		return 0, false, true
+	}
+	age = at.Sub(recTime)
+	if age > maxAge {
+		return age, false, false
+	}
+	return age, true, false
 }
 
 // ApproverMatch is the approver entry an identity matched and the minimal
@@ -141,28 +277,34 @@ func hasUsernameValuesCondition(when []v1alpha1.ClaimCondition) bool {
 	return false
 }
 
+func hasMaxAgeCondition(when []v1alpha1.ClaimCondition) bool {
+	for _, w := range when {
+		if w.MaxAge != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // matchConditions checks that every condition in when holds against claims
-// (exact match) and returns one matched value and all verified-absent values
-// per claim. When completeByDefault is false, claims not proven complete or
-// checked never satisfy notValues.
-func matchConditions(when []v1alpha1.ClaimCondition, claims map[string]ClaimData, completeByDefault bool) (map[string]v1alpha1.ClaimRecord, *ClaimBlock, bool) {
+// (exact match, plus maxAge against now) and returns one matched value and all
+// verified-absent values per claim. When completeByDefault is false, claims not
+// proven complete or checked never satisfy notValues.
+func matchConditions(entryName string, when []v1alpha1.ClaimCondition, claims map[string]ClaimData, completeByDefault bool, now time.Time) (map[string]v1alpha1.ClaimRecord, *EntryFailure, bool) {
 	if len(when) == 0 {
 		return nil, nil, false
 	}
 	out := make(map[string]v1alpha1.ClaimRecord, len(when))
-	var firstBlock *ClaimBlock
-	recordBlock := func(claim string, reason ClaimUnknownReason) {
-		if firstBlock == nil {
-			firstBlock = &ClaimBlock{Claim: claim, Reason: reason}
-		}
-	}
+	seen := make(map[string]bool, len(when))
+	var failures []ConditionFailure
+	matchedCount := 0
+
 	for _, w := range when {
-		if len(w.Values) == 0 && len(w.NotValues) == 0 {
+		if !validCondition(w) || seen[w.Claim] {
 			return nil, nil, false
 		}
-		if _, dup := out[w.Claim]; dup {
-			return nil, nil, false
-		}
+		seen[w.Claim] = true
+
 		cd, exists := claims[w.Claim]
 		if !exists {
 			if completeByDefault {
@@ -171,12 +313,84 @@ func matchConditions(when []v1alpha1.ClaimCondition, claims map[string]ClaimData
 				cd = ClaimData{Unknown: ClaimUnknownMissing}
 			}
 		}
+
+		if w.MaxAge != nil {
+			if cd.Unknown == ClaimUnknownStale {
+				failures = append(failures, ConditionFailure{
+					Claim:         w.Claim,
+					Kind:          FailureClaimUnknown,
+					UnknownReason: ClaimUnknownStale,
+					MaxAge:        w.MaxAge.Duration,
+				})
+				continue
+			}
+			var (
+				matchedVal string
+				staleAge   time.Duration
+				hadStale   bool
+				hadFuture  bool
+			)
+			for _, v := range cd.Values {
+				if _, valid := ParseRFC3339UTC(v); !valid {
+					continue
+				}
+				age, ok, future := checkMaxAge(v, now, w.MaxAge.Duration)
+				if ok {
+					matchedVal = v
+					break
+				}
+				if future {
+					hadFuture = true
+				} else if !hadStale || age < staleAge {
+					hadStale = true
+					staleAge = age
+				}
+			}
+			switch {
+			case matchedVal != "":
+				out[w.Claim] = v1alpha1.ClaimRecord{Matched: matchedVal}
+				matchedCount++
+			case hadStale:
+				failures = append(failures, ConditionFailure{
+					Claim:  w.Claim,
+					Kind:   FailureMaxAgeStale,
+					MaxAge: w.MaxAge.Duration,
+					Age:    staleAge,
+				})
+			case hadFuture:
+				failures = append(failures, ConditionFailure{
+					Claim:  w.Claim,
+					Kind:   FailureMaxAgeFuture,
+					MaxAge: w.MaxAge.Duration,
+				})
+			default:
+				reason := cd.Unknown
+				if reason == "" {
+					reason = ClaimUnknownMissing
+				}
+				failures = append(failures, ConditionFailure{
+					Claim:         w.Claim,
+					Kind:          FailureMaxAgeMissing,
+					UnknownReason: reason,
+					MaxAge:        w.MaxAge.Duration,
+				})
+			}
+			continue
+		}
+
+		condFailed := false
 		// Any disallowed value actually present is a definitive mismatch.
 		for _, nv := range w.NotValues {
 			if slices.Contains(cd.Values, nv) {
-				return nil, nil, false
+				failures = append(failures, ConditionFailure{Claim: w.Claim, Kind: FailureDisallowedValue})
+				condFailed = true
+				break
 			}
 		}
+		if condFailed {
+			continue
+		}
+
 		var rec v1alpha1.ClaimRecord
 		if len(w.Values) > 0 {
 			for _, v := range cd.Values {
@@ -186,14 +400,14 @@ func matchConditions(when []v1alpha1.ClaimCondition, claims map[string]ClaimData
 				}
 			}
 			if rec.Matched == "" {
+				condFailed = true
 				switch {
 				case cd.Complete:
-					return nil, nil, false
+					failures = append(failures, ConditionFailure{Claim: w.Claim, Kind: FailureMissingValue, Values: slices.Clone(w.Values)})
 				case cd.Unknown == ClaimUnknownMissing:
-					// A missing claim simply doesn't hold any required positive value.
-					return nil, nil, false
+					failures = append(failures, ConditionFailure{Claim: w.Claim, Kind: FailureMissingValue, Values: slices.Clone(w.Values)})
 				case cd.Unknown != "":
-					recordBlock(w.Claim, cd.Unknown)
+					failures = append(failures, ConditionFailure{Claim: w.Claim, Kind: FailureClaimUnknown, UnknownReason: cd.Unknown})
 				default:
 					allChecked := len(cd.Checked) > 0
 					for _, v := range w.Values {
@@ -203,12 +417,11 @@ func matchConditions(when []v1alpha1.ClaimCondition, claims map[string]ClaimData
 						}
 					}
 					if allChecked {
-						return nil, nil, false
-					}
-					if len(cd.Checked) > 0 {
-						recordBlock(w.Claim, ClaimUnknownStale)
+						failures = append(failures, ConditionFailure{Claim: w.Claim, Kind: FailureMissingValue, Values: slices.Clone(w.Values)})
+					} else if len(cd.Checked) > 0 {
+						failures = append(failures, ConditionFailure{Claim: w.Claim, Kind: FailureClaimUnknown, UnknownReason: ClaimUnknownStale})
 					} else {
-						return nil, nil, false
+						failures = append(failures, ConditionFailure{Claim: w.Claim, Kind: FailureMissingValue, Values: slices.Clone(w.Values)})
 					}
 				}
 			}
@@ -221,35 +434,50 @@ func matchConditions(when []v1alpha1.ClaimCondition, claims map[string]ClaimData
 					}
 					continue
 				}
+				condFailed = true
+				reason := cd.Unknown
 				switch {
-				case cd.Unknown != "":
-					recordBlock(w.Claim, cd.Unknown)
+				case reason != "":
 				case len(cd.Checked) > 0:
-					recordBlock(w.Claim, ClaimUnknownStale)
+					reason = ClaimUnknownStale
 				default:
-					recordBlock(w.Claim, ClaimUnknownMissing)
+					reason = ClaimUnknownMissing
 				}
+				failures = append(failures, ConditionFailure{Claim: w.Claim, Kind: FailureClaimUnknown, UnknownReason: reason})
+				break
 			}
 		}
-		out[w.Claim] = rec
+		if !condFailed {
+			out[w.Claim] = rec
+			matchedCount++
+		}
 	}
-	if firstBlock != nil {
-		return nil, firstBlock, false
+	if len(failures) > 0 {
+		return nil, &EntryFailure{Entry: entryName, Matched: matchedCount, Failures: failures}, false
 	}
 	return out, nil, true
 }
 
-func satisfiesConditions(when []v1alpha1.ClaimCondition, recorded map[string]v1alpha1.ClaimRecord) bool {
+func satisfiesConditions(when []v1alpha1.ClaimCondition, recorded map[string]v1alpha1.ClaimRecord, approvedAt time.Time) bool {
 	if len(when) == 0 {
 		return false
 	}
 	for _, w := range when {
-		if len(w.Values) == 0 && len(w.NotValues) == 0 {
+		if !validCondition(w) {
 			return false
 		}
 		rec, ok := recorded[w.Claim]
 		if !ok {
 			return false
+		}
+		if w.MaxAge != nil {
+			if rec.Matched == "" {
+				return false
+			}
+			if _, ok, _ := checkMaxAge(rec.Matched, approvedAt, w.MaxAge.Duration); !ok {
+				return false
+			}
+			continue
 		}
 		if len(w.Values) > 0 {
 			if rec.Matched == "" || !slices.Contains(w.Values, rec.Matched) {
@@ -265,41 +493,86 @@ func satisfiesConditions(when []v1alpha1.ClaimCondition, recorded map[string]v1a
 	return true
 }
 
-func blockPriority(r ClaimUnknownReason) int {
-	switch r {
-	case ClaimUnknownStale:
-		return 3
-	case ClaimUnknownOverage, ClaimUnknownUnverified:
-		return 2
-	case ClaimUnknownMissing:
-		return 1
+func entryFailureScore(ef *EntryFailure) (tier, matched, negFailures int) {
+	if ef == nil {
+		return -1, 0, 0
+	}
+	if ef.CanFixWithFreshSignIn() {
+		return 4, ef.Matched, -len(ef.Failures)
+	}
+	hasProviderBlock := false
+	hasDisallowed := false
+	for _, f := range ef.Failures {
+		if f.Kind == FailureClaimUnknown && (f.UnknownReason == ClaimUnknownOverage || f.UnknownReason == ClaimUnknownUnverified || f.UnknownReason == ClaimUnknownMissing) {
+			hasProviderBlock = true
+		}
+		if f.Kind == FailureDisallowedValue {
+			hasDisallowed = true
+		}
+	}
+	switch {
+	case hasProviderBlock && !hasDisallowed:
+		return 3, ef.Matched, -len(ef.Failures)
+	case !hasDisallowed:
+		return 2, ef.Matched, -len(ef.Failures)
 	default:
-		return 0
+		return 1, ef.Matched, -len(ef.Failures)
 	}
 }
 
+func betterFailure(a, b *EntryFailure) bool {
+	ta, ma, fa := entryFailureScore(a)
+	tb, mb, fb := entryFailureScore(b)
+	if ta != tb {
+		return ta > tb
+	}
+	if ma != mb {
+		return ma > mb
+	}
+	return fa > fb
+}
+
 // MatchSourceApprover returns the first approver in ac for source that matches
-// claims and covers grant (or any grant when grant is empty). If no entry
-// matches but at least one couldn't be verified because a claim was unknown or
-// unchecked at sign-in, it returns that ClaimBlock.
-func MatchSourceApprover(ac *v1alpha1.AccessCatalog, source string, claims map[string]ClaimData, grant string) (ApproverMatch, *ClaimBlock, bool) {
+// claims at now and covers grant (or any grant when grant is empty). If no
+// entry matches, it returns the most actionable EntryFailure among the entries
+// covering grant on source, if any.
+func MatchSourceApprover(ac *v1alpha1.AccessCatalog, source string, claims map[string]ClaimData, grant string, now time.Time) (ApproverMatch, *EntryFailure, bool) {
 	if ac == nil || !ValidSourceName(source) || source == KubernetesSource {
 		return ApproverMatch{}, nil, false
 	}
-	var bestBlock *ClaimBlock
+	var bestFailure *EntryFailure
 	for _, a := range ac.Spec.Approvers {
 		if a.Source != source || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) {
 			continue
 		}
-		matched, block, ok := matchConditions(a.When, claims, false)
+		matched, failure, ok := matchConditions(a.Name, a.When, claims, false, now)
 		if ok {
 			return ApproverMatch{Approver: a, Claims: matched}, nil, true
 		}
-		if block != nil && (bestBlock == nil || blockPriority(block.Reason) > blockPriority(bestBlock.Reason)) {
-			bestBlock = block
+		if failure != nil && (bestFailure == nil || betterFailure(failure, bestFailure)) {
+			bestFailure = failure
 		}
 	}
-	return ApproverMatch{}, bestBlock, false
+	return ApproverMatch{}, bestFailure, false
+}
+
+// ApproverSourcesForGrant returns the unique source names in ac that have at
+// least one valid approver entry covering grant (or any grant when grant is
+// empty), preserving catalog order.
+func ApproverSourcesForGrant(ac *v1alpha1.AccessCatalog, grant string) []string {
+	if ac == nil {
+		return nil
+	}
+	var out []string
+	for _, a := range ac.Spec.Approvers {
+		if len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) {
+			continue
+		}
+		if !slices.Contains(out, a.Source) {
+			out = append(out, a.Source)
+		}
+	}
+	return out
 }
 
 // KubernetesUserClaims converts Kubernetes userInfo fields into the top-level
@@ -346,39 +619,62 @@ func MatchKubernetesApprover(
 		if a.Source != KubernetesSource || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, true) {
 			continue
 		}
+		if hasMaxAgeCondition(a.When) {
+			continue
+		}
 		if isSA && !hasUsernameValuesCondition(a.When) {
 			continue
 		}
-		if matched, _, ok := matchConditions(a.When, claims, true); ok {
+		if matched, _, ok := matchConditions(a.Name, a.When, claims, true, time.Time{}); ok {
 			return ApproverMatch{Approver: a, Claims: matched}, true
 		}
 	}
 	return ApproverMatch{}, false
 }
 
-// ApproverClaimValues returns, for each claim referenced by source in ac, the
-// unique values mentioned in values or notValues across all entries for source.
-func ApproverClaimValues(ac *v1alpha1.AccessCatalog, source string) map[string][]string {
+// ApproverTrackedClaims returns, for each claim referenced by source in ac,
+// the unique values mentioned in values or notValues and whether any condition
+// uses maxAge.
+func ApproverTrackedClaims(ac *v1alpha1.AccessCatalog, source string) map[string]TrackedClaim {
 	if ac == nil || source == "" {
 		return nil
 	}
-	out := map[string][]string{}
+	out := map[string]TrackedClaim{}
 	for _, a := range ac.Spec.Approvers {
 		if a.Source != source {
 			continue
 		}
 		for _, w := range a.When {
+			tc := out[w.Claim]
 			for _, v := range w.Values {
-				if !slices.Contains(out[w.Claim], v) {
-					out[w.Claim] = append(out[w.Claim], v)
+				if !slices.Contains(tc.Values, v) {
+					tc.Values = append(tc.Values, v)
 				}
 			}
 			for _, v := range w.NotValues {
-				if !slices.Contains(out[w.Claim], v) {
-					out[w.Claim] = append(out[w.Claim], v)
+				if !slices.Contains(tc.Values, v) {
+					tc.Values = append(tc.Values, v)
 				}
 			}
+			if w.MaxAge != nil {
+				tc.MaxAge = true
+			}
+			out[w.Claim] = tc
 		}
+	}
+	return out
+}
+
+// ApproverClaimValues returns, for each claim referenced by source in ac, the
+// unique values mentioned in values or notValues across all entries for source.
+func ApproverClaimValues(ac *v1alpha1.AccessCatalog, source string) map[string][]string {
+	tracked := ApproverTrackedClaims(ac, source)
+	if len(tracked) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(tracked))
+	for k, tc := range tracked {
+		out[k] = tc.Values
 	}
 	return out
 }
@@ -440,11 +736,11 @@ func validClaimRecords(claims map[string]v1alpha1.ClaimRecord, kubernetes bool) 
 	return true
 }
 
-// IsApprover reports whether an approval recorded as approvedBy and details
-// satisfies the named approver entry (details.Entry) in ac for grant. It
-// mirrors the admission policy so a stale or edited approval can't grant
-// access after its entry is removed, narrowed, or loses access to grant.
-func IsApprover(ac *v1alpha1.AccessCatalog, grant, approvedBy string, details *v1alpha1.ApproverDetails) bool {
+// IsApprover reports whether an approval recorded as approvedBy, details, and
+// approvedAt satisfies the named approver entry (details.Entry) in ac for
+// grant. It mirrors the admission policy so a stale or edited approval can't
+// grant access after its entry is removed, narrowed, or loses access to grant.
+func IsApprover(ac *v1alpha1.AccessCatalog, grant, approvedBy string, details *v1alpha1.ApproverDetails, approvedAt time.Time) bool {
 	if ac == nil || details == nil || details.Entry == "" {
 		return false
 	}
@@ -468,10 +764,13 @@ func IsApprover(ac *v1alpha1.AccessCatalog, grant, approvedBy string, details *v
 	if !found || a.Source != src || len(UnknownApproverGrants(ac, a)) > 0 || !grantMatches(a, grant, false) {
 		return false
 	}
+	if src == KubernetesSource && hasMaxAgeCondition(a.When) {
+		return false
+	}
 	if src == KubernetesSource && isServiceAccount(id) && !hasUsernameValuesCondition(a.When) {
 		return false
 	}
-	return satisfiesConditions(a.When, details.Claims)
+	return satisfiesConditions(a.When, details.Claims, approvedAt)
 }
 
 // FormatClaims renders recorded claim values as a sorted summary.

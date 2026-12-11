@@ -2,10 +2,10 @@
 <div class="narrow">
   <div class="empty">
     <div class="empty-icon empty-icon-warn">{{template "i-lock"}}</div>
-    <h1>You aren't an approver</h1>
-    <p>You're signed in as <strong>{{.Session.Name}}</strong>{{if .Session.Email}} ({{.Session.Email}}){{end}}, but the AccessCatalog doesn't list you as an approver.</p>
+    <h1>{{if .Next}}{{.Title}}{{else}}You aren't an approver{{end}}</h1>
+    <p>You're signed in as <strong>{{.Session.Name}}</strong>{{if and .Session.Email (ne .Session.Email .Session.Name)}} ({{.Session.Email}}){{end}}{{if not .Next}}, but the AccessCatalog doesn't list you as an approver{{end}}.</p>
   </div>
-  {{if .BlockMessage}}<p class="callout callout-high">{{template "i-alert"}}<span>{{.BlockMessage}}</span></p>{{if .Next}}<p><a class="btn btn-primary" href="{{.Next}}">Sign in again</a></p>{{end}}{{else if .Session.GroupsOverage}}<p class="callout callout-high">{{template "i-alert"}}<span>Your identity provider left your groups out of the sign-in because you belong to too many, so jita can't match you by group. Ask an administrator to emit only the groups assigned to this application, or to list you by subject.</span></p>{{end}}
+  {{if .BlockMessage}}<p class="callout callout-high">{{template "i-alert"}}<span>{{.BlockMessage}}</span></p>{{if .Next}}<p><a class="btn btn-primary" href="{{.Next}}">{{if .ActionLabel}}{{.ActionLabel}}{{else}}Sign in again{{end}}</a></p>{{end}}{{else if .Session.GroupsOverage}}<p class="callout callout-high">{{template "i-alert"}}<span>Your identity provider left your groups out of the sign-in because you belong to too many, so jita can't match you by group. Ask an administrator to emit only the groups assigned to this application, or to list you by subject.</span></p>{{end}}
   <section class="card">
     <h2 class="card-title">Ask an administrator to add you</h2>
     <p>Your identity is <code class="mono">{{.Identity}}</code>. They can add this entry to <code>spec.approvers</code> in the <code>default</code> AccessCatalog, or add a group you belong to:</p>

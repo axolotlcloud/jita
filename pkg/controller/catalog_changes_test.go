@@ -544,3 +544,54 @@ func TestApproverAddedToSubjectsRevokesGrant(t *testing.T) {
 	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, "SubjectApprovalForbidden")
 	e.waitBindingGone(t, granted)
 }
+
+func TestApproverMaxAgeLoweredRevokes(t *testing.T) {
+	e := startCatalogEnv(t)
+
+	approveFresh := func(key types.NamespacedName, authAge time.Duration) {
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var ar v1alpha1.AccessRequest
+			if err := e.c.Get(e.ctx, key, &ar); err != nil {
+				return err
+			}
+			now := metav1.Now()
+			ar.Status.Phase = v1alpha1.PhaseApproved
+			ar.Status.ApprovedBy = testSource + ":sub-fresh"
+			ar.Status.ApprovedAt = &now
+			ar.Status.Approver = &v1alpha1.ApproverDetails{
+				Entry:       "sso-fresh",
+				DisplayName: "Fresh",
+				Claims: map[string]v1alpha1.ClaimRecord{
+					"groups":    {Matched: "fresh-admins"},
+					"auth_time": {Matched: now.Add(-authAge).UTC().Format(time.RFC3339)},
+				},
+			}
+			return e.c.Status().Update(e.ctx, &ar)
+		})
+		if err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+	}
+
+	grantedKey := e.request(t, "pod-exec", "app", 30*time.Minute)
+	approveFresh(grantedKey, 3*time.Minute)
+	granted := e.wait(t, grantedKey, v1alpha1.PhaseGranted, "")
+
+	pendingKey := e.request(t, "pod-exec", "app", 30*time.Minute)
+
+	// Lowering maxAge from 5m to 2m revokes the active grant (whose auth_time
+	// was 3m old at approvedAt) and denies a new approval with a 3m-old auth_time.
+	e.editCatalog(t, func(ac *v1alpha1.AccessCatalog) {
+		for i := range ac.Spec.Approvers {
+			a := &ac.Spec.Approvers[i]
+			if a.Name == "sso-fresh" {
+				a.When[1].MaxAge = &metav1.Duration{Duration: 2 * time.Minute}
+			}
+		}
+	})
+	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
+	e.waitBindingGone(t, granted)
+
+	approveFresh(pendingKey, 3*time.Minute)
+	e.wait(t, pendingKey, v1alpha1.PhaseDenied, ReasonApproverNotListed)
+}

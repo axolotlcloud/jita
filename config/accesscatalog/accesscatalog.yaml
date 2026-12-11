@@ -26,6 +26,24 @@ spec:
     #     - claim: groups
     #       values:
     #         - jita-approvers
+    #   grants:
+    #     - secrets-reader
+    #     - pod-operator
+    #     - pod-exec
+    # - name: sso-admin-approvers
+    #   source: sso
+    #   when:
+    #     - claim: groups
+    #       values:
+    #         - jita-approvers
+    #     - claim: amr
+    #       values:
+    #         - mfa
+    #     - claim: auth_time
+    #       maxAge: 5m
+    #   grants:
+    #     - namespace-admin
+    #     - cluster-admin
   grants:
     - name: secrets-reader
       provider: kubernetes
@@ -91,7 +109,6 @@ spec:
               values:
                 - kube-public
                 - kube-node-lease
-      requireRecentAuth: true
     - name: cluster-admin
       provider: kubernetes
       defaultDuration: 15m

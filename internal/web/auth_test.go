@@ -187,12 +187,26 @@ func TestOIDCAuthCodeURL(t *testing.T) {
 		q := u.Query()
 		if !strings.HasPrefix(raw, idp.srv.URL+"/authorize?") || q.Get("response_type") != "code" || q.Get("client_id") != "jita" ||
 			q.Get("redirect_uri") != testBaseURL+"/callback/"+testSource || q.Get("state") != "st" || q.Get("nonce") != "nn" ||
-			q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" || !strings.Contains(q.Get("scope"), "openid") {
+			q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" || !strings.Contains(q.Get("scope"), "openid") ||
+			q.Get("acr_values") != "" {
 			t.Fatalf("AuthCodeURL(stepUp=%v) = %s", stepUp, raw)
 		}
 		if got := q.Get("max_age") == "0" && q.Get("prompt") == "login"; got != stepUp {
 			t.Fatalf("AuthCodeURL(stepUp=%v) max_age=%q prompt=%q", stepUp, q.Get("max_age"), q.Get("prompt"))
 		}
+	}
+
+	// Configured acrValues are sent as space-separated acr_values.
+	aACR := idp.authenticator(t, func(c *Config) {
+		c.Sources[0].OIDC.ACRValues = []string{"phr", "phrh"}
+	})
+	raw, err := aACR.AuthCodeURL("st", "nn", "verifier-0123456789-0123456789-0123456789-0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(raw)
+	if got := u.Query().Get("acr_values"); got != "phr phrh" {
+		t.Fatalf("acr_values = %q, want %q", got, "phr phrh")
 	}
 }
 
@@ -209,7 +223,8 @@ func TestOIDCExchange(t *testing.T) {
 	}
 	if c.Issuer != idp.srv.URL || c.Subject != "sub-erin" || c.Nonce != "n-123" || c.Name != "Erin Example" ||
 		c.Email != "Erin@Example.COM" || !c.Claims["email"].Complete || len(c.Claims["email"].Values) != 1 || c.Claims["email"].Values[0] != "erin@example.com" ||
-		!c.Claims["groups"].Complete || len(c.Claims["groups"].Values) != 2 || !c.Claims["amr"].Complete || len(c.Claims["amr"].Values) != 2 || c.AuthTime != 1700000000 {
+		!c.Claims["groups"].Complete || len(c.Claims["groups"].Values) != 2 || !c.Claims["amr"].Complete || len(c.Claims["amr"].Values) != 2 ||
+		c.AuthTime != 1700000000 || !c.Claims["auth_time"].Complete || len(c.Claims["auth_time"].Values) != 1 || c.Claims["auth_time"].Values[0] != "2023-11-14T22:13:20Z" {
 		t.Fatalf("claims = %+v", c)
 	}
 
@@ -217,8 +232,13 @@ func TestOIDCExchange(t *testing.T) {
 		claims map[string]any
 		check  func(*idClaims) bool
 	}{
-		"string auth_time":  {map[string]any{"auth_time": "1700000001"}, func(c *idClaims) bool { return c.AuthTime == 1700000001 }},
-		"missing auth_time": {map[string]any{"auth_time": nil}, func(c *idClaims) bool { return c.AuthTime == 0 }},
+		"string auth_time": {map[string]any{"auth_time": "1700000001"}, func(c *idClaims) bool {
+			return c.AuthTime == 1700000001 && len(c.Claims["auth_time"].Values) == 1 && c.Claims["auth_time"].Values[0] == "2023-11-14T22:13:21Z"
+		}},
+		"missing auth_time": {map[string]any{"auth_time": nil}, func(c *idClaims) bool {
+			_, has := c.Claims["auth_time"]
+			return c.AuthTime == 0 && !has
+		}},
 		"string email_verified": {map[string]any{"email": "E@Example.com", "email_verified": "true"}, func(c *idClaims) bool {
 			return c.Claims["email"].Complete && len(c.Claims["email"].Values) == 1 && c.Claims["email"].Values[0] == "e@example.com"
 		}},
@@ -233,12 +253,16 @@ func TestOIDCExchange(t *testing.T) {
 		}},
 		"empty groups array":      {map[string]any{"groups": []string{}}, func(c *idClaims) bool { return c.Claims["groups"].Complete && len(c.Claims["groups"].Values) == 0 }},
 		"preferred_username name": {map[string]any{"preferred_username": "erin"}, func(c *idClaims) bool { return c.Name == "erin" }},
+		"email fallback name":     {map[string]any{"email": "erin@example.com"}, func(c *idClaims) bool { return c.Name == "erin@example.com" }},
 		"several audiences, azp":  {map[string]any{"aud": []string{"jita", "other"}, "azp": "jita"}, func(c *idClaims) bool { return true }},
 		"non-string group skipped": {map[string]any{"groups": []any{"a", 7}}, func(c *idClaims) bool {
 			return !c.Claims["groups"].Complete && len(c.Claims["groups"].Values) == 1 && c.Claims["groups"].Values[0] == "a"
 		}},
 		"groups overage": {map[string]any{"_claim_names": map[string]any{"groups": "src1"}, "_claim_sources": map[string]any{"src1": map[string]any{"endpoint": "https://graph.example.com/groups"}}}, func(c *idClaims) bool {
 			return c.GroupsOverage && !c.Claims["groups"].Complete && len(c.Claims["groups"].Values) == 0 && c.Claims["groups"].Unknown == catalog.ClaimUnknownOverage
+		}},
+		"generic distributed claim overage": {map[string]any{"roles": []string{"partial"}, "_claim_names": map[string]any{"roles": "src1"}, "_claim_sources": map[string]any{"src1": map[string]any{"endpoint": "https://graph.example.com/roles"}}}, func(c *idClaims) bool {
+			return !c.GroupsOverage && !c.Claims["roles"].Complete && len(c.Claims["roles"].Values) == 0 && c.Claims["roles"].Unknown == catalog.ClaimUnknownOverage
 		}},
 		"hasgroups": {map[string]any{"hasgroups": true}, func(c *idClaims) bool {
 			return c.GroupsOverage && c.Claims["groups"].Unknown == catalog.ClaimUnknownOverage
@@ -299,43 +323,39 @@ func TestOIDCExchange(t *testing.T) {
 	})
 }
 
-func TestOIDCEmailVerifiedAppliesToEmailOnly(t *testing.T) {
+func TestOIDCDisplayNameAndVerifiedEmail(t *testing.T) {
 	idp := newTestIdP(t)
-	upn := func(c *Config) { c.Sources[0].OIDC.Claims.Email = "upn" }
-	a := idp.authenticator(t, upn)
+	a := idp.authenticator(t, func(c *Config) { c.Sources[0].OIDC.DisplayNameClaim = "nickname" })
 
-	// email_verified vouches for the standard email claim (lowercased), never
-	// for a custom claims.email like upn.
-	c, err := idp.signIn(t, a, map[string]any{"upn": "erin@example.com", "email": "Admin@Example.com", "email_verified": true})
+	// displayNameClaim selects the informational display name; email_verified
+	// gates only the standard email claim while other claims (like upn) pass
+	// through with their real names and exact values.
+	c, err := idp.signIn(t, a, map[string]any{"nickname": "Erin", "upn": "Erin@Example.com", "email": "Admin@Example.com", "email_verified": true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Email != "erin@example.com" || len(c.Claims["upn"].Values) != 0 || c.Claims["upn"].Unknown != catalog.ClaimUnknownUnverified {
-		t.Fatalf("email_verified vouched for another claim: %+v", c)
-	}
-	if !c.Claims["email"].Complete || len(c.Claims["email"].Values) != 1 || c.Claims["email"].Values[0] != "admin@example.com" {
-		t.Fatalf("verified standard email claim should be lowercased even when claims.email=upn: %+v", c.Claims["email"])
+	if c.Name != "Erin" || !c.Claims["email"].Complete || len(c.Claims["email"].Values) != 1 || c.Claims["email"].Values[0] != "admin@example.com" ||
+		!c.Claims["upn"].Complete || len(c.Claims["upn"].Values) != 1 || c.Claims["upn"].Values[0] != "Erin@Example.com" {
+		t.Fatalf("claims = %+v", c)
 	}
 
-	// Standard email claim is still gated by requireVerifiedEmail even when
-	// claims.email is mapped to upn.
-	c2, err := idp.signIn(t, a, map[string]any{"upn": "erin@example.com", "email": "Admin@Example.com", "email_verified": false})
+	// Unverified standard email is marked unknown.
+	c2, err := idp.signIn(t, a, map[string]any{"email": "Admin@Example.com", "email_verified": false})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(c2.Claims["email"].Values) != 0 || c2.Claims["email"].Complete || c2.Claims["email"].Unknown != catalog.ClaimUnknownUnverified {
-		t.Fatalf("unverified standard email leaked when claims.email=upn: %+v", c2.Claims["email"])
+		t.Fatalf("unverified standard email leaked: %+v", c2.Claims["email"])
 	}
 
+	// requireVerifiedEmail: false trusts and lowercases standard email.
 	optOut := func(c *Config) {
-		upn(c)
 		f := false
 		c.Sources[0].OIDC.RequireVerifiedEmail = &f
 	}
-	c3, err := idp.signIn(t, idp.authenticator(t, optOut), map[string]any{"upn": "Erin@Example.com", "email": "Other@Example.com"})
-	if err != nil || !c3.Claims["upn"].Complete || len(c3.Claims["upn"].Values) != 1 || c3.Claims["upn"].Values[0] != "erin@example.com" ||
-		!c3.Claims["email"].Complete || len(c3.Claims["email"].Values) != 1 || c3.Claims["email"].Values[0] != "other@example.com" {
-		t.Fatalf("requireVerifiedEmail: false should trust and lowercase both configured and standard email claims: %+v, %v", c3, err)
+	c3, err := idp.signIn(t, idp.authenticator(t, optOut), map[string]any{"email": "Other@Example.com"})
+	if err != nil || !c3.Claims["email"].Complete || len(c3.Claims["email"].Values) != 1 || c3.Claims["email"].Values[0] != "other@example.com" {
+		t.Fatalf("requireVerifiedEmail: false should trust and lowercase email: %+v, %v", c3, err)
 	}
 }
 

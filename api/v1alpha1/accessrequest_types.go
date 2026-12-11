@@ -151,7 +151,8 @@ type AccessRequestStatus struct {
 // +kubebuilder:validation:XValidation:rule="has(self.matched) || (has(self.absent) && self.absent.size() > 0)",message="set at least one of matched or absent"
 // +kubebuilder:validation:XValidation:rule="!has(self.matched) || !has(self.absent) || !(self.matched in self.absent)",message="a value can't be both matched and absent"
 type ClaimRecord struct {
-	// Matched is the claim value that satisfied the condition's values set.
+	// Matched is the claim value that satisfied the condition's values set, or
+	// the RFC 3339 UTC timestamp string that satisfied a maxAge condition.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256

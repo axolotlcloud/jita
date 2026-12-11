@@ -366,6 +366,13 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 	return ctrl.Result{RequeueAfter: deadline.Sub(now)}, nil
 }
 
+func approvedAtTime(ar *v1alpha1.AccessRequest) time.Time {
+	if ar.Status.ApprovedAt == nil {
+		return time.Time{}
+	}
+	return ar.Status.ApprovedAt.Time
+}
+
 func (r *AccessRequestReconciler) pendingDeadline(ar *v1alpha1.AccessRequest) time.Time {
 	return ar.CreationTimestamp.Add(r.pendingTimeout())
 }
@@ -421,7 +428,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "SubjectApprovalForbidden", "subjects of the AccessCatalog cannot approve requests")
 	}
 
-	if !catalog.IsApprover(ac, ar.Spec.Grant, ar.Status.ApprovedBy, ar.Status.Approver) {
+	if !catalog.IsApprover(ac, ar.Spec.Grant, ar.Status.ApprovedBy, ar.Status.Approver, approvedAtTime(ar)) {
 		logger.Info("denying request approved by someone who isn't an approver in the AccessCatalog", "approvedBy", ar.Status.ApprovedBy)
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 			return ctrl.Result{}, err
@@ -539,7 +546,7 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, "SubjectApprovalForbidden", "subjects of the AccessCatalog cannot approve requests")
 	}
 
-	if !catalog.IsApprover(ac, ar.Spec.Grant, ar.Status.ApprovedBy, ar.Status.Approver) {
+	if !catalog.IsApprover(ac, ar.Spec.Grant, ar.Status.ApprovedBy, ar.Status.Approver, approvedAtTime(ar)) {
 		log.FromContext(ctx).Info("revoking grant whose approver is no longer an approver in the AccessCatalog", "approvedBy", ar.Status.ApprovedBy)
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 			return ctrl.Result{}, err
