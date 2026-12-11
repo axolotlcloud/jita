@@ -20,13 +20,37 @@ spec:
           - accessrequests
           - accessrequests/status
   variables:
-    # Registered AccessProvider ServiceAccounts copied into
-    # AccessCatalog.status.providers by jita-controller. Fail closed when
-    # status.providers is empty.
+    - name: isStatus
+      expression: "has(request.subResource) && request.subResource == 'status'"
+    # On UPDATE the requester and grant come from the stored object, so they
+    # can't be changed to pass these checks.
+    - name: storedSpec
+      expression: "request.operation == 'UPDATE' ? oldObject.spec : object.spec"
+    - name: matchingGrants
+      expression: "params.spec.grants.filter(g, g.name == variables.storedSpec.grant)"
+    # Registered AccessProvider names bound to the calling ServiceAccount,
+    # copied into AccessCatalog.status.providers by jita-controller. Fail
+    # closed when status.providers is empty.
+    - name: callerProviders
+      expression: >-
+        params.?status.?providers.orValue({}).filter(p,
+          params.status.providers[p].username == request.userInfo.username)
+    - name: isRegisteredProvider
+      expression: "variables.callerProviders.size() > 0"
+    - name: oldProvider
+      expression: "request.operation == 'UPDATE' ? oldObject.?status.?provider.orValue('') : ''"
+    - name: newProvider
+      expression: "object.?status.?provider.orValue('')"
+    # Scoped controller authority: before provisioning (oldProvider == ''),
+    # only the provider named by the request's catalog grant may write
+    # controller-owned status; once status.provider is set, only that recorded
+    # provider may write controller-owned status.
     - name: isController
       expression: >-
-        params.?status.?providers.orValue({}).exists(p,
-          params.status.providers[p].username == request.userInfo.username)
+        variables.oldProvider != ''
+          ? (variables.oldProvider in variables.callerProviders)
+          : (variables.matchingGrants.size() == 1 &&
+             variables.matchingGrants[0].provider in variables.callerProviders)
     # External IdentitySource names bound to the calling ServiceAccount. The
     # built-in kubernetes identity source cannot be registered here.
     - name: callerSources
@@ -38,12 +62,6 @@ spec:
     # Keep this equal to the controller's --pending-timeout.
     - name: pendingTimeout
       expression: "duration('1h')"
-    - name: isStatus
-      expression: "has(request.subResource) && request.subResource == 'status'"
-    # On UPDATE the requester and grant come from the stored object, so they
-    # can't be changed to pass these checks.
-    - name: storedSpec
-      expression: "request.operation == 'UPDATE' ? oldObject.spec : object.spec"
     - name: requesterUsername
       expression: >-
         has(variables.storedSpec.requester)
@@ -68,8 +86,8 @@ spec:
       expression: "request.userInfo.?groups.orValue([]).distinct().transformMapEntry(i, v, {v: true})"
     - name: userExtraMap
       expression: >-
-        request.userInfo.?extra.orValue({}).transformMap(k, vals,
-          vals.distinct().transformMapEntry(i, v, {v: true}))
+        request.userInfo.?extra.orValue({}).transformMapEntry(k, vals,
+          {'extra.' + k: vals.distinct().transformMapEntry(i, v, {v: true})})
     # Whether the calling Kubernetes identity matches any subject entry
     # covering this request's grant.
     - name: isSubjectForGrant
@@ -93,9 +111,9 @@ spec:
               ? (!has(w.values) || w.values.size() == 0 || w.values.exists(v, v in variables.userGroupsMap)) &&
                 (!has(w.notValues) || w.notValues.all(v, !(v in variables.userGroupsMap)))
             : w.claim.startsWith('extra.') && size(w.claim) > 6 && (
-              w.claim.substring(6) in variables.userExtraMap
-                ? (!has(w.values) || w.values.size() == 0 || w.values.exists(v, v in variables.userExtraMap[w.claim.substring(6)])) &&
-                  (!has(w.notValues) || w.notValues.all(v, !(v in variables.userExtraMap[w.claim.substring(6)])))
+              w.claim in variables.userExtraMap
+                ? (!has(w.values) || w.values.size() == 0 || w.values.exists(v, v in variables.userExtraMap[w.claim])) &&
+                  (!has(w.notValues) || w.notValues.all(v, !(v in variables.userExtraMap[w.claim])))
                 : (!has(w.values) || w.values.size() == 0)))))
     - name: subjectEntryName
       expression: "object.?spec.?subject.?entry.orValue('')"
@@ -127,10 +145,10 @@ spec:
                 variables.subjectClaims[k].matched in variables.userGroupsMap) &&
               variables.subjectClaims[k].?absent.orValue([]).all(v, !(v in variables.userGroupsMap))
           : k.startsWith('extra.') && size(k) > 6 && (
-            k.substring(6) in variables.userExtraMap
+            k in variables.userExtraMap
               ? (!has(variables.subjectClaims[k].matched) ||
-                  variables.subjectClaims[k].matched in variables.userExtraMap[k.substring(6)]) &&
-                variables.subjectClaims[k].?absent.orValue([]).all(v, !(v in variables.userExtraMap[k.substring(6)]))
+                  variables.subjectClaims[k].matched in variables.userExtraMap[k]) &&
+                variables.subjectClaims[k].?absent.orValue([]).all(v, !(v in variables.userExtraMap[k]))
               : !has(variables.subjectClaims[k].matched)))
     # Checks that spec.subject satisfies the named subject entry in the current
     # AccessCatalog for spec.grant, and that any recorded username matches
@@ -233,10 +251,10 @@ spec:
                 variables.addedApprovalClaims[k].matched in variables.userGroupsMap) &&
               variables.addedApprovalClaims[k].?absent.orValue([]).all(v, !(v in variables.userGroupsMap))
           : k.startsWith('extra.') && size(k) > 6 && (
-            k.substring(6) in variables.userExtraMap
+            k in variables.userExtraMap
               ? (!has(variables.addedApprovalClaims[k].matched) ||
-                  variables.addedApprovalClaims[k].matched in variables.userExtraMap[k.substring(6)]) &&
-                variables.addedApprovalClaims[k].?absent.orValue([]).all(v, !(v in variables.userExtraMap[k.substring(6)]))
+                  variables.addedApprovalClaims[k].matched in variables.userExtraMap[k]) &&
+                variables.addedApprovalClaims[k].?absent.orValue([]).all(v, !(v in variables.userExtraMap[k]))
               : !has(variables.addedApprovalClaims[k].matched)))
     # A direct Kubernetes approver (used for deny/revoke): checks only the
     # named status.decision.entry against request.userInfo. ServiceAccounts
@@ -264,9 +282,9 @@ spec:
               ? (!has(w.values) || w.values.size() == 0 || w.values.exists(v, v in variables.userGroupsMap)) &&
                 (!has(w.notValues) || w.notValues.all(v, !(v in variables.userGroupsMap)))
             : w.claim.startsWith('extra.') && size(w.claim) > 6 && (
-              w.claim.substring(6) in variables.userExtraMap
-                ? (!has(w.values) || w.values.size() == 0 || w.values.exists(v, v in variables.userExtraMap[w.claim.substring(6)])) &&
-                  (!has(w.notValues) || w.notValues.all(v, !(v in variables.userExtraMap[w.claim.substring(6)])))
+              w.claim in variables.userExtraMap
+                ? (!has(w.values) || w.values.size() == 0 || w.values.exists(v, v in variables.userExtraMap[w.claim])) &&
+                  (!has(w.notValues) || w.notValues.all(v, !(v in variables.userExtraMap[w.claim])))
                 : (!has(w.values) || w.values.size() == 0)))))
     # Whether a Kubernetes approval records verified claims that satisfy the
     # named entry for source kubernetes and this grant.
@@ -335,9 +353,7 @@ spec:
           object.?status.?decision.?by.orValue('').startsWith(a.source + ':') &&
           size(object.?status.?decision.?by.orValue('')) > size(a.source + ':'))
     - name: checkCatalog
-      expression: "variables.isCreate || (variables.isApprovalAppend && !variables.isController)"
-    - name: matchingGrants
-      expression: "params.spec.grants.filter(g, g.name == object.spec.grant)"
+      expression: "variables.isCreate || (variables.isApprovalAppend && !variables.isRegisteredProvider)"
     - name: reqTarget
       expression: "has(object.spec.target) ? object.spec.target : ''"
     - name: grantTarget
@@ -345,6 +361,10 @@ spec:
   validations:
     - expression: "!variables.isCreate || variables.isRequester"
       message: "spec.requester must be the ServiceAccount creating the request"
+    - expression: >-
+        !variables.isCreate ||
+        (has(request.userInfo.uid) && request.userInfo.uid != '' && object.spec.requesterUID == request.userInfo.uid)
+      message: "spec.requesterUID must match the authenticated ServiceAccount UID"
     - expression: "!variables.isCreate || variables.subjectClaimsMatchUserInfo"
       message: "spec.subject.claims must match the creating ServiceAccount's identity"
     - expression: "!variables.checkCatalog || variables.subjectRecordSatisfiesCatalog"
@@ -374,13 +394,14 @@ spec:
           variables.isRequester ||
           (!variables.isController && !variables.isIdentitySource && variables.isSubjectForGrant)))
       message: "subjects for this grant and requesters cannot write AccessRequest status"
-    - expression: "!(variables.isSpecUpdate && !variables.isController && !variables.isIdentitySource && variables.isSubjectForGrant) || variables.isRequester"
+    - expression: "variables.isRequester || !(variables.isSpecUpdate && !variables.isController && !variables.isIdentitySource && variables.isSubjectForGrant)"
       message: "a subject may only update its own AccessRequests"
     - expression: >-
         !(variables.isSpecUpdate && variables.isRequester) || (
           (!has(oldObject.spec.released) || !oldObject.spec.released) &&
           has(object.spec.released) && object.spec.released &&
           object.spec.requester == oldObject.spec.requester &&
+          object.spec.requesterUID == oldObject.spec.requesterUID &&
           object.spec.subject == oldObject.spec.subject &&
           object.spec.grant == oldObject.spec.grant &&
           object.spec.reason == oldObject.spec.reason &&
@@ -392,12 +413,12 @@ spec:
           (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
         )
       message: "the requester may only update an AccessRequest to set spec.released from false to true"
-    - expression: "!variables.isStatus || !variables.approvalsChanged || (!variables.isController && variables.isApprovalAppend)"
+    - expression: "!variables.isStatus || !variables.approvalsChanged || (!variables.isRegisteredProvider && variables.isApprovalAppend)"
       message: "approvers may only append a single approval for their own identity and cannot edit or remove prior approvals"
     # The policy has no clock, so it checks the approval time the approver
     # records. The controller also refuses approvals it sees after the deadline.
     - expression: >-
-        !variables.isApprovalAppend || variables.isController || (
+        !variables.isApprovalAppend || variables.isRegisteredProvider || (
           variables.oldPhase in ['', 'Pending'] &&
           variables.newPhase == variables.oldPhase &&
           has(variables.addedApprovals[0].at) &&
@@ -405,16 +426,20 @@ spec:
         )
       message: "an approval can only be appended while Pending without changing status.phase, with at before the pending deadline"
     - expression: >-
-        !variables.isApprovalAppend || variables.isController || variables.isIdentitySource ||
+        !variables.isApprovalAppend || variables.isRegisteredProvider ||
+        variables.addedApprovals[0].recordedBy == request.userInfo.username
+      message: "status.approvals[].recordedBy must match the authenticated user writing the approval"
+    - expression: >-
+        !variables.isApprovalAppend || variables.isRegisteredProvider || variables.isIdentitySource ||
         variables.addedApprovalBy == 'kubernetes:' + request.userInfo.username
       message: "status.approvals[].by must be kubernetes:<username> for the approving user"
     - expression: >-
-        !variables.isApprovalAppend || variables.isController || variables.isIdentitySource ||
+        !variables.isApprovalAppend || variables.isRegisteredProvider || variables.isIdentitySource ||
         variables.approvalRecordsKubernetesApprover
       message: "only approvers in the default AccessCatalog may approve requests for this grant"
     # A display name only comes from an external identity source.
     - expression: >-
-        !variables.isApprovalAppend || variables.isController || variables.isIdentitySource ||
+        !variables.isApprovalAppend || variables.isRegisteredProvider || variables.isIdentitySource ||
         variables.addedApprovals[0].?displayName.orValue('') == ''
       message: "only an identity source may set status.approvals[].displayName"
     - expression: >-
@@ -432,8 +457,17 @@ spec:
         (variables.isDecision && variables.oldPhase in ['Approved', 'Granted'] && variables.newPhase == 'Revoked')
       message: "an identity source may only append an approval or deny Pending requests, and revoke Approved or Granted requests"
     - expression: >-
+        !variables.isStatus ||
+        variables.newProvider == variables.oldProvider || (
+          variables.isController &&
+          variables.oldProvider == '' &&
+          variables.matchingGrants.size() == 1 &&
+          variables.newProvider == variables.matchingGrants[0].provider
+        )
+      message: "status.provider is immutable once set and may only be set to the catalog grant's provider by that provider's controller"
+    - expression: >-
         !variables.isStatus || variables.isController || !variables.controllerFieldsChanged
-      message: "only a registered AccessProvider controller can set status.provider, status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
+      message: "only a registered AccessProvider controller for this request can set status.provider, status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
     - expression: >-
         !variables.isStatus || variables.isController ||
         variables.oldPhase == variables.newPhase ||

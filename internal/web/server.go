@@ -47,6 +47,7 @@ type Options struct {
 	Config         *Config
 	Logger         *slog.Logger
 	Store          Store
+	WriterUsername string
 	Authenticators map[string]Authenticator
 	Notifier       *notify.Dispatcher
 	Registry       prometheus.Registerer
@@ -59,21 +60,22 @@ type Options struct {
 
 // Server is the jita web interface.
 type Server struct {
-	cfg      *Config
-	log      *slog.Logger
-	store    Store
-	auths    map[string]Authenticator
-	notifier *notify.Dispatcher
-	metrics  *metrics
-	hub      *hub
-	sessions *sealer
-	logins   *sealer
-	pages    map[string]*template.Template
-	static   http.Handler
-	version  string
-	ready    func() bool
-	now      func() time.Time
-	origin   string
+	cfg            *Config
+	log            *slog.Logger
+	store          Store
+	writerUsername string
+	auths          map[string]Authenticator
+	notifier       *notify.Dispatcher
+	metrics        *metrics
+	hub            *hub
+	sessions       *sealer
+	logins         *sealer
+	pages          map[string]*template.Template
+	static         http.Handler
+	version        string
+	ready          func() bool
+	now            func() time.Time
+	origin         string
 
 	revoked *revocations
 
@@ -110,6 +112,7 @@ func New(opts Options) (*Server, error) {
 		cfg:             opts.Config,
 		log:             opts.Logger,
 		store:           opts.Store,
+		writerUsername:  opts.WriterUsername,
 		auths:           auths,
 		notifier:        opts.Notifier,
 		hub:             newHub(),
@@ -350,7 +353,7 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 			s.renderError(w, r, http.StatusServiceUnavailable, "Catalog unavailable", "jita can't read the AccessCatalog right now, so it can't check who may approve. Try again shortly.")
 			return
 		}
-		if _, failure, ok := catalog.MatchSourceApprover(ac, sess.Source, sess.claimData(ac), "", s.now()); !ok {
+		if _, failure, ok := catalog.MatchSourceApprover(ac, sess.Source, sess.claimData(ac), "", s.now().UTC().Truncate(time.Second)); !ok {
 			if r.URL.Path == "/events" {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return

@@ -372,11 +372,15 @@ spec:
                         - Required
                         - None
                         type: string
+                      maxItems: 2
+                      minItems: 1
                       type: array
                       x-kubernetes-list-type: set
                     username:
                       description: Username is the provider ServiceAccount's Kubernetes
                         username.
+                      maxLength: 340
+                      minLength: 1
                       type: string
                   required:
                   - targetModes
@@ -385,6 +389,7 @@ spec:
                 description: |-
                   Providers maps each registered AccessProvider name to its ServiceAccount
                   username and supported target modes.
+                maxProperties: 64
                 type: object
               sources:
                 additionalProperties:
@@ -392,6 +397,7 @@ spec:
                 description: |-
                   Sources maps each registered IdentitySource name (never kubernetes) to
                   its ServiceAccount username.
+                maxProperties: 64
                 type: object
             type: object
         required:

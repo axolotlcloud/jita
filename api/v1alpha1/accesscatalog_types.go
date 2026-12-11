@@ -193,10 +193,14 @@ type Approver struct {
 // read by the AccessRequest admission policy.
 type AccessProviderBinding struct {
 	// Username is the provider ServiceAccount's Kubernetes username.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=340
 	Username string `json:"username"`
 
 	// TargetModes lists the target modes this provider supports.
 	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=2
 	TargetModes []TargetMode `json:"targetModes"`
 }
 
@@ -206,11 +210,13 @@ type AccessCatalogStatus struct {
 	// Providers maps each registered AccessProvider name to its ServiceAccount
 	// username and supported target modes.
 	// +optional
+	// +kubebuilder:validation:MaxProperties=64
 	Providers map[string]AccessProviderBinding `json:"providers,omitempty"`
 
 	// Sources maps each registered IdentitySource name (never kubernetes) to
 	// its ServiceAccount username.
 	// +optional
+	// +kubebuilder:validation:MaxProperties=64
 	Sources map[string]string `json:"sources,omitempty"`
 }
 

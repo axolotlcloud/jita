@@ -102,8 +102,18 @@ func IsSubject(ac *v1alpha1.AccessCatalog, grant string, requester v1alpha1.Serv
 	return satisfiesConditions(s.When, details.Claims, time.Time{})
 }
 
-// IsSubjectApproval reports whether an approval came from a Kubernetes
-// identity that matches any subject entry covering grant in ac.
+// IsSubjectApproval reports whether the evidence recorded on ap proves that
+// the approving Kubernetes identity matches any subject entry covering grant
+// in ac.
+//
+// Because an approval records only the approver's identity (ap.By) and the
+// minimal claims that satisfied its approver entry, this retrospective check
+// decides only what that recorded evidence can prove: exact username matches
+// (username is single-valued), deterministic ServiceAccount groups, single-
+// valued uid when matched, and recorded matched/absent values on other claims.
+// Any unrecorded claim or unchecked value is treated as unknown and never
+// satisfies a negative (notValues) condition. The admission policy performs
+// the authoritative check against the full live request.userInfo.
 func IsSubjectApproval(ac *v1alpha1.AccessCatalog, grant string, ap v1alpha1.Approval) bool {
 	if ac == nil {
 		return false
@@ -116,6 +126,7 @@ func IsSubjectApproval(ac *v1alpha1.AccessCatalog, grant string, ap v1alpha1.App
 		"username": {Values: []string{id}, Complete: true},
 	}
 	var groups []string
+	var groupsChecked []string
 	if ref, isSA := ParseServiceAccountUsername(id); isSA {
 		groups = []string{
 			"system:serviceaccounts",
@@ -131,14 +142,25 @@ func IsSubjectApproval(ac *v1alpha1.AccessCatalog, grant string, ap v1alpha1.App
 			if rec.Matched != "" && !slices.Contains(groups, rec.Matched) {
 				groups = append(groups, rec.Matched)
 			}
+			for _, a := range rec.Absent {
+				if !slices.Contains(groupsChecked, a) {
+					groupsChecked = append(groupsChecked, a)
+				}
+			}
 			continue
 		}
+		var vals []string
 		if rec.Matched != "" {
-			claims[k] = ClaimData{Values: []string{rec.Matched}, Complete: true}
+			vals = []string{rec.Matched}
+		}
+		claims[k] = ClaimData{
+			Values:   vals,
+			Complete: k == "uid" && rec.Matched != "",
+			Checked:  rec.Absent,
 		}
 	}
-	if len(groups) > 0 {
-		claims["groups"] = ClaimData{Values: groups, Complete: true}
+	if len(groups) > 0 || len(groupsChecked) > 0 {
+		claims["groups"] = ClaimData{Values: groups, Checked: groupsChecked}
 	}
 	for _, s := range ac.Spec.Subjects {
 		if subjectSource(s) != KubernetesSource || len(UnknownSubjectGrants(ac, s)) > 0 || !grantsListMatches(s.Grants, grant, false) {
@@ -147,7 +169,7 @@ func IsSubjectApproval(ac *v1alpha1.AccessCatalog, grant string, ap v1alpha1.App
 		if hasMaxAgeCondition(s.When) {
 			continue
 		}
-		if _, _, ok := matchConditions(s.Name, s.When, claims, true, time.Time{}); ok {
+		if _, _, ok := matchConditions(s.Name, s.When, claims, false, time.Time{}); ok {
 			return true
 		}
 	}

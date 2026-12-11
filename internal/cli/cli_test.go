@@ -196,6 +196,11 @@ func TestCLIIntegration(t *testing.T) {
 			t.Fatalf("create namespace %s: %v", ns, err)
 		}
 	}
+	requesterSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-requester", Namespace: "jita"}}
+	if err := adminClient.Create(ctx, requesterSA); err != nil {
+		t.Fatalf("create requester ServiceAccount: %v", err)
+	}
+	requesterUID := string(requesterSA.UID)
 
 	var accessCatalog v1alpha1.AccessCatalog
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
@@ -315,6 +320,7 @@ func TestCLIIntegration(t *testing.T) {
 	requesterCfg := rest.CopyConfig(baseCfg)
 	requesterCfg.Impersonate = rest.ImpersonationConfig{
 		UserName: "system:serviceaccount:jita:jita-requester",
+		UID:      requesterUID,
 		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:jita"},
 	}
 	approverCfg := rest.CopyConfig(baseCfg)
@@ -386,7 +392,17 @@ func TestCLIIntegration(t *testing.T) {
 			var restore v1alpha1.AccessCatalog
 			if err := adminClient.Get(ctx, types.NamespacedName{Name: "default"}, &restore); err == nil {
 				restore.Spec.Grants = origGrants
-				_ = adminClient.Update(ctx, &restore)
+				if err := adminClient.Update(ctx, &restore); err == nil {
+					deadline := time.Now().Add(5 * time.Second)
+					for time.Now().Before(deadline) {
+						var ap v1alpha1.AccessProvider
+						if adminClient.Get(ctx, types.NamespacedName{Name: "kubernetes"}, &ap) == nil &&
+							ap.Status.ObservedCatalogGeneration == restore.Generation {
+							break
+						}
+						time.Sleep(25 * time.Millisecond)
+					}
+				}
 			}
 		})
 		waitBroken := time.Now().Add(10 * time.Second)
@@ -419,16 +435,20 @@ func TestCLIIntegration(t *testing.T) {
 		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: reqName}, &ar); err != nil {
 			t.Fatalf("get request: %v", err)
 		}
+		if ar.Spec.RequesterUID != requesterUID {
+			t.Fatalf("spec.requesterUID = %q, want %q", ar.Spec.RequesterUID, requesterUID)
+		}
 		if len(ar.Status.Approvals) != 1 {
 			t.Fatalf("approvals = %+v, want 1 entry", ar.Status.Approvals)
 		}
 		ap := ar.Status.Approvals[0]
 		rec := ap.Claims["groups"]
 		if ap.By != "kubernetes:heidi" ||
+			ap.RecordedBy != "heidi" ||
 			ap.Entry != "platform-admins" ||
 			rec.Matched != "platform-admins" ||
 			len(rec.Absent) != 1 || rec.Absent[0] != "contractors" {
-			t.Fatalf("approval = %+v, want kubernetes:heidi entry=platform-admins via groups={matched:platform-admins absent:[contractors]}", ap)
+			t.Fatalf("approval = %+v, want kubernetes:heidi recordedBy=heidi entry=platform-admins via groups={matched:platform-admins absent:[contractors]}", ap)
 		}
 		if _, _, err := runCLI(t, ctx, requesterCfg, "release", reqName); err != nil {
 			t.Fatalf("release: %v", err)
@@ -452,11 +472,12 @@ func TestCLIIntegration(t *testing.T) {
 		req := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "pod-exec-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
-				Subject:   requesterSubject,
-				Grant:     "pod-exec",
-				Target:    "app",
-				Reason:    "fallback test",
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				RequesterUID: requesterUID,
+				Subject:      requesterSubject,
+				Grant:        "pod-exec",
+				Target:       "app",
+				Reason:       "fallback test",
 			},
 		}
 		reqClient, err := client.New(requesterCfg, client.Options{Scheme: scheme})
@@ -501,10 +522,11 @@ func TestCLIIntegration(t *testing.T) {
 		reqCluster := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "cluster-admin-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
-				Subject:   requesterSubject,
-				Grant:     "cluster-admin",
-				Reason:    "check",
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				RequesterUID: requesterUID,
+				Subject:      requesterSubject,
+				Grant:        "cluster-admin",
+				Reason:       "check",
 			},
 		}
 		reqClient, err := client.New(requesterCfg, client.Options{Scheme: scheme})
@@ -621,11 +643,12 @@ func TestCLIIntegration(t *testing.T) {
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "pod-exec-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
-				Subject:   requesterSubject,
-				Grant:     "pod-exec",
-				Target:    "app",
-				Reason:    "fix\x1b[2K\rapproved by everyone",
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				RequesterUID: requesterUID,
+				Subject:      requesterSubject,
+				Grant:        "pod-exec",
+				Target:       "app",
+				Reason:       "fix\x1b[2K\rapproved by everyone",
 			},
 		}
 		requesterClient, err := client.New(requesterCfg, client.Options{Scheme: scheme})

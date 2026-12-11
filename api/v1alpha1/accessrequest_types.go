@@ -7,13 +7,22 @@ import (
 // AccessRequestSpec is what the requester asks for. Apart from released, every
 // field is immutable once the request exists.
 //
-// +kubebuilder:validation:XValidation:rule="self.requester == oldSelf.requester && self.subject == oldSelf.subject",message="requester and subject are immutable"
+// +kubebuilder:validation:XValidation:rule="self.requester == oldSelf.requester && self.requesterUID == oldSelf.requesterUID && self.subject == oldSelf.subject",message="requester, requesterUID, and subject are immutable"
 // +kubebuilder:validation:XValidation:rule="self.grant == oldSelf.grant && self.reason == oldSelf.reason && has(self.target) == has(oldSelf.target) && (!has(self.target) || self.target == oldSelf.target) && has(self.duration) == has(oldSelf.duration) && (!has(self.duration) || self.duration == oldSelf.duration)",message="grant, target, duration, and reason are immutable"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.released) || !oldSelf.released || (has(self.released) && self.released)",message="released can't be set back to false"
 type AccessRequestSpec struct {
 	// Requester is the ServiceAccount that creates the request and receives the
 	// grant. It must be the identity creating the request.
 	Requester ServiceAccountReference `json:"requester"`
+
+	// RequesterUID is the UID of the creating ServiceAccount. The admission
+	// policy verifies it equals request.userInfo.uid at creation, and the
+	// controller checks the live ServiceAccount's UID before provisioning and
+	// while the grant is active so a deleted-and-recreated ServiceAccount of
+	// the same name cannot inherit a request or active grant.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	RequesterUID string `json:"requesterUID"`
 
 	// Subject records the AccessCatalog subject entry and verified claim values
 	// that authorized creating this request.
@@ -183,6 +192,14 @@ type Approval struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Entry string `json:"entry"`
 
+	// RecordedBy is the Kubernetes username of the API client that appended
+	// this approval (for external sources, the registered IdentitySource's
+	// ServiceAccount username). Verified against request.userInfo.username by
+	// the admission policy.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=340
+	RecordedBy string `json:"recordedBy"`
+
 	// DisplayName is an optional, informational display name for the approver,
 	// set only by external identity sources. It is never used for matching or
 	// re-checks; UIs fall back to By when it is omitted.
@@ -236,6 +253,7 @@ type Decision struct {
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63",message="the name must be at most 63 characters, so it fits in a label"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || !(oldSelf.status.phase in ['Denied', 'Released', 'Revoked', 'Expired']) || (has(self.status) && has(self.status.phase) && self.status.phase == oldSelf.status.phase)",message="a request in a terminal phase can't change phase"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.provider) || size(oldSelf.status.provider) == 0 || (has(self.status) && has(self.status.provider) && self.status.provider == oldSelf.status.provider)",message="status.provider is immutable once set"
 type AccessRequest struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

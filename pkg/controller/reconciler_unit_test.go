@@ -24,6 +24,18 @@ import (
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
 
+const testRequesterUID = "00000000-0000-0000-0000-000000000001"
+
+func testRequesterSA() *corev1.ServiceAccount {
+	return &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testRequester.Name,
+			Namespace: testRequester.Namespace,
+			UID:       types.UID(testRequesterUID),
+		},
+	}
+}
+
 func TestReconcileRefusesApprovalAfterPendingDeadline(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	ac := &v1alpha1.AccessCatalog{
@@ -71,10 +83,11 @@ func TestReconcileRefusesApprovalAfterPendingDeadline(t *testing.T) {
 			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
 		},
 		Spec: v1alpha1.AccessRequestSpec{
-			Requester: testRequester,
-			Subject:   testRequesterSubject(),
-			Grant:     "mock-deploy",
-			Reason:    "test",
+			Requester:    testRequester,
+			RequesterUID: testRequesterUID,
+			Subject:      testRequesterSubject(),
+			Grant:        "mock-deploy",
+			Reason:       "test",
 		},
 		Status: v1alpha1.AccessRequestStatus{
 			Phase:     v1alpha1.PhasePending,
@@ -83,7 +96,7 @@ func TestReconcileRefusesApprovalAfterPendingDeadline(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().
 		WithScheme(testScheme(t)).
-		WithObjects(ac, ap, ar).
+		WithObjects(ac, ap, testRequesterSA(), ar).
 		WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
 		Build()
 	mock := newMockProvider("mock-cloud")
@@ -168,7 +181,7 @@ func TestReconcileRetriesTransientNamespaceGetError(t *testing.T) {
 			phase: v1alpha1.PhasePending,
 			ar: &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{Name: "req-pending", Namespace: "jita", UID: "uid-pending", CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute))},
-				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Subject: testRequesterSubject(), Grant: "unprotected-admin", Target: "app", Reason: "test"},
+				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, RequesterUID: testRequesterUID, Subject: testRequesterSubject(), Grant: "unprotected-admin", Target: "app", Reason: "test"},
 				Status:     v1alpha1.AccessRequestStatus{Phase: v1alpha1.PhasePending},
 			},
 		},
@@ -177,7 +190,7 @@ func TestReconcileRetriesTransientNamespaceGetError(t *testing.T) {
 			phase: v1alpha1.PhaseApproved,
 			ar: &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{Name: "req-approved", Namespace: "jita", UID: "uid-approved", CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute))},
-				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Subject: testRequesterSubject(), Grant: "unprotected-admin", Target: "app", Reason: "test"},
+				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, RequesterUID: testRequesterUID, Subject: testRequesterSubject(), Grant: "unprotected-admin", Target: "app", Reason: "test"},
 				Status:     v1alpha1.AccessRequestStatus{Phase: v1alpha1.PhaseApproved, Approvals: []v1alpha1.Approval{aliceApproval(approvedAt)}},
 			},
 		},
@@ -186,7 +199,7 @@ func TestReconcileRetriesTransientNamespaceGetError(t *testing.T) {
 			phase: v1alpha1.PhaseGranted,
 			ar: &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{Name: "req-granted", Namespace: "jita", UID: "uid-granted", CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute))},
-				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Subject: testRequesterSubject(), Grant: "unprotected-admin", Target: "app", Reason: "test"},
+				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, RequesterUID: testRequesterUID, Subject: testRequesterSubject(), Grant: "unprotected-admin", Target: "app", Reason: "test"},
 				Status: v1alpha1.AccessRequestStatus{
 					Phase:     v1alpha1.PhaseGranted,
 					Approvals: []v1alpha1.Approval{aliceApproval(approvedAt)},
@@ -213,7 +226,7 @@ func TestReconcileRetriesTransientNamespaceGetError(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			objs := []client.Object{ac, ap, tc.ar}
+			objs := []client.Object{ac, ap, testRequesterSA(), tc.ar}
 			if tc.rb != nil {
 				objs = append(objs, tc.rb)
 			}
@@ -436,16 +449,17 @@ func TestReconcileDeniesUnacceptedGrantEarly(t *testing.T) {
 	ar := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{Name: "req-broken", Namespace: "jita", UID: "u1", CreationTimestamp: metav1.NewTime(now)},
 		Spec: v1alpha1.AccessRequestSpec{
-			Requester: testRequester,
-			Subject:   testRequesterSubject(),
-			Grant:     "broken",
-			Target:    "app",
-			Reason:    "test",
+			Requester:    testRequester,
+			RequesterUID: testRequesterUID,
+			Subject:      testRequesterSubject(),
+			Grant:        "broken",
+			Target:       "app",
+			Reason:       "test",
 		},
 	}
 	c := fake.NewClientBuilder().
 		WithScheme(testScheme(t)).
-		WithObjects(ac, ap, ar).
+		WithObjects(ac, ap, testRequesterSA(), ar).
 		WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
 		Build()
 	r := &AccessRequestReconciler{
@@ -482,4 +496,562 @@ func containsAll(s string, subs ...string) bool {
 		}
 	}
 	return true
+}
+
+func TestApprovedPresetProviderCannotSkipPendingDeadline(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, Generation: 1},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("jita-requester", testRequester)},
+			Approvers: testApprovers(),
+			Grants: []v1alpha1.CatalogGrant{{
+				Name:            "mock-deploy",
+				Provider:        "mock-cloud",
+				Target:          v1alpha1.TargetNone,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+			}},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "mock-cloud"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogGeneration: 1,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name: "mock-deploy",
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 1,
+					Reason:             "Accepted",
+				}},
+			}},
+		},
+	}
+	// Pre-set status.provider (and future grantedAt/expiresAt, as if a provider
+	// wrote retry markers) after the pending deadline.
+	grantedAt := metav1.NewTime(now)
+	expiresAt := metav1.NewTime(now.Add(15 * time.Minute))
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "preset-late",
+			Namespace:         "jita",
+			UID:               "preset-late-uid",
+			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    testRequester,
+			RequesterUID: testRequesterUID,
+			Subject:      testRequesterSubject(),
+			Grant:        "mock-deploy",
+			Reason:       "test",
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseApproved,
+			Provider:  "mock-cloud",
+			GrantedAt: &grantedAt,
+			ExpiresAt: &expiresAt,
+			Approvals: []v1alpha1.Approval{aliceApproval(now.Add(-90 * time.Minute))},
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithObjects(ac, ap, testRequesterSA(), ar).
+		WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+		Build()
+	mock := newMockProvider("mock-cloud")
+	r := &AccessRequestReconciler{
+		Client:         c,
+		Providers:      []provider.Provider{mock},
+		Namespace:      "jita",
+		PendingTimeout: time.Hour,
+		Clock:          func() time.Time { return now },
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	var got v1alpha1.AccessRequest
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &got); err != nil {
+		t.Fatalf("get request: %v", err)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, v1alpha1.ConditionGranted)
+	if got.Status.Phase != v1alpha1.PhaseExpired || cond == nil || cond.Reason != "ApprovalTimedOut" {
+		t.Fatalf("got phase %q condition %+v, want Expired/ApprovalTimedOut", got.Status.Phase, cond)
+	}
+	if _, granted, _ := mock.snapshot(); len(granted) != 0 {
+		t.Fatalf("provider granted %v despite expired pending deadline", granted)
+	}
+}
+
+func TestApprovedProviderMismatchRevokesRecordedProviderWithoutGranting(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, Generation: 2},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("jita-requester", testRequester)},
+			Approvers: testApprovers(),
+			Grants: []v1alpha1.CatalogGrant{{
+				Name:            "deploy",
+				Provider:        "provider-b",
+				Target:          v1alpha1.TargetNone,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+			}},
+		},
+	}
+	apA := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "provider-a"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "ctrl-a"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{ObservedCatalogGeneration: 2},
+	}
+	apB := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "provider-b"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "ctrl-b"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogGeneration: 2,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name: "deploy",
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 2,
+					Reason:             "Accepted",
+				}},
+			}},
+		},
+	}
+	// Request recorded provider-a (with grantedAt/expiresAt from prepareGrant)
+	// before the catalog grant was repointed to provider-b.
+	grantedAt := metav1.NewTime(now.Add(-30 * time.Second))
+	expiresAt := metav1.NewTime(now.Add(14 * time.Minute))
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "switched-prov",
+			Namespace:         "jita",
+			UID:               "switched-uid",
+			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    testRequester,
+			RequesterUID: testRequesterUID,
+			Subject:      testRequesterSubject(),
+			Grant:        "deploy",
+			Reason:       "test",
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseApproved,
+			Provider:  "provider-a",
+			GrantRef:  "partial-ref",
+			GrantedAt: &grantedAt,
+			ExpiresAt: &expiresAt,
+			Approvals: []v1alpha1.Approval{aliceApproval(now.Add(-time.Minute))},
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithObjects(ac, apA, apB, testRequesterSA(), ar).
+		WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+		Build()
+	mockA := newMockProvider("provider-a")
+	mockB := newMockProvider("provider-b")
+	r := &AccessRequestReconciler{
+		Client:         c,
+		Providers:      []provider.Provider{mockA, mockB},
+		Namespace:      "jita",
+		PendingTimeout: time.Hour,
+		Clock:          func() time.Time { return now },
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	var got v1alpha1.AccessRequest
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &got); err != nil {
+		t.Fatalf("get request: %v", err)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, v1alpha1.ConditionGranted)
+	if got.Status.Phase != v1alpha1.PhaseDenied || cond == nil || cond.Reason != ReasonCatalogChanged {
+		t.Fatalf("got phase %q condition %+v, want Denied/%s", got.Status.Phase, cond, ReasonCatalogChanged)
+	}
+	_, grantedA, revokedA := mockA.snapshot()
+	_, grantedB, revokedB := mockB.snapshot()
+	if len(grantedA) != 0 || len(grantedB) != 0 {
+		t.Fatalf("expected zero Grants on mismatch, got A=%v B=%v", grantedA, grantedB)
+	}
+	if len(revokedA) != 1 || revokedA[0] != "partial-ref" || len(revokedB) != 0 {
+		t.Fatalf("expected Revoke on recorded provider-a only, got A=%v B=%v", revokedA, revokedB)
+	}
+}
+
+func TestIdentitySourceRemovalAndRebindingRevokesApprovals(t *testing.T) {
+	const webSA = "system:serviceaccount:jita-system:jita-web"
+	now := time.Now().Truncate(time.Second)
+	ssoApproval := v1alpha1.Approval{
+		By:         "sso:sub-erin",
+		RecordedBy: webSA,
+		At:         metav1.NewTime(now.Add(-time.Minute)),
+		Entry:      "sso-erin",
+		Claims:     map[string]v1alpha1.ClaimRecord{"sub": matchedClaim("sub-erin")},
+	}
+	newCatalog := func(sources map[string]string) *v1alpha1.AccessCatalog {
+		return &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, Generation: 1},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects:  []v1alpha1.Subject{saSubjectEntry("jita-requester", testRequester)},
+				Approvers: testApprovers(),
+				Grants: []v1alpha1.CatalogGrant{{
+					Name:            "mock-deploy",
+					Provider:        "mock-cloud",
+					Target:          v1alpha1.TargetNone,
+					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+					MaxDuration:     metav1.Duration{Duration: time.Hour},
+				}},
+			},
+			Status: v1alpha1.AccessCatalogStatus{Sources: sources},
+		}
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "mock-cloud"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogGeneration: 1,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name: "mock-deploy",
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 1,
+					Reason:             "Accepted",
+				}},
+			}},
+		},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		sources   map[string]string
+		phase     v1alpha1.Phase
+		wantPhase v1alpha1.Phase
+	}{
+		{
+			name:      "removed source denies Approved request without granting",
+			sources:   nil,
+			phase:     v1alpha1.PhaseApproved,
+			wantPhase: v1alpha1.PhaseDenied,
+		},
+		{
+			name:      "rebound source denies Approved request without granting",
+			sources:   map[string]string{"sso": "system:serviceaccount:jita-system:jita-web-v2"},
+			phase:     v1alpha1.PhaseApproved,
+			wantPhase: v1alpha1.PhaseDenied,
+		},
+		{
+			name:      "removed source revokes Granted request",
+			sources:   nil,
+			phase:     v1alpha1.PhaseGranted,
+			wantPhase: v1alpha1.PhaseRevoked,
+		},
+		{
+			name:      "rebound source revokes Granted request",
+			sources:   map[string]string{"sso": "system:serviceaccount:jita-system:jita-web-v2"},
+			phase:     v1alpha1.PhaseGranted,
+			wantPhase: v1alpha1.PhaseRevoked,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			grantedAt := metav1.NewTime(now.Add(-time.Minute))
+			expiresAt := metav1.NewTime(now.Add(14 * time.Minute))
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "req-src",
+					Namespace:         "jita",
+					UID:               "req-src-uid",
+					CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+				},
+				Spec: v1alpha1.AccessRequestSpec{
+					Requester:    testRequester,
+					RequesterUID: testRequesterUID,
+					Subject:      testRequesterSubject(),
+					Grant:        "mock-deploy",
+					Reason:       "test",
+				},
+				Status: v1alpha1.AccessRequestStatus{
+					Phase:     tc.phase,
+					Approvals: []v1alpha1.Approval{ssoApproval},
+				},
+			}
+			if tc.phase == v1alpha1.PhaseGranted {
+				ar.Status.Provider = "mock-cloud"
+				ar.Status.GrantRef = "ref-1"
+				ar.Status.GrantedAt = &grantedAt
+				ar.Status.ExpiresAt = &expiresAt
+			}
+			c := fake.NewClientBuilder().
+				WithScheme(testScheme(t)).
+				WithObjects(newCatalog(tc.sources), ap, testRequesterSA(), ar).
+				WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+				Build()
+			mock := newMockProvider("mock-cloud")
+			r := &AccessRequestReconciler{
+				Client:         c,
+				Providers:      []provider.Provider{mock},
+				Namespace:      "jita",
+				PendingTimeout: time.Hour,
+				Clock:          func() time.Time { return now },
+			}
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			var got v1alpha1.AccessRequest
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &got); err != nil {
+				t.Fatalf("get request: %v", err)
+			}
+			if got.Status.Phase != tc.wantPhase {
+				t.Fatalf("phase = %q, want %q", got.Status.Phase, tc.wantPhase)
+			}
+			_, granted, revoked := mock.snapshot()
+			if len(granted) != 0 {
+				t.Fatalf("unexpected Grant calls: %v", granted)
+			}
+			if tc.phase == v1alpha1.PhaseGranted && (len(revoked) != 1 || revoked[0] != "ref-1") {
+				t.Fatalf("expected Revoke(ref-1), got %v", revoked)
+			}
+		})
+	}
+}
+
+func TestRequesterServiceAccountUIDCheck(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, Generation: 1},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("jita-requester", testRequester)},
+			Approvers: testApprovers(),
+			Grants: []v1alpha1.CatalogGrant{{
+				Name:            "mock-deploy",
+				Provider:        "mock-cloud",
+				Target:          v1alpha1.TargetNone,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+			}},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "mock-cloud"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogGeneration: 1,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name: "mock-deploy",
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 1,
+					Reason:             "Accepted",
+				}},
+			}},
+		},
+	}
+	replacedSA := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testRequester.Name,
+			Namespace: testRequester.Namespace,
+			UID:       "00000000-0000-0000-0000-000000000099",
+		},
+	}
+	for _, tc := range []struct {
+		name      string
+		sa        *corev1.ServiceAccount
+		phase     v1alpha1.Phase
+		wantPhase v1alpha1.Phase
+	}{
+		{name: "replaced SA denies Approved without granting", sa: replacedSA, phase: v1alpha1.PhaseApproved, wantPhase: v1alpha1.PhaseDenied},
+		{name: "deleted SA denies Pending", sa: nil, phase: v1alpha1.PhasePending, wantPhase: v1alpha1.PhaseDenied},
+		{name: "replaced SA revokes Granted", sa: replacedSA, phase: v1alpha1.PhaseGranted, wantPhase: v1alpha1.PhaseRevoked},
+		{name: "deleted SA revokes Granted", sa: nil, phase: v1alpha1.PhaseGranted, wantPhase: v1alpha1.PhaseRevoked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			grantedAt := metav1.NewTime(now.Add(-time.Minute))
+			expiresAt := metav1.NewTime(now.Add(14 * time.Minute))
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "req-uid",
+					Namespace:         "jita",
+					UID:               "req-uid-1",
+					CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+				},
+				Spec: v1alpha1.AccessRequestSpec{
+					Requester:    testRequester,
+					RequesterUID: testRequesterUID,
+					Subject:      testRequesterSubject(),
+					Grant:        "mock-deploy",
+					Reason:       "test",
+				},
+				Status: v1alpha1.AccessRequestStatus{
+					Phase:     tc.phase,
+					Approvals: []v1alpha1.Approval{aliceApproval(now.Add(-time.Minute))},
+				},
+			}
+			if tc.phase == v1alpha1.PhasePending {
+				ar.Status.Approvals = nil
+			}
+			if tc.phase == v1alpha1.PhaseGranted {
+				ar.Status.Provider = "mock-cloud"
+				ar.Status.GrantRef = "ref-uid"
+				ar.Status.GrantedAt = &grantedAt
+				ar.Status.ExpiresAt = &expiresAt
+			}
+			objs := []client.Object{ac, ap, ar}
+			if tc.sa != nil {
+				objs = append(objs, tc.sa)
+			}
+			c := fake.NewClientBuilder().
+				WithScheme(testScheme(t)).
+				WithObjects(objs...).
+				WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+				Build()
+			mock := newMockProvider("mock-cloud")
+			r := &AccessRequestReconciler{
+				Client:         c,
+				Providers:      []provider.Provider{mock},
+				Namespace:      "jita",
+				PendingTimeout: time.Hour,
+				Clock:          func() time.Time { return now },
+			}
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			var got v1alpha1.AccessRequest
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &got); err != nil {
+				t.Fatalf("get request: %v", err)
+			}
+			cond := meta.FindStatusCondition(got.Status.Conditions, v1alpha1.ConditionGranted)
+			if got.Status.Phase != tc.wantPhase || cond == nil || cond.Reason != ReasonRequesterChanged {
+				t.Fatalf("got phase %q condition %+v, want %q/%s", got.Status.Phase, cond, tc.wantPhase, ReasonRequesterChanged)
+			}
+			_, granted, revoked := mock.snapshot()
+			if len(granted) != 0 {
+				t.Fatalf("replaced/deleted SA received Grant: %v", granted)
+			}
+			if tc.phase == v1alpha1.PhaseGranted && (len(revoked) != 1 || revoked[0] != "ref-uid") {
+				t.Fatalf("expected Revoke(ref-uid), got %v", revoked)
+			}
+		})
+	}
+}
+
+func TestStaleAccessProviderObservedGenerationRequeuesWithoutGranting(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, Generation: 5},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("jita-requester", testRequester)},
+			Approvers: testApprovers(),
+			Grants: []v1alpha1.CatalogGrant{{
+				Name:            "mock-deploy",
+				Provider:        "mock-cloud",
+				Target:          v1alpha1.TargetNone,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+			}},
+		},
+	}
+	// AccessProvider validated generation 4, while AccessCatalog is at generation 5.
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "mock-cloud"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogGeneration: 4,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name: "mock-deploy",
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 4,
+					Reason:             "Accepted",
+				}},
+			}},
+		},
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "req-stale",
+			Namespace:         "jita",
+			UID:               "req-stale-uid",
+			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    testRequester,
+			RequesterUID: testRequesterUID,
+			Subject:      testRequesterSubject(),
+			Grant:        "mock-deploy",
+			Reason:       "test",
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseApproved,
+			Approvals: []v1alpha1.Approval{aliceApproval(now.Add(-time.Minute))},
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithObjects(ac, ap, testRequesterSA(), ar).
+		WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+		Build()
+	mock := newMockProvider("mock-cloud")
+	r := &AccessRequestReconciler{
+		Client:         c,
+		Providers:      []provider.Provider{mock},
+		Namespace:      "jita",
+		PendingTimeout: time.Hour,
+		Clock:          func() time.Time { return now },
+	}
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)})
+	if err != nil || res.RequeueAfter <= 0 {
+		t.Fatalf("Reconcile with stale observedGeneration = %+v, %v; want requeue without error", res, err)
+	}
+	var got v1alpha1.AccessRequest
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &got); err != nil {
+		t.Fatalf("get request: %v", err)
+	}
+	if got.Status.Phase != v1alpha1.PhaseApproved {
+		t.Fatalf("phase = %q, want Approved while waiting for fresh validation", got.Status.Phase)
+	}
+	if _, granted, _ := mock.snapshot(); len(granted) != 0 {
+		t.Fatalf("provider granted %v before observedGeneration caught up", granted)
+	}
+
+	// Once AccessProvider catches up to generation 5, reconciling grants the request.
+	ap.Status.ObservedCatalogGeneration = 5
+	ap.Status.Grants[0].Conditions[0].ObservedGeneration = 5
+	if err := c.Status().Update(context.Background(), ap); err != nil {
+		t.Fatalf("update AccessProvider status: %v", err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+		t.Fatalf("reconcile after catchup: %v", err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &got); err != nil {
+		t.Fatalf("get request: %v", err)
+	}
+	if got.Status.Phase != v1alpha1.PhaseGranted {
+		t.Fatalf("phase after catchup = %q, want Granted", got.Status.Phase)
+	}
 }

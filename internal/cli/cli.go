@@ -291,7 +291,7 @@ func (a *App) createRequest(ctx context.Context, c client.Client, cfg *rest.Conf
 	if ac != nil {
 		if g, found := catalog.FindGrant(ac, p.Grant); found {
 			if ap := loadAccessProvider(ctx, c, g.Provider); ap != nil {
-				if ok, _, msg := catalog.GrantAccepted(ap, g); !ok {
+				if ok, _, msg := catalog.GrantAccepted(ap, g, ac.Generation); !ok {
 					return nil, fmt.Errorf("grant %q is unavailable: %s", safe(p.Grant), safe(msg))
 				}
 			}
@@ -304,12 +304,13 @@ func (a *App) createRequest(ctx context.Context, c client.Client, cfg *rest.Conf
 			Namespace:    a.namespace(),
 		},
 		Spec: v1alpha1.AccessRequestSpec{
-			Requester: requester,
-			Subject:   subject,
-			Grant:     p.Grant,
-			Target:    p.Target,
-			Duration:  &dur,
-			Reason:    p.Reason,
+			Requester:    requester,
+			RequesterUID: ui.UID,
+			Subject:      subject,
+			Grant:        p.Grant,
+			Target:       p.Target,
+			Duration:     &dur,
+			Reason:       p.Reason,
 		},
 	}
 	if err := c.Create(ctx, ar); err != nil {
@@ -670,7 +671,7 @@ func (a *App) newGrantsCmd() *cobra.Command {
 					targetDesc = catalog.TargetDisplayName(ap)
 				}
 				status := "available"
-				if ok, _, msg := catalog.GrantAccepted(ap, g); !ok {
+				if ok, _, msg := catalog.GrantAccepted(ap, g, ac.Generation); !ok {
 					status = "unavailable (" + msg + ")"
 				}
 				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -725,7 +726,7 @@ func (a *App) newApproveCmd() *cobra.Command {
 			if ac != nil {
 				if g, found := catalog.FindGrant(ac, ar.Spec.Grant); found {
 					if ap := loadAccessProvider(cmd.Context(), c, g.Provider); ap != nil {
-						if ok, _, msg := catalog.GrantAccepted(ap, g); !ok {
+						if ok, _, msg := catalog.GrantAccepted(ap, g, ac.Generation); !ok {
 							return fmt.Errorf("grant %q is unavailable: %s", safe(ar.Spec.Grant), safe(msg))
 						}
 					}
@@ -745,12 +746,13 @@ func (a *App) newApproveCmd() *cobra.Command {
 				}
 			}
 
-			now := metav1.NewTime(a.now().UTC())
+			now := metav1.NewTime(a.now().UTC().Truncate(time.Second))
 			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
-				By:     approvedBy,
-				At:     now,
-				Entry:  entry,
-				Claims: claims,
+				By:         approvedBy,
+				RecordedBy: ui.Username,
+				At:         now,
+				Entry:      entry,
+				Claims:     claims,
 			})
 			if err := c.Status().Update(cmd.Context(), &ar); err != nil {
 				if catalogErr != nil {

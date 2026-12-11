@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,8 +19,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -79,6 +83,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load Kubernetes configuration: %w", err)
 	}
+	kubeClient, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		return fmt.Errorf("create Kubernetes authentication client: %w", err)
+	}
+	review, err := kubeClient.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
+	if err != nil {
+		return fmt.Errorf("determine authenticated ServiceAccount via SelfSubjectReview: %w", err)
+	}
+	writerUsername := strings.TrimSpace(review.Status.UserInfo.Username)
+	if writerUsername == "" {
+		return errors.New("SelfSubjectReview returned an empty username")
+	}
 	cl, err := cluster.New(restCfg, func(o *cluster.Options) {
 		o.Scheme = scheme
 		o.Cache = cache.Options{
@@ -117,6 +133,7 @@ func run() error {
 		Config:         cfg,
 		Logger:         log,
 		Store:          web.Store{Cache: cl.GetClient(), API: cl.GetAPIReader(), Writer: cl.GetClient()},
+		WriterUsername: writerUsername,
 		Authenticators: auths,
 		Notifier:       dispatcher,
 		Registry:       reg,

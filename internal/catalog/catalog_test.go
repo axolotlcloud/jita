@@ -364,29 +364,83 @@ func TestSubjectMatchingAndApprovalExclusion(t *testing.T) {
 		t.Fatal("IsSubject did not reject after notValues narrowed")
 	}
 
-	// IsSubjectApproval blocks a ServiceAccount matching a subject entry for that grant,
-	// even if its approval only recorded username (implicit SA groups).
+	// IsSubjectApproval decides only from recorded evidence:
+	// - When the subject entry has a notValues condition on groups, an approval
+	//   that only recorded username cannot prove "blocked" is absent, so it is
+	//   treated as unknown (returns false; the admission policy checks live
+	//   request.userInfo).
 	ac.Spec.Subjects[2].When[0].NotValues = []string{"blocked"}
 	saApproval := v1alpha1.Approval{
-		By:     "kubernetes:system:serviceaccount:agents:bot",
-		Entry:  "bot-approver",
-		Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:bot"}},
+		By:         "kubernetes:system:serviceaccount:agents:bot",
+		RecordedBy: "system:serviceaccount:agents:bot",
+		Entry:      "bot-approver",
+		Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:bot"}},
 	}
+	if IsSubjectApproval(ac, "secrets-reader", saApproval) {
+		t.Fatal("unknown groups absence must not satisfy a notValues condition in retrospective check")
+	}
+	// When the approval explicitly recorded that "blocked" was absent on groups,
+	// the retrospective check has complete evidence for the condition and catches it.
+	saApprovalWithAbsent := v1alpha1.Approval{
+		By:         "kubernetes:system:serviceaccount:agents:bot",
+		RecordedBy: "system:serviceaccount:agents:bot",
+		Entry:      "bot-approver",
+		Claims: map[string]v1alpha1.ClaimRecord{
+			"username": {Matched: "system:serviceaccount:agents:bot"},
+			"groups":   {Absent: []string{"blocked"}},
+		},
+	}
+	if !IsSubjectApproval(ac, "secrets-reader", saApprovalWithAbsent) {
+		t.Fatal("expected SA in agents namespace with recorded absent group to be blocked from approving secrets-reader")
+	}
+	// Without notValues, deterministic SA groups alone prove membership.
+	ac.Spec.Subjects[2].When[0].NotValues = nil
 	if !IsSubjectApproval(ac, "secrets-reader", saApproval) {
 		t.Fatal("expected SA in agents namespace to be blocked from approving secrets-reader")
 	}
 	if IsSubjectApproval(ac, "cluster-admin", saApproval) {
 		t.Fatal("SA subject scoped only to secrets-reader should not be treated as a subject for cluster-admin")
 	}
+	// Exact username subject with negative username condition is decidable
+	// because username is single-valued.
+	ac.Spec.Subjects = append(ac.Spec.Subjects, v1alpha1.Subject{
+		Name: "not-alice-user",
+		When: []v1alpha1.ClaimCondition{
+			{Claim: "username", NotValues: []string{"alice"}},
+			{Claim: "extra.team", NotValues: []string{"ops"}},
+		},
+		Grants: []string{"secrets-reader"},
+	})
+	bobNoExtra := v1alpha1.Approval{
+		By:         "kubernetes:bob",
+		RecordedBy: "bob",
+		Entry:      "bob-approver",
+		Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "bob"}},
+	}
+	if IsSubjectApproval(ac, "secrets-reader", bobNoExtra) {
+		t.Fatal("unrecorded extra.team must not satisfy notValues in retrospective check")
+	}
+	bobWithAbsentExtra := v1alpha1.Approval{
+		By:         "kubernetes:bob",
+		RecordedBy: "bob",
+		Entry:      "bob-approver",
+		Claims: map[string]v1alpha1.ClaimRecord{
+			"username":   {Matched: "bob"},
+			"extra.team": {Absent: []string{"ops"}},
+		},
+	}
+	if !IsSubjectApproval(ac, "secrets-reader", bobWithAbsentExtra) {
+		t.Fatal("recorded absent extra.team plus exact username should be decidable and return true")
+	}
 	// External provider approval never matches a kubernetes subject.
-	if IsSubjectApproval(ac, "secrets-reader", v1alpha1.Approval{By: "sso:sub-1", Entry: "sso-a", Claims: map[string]v1alpha1.ClaimRecord{"sub": {Matched: "sub-1"}}}) {
+	if IsSubjectApproval(ac, "secrets-reader", v1alpha1.Approval{By: "sso:sub-1", RecordedBy: "system:serviceaccount:jita:jita-web", Entry: "sso-a", Claims: map[string]v1alpha1.ClaimRecord{"sub": {Matched: "sub-1"}}}) {
 		t.Fatal("external approval should never match a kubernetes subject")
 	}
 }
 
 func TestGrantAccepted(t *testing.T) {
 	g := v1alpha1.CatalogGrant{Name: "secrets-reader", Provider: "kubernetes", Target: v1alpha1.TargetRequired}
-	if ok, reason, _ := GrantAccepted(nil, g); ok || reason != "ProviderNotRegistered" {
+	if ok, reason, _ := GrantAccepted(nil, g, 1); ok || reason != "ProviderNotRegistered" {
 		t.Fatalf("nil provider: ok=%v reason=%q", ok, reason)
 	}
 	ap := &v1alpha1.AccessProvider{
@@ -401,28 +455,32 @@ func TestGrantAccepted(t *testing.T) {
 	if got := TargetDisplayName(nil); got != "target" {
 		t.Fatalf("TargetDisplayName(nil) = %q, want target", got)
 	}
-	if ok, reason, _ := GrantAccepted(ap, g); ok || reason != "UnsupportedTargetMode" {
+	if ok, reason, _ := GrantAccepted(ap, g, 1); ok || reason != "UnsupportedTargetMode" {
 		t.Fatalf("unsupported mode: ok=%v reason=%q", ok, reason)
 	}
 	ap.Spec.Target.Modes = []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}
-	if ok, reason, _ := GrantAccepted(ap, g); ok || reason != "NotValidated" {
+	if ok, reason, _ := GrantAccepted(ap, g, 1); ok || reason != "NotValidated" {
 		t.Fatalf("not validated: ok=%v reason=%q", ok, reason)
 	}
 	ap.Status.Grants = []v1alpha1.GrantValidationStatus{{
 		Name: "secrets-reader",
 		Conditions: []metav1.Condition{{
-			Type:    v1alpha1.ConditionAccepted,
-			Status:  metav1.ConditionFalse,
-			Reason:  "InvalidConfig",
-			Message: "bad clusterRole",
+			Type:               v1alpha1.ConditionAccepted,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: 3,
+			Reason:             "InvalidConfig",
+			Message:            "bad clusterRole",
 		}},
 	}}
-	if ok, reason, msg := GrantAccepted(ap, g); ok || reason != "InvalidConfig" || msg != "bad clusterRole" {
+	if ok, reason, msg := GrantAccepted(ap, g, 3); ok || reason != "InvalidConfig" || msg != "bad clusterRole" {
 		t.Fatalf("rejected: ok=%v reason=%q msg=%q", ok, reason, msg)
 	}
 	ap.Status.Grants[0].Conditions[0].Status = metav1.ConditionTrue
 	ap.Status.Grants[0].Conditions[0].Reason = "Accepted"
-	if ok, _, _ := GrantAccepted(ap, g); !ok {
-		t.Fatal("expected Accepted=True to pass")
+	if ok, _, _ := GrantAccepted(ap, g, 3); !ok {
+		t.Fatal("expected Accepted=True with matching observedGeneration to pass")
+	}
+	if ok, reason, _ := GrantAccepted(ap, g, 4); ok || reason != "StaleValidation" {
+		t.Fatalf("stale observedGeneration: ok=%v reason=%q, want false/StaleValidation", ok, reason)
 	}
 }

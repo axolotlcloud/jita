@@ -221,7 +221,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderError(w, r, http.StatusServiceUnavailable, "Request unavailable", "jita can't read this request right now. Try again shortly.")
 		return
 	}
-	nowTime := s.now()
+	nowTime := s.now().UTC().Truncate(time.Second)
 	match, failure, canAct := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant, nowTime)
 	if !canAct {
 		if failure != nil && failure.CanFixWithFreshSignIn() {
@@ -286,11 +286,12 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 	}
 
 	note := strings.TrimSpace(notify.Clean(r.PostFormValue("note"), maxDecisionReasonRunes))
-	now := metav1.NewTime(nowTime.UTC().Truncate(time.Second))
+	now := metav1.NewTime(nowTime)
 	switch action {
 	case "approve":
 		ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
 			By:          v.sess.approvedBy(),
+			RecordedBy:  s.writerUsername,
 			At:          now,
 			Entry:       match.Approver.Name,
 			DisplayName: v.sess.approverDisplayName(),

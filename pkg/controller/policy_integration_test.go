@@ -25,13 +25,14 @@ import (
 // policyEnv runs the shipped AccessCatalog and admission policy together with
 // a kubernetes provider controller, so tests see what a real cluster enforces.
 type policyEnv struct {
-	ctx        context.Context
-	cfg        *rest.Config
-	scheme     *runtime.Scheme
-	admin      client.Client
-	requester  client.Client
-	alice      client.Client
-	controller client.Client
+	ctx          context.Context
+	cfg          *rest.Config
+	scheme       *runtime.Scheme
+	admin        client.Client
+	requester    client.Client
+	requesterUID string
+	alice        client.Client
+	controller   client.Client
 }
 
 func startPolicyEnv(t *testing.T, pendingTimeout time.Duration, extraGrants ...v1alpha1.CatalogGrant) *policyEnv {
@@ -65,20 +66,25 @@ func startPolicyEnv(t *testing.T, pendingTimeout time.Duration, extraGrants ...v
 			len(curAP.Status.Grants) > 0
 	})
 
+	reqUID := saUID(t, ctx, admin, testRequester)
 	return &policyEnv{
-		ctx:        ctx,
-		cfg:        cfg,
-		scheme:     scheme,
-		admin:      admin,
-		requester:  impersonatedClient(t, cfg, scheme, testRequesterUsername, "system:masters"),
-		alice:      impersonatedClient(t, cfg, scheme, "alice", "system:masters"),
-		controller: impersonatedClient(t, cfg, scheme, testControllerUsername, "system:masters"),
+		ctx:          ctx,
+		cfg:          cfg,
+		scheme:       scheme,
+		admin:        admin,
+		requester:    impersonatedClientWithUID(t, cfg, scheme, testRequesterUsername, reqUID, "system:masters"),
+		requesterUID: reqUID,
+		alice:        impersonatedClient(t, cfg, scheme, "alice", "system:masters"),
+		controller:   impersonatedClient(t, cfg, scheme, testControllerUsername, "system:masters"),
 	}
 }
 
 func (e *policyEnv) create(t *testing.T, spec v1alpha1.AccessRequestSpec) types.NamespacedName {
 	t.Helper()
 	spec.Requester = testRequester
+	if spec.RequesterUID == "" {
+		spec.RequesterUID = e.requesterUID
+	}
 	if spec.Subject.Entry == "" {
 		spec.Subject = testRequesterSubject()
 	}
@@ -130,6 +136,7 @@ func approveAs(identity string) func(*v1alpha1.AccessRequest) {
 			At: metav1.NewTime(time.Now()),
 		}
 		if user, ok := strings.CutPrefix(identity, "kubernetes:"); ok {
+			ap.RecordedBy = user
 			ap.Entry = "alice"
 			ap.Claims = map[string]v1alpha1.ClaimRecord{"username": {Matched: user}}
 		}
@@ -176,7 +183,7 @@ func TestStatusIntegrity(t *testing.T) {
 				approveAs("kubernetes:alice")(ar)
 				mutate(ar)
 			})
-			if err == nil || !strings.Contains(err.Error(), "only a registered AccessProvider controller can set") {
+			if err == nil || !strings.Contains(err.Error(), "only a registered AccessProvider controller for this request can set") {
 				t.Fatalf("expected an approver setting %s to be rejected, got %v", name, err)
 			}
 		}
@@ -214,7 +221,7 @@ func TestStatusIntegrity(t *testing.T) {
 		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
 			decideAs("kubernetes:alice", v1alpha1.PhaseRevoked, "")(ar)
 			ar.Status.GrantRef = victim.Name
-		}), "only a registered AccessProvider controller can set")
+		}), "only a registered AccessProvider controller for this request can set")
 		if err := e.admin.Get(e.ctx, client.ObjectKeyFromObject(victim), &rbacv1.ClusterRoleBinding{}); err != nil {
 			t.Fatalf("victim ClusterRoleBinding must survive: %v", err)
 		}
@@ -332,6 +339,136 @@ func TestStatusIntegrity(t *testing.T) {
 		}
 		ac.Status.Sources["evil"] = "system:serviceaccount:default:evil"
 		wantRejected(t, e.alice.Status().Update(e.ctx, &ac), "only jita-controller may update AccessCatalog status.providers and status.sources")
+	})
+
+	t.Run("provider controller authority is scoped to its own requests and status.provider is immutable", func(t *testing.T) {
+		otherProviderSA := v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "other-provider-ctrl"}
+		otherAP := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-provider"},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: otherProviderSA,
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
+			},
+		}
+		if err := e.admin.Create(e.ctx, otherAP); err != nil {
+			t.Fatalf("create other-provider AccessProvider: %v", err)
+		}
+		waitUntil(t, 10*time.Second, "other-provider synced to AccessCatalog status.providers", func() bool {
+			var ac v1alpha1.AccessCatalog
+			return e.admin.Get(e.ctx, types.NamespacedName{Name: "default"}, &ac) == nil &&
+				ac.Status.Providers["other-provider"].Username == saUsername(otherProviderSA)
+		})
+		otherCtrl := impersonatedClient(t, e.cfg, e.scheme, saUsername(otherProviderSA), "system:masters")
+
+		// Before provisioning: other-provider cannot write controller-owned fields
+		// or phases on a kubernetes grant request.
+		pending := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, pending, v1alpha1.PhasePending)
+
+		wantRejected(t, e.writeStatus(t, otherCtrl, pending, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseDenied
+		}), "only approvers in the default AccessCatalog may deny")
+		wantRejected(t, e.writeStatus(t, otherCtrl, pending, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseGranted
+		}), "approvers may only")
+		wantRejected(t, e.writeStatus(t, otherCtrl, pending, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Provider = "other-provider"
+		}), "status.provider is immutable")
+		wantRejected(t, e.writeStatus(t, otherCtrl, pending, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.GrantRef = "forged-ref"
+		}), "only a registered AccessProvider controller for this request")
+		// A registered provider controller also cannot append status.approvals.
+		wantRejected(t, e.writeStatus(t, otherCtrl, pending, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+				By:         "kubernetes:" + saUsername(otherProviderSA),
+				RecordedBy: saUsername(otherProviderSA),
+				At:         metav1.Now(),
+				Entry:      "alice",
+				Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: saUsername(otherProviderSA)}},
+			})
+		}), "append a single approval")
+
+		// Approve and let kubernetes controller grant it.
+		if err := e.writeStatus(t, e.alice, pending, approveAs("kubernetes:alice")); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		granted := e.waitPhase(t, pending, v1alpha1.PhaseGranted)
+		if granted.Status.Provider != "kubernetes" {
+			t.Fatalf("status.provider = %q, want kubernetes", granted.Status.Provider)
+		}
+
+		// After provisioning: other-provider still cannot touch it.
+		wantRejected(t, e.writeStatus(t, otherCtrl, pending, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseRevoked
+		}), "only approvers in the default AccessCatalog may deny or revoke")
+		wantRejected(t, e.writeStatus(t, otherCtrl, pending, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Phase = v1alpha1.PhaseExpired
+		}), "approvers may only")
+
+		// And kubernetes controller itself cannot mutate status.provider once set.
+		wantRejected(t, e.writeStatus(t, e.controller, pending, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Provider = "other-provider"
+		}), "immutable")
+		wantRejected(t, e.writeStatus(t, e.controller, pending, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Provider = ""
+		}), "immutable")
+	})
+
+	t.Run("recordedBy must match request.userInfo.username for Kubernetes and external approvals", func(t *testing.T) {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, key, v1alpha1.PhasePending)
+
+		// Alice cannot record another writer in recordedBy.
+		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
+			ap := aliceApproval(time.Now())
+			ap.RecordedBy = webUsername
+			ar.Status.Approvals = append(ar.Status.Approvals, ap)
+		}), "recordedBy")
+
+		// jita-web cannot record another writer in recordedBy.
+		webClient := impersonatedClient(t, e.cfg, e.scheme, webUsername, "system:masters")
+		wantRejected(t, e.writeStatus(t, webClient, key, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+				By:         testSource + ":sub-erin",
+				RecordedBy: "alice",
+				At:         metav1.Now(),
+				Entry:      "sso-erin",
+				Claims:     map[string]v1alpha1.ClaimRecord{"sub": {Matched: "sub-erin"}},
+			})
+		}), "recordedBy")
+
+		// jita-web with matching recordedBy succeeds.
+		if err := e.writeStatus(t, webClient, key, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+				By:         testSource + ":sub-erin",
+				RecordedBy: webUsername,
+				At:         metav1.Now(),
+				Entry:      "sso-erin",
+				Claims:     map[string]v1alpha1.ClaimRecord{"sub": {Matched: "sub-erin"}},
+			})
+		}); err != nil {
+			t.Fatalf("expected web approval with matching recordedBy to succeed: %v", err)
+		}
+	})
+
+	t.Run("spec.requesterUID must match request.userInfo.uid on create and stays immutable on release", func(t *testing.T) {
+		wrongUID := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "wrong-uid-", Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester:    testRequester,
+				RequesterUID: "00000000-0000-0000-0000-000000000000",
+				Subject:      testRequesterSubject(),
+				Grant:        "pod-exec",
+				Target:       "app",
+				Reason:       "forged uid",
+			},
+		}
+		wantRejected(t, e.requester.Create(e.ctx, wrongUID), "spec.requesterUID")
+
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		ar := e.waitPhase(t, key, v1alpha1.PhasePending)
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"requesterUID":"00000000-0000-0000-0000-000000000000","released":true}}`))
+		wantRejected(t, e.requester.Patch(e.ctx, ar.DeepCopy(), patch), "immutable")
 	})
 }
 

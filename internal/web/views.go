@@ -143,9 +143,15 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	if !found {
 		rv.GrantUnavailable = true
 		rv.GrantUnavailableReason = "This grant is no longer in the AccessCatalog."
-	} else if accepted, acceptReason, acceptMsg := catalog.GrantAccepted(ap, grant); !accepted {
-		rv.GrantUnavailable = true
-		rv.GrantUnavailableReason = formatGrantUnavailableReason(grant.Provider, acceptReason, acceptMsg)
+	} else {
+		var catalogGen int64
+		if ac != nil {
+			catalogGen = ac.Generation
+		}
+		if accepted, acceptReason, acceptMsg := catalog.GrantAccepted(ap, grant, catalogGen); !accepted {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = formatGrantUnavailableReason(grant.Provider, acceptReason, acceptMsg)
+		}
 	}
 	d := grant.DefaultDuration.Duration
 	if ar.Spec.Duration != nil {
@@ -218,7 +224,7 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	}
 	canAct := false
 	if v != nil {
-		if m, failure, ok := catalog.MatchSourceApprover(ac, v.sess.Source, v.sess.claimData(ac), ar.Spec.Grant, s.now()); ok {
+		if m, failure, ok := catalog.MatchSourceApprover(ac, v.sess.Source, v.sess.claimData(ac), ar.Spec.Grant, s.now().UTC().Truncate(time.Second)); ok {
 			canAct = true
 			rv.MatchedClaims = notify.Clean(catalog.FormatClaims(m.Claims), 300)
 		} else if ar.Status.Phase == v1alpha1.PhasePending || ar.Status.Phase == v1alpha1.PhaseApproved || ar.Status.Phase == v1alpha1.PhaseGranted {

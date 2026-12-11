@@ -58,8 +58,9 @@ func TargetDisplayName(ap *v1alpha1.AccessProvider) string {
 }
 
 // GrantAccepted reports whether ap is registered, supports grant's target
-// mode, and reports Accepted=True for grant in its status.
-func GrantAccepted(ap *v1alpha1.AccessProvider, grant v1alpha1.CatalogGrant) (accepted bool, reason, message string) {
+// mode, and reports a current Accepted=True condition for grant matching
+// catalogGeneration (when catalogGeneration > 0).
+func GrantAccepted(ap *v1alpha1.AccessProvider, grant v1alpha1.CatalogGrant, catalogGeneration int64) (accepted bool, reason, message string) {
 	if ap == nil {
 		return false, "ProviderNotRegistered", fmt.Sprintf("access provider %q is not registered", grant.Provider)
 	}
@@ -74,6 +75,9 @@ func GrantAccepted(ap *v1alpha1.AccessProvider, grant v1alpha1.CatalogGrant) (ac
 		for _, c := range gs.Conditions {
 			if c.Type != v1alpha1.ConditionAccepted {
 				continue
+			}
+			if catalogGeneration > 0 && c.ObservedGeneration != catalogGeneration {
+				return false, "StaleValidation", fmt.Sprintf("access provider %q validated catalog generation %d, waiting for generation %d", grant.Provider, c.ObservedGeneration, catalogGeneration)
 			}
 			return c.Status == "True", c.Reason, c.Message
 		}

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -14,20 +15,28 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
 
-// pad256 returns a unique 256-character string with the given prefix.
-func pad256(prefix string) string {
-	if len(prefix) >= 256 {
-		return prefix[:256]
+// padLen returns a string of exactly n characters with the given prefix.
+func padLen(prefix string, n int) string {
+	if len(prefix) >= n {
+		return prefix[:n]
 	}
-	return prefix + strings.Repeat("x", 256-len(prefix))
+	return prefix + strings.Repeat("x", n-len(prefix))
 }
 
-// TestWorstCaseCELCostWithinLimits saturates AccessCatalog (32 grants, 64
-// subjects, 256 approvers), status.approvals (8 entries), ClaimRecord, and
-// caller identities (500 groups and 7 extra keys x 64 values, 256-char strings)
-// to worst-case bounds and exercises create, approve, deny, revoke, maxAge, and
-// sub consistency checks to verify neither CRD validation nor the
-// ValidatingAdmissionPolicy exceeds Kubernetes' 1M per-expression CEL runtime
+// pad256 returns a unique 256-character string with the given prefix.
+func pad256(prefix string) string {
+	return padLen(prefix, 256)
+}
+
+// TestWorstCaseCELCostWithinLimits saturates AccessCatalog (32 grants including
+// target None, 64 subjects with values/notValues at their bounds, 256 approvers,
+// 64 status.providers, 64 status.sources), status.approvals (8 saturated
+// entries), ClaimRecord, and caller identities (500 groups and 7 extra keys x
+// 64 values, 256-char strings) to worst-case bounds and exercises create,
+// unset-phase direct append, approve, deny, revoke (from Approved and Granted),
+// target None grants, requester release, maxAge, sub consistency, and the
+// catalog-status policy to verify neither CRD validation nor the
+// ValidatingAdmissionPolicies exceed Kubernetes' 1M per-expression CEL runtime
 // cost limit.
 func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 	cfg, adminClient, scheme := startTestEnv(t)
@@ -37,6 +46,8 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		maxGrants        = 32
 		maxSubjects      = 64
 		maxApprovers     = 256
+		maxProviders     = 64
+		maxSources       = 64
 		maxApprovals     = 8
 		maxWhen          = 8
 		maxSubjectValues = 64
@@ -50,15 +61,24 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 	grantNames := make([]string, maxGrants)
 	for i := range maxGrants {
 		name := fmt.Sprintf("g-%02d", i)
+		if i >= maxGrants-2 {
+			name = padLen(fmt.Sprintf("g-%02d-", i), 40)
+		}
 		grantNames[i] = name
+		targetMode := v1alpha1.TargetRequired
+		if i == maxGrants-2 {
+			targetMode = v1alpha1.TargetNone
+		}
 		grants[i] = v1alpha1.CatalogGrant{
 			Name:            name,
 			Provider:        "kubernetes",
 			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
 			MaxDuration:     metav1.Duration{Duration: time.Hour},
-			Target:          v1alpha1.TargetRequired,
+			Target:          targetMode,
 		}
 	}
+	targetRequiredGrant := grantNames[maxGrants-1]
+	targetNoneGrant := grantNames[maxGrants-2]
 
 	claimNames := []string{
 		"groups", "extra.k1", "extra.k2", "extra.k3",
@@ -69,8 +89,8 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 	// plus large Kubernetes caller identities (500 groups and 7 extra keys x 64
 	// values, all 256-char strings) with the matching value placed last so every
 	// linear scan runs to completion. The requester differs from the k8s approver
-	// only on the 8th claim's matched value, so callerIsSubject scans all 64
-	// subjects and all 8 conditions of the last subject before rejecting.
+	// only on the 8th claim's matched value, so isSubjectForGrant scans all 64
+	// subjects and all 8 conditions (64 values + 32 notValues each) before rejecting.
 	recordedClaims := make(map[string]v1alpha1.ClaimRecord, maxWhen)
 	subjectClaims := make(map[string]v1alpha1.ClaimRecord, maxWhen)
 	userGroups := make([]string, 0, largeGroups+1)
@@ -141,25 +161,47 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		return when
 	}
 
-	// Build 64 subjects with the target subject entry last, saturated to 8
-	// conditions x (64 values + 32 notValues) x 256-char strings + 32 grants.
-	// Earlier subjects use 8 single-value conditions (matching 0..6, failing on
-	// 7) + all 32 grants so callerIsSubject scans every subject and condition
-	// while keeping the AccessCatalog under the 3 MiB API server object limit.
-	targetSubjectEntry := fmt.Sprintf("subj-%02d", maxSubjects-1)
+	// Build 64 subjects with ALL 64 subjects saturated at 8 conditions x (64
+	// values + 32 notValues) + 32 grants. Subjects 0..62 use minimal filler
+	// strings so the catalog (plus Kubernetes managedFields for listType=set)
+	// stays under etcd's 1.5 MiB limit while still forcing isSubjectForGrant to
+	// evaluate all 64 values and all 32 notValues of all 8 conditions on every
+	// subject (failing on the 32nd notValue of condition 7 for k8sClient).
+	// Subject 63 (targetSubjectEntry) uses 256-char strings for every value and
+	// notValue.
+	targetSubjectEntry := padLen(fmt.Sprintf("subj-%02d-", maxSubjects-1), 40)
 	subjects := make([]v1alpha1.Subject, maxSubjects)
-	compactSubjectWhen := make([]v1alpha1.ClaimCondition, maxWhen)
+	saturatedCompactSubjectWhen := make([]v1alpha1.ClaimCondition, maxWhen)
 	for ci, cn := range claimNames {
-		compactSubjectWhen[ci] = v1alpha1.ClaimCondition{
-			Claim:  cn,
-			Values: []string{subjectClaims[cn].Matched},
+		vals := make([]string, maxSubjectValues)
+		for vi := range maxSubjectValues - 1 {
+			vals[vi] = fmt.Sprintf("v%x", vi)
+		}
+		// k8sClient holds recordedClaims[cn].Matched on every claim; putting it
+		// last forces values.exists to scan all 64 values before matching.
+		vals[maxSubjectValues-1] = recordedClaims[cn].Matched
+
+		notVals := make([]string, maxNotValues)
+		for ni := range maxNotValues {
+			notVals[ni] = fmt.Sprintf("n%x", ni)
+		}
+		if ci == maxWhen-1 {
+			// Put k8sClient's value last in notValues on condition 7 so
+			// isSubjectForGrant scans all 64 values AND all 32 notValues of
+			// all 8 conditions before rejecting each subject 0..62.
+			notVals[maxNotValues-1] = recordedClaims[cn].Matched
+		}
+		saturatedCompactSubjectWhen[ci] = v1alpha1.ClaimCondition{
+			Claim:     cn,
+			Values:    vals,
+			NotValues: notVals,
 		}
 	}
 	for si := range maxSubjects - 1 {
 		subjects[si] = v1alpha1.Subject{
 			Name:   fmt.Sprintf("subj-%02d", si),
 			Source: "kubernetes",
-			When:   compactSubjectWhen,
+			When:   saturatedCompactSubjectWhen,
 			Grants: grantNames,
 		}
 	}
@@ -170,17 +212,32 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		Grants: grantNames,
 	}
 
-	// Build 256 approvers with the target entry last so the name filter scans
-	// all 256 entries, plus a lightweight filler entry so we can pre-fill 7
-	// approvals before testing the worst-case 8th approval append.
-	targetEntryName := fmt.Sprintf("entry-%03d", maxApprovers-1)
-	fillerEntryName := "entry-000"
+	// Build 256 approvers with the target entry last (saturated to 8 conditions x
+	// (256 values + 32 notValues) x 256-char strings + 32 grants). Entry 0
+	// (fillerEntryName) has all 8 conditions matching recordedClaims (including
+	// 32 notValues x 256 chars) so all 7 pre-filled prior approvals are saturated
+	// to their maximum bounds (8 claims x (1 matched + 32 absent) x 256 chars).
+	targetEntryName := padLen(fmt.Sprintf("entry-%03d-", maxApprovers-1), 40)
+	fillerEntryName := padLen("entry-000-", 40)
+	fillerWhen := make([]v1alpha1.ClaimCondition, maxWhen)
+	for ci, cn := range claimNames {
+		notVals := make([]string, maxNotValues)
+		for ni := range maxNotValues {
+			notVals[ni] = recordedClaims[cn].Absent[maxNotValues-1-ni]
+		}
+		fillerWhen[ci] = v1alpha1.ClaimCondition{
+			Claim:     cn,
+			Values:    []string{recordedClaims[cn].Matched},
+			NotValues: notVals,
+		}
+	}
 	buildApprovers := func(source string, lastMatches bool) []v1alpha1.Approver {
 		out := make([]v1alpha1.Approver, maxApprovers)
 		out[0] = v1alpha1.Approver{
 			Name:   fillerEntryName,
 			Source: testSource,
-			When:   []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"g"}}},
+			When:   fillerWhen,
+			Grants: grantNames,
 		}
 		for ai := 1; ai < maxApprovers-1; ai++ {
 			out[ai] = v1alpha1.Approver{
@@ -200,13 +257,14 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 
 	// Build an external entry with 8 maxAge conditions (maximum condition count)
 	// plus another with sub consistency + values/notValues + maxAge at max bounds.
-	maxAgeEntryName := fmt.Sprintf("entry-%03d", maxApprovers-1)
+	maxAgeEntryName := targetEntryName
 	buildMaxAgeApprovers := func(mixed bool) ([]v1alpha1.Approver, string, map[string]v1alpha1.ClaimRecord) {
 		out := make([]v1alpha1.Approver, maxApprovers)
 		out[0] = v1alpha1.Approver{
 			Name:   fillerEntryName,
 			Source: testSource,
-			When:   []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"g"}}},
+			When:   fillerWhen,
+			Grants: grantNames,
 		}
 		for ai := 1; ai < maxApprovers-1; ai++ {
 			out[ai] = v1alpha1.Approver{
@@ -283,35 +341,53 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 			Grants:    grants,
 		},
 	}
+	if raw, err := json.Marshal(ac); err == nil {
+		t.Logf("initial AccessCatalog spec JSON size: %d bytes", len(raw))
+	}
 	if err := adminClient.Create(ctx, ac); err != nil {
 		t.Fatalf("create max-bounds AccessCatalog: %v", err)
 	}
-	providers := map[string]v1alpha1.AccessProviderBinding{
-		"kubernetes": {
-			Username:    testControllerUsername,
+
+	// Saturate status.providers (64) and status.sources (64) with max-length
+	// names and usernames.
+	providers := make(map[string]v1alpha1.AccessProviderBinding, maxProviders)
+	sources := make(map[string]string, maxSources)
+	providers["kubernetes"] = v1alpha1.AccessProviderBinding{
+		Username:    testControllerUsername,
+		TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone},
+	}
+	sources[testSource] = webUsername
+	for i := range maxProviders - 1 {
+		providers[padLen(fmt.Sprintf("prov-%02d-", i), 63)] = v1alpha1.AccessProviderBinding{
+			Username:    padLen(fmt.Sprintf("system:serviceaccount:jita-system:prov-%02d-", i), 340),
 			TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone},
-		},
-	}
-	sources := map[string]string{
-		testSource: webUsername,
-	}
-	for i := range 15 {
-		providers[fmt.Sprintf("prov-%02d", i)] = v1alpha1.AccessProviderBinding{
-			Username:    fmt.Sprintf("system:serviceaccount:jita-system:prov-%02d", i),
-			TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired},
 		}
-		sources[fmt.Sprintf("src-%02d", i)] = fmt.Sprintf("system:serviceaccount:jita-system:src-%02d", i)
+	}
+	for i := range maxSources - 1 {
+		sources[padLen(fmt.Sprintf("src-%02d-", i), 63)] = padLen(fmt.Sprintf("system:serviceaccount:jita-system:src-%02d-", i), 340)
 	}
 	setCatalogBindings(t, ctx, adminClient, providers, sources)
+
+	// Log saturated AccessCatalog size.
+	var fullCatalog v1alpha1.AccessCatalog
+	if err := adminClient.Get(ctx, client.ObjectKeyFromObject(ac), &fullCatalog); err != nil {
+		t.Fatalf("get saturated catalog: %v", err)
+	}
+	catalogJSON, _ := json.Marshal(&fullCatalog)
+	t.Logf("saturated AccessCatalog size: %d bytes (grants=%d, subjects=%d, approvers=%d, providers=%d, sources=%d)",
+		len(catalogJSON), len(fullCatalog.Spec.Grants), len(fullCatalog.Spec.Subjects),
+		len(fullCatalog.Spec.Approvers), len(fullCatalog.Status.Providers), len(fullCatalog.Status.Sources))
 
 	applyPolicies(t, ctx, adminClient)
 	waitForVAPActive(t, ctx, adminClient)
 
 	// Requester with a large caller identity (500 groups and 7 extra keys x 64
-	// values) so CREATE exercises the worst-case spec.subject verification.
+	// values) and max-length UID so CREATE and release exercise worst-case checks.
+	requesterUID := padLen("req-uid-", 64)
 	reqCfg := rest.CopyConfig(cfg)
 	reqCfg.Impersonate = rest.ImpersonationConfig{
 		UserName: testRequesterUsername,
+		UID:      requesterUID,
 		Groups:   userGroups,
 		Extra:    reqExtra,
 	}
@@ -320,11 +396,14 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		t.Fatalf("create requester client: %v", err)
 	}
 	controllerClient := impersonatedClient(t, cfg, scheme, testControllerUsername, "system:masters")
+	otherProviderClient := impersonatedClient(t, cfg, scheme, padLen("system:serviceaccount:jita-system:prov-62-", 340), "system:masters")
 	webClient := impersonatedClient(t, cfg, scheme, webUsername, "system:masters")
+	nonControllerClient := impersonatedClient(t, cfg, scheme, "system:serviceaccount:default:not-controller", "system:masters")
 
 	k8sCfg := rest.CopyConfig(cfg)
 	k8sCfg.Impersonate = rest.ImpersonationConfig{
 		UserName: pad256("worst-case-user-"),
+		UID:      padLen("k8s-uid-", 64),
 		Groups:   userGroups,
 		Extra:    userExtra,
 	}
@@ -333,53 +412,94 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		t.Fatalf("create k8s client: %v", err)
 	}
 
-	// newPendingWithApprovals creates a request (exercising worst-case CREATE),
-	// transitions it to Pending, and pre-appends n approvals so appending the
-	// next approval reaches the status.approvals bound (maxApprovals = 8).
-	newPendingWithApprovals := func(t *testing.T, n int) *v1alpha1.AccessRequest {
+	maxReason := padLen("worst-case reason ", 1024)
+	maxExternalBy := testSource + ":" + padLen("sub-worst-", 320-len(testSource)-1)
+	maxK8sBy := "kubernetes:" + k8sCfg.Impersonate.UserName
+
+	checkBudget := func(t *testing.T, label string, err error) {
+		t.Helper()
+		if err != nil && (strings.Contains(err.Error(), "cost limit") || strings.Contains(err.Error(), "budget")) {
+			t.Fatalf("%s hit CEL cost budget: %v", label, err)
+		}
+	}
+
+	// createMaxRequest creates a max-bounds AccessRequest (phase unset).
+	createMaxRequest := func(t *testing.T, grantName, target string) *v1alpha1.AccessRequest {
 		t.Helper()
 		ar := &v1alpha1.AccessRequest{
 			ObjectMeta: metav1.ObjectMeta{GenerateName: "maxbounds-", Namespace: "jita"},
 			Spec: v1alpha1.AccessRequestSpec{
-				Requester: testRequester,
+				Requester:    testRequester,
+				RequesterUID: requesterUID,
 				Subject: v1alpha1.SubjectDetails{
 					Entry:  targetSubjectEntry,
 					Claims: subjectClaims,
 				},
-				Grant:    grantNames[maxGrants-1],
-				Target:   "app",
+				Grant:    grantName,
+				Target:   target,
 				Duration: dur(15 * time.Minute),
-				Reason:   "worst-case cost check",
+				Reason:   maxReason,
 			},
 		}
 		if err := requesterClient.Create(ctx, ar); err != nil {
-			t.Fatalf("create max-bounds request (check CREATE CEL cost budget): %v", err)
-		}
-		ar.Status.Phase = v1alpha1.PhasePending
-		if err := controllerClient.Status().Update(ctx, ar); err != nil {
-			t.Fatalf("set Pending: %v", err)
-		}
-		for i := range n {
-			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
-				By:          testSource + ":" + pad256(fmt.Sprintf("prior-%02d-", i)),
-				At:          metav1.Now(),
-				Entry:       fillerEntryName,
-				DisplayName: pad256(fmt.Sprintf("Prior %d ", i)),
-				Claims:      map[string]v1alpha1.ClaimRecord{"groups": matchedClaim("g")},
-			})
-			if err := webClient.Status().Update(ctx, ar); err != nil {
-				t.Fatalf("pre-append approval %d: %v", i, err)
-			}
+			t.Fatalf("create max-bounds request (grant=%s target=%q): %v", grantName, target, err)
 		}
 		return ar
 	}
 
-	newGrantedAtBound := func(t *testing.T) *v1alpha1.AccessRequest {
+	// prefillApprovals appends n saturated prior Approval records (each 8 claims
+	// x (1 matched + 32 absent) x 256-char strings, 320-char By, 256-char
+	// DisplayName, 40-char Entry) so oldApprovals equality/filtering runs on
+	// max-size prior records.
+	prefillApprovals := func(t *testing.T, ar *v1alpha1.AccessRequest, n int) {
 		t.Helper()
-		ar := newPendingWithApprovals(t, maxApprovals)
-		exp := metav1.NewTime(time.Now().Add(15 * time.Minute).Truncate(time.Second))
+		for i := range n {
+			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+				By:          testSource + ":" + padLen(fmt.Sprintf("prior-%02d-", i), 320-len(testSource)-1),
+				At:          metav1.Now(),
+				Entry:       fillerEntryName,
+				RecordedBy:  webUsername,
+				DisplayName: pad256(fmt.Sprintf("Prior %d ", i)),
+				Claims:      recordedClaims,
+			})
+			if err := webClient.Status().Update(ctx, ar); err != nil {
+				t.Fatalf("pre-append saturated approval %d: %v", i, err)
+			}
+		}
+	}
+
+	// newPendingWithApprovals creates a request, transitions it to Pending, and
+	// pre-appends n saturated prior approvals.
+	newPendingWithApprovals := func(t *testing.T, grantName, target string, n int) *v1alpha1.AccessRequest {
+		t.Helper()
+		ar := createMaxRequest(t, grantName, target)
+		ar.Status.Phase = v1alpha1.PhasePending
+		if err := controllerClient.Status().Update(ctx, ar); err != nil {
+			t.Fatalf("set Pending: %v", err)
+		}
+		prefillApprovals(t, ar, n)
+		return ar
+	}
+
+	newApprovedAtBound := func(t *testing.T, grantName, target string) *v1alpha1.AccessRequest {
+		t.Helper()
+		ar := newPendingWithApprovals(t, grantName, target, maxApprovals)
+		ar.Status.Phase = v1alpha1.PhaseApproved
+		if err := controllerClient.Status().Update(ctx, ar); err != nil {
+			t.Fatalf("set Approved: %v", err)
+		}
+		return ar
+	}
+
+	newGrantedAtBound := func(t *testing.T, grantName, target string) *v1alpha1.AccessRequest {
+		t.Helper()
+		ar := newPendingWithApprovals(t, grantName, target, maxApprovals)
+		now := metav1.NewTime(time.Now().Truncate(time.Second))
+		exp := metav1.NewTime(now.Add(15 * time.Minute))
 		ar.Status.Phase = v1alpha1.PhaseGranted
+		ar.Status.Provider = "kubernetes"
 		ar.Status.GrantRef = "jita-g-31-12345678"
+		ar.Status.GrantedAt = &now
 		ar.Status.ExpiresAt = &exp
 		if err := controllerClient.Status().Update(ctx, ar); err != nil {
 			t.Fatalf("set Granted: %v", err)
@@ -399,44 +519,192 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 		}
 	}
 
-	// 1. External source worst-case 8th approval append, deny, and revoke (256th entry, 8 conditions, 256 values, 32 notValues).
-	t.Run("external source approve at bound 8, deny, and revoke", func(t *testing.T) {
-		ar := newPendingWithApprovals(t, maxApprovals-1)
+	// 0. Catalog-status policy at scale (64 providers + 64 sources) and maxProperties=64 caps.
+	t.Run("catalog-status policy at scale and maxProperties caps", func(t *testing.T) {
+		var cur v1alpha1.AccessCatalog
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(ac), &cur); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+		// Controller status update with 64 providers and 64 sources succeeds.
+		if err := controllerClient.Status().Update(ctx, &cur); err != nil {
+			t.Fatalf("controller catalog status update at 64/64 failed: %v", err)
+		}
+
+		// Non-controller no-op status update forces deep equality over all 64
+		// providers and 64 sources in jita-accesscatalog-status.
+		if err := nonControllerClient.Status().Update(ctx, &cur); err != nil {
+			t.Fatalf("non-controller unchanged catalog status update at 64/64 failed: %v", err)
+		}
+
+		// Non-controller modifying the 64th source is denied by policy (not cost budget).
+		curMod := cur.DeepCopy()
+		curMod.Status.Sources[testSource] = "system:serviceaccount:jita-system:hijacked"
+		err := nonControllerClient.Status().Update(ctx, curMod)
+		checkBudget(t, "catalog-status source tamper", err)
+		if err == nil || !strings.Contains(err.Error(), "only jita-controller") {
+			t.Fatalf("expected catalog-status policy denial for source tamper, got: %v", err)
+		}
+
+		// Non-controller modifying a provider is denied by policy (not cost budget).
+		curProvMod := cur.DeepCopy()
+		curProvMod.Status.Providers["kubernetes"] = v1alpha1.AccessProviderBinding{
+			Username:    "system:serviceaccount:jita-system:hijacked",
+			TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired},
+		}
+		err = nonControllerClient.Status().Update(ctx, curProvMod)
+		checkBudget(t, "catalog-status provider tamper", err)
+		if err == nil || !strings.Contains(err.Error(), "only jita-controller") {
+			t.Fatalf("expected catalog-status policy denial for provider tamper, got: %v", err)
+		}
+
+		// CRD maxProperties=64 rejects 65 providers and 65 sources.
+		curOverProv := cur.DeepCopy()
+		curOverProv.Status.Providers["prov-overflow"] = v1alpha1.AccessProviderBinding{
+			Username:    "system:serviceaccount:jita-system:prov-overflow",
+			TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired},
+		}
+		if err := controllerClient.Status().Update(ctx, curOverProv); err == nil {
+			t.Fatal("expected CRD maxProperties=64 rejection for 65 providers")
+		}
+		curOverSrc := cur.DeepCopy()
+		curOverSrc.Status.Sources["src-overflow"] = "system:serviceaccount:jita-system:src-overflow"
+		if err := controllerClient.Status().Update(ctx, curOverSrc); err == nil {
+			t.Fatal("expected CRD maxProperties=64 rejection for 65 sources")
+		}
+	})
+
+	// 1. External source worst-case 8th approval append (with 7 saturated prior
+	// approvals), deny, revoke from Approved, and revoke from Granted.
+	t.Run("external source approve at bound 8, deny, and revoke from Approved and Granted", func(t *testing.T) {
+		ar := newPendingWithApprovals(t, targetRequiredGrant, "app", maxApprovals-1)
 		ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
-			By:          testSource + ":" + pad256("sub-worst-"),
+			By:          maxExternalBy,
 			At:          metav1.Now(),
 			Entry:       targetEntryName,
-			DisplayName: "Worst",
+			RecordedBy:  webUsername,
+			DisplayName: pad256("Worst "),
 			Claims:      recordedClaims,
 		})
 		if err := webClient.Status().Update(ctx, ar); err != nil {
 			t.Fatalf("max-bounds external source 8th approval failed (check CEL cost budget): %v", err)
 		}
+		reqJSON, _ := json.Marshal(ar)
+		t.Logf("saturated AccessRequest size (8 approvals): %d bytes", len(reqJSON))
 
-		arDeny := newPendingWithApprovals(t, maxApprovals-1)
+		arDeny := newPendingWithApprovals(t, targetRequiredGrant, "app", maxApprovals-1)
 		arDeny.Status.Phase = v1alpha1.PhaseDenied
 		arDeny.Status.Decision = &v1alpha1.Decision{
-			By:    testSource + ":" + pad256("sub-worst-"),
-			At:    metav1.Now(),
-			Entry: targetEntryName,
+			By:     maxExternalBy,
+			At:     metav1.Now(),
+			Entry:  targetEntryName,
+			Reason: maxReason,
 		}
 		if err := webClient.Status().Update(ctx, arDeny); err != nil {
 			t.Fatalf("max-bounds external source deny failed (check CEL cost budget): %v", err)
 		}
 
-		arRevoke := newGrantedAtBound(t)
-		arRevoke.Status.Phase = v1alpha1.PhaseRevoked
-		arRevoke.Status.Decision = &v1alpha1.Decision{
-			By:    testSource + ":" + pad256("sub-worst-"),
-			At:    metav1.Now(),
-			Entry: targetEntryName,
+		arRevokeApproved := newApprovedAtBound(t, targetRequiredGrant, "app")
+		arRevokeApproved.Status.Phase = v1alpha1.PhaseRevoked
+		arRevokeApproved.Status.Decision = &v1alpha1.Decision{
+			By:     maxExternalBy,
+			At:     metav1.Now(),
+			Entry:  targetEntryName,
+			Reason: maxReason,
 		}
-		if err := webClient.Status().Update(ctx, arRevoke); err != nil {
-			t.Fatalf("max-bounds external source revoke failed (check CEL cost budget): %v", err)
+		if err := webClient.Status().Update(ctx, arRevokeApproved); err != nil {
+			t.Fatalf("max-bounds external source revoke from Approved failed (check CEL cost budget): %v", err)
+		}
+
+		// External source attempting unset-phase append is denied cleanly by policy.
+		arExtUnset := createMaxRequest(t, targetRequiredGrant, "app")
+		arExtUnset.Status.Approvals = append(arExtUnset.Status.Approvals, v1alpha1.Approval{
+			By:          maxExternalBy,
+			At:          metav1.Now(),
+			Entry:       fillerEntryName,
+			RecordedBy:  webUsername,
+			DisplayName: pad256("Unset "),
+			Claims:      recordedClaims,
+		})
+		err := webClient.Status().Update(ctx, arExtUnset)
+		checkBudget(t, "external source unset-phase append", err)
+		if err == nil || !strings.Contains(err.Error(), "an identity source may only append") {
+			t.Fatalf("expected external source unset-phase denial, got: %v", err)
+		}
+
+		// Another registered provider (63rd of 64) cannot write controller fields
+		// for a request belonging to the kubernetes provider.
+		arOtherProv := newGrantedAtBound(t, targetRequiredGrant, "app")
+		arOtherProv.Status.Phase = v1alpha1.PhaseRevoked
+		err = otherProviderClient.Status().Update(ctx, arOtherProv)
+		checkBudget(t, "cross-provider status write", err)
+		if err == nil {
+			t.Fatal("expected cross-provider status write to be denied")
+		}
+
+		arRevokeGranted := newGrantedAtBound(t, targetRequiredGrant, "app")
+		arRevokeGranted.Status.Phase = v1alpha1.PhaseRevoked
+		arRevokeGranted.Status.Decision = &v1alpha1.Decision{
+			By:     maxExternalBy,
+			At:     metav1.Now(),
+			Entry:  targetEntryName,
+			Reason: maxReason,
+		}
+		if err := webClient.Status().Update(ctx, arRevokeGranted); err != nil {
+			t.Fatalf("max-bounds external source revoke from Granted failed (check CEL cost budget): %v", err)
 		}
 	})
 
-	// 2. External source maxAge conditions at maximum bounds (8 maxAge + mixed with sub consistency) on 8th approval.
+	// 2. Target None grant: create (Target==""), 8th saturated approval, deny,
+	// and revoke from Approved.
+	t.Run("target None grant create, approve at bound 8, deny, and revoke", func(t *testing.T) {
+		ar := newPendingWithApprovals(t, targetNoneGrant, "", maxApprovals-1)
+		ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+			By:          maxExternalBy,
+			At:          metav1.Now(),
+			Entry:       targetEntryName,
+			RecordedBy:  webUsername,
+			DisplayName: pad256("Worst "),
+			Claims:      recordedClaims,
+		})
+		if err := webClient.Status().Update(ctx, ar); err != nil {
+			t.Fatalf("max-bounds target None 8th approval failed: %v", err)
+		}
+
+		arDeny := newPendingWithApprovals(t, targetNoneGrant, "", maxApprovals-1)
+		arDeny.Status.Phase = v1alpha1.PhaseDenied
+		arDeny.Status.Decision = &v1alpha1.Decision{
+			By:     maxExternalBy,
+			At:     metav1.Now(),
+			Entry:  targetEntryName,
+			Reason: maxReason,
+		}
+		if err := webClient.Status().Update(ctx, arDeny); err != nil {
+			t.Fatalf("max-bounds target None deny failed: %v", err)
+		}
+
+		arRevoke := newApprovedAtBound(t, targetNoneGrant, "")
+		arRevoke.Status.Phase = v1alpha1.PhaseRevoked
+		arRevoke.Status.Decision = &v1alpha1.Decision{
+			By:     maxExternalBy,
+			At:     metav1.Now(),
+			Entry:  targetEntryName,
+			Reason: maxReason,
+		}
+		if err := webClient.Status().Update(ctx, arRevoke); err != nil {
+			t.Fatalf("max-bounds target None revoke from Approved failed: %v", err)
+		}
+	})
+
+	// 3. Requester release (spec.released false -> true) at scale.
+	t.Run("requester release at maximum bounds", func(t *testing.T) {
+		ar := newGrantedAtBound(t, targetRequiredGrant, "app")
+		ar.Spec.Released = true
+		if err := requesterClient.Update(ctx, ar); err != nil {
+			t.Fatalf("max-bounds requester release failed (check CEL cost budget): %v", err)
+		}
+	})
+
+	// 4. External source maxAge conditions at maximum bounds (8 maxAge + mixed with sub consistency) on 8th approval.
 	t.Run("external source maxAge and sub consistency at maximum bounds", func(t *testing.T) {
 		for _, tc := range []struct {
 			name  string
@@ -449,92 +717,160 @@ func TestWorstCaseCELCostWithinLimits(t *testing.T) {
 				approvers, subVal, claims := buildMaxAgeApprovers(tc.mixed)
 				updateCatalog(t, approvers)
 				waitUntil(t, 10*time.Second, "VAP allows max-bounds "+tc.name, func() bool {
-					ar := newPendingWithApprovals(t, maxApprovals-1)
+					ar := newPendingWithApprovals(t, targetRequiredGrant, "app", maxApprovals-1)
 					ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
 						By:          testSource + ":" + subVal,
 						At:          metav1.Now(),
 						Entry:       maxAgeEntryName,
-						DisplayName: "Worst",
+						RecordedBy:  webUsername,
+						DisplayName: pad256("Worst "),
 						Claims:      claims,
 					})
 					err := webClient.Status().Update(ctx, ar)
-					if err != nil {
-						if strings.Contains(err.Error(), "cost limit") || strings.Contains(err.Error(), "budget") {
-							t.Fatalf("hit CEL cost budget: %v", err)
-						}
-						return false
-					}
-					return true
+					checkBudget(t, tc.name, err)
+					return err == nil
 				})
 			})
 		}
 	})
 
-	// 3. External source worst-case non-match (fails on the last notValue of the 8th condition, 8th approval).
+	// 5. External source worst-case non-match (fails on the last notValue of the 8th condition, 8th approval).
 	t.Run("external source non-match at maximum bounds", func(t *testing.T) {
 		updateCatalog(t, buildApprovers(testSource, false))
 		waitUntil(t, 10*time.Second, "VAP rejects non-matching max-bounds approval", func() bool {
-			ar := newPendingWithApprovals(t, maxApprovals-1)
+			ar := newPendingWithApprovals(t, targetRequiredGrant, "app", maxApprovals-1)
 			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
-				By:          testSource + ":" + pad256("sub-worst-"),
+				By:          maxExternalBy,
 				At:          metav1.Now(),
 				Entry:       targetEntryName,
-				DisplayName: "Worst",
+				RecordedBy:  webUsername,
+				DisplayName: pad256("Worst "),
 				Claims:      recordedClaims,
 			})
 			err := webClient.Status().Update(ctx, ar)
 			if err == nil {
 				return false
 			}
-			if strings.Contains(err.Error(), "cost limit") || strings.Contains(err.Error(), "budget") {
-				t.Fatalf("hit CEL cost budget: %v", err)
-			}
+			checkBudget(t, "external source non-match", err)
 			return strings.Contains(err.Error(), "bound to this identity source")
 		})
 	})
 
-	// 4. Direct Kubernetes worst-case 8th approval append, deny, and revoke with
-	// large caller identity (500 groups and 7 extra keys x 64 values, 256-char strings).
-	t.Run("kubernetes approve at bound 8, deny, and revoke with large caller identity", func(t *testing.T) {
+	// 6. Direct Kubernetes worst-case unset-phase direct append, 8th approval
+	// append, deny, and revoke (from Approved and Granted) with large caller
+	// identity (500 groups and 7 extra keys x 64 values, 256-char strings).
+	t.Run("kubernetes unset-phase direct append, approve at bound 8, deny, and revoke", func(t *testing.T) {
 		updateCatalog(t, buildApprovers("kubernetes", true))
-		waitUntil(t, 10*time.Second, "VAP allows max-bounds kubernetes approval", func() bool {
-			ar := newPendingWithApprovals(t, maxApprovals-1)
+
+		// Unset-phase direct append: k8sClient appends while oldPhase == "" and
+		// newPhase == "" (before controller transitions to Pending).
+		waitUntil(t, 10*time.Second, "VAP allows max-bounds kubernetes unset-phase direct append", func() bool {
+			ar := createMaxRequest(t, targetRequiredGrant, "app")
 			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
-				By:     "kubernetes:" + k8sCfg.Impersonate.UserName,
-				At:     metav1.Now(),
-				Entry:  targetEntryName,
-				Claims: recordedClaims,
+				By:         maxK8sBy,
+				At:         metav1.Now(),
+				Entry:      targetEntryName,
+				RecordedBy: k8sCfg.Impersonate.UserName,
+				Claims:     recordedClaims,
 			})
 			err := k8sClient.Status().Update(ctx, ar)
-			if err != nil {
-				if strings.Contains(err.Error(), "cost limit") || strings.Contains(err.Error(), "budget") {
-					t.Fatalf("hit CEL cost budget on kubernetes approve: %v", err)
-				}
-				return false
-			}
-			return true
+			checkBudget(t, "kubernetes unset-phase direct append", err)
+			return err == nil
 		})
 
-		arDeny := newPendingWithApprovals(t, maxApprovals-1)
+		// Unset-phase direct append at bound 8: pre-append 7 saturated k8s
+		// approvals while phase == "", then k8sClient appends the 8th.
+		arUnset8 := createMaxRequest(t, targetRequiredGrant, "app")
+		for i := range maxApprovals - 1 {
+			priorUser := pad256(fmt.Sprintf("prior-k8s-%02d-", i))
+			priorCfg := rest.CopyConfig(k8sCfg)
+			priorCfg.Impersonate.UserName = priorUser
+			priorClient, err := client.New(priorCfg, client.Options{Scheme: scheme})
+			if err != nil {
+				t.Fatalf("create prior k8s client %d: %v", i, err)
+			}
+			arUnset8.Status.Approvals = append(arUnset8.Status.Approvals, v1alpha1.Approval{
+				By:         "kubernetes:" + priorUser,
+				At:         metav1.Now(),
+				Entry:      targetEntryName,
+				RecordedBy: priorUser,
+				Claims:     recordedClaims,
+			})
+			if err := priorClient.Status().Update(ctx, arUnset8); err != nil {
+				t.Fatalf("unset-phase prior k8s approval %d failed: %v", i, err)
+			}
+		}
+		arUnset8.Status.Approvals = append(arUnset8.Status.Approvals, v1alpha1.Approval{
+			By:         maxK8sBy,
+			At:         metav1.Now(),
+			Entry:      targetEntryName,
+			RecordedBy: k8sCfg.Impersonate.UserName,
+			Claims:     recordedClaims,
+		})
+		if err := k8sClient.Status().Update(ctx, arUnset8); err != nil {
+			t.Fatalf("max-bounds kubernetes unset-phase 8th approval failed (check CEL cost budget): %v", err)
+		}
+
+		// Pending phase 8th approval append (with 7 saturated prior external approvals).
+		arPending := newPendingWithApprovals(t, targetRequiredGrant, "app", maxApprovals-1)
+		arPending.Status.Approvals = append(arPending.Status.Approvals, v1alpha1.Approval{
+			By:         maxK8sBy,
+			At:         metav1.Now(),
+			Entry:      targetEntryName,
+			RecordedBy: k8sCfg.Impersonate.UserName,
+			Claims:     recordedClaims,
+		})
+		if err := k8sClient.Status().Update(ctx, arPending); err != nil {
+			t.Fatalf("max-bounds kubernetes Pending 8th approval failed (check CEL cost budget): %v", err)
+		}
+
+		// Target None grant with direct Kubernetes 8th approval.
+		arNone := newPendingWithApprovals(t, targetNoneGrant, "", maxApprovals-1)
+		arNone.Status.Approvals = append(arNone.Status.Approvals, v1alpha1.Approval{
+			By:         maxK8sBy,
+			At:         metav1.Now(),
+			Entry:      targetEntryName,
+			RecordedBy: k8sCfg.Impersonate.UserName,
+			Claims:     recordedClaims,
+		})
+		if err := k8sClient.Status().Update(ctx, arNone); err != nil {
+			t.Fatalf("max-bounds kubernetes target None 8th approval failed (check CEL cost budget): %v", err)
+		}
+
+		arDeny := newPendingWithApprovals(t, targetRequiredGrant, "app", maxApprovals-1)
 		arDeny.Status.Phase = v1alpha1.PhaseDenied
 		arDeny.Status.Decision = &v1alpha1.Decision{
-			By:    "kubernetes:" + k8sCfg.Impersonate.UserName,
-			At:    metav1.Now(),
-			Entry: targetEntryName,
+			By:     maxK8sBy,
+			At:     metav1.Now(),
+			Entry:  targetEntryName,
+			Reason: maxReason,
 		}
 		if err := k8sClient.Status().Update(ctx, arDeny); err != nil {
 			t.Fatalf("max-bounds kubernetes deny failed (check CEL cost budget): %v", err)
 		}
 
-		arRevoke := newGrantedAtBound(t)
-		arRevoke.Status.Phase = v1alpha1.PhaseRevoked
-		arRevoke.Status.Decision = &v1alpha1.Decision{
-			By:    "kubernetes:" + k8sCfg.Impersonate.UserName,
-			At:    metav1.Now(),
-			Entry: targetEntryName,
+		arRevokeApproved := newApprovedAtBound(t, targetRequiredGrant, "app")
+		arRevokeApproved.Status.Phase = v1alpha1.PhaseRevoked
+		arRevokeApproved.Status.Decision = &v1alpha1.Decision{
+			By:     maxK8sBy,
+			At:     metav1.Now(),
+			Entry:  targetEntryName,
+			Reason: maxReason,
 		}
-		if err := k8sClient.Status().Update(ctx, arRevoke); err != nil {
-			t.Fatalf("max-bounds kubernetes revoke failed (check CEL cost budget): %v", err)
+		if err := k8sClient.Status().Update(ctx, arRevokeApproved); err != nil {
+			t.Fatalf("max-bounds kubernetes revoke from Approved failed (check CEL cost budget): %v", err)
+		}
+
+		arRevokeGranted := newGrantedAtBound(t, targetRequiredGrant, "app")
+		arRevokeGranted.Status.Phase = v1alpha1.PhaseRevoked
+		arRevokeGranted.Status.Decision = &v1alpha1.Decision{
+			By:     maxK8sBy,
+			At:     metav1.Now(),
+			Entry:  targetEntryName,
+			Reason: maxReason,
+		}
+		if err := k8sClient.Status().Update(ctx, arRevokeGranted); err != nil {
+			t.Fatalf("max-bounds kubernetes revoke from Granted failed (check CEL cost budget): %v", err)
 		}
 	})
 }

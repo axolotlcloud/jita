@@ -54,8 +54,8 @@ func (s *session) claimData(ac *v1alpha1.AccessCatalog) map[string]catalog.Claim
 		}
 		if claimName == "auth_time" && s.AuthTime > 0 {
 			out[claimName] = catalog.ClaimData{
-				Values:   []string{time.Unix(s.AuthTime, 0).UTC().Format(time.RFC3339)},
-				Complete: true,
+				Timestamp: time.Unix(s.AuthTime, 0).UTC().Format(time.RFC3339),
+				Unknown:   catalog.ClaimUnknownStale,
 			}
 			continue
 		}
@@ -212,6 +212,9 @@ func (s *Server) fitSessionCookie(sess *session, ac *v1alpha1.AccessCatalog) boo
 			continue
 		}
 		cd.Checked = notVals[k]
+		if len(cd.Checked) == 0 {
+			cd.Unknown = catalog.ClaimUnknownStale
+		}
 		sess.Claims[k] = cd
 	}
 	return fits()

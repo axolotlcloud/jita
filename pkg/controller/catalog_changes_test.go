@@ -27,8 +27,9 @@ import (
 // AccessCatalog, without the admission policy, so tests can edit or delete
 // the catalog under active grants.
 type catalogEnv struct {
-	ctx context.Context
-	c   client.Client
+	ctx          context.Context
+	c            client.Client
+	requesterUID string
 }
 
 func startCatalogEnv(t *testing.T, extraGrants ...v1alpha1.CatalogGrant) *catalogEnv {
@@ -44,12 +45,25 @@ func startCatalogEnv(t *testing.T, extraGrants ...v1alpha1.CatalogGrant) *catalo
 	}
 	var k8sAP v1alpha1.AccessProvider
 	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
-	startController(t, cfg, scheme, time.Hour, k8sprovider.New("jita", "jita-system"))
-	waitUntil(t, 15*time.Second, "kubernetes AccessProvider status populated", func() bool {
+	ssoSrc := &v1alpha1.IdentitySource{
+		ObjectMeta: metav1.ObjectMeta{Name: testSource},
+		Spec: v1alpha1.IdentitySourceSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-web"},
+		},
+	}
+	if err := c.Create(ctx, ssoSrc); err != nil {
+		t.Fatalf("create sso IdentitySource: %v", err)
+	}
+	startControllerWithSync(t, cfg, scheme, time.Hour, true, k8sprovider.New("jita", "jita-system"))
+	waitUntil(t, 15*time.Second, "kubernetes AccessProvider status and catalog sources populated", func() bool {
 		var ap v1alpha1.AccessProvider
-		return c.Get(ctx, types.NamespacedName{Name: "kubernetes"}, &ap) == nil && len(ap.Status.Grants) > 0
+		var curAC v1alpha1.AccessCatalog
+		return c.Get(ctx, types.NamespacedName{Name: "kubernetes"}, &ap) == nil &&
+			len(ap.Status.Grants) > 0 &&
+			c.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &curAC) == nil &&
+			curAC.Status.Sources[testSource] == webUsername
 	})
-	return &catalogEnv{ctx: ctx, c: c}
+	return &catalogEnv{ctx: ctx, c: c, requesterUID: saUID(t, ctx, c, testRequester)}
 }
 
 func (e *catalogEnv) request(t *testing.T, grant, target string, d time.Duration) types.NamespacedName {
@@ -57,12 +71,13 @@ func (e *catalogEnv) request(t *testing.T, grant, target string, d time.Duration
 	ar := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{GenerateName: grant + "-", Namespace: "jita"},
 		Spec: v1alpha1.AccessRequestSpec{
-			Requester: testRequester,
-			Subject:   testRequesterSubject(),
-			Grant:     grant,
-			Target:    target,
-			Duration:  dur(d),
-			Reason:    "test",
+			Requester:    testRequester,
+			RequesterUID: e.requesterUID,
+			Subject:      testRequesterSubject(),
+			Grant:        grant,
+			Target:       target,
+			Duration:     dur(d),
+			Reason:       "test",
 		},
 	}
 	if err := e.c.Create(e.ctx, ar); err != nil {
@@ -299,7 +314,7 @@ func TestNamespaceSelectorLifecycle(t *testing.T) {
 		create := func(grant, target string) types.NamespacedName {
 			ar := &v1alpha1.AccessRequest{
 				ObjectMeta: metav1.ObjectMeta{GenerateName: grant + "-", Namespace: "jita"},
-				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, Subject: testRequesterSubject(), Grant: grant, Target: target, Duration: dur(30 * time.Minute), Reason: "test"},
+				Spec:       v1alpha1.AccessRequestSpec{Requester: testRequester, RequesterUID: e.requesterUID, Subject: testRequesterSubject(), Grant: grant, Target: target, Duration: dur(30 * time.Minute), Reason: "test"},
 			}
 			if err := e.c.Create(e.ctx, ar); err != nil {
 				t.Fatalf("create request: %v", err)
@@ -426,6 +441,7 @@ func TestApproverNotValueAddedRevokes(t *testing.T) {
 			}
 			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
 				By:          testSource + ":sub-frank",
+				RecordedBy:  webUsername,
 				At:          metav1.Now(),
 				Entry:       "sso-approvers",
 				DisplayName: "Frank",
@@ -502,10 +518,11 @@ func TestInvalidApproverGrantsEmitsWarningEventAndMatchesNothing(t *testing.T) {
 			return err
 		}
 		ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
-			By:     "kubernetes:charlie",
-			At:     metav1.Now(),
-			Entry:  "broken-entry",
-			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "charlie"}},
+			By:         "kubernetes:charlie",
+			RecordedBy: "charlie",
+			At:         metav1.Now(),
+			Entry:      "broken-entry",
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "charlie"}},
 		})
 		return e.c.Status().Update(e.ctx, &ar)
 	})
@@ -535,10 +552,11 @@ func TestApproverAddedToSubjectsRevokesGrant(t *testing.T) {
 			return err
 		}
 		ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
-			By:     "kubernetes:" + botUser,
-			At:     metav1.Now(),
-			Entry:  "k8s-bot",
-			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: botUser}},
+			By:         "kubernetes:" + botUser,
+			RecordedBy: botUser,
+			At:         metav1.Now(),
+			Entry:      "k8s-bot",
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: botUser}},
 		})
 		return e.c.Status().Update(e.ctx, &ar)
 	})
@@ -568,6 +586,7 @@ func TestApproverMaxAgeLoweredRevokes(t *testing.T) {
 			now := metav1.Now()
 			ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
 				By:          testSource + ":sub-fresh",
+				RecordedBy:  webUsername,
 				At:          now,
 				Entry:       "sso-fresh",
 				DisplayName: "Fresh",
@@ -656,6 +675,7 @@ func TestMultipleApprovalsRechecked(t *testing.T) {
 			aliceApproval(time.Now()),
 			{
 				By:          testSource + ":sub-erin",
+				RecordedBy:  webUsername,
 				At:          metav1.Now(),
 				Entry:       "sso-erin",
 				DisplayName: "Erin",
@@ -677,5 +697,67 @@ func TestMultipleApprovalsRechecked(t *testing.T) {
 		})
 	})
 	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
+	e.waitBindingGone(t, granted)
+}
+
+func TestIdentitySourceDeletionRevokesActiveGrant(t *testing.T) {
+	e := startCatalogEnv(t)
+
+	key := e.request(t, "pod-exec", "app", 30*time.Minute)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var ar v1alpha1.AccessRequest
+		if err := e.c.Get(e.ctx, key, &ar); err != nil {
+			return err
+		}
+		ar.Status.Approvals = []v1alpha1.Approval{{
+			By:         testSource + ":sub-erin",
+			RecordedBy: webUsername,
+			At:         metav1.Now(),
+			Entry:      "sso-erin",
+			Claims:     map[string]v1alpha1.ClaimRecord{"sub": {Matched: "sub-erin"}},
+		}}
+		return e.c.Status().Update(e.ctx, &ar)
+	})
+	if err != nil {
+		t.Fatalf("approve via sso: %v", err)
+	}
+	granted := e.wait(t, key, v1alpha1.PhaseGranted, "")
+
+	// Deleting the IdentitySource removes it from AccessCatalog.status.sources
+	// via ProviderSyncReconciler, which triggers revocation of active grants.
+	var src v1alpha1.IdentitySource
+	if err := e.c.Get(e.ctx, types.NamespacedName{Name: testSource}, &src); err != nil {
+		t.Fatalf("get IdentitySource: %v", err)
+	}
+	if err := e.c.Delete(e.ctx, &src); err != nil {
+		t.Fatalf("delete IdentitySource: %v", err)
+	}
+	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonApproverRemoved)
+	e.waitBindingGone(t, granted)
+}
+
+func TestRequesterServiceAccountReplacementRevokesActiveGrant(t *testing.T) {
+	e := startCatalogEnv(t)
+
+	granted := e.grant(t, "pod-exec", "app", 30*time.Minute)
+
+	// Delete and recreate the requester ServiceAccount with the same name.
+	// Its new UID does not match spec.requesterUID, so the watch triggers
+	// revocation and deletes the RoleBinding.
+	var sa corev1.ServiceAccount
+	if err := e.c.Get(e.ctx, types.NamespacedName{Namespace: testRequester.Namespace, Name: testRequester.Name}, &sa); err != nil {
+		t.Fatalf("get requester ServiceAccount: %v", err)
+	}
+	if err := e.c.Delete(e.ctx, &sa); err != nil {
+		t.Fatalf("delete requester ServiceAccount: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "requester ServiceAccount deleted", func() bool {
+		return apierrors.IsNotFound(e.c.Get(e.ctx, types.NamespacedName{Namespace: testRequester.Namespace, Name: testRequester.Name}, &corev1.ServiceAccount{}))
+	})
+	if err := e.c.Create(e.ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: testRequester.Name, Namespace: testRequester.Namespace}}); err != nil {
+		t.Fatalf("recreate requester ServiceAccount: %v", err)
+	}
+
+	e.wait(t, client.ObjectKeyFromObject(&granted), v1alpha1.PhaseRevoked, ReasonRequesterChanged)
 	e.waitBindingGone(t, granted)
 }

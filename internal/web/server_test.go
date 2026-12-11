@@ -213,6 +213,7 @@ func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
 		Authenticators: map[string]Authenticator{testSource: auth},
 		Notifier:       disp,
 		SessionKeys:    []byte("0123456789abcdef0123456789abcdef-test-key"),
+		WriterUsername: "system:serviceaccount:jita-system:jita-web",
 		Now:            func() time.Time { return testNow },
 	})
 	if err != nil {
@@ -1003,6 +1004,131 @@ func TestClientKey(t *testing.T) {
 	cfg.TrustedProxies = nil
 	if err := cfg.setDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "trustedProxies") {
 		t.Fatalf("clientIPHeader without trustedProxies: err = %v", err)
+	}
+}
+
+func TestApprovalRecordedByAndWholeSecondTimestamp(t *testing.T) {
+	ac := testCatalog()
+	ac.Status.Sources = map[string]string{testSource: "system:serviceaccount:jita-system:jita-web"}
+	ac.Spec.Approvers = []v1alpha1.Approver{{
+		Name:   "sso-fresh",
+		Source: testSource,
+		When: []v1alpha1.ClaimCondition{
+			{Claim: "sub", Values: []string{"sub-erin"}},
+			{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}},
+		},
+	}}
+	ar := testRequest("pod-exec-ts", "pod-exec", "app", v1alpha1.PhasePending, "check timestamp")
+	e := newTestEnv(t, ac, testAccessProvider(), ar)
+	// Sub-second time right on the 5-minute boundary: 12:05:00.750Z with auth_time 12:00:00Z.
+	// Truncating once to whole seconds (12:05:00Z) must govern both matching and Approval.At.
+	e.srv.now = func() time.Time { return testNow.Add(5*time.Minute + 750*time.Millisecond) }
+	sess := e.session("sub-erin", 0)
+	sess.AuthTime = testNow.Unix()
+
+	rr := e.post("/requests/pod-exec-ts/approve", sess, confirmed(sess))
+	if rr.Code != http.StatusSeeOther {
+		t.Fatalf("POST approve = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
+	}
+	var got v1alpha1.AccessRequest
+	if err := e.c.Get(context.Background(), types.NamespacedName{Namespace: "jita", Name: "pod-exec-ts"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Status.Approvals) != 1 {
+		t.Fatalf("approvals = %+v, want 1", got.Status.Approvals)
+	}
+	ap := got.Status.Approvals[0]
+	if ap.RecordedBy != "system:serviceaccount:jita-system:jita-web" {
+		t.Fatalf("recordedBy = %q, want writer SA", ap.RecordedBy)
+	}
+	wantAt := testNow.Add(5 * time.Minute)
+	if !ap.At.Time.Equal(wantAt) {
+		t.Fatalf("approval.at = %s, want whole-second %s", ap.At.Format(time.RFC3339Nano), wantAt.Format(time.RFC3339Nano))
+	}
+	if !catalog.IsApprover(ac, "pod-exec", ap) {
+		t.Fatalf("controller IsApprover rejected approval written by jita-web: %+v", ap)
+	}
+}
+
+func TestMaxAgeOnlyClaimEvidenceDoesNotSatisfyNewNotValues(t *testing.T) {
+	ac := testCatalog()
+	ac.Spec.Approvers = []v1alpha1.Approver{{
+		Name:   "sso-ts-only",
+		Source: testSource,
+		When: []v1alpha1.ClaimCondition{
+			{Claim: "sub", Values: []string{"sub-erin"}},
+			{Claim: "login_ts", MaxAge: &metav1.Duration{Duration: 10 * time.Minute}},
+		},
+	}}
+	ar := testRequest("pod-exec-recency", "pod-exec", "app", v1alpha1.PhasePending, "check recency separation")
+	e := newTestEnv(t, ac, testAccessProvider(), ar)
+	recentTS := testNow.Add(-time.Minute).Format(time.RFC3339)
+	e.auth.claims = idClaims{
+		Issuer:   testIssuer,
+		Subject:  "sub-erin",
+		AuthTime: testNow.Add(-time.Minute).Unix(),
+		Claims: map[string]catalog.ClaimData{
+			"sub":      {Values: []string{"sub-erin"}, Complete: true},
+			"login_ts": {Values: []string{recentTS}, Complete: true},
+		},
+	}
+
+	// Sign in while login_ts is only tracked for maxAge.
+	rr := e.get("/login", nil)
+	if rr.Code != http.StatusFound {
+		t.Fatalf("GET /login = %d", rr.Code)
+	}
+	u, _ := url.Parse(rr.Header().Get("Location"))
+	cbReq := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(u.Query().Get("state")), nil)
+	for _, ck := range rr.Result().Cookies() {
+		cbReq.AddCookie(ck)
+	}
+	cbRR := e.do(cbReq)
+	if cbRR.Code != http.StatusSeeOther {
+		t.Fatalf("callback = %d", cbRR.Code)
+	}
+	var sc *http.Cookie
+	for _, ck := range cbRR.Result().Cookies() {
+		if ck.Name == sessionCookie {
+			sc = ck
+		}
+	}
+	if sc == nil {
+		t.Fatal("missing session cookie")
+	}
+	probe := httptest.NewRequest(http.MethodGet, "/", nil)
+	probe.AddCookie(sc)
+	var sess session
+	if !readCookie(probe, e.srv.sessions, sessionCookie, &sess) {
+		t.Fatal("could not read session cookie")
+	}
+	cd := sess.Claims["login_ts"]
+	if cd.Timestamp != recentTS || cd.Complete || len(cd.Values) != 0 || len(cd.Checked) != 0 || cd.Unknown != catalog.ClaimUnknownStale {
+		t.Fatalf("recency-only claim stored in session = %+v, want Timestamp=%q with Complete=false and Unknown=stale", cd, recentTS)
+	}
+
+	// Now switch login_ts to a notValues condition in the catalog (a new
+	// exclusion on a claim that was previously only kept for maxAge).
+	var liveAC v1alpha1.AccessCatalog
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: "default"}, &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	liveAC.Spec.Approvers[0].When[1] = v1alpha1.ClaimCondition{
+		Claim:     "login_ts",
+		NotValues: []string{"blocked-ts"},
+	}
+	if err := e.c.Update(context.Background(), &liveAC); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempting to approve with the old recency-only session must refuse and
+	// require a fresh sign-in rather than treating Timestamp as complete evidence.
+	approveRR := e.post("/requests/pod-exec-recency/approve", &sess, confirmed(&sess))
+	if approveRR.Code != http.StatusForbidden {
+		t.Fatalf("POST approve with recency-only session after new notValues = %d, want 403", approveRR.Code)
+	}
+	if !strings.Contains(approveRR.Body.String(), "Sign in again") && !strings.Contains(approveRR.Body.String(), "fresh") {
+		t.Fatalf("expected fresh sign-in guidance in 403 body, got: %s", approveRR.Body.String())
 	}
 }
 

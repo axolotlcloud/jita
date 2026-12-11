@@ -112,6 +112,16 @@ spec:
                 - name
                 - namespace
                 type: object
+              requesterUID:
+                description: |-
+                  RequesterUID is the UID of the creating ServiceAccount. The admission
+                  policy verifies it equals request.userInfo.uid at creation, and the
+                  controller checks the live ServiceAccount's UID before provisioning and
+                  while the grant is active so a deleted-and-recreated ServiceAccount of
+                  the same name cannot inherit a request or active grant.
+                maxLength: 64
+                minLength: 1
+                type: string
               subject:
                 description: |-
                   Subject records the AccessCatalog subject entry and verified claim values
@@ -182,11 +192,13 @@ spec:
             - grant
             - reason
             - requester
+            - requesterUID
             - subject
             type: object
             x-kubernetes-validations:
-            - message: requester and subject are immutable
-              rule: self.requester == oldSelf.requester && self.subject == oldSelf.subject
+            - message: requester, requesterUID, and subject are immutable
+              rule: self.requester == oldSelf.requester && self.requesterUID == oldSelf.requesterUID
+                && self.subject == oldSelf.subject
             - message: grant, target, duration, and reason are immutable
               rule: self.grant == oldSelf.grant && self.reason == oldSelf.reason &&
                 has(self.target) == has(oldSelf.target) && (!has(self.target) || self.target
@@ -276,11 +288,21 @@ spec:
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
+                    recordedBy:
+                      description: |-
+                        RecordedBy is the Kubernetes username of the API client that appended
+                        this approval (for external sources, the registered IdentitySource's
+                        ServiceAccount username). Verified against request.userInfo.username by
+                        the admission policy.
+                      maxLength: 340
+                      minLength: 1
+                      type: string
                   required:
                   - at
                   - by
                   - claims
                   - entry
+                  - recordedBy
                   type: object
                 maxItems: 8
                 type: array
@@ -427,6 +449,10 @@ spec:
           rule: '!has(oldSelf.status) || !has(oldSelf.status.phase) || !(oldSelf.status.phase
             in [''Denied'', ''Released'', ''Revoked'', ''Expired'']) || (has(self.status)
             && has(self.status.phase) && self.status.phase == oldSelf.status.phase)'
+        - message: status.provider is immutable once set
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.provider) || size(oldSelf.status.provider)
+            == 0 || (has(self.status) && has(self.status.provider) && self.status.provider
+            == oldSelf.status.provider)'
     served: true
     storage: true
     subresources:
