@@ -193,7 +193,13 @@ func TestReconcileRetriesTransientNamespaceGetError(t *testing.T) {
 				Clock:          func() time.Time { return now },
 			}
 
-			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tc.ar)}); err == nil {
+			res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tc.ar)})
+			if tc.phase == v1alpha1.PhaseGranted {
+				// Active grants retry on a short interval so expiry isn't delayed by backoff.
+				if err != nil || res.RequeueAfter <= 0 || res.RequeueAfter > catalogRetryInterval {
+					t.Fatalf("Reconcile = %+v, %v; want a requeue within %s and no error", res, err, catalogRetryInterval)
+				}
+			} else if err == nil {
 				t.Fatal("expected Reconcile to return an error to requeue with backoff, got nil")
 			}
 

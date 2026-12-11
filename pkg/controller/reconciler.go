@@ -547,7 +547,9 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	}
 	if err := p.Validate(ctx, ar, validated.Grant); err != nil {
 		if !errors.Is(err, provider.ErrRejected) {
-			return ctrl.Result{}, err
+			// Retry on a short interval, not error backoff, so expiry stays on time.
+			log.FromContext(ctx).Error(err, "provider validation failed; retrying", "provider", p.Name())
+			return ctrl.Result{RequeueAfter: min(catalogRetryInterval, ar.Status.ExpiresAt.Sub(r.now()))}, nil
 		}
 		return r.revokeCatalogChanged(ctx, ar, p, err)
 	}

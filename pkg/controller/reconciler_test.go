@@ -1433,12 +1433,12 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 
 	t.Run("defense-in-depth rejects hardcoded forbidden namespaces, unknown grant, bad provider config, missing approver, approval by a subject, and missing namespace", func(t *testing.T) {
 		cases := []struct {
-			name        string
-			spec        v1alpha1.AccessRequestSpec
-			approvedBy  string
-			approver    *v1alpha1.ApproverDetails
-			reason      string
-			denyEarly   bool
+			name       string
+			spec       v1alpha1.AccessRequestSpec
+			approvedBy string
+			approver   *v1alpha1.ApproverDetails
+			reason     string
+			denyEarly  bool
 		}{
 			{
 				name: "hardcoded forbidden jita even without a catalog forbidden list",
