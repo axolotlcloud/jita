@@ -18,9 +18,16 @@ on:
 
 permissions: {}
 
+# One release at a time, so image tags move in release order. A third release
+# queued behind two others replaces the pending one; axolotlcloud/releases then
+# reports its draft as unpublished, and re-running its workflow publishes it.
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   draft:
@@ -30,6 +37,8 @@ jobs:
       contents: write # read draft releases, which needs push access
     outputs:
       tag: ${{ steps.draft.outputs.tag }}
+      sha: ${{ steps.draft.outputs.sha }}
+      image-tags: ${{ steps.draft.outputs.image-tags }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -37,7 +46,9 @@ jobs:
           egress-policy: audit
           disable-sudo-and-containers: true
 
-      - name: Find the draft release
+      # The builds check out the tag's commit SHA, never the tag name: a bare
+      # name resolves to a branch of the same name before the tag.
+      - name: Find the draft release and its commit
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,19 +59,52 @@ jobs:
             echo "::error::${TAG} is not a vX.Y.Z tag."
             exit 1
           fi
+
+          if ! sha="$(gh api "repos/${GH_REPO}/commits/refs/tags/${TAG}" --jq .sha)"; then
+            echo "::error::Tag ${TAG} doesn't exist or can't be read."
+            exit 1
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Tag ${TAG} resolved to '${sha}', not a commit SHA."
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$sha" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag ${TAG} points to ${sha}, not to the pushed commit ${GITHUB_SHA}."
+            exit 1
+          fi
+
           # release-please creates the tag a moment before the draft release.
           draft=""
           for _ in 1 2 3 4 5 6; do
-            if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null)"; then
+            if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2> "$RUNNER_TEMP/gh-error")"; then
               break
             fi
             sleep 10
           done
           if [ "$draft" != "true" ]; then
-            echo "::error::${TAG} has no draft release; it is missing or already published."
+            cat "$RUNNER_TEMP/gh-error" >&2
+            echo "::error::${TAG} has no draft release; it is missing, already published, or unreadable."
             exit 1
           fi
-          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
+          # The X.Y image tag moves only to the highest vX.Y.Z tag in its series,
+          # so re-running or backfilling an older release can't move it back.
+          series="${TAG%.*}"
+          highest="$(gh api --paginate "repos/${GH_REPO}/git/matching-refs/tags/${series}." --jq '.[].ref' \
+            | sed 's|^refs/tags/||' | grep -E "^${series//./\\.}\\.[0-9]+$" | sort -V | tail -n 1)"
+          image_tags="type=semver,pattern={{version}},value=${TAG}"
+          if [ "$highest" = "$TAG" ]; then
+            image_tags+=$'\n'"type=semver,pattern={{major}}.{{minor}},value=${TAG}"
+          else
+            minor="${TAG#v}"
+            echo "::notice::${highest} is newer than ${TAG}, so the ${minor%.*} image tag stays on it."
+          fi
+
+          delimiter="EOF_$(openssl rand -hex 16)"
+          {
+            printf 'tag=%s\nsha=%s\n' "$TAG" "$sha"
+            printf 'image-tags<<%s\n%s\n%s\n' "$delimiter" "$image_tags" "$delimiter"
+          } >> "$GITHUB_OUTPUT"
 
   image:
     name: Image
@@ -74,8 +118,9 @@ jobs:
     uses: axolotlcloud/workflows/.github/workflows/container-image.yaml@ee2d24ada702e522cad29c2e8d28fd22ed03bea4 # v1.0.0
     with:
       image: ghcr.io/axolotlcloud/jita
-      ref: ${{ needs.draft.outputs.tag }}
-      tag_name: ${{ needs.draft.outputs.tag }}
+      ref: ${{ needs.draft.outputs.sha }}
+      # tag_name would always move X.Y, so pass the rules from the draft job.
+      tags: ${{ needs.draft.outputs.image-tags }}
 
   binaries:
     name: Binaries
@@ -86,7 +131,7 @@ jobs:
       attestations: write # publish build provenance attestations
     uses: axolotlcloud/workflows/.github/workflows/go-binaries.yaml@ee2d24ada702e522cad29c2e8d28fd22ed03bea4 # v1.0.0
     with:
-      ref: ${{ needs.draft.outputs.tag }}
+      ref: ${{ needs.draft.outputs.sha }}
       package: ./cmd/jita
       name: jita
 
@@ -122,23 +167,44 @@ jobs:
           DIGEST: ${{ needs.image.outputs.digest }}
         run: |
           VERSION="${TAG#v}"
-          cd dist
-          gh release upload "$TAG" jita-* checksums.txt --clobber
+          body="$(gh release view "$TAG" --json body --jq .body)"
+          gh release upload "$TAG" dist/jita-* dist/checksums.txt --clobber
           {
-            gh release view "$TAG" --json body --jq .body | sed '/^### Container image$/,$d'
+            sed '/^### Container image$/,$d' <<< "$body"
             printf '\n### Container image\n\n'
             printf '    ghcr.io/axolotlcloud/jita:%s\n    ghcr.io/axolotlcloud/jita@%s\n' "$VERSION" "$DIGEST"
-          } > notes.md
-          gh release edit "$TAG" --notes-file notes.md
+          } > "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
 
+      # Publishing locks the assets, so first require that the release is still
+      # a draft and holds exactly the files built here, byte for byte.
       - name: Publish the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.draft.outputs.tag }}
         run: |
+          expected="$(cd dist && sha256sum -- jita-* checksums.txt | awk '{ print $2 " sha256:" $1 }' | sort)"
+
+          check_release() {
+            local want_draft="$1" release actual
+            release="$(gh release view "$TAG" --json isDraft,assets)"
+            if [ "$(jq -r .isDraft <<< "$release")" != "$want_draft" ]; then
+              if [ "$want_draft" = true ]; then
+                echo "::error::${TAG} is no longer a draft; it was published outside this run."
+              else
+                echo "::error::${TAG} is still a draft after publishing."
+              fi
+              return 1
+            fi
+            actual="$(jq -r '.assets[] | "\(.name) \(.digest)"' <<< "$release" | sort)"
+            if [ "$actual" != "$expected" ]; then
+              diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true
+              echo "::error::${TAG}'s assets don't match the files built by this run."
+              return 1
+            fi
+          }
+
+          check_release true
           gh release edit "$TAG" --draft=false
-          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "false" ]; then
-            echo "::error::${TAG} is still a draft after publishing."
-            exit 1
-          fi
+          check_release false
