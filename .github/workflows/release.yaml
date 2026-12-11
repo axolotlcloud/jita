@@ -1,22 +1,70 @@
 name: release
 
-# axolotlcloud/releases publishes the GitHub release and its tag with the
-# axolotl-release app, which triggers this workflow to build and attach the
-# release assets.
+# axolotlcloud/releases runs release-please with the axolotl-release app, which
+# creates the vX.Y.Z tag and then a draft release for it. The tag push runs
+# this workflow, which attaches the assets and publishes the draft. Releases are
+# immutable once published, so the assets must be in place before that.
 on:
-  release:
-    types:
-      - published
+  push:
+    tags:
+      - v*
+  # Recovery only: build and publish an existing draft whose run didn't start.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the draft release to build and publish (vX.Y.Z)
+        required: true
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+  draft:
+    name: Draft release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # read draft releases, which needs push access
+    outputs:
+      tag: ${{ steps.draft.outputs.tag }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+          disable-sudo-and-containers: true
+
+      - name: Find the draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::${TAG} is not a vX.Y.Z tag."
+            exit 1
+          fi
+          # release-please creates the tag a moment before the draft release.
+          draft=""
+          for _ in 1 2 3 4 5 6; do
+            if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null)"; then
+              break
+            fi
+            sleep 10
+          done
+          if [ "$draft" != "true" ]; then
+            echo "::error::${TAG} has no draft release; it is missing or already published."
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
   image:
     name: Image
+    needs: draft
     permissions:
       contents: read
       packages: write # push the image and its attestations to GHCR
@@ -26,29 +74,31 @@ jobs:
     uses: axolotlcloud/workflows/.github/workflows/container-image.yaml@ee2d24ada702e522cad29c2e8d28fd22ed03bea4 # v1.0.0
     with:
       image: ghcr.io/axolotlcloud/jita
-      ref: ${{ github.ref_name }}
-      tag_name: ${{ github.ref_name }}
+      ref: ${{ needs.draft.outputs.tag }}
+      tag_name: ${{ needs.draft.outputs.tag }}
 
   binaries:
     name: Binaries
+    needs: draft
     permissions:
       contents: read
       id-token: write # request a Sigstore signing certificate
       attestations: write # publish build provenance attestations
     uses: axolotlcloud/workflows/.github/workflows/go-binaries.yaml@ee2d24ada702e522cad29c2e8d28fd22ed03bea4 # v1.0.0
     with:
-      ref: ${{ github.ref_name }}
+      ref: ${{ needs.draft.outputs.tag }}
       package: ./cmd/jita
       name: jita
 
-  release-assets:
-    name: Release assets
+  publish:
+    name: Publish release
     needs:
+      - draft
       - image
       - binaries
     runs-on: ubuntu-latest
     permissions:
-      contents: write # attach assets to the release and edit its notes
+      contents: write # attach assets, edit the notes, and publish the draft
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -62,19 +112,33 @@ jobs:
           name: ${{ needs.binaries.outputs.artifact-name }}
           path: dist
 
-      - name: Attach binaries and checksums to the release
+      # --clobber and replacing the image section let a failed run be re-run
+      # while the release is still a draft.
+      - name: Attach binaries, checksums, and the image digest
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.draft.outputs.tag }}
           DIGEST: ${{ needs.image.outputs.digest }}
         run: |
           VERSION="${TAG#v}"
           cd dist
-          gh release upload "$TAG" jita-* checksums.txt
+          gh release upload "$TAG" jita-* checksums.txt --clobber
           {
-            gh release view "$TAG" --json body --jq .body
+            gh release view "$TAG" --json body --jq .body | sed '/^### Container image$/,$d'
             printf '\n### Container image\n\n'
             printf '    ghcr.io/axolotlcloud/jita:%s\n    ghcr.io/axolotlcloud/jita@%s\n' "$VERSION" "$DIGEST"
           } > notes.md
           gh release edit "$TAG" --notes-file notes.md
+
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.draft.outputs.tag }}
+        run: |
+          gh release edit "$TAG" --draft=false
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "false" ]; then
+            echo "::error::${TAG} is still a draft after publishing."
+            exit 1
+          fi

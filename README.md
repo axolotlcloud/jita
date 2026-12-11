@@ -340,9 +340,9 @@ The controller doesn't rely on the policy alone: it computes `grantRef`, `grante
 
 ## Releases
 
-[axolotlcloud/releases](https://github.com/axolotlcloud/releases) runs [release-please](https://github.com/googleapis/release-please) for jita from the Conventional Commits on `main`, using this repository's `release-please-config.json` and `.release-please-manifest.json`. After each push to `main`, the `request-release` job in `ci.yaml` asks it to open or update a release pull request that bumps the version, updates `CHANGELOG.md`, and updates the version in `flake.nix` and the image tags in `config/controller/kustomization.yaml` and `config/web/kustomization.yaml`. While jita is below 1.0.0, `feat` commits bump the minor version and `fix` commits the patch version. Merging the release pull request creates the GitHub release and its `vX.Y.Z` tag. Nobody tags by hand.
+[axolotlcloud/releases](https://github.com/axolotlcloud/releases) runs [release-please](https://github.com/googleapis/release-please) for jita from the Conventional Commits on `main`, using this repository's `release-please-config.json` and `.release-please-manifest.json`. After each push to `main`, the `request-release` job in `ci.yaml` asks it to open or update a release pull request that bumps the version, updates `CHANGELOG.md`, and updates the version in `flake.nix` and the image tags in `config/controller/kustomization.yaml` and `config/web/kustomization.yaml`. While jita is below 1.0.0, `feat` commits bump the minor version and `fix` commits the patch version. Merging the release pull request creates the `vX.Y.Z` tag and a draft GitHub release for it. Nobody tags by hand.
 
-Publishing the release runs `release.yaml`, which publishes:
+Releases are immutable: once published, their assets and tag can't change. So the tag push runs `release.yaml`, which builds the assets, attaches them to the draft, and then publishes it. If that run fails, the release stays a draft until a re-run succeeds, and `axolotlcloud/releases` fails its hourly run while any draft is more than two hours old. If the run never started, run `release.yaml` manually with the tag. Each release has:
 
 - The container image `ghcr.io/axolotlcloud/jita:X.Y.Z` (also tagged `X.Y`) for `linux/amd64` and `linux/arm64`. The release notes list its digest; pin `ghcr.io/axolotlcloud/jita@sha256:...` for an immutable reference.
 - The `jita` CLI for Linux and macOS on amd64 and arm64 (`jita-<os>-<arch>`), with SHA-256 checksums in `checksums.txt`, attached to the [GitHub release](https://github.com/axolotlcloud/jita/releases).
@@ -377,6 +377,12 @@ Verify a downloaded CLI binary or `checksums.txt`:
 gh attestation verify jita-linux-amd64 \
   --repo axolotlcloud/jita \
   --signer-workflow axolotlcloud/workflows/.github/workflows/go-binaries.yaml
+```
+
+GitHub also attests each immutable release: the tag, its commit, and the attached assets. Check that a downloaded file is one of a release's assets:
+
+```sh
+gh release verify-asset vX.Y.Z jita-linux-amd64 --repo axolotlcloud/jita
 ```
 
 ## License
