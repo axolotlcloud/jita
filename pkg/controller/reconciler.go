@@ -168,10 +168,13 @@ func (r *AccessRequestReconciler) clearGrantIntent(uid types.UID) {
 	r.intentMu.Unlock()
 }
 
-// persistTightenedExpiryFallback makes a best-effort update of status.expiresAt
-// on an independent rollback budget so that even after a transient status-write
-// + revoke failure, a subsequent restart still observes the tighter deadline.
-func (r *AccessRequestReconciler) persistTightenedExpiryFallback(ctx context.Context, ar *v1alpha1.AccessRequest, limit time.Time) {
+// persistRevocationDueFallback makes a best-effort update of status.expiresAt
+// to an immediately due timestamp (<= now) on an independent rollback budget
+// when provider revocation fails transiently after an irreversible revoke
+// decision. Even if the controller restarts before the original deadline and
+// the catalog is unreachable, the next reconcile observes an immediately due
+// deadline before reading the catalog and retries cleanup right away.
+func (r *AccessRequestReconciler) persistRevocationDueFallback(ctx context.Context, ar *v1alpha1.AccessRequest) {
 	persistCtx, cancel := rollbackContext(ctx)
 	defer cancel()
 	var latest v1alpha1.AccessRequest
@@ -181,12 +184,34 @@ func (r *AccessRequestReconciler) persistTightenedExpiryFallback(ctx context.Con
 	if latest.UID != ar.UID || isTerminalPhase(latest.Status.Phase) {
 		return
 	}
-	if latest.Status.ExpiresAt != nil && !latest.Status.ExpiresAt.After(limit) {
+	due := r.now().Truncate(time.Second)
+	if latest.Status.ExpiresAt != nil && !latest.Status.ExpiresAt.After(due) {
 		return
 	}
-	expiresAt := metav1.NewTime(limit)
+	expiresAt := metav1.NewTime(due)
 	latest.Status.ExpiresAt = &expiresAt
 	_ = r.Status().Update(persistCtx, &latest)
+}
+
+// revokeAndTerminate latches an irreversible revocation decision in memory
+// before attempting provider revocation, runs Revoke on an independent
+// rollback budget, and transitions the request to its terminal phase. If
+// provider revocation fails transiently, it persists an immediately due
+// status.expiresAt fallback so neither same-reconciler retries nor restarts
+// before the original deadline can drop the revocation or wait on catalog I/O.
+func (r *AccessRequestReconciler) revokeAndTerminate(
+	ctx context.Context,
+	ar *v1alpha1.AccessRequest,
+	p provider.Provider,
+	phase v1alpha1.Phase,
+	reason, msg string,
+) (ctrl.Result, error) {
+	r.recordForcedRevoke(ar.UID, phase, reason, msg)
+	if err := r.rollbackRevoke(ctx, p, ar); err != nil {
+		r.persistRevocationDueFallback(ctx, ar)
+		return ctrl.Result{}, err
+	}
+	return r.rollbackSetPhase(ctx, ar, phase, metav1.ConditionFalse, reason, msg)
 }
 
 func isTerminalPhase(p v1alpha1.Phase) bool {
@@ -464,25 +489,20 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 			phase, reason, msg = intent.revokePhase, intent.revokeReason, intent.revokeMessage
 		}
 	}
-	if ar.Spec.Released {
-		phase, reason, msg = v1alpha1.PhaseReleased, "Released", "released by requester"
-	} else if (ar.Status.Phase == v1alpha1.PhaseGranted && ar.Status.ExpiresAt == nil) ||
-		(ar.Status.ExpiresAt != nil && !r.now().Before(ar.Status.ExpiresAt.Time)) {
-		phase, reason, msg = v1alpha1.PhaseExpired, "Expired", "grant expired"
-	} else if ar.Status.ExpiresAt != nil && phase == "" {
-		if m, ok := r.checkExpiry(ar, catalog.MaxDuration); !ok {
-			phase, reason, msg = v1alpha1.PhaseRevoked, ReasonMaxDurationExceeded, m
+	if phase == "" {
+		if ar.Spec.Released {
+			phase, reason, msg = v1alpha1.PhaseReleased, "Released", "released by requester"
+		} else if (ar.Status.Phase == v1alpha1.PhaseGranted && ar.Status.ExpiresAt == nil) ||
+			(ar.Status.ExpiresAt != nil && !r.now().Before(ar.Status.ExpiresAt.Time)) {
+			phase, reason, msg = v1alpha1.PhaseExpired, "Expired", "grant expired"
+		} else if ar.Status.ExpiresAt != nil {
+			if m, ok := r.checkExpiry(ar, catalog.MaxDuration); !ok {
+				phase, reason, msg = v1alpha1.PhaseRevoked, ReasonMaxDurationExceeded, m
+			}
 		}
 	}
 	if phase != "" {
-		r.recordForcedRevoke(ar.UID, phase, reason, msg)
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			if ar.Status.ExpiresAt != nil {
-				r.persistTightenedExpiryFallback(ctx, ar, ar.Status.ExpiresAt.Time)
-			}
-			return ctrl.Result{}, err
-		}
-		return r.rollbackSetPhase(ctx, ar, phase, metav1.ConditionFalse, reason, msg)
+		return r.revokeAndTerminate(ctx, ar, p, phase, reason, msg)
 	}
 
 	// Enforce a single structural invariant once status.expiresAt is known:
@@ -497,10 +517,7 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 		var ok bool
 		workCtx, workCancel, ok = r.activeGrantContext(ctx, ar.Status.ExpiresAt.Time)
 		if !ok {
-			if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-				return ctrl.Result{}, err
-			}
-			return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+			return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired")
 		}
 		defer workCancel()
 	}
@@ -521,10 +538,7 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 		var ok bool
 		catCtx, catCancel, ok = r.steadyStateContext(workCtx, ar.Status.ExpiresAt.Time)
 		if !ok {
-			if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-				return ctrl.Result{}, err
-			}
-			return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+			return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired")
 		}
 	}
 	ac, err := r.readCatalog(catCtx)
@@ -539,14 +553,11 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 		return ctrl.Result{RequeueAfter: catalogRetryInterval}, nil
 	}
 	if ac == nil {
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			return ctrl.Result{}, err
-		}
 		end := v1alpha1.PhaseRevoked
 		if ar.Status.Phase == v1alpha1.PhaseApproved {
 			end = v1alpha1.PhaseDenied
 		}
-		return r.rollbackSetPhase(ctx, ar, end, metav1.ConditionFalse, ReasonCatalogMissing, "the default AccessCatalog doesn't exist")
+		return r.revokeAndTerminate(ctx, ar, p, end, ReasonCatalogMissing, "the default AccessCatalog doesn't exist")
 	}
 	if ar.Status.Phase == v1alpha1.PhaseApproved {
 		return r.reconcileApproved(workCtx, ar, ac, p)
@@ -887,12 +898,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 			ar.Status.ExpiresAt = &expiresAt
 			tightCtx, tightCancel, alive := r.activeGrantContext(ctx, tightenedLimit)
 			if !alive {
-				r.recordForcedRevoke(ar.UID, v1alpha1.PhaseExpired, "Expired", "grant expired before activation")
-				if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-					r.persistTightenedExpiryFallback(ctx, ar, tightenedLimit)
-					return ctrl.Result{}, revErr
-				}
-				return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
+				return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired before activation")
 			}
 			defer tightCancel()
 			if err := r.Status().Update(tightCtx, ar); err != nil {
@@ -900,12 +906,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 				if !r.now().Before(tightenedLimit) {
 					endPhase, endReason, endMsg = v1alpha1.PhaseExpired, "Expired", "grant expired before activation"
 				}
-				r.recordForcedRevoke(ar.UID, endPhase, endReason, endMsg)
-				if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-					r.persistTightenedExpiryFallback(ctx, ar, tightenedLimit)
-					return ctrl.Result{}, revErr
-				}
-				return r.rollbackSetPhase(ctx, ar, endPhase, metav1.ConditionFalse, endReason, endMsg)
+				return r.revokeAndTerminate(ctx, ar, p, endPhase, endReason, endMsg)
 			}
 			ctx = tightCtx
 		}
@@ -914,36 +915,24 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	if uidOK, uidMsg, err := r.checkRequesterUID(ctx, ar); err != nil {
 		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "check requester ServiceAccount UID failed; retrying before expiry")
 	} else if !uidOK {
-		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonRequesterChanged, uidMsg)
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, ReasonRequesterChanged, uidMsg)
 	}
 
 	if len(ar.Status.Approvals) == 0 {
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approved request has no recorded approvals")
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "MissingApprover", "approved request has no recorded approvals")
 	}
 
 	if !found {
 		msg := fmt.Sprintf("grant %q is not in the AccessCatalog", ar.Spec.Grant)
 		logger.Info("denying approved request that failed AccessCatalog validation", "reason", msg)
-		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", msg)
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "CatalogValidationFailed", msg)
 	}
 
 	if grant.Provider != p.Name() {
 		msg := fmt.Sprintf("grant %q is now fulfilled by provider %q", grant.Name, grant.Provider)
 		logger.Info("denying approved request whose grant moved to another provider",
 			"recordedProvider", p.Name(), "catalogProvider", grant.Provider)
-		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonCatalogChanged, msg)
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, ReasonCatalogChanged, msg)
 	}
 
 	acceptance, ap, _, rejectMsg, err := r.checkGrantAccepted(ctx, ac, grant)
@@ -957,19 +946,13 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return ctrl.Result{RequeueAfter: providerValidationRetry}, nil
 	}
 	if acceptance == grantRejected {
-		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonGrantNotAccepted, rejectMsg)
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, ReasonGrantNotAccepted, rejectMsg)
 	}
 
 	validated, err := catalog.ValidateRequest(ar.Spec, ac, ap)
 	if err != nil {
 		logger.Info("denying approved request that failed AccessCatalog validation", "reason", err.Error())
-		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "CatalogValidationFailed", err.Error())
 	}
 
 	validCount, reason, msg, err := r.validateApprovals(ctx, ac, ar, true)
@@ -978,16 +961,10 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	}
 	if reason != "" {
 		logger.Info("denying approved request with invalid approval", "reason", reason, "detail", msg)
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, reason, msg)
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, reason, msg)
 	}
 	if !approvalsSatisfied(validCount) {
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approval requirements are not satisfied")
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "MissingApprover", "approval requirements are not satisfied")
 	}
 
 	if err := p.Validate(ctx, ar, validated.Grant); err != nil {
@@ -995,10 +972,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 			return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "provider validation failed; retrying before expiry")
 		}
 		logger.Info("denying approved request that failed provider validation", "provider", p.Name(), "reason", err.Error())
-		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", err.Error())
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "ProviderValidationFailed", err.Error())
 	}
 
 	// Clean up any stale grant from a deleted request that reused this name,
@@ -1014,10 +988,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 			msg := fmt.Sprintf("provider %q returned credential Secret in namespace %q, outside requester namespace %q",
 				p.Name(), wantCred.SecretRef.Namespace, ar.Spec.Requester.Namespace)
 			logger.Info("denying approved request with cross-namespace credential ref", "provider", p.Name(), "reason", msg)
-			if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-				return ctrl.Result{}, revErr
-			}
-			return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", msg)
+			return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "ProviderValidationFailed", msg)
 		}
 	}
 
@@ -1031,10 +1002,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	changed := r.prepareGrant(ar, p, validated, wantCred)
 	workCtx, workCancel, ok := r.activeGrantContext(ctx, ar.Status.ExpiresAt.Time)
 	if !ok {
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired before activation")
 	}
 	defer workCancel()
 
@@ -1046,10 +1014,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 
 	if ar.Status.Provider != validated.Grant.Provider {
 		msg := fmt.Sprintf("grant %q is now fulfilled by provider %q", validated.Grant.Name, validated.Grant.Provider)
-		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonCatalogChanged, msg)
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, ReasonCatalogChanged, msg)
 	}
 
 	// Recheck live uncached request state right before provisioning so a
@@ -1077,10 +1042,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	gctx := r.grantContext(ar, validated, ac)
 	if err := p.Grant(workCtx, gctx); err != nil {
 		if errors.Is(err, provider.ErrPermanent) {
-			if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-				return ctrl.Result{}, revErr
-			}
-			return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "GrantFailed", err.Error())
+			return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "GrantFailed", err.Error())
 		}
 		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "provider grant failed; retrying before expiry")
 	}
@@ -1169,10 +1131,7 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 
 	authCtx, authCancel, ok := r.steadyStateContext(ctx, ar.Status.ExpiresAt.Time)
 	if !ok {
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired")
 	}
 	check := r.evaluateGrantedState(authCtx, ar, ac, p)
 	authCancel()
@@ -1180,10 +1139,7 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		return r.retryBeforeExpiry(ctx, ar, p, check.transientErr, catalogRetryInterval, "recheck live grant authorization failed; retrying before expiry")
 	}
 	if check.revokePhase != "" {
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.rollbackSetPhase(ctx, ar, check.revokePhase, metav1.ConditionFalse, check.revokeReason, check.revokeMsg)
+		return r.revokeAndTerminate(ctx, ar, p, check.revokePhase, check.revokeReason, check.revokeMsg)
 	}
 
 	// Verify the current grant's live provider state and revoke on config drift
@@ -1195,10 +1151,7 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	// reconciles run.
 	verifyCtx, verifyCancel, ok := r.steadyStateContext(ctx, ar.Status.ExpiresAt.Time)
 	if !ok {
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired")
 	}
 	active, err := p.IsActive(verifyCtx, r.grantContext(ar, check.validated, ac))
 	verifyCancel()
@@ -1218,10 +1171,7 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 
 	sweepCtx, sweepCancel, ok := r.steadyStateContext(ctx, ar.Status.ExpiresAt.Time)
 	if !ok {
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired")
 	}
 	err = r.cleanupOrphansAll(sweepCtx, client.ObjectKeyFromObject(ar), ar.UID)
 	sweepCancel()
@@ -1632,18 +1582,12 @@ func (r *AccessRequestReconciler) retryBeforeExpiry(
 ) (ctrl.Result, error) {
 	if ar.Status.ExpiresAt == nil {
 		if ar.Status.Phase == v1alpha1.PhaseGranted {
-			if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-				return ctrl.Result{}, revErr
-			}
-			return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+			return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired")
 		}
 		return ctrl.Result{}, err
 	}
 	if !r.now().Before(ar.Status.ExpiresAt.Time) {
-		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired")
 	}
 	if err != nil {
 		log.FromContext(ctx).Error(err, msg, "provider", p.Name())
@@ -1708,10 +1652,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	// never sits between authorization and RoleBinding creation.
 	sweepCtx, sweepCancel, stillActive := r.steadyStateContext(ctx, ar.Status.ExpiresAt.Time)
 	if !stillActive {
-		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired")
 	}
 	err := r.cleanupOrphansAll(sweepCtx, client.ObjectKeyFromObject(ar), ar.UID)
 	sweepCancel()
@@ -1737,22 +1678,16 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 		return r.withdrawUnverifiedAndRequeue(ctx, ar, p, pub, nil, providerValidationRetry)
 	}
 	if prep.revokePhase != "" {
-		if revErr := r.rollbackRevoke(ctx, p, prep.live); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, prep.live, prep.revokePhase, metav1.ConditionFalse, prep.revokeReason, prep.revokeMsg)
+		return r.revokeAndTerminate(ctx, prep.live, p, prep.revokePhase, prep.revokeReason, prep.revokeMsg)
 	}
 
 	if err := pub.PreparePublish(ctx, r.grantContext(prep.live, prep.validated, prep.ac)); err != nil {
 		if errors.Is(err, provider.ErrPermanent) || errors.Is(err, provider.ErrGrantChanged) {
-			if revErr := r.rollbackRevoke(ctx, p, prep.live); revErr != nil {
-				return ctrl.Result{}, revErr
-			}
 			reason := "PublishFailed"
 			if errors.Is(err, provider.ErrGrantChanged) {
 				reason = ReasonCatalogChanged
 			}
-			return r.rollbackSetPhase(ctx, prep.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, reason, err.Error())
+			return r.revokeAndTerminate(ctx, prep.live, p, v1alpha1.PhaseRevoked, reason, err.Error())
 		}
 		if unpubErr := r.rollbackUnpublish(ctx, p, pub, prep.live); unpubErr != nil {
 			return ctrl.Result{}, errors.Join(err, unpubErr)
@@ -1777,16 +1712,10 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 		return r.withdrawUnverifiedAndRequeue(ctx, prep.live, p, pub, nil, providerValidationRetry)
 	}
 	if pre.revokePhase != "" {
-		if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, pre.live, pre.revokePhase, metav1.ConditionFalse, pre.revokeReason, pre.revokeMsg)
+		return r.revokeAndTerminate(ctx, pre.live, p, pre.revokePhase, pre.revokeReason, pre.revokeMsg)
 	}
 	if !sameGrantAuthorization(prep, pre) {
-		if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, pre.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged,
+		return r.revokeAndTerminate(ctx, pre.live, p, v1alpha1.PhaseRevoked, ReasonCatalogChanged,
 			"grant authorization or AccessCatalog changed before credential publication")
 	}
 
@@ -1796,24 +1725,18 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	// RoleBinding readable indefinitely before independent rollback runs.
 	pubCtx, pubCancel, stillActive := r.publishSequenceContext(ctx, pre.live.Status.ExpiresAt.Time)
 	if !stillActive {
-		if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
-			return ctrl.Result{}, revErr
-		}
-		return r.rollbackSetPhase(ctx, pre.live, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+		return r.revokeAndTerminate(ctx, pre.live, p, v1alpha1.PhaseExpired, "Expired", "grant expired")
 	}
 	defer pubCancel()
 
 	// Step 5: publish read access (RoleBinding Create ONLY).
 	if err := pub.Publish(pubCtx, r.grantContext(pre.live, pre.validated, pre.ac)); err != nil {
 		if errors.Is(err, provider.ErrPermanent) || errors.Is(err, provider.ErrGrantChanged) {
-			if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
-				return ctrl.Result{}, revErr
-			}
 			reason := "PublishFailed"
 			if errors.Is(err, provider.ErrGrantChanged) {
 				reason = ReasonCatalogChanged
 			}
-			return r.rollbackSetPhase(ctx, pre.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, reason, err.Error())
+			return r.revokeAndTerminate(ctx, pre.live, p, v1alpha1.PhaseRevoked, reason, err.Error())
 		}
 		if !errors.Is(err, provider.ErrPreBind) {
 			// Ambiguous binding write: Create may have committed before the
@@ -1833,26 +1756,26 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	post := r.evaluateLiveGrant(pubCtx, pre.live, p)
 	drift := !post.ok() || !sameGrantAuthorization(pre, post)
 	if drift {
-		if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
-			if post.transientErr != nil {
-				return ctrl.Result{}, errors.Join(post.transientErr, revErr)
-			}
-			return ctrl.Result{}, revErr
-		}
 		if post.deleted || post.phaseChanged {
+			if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
+				return ctrl.Result{}, revErr
+			}
 			return ctrl.Result{}, nil
 		}
 		if post.revokePhase != "" {
-			return r.rollbackSetPhase(ctx, post.live, post.revokePhase, metav1.ConditionFalse, post.revokeReason, post.revokeMsg)
+			return r.revokeAndTerminate(ctx, post.live, p, post.revokePhase, post.revokeReason, post.revokeMsg)
 		}
 		if post.transientErr != nil {
+			if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
+				return ctrl.Result{}, errors.Join(post.transientErr, revErr)
+			}
 			return r.retryBeforeExpiry(ctx, pre.live, p, post.transientErr, activeGrantRetryInterval, "post-publish live verification failed after rollback; retrying before expiry")
 		}
 		target := pre.live
 		if post.live != nil {
 			target = post.live
 		}
-		return r.rollbackSetPhase(ctx, target, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged,
+		return r.revokeAndTerminate(ctx, target, p, v1alpha1.PhaseRevoked, ReasonCatalogChanged,
 			"grant authorization or AccessCatalog changed during credential publication")
 	}
 
@@ -1903,10 +1826,7 @@ func requeueBefore(until, now time.Time, capDelay time.Duration) ctrl.Result {
 
 func (r *AccessRequestReconciler) revokeCatalogChanged(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider, cause error) (ctrl.Result, error) {
 	log.FromContext(ctx).Info("revoking grant the AccessCatalog no longer allows", "reason", cause.Error())
-	if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-		return ctrl.Result{}, err
-	}
-	return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged, cause.Error())
+	return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseRevoked, ReasonCatalogChanged, cause.Error())
 }
 
 func (r *AccessRequestReconciler) grantContext(ar *v1alpha1.AccessRequest, validated *catalog.ValidatedRequest, ac *v1alpha1.AccessCatalog) provider.GrantContext {
