@@ -17,8 +17,8 @@ defaults:
     shell: bash
 
 jobs:
-  test:
-    name: test # the main ruleset requires a check named exactly "test"
+  checks:
+    name: checks
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -54,16 +54,70 @@ jobs:
           kubectl kustomize examples > /dev/null
           kubectl kustomize deploy/web > /dev/null
 
-      - name: Test
-        run: |
-          KUBEBUILDER_ASSETS="$(go tool setup-envtest use -p path 1.37.x)"
-          export KUBEBUILDER_ASSETS
-          go test -race ./...
-
       - name: Lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
+
+  envtest:
+    name: test (Kubernetes ${{ matrix.kubernetes }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported Kubernetes version and the newest.
+        kubernetes:
+          - 1.33.x
+          - 1.37.x
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+          disable-sudo-and-containers: true
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        env:
+          KUBERNETES_VERSION: ${{ matrix.kubernetes }}
+        run: |
+          KUBEBUILDER_ASSETS="$(go tool setup-envtest use -p path "$KUBERNETES_VERSION")"
+          export KUBEBUILDER_ASSETS
+          go test -race ./...
+
+  test:
+    name: test # the main ruleset requires a check named exactly "test"
+    needs:
+      - checks
+      - envtest
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+          disable-sudo-and-containers: true
+
+      - name: Require every check and Kubernetes version to pass
+        env:
+          CHECKS: ${{ needs.checks.result }}
+          ENVTEST: ${{ needs.envtest.result }}
+        run: |
+          echo "checks: $CHECKS, envtest: $ENVTEST"
+          [ "$CHECKS" = success ] && [ "$ENVTEST" = success ]
 
   request-release:
     name: Request release

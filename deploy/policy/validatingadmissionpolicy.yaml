@@ -86,12 +86,14 @@ spec:
       expression: "params.spec.subjects.transformMapEntry(i, s, {s.name: true})"
     - name: storedSubjectEntry
       expression: "variables.storedSpec.?subject.?entry.orValue('')"
+    # Kubernetes 1.33 has no distinct(), so a repeated group or extra value
+    # fails transformMapEntry's duplicate-key check and the request is rejected.
     - name: userGroupsMap
-      expression: "request.userInfo.?groups.orValue([]).distinct().transformMapEntry(i, v, {v: true})"
+      expression: "request.userInfo.?groups.orValue([]).transformMapEntry(i, v, {v: true})"
     - name: userExtraMap
       expression: >-
         request.userInfo.?extra.orValue({}).transformMapEntry(k, vals,
-          {'extra.' + k: vals.distinct().transformMapEntry(i, v, {v: true})})
+          {'extra.' + k: vals.transformMapEntry(i, v, {v: true})})
     # Whether the calling Kubernetes identity matches any subject entry
     # covering this request's grant.
     - name: isSubjectForGrant
