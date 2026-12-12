@@ -161,6 +161,96 @@ A missing target namespace fails `namespaceSelector` validation. Because the adm
 
 Every created `RoleBinding` or `ClusterRoleBinding` has one subject: the request's `spec.requester`. Each binding is labeled with `jita.axolotl.cloud/request-namespace`, `jita.axolotl.cloud/request`, and `jita.axolotl.cloud/request-uid`. The provider only revokes or reports as active a binding whose labels match the request exactly, and deletes with a UID precondition so it never touches a binding it did not create for that request.
 
+## The talos provider
+
+The built-in `talos` provider mints short-lived Ed25519 Talos Linux client certificates signed by a dedicated jita signing CA and delivers a ready-to-use `talosconfig` via [credential delivery](#delivering-short-lived-credentials) (`key: talosconfig`, `envVar: TALOSCONFIG`). With `jita run`, pass `--allow-credential-env=TALOSCONFIG` to export `TALOSCONFIG` to `talosctl`, or invoke `talosctl --talosconfig "$JITA_CREDENTIAL_FILE"`.
+
+### Target modes
+
+The `talos` provider supports both `Required` and `None` target modes and sets `displayName: Default node (cluster-wide)`. Every `talos` grant in the `AccessCatalog` must set `target` explicitly:
+
+- `target: Required`: issues a `talosconfig` whose default `endpoints` and `nodes` point to the single node named by `spec.target` (looked up in `config.endpoints`). Requests naming a node outside `config.endpoints` are rejected. **This sets client defaults only — it is not a single-node security boundary**, because Talos `apid` forwards RPCs to other nodes in the cluster using the same client certificate.
+- `target: None`: issues a `talosconfig` containing all endpoints listed in `config.endpoints`; requests must omit `spec.target`.
+
+### Allowed roles
+
+Only read-only Talos access is allowed in `config.roles`:
+
+- `os:reader`
+
+`os:admin`, `os:impersonator`, `os:etcd:backup`, and `os:operator` are unconditionally rejected during grant validation and provisioning:
+
+- `os:admin` and `os:impersonator` grant full node administration or impersonation and are never handed to requesters.
+- `os:etcd:backup` and `os:operator` both authorize `EtcdSnapshot`, which streams the raw etcd database containing every Kubernetes `Secret` (including `jita-system/jita-talos-ca`). Neither role may be issued to a requester.
+
+Reboots (including `--mode powercycle`), etcd snapshots, and OS or Kubernetes upgrades are handled by the in-cluster Tier 2 controller using its own short-lived certificates rather than certificates handed to requesters.
+
+> **Mandatory cluster prerequisite (Talos RBAC):** Before enrolling the jita signing CA or issuing any credentials, verify that `machine.features.rbac: true` is enabled on **every** Talos node that trusts the jita CA **and every reachable `apid` forwarding destination** in the cluster. When Talos RBAC is disabled on a node, `apid` grants every role (including `os:admin`) to any accepted client certificate; moreover, when an ingress control-plane `apid` forwards a request to another node, it authenticates with its own TLS identity, so an RBAC-disabled destination injects all roles even if that destination never trusted the jita CA directly.
+
+Each minted certificate uses a fresh Ed25519 key pair, sets `Subject.Organization` to `config.roles` (`[os:reader]`), sets `ExtKeyUsage` strictly to `[ExtKeyUsageClientAuth]`, and sets `NotAfter` to the grant's `status.expiresAt`.
+
+### Grant configuration
+
+Example grant defaulting to a single node (client default only; certificate is cluster-wide):
+
+```yaml
+- name: talos-node-reader
+  provider: talos
+  defaultDuration: 15m
+  maxDuration: 1h
+  target: Required
+  config:
+    roles:
+      - os:reader
+    endpoints:
+      cp-1: 10.0.0.11
+      cp-2: 10.0.0.12
+      worker-1: 10.0.0.21
+```
+
+Example cluster-wide read-only grant:
+
+```yaml
+- name: talos-cluster-reader
+  provider: talos
+  defaultDuration: 15m
+  maxDuration: 30m
+  target: None
+  config:
+    roles:
+      - os:reader
+    endpoints:
+      cp-1: 10.0.0.11
+      cp-2: 10.0.0.12
+      cp-3: 10.0.0.13
+    contextName: prod-talos-reader
+```
+
+| Config field | Required | Description |
+| --- | --- | --- |
+| `roles` | Yes | Non-empty list of unique Talos roles (`os:reader` only). |
+| `endpoints` | Yes | Map of logical node name to Talos `apid` address (`IP`, `IP:port`, `hostname`, or `hostname:port`). When a port is present, `talosconfig` keeps it in `endpoints` and strips it for `nodes`. Keep this list restricted to intended endpoints/nodes. |
+| `contextName` | No | Context name written into `talosconfig`. Defaults to `jita-<grant>`. |
+| `serverCA` | No | PEM-encoded `CERTIFICATE`-only CA bundle embedded as `ca` in `talosconfig` to verify `apid`'s server certificate. Overrides the signing Secret's `ca.crt` / `tls.crt`. Non-certificate PEM blocks are rejected and parsed certificates are re-encoded cleanly. |
+
+Grant `config` is decoded strictly and unknown fields are rejected.
+
+### Signing CA, deployment, and revocation
+
+Install the standalone `talos` provider manifests in `deploy/providers/talos/`:
+
+```sh
+kubectl apply -k deploy/providers/talos
+```
+
+`deploy/providers/talos` runs `jita-controller` under a dedicated `jita-talos-provider` `ServiceAccount` with `--provider=talos` and `--sync-catalog-status=false`, keeping the Talos signing CA isolated from `jita-controller`, `jita-web`, and requester namespaces.
+
+- **Pinned CA storage boundary (`jita-system/jita-talos-ca`):** The `talos` provider reads its signing CA strictly from the `kubernetes.io/tls` Secret `jita-system/jita-talos-ca` (`tls.crt` and `tls.key`), and `deploy/providers/talos/rbac.yaml` grants only `jita-talos-provider` `get` access on that single `resourceName` in `jita-system`. Nothing copies the CA key elsewhere, and the provider rejects `jita-system` as a credential delivery or cleanup namespace so delivery RBAC and requesters never share the CA's namespace. Add the public certificate to Talos nodes via `machine.acceptedCAs` (and verify `machine.features.rbac: true` on every node and forwarding destination) rather than storing the Talos root `os` CA in Kubernetes. **Server CA requirement:** In the standard dedicated-client-CA install, `tls.crt` does not sign `apid`'s server certificate — populate the Secret's `ca.crt` key (or set `config.serverCA` per grant) with the public Talos OS CA that signs `apid`'s server certificate so `talosctl` can verify the TLS server chain. Both `tls.crt` and `ca.crt` must contain only `CERTIFICATE` PEM blocks; any non-certificate block is rejected and only re-encoded parsed certificates are embedded in `talosconfig`.
+- `--talos-credential-namespaces`: comma-separated allowlist of requester namespaces where the provider may deliver credential `Secret` objects (`jita-system` is rejected). Duplicate the `jita-talos-provider-credentials` `Role` and `RoleBinding` from `deploy/providers/talos/rbac.yaml` into each listed namespace.
+- `--talos-credential-cleanup-namespaces`: optional comma-separated list of retired requester namespaces kept in watch and orphan-cleanup scope (while rejecting new deliveries; `jita-system` is rejected) until drained.
+
+**Revocation and session lifetime:** Releasing or revoking a grant deletes the Kubernetes `Secret`, `Role`, and `RoleBinding`, which stops future credential retrieval only. Talos `apid` checks certificate `NotAfter` during TLS handshakes, not per-RPC on already-established gRPC connections or streams. For emergency revocation, remove the compromised CA from `machine.acceptedCAs` on every node and terminate existing `apid` sessions — rotating or deleting the Kubernetes CA `Secret` alone does not revoke already-issued certificates.
+
 ## Writing an out-of-tree provider
 
 External providers run as separate `Deployment` objects in `jita-system` alongside `jita-controller` and reuse `pkg/provider` and `pkg/controller`.
