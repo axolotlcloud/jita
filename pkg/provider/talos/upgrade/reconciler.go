@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -51,6 +52,21 @@ type cancelKey struct {
 	accessRequestUID types.UID
 }
 
+type pendingCompletion struct {
+	operation        v1alpha1.TalosUpgradeOperation
+	accessRequestUID types.UID
+	dispatchedAt     metav1.Time
+	nodeName         string
+	endpoint         string
+	completedAt      metav1.Time
+	nodeMessage      string
+	statusMessage    string
+	fromVersion      string
+	toVersion        string
+	etcdSnapshot     *v1alpha1.TalosEtcdSnapshotStatus
+	recordedAt       time.Time
+}
+
 // LiveGrantVerifier runs the core AccessRequest live authorization check
 // (uncached AccessRequest, AccessCatalog, requester ServiceAccount UID,
 // subjects, approvers, IdentitySources, AccessProvider acceptance, provider
@@ -86,9 +102,10 @@ type Reconciler struct {
 	// pre-flight and post-node health gates. Defaults to true when nil.
 	CheckK8sNodes *bool
 
-	mu        sync.Mutex
-	active    map[cancelKey]context.CancelFunc
-	cancelled map[cancelKey]time.Time
+	mu                 sync.Mutex
+	active             map[cancelKey]context.CancelFunc
+	cancelled          map[cancelKey]time.Time
+	pendingCompletions map[cancelKey]pendingCompletion
 }
 
 func (r *Reconciler) now() time.Time {
@@ -160,20 +177,123 @@ func (r *Reconciler) CancelActiveOnly(upgradeUID, accessRequestUID types.UID) {
 	r.mu.Lock()
 	cancel := r.active[key]
 	delete(r.cancelled, key)
+	delete(r.pendingCompletions, key)
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 }
 
-func (r *Reconciler) clearCancelled(upgradeUID, accessRequestUID types.UID) {
+func (r *Reconciler) clearUpgradeState(upgradeUID, accessRequestUID types.UID) {
 	if upgradeUID == "" || accessRequestUID == "" {
 		return
 	}
 	key := cancelKey{upgradeUID: upgradeUID, accessRequestUID: accessRequestUID}
 	r.mu.Lock()
 	delete(r.cancelled, key)
+	delete(r.pendingCompletions, key)
 	r.mu.Unlock()
+}
+
+func (r *Reconciler) recordPendingCompletion(u *v1alpha1.TalosUpgrade, pc pendingCompletion) {
+	if u.UID == "" || u.Status.AccessRequestUID == "" {
+		return
+	}
+	key := cancelKey{upgradeUID: u.UID, accessRequestUID: u.Status.AccessRequestUID}
+	pc.accessRequestUID = u.Status.AccessRequestUID
+	pc.recordedAt = r.now()
+	if pc.etcdSnapshot != nil {
+		pc.etcdSnapshot = pc.etcdSnapshot.DeepCopy()
+	}
+	r.mu.Lock()
+	if r.pendingCompletions == nil {
+		r.pendingCompletions = make(map[cancelKey]pendingCompletion)
+	}
+	r.prunePendingCompletionsLocked(pc.recordedAt)
+	r.pendingCompletions[key] = pc
+	r.mu.Unlock()
+}
+
+func (r *Reconciler) getPendingCompletion(upgradeUID, accessRequestUID types.UID) (pendingCompletion, bool) {
+	if upgradeUID == "" || accessRequestUID == "" {
+		return pendingCompletion{}, false
+	}
+	key := cancelKey{upgradeUID: upgradeUID, accessRequestUID: accessRequestUID}
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pc, ok := r.pendingCompletions[key]
+	if !ok {
+		return pendingCompletion{}, false
+	}
+	if now.Sub(pc.recordedAt) > cancelledTombstoneTTL {
+		delete(r.pendingCompletions, key)
+		return pendingCompletion{}, false
+	}
+	if pc.etcdSnapshot != nil {
+		pc.etcdSnapshot = pc.etcdSnapshot.DeepCopy()
+	}
+	return pc, true
+}
+
+func (r *Reconciler) prunePendingCompletionsLocked(now time.Time) {
+	for k, pc := range r.pendingCompletions {
+		if now.Sub(pc.recordedAt) > cancelledTombstoneTTL {
+			delete(r.pendingCompletions, k)
+		}
+	}
+	for len(r.pendingCompletions) >= maxCancelledEntries {
+		var oldestKey cancelKey
+		var oldestTime time.Time
+		first := true
+		for k, pc := range r.pendingCompletions {
+			if first || pc.recordedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = pc.recordedAt
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(r.pendingCompletions, oldestKey)
+	}
+}
+
+// applyPendingCompletion restores an in-memory completed outcome (such as a
+// completed EtcdSnapshot or UpgradeK8s whose post-op status write timed out)
+// onto the matching Running TalosUpgrade without replaying any RPC.
+func (r *Reconciler) applyPendingCompletion(u *v1alpha1.TalosUpgrade) (string, bool) {
+	pc, ok := r.getPendingCompletion(u.UID, u.Status.AccessRequestUID)
+	if !ok {
+		return "", false
+	}
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning ||
+		u.Spec.Operation != pc.operation ||
+		u.Status.AccessRequestUID != pc.accessRequestUID ||
+		len(u.Status.Nodes) == 0 ||
+		u.Status.Nodes[0].Name != pc.nodeName ||
+		u.Status.Nodes[0].Endpoint != pc.endpoint ||
+		!sameMetaTime(u.Status.Nodes[0].DispatchedAt, &pc.dispatchedAt) {
+		return "", false
+	}
+	done := pc.completedAt
+	u.Status.CurrentNode = ""
+	u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSucceeded
+	u.Status.Nodes[0].CompletedAt = &done
+	u.Status.Nodes[0].Message = pc.nodeMessage
+	if pc.etcdSnapshot != nil {
+		u.Status.EtcdSnapshot = pc.etcdSnapshot.DeepCopy()
+	}
+	if pc.fromVersion != "" {
+		u.Status.CurrentVersion = pc.fromVersion
+		u.Status.Nodes[0].FromVersion = pc.fromVersion
+	}
+	if pc.toVersion != "" {
+		u.Status.Nodes[0].ToVersion = pc.toVersion
+	}
+	u.Status.Message = pc.statusMessage
+	return pc.statusMessage, true
 }
 
 func (r *Reconciler) pruneCancelledLocked(now time.Time) {
@@ -298,7 +418,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	if u.Status.Phase.IsTerminal() {
-		r.clearCancelled(u.UID, u.Status.AccessRequestUID)
+		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
+		return ctrl.Result{}, nil
+	}
+
+	// If a non-replayable operation (EtcdSnapshot or UpgradeK8s) already
+	// completed in this controller process and only its post-operation status
+	// write timed out or conflicted on metadata, persist the known completion
+	// directly without replaying any RPC or overwriting a newer terminal state.
+	if msg, ok := r.applyPendingCompletion(&u); ok {
+		if err := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseSucceeded, msg); err != nil {
+			if errors.Is(err, errStaleStatusWrite) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -1164,7 +1298,10 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseHealthCheck
 		u.Status.Nodes[0].Message = "verifying post-upgrade cluster health"
 		if err := r.persistStatus(ctx, u); err != nil {
-			return err
+			if !errors.Is(err, errStatusPersist) {
+				return err
+			}
+			log.FromContext(ctx).Error(err, "transient error persisting UpgradeK8s health-check phase; continuing post-upgrade verification")
 		}
 		postAuth, err := r.verifyLiveAuthorization(ctx, u)
 		if err != nil {
@@ -1190,6 +1327,19 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 	u.Status.Nodes[0].CompletedAt = &done
 	u.Status.Nodes[0].Message = summary
 	u.Status.Message = summary
+	if !u.Spec.UpgradeK8s.DryRun && len(u.Status.Nodes) > 0 && u.Status.Nodes[0].DispatchedAt != nil {
+		r.recordPendingCompletion(u, pendingCompletion{
+			operation:     u.Spec.Operation,
+			dispatchedAt:  *u.Status.Nodes[0].DispatchedAt,
+			nodeName:      u.Status.Nodes[0].Name,
+			endpoint:      u.Status.Nodes[0].Endpoint,
+			completedAt:   done,
+			nodeMessage:   summary,
+			statusMessage: summary,
+			fromVersion:   fromVer,
+			toVersion:     targetVer.String(),
+		})
+	}
 	return r.persistStatus(ctx, u)
 }
 
@@ -1318,6 +1468,18 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 	u.Status.Nodes[0].CompletedAt = &done
 	u.Status.Nodes[0].Message = fmt.Sprintf("saved %s (%d bytes)", res.FileName, res.SizeBytes)
 	u.Status.Message = fmt.Sprintf("saved etcd snapshot %s (%d bytes)", res.FileName, res.SizeBytes)
+	if len(u.Status.Nodes) > 0 && u.Status.Nodes[0].DispatchedAt != nil {
+		r.recordPendingCompletion(u, pendingCompletion{
+			operation:     u.Spec.Operation,
+			dispatchedAt:  *u.Status.Nodes[0].DispatchedAt,
+			nodeName:      u.Status.Nodes[0].Name,
+			endpoint:      u.Status.Nodes[0].Endpoint,
+			completedAt:   done,
+			nodeMessage:   u.Status.Nodes[0].Message,
+			statusMessage: u.Status.Message,
+			etcdSnapshot:  u.Status.EtcdSnapshot,
+		})
+	}
 	return r.persistStatus(ctx, u)
 }
 
@@ -1741,25 +1903,18 @@ func (r *Reconciler) finishTerminal(ctx context.Context, u *v1alpha1.TalosUpgrad
 		Message:            u.Status.Message,
 	})
 
-	key := cancelKey{upgradeUID: u.UID, accessRequestUID: u.Status.AccessRequestUID}
 	if err := r.persistStatus(ctx, u); err != nil {
 		if errors.Is(err, errUpgradeReplaced) || apierrors.IsNotFound(err) {
-			r.mu.Lock()
-			delete(r.cancelled, key)
-			r.mu.Unlock()
+			r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 			return nil
 		}
 		if errors.Is(err, errStaleStatusWrite) && u.Status.Phase.IsTerminal() {
-			r.mu.Lock()
-			delete(r.cancelled, key)
-			r.mu.Unlock()
+			r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 			return nil
 		}
 		return err
 	}
-	r.mu.Lock()
-	delete(r.cancelled, key)
-	r.mu.Unlock()
+	r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 	return nil
 }
 
@@ -1817,22 +1972,159 @@ func upgradePhaseRank(p v1alpha1.TalosUpgradePhase) int {
 	}
 }
 
-// clearNotDispatchedFence resets a node's dispatch fence using optimistic
-// concurrency when live authorization failed BEFORE any mutating/snapshot RPC
-// was invoked (for example errAwaitingValidation at the RPC boundary), allowing
-// the next reconcile to retry cleanly without hitting an ambiguous fence.
+// clearNotDispatchedFence resets a node's dispatch fence using conditional
+// optimistic concurrency when live authorization failed BEFORE any
+// mutating/snapshot RPC was invoked (for example errAwaitingValidation at the
+// RPC boundary). On a metadata-only 409 conflict (such as an annotation
+// update), it retries against the fresh ResourceVersion ONLY if the live UID,
+// grant binding, Running phase, and exact fence/progress status are unchanged,
+// never clobbering newer dispatch, completion, or cancellation.
 func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int, msg string) error {
-	u.Status.CurrentNode = ""
-	if idx >= 0 && idx < len(u.Status.Nodes) {
-		u.Status.Nodes[idx].DispatchedAt = nil
-		u.Status.Nodes[idx].StartedAt = nil
-		u.Status.Nodes[idx].PreBootID = ""
-		u.Status.Nodes[idx].NodeIdentity = ""
-		u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhasePending
-		u.Status.Nodes[idx].Message = msg
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	defer cancel()
+
+	expectedStatus := u.Status.DeepCopy()
+	desiredStatus := expectedStatus.DeepCopy()
+	desiredStatus.CurrentNode = ""
+	if idx >= 0 && idx < len(desiredStatus.Nodes) {
+		desiredStatus.Nodes[idx].DispatchedAt = nil
+		desiredStatus.Nodes[idx].StartedAt = nil
+		desiredStatus.Nodes[idx].PreBootID = ""
+		desiredStatus.Nodes[idx].NodeIdentity = ""
+		desiredStatus.Nodes[idx].Phase = v1alpha1.TalosNodePhasePending
+		desiredStatus.Nodes[idx].Message = msg
 	}
-	u.Status.Message = msg
-	return r.persistStatus(ctx, u)
+	desiredStatus.Message = msg
+
+	candidate := u.DeepCopy()
+	candidate.Status = *desiredStatus
+
+	for attempt := 0; attempt < 3; attempt++ {
+		if candidate.ResourceVersion != "" {
+			err := r.Status().Update(writeCtx, candidate)
+			if err == nil {
+				u.Status = candidate.Status
+				u.ResourceVersion = candidate.ResourceVersion
+				return nil
+			}
+			if !apierrors.IsConflict(err) {
+				return fmt.Errorf("%w: %w", errStatusPersist, err)
+			}
+		}
+
+		var latest v1alpha1.TalosUpgrade
+		if err := r.reader().Get(writeCtx, client.ObjectKeyFromObject(u), &latest); err != nil {
+			return fmt.Errorf("%w: %w", errStatusPersist, err)
+		}
+		if latest.UID != u.UID || !latest.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (UID mismatch or deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
+		}
+		if latest.Status.Phase.IsTerminal() {
+			u.Status = latest.Status
+			u.ResourceVersion = latest.ResourceVersion
+			if latest.Status.Phase == v1alpha1.TalosUpgradePhaseCancelled {
+				return errRequestCancelled
+			}
+			return errStaleStatusWrite
+		}
+		if !sameFenceStatus(&latest.Status, expectedStatus) {
+			u.Status = latest.Status
+			u.ResourceVersion = latest.ResourceVersion
+			return errStaleStatusWrite
+		}
+
+		latest.Status = *desiredStatus
+		candidate = &latest
+	}
+	if err := r.Status().Update(writeCtx, candidate); err != nil {
+		if apierrors.IsConflict(err) {
+			return errStaleStatusWrite
+		}
+		return fmt.Errorf("%w: %w", errStatusPersist, err)
+	}
+	u.Status = candidate.Status
+	u.ResourceVersion = candidate.ResourceVersion
+	return nil
+}
+
+func sameFenceStatus(latest, expected *v1alpha1.TalosUpgradeStatus) bool {
+	if latest == nil || expected == nil {
+		return false
+	}
+	if latest.Phase != v1alpha1.TalosUpgradePhaseRunning || expected.Phase != v1alpha1.TalosUpgradePhaseRunning {
+		return false
+	}
+	if latest.AccessRequestName != expected.AccessRequestName ||
+		latest.AccessRequestUID != expected.AccessRequestUID ||
+		latest.Grant != expected.Grant ||
+		latest.ApprovedPlanDigest != expected.ApprovedPlanDigest ||
+		latest.CurrentNode != expected.CurrentNode ||
+		latest.CurrentVersion != expected.CurrentVersion ||
+		latest.TargetVersion != expected.TargetVersion ||
+		latest.Message != expected.Message {
+		return false
+	}
+	if !maps.Equal(latest.ApprovedEndpoints, expected.ApprovedEndpoints) ||
+		!slices.Equal(latest.ApprovedEtcdEndpoints, expected.ApprovedEtcdEndpoints) {
+		return false
+	}
+	if !sameMetaTime(latest.AuthorizedAt, expected.AuthorizedAt) ||
+		!sameMetaTime(latest.ExpiresAt, expected.ExpiresAt) ||
+		!sameMetaTime(latest.StartedAt, expected.StartedAt) ||
+		!sameMetaTime(latest.CompletedAt, expected.CompletedAt) {
+		return false
+	}
+	if !sameSnapshotStatus(latest.EtcdSnapshot, expected.EtcdSnapshot) {
+		return false
+	}
+	if len(latest.Nodes) != len(expected.Nodes) {
+		return false
+	}
+	for i := range latest.Nodes {
+		a, b := latest.Nodes[i], expected.Nodes[i]
+		if a.Name != b.Name ||
+			a.Endpoint != b.Endpoint ||
+			a.Phase != b.Phase ||
+			a.FromVersion != b.FromVersion ||
+			a.ToVersion != b.ToVersion ||
+			a.PreBootID != b.PreBootID ||
+			a.NodeIdentity != b.NodeIdentity ||
+			a.Message != b.Message ||
+			!sameMetaTime(a.DispatchedAt, b.DispatchedAt) ||
+			!sameMetaTime(a.StartedAt, b.StartedAt) ||
+			!sameMetaTime(a.CompletedAt, b.CompletedAt) {
+			return false
+		}
+	}
+	if len(latest.Conditions) != len(expected.Conditions) {
+		return false
+	}
+	for i := range latest.Conditions {
+		a, b := latest.Conditions[i], expected.Conditions[i]
+		if a.Type != b.Type ||
+			a.Status != b.Status ||
+			a.ObservedGeneration != b.ObservedGeneration ||
+			a.Reason != b.Reason ||
+			a.Message != b.Message ||
+			!sameMetaTime(&a.LastTransitionTime, &b.LastTransitionTime) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameMetaTime(a, b *metav1.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Time.Equal(b.Time)
+}
+
+func sameSnapshotStatus(a, b *v1alpha1.TalosEtcdSnapshotStatus) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 // persistFailure persists a node/pre-flight failure status before returning
@@ -1861,6 +2153,7 @@ func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade
 		if candidate.ResourceVersion != "" {
 			err := r.Status().Update(writeCtx, candidate)
 			if err == nil {
+				u.Status = candidate.Status
 				u.ResourceVersion = candidate.ResourceVersion
 				return nil
 			}
@@ -1956,6 +2249,7 @@ func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade
 		}
 		return fmt.Errorf("%w: %w", errStatusPersist, err)
 	}
+	u.Status = candidate.Status
 	u.ResourceVersion = candidate.ResourceVersion
 	return nil
 }
