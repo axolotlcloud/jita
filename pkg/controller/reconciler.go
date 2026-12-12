@@ -738,7 +738,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
+		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
 	}
 
 	// The pending deadline is an approval deadline. Trust the controller-owned
@@ -759,7 +759,8 @@ func (r *AccessRequestReconciler) reconcileApproved(
 				return ctrl.Result{}, err
 			}
 		}
-		return r.setApprovalTimedOut(ctx, ar)
+		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "ApprovalTimedOut",
+			fmt.Sprintf("request was not approved within %s", r.pendingTimeout()))
 	}
 
 	if uidOK, uidMsg, err := r.checkRequesterUID(ctx, ar); err != nil {
@@ -824,6 +825,34 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
 	}
 
+	// If step 1 previously recorded grantedAt/expiresAt and the catalog has
+	// since shortened the allowed duration, tighten expiresAt and ctx right
+	// away so subsequent validation, cleanup, and status writes cannot outlive
+	// the shortened expiry.
+	preparedStatusDirty := false
+	if ar.Status.Provider == p.Name() && ar.Status.GrantedAt != nil && ar.Status.ExpiresAt != nil {
+		now := r.now().UTC().Truncate(time.Second)
+		start := ar.Status.GrantedAt.Time
+		if start.After(now) {
+			start = now
+		}
+		limit := start.Add(validated.Duration).Truncate(time.Second)
+		if ar.Status.ExpiresAt.After(limit) {
+			expiresAt := metav1.NewTime(limit)
+			ar.Status.ExpiresAt = &expiresAt
+			preparedStatusDirty = true
+			tightCtx, tightCancel, ok := r.activeGrantContext(ctx, limit)
+			if !ok {
+				if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
+					return ctrl.Result{}, revErr
+				}
+				return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
+			}
+			defer tightCancel()
+			ctx = tightCtx
+		}
+	}
+
 	validCount, reason, msg, err := r.validateApprovals(ctx, ac, ar, true)
 	if err != nil {
 		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "validate approvals failed; retrying before expiry")
@@ -877,9 +906,21 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	// expiresAt via optimistic concurrency before provisioning so a crash or
 	// concurrent release/revoke always knows which grant to revoke. The
 	// controller computes all fields itself; whatever else is in status doesn't
-	// count.
-	if changed := r.prepareGrant(ar, p, validated, wantCred); changed {
-		if err := r.Status().Update(ctx, ar); err != nil {
+	// count. Derive the grant-lifetime workCtx BEFORE writing status so a
+	// shortened expiry caps the status write too and triggers immediate
+	// independent revocation if the response stalls past expiry.
+	changed := r.prepareGrant(ar, p, validated, wantCred) || preparedStatusDirty
+	workCtx, workCancel, ok := r.activeGrantContext(ctx, ar.Status.ExpiresAt.Time)
+	if !ok {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
+	}
+	defer workCancel()
+
+	if changed {
+		if err := r.Status().Update(workCtx, ar); err != nil {
 			return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "persist prepared grant status failed; retrying before expiry")
 		}
 	}
@@ -891,15 +932,6 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		}
 		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonCatalogChanged, msg)
 	}
-
-	workCtx, workCancel, ok := r.activeGrantContext(ctx, ar.Status.ExpiresAt.Time)
-	if !ok {
-		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
-	}
-	defer workCancel()
 
 	// Recheck live uncached request state right before provisioning so a
 	// concurrent revocation, release, or deletion observed after step 1 does
@@ -1659,21 +1691,25 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	// withdraw read access FIRST on its own dedicated rollback context before
 	// attempting any follow-up AccessRequest read or full revocation so a
 	// stalled read can never starve withdrawal of the committed RoleBinding.
+	// Skip or expiry-cap the optional follow-up AccessRequest GET so a stalled
+	// read can never delay full Secret and Role cleanup past expiresAt.
 	setCredentialPublishedCondition(post.live, metav1.ConditionTrue, "Published", "credential read access published and verified")
 	if err := r.Status().Update(pubCtx, post.live); err != nil {
 		if unpubErr := r.rollbackUnpublish(ctx, p, pub, post.live); unpubErr != nil {
 			return ctrl.Result{}, errors.Join(err, unpubErr)
 		}
-		checkCtx, checkCancel := rollbackContext(ctx)
-		var cur v1alpha1.AccessRequest
-		getErr := r.reader().Get(checkCtx, client.ObjectKeyFromObject(post.live), &cur)
-		checkCancel()
-		if apierrors.IsNotFound(getErr) ||
-			(getErr == nil && (cur.UID != post.live.UID || !cur.DeletionTimestamp.IsZero() || cur.Spec.Released || cur.Status.Phase != v1alpha1.PhaseGranted)) {
-			if revErr := r.rollbackRevoke(ctx, p, post.live); revErr != nil {
-				return ctrl.Result{}, errors.Join(err, revErr)
+		if remaining := post.live.Status.ExpiresAt.Sub(r.now()); remaining > 0 {
+			checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), min(publishRollbackTimeout, remaining))
+			var cur v1alpha1.AccessRequest
+			getErr := r.reader().Get(checkCtx, client.ObjectKeyFromObject(post.live), &cur)
+			checkCancel()
+			if apierrors.IsNotFound(getErr) ||
+				(getErr == nil && (cur.UID != post.live.UID || !cur.DeletionTimestamp.IsZero() || cur.Spec.Released || cur.Status.Phase != v1alpha1.PhaseGranted)) {
+				if revErr := r.rollbackRevoke(ctx, p, post.live); revErr != nil {
+					return ctrl.Result{}, errors.Join(err, revErr)
+				}
+				return ctrl.Result{}, nil
 			}
-			return ctrl.Result{}, nil
 		}
 		return r.retryBeforeExpiry(ctx, post.live, p, err, activeGrantRetryInterval, "persist credential published status failed; retrying before expiry")
 	}

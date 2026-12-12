@@ -4122,3 +4122,461 @@ func TestContextBlockedAuthReadRevokesAtExpiryWithoutNewEvent(t *testing.T) {
 		})
 	}
 }
+
+// commitThenStallPreparedStatusClient commits the first Approved prepared
+// Status().Update to the backing fake client and then blocks until ctx is
+// canceled, modeling an API server write whose response stalls after commit.
+type commitThenStallPreparedStatusClient struct {
+	client.Client
+	stalled atomic.Int32
+}
+
+type commitThenStallStatusWriter struct {
+	client.SubResourceWriter
+	parent *commitThenStallPreparedStatusClient
+}
+
+func (c *commitThenStallPreparedStatusClient) Status() client.SubResourceWriter {
+	return &commitThenStallStatusWriter{
+		SubResourceWriter: c.Client.Status(),
+		parent:            c,
+	}
+}
+
+func (w *commitThenStallStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if ar, ok := obj.(*v1alpha1.AccessRequest); ok && ar.Status.Phase == v1alpha1.PhaseApproved {
+		if w.parent.stalled.CompareAndSwap(0, 1) {
+			// Commit the prepared status update to the backing store first,
+			// then stall the response until ctx expires.
+			committed := ar.DeepCopy()
+			if err := w.SubResourceWriter.Update(context.Background(), committed, opts...); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+// TestShortenedExpiryPreparedStatusStallAfterCommitRevokesAtNewExpiry verifies
+// that when an Approved request already has a live binding from an ambiguous
+// prior Grant and the catalog shortens the default duration, the prepared
+// Status().Update is capped at the NEW shortened expiresAt so a response stall
+// after commit unblocks at the shortened expiry and revokes the binding
+// immediately on the independent rollback budget.
+func TestShortenedExpiryPreparedStatusStallAfterCommitRevokesAtNewExpiry(t *testing.T) {
+	origReconcile := reconcileTimeout
+	origRollback := publishRollbackTimeout
+	reconcileTimeout = 10 * time.Second
+	publishRollbackTimeout = 2 * time.Second
+	t.Cleanup(func() {
+		reconcileTimeout = origReconcile
+		publishRollbackTimeout = origRollback
+	})
+
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().UTC()
+	// Pick a whole-second shortened expiry ~400ms..1300ms in the future so it
+	// is strictly earlier than the old 10m expiresAt and reconcileTimeout (10s).
+	newExpiresAt := now.Truncate(time.Second).Add(time.Second)
+	if newExpiresAt.Sub(now) < 400*time.Millisecond {
+		newExpiresAt = newExpiresAt.Add(time.Second)
+	}
+	grantedAt := metav1.NewTime(newExpiresAt.Add(-10 * time.Second))
+	oldExpires := metav1.NewTime(grantedAt.Add(10 * time.Minute))
+	approvedAt := metav1.NewTime(grantedAt.Add(-time.Second))
+
+	reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+	}
+	// Catalog default duration lowered to 10s so grantedAt+10s == newExpiresAt.
+	grant := v1alpha1.CatalogGrant{
+		Name:            "cluster-reader",
+		Provider:        "kubernetes",
+		Target:          v1alpha1.TargetNone,
+		DefaultDuration: metav1.Duration{Duration: 10 * time.Second},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"view"}`)},
+	}
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 2},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+			Approvers: testApprovers(),
+			Grants:    []v1alpha1.CatalogGrant{grant},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubernetes"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               grant.Name,
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation},
+				},
+			}},
+		},
+	}
+
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "shortened-prepare-stall",
+			Namespace:         "jita",
+			UID:               types.UID("uid-shortened-prepare"),
+			Generation:        1,
+			CreationTimestamp: metav1.NewTime(approvedAt.Add(-time.Second)),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        grant.Name,
+			Requester:    reqSA,
+			RequesterUID: "sa-uid-1",
+			Subject:      subjectDetailsFor("agent-sub", reqSA),
+			// Nil Duration so catalog DefaultDuration controls expiresAt.
+			Reason: "shortened expiry prepared status stall regression",
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:      v1alpha1.PhaseApproved,
+			Provider:   "kubernetes",
+			ApprovedAt: &approvedAt,
+			GrantedAt:  &grantedAt,
+			ExpiresAt:  &oldExpires,
+			Approvals: []v1alpha1.Approval{{
+				By:         "kubernetes:alice",
+				RecordedBy: "alice",
+				Entry:      "alice",
+				At:         approvedAt,
+				Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+			}},
+		},
+	}
+
+	rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+	kpSeed := &kubeprovider.Provider{Client: rawFC, APIReader: rawFC}
+	grantRef := kpSeed.NewGrantRef(ar, grant)
+	ar.Status.GrantRef = grantRef
+	if err := rawFC.Status().Update(context.Background(), ar); err != nil {
+		t.Fatalf("seed AR grantRef: %v", err)
+	}
+	if err := kpSeed.Grant(context.Background(), provider.GrantContext{
+		Request:           ar,
+		Grant:             grant,
+		Requester:         ar.Spec.Requester,
+		GrantRef:          grantRef,
+		ExpiresAt:         oldExpires.Time,
+		CatalogUID:        ac.UID,
+		CatalogGeneration: ac.Generation,
+	}); err != nil {
+		t.Fatalf("seed pre-existing ClusterRoleBinding: %v", err)
+	}
+	crbName := strings.TrimPrefix(grantRef, "clusterrolebinding/")
+	if err := rawFC.Get(context.Background(), client.ObjectKey{Name: crbName}, &rbacv1.ClusterRoleBinding{}); err != nil {
+		t.Fatalf("expected seeded ClusterRoleBinding %q: %v", crbName, err)
+	}
+
+	fc := &commitThenStallPreparedStatusClient{Client: rawFC}
+	kp := &kubeprovider.Provider{Client: fc, APIReader: fc}
+	rec := &AccessRequestReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Namespace: "jita",
+		Providers: []provider.Provider{kp},
+	}
+
+	skip := true
+	c, err := ctrlcontroller.NewUnmanaged("shortened-prepare-stall", ctrlcontroller.Options{
+		Reconciler:         rec,
+		SkipNameValidation: &skip,
+	})
+	if err != nil {
+		t.Fatalf("NewUnmanaged: %v", err)
+	}
+	events := make(chan event.GenericEvent, 2)
+	if err := c.Watch(source.Channel(events, &handler.EnqueueRequestForObject{})); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("controller exited with error: %v", err)
+		}
+	})
+
+	start := time.Now()
+	events <- event.GenericEvent{Object: ar}
+
+	waitUntil(t, time.Until(newExpiresAt)+1200*time.Millisecond, "ClusterRoleBinding revoked right at shortened expiry after stalled prepared status write", func() bool {
+		if !apierrors.IsNotFound(rawFC.Get(context.Background(), client.ObjectKey{Name: crbName}, &rbacv1.ClusterRoleBinding{})) {
+			return false
+		}
+		var cur v1alpha1.AccessRequest
+		if err := rawFC.Get(context.Background(), client.ObjectKeyFromObject(ar), &cur); err != nil {
+			return false
+		}
+		return cur.Status.Phase == v1alpha1.PhaseExpired && cur.Status.ExpiresAt != nil && cur.Status.ExpiresAt.Time.Equal(newExpiresAt)
+	})
+	if elapsed := time.Since(start); elapsed >= 3*time.Second {
+		t.Fatalf("expected revocation right at shortened expiry (before old 10m expiry / 10s reconcileTimeout), took %s", elapsed)
+	}
+	if fc.stalled.Load() != 1 {
+		t.Fatalf("expected prepared Status().Update stall-after-commit to fire once, got %d", fc.stalled.Load())
+	}
+}
+
+// publishStatusFailAndStalledRecoveryGetClient fails or blocks the
+// CredentialPublished=True Status().Update and stalls any subsequent
+// AccessRequest Get until ctx is canceled.
+type publishStatusFailAndStalledRecoveryGetClient struct {
+	client.Client
+	failImmediately bool
+	statusHit       atomic.Bool
+	getStalled      atomic.Int32
+}
+
+type publishStatusFailWriter struct {
+	client.SubResourceWriter
+	parent *publishStatusFailAndStalledRecoveryGetClient
+}
+
+func (c *publishStatusFailAndStalledRecoveryGetClient) Status() client.SubResourceWriter {
+	return &publishStatusFailWriter{
+		SubResourceWriter: c.Client.Status(),
+		parent:            c,
+	}
+}
+
+func (w *publishStatusFailWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if ar, ok := obj.(*v1alpha1.AccessRequest); ok && isCredentialPublished(ar) {
+		if w.parent.statusHit.CompareAndSwap(false, true) {
+			if w.parent.failImmediately {
+				return errors.New("injected publish status write failure")
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+func (c *publishStatusFailAndStalledRecoveryGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.AccessRequest); ok && c.statusHit.Load() {
+		c.getStalled.Add(1)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// TestPublishStatusRecoveryStalledGetDoesNotDelayFullCleanupAtExpiry verifies
+// that when recording CredentialPublished=True fails or times out around
+// expiresAt and the optional follow-up AccessRequest GET stalls, rollback does
+// not grant that GET a fresh 10s WithoutCancel budget: the RoleBinding,
+// Secret, and Role are all removed promptly right at expiresAt.
+func TestPublishStatusRecoveryStalledGetDoesNotDelayFullCleanupAtExpiry(t *testing.T) {
+	origPublish := publishSequenceTimeout
+	origRollback := publishRollbackTimeout
+	publishSequenceTimeout = 10 * time.Second
+	publishRollbackTimeout = 10 * time.Second
+	t.Cleanup(func() {
+		publishSequenceTimeout = origPublish
+		publishRollbackTimeout = origRollback
+	})
+
+	for _, tc := range []struct {
+		name            string
+		failImmediately bool
+		expectGetSkip   bool
+	}{
+		{
+			name:            "publish status times out at expiresAt skips recovery GET",
+			failImmediately: false,
+			expectGetSkip:   true,
+		},
+		{
+			name:            "publish status fails before expiresAt caps recovery GET to remaining lifetime",
+			failImmediately: true,
+			expectGetSkip:   false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			for _, add := range []func(*runtime.Scheme) error{
+				corev1.AddToScheme,
+				rbacv1.AddToScheme,
+				v1alpha1.AddToScheme,
+			} {
+				if err := add(scheme); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			now := time.Now().UTC()
+			expiresAt := now.Truncate(time.Second).Add(time.Second)
+			if expiresAt.Sub(now) < 350*time.Millisecond {
+				expiresAt = expiresAt.Add(time.Second)
+			}
+			grantedAt := metav1.NewTime(expiresAt.Add(-1 * time.Minute))
+			expires := metav1.NewTime(expiresAt)
+			approvedAt := metav1.NewTime(expiresAt.Add(-2 * time.Minute))
+
+			reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+			sa := &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+			}
+			grant := v1alpha1.CatalogGrant{
+				Name:            "cred-grant",
+				Provider:        "cred-test",
+				Target:          v1alpha1.TargetNone,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+			}
+			ac := &v1alpha1.AccessCatalog{
+				ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+				Spec: v1alpha1.AccessCatalogSpec{
+					Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+					Approvers: testApprovers(),
+					Grants:    []v1alpha1.CatalogGrant{grant},
+				},
+			}
+			ap := &v1alpha1.AccessProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+				Spec: v1alpha1.AccessProviderSpec{
+					ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+					Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+				},
+				Status: v1alpha1.AccessProviderStatus{
+					ObservedCatalogUID:        string(ac.UID),
+					ObservedCatalogGeneration: ac.Generation,
+					Grants: []v1alpha1.GrantValidationStatus{{
+						Name:               grant.Name,
+						ObservedCatalogUID: string(ac.UID),
+						Conditions: []metav1.Condition{
+							{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation},
+						},
+					}},
+				},
+			}
+
+			uid := types.UID("uid-stalled-recovery-get")
+			secretName := credential.SecretName("cred-test", uid)
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "stalled-recovery-get", Namespace: "jita", UID: uid, Generation: 1},
+				Spec: v1alpha1.AccessRequestSpec{
+					Grant:        grant.Name,
+					Requester:    reqSA,
+					RequesterUID: "sa-uid-1",
+					Subject:      subjectDetailsFor("agent-sub", reqSA),
+					Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+					Reason:       "stalled recovery GET cleanup test",
+				},
+				Status: v1alpha1.AccessRequestStatus{
+					Phase:     v1alpha1.PhaseGranted,
+					Provider:  "cred-test",
+					GrantRef:  "secret/jita/" + secretName,
+					GrantedAt: &grantedAt,
+					ExpiresAt: &expires,
+					Approvals: []v1alpha1.Approval{{
+						By:         "kubernetes:alice",
+						RecordedBy: "alice",
+						Entry:      "alice",
+						At:         approvedAt,
+						Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+					}},
+					Credential: &v1alpha1.CredentialRef{
+						SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: secretName},
+						Key:       "talosconfig",
+						EnvVar:    "TALOSCONFIG",
+					},
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionFalse, Reason: "PendingPublication"},
+					},
+				},
+			}
+
+			rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+			fc := &publishStatusFailAndStalledRecoveryGetClient{
+				Client:          rawFC,
+				failImmediately: tc.failImmediately,
+			}
+
+			store := credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}
+			if err := store.Stage(context.Background(), provider.GrantContext{
+				Request:           ar,
+				Grant:             grant,
+				Requester:         ar.Spec.Requester,
+				ExpiresAt:         expiresAt,
+				CatalogUID:        ac.UID,
+				CatalogGeneration: ac.Generation,
+			}, map[string][]byte{"talosconfig": []byte("secret-payload")}); err != nil {
+				t.Fatalf("Stage: %v", err)
+			}
+
+			p := &fakeCredProvider{name: "cred-test", store: store, key: "talosconfig", envVar: "TALOSCONFIG"}
+			rec := &AccessRequestReconciler{
+				Client:    fc,
+				APIReader: fc,
+				Namespace: "jita",
+				Providers: []provider.Provider{p},
+			}
+
+			start := time.Now()
+			_, err := rec.reconcileProvisioned(context.Background(), ar, p)
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("expected clean expired rollback, got err=%v", err)
+			}
+			if !fc.statusHit.Load() {
+				t.Fatal("expected CredentialPublished=True Status().Update to run")
+			}
+			if tc.expectGetSkip && fc.getStalled.Load() != 0 {
+				t.Fatalf("expected recovery AccessRequest GET to be skipped after expiry, got %d calls", fc.getStalled.Load())
+			}
+			if !tc.expectGetSkip && fc.getStalled.Load() == 0 {
+				t.Fatal("expected recovery AccessRequest GET to be attempted and capped to remaining lifetime")
+			}
+			if elapsed >= 3*time.Second {
+				t.Fatalf("expected full cleanup promptly at expiresAt (far below 10s publishRollbackTimeout), took %s", elapsed)
+			}
+
+			key := types.NamespacedName{Namespace: "jita", Name: secretName}
+			if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected RoleBinding deleted immediately at expiry, got %v", err)
+			}
+			if err := rawFC.Get(context.Background(), key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected Secret deleted immediately at expiry (not delayed by stalled GET), got %v", err)
+			}
+			if err := rawFC.Get(context.Background(), key, &rbacv1.Role{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected Role deleted immediately at expiry (not delayed by stalled GET), got %v", err)
+			}
+			var cur v1alpha1.AccessRequest
+			if err := rawFC.Get(context.Background(), client.ObjectKeyFromObject(ar), &cur); err != nil {
+				t.Fatalf("get final AR: %v", err)
+			}
+			if cur.Status.Phase != v1alpha1.PhaseExpired {
+				t.Fatalf("expected Phase=Expired, got %s", cur.Status.Phase)
+			}
+		})
+	}
+}
