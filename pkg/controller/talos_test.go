@@ -1,0 +1,537 @@
+package controller
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider"
+	talosprovider "github.com/axolotlcloud/jita/pkg/provider/talos"
+)
+
+func TestTalosProviderControllerIntegration(t *testing.T) {
+	cfg, adminClient, scheme := startTestEnv(t)
+	ctx := context.Background()
+
+	for _, ns := range []string{"jita", "jita-system", "forbidden-ns"} {
+		if err := adminClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatalf("create namespace %s: %v", ns, err)
+		}
+	}
+	reqSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-requester", Namespace: "jita"}}
+	if err := adminClient.Create(ctx, reqSA); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("create requester SA: %v", err)
+	}
+	if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: "jita-requester"}, reqSA); err != nil {
+		t.Fatalf("get requester SA: %v", err)
+	}
+	forbiddenSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "forbidden-requester", Namespace: "forbidden-ns"}}
+	if err := adminClient.Create(ctx, forbiddenSA); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("create forbidden requester SA: %v", err)
+	}
+	if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "forbidden-ns", Name: "forbidden-requester"}, forbiddenSA); err != nil {
+		t.Fatalf("get forbidden requester SA: %v", err)
+	}
+
+	// Apply the ACTUAL shipped manifests from deploy/providers/talos/ so the
+	// provider runs under its real namespaced + cluster RBAC (no system:masters).
+	var provSA corev1.ServiceAccount
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "serviceaccount.yaml"), &provSA)
+
+	var (
+		jitaRole, jitaCredRole, sysRole rbacv1.Role
+		jitaRB, jitaCredRB, sysRB       rbacv1.RoleBinding
+		provCR                          rbacv1.ClusterRole
+		provCRB                         rbacv1.ClusterRoleBinding
+	)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "rbac.yaml"),
+		&jitaRole, &jitaRB, &jitaCredRole, &jitaCredRB, &sysRole, &sysRB, &provCR, &provCRB)
+
+	var ap v1alpha1.AccessProvider
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "accessprovider.yaml"), &ap)
+
+	applyPolicies(t, ctx, adminClient)
+	waitForVAPActive(t, ctx, adminClient)
+
+	// Create a throwaway signing CA Secret in jita-system/jita-talos-ca plus a
+	// separate server CA in ca.crt (matching the standard dedicated-client-CA install).
+	nowMu := &sync.Mutex{}
+	fakeNow := time.Now().UTC().Truncate(time.Second)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return fakeNow
+	}
+
+	caPub, caPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "jita-talos-ca"},
+		NotBefore:             nowFn().Add(-time.Hour),
+		NotAfter:              nowFn().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caPriv)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	caKeyDER, err := x509.MarshalPKCS8PrivateKey(caPriv)
+	if err != nil {
+		t.Fatalf("marshal CA key: %v", err)
+	}
+	caSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: talosprovider.DefaultCASecretName, Namespace: talosprovider.DefaultCASecretNamespace},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+			corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: caKeyDER}),
+		},
+	}
+	if err := adminClient.Create(ctx, caSecret); err != nil {
+		t.Fatalf("create CA secret: %v", err)
+	}
+	otherSystemSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "other-system-secret", Namespace: talosprovider.DefaultCASecretNamespace},
+		Data:       map[string][]byte{"key": []byte("value")},
+	}
+	if err := adminClient.Create(ctx, otherSystemSecret); err != nil {
+		t.Fatalf("create other system secret: %v", err)
+	}
+
+	const talosProviderUser = "system:serviceaccount:jita-system:jita-talos-provider"
+	forbiddenRef := v1alpha1.ServiceAccountReference{Namespace: "forbidden-ns", Name: "forbidden-requester"}
+
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Grants: []v1alpha1.CatalogGrant{
+				{
+					Name:            "talos-reader",
+					Provider:        talosprovider.ProviderName,
+					Target:          v1alpha1.TargetRequired,
+					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+					MaxDuration:     metav1.Duration{Duration: time.Hour},
+					Config:          &apiextensionsv1.JSON{Raw: []byte(`{"roles":["os:reader"],"endpoints":{"cp-1":"10.0.0.11"}}`)},
+				},
+				{
+					Name:            "talos-forbidden-admin",
+					Provider:        talosprovider.ProviderName,
+					Target:          v1alpha1.TargetNone,
+					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+					MaxDuration:     metav1.Duration{Duration: time.Hour},
+					Config:          &apiextensionsv1.JSON{Raw: []byte(`{"roles":["os:admin"],"endpoints":{"cp-1":"10.0.0.11"}}`)},
+				},
+				{
+					Name:            "talos-forbidden-backup",
+					Provider:        talosprovider.ProviderName,
+					Target:          v1alpha1.TargetNone,
+					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+					MaxDuration:     metav1.Duration{Duration: time.Hour},
+					Config:          &apiextensionsv1.JSON{Raw: []byte(`{"roles":["os:etcd:backup"],"endpoints":{"cp-1":"10.0.0.11"}}`)},
+				},
+				{
+					Name:            "talos-forbidden-operator",
+					Provider:        talosprovider.ProviderName,
+					Target:          v1alpha1.TargetNone,
+					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+					MaxDuration:     metav1.Duration{Duration: time.Hour},
+					Config:          &apiextensionsv1.JSON{Raw: []byte(`{"roles":["os:operator"],"endpoints":{"cp-1":"10.0.0.11"}}`)},
+				},
+			},
+			Subjects: []v1alpha1.Subject{
+				saSubjectEntry("jita-requester", testRequester),
+				saSubjectEntry("forbidden-requester", forbiddenRef),
+			},
+			Approvers: testApprovers(),
+		},
+	}
+	if err := adminClient.Create(ctx, ac); err != nil {
+		t.Fatalf("create AccessCatalog: %v", err)
+	}
+
+	// Mirror AccessProvider into AccessCatalog.status using jita-controller identity.
+	ctrlCfg := rest.CopyConfig(cfg)
+	ctrlCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: testControllerUsername,
+		Groups:   []string{"system:masters"},
+	}
+	ctrlClient, err := client.New(ctrlCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create controller client: %v", err)
+	}
+	setCatalogBindings(t, ctx, ctrlClient, map[string]v1alpha1.AccessProviderBinding{
+		talosprovider.ProviderName: {
+			Username:    talosProviderUser,
+			TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone},
+		},
+	}, nil)
+
+	// Seed an already-Approved out-of-allowlist request (no provisioning markers)
+	// before starting the unprivileged manager so reconcileApproved directly
+	// exercises ErrRejected -> Revoke -> Denied without looping on Forbidden.
+	forbiddenReqCfg := rest.CopyConfig(cfg)
+	forbiddenReqCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: saUsername(forbiddenRef),
+		UID:      string(forbiddenSA.UID),
+		Groups:   []string{"system:masters"},
+	}
+	forbiddenReqClient, err := client.New(forbiddenReqCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create forbidden requester client: %v", err)
+	}
+	aliceCfg := rest.CopyConfig(cfg)
+	aliceCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "alice",
+		Groups:   []string{"system:masters"},
+	}
+	aliceClient, err := client.New(aliceCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create alice client: %v", err)
+	}
+	talosCfg := rest.CopyConfig(cfg)
+	talosCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: talosProviderUser,
+		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:jita-system", "system:authenticated"},
+	}
+	talosStatusClient, err := client.New(talosCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create talos provider client: %v", err)
+	}
+
+	approvedOutOfScope := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos-approved-out-of-allowlist", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    forbiddenRef,
+			RequesterUID: string(forbiddenSA.UID),
+			Subject:      subjectForRequester(forbiddenRef),
+			Grant:        "talos-reader",
+			Target:       "cp-1",
+			Reason:       "pre-approved out-of-allowlist check",
+		},
+	}
+	if err := forbiddenReqClient.Create(ctx, approvedOutOfScope); err != nil {
+		t.Fatalf("create pre-approved out-of-allowlist AccessRequest: %v", err)
+	}
+	approvedOutOfScope.Status.Phase = v1alpha1.PhasePending
+	approvedOutOfScope.Status.Provider = talosprovider.ProviderName
+	if err := talosStatusClient.Status().Update(ctx, approvedOutOfScope); err != nil {
+		t.Fatalf("set Pending on pre-approved out-of-allowlist request: %v", err)
+	}
+	approvedOutOfScope.Status.Approvals = []v1alpha1.Approval{aliceApproval(nowFn())}
+	if err := aliceClient.Status().Update(ctx, approvedOutOfScope); err != nil {
+		t.Fatalf("approve pre-approved out-of-allowlist request: %v", err)
+	}
+	approvedOutOfScope.Status.Phase = v1alpha1.PhaseApproved
+	if err := talosStatusClient.Status().Update(ctx, approvedOutOfScope); err != nil {
+		t.Fatalf("set Approved on pre-approved out-of-allowlist request: %v", err)
+	}
+
+	// Start the dedicated talos provider manager under jita-talos-provider SA
+	// WITHOUT system:masters — exercising the real shipped deploy/providers/talos/rbac.yaml.
+	tp := talosprovider.New(talosprovider.Options{
+		CredentialNamespaces: []string{"jita"},
+		Clock:                nowFn,
+	})
+	skipNameValidation := true
+	mgr, err := ctrl.NewManager(talosCfg, ctrl.Options{
+		Scheme:                 scheme,
+		Cache:                  CacheOptions("jita", tp),
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             config.Controller{SkipNameValidation: &skipNameValidation},
+	})
+	if err != nil {
+		t.Fatalf("create talos manager: %v", err)
+	}
+	rec := &AccessRequestReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Providers: []provider.Provider{tp},
+		Namespace: "jita",
+		Clock:     nowFn,
+	}
+	if err := rec.SetupWithManager(mgr); err != nil {
+		t.Fatalf("setup reconciler: %v", err)
+	}
+	mgrCtx, cancelMgr := context.WithCancel(ctx)
+	mgrDone := make(chan error, 1)
+	go func() { mgrDone <- mgr.Start(mgrCtx) }()
+	t.Cleanup(func() {
+		cancelMgr()
+		if err := <-mgrDone; err != nil {
+			t.Errorf("manager exited with error: %v", err)
+		}
+	})
+	if !mgr.GetCache().WaitForCacheSync(ctx) {
+		t.Fatal("cache did not sync")
+	}
+
+	// Verify GrantStatusReconciler accepts talos-reader and rejects os:admin,
+	// os:etcd:backup, and os:operator using only the shipped accessproviders/status RBAC.
+	waitUntil(t, 10*time.Second, "AccessProvider grant status populated", func() bool {
+		var got v1alpha1.AccessProvider
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: talosprovider.ProviderName}, &got); err != nil {
+			return false
+		}
+		var readerOK, adminRejected, backupRejected, operatorRejected bool
+		for _, g := range got.Status.Grants {
+			cond := meta.FindStatusCondition(g.Conditions, v1alpha1.ConditionAccepted)
+			if cond == nil {
+				continue
+			}
+			if g.Name == "talos-reader" && cond.Status == metav1.ConditionTrue {
+				readerOK = true
+			}
+			if g.Name == "talos-forbidden-admin" && cond.Status == metav1.ConditionFalse && strings.Contains(cond.Message, "os:admin") {
+				adminRejected = true
+			}
+			if g.Name == "talos-forbidden-backup" && cond.Status == metav1.ConditionFalse && strings.Contains(cond.Message, "EtcdSnapshot") {
+				backupRejected = true
+			}
+			if g.Name == "talos-forbidden-operator" && cond.Status == metav1.ConditionFalse && strings.Contains(cond.Message, "EtcdSnapshot") {
+				operatorRejected = true
+			}
+		}
+		return readerOK && adminRejected && backupRejected && operatorRejected
+	})
+
+	// Under shipped deploy/providers/talos/rbac.yaml, jita-talos-provider can read
+	// ONLY jita-system/jita-talos-ca and is Forbidden from other jita-system Secrets.
+	if err := talosStatusClient.Get(ctx, types.NamespacedName{Namespace: talosprovider.DefaultCASecretNamespace, Name: "other-system-secret"}, &corev1.Secret{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("talos provider Get other jita-system Secret = %v, want Forbidden", err)
+	}
+
+	reqCfg := rest.CopyConfig(cfg)
+	reqCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: testRequesterUsername,
+		UID:      string(reqSA.UID),
+		Groups:   []string{"system:masters"},
+	}
+	reqClient, err := client.New(reqCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create requester client: %v", err)
+	}
+	unprivCfg := rest.CopyConfig(cfg)
+	unprivCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: testRequesterUsername,
+		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:jita", "system:authenticated"},
+	}
+	unprivClient, err := client.New(unprivCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create unprivileged requester client: %v", err)
+	}
+
+	// Verify the pre-Approved out-of-allowlist request transitions cleanly to Denied.
+	waitUntil(t, 10*time.Second, "pre-Approved out-of-allowlist request Denied", func() bool {
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(approvedOutOfScope), approvedOutOfScope); err != nil {
+			return false
+		}
+		return approvedOutOfScope.Status.Phase == v1alpha1.PhaseDenied
+	})
+
+	// Out-of-allowlist Pending requester (in forbidden-ns, where provider has ZERO RBAC)
+	// must also be Denied cleanly without looping on Forbidden cleanup retries.
+	outOfScope := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos-out-of-allowlist", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    forbiddenRef,
+			RequesterUID: string(forbiddenSA.UID),
+			Subject:      subjectForRequester(forbiddenRef),
+			Grant:        "talos-reader",
+			Target:       "cp-1",
+			Reason:       "out-of-allowlist check",
+		},
+	}
+	if err := forbiddenReqClient.Create(ctx, outOfScope); err != nil {
+		t.Fatalf("create out-of-allowlist AccessRequest: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "out-of-allowlist Pending request Denied", func() bool {
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(outOfScope), outOfScope); err != nil {
+			return false
+		}
+		return outOfScope.Status.Phase == v1alpha1.PhaseDenied
+	})
+
+	// Full grant lifecycle + release: unprivileged requester reads talosconfig,
+	// then loses access (Forbidden) after release.
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos-cp1-read", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    testRequester,
+			RequesterUID: string(reqSA.UID),
+			Subject:      testRequesterSubject(),
+			Grant:        "talos-reader",
+			Target:       "cp-1",
+			Reason:       "inspect node services",
+		},
+	}
+	if err := reqClient.Create(ctx, ar); err != nil {
+		t.Fatalf("create AccessRequest: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "Pending", func() bool {
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(ar), ar); err != nil {
+			return false
+		}
+		return ar.Status.Phase == v1alpha1.PhasePending
+	})
+	ar.Status.Approvals = append(ar.Status.Approvals, aliceApproval(nowFn()))
+	if err := aliceClient.Status().Update(ctx, ar); err != nil {
+		t.Fatalf("approve AccessRequest: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "Granted", func() bool {
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(ar), ar); err != nil {
+			return false
+		}
+		return ar.Status.Phase == v1alpha1.PhaseGranted
+	})
+	if ar.Status.Credential == nil || ar.Status.Credential.Key != talosprovider.CredentialKey || ar.Status.Credential.EnvVar != talosprovider.CredentialEnvVar {
+		t.Fatalf("unexpected status.credential: %+v", ar.Status.Credential)
+	}
+
+	secKey := types.NamespacedName{
+		Namespace: ar.Status.Credential.SecretRef.Namespace,
+		Name:      ar.Status.Credential.SecretRef.Name,
+	}
+	// Wait for two-phase Publish to create Role/RoleBinding so unprivileged
+	// requester can read the Secret.
+	var sec corev1.Secret
+	waitUntil(t, 10*time.Second, "requester can read published talosconfig Secret", func() bool {
+		return unprivClient.Get(ctx, secKey, &sec) == nil
+	})
+	// Requester with an active grant must still be Forbidden from reading the signing CA Secret.
+	if err := unprivClient.Get(ctx, types.NamespacedName{Namespace: talosprovider.DefaultCASecretNamespace, Name: talosprovider.DefaultCASecretName}, &corev1.Secret{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("requester Get signing CA Secret = %v, want Forbidden", err)
+	}
+	parsed, err := talosprovider.ParseTalosConfig(sec.Data[talosprovider.CredentialKey])
+	if err != nil {
+		t.Fatalf("ParseTalosConfig: %v", err)
+	}
+	if !slices.Equal(parsed.Cert.Subject.Organization, []string{talosprovider.RoleReader}) {
+		t.Fatalf("cert roles = %v, want [os:reader]", parsed.Cert.Subject.Organization)
+	}
+	if !parsed.Cert.NotAfter.Equal(ar.Status.ExpiresAt.Time.UTC().Truncate(time.Second)) {
+		t.Fatalf("cert NotAfter = %s, want %s", parsed.Cert.NotAfter, ar.Status.ExpiresAt.Time)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	if _, err := parsed.Cert.Verify(x509.VerifyOptions{
+		Roots:       roots,
+		CurrentTime: nowFn(),
+		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		t.Fatalf("cert Verify failed: %v", err)
+	}
+
+	// Release deletes Secret, Role, and RoleBinding, and requester loses access.
+	patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
+	if err := reqClient.Patch(ctx, ar, patch); err != nil {
+		t.Fatalf("release AccessRequest: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "Released and cleaned up", func() bool {
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(ar), ar); err != nil || ar.Status.Phase != v1alpha1.PhaseReleased {
+			return false
+		}
+		for _, obj := range []client.Object{&corev1.Secret{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+			if err := adminClient.Get(ctx, secKey, obj); !apierrors.IsNotFound(err) {
+				return false
+			}
+		}
+		return true
+	})
+	if err := unprivClient.Get(ctx, secKey, &corev1.Secret{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("requester Get after release = %v, want Forbidden", err)
+	}
+
+	// Expiry deletes Secret, Role, and RoleBinding, and requester loses access.
+	expDur := metav1.Duration{Duration: 2 * time.Second}
+	expAR := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos-cp1-expire", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    testRequester,
+			RequesterUID: string(reqSA.UID),
+			Subject:      testRequesterSubject(),
+			Grant:        "talos-reader",
+			Target:       "cp-1",
+			Duration:     &expDur,
+			Reason:       "verify expiry cleanup",
+		},
+	}
+	if err := reqClient.Create(ctx, expAR); err != nil {
+		t.Fatalf("create expiry AccessRequest: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "expiry request Pending", func() bool {
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(expAR), expAR); err != nil {
+			return false
+		}
+		return expAR.Status.Phase == v1alpha1.PhasePending
+	})
+	expAR.Status.Approvals = append(expAR.Status.Approvals, aliceApproval(nowFn()))
+	if err := aliceClient.Status().Update(ctx, expAR); err != nil {
+		t.Fatalf("approve expiry AccessRequest: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "expiry request Granted", func() bool {
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(expAR), expAR); err != nil {
+			return false
+		}
+		return expAR.Status.Phase == v1alpha1.PhaseGranted
+	})
+	expSecKey := types.NamespacedName{
+		Namespace: expAR.Status.Credential.SecretRef.Namespace,
+		Name:      expAR.Status.Credential.SecretRef.Name,
+	}
+	waitUntil(t, 10*time.Second, "requester can read expiry talosconfig Secret", func() bool {
+		return unprivClient.Get(ctx, expSecKey, &corev1.Secret{}) == nil
+	})
+
+	nowMu.Lock()
+	fakeNow = fakeNow.Add(10 * time.Second)
+	nowMu.Unlock()
+
+	waitUntil(t, 10*time.Second, "Expired and cleaned up", func() bool {
+		if err := adminClient.Get(ctx, client.ObjectKeyFromObject(expAR), expAR); err != nil || expAR.Status.Phase != v1alpha1.PhaseExpired {
+			return false
+		}
+		for _, obj := range []client.Object{&corev1.Secret{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+			if err := adminClient.Get(ctx, expSecKey, obj); !apierrors.IsNotFound(err) {
+				return false
+			}
+		}
+		return true
+	})
+	if err := unprivClient.Get(ctx, expSecKey, &corev1.Secret{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("requester Get after expiry = %v, want Forbidden", err)
+	}
+}

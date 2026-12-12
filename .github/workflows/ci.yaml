@@ -53,6 +53,7 @@ jobs:
           kubectl kustomize deploy > /dev/null
           kubectl kustomize examples > /dev/null
           kubectl kustomize deploy/web > /dev/null
+          kubectl kustomize deploy/providers/talos > /dev/null
 
       - name: Lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
