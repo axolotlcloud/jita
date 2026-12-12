@@ -8,7 +8,7 @@ jita provides just-in-time access for Kubernetes clusters. Workloads such as AI 
 - **Flexible rules:** match people and workloads on their claims, exclude some with `notValues`, and require a recent sign-in with `maxAge`.
 - **Enforced by Kubernetes:** an admission policy checks every request and approval, so a mistake in a client can't approve anything.
 - **Changes apply at once:** narrowing the catalog revokes grants it no longer allows.
-- **Extensible:** the built-in provider manages Kubernetes RBAC, and other providers or approval services can plug in (e.g., Talos Linux, MikroTik RouterOS, or SSH access).
+- **Extensible:** the built-in provider manages Kubernetes RBAC, and other providers or approval services can plug in (e.g., Talos Linux, RouterOS, or SSH access).
 - **Verifiable releases:** images and binaries ship with signed SLSA provenance and an SBOM.
 
 ## How it works
