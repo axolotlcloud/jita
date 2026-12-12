@@ -5065,4 +5065,252 @@ func TestShortenedExpiryStaleAcceptanceRevokesAtNewExpiry(t *testing.T) {
 			t.Fatalf("expected Phase=Expired, got %s", persisted.Status.Phase)
 		}
 	})
+
+	t.Run("combined tightened-expiry status failure, transient revoke failure, and follow-up catalog failure still revokes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			failAllStatuses bool // true: fallback status write also fails (tests in-memory intent map); false: one-shot status fail + fresh reconciler (tests restart fallback persistence)
+		}{
+			{name: "same reconciler honors monotonic per-UID intent map", failAllStatuses: true},
+			{name: "restarted reconciler honors best-effort persisted tightened expiry", failAllStatuses: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				scheme := newScheme(t)
+
+				base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+				grantedAt := metav1.NewTime(base.Add(-9 * time.Second))
+				oldExpires := metav1.NewTime(grantedAt.Add(10 * time.Minute))
+				approvedAt := metav1.NewTime(grantedAt.Add(-time.Second))
+				newExpiresAt := grantedAt.Add(10 * time.Second) // 1s after base
+
+				var mu sync.Mutex
+				curNow := base
+				clock := func() time.Time {
+					mu.Lock()
+					defer mu.Unlock()
+					return curNow
+				}
+
+				reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+				sa := &corev1.ServiceAccount{
+					ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+				}
+				grant := v1alpha1.CatalogGrant{
+					Name:            "cluster-reader",
+					Provider:        "kubernetes",
+					Target:          v1alpha1.TargetNone,
+					DefaultDuration: metav1.Duration{Duration: 10 * time.Second},
+					MaxDuration:     metav1.Duration{Duration: time.Hour},
+					Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"view"}`)},
+				}
+				ac := &v1alpha1.AccessCatalog{
+					ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 2},
+					Spec: v1alpha1.AccessCatalogSpec{
+						Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+						Approvers: testApprovers(),
+						Grants:    []v1alpha1.CatalogGrant{grant},
+					},
+				}
+				ap := &v1alpha1.AccessProvider{
+					ObjectMeta: metav1.ObjectMeta{Name: "kubernetes"},
+					Spec: v1alpha1.AccessProviderSpec{
+						ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+						Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+					},
+					Status: v1alpha1.AccessProviderStatus{
+						ObservedCatalogUID:        string(ac.UID),
+						ObservedCatalogGeneration: 1, // stale acceptance
+						Grants: []v1alpha1.GrantValidationStatus{{
+							Name:               grant.Name,
+							ObservedCatalogUID: string(ac.UID),
+							Conditions: []metav1.Condition{
+								{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+							},
+						}},
+					},
+				}
+				ar := &v1alpha1.AccessRequest{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "triple-fault-shortened-expiry",
+						Namespace:         "jita",
+						UID:               types.UID("uid-triple-fault-shortened-expiry"),
+						Generation:        1,
+						CreationTimestamp: metav1.NewTime(approvedAt.Add(-time.Second)),
+					},
+					Spec: v1alpha1.AccessRequestSpec{
+						Grant:        grant.Name,
+						Requester:    reqSA,
+						RequesterUID: "sa-uid-1",
+						Subject:      subjectDetailsFor("agent-sub", reqSA),
+						Reason:       "triple fault test",
+					},
+					Status: v1alpha1.AccessRequestStatus{
+						Phase:      v1alpha1.PhaseApproved,
+						Provider:   "kubernetes",
+						ApprovedAt: &approvedAt,
+						GrantedAt:  &grantedAt,
+						ExpiresAt:  &oldExpires,
+						Approvals: []v1alpha1.Approval{{
+							By:         "kubernetes:alice",
+							RecordedBy: "alice",
+							Entry:      "alice",
+							At:         approvedAt,
+							Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+						}},
+					},
+				}
+
+				rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+				kpSeed := &kubeprovider.Provider{Client: rawFC, APIReader: rawFC}
+				grantRef := kpSeed.NewGrantRef(ar, grant)
+				ar.Status.GrantRef = grantRef
+				if err := rawFC.Status().Update(context.Background(), ar); err != nil {
+					t.Fatalf("seed grantRef: %v", err)
+				}
+				if err := kpSeed.Grant(context.Background(), provider.GrantContext{
+					Request:           ar,
+					Grant:             grant,
+					Requester:         ar.Spec.Requester,
+					GrantRef:          grantRef,
+					ExpiresAt:         oldExpires.Time,
+					CatalogUID:        ac.UID,
+					CatalogGeneration: 1,
+				}); err != nil {
+					t.Fatalf("seed pre-existing ClusterRoleBinding: %v", err)
+				}
+				crbName := strings.TrimPrefix(grantRef, "clusterrolebinding/")
+
+				fc := &tripleFaultClient{
+					Client:          rawFC,
+					failStatusCount: 1,
+					failDeleteCount: 1,
+				}
+				if tc.failAllStatuses {
+					fc.failStatusCount = 2
+				}
+				kp := &kubeprovider.Provider{Client: fc, APIReader: fc}
+				rec := &AccessRequestReconciler{
+					Client:    fc,
+					APIReader: fc,
+					Namespace: "jita",
+					Providers: []provider.Provider{kp},
+					Clock:     clock,
+				}
+
+				// Reconcile 1: tightened expiry status write fails AND first
+				// ClusterRoleBinding delete fails transiently.
+				if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err == nil {
+					t.Fatalf("expected transient revoke error on reconcile 1")
+				}
+				if err := rawFC.Get(context.Background(), client.ObjectKey{Name: crbName}, &rbacv1.ClusterRoleBinding{}); err != nil {
+					t.Fatalf("expected pre-existing ClusterRoleBinding still present after transient delete error, got %v", err)
+				}
+
+				// Advance clock past newExpiresAt and fail AccessCatalog GET on
+				// the next reconcile while DELETE and status updates have recovered.
+				mu.Lock()
+				curNow = newExpiresAt.Add(50 * time.Millisecond)
+				mu.Unlock()
+				fc.mu.Lock()
+				fc.failCatalogGet = true
+				fc.catalogGets = 0
+				fc.mu.Unlock()
+
+				nextRec := rec
+				if !tc.failAllStatuses {
+					// Simulate controller restart: brand-new reconciler with empty
+					// in-memory intent map must still observe the persisted
+					// tighter expiry.
+					nextRec = &AccessRequestReconciler{
+						Client:    fc,
+						APIReader: fc,
+						Namespace: "jita",
+						Providers: []provider.Provider{kp},
+						Clock:     clock,
+					}
+				}
+
+				res2, err := nextRec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)})
+				if err != nil {
+					t.Fatalf("reconcile 2: %v", err)
+				}
+				if res2.RequeueAfter != 0 {
+					t.Fatalf("expected no requeue after revocation, got %s", res2.RequeueAfter)
+				}
+				fc.mu.Lock()
+				catGets := fc.catalogGets
+				fc.mu.Unlock()
+				if catGets != 0 {
+					t.Fatalf("expected revocation before AccessCatalog GET, got %d catalog reads", catGets)
+				}
+				if err := rawFC.Get(context.Background(), client.ObjectKey{Name: crbName}, &rbacv1.ClusterRoleBinding{}); !apierrors.IsNotFound(err) {
+					t.Fatalf("expected ClusterRoleBinding deleted on reconcile 2 despite failed catalog GET, got %v", err)
+				}
+				var finalAR v1alpha1.AccessRequest
+				if err := rawFC.Get(context.Background(), client.ObjectKeyFromObject(ar), &finalAR); err != nil {
+					t.Fatalf("get final AR: %v", err)
+				}
+				if finalAR.Status.Phase != v1alpha1.PhaseExpired {
+					t.Fatalf("expected Phase=Expired, got %s", finalAR.Status.Phase)
+				}
+			})
+		}
+	})
+}
+
+type tripleFaultClient struct {
+	client.Client
+	mu              sync.Mutex
+	failStatusCount int
+	failDeleteCount int
+	failCatalogGet  bool
+	catalogGets     int
+}
+
+func (c *tripleFaultClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.AccessCatalog); ok {
+		c.mu.Lock()
+		c.catalogGets++
+		fail := c.failCatalogGet
+		c.mu.Unlock()
+		if fail {
+			return errors.New("injected AccessCatalog GET failure")
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *tripleFaultClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*rbacv1.ClusterRoleBinding); ok {
+		c.mu.Lock()
+		if c.failDeleteCount > 0 {
+			c.failDeleteCount--
+			c.mu.Unlock()
+			return errors.New("injected transient ClusterRoleBinding delete failure")
+		}
+		c.mu.Unlock()
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func (c *tripleFaultClient) Status() client.SubResourceWriter {
+	return &tripleFaultStatusWriter{SubResourceWriter: c.Client.Status(), parent: c}
+}
+
+type tripleFaultStatusWriter struct {
+	client.SubResourceWriter
+	parent *tripleFaultClient
+}
+
+func (w *tripleFaultStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if _, ok := obj.(*v1alpha1.AccessRequest); ok {
+		w.parent.mu.Lock()
+		if w.parent.failStatusCount > 0 {
+			w.parent.failStatusCount--
+			w.parent.mu.Unlock()
+			return errors.New("injected pre-commit AccessRequest status update failure")
+		}
+		w.parent.mu.Unlock()
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
 }

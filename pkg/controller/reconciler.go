@@ -100,6 +100,102 @@ type AccessRequestReconciler struct {
 	providerMap  map[string]provider.Provider
 	warnMu       sync.Mutex
 	lastWarnedRV string
+
+	// intentMu protects per-UID monotonic expiry/revocation intents so a
+	// combined status-write + transient revoke failure followed by a catalog
+	// read failure can never fall back to an older persisted expiry.
+	intentMu sync.Mutex
+	intents  map[types.UID]grantIntent
+}
+
+type grantIntent struct {
+	earliestExpiry time.Time
+	revokePhase    v1alpha1.Phase
+	revokeReason   string
+	revokeMessage  string
+}
+
+func (r *AccessRequestReconciler) recordTighterExpiry(uid types.UID, limit time.Time) {
+	if uid == "" || limit.IsZero() {
+		return
+	}
+	r.intentMu.Lock()
+	defer r.intentMu.Unlock()
+	if r.intents == nil {
+		r.intents = make(map[types.UID]grantIntent)
+	}
+	cur := r.intents[uid]
+	if cur.earliestExpiry.IsZero() || limit.Before(cur.earliestExpiry) {
+		cur.earliestExpiry = limit
+		r.intents[uid] = cur
+	}
+}
+
+func (r *AccessRequestReconciler) recordForcedRevoke(uid types.UID, phase v1alpha1.Phase, reason, msg string) {
+	if uid == "" || phase == "" {
+		return
+	}
+	r.intentMu.Lock()
+	defer r.intentMu.Unlock()
+	if r.intents == nil {
+		r.intents = make(map[types.UID]grantIntent)
+	}
+	cur := r.intents[uid]
+	if cur.revokePhase == "" || phase == v1alpha1.PhaseExpired {
+		cur.revokePhase = phase
+		cur.revokeReason = reason
+		cur.revokeMessage = msg
+		r.intents[uid] = cur
+	}
+}
+
+func (r *AccessRequestReconciler) getGrantIntent(uid types.UID) (grantIntent, bool) {
+	if uid == "" {
+		return grantIntent{}, false
+	}
+	r.intentMu.Lock()
+	defer r.intentMu.Unlock()
+	intent, ok := r.intents[uid]
+	return intent, ok
+}
+
+func (r *AccessRequestReconciler) clearGrantIntent(uid types.UID) {
+	if uid == "" {
+		return
+	}
+	r.intentMu.Lock()
+	delete(r.intents, uid)
+	r.intentMu.Unlock()
+}
+
+// persistTightenedExpiryFallback makes a best-effort update of status.expiresAt
+// on an independent rollback budget so that even after a transient status-write
+// + revoke failure, a subsequent restart still observes the tighter deadline.
+func (r *AccessRequestReconciler) persistTightenedExpiryFallback(ctx context.Context, ar *v1alpha1.AccessRequest, limit time.Time) {
+	persistCtx, cancel := rollbackContext(ctx)
+	defer cancel()
+	var latest v1alpha1.AccessRequest
+	if err := r.reader().Get(persistCtx, client.ObjectKeyFromObject(ar), &latest); err != nil {
+		return
+	}
+	if latest.UID != ar.UID || isTerminalPhase(latest.Status.Phase) {
+		return
+	}
+	if latest.Status.ExpiresAt != nil && !latest.Status.ExpiresAt.After(limit) {
+		return
+	}
+	expiresAt := metav1.NewTime(limit)
+	latest.Status.ExpiresAt = &expiresAt
+	_ = r.Status().Update(persistCtx, &latest)
+}
+
+func isTerminalPhase(p v1alpha1.Phase) bool {
+	switch p {
+	case v1alpha1.PhaseDenied, v1alpha1.PhaseReleased, v1alpha1.PhaseRevoked, v1alpha1.PhaseExpired:
+		return true
+	default:
+		return false
+	}
 }
 
 // CacheOptions scopes AccessRequests to namespace, AccessCatalogs to the
@@ -359,18 +455,31 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 
 	var phase v1alpha1.Phase
 	var reason, msg string
+	if intent, ok := r.getGrantIntent(ar.UID); ok {
+		if !intent.earliestExpiry.IsZero() && (ar.Status.ExpiresAt == nil || ar.Status.ExpiresAt.After(intent.earliestExpiry)) {
+			expiresAt := metav1.NewTime(intent.earliestExpiry)
+			ar.Status.ExpiresAt = &expiresAt
+		}
+		if intent.revokePhase != "" {
+			phase, reason, msg = intent.revokePhase, intent.revokeReason, intent.revokeMessage
+		}
+	}
 	if ar.Spec.Released {
 		phase, reason, msg = v1alpha1.PhaseReleased, "Released", "released by requester"
 	} else if (ar.Status.Phase == v1alpha1.PhaseGranted && ar.Status.ExpiresAt == nil) ||
 		(ar.Status.ExpiresAt != nil && !r.now().Before(ar.Status.ExpiresAt.Time)) {
 		phase, reason, msg = v1alpha1.PhaseExpired, "Expired", "grant expired"
-	} else if ar.Status.ExpiresAt != nil {
+	} else if ar.Status.ExpiresAt != nil && phase == "" {
 		if m, ok := r.checkExpiry(ar, catalog.MaxDuration); !ok {
 			phase, reason, msg = v1alpha1.PhaseRevoked, ReasonMaxDurationExceeded, m
 		}
 	}
 	if phase != "" {
+		r.recordForcedRevoke(ar.UID, phase, reason, msg)
 		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
+			if ar.Status.ExpiresAt != nil {
+				r.persistTightenedExpiryFallback(ctx, ar, ar.Status.ExpiresAt.Time)
+			}
 			return ctrl.Result{}, err
 		}
 		return r.rollbackSetPhase(ctx, ar, phase, metav1.ConditionFalse, reason, msg)
@@ -773,24 +882,30 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
 	if found && ar.Status.Provider == p.Name() && ar.Status.GrantedAt != nil && ar.Status.ExpiresAt != nil {
 		if tightenedLimit, ok := r.approvedCatalogDeadline(ar, grant); ok && ar.Status.ExpiresAt.After(tightenedLimit) {
+			r.recordTighterExpiry(ar.UID, tightenedLimit)
 			expiresAt := metav1.NewTime(tightenedLimit)
 			ar.Status.ExpiresAt = &expiresAt
 			tightCtx, tightCancel, alive := r.activeGrantContext(ctx, tightenedLimit)
 			if !alive {
+				r.recordForcedRevoke(ar.UID, v1alpha1.PhaseExpired, "Expired", "grant expired before activation")
 				if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
+					r.persistTightenedExpiryFallback(ctx, ar, tightenedLimit)
 					return ctrl.Result{}, revErr
 				}
 				return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
 			}
 			defer tightCancel()
 			if err := r.Status().Update(tightCtx, ar); err != nil {
+				endPhase, endReason, endMsg := v1alpha1.PhaseRevoked, ReasonCatalogChanged, "failed to persist shortened grant expiry"
+				if !r.now().Before(tightenedLimit) {
+					endPhase, endReason, endMsg = v1alpha1.PhaseExpired, "Expired", "grant expired before activation"
+				}
+				r.recordForcedRevoke(ar.UID, endPhase, endReason, endMsg)
 				if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
+					r.persistTightenedExpiryFallback(ctx, ar, tightenedLimit)
 					return ctrl.Result{}, revErr
 				}
-				if !r.now().Before(tightenedLimit) {
-					return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
-				}
-				return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged, "failed to persist shortened grant expiry")
+				return r.rollbackSetPhase(ctx, ar, endPhase, metav1.ConditionFalse, endReason, endMsg)
 			}
 			ctx = tightCtx
 		}
@@ -1864,6 +1979,7 @@ func (r *AccessRequestReconciler) reconcileTerminal(ctx context.Context, ar *v1a
 	if err := r.revokeWithRef(ctx, p, ar, grantRef); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.clearGrantIntent(ar.UID)
 	if ar.Status.Phase == v1alpha1.PhaseDenied || ar.Status.Phase == v1alpha1.PhaseRevoked {
 		return r.ensureDecisionCondition(ctx, ar)
 	}
@@ -1904,6 +2020,9 @@ func (r *AccessRequestReconciler) setPhase(
 	setGrantedCondition(ar, condStatus, reason, message)
 	if err := r.Status().Update(ctx, ar); err != nil {
 		return ctrl.Result{}, err
+	}
+	if isTerminalPhase(phase) {
+		r.clearGrantIntent(ar.UID)
 	}
 	return ctrl.Result{}, nil
 }
