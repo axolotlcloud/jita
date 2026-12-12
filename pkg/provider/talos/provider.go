@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"time"
@@ -53,8 +54,9 @@ type Options struct {
 
 	// OnRevokeUpgrade is called when an AccessRequest authorizing a
 	// TalosUpgrade is revoked, released, or expires so an in-flight execution
-	// can be cancelled immediately.
-	OnRevokeUpgrade func(uid types.UID)
+	// for that exact (upgradeUID, accessRequestUID) binding can be cancelled
+	// immediately without cancelling another AccessRequest's authorized run.
+	OnRevokeUpgrade func(upgradeUID, accessRequestUID types.UID)
 
 	// Clock overrides the wall clock (for tests). Defaults to time.Now.
 	Clock func() time.Time
@@ -71,7 +73,7 @@ type Provider struct {
 	Store            credential.SecretStore
 	UpgradeNamespace string
 	EtcdSnapshotDir  string
-	OnRevokeUpgrade  func(uid types.UID)
+	OnRevokeUpgrade  func(upgradeUID, accessRequestUID types.UID)
 	Clock            func() time.Time
 }
 
@@ -280,7 +282,35 @@ func ValidateUpgradeBinding(tu *v1alpha1.TalosUpgrade, req *v1alpha1.AccessReque
 	if tu.Status.AccessRequestUID == "" && tu.Status.Phase != "" && tu.Status.Phase != v1alpha1.TalosUpgradePhaseWaitingForApproval {
 		return fmt.Errorf("TalosUpgrade %s/%s is already in phase %q", tu.Namespace, tu.Name, tu.Status.Phase)
 	}
-	return ValidateUpgradeAgainstConfig(tu, cfg, etcdSnapshotDir)
+	if err := ValidateUpgradeAgainstConfig(tu, cfg, etcdSnapshotDir); err != nil {
+		return err
+	}
+	plan, err := ComputeUpgradePlan(tu, cfg)
+	if err != nil {
+		return err
+	}
+	for _, ap := range req.Status.Approvals {
+		if ap.PlanDigest == "" {
+			return errors.New("recorded approval is missing resolved TalosUpgrade planDigest; request fresh approval")
+		}
+		if ap.PlanDigest != plan.Digest {
+			return fmt.Errorf("resolved TalosUpgrade plan changed since approval (%s != %s); request fresh approval",
+				plan.Digest, ap.PlanDigest)
+		}
+	}
+	if tu.Status.AccessRequestUID != "" && tu.Status.AccessRequestUID == req.UID {
+		if tu.Status.ApprovedPlanDigest == "" || tu.Status.ApprovedPlanDigest != plan.Digest {
+			return fmt.Errorf("resolved TalosUpgrade plan drifted from authorized plan (%s != %s); request fresh approval",
+				plan.Digest, tu.Status.ApprovedPlanDigest)
+		}
+		if len(tu.Status.ApprovedEndpoints) == 0 || !maps.Equal(tu.Status.ApprovedEndpoints, plan.Endpoints) {
+			return errors.New("resolved TalosUpgrade endpoints drifted from authorized endpoints; request fresh approval")
+		}
+		if len(tu.Status.ApprovedEtcdEndpoints) == 0 || !slices.Equal(tu.Status.ApprovedEtcdEndpoints, plan.EtcdEndpoints) {
+			return errors.New("resolved TalosUpgrade etcd endpoints drifted from authorized endpoints; request fresh approval")
+		}
+	}
+	return nil
 }
 
 // NewGrantRef returns the deterministic grant reference for req: a Secret name
@@ -471,12 +501,17 @@ func (p *Provider) grantController(ctx context.Context, gctx provider.GrantConte
 	if err := ValidateUpgradeBinding(&tu, gctx.Request, cfg, p.EtcdSnapshotDir); err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
 	}
+	plan, err := ComputeUpgradePlan(&tu, cfg)
+	if err != nil {
+		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+	}
 	// Idempotent retry: already bound to this exact AccessRequest.
 	if tu.Status.AccessRequestUID == gctx.Request.UID && tu.Status.Phase != "" {
 		return nil
 	}
-	if tu.Status.Phase.IsTerminal() {
-		return fmt.Errorf("%w: TalosUpgrade %s/%s is already in terminal phase %q",
+	// Monotonic transition guard: only authorize from "" or WaitingForApproval.
+	if tu.Status.Phase != "" && tu.Status.Phase != v1alpha1.TalosUpgradePhaseWaitingForApproval {
+		return fmt.Errorf("%w: TalosUpgrade %s/%s cannot be authorized from phase %q",
 			provider.ErrPermanent, tu.Namespace, tu.Name, tu.Status.Phase)
 	}
 
@@ -486,6 +521,9 @@ func (p *Provider) grantController(ctx context.Context, gctx provider.GrantConte
 	tu.Status.AccessRequestName = gctx.Request.Name
 	tu.Status.AccessRequestUID = gctx.Request.UID
 	tu.Status.Grant = gctx.Grant.Name
+	tu.Status.ApprovedPlanDigest = plan.Digest
+	tu.Status.ApprovedEndpoints = plan.Endpoints
+	tu.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
 	tu.Status.AuthorizedAt = &now
 	tu.Status.ExpiresAt = &expiresAt
 	tu.Status.Message = fmt.Sprintf("authorized by AccessRequest %s/%s until %s",
@@ -510,21 +548,26 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 	var tu v1alpha1.TalosUpgrade
 	if err := p.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &tu); err != nil {
 		if apierrors.IsNotFound(err) {
-			if p.OnRevokeUpgrade != nil && uid != "" {
-				p.OnRevokeUpgrade(uid)
+			if p.OnRevokeUpgrade != nil && uid != "" && req.UID != "" {
+				p.OnRevokeUpgrade(uid, req.UID)
 			}
 			return nil
 		}
 		return err
 	}
-	if tu.UID != uid || tu.Status.AccessRequestUID != req.UID {
-		if p.OnRevokeUpgrade != nil && uid != "" {
-			p.OnRevokeUpgrade(uid)
+	// Do not touch or cancel a TalosUpgrade bound to a different AccessRequest
+	// (for example when a competing AccessRequest rolls back).
+	if tu.UID != uid {
+		if p.OnRevokeUpgrade != nil && uid != "" && req.UID != "" {
+			p.OnRevokeUpgrade(uid, req.UID)
 		}
 		return nil
 	}
-	if p.OnRevokeUpgrade != nil {
-		p.OnRevokeUpgrade(tu.UID)
+	if tu.Status.AccessRequestUID != req.UID {
+		return nil
+	}
+	if p.OnRevokeUpgrade != nil && req.UID != "" {
+		p.OnRevokeUpgrade(tu.UID, req.UID)
 	}
 	if tu.Status.Phase.IsTerminal() {
 		return nil

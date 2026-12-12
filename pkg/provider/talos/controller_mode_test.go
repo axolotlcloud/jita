@@ -499,13 +499,17 @@ func TestProviderControllerModeLifecycle(t *testing.T) {
 	}
 
 	fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tu, ar).WithObjects(tu, ar).Build()
-	var revokedUIDs []types.UID
+	type revokeCall struct {
+		upgradeUID types.UID
+		arUID      types.UID
+	}
+	var revokedCalls []revokeCall
 	p := &Provider{
 		Client:    fc,
 		APIReader: fc,
 		Clock:     func() time.Time { return baseTime },
-		OnRevokeUpgrade: func(uid types.UID) {
-			revokedUIDs = append(revokedUIDs, uid)
+		OnRevokeUpgrade: func(upgradeUID, arUID types.UID) {
+			revokedCalls = append(revokedCalls, revokeCall{upgradeUID: upgradeUID, arUID: arUID})
 		},
 	}
 
@@ -523,6 +527,56 @@ func TestProviderControllerModeLifecycle(t *testing.T) {
 
 	if err := p.Validate(context.Background(), ar, ctrlGrant); err != nil {
 		t.Fatalf("Validate: %v", err)
+	}
+
+	// Record approval with matching resolved PlanDigest.
+	parsedCfg, err := ParseConfig(ctrlGrant)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	plan, err := ComputeUpgradePlan(tu, parsedCfg)
+	if err != nil {
+		t.Fatalf("ComputeUpgradePlan: %v", err)
+	}
+	ar.Status.Approvals = []v1alpha1.Approval{{
+		By:         "kubernetes:alice",
+		RecordedBy: "alice",
+		Entry:      "alice",
+		At:         metav1.NewTime(baseTime),
+		PlanDigest: plan.Digest,
+	}}
+	if err := fc.Status().Update(context.Background(), ar); err != nil {
+		t.Fatalf("update approval with PlanDigest: %v", err)
+	}
+
+	// An approval missing PlanDigest MUST be rejected fail-closed.
+	arMissingDigest := ar.DeepCopy()
+	arMissingDigest.Status.Approvals = []v1alpha1.Approval{{
+		By:         "kubernetes:alice",
+		RecordedBy: "alice",
+		Entry:      "alice",
+		At:         metav1.NewTime(baseTime),
+	}}
+	if err := p.Grant(context.Background(), provider.GrantContext{
+		Request:   arMissingDigest,
+		Grant:     ctrlGrant,
+		Requester: reqSA,
+		ExpiresAt: baseTime.Add(15 * time.Minute),
+	}); !errors.Is(err, provider.ErrPermanent) || !strings.Contains(err.Error(), "missing resolved TalosUpgrade planDigest") {
+		t.Fatalf("expected ErrPermanent missing-planDigest rejection, got %v", err)
+	}
+
+	// Drifted endpoint in grant config mismatches the approved PlanDigest and
+	// MUST be rejected before Grant binds the TalosUpgrade.
+	driftedGrant := ctrlGrant.DeepCopy()
+	driftedGrant.Config = &apiextensionsv1.JSON{Raw: []byte(`{"mode":"controller","operation":"Reboot","endpoints":{"cp-1":"10.0.0.99:50000"}}`)}
+	if err := p.Grant(context.Background(), provider.GrantContext{
+		Request:   ar,
+		Grant:     *driftedGrant,
+		Requester: reqSA,
+		ExpiresAt: baseTime.Add(15 * time.Minute),
+	}); !errors.Is(err, provider.ErrPermanent) || !strings.Contains(err.Error(), "plan changed since approval") {
+		t.Fatalf("expected ErrPermanent plan-changed rejection on PlanDigest drift, got %v", err)
 	}
 
 	gctx := provider.GrantContext{
@@ -561,6 +615,9 @@ func TestProviderControllerModeLifecycle(t *testing.T) {
 	if updated.Status.AccessRequestName != ar.Name || updated.Status.AccessRequestUID != ar.UID || updated.Status.Grant != ctrlGrant.Name {
 		t.Fatalf("unexpected TalosUpgrade binding status: %+v", updated.Status)
 	}
+	if updated.Status.ApprovedPlanDigest != plan.Digest || updated.Status.ApprovedEndpoints["cp-1"] != "10.0.0.1:50000" {
+		t.Fatalf("expected ApprovedPlanDigest and ApprovedEndpoints bound, got digest=%q endpoints=%v", updated.Status.ApprovedPlanDigest, updated.Status.ApprovedEndpoints)
+	}
 
 	gctx.GrantRef = grantRef
 	active, err := p.IsActive(context.Background(), gctx)
@@ -568,13 +625,31 @@ func TestProviderControllerModeLifecycle(t *testing.T) {
 		t.Fatalf("expected IsActive=true, got active=%v err=%v", active, err)
 	}
 
-	// Revoke must invoke OnRevokeUpgrade and mark TalosUpgrade Cancelled.
+	// A competing AccessRequest with a DIFFERENT UID revoking the same grantRef
+	// MUST NOT cancel the active TalosUpgrade or cancel the active owner's run.
+	competingAR := ar.DeepCopy()
+	competingAR.Name = "ar-competing"
+	competingAR.UID = "ar-uid-competing"
+	if err := p.Revoke(context.Background(), competingAR, grantRef); err != nil {
+		t.Fatalf("competing Revoke: %v", err)
+	}
+	if len(revokedCalls) != 0 {
+		t.Fatalf("competing AccessRequest Revoke must not invoke OnRevokeUpgrade, got %+v", revokedCalls)
+	}
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status.Phase != v1alpha1.TalosUpgradePhaseAuthorized {
+		t.Fatalf("competing AccessRequest Revoke must not alter active TalosUpgrade phase, got %s", updated.Status.Phase)
+	}
+
+	// Owner Revoke must invoke OnRevokeUpgrade(tu.UID, ar.UID) and mark TalosUpgrade Cancelled.
 	ar.Status.GrantRef = grantRef
 	if err := p.Revoke(context.Background(), ar, grantRef); err != nil {
 		t.Fatalf("Revoke: %v", err)
 	}
-	if len(revokedUIDs) != 1 || revokedUIDs[0] != tu.UID {
-		t.Fatalf("expected OnRevokeUpgrade(%s), got %v", tu.UID, revokedUIDs)
+	if len(revokedCalls) != 1 || revokedCalls[0].upgradeUID != tu.UID || revokedCalls[0].arUID != ar.UID {
+		t.Fatalf("expected OnRevokeUpgrade(%s, %s), got %+v", tu.UID, ar.UID, revokedCalls)
 	}
 	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &updated); err != nil {
 		t.Fatal(err)

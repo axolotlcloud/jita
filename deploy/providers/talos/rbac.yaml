@@ -160,6 +160,13 @@ rules:
     verbs:
       - get
       - list
+  # Preflight RBAC checks before starting live UpgradeK8s mutations.
+  - apiGroups:
+      - authorization.k8s.io
+    resources:
+      - selfsubjectaccessreviews
+    verbs:
+      - create
   - apiGroups:
       - jita.axolotl.cloud
     resources:
@@ -208,6 +215,7 @@ rules:
     verbs:
       - get
       - list
+      - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -221,6 +221,29 @@ spec:
               accessRequestUID:
                 description: AccessRequestUID is the UID of the authorizing AccessRequest.
                 type: string
+              approvedEndpoints:
+                additionalProperties:
+                  type: string
+                description: |-
+                  ApprovedEndpoints pins the logical node -> Talos API endpoint mapping
+                  that was authorized for this upgrade so execution never dispatches to a
+                  remapped endpoint or polls a different node.
+                type: object
+              approvedEtcdEndpoints:
+                description: |-
+                  ApprovedEtcdEndpoints pins the sorted etcd health-check endpoints
+                  authorized for this upgrade.
+                items:
+                  type: string
+                type: array
+              approvedPlanDigest:
+                description: |-
+                  ApprovedPlanDigest is the canonical SHA-256 digest of the resolved
+                  execution plan (object UID, operation spec, resolved node endpoints,
+                  etcd endpoints, and version bounds) pinned when the upgrade was
+                  authorized. Any catalog endpoint remapping or plan drift causes execution
+                  to fail closed and require fresh approval.
+                type: string
               authorizedAt:
                 description: AuthorizedAt is when the jita approval bound this upgrade.
                 format: date-time
@@ -360,6 +383,12 @@ spec:
                       type: string
                     name:
                       type: string
+                    nodeIdentity:
+                      description: |-
+                        NodeIdentity records the target node's stable identity (Talos machine
+                        hostname) read at the dispatched endpoint before invoking a Reboot or
+                        UpgradeOS so post-operation polls verify the same node rebooted.
+                      type: string
                     phase:
                       description: |-
                         TalosUpgradeNodePhase tracks the state of a single node within a rolling
@@ -378,9 +407,10 @@ spec:
                       type: string
                     preBootID:
                       description: |-
-                        PreBootID records the node's kernel boot ID read before dispatching a
-                        Reboot or UpgradeOS so the controller proves the node actually rebooted
-                        before advancing to the next node.
+                        PreBootID records the node's kernel boot proof (COSI runtime.BootID on
+                        Talos >= 1.14 or SystemStat boot_time on Talos < 1.14) read before
+                        dispatching a Reboot or UpgradeOS so the controller proves the node
+                        actually rebooted before advancing to the next node.
                       type: string
                     startedAt:
                       format: date-time
