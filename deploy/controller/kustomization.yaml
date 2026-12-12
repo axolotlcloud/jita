@@ -5,4 +5,4 @@ resources:
   - accessprovider.yaml
 images:
   - name: ghcr.io/axolotlcloud/jita
-    newTag: 0.1.0 # x-release-please-version
+    newTag: 0.2.0 # x-release-please-version
