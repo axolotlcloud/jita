@@ -46,7 +46,7 @@ jita needs Kubernetes 1.33 or later. Install the base manifests from a release t
 
 <!-- x-release-please-start-version -->
 ```sh
-kubectl apply -k "github.com/axolotlcloud/jita/deploy?ref=v0.2.0"
+kubectl apply -k "github.com/axolotlcloud/jita/deploy?ref=v0.2.1"
 ```
 <!-- x-release-please-end -->
 
@@ -54,7 +54,7 @@ This installs jita itself: the CRDs, the admission policies, jita-controller, an
 
 <!-- x-release-please-start-version -->
 ```sh
-kubectl apply -k "github.com/axolotlcloud/jita/examples?ref=v0.2.0"
+kubectl apply -k "github.com/axolotlcloud/jita/examples?ref=v0.2.1"
 ```
 <!-- x-release-please-end -->
 
