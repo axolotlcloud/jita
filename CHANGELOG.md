@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/axolotlcloud/jita/compare/v0.2.0...v0.2.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* support kubernetes 1.33 in the admission policy ([#15](https://github.com/axolotlcloud/jita/issues/15)) ([df8cfa0](https://github.com/axolotlcloud/jita/commit/df8cfa04d39c66ca6521d41979d1848b8f4258c7))
+
 ## [0.2.0](https://github.com/axolotlcloud/jita/compare/v0.1.0...v0.2.0) (2026-12-12)
 
 
