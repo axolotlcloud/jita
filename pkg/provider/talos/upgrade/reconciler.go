@@ -43,6 +43,7 @@ var (
 	errValidationFailed   = errors.New("TalosUpgrade failed live authorization validation")
 	errUpgradeReplaced    = errors.New("TalosUpgrade was deleted or replaced")
 	errStaleStatusWrite   = errors.New("stale TalosUpgrade status write superseded by newer state")
+	errStatusPersist      = errors.New("persist TalosUpgrade status")
 )
 
 type cancelKey struct {
@@ -414,6 +415,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if execErr != nil {
 		if errors.Is(execErr, errStaleStatusWrite) {
 			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		}
+		if errors.Is(execErr, errStatusPersist) {
+			return ctrl.Result{}, execErr
 		}
 		if errors.Is(execErr, errAwaitingValidation) {
 			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
@@ -817,6 +821,12 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 
 		if err := r.callUpgradeOS(ctx, u, i, nodeName, liveAuth, endpoint, u.Spec.UpgradeOS.Image, rebootMode); err != nil {
 			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+			if errors.Is(err, errAwaitingValidation) {
+				if pErr := r.clearNotDispatchedFence(ctx, u, i, "awaiting catalog validation before UpgradeOS dispatch"); pErr != nil {
+					return pErr
+				}
+				return err
+			}
 			if errors.Is(err, errRequestCancelled) {
 				return err
 			}
@@ -832,7 +842,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 		}
 
 		if err := r.waitForNodeHealthy(ctx, u, i, nodeName, u.Status.Nodes[i].PreBootID, u.Status.Nodes[i].NodeIdentity, &targetVer); err != nil {
-			if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
+			if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
 				return err
 			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
@@ -1007,6 +1017,12 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 
 		if err := r.callReboot(ctx, u, i, nodeName, liveAuth, endpoint, mode); err != nil {
 			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+			if errors.Is(err, errAwaitingValidation) {
+				if pErr := r.clearNotDispatchedFence(ctx, u, i, "awaiting catalog validation before Reboot dispatch"); pErr != nil {
+					return pErr
+				}
+				return err
+			}
 			if errors.Is(err, errRequestCancelled) {
 				return err
 			}
@@ -1022,7 +1038,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 		}
 
 		if err := r.waitForNodeHealthy(ctx, u, i, nodeName, u.Status.Nodes[i].PreBootID, u.Status.Nodes[i].NodeIdentity, nil); err != nil {
-			if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
+			if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
 				return err
 			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
@@ -1240,20 +1256,44 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 	}
 	defer cleanup()
 
+	var fetchAuthErr error
 	res, err := WriteEtcdSnapshot(r.EtcdSnapshotDir, nodeName, liveAuth.request.UID, r.now(), maxBytes, func(dst io.Writer) (int64, error) {
 		// Re-verify live authorization, pinned endpoint, and bound snapshot
 		// policy right at the RPC boundary after filesystem setup.
 		rpcAuth, authErr := r.authorizeRPCBoundary(opCtx, u, 0, nodeName, endpoint)
 		if authErr != nil {
+			fetchAuthErr = authErr
 			return 0, authErr
 		}
 		rpcCtx, rpcCancel, deadlineErr := r.grantDeadlineContext(opCtx, rpcAuth.expiresAt)
 		if deadlineErr != nil {
+			fetchAuthErr = deadlineErr
 			return 0, deadlineErr
 		}
 		defer rpcCancel()
 		return cli.EtcdSnapshot(rpcCtx, endpoint, dst, rpcAuth.cfg.EffectiveMaxSnapshotBytes())
 	})
+	if fetchAuthErr != nil {
+		fetchAuthErr = r.classifyDeadlineErr(u, liveAuth.expiresAt, fetchAuthErr)
+		if errors.Is(fetchAuthErr, errAwaitingValidation) {
+			if pErr := r.clearNotDispatchedFence(ctx, u, 0, "awaiting catalog validation before snapshot dispatch"); pErr != nil {
+				return pErr
+			}
+			return fetchAuthErr
+		}
+		if errors.Is(fetchAuthErr, errRequestCancelled) {
+			return fetchAuthErr
+		}
+		if !errors.Is(fetchAuthErr, errValidationFailed) {
+			if pErr := r.clearNotDispatchedFence(ctx, u, 0, "retrying authorization check before snapshot dispatch"); pErr != nil {
+				return pErr
+			}
+			return fmt.Errorf("%w: %w", errStatusPersist, fetchAuthErr)
+		}
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = fetchAuthErr.Error()
+		return r.persistFailure(ctx, u, fetchAuthErr)
+	}
 	if err != nil {
 		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
 		if errors.Is(err, errRequestCancelled) {
@@ -1777,23 +1817,37 @@ func upgradePhaseRank(p v1alpha1.TalosUpgradePhase) int {
 	}
 }
 
+// clearNotDispatchedFence resets a node's dispatch fence using optimistic
+// concurrency when live authorization failed BEFORE any mutating/snapshot RPC
+// was invoked (for example errAwaitingValidation at the RPC boundary), allowing
+// the next reconcile to retry cleanly without hitting an ambiguous fence.
+func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int, msg string) error {
+	u.Status.CurrentNode = ""
+	if idx >= 0 && idx < len(u.Status.Nodes) {
+		u.Status.Nodes[idx].DispatchedAt = nil
+		u.Status.Nodes[idx].StartedAt = nil
+		u.Status.Nodes[idx].PreBootID = ""
+		u.Status.Nodes[idx].NodeIdentity = ""
+		u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhasePending
+		u.Status.Nodes[idx].Message = msg
+	}
+	u.Status.Message = msg
+	return r.persistStatus(ctx, u)
+}
+
 // persistFailure persists a node/pre-flight failure status before returning
-// origErr. If persistStatus detects a stale conflict (for example a concurrent
-// reconcile recorded fresher Running progress, durable child success, or a
-// terminal phase) or cancellation, propagate that error instead of origErr so
-// Reconcile requeues cleanly instead of overwriting fresher progress with
-// Failed.
+// origErr. Any status persistence error (stale conflict, cancellation, or
+// transient API write error wrapped in errStatusPersist) is propagated instead
+// of origErr so Reconcile retries cleanly rather than terminalizing on a failed
+// status write or overwriting fresher progress with Failed.
 func (r *Reconciler) persistFailure(ctx context.Context, u *v1alpha1.TalosUpgrade, origErr error) error {
-	if pErr := r.persistStatus(ctx, u); errors.Is(pErr, errStaleStatusWrite) || errors.Is(pErr, errRequestCancelled) {
+	if pErr := r.persistStatus(ctx, u); pErr != nil {
 		return pErr
 	}
 	return origErr
 }
 
 func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
-	if u.Status.Phase.IsTerminal() && u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded && talos.HasDurableSuccess(u) {
-		return errStaleStatusWrite
-	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
 	defer cancel()
 
@@ -1811,13 +1865,13 @@ func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade
 				return nil
 			}
 			if !apierrors.IsConflict(err) {
-				return err
+				return fmt.Errorf("%w: %w", errStatusPersist, err)
 			}
 		}
 
 		var latest v1alpha1.TalosUpgrade
 		if err := r.reader().Get(writeCtx, client.ObjectKeyFromObject(u), &latest); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errStatusPersist, err)
 		}
 		if latest.UID != u.UID || !latest.DeletionTimestamp.IsZero() {
 			return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (UID mismatch or deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
@@ -1896,7 +1950,14 @@ func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade
 		latest.Status = *desiredStatus
 		candidate = &latest
 	}
-	return r.Status().Update(writeCtx, candidate)
+	if err := r.Status().Update(writeCtx, candidate); err != nil {
+		if apierrors.IsConflict(err) {
+			return errStaleStatusWrite
+		}
+		return fmt.Errorf("%w: %w", errStatusPersist, err)
+	}
+	u.ResourceVersion = candidate.ResourceVersion
+	return nil
 }
 
 func truncateMessage(msg string) string {
