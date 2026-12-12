@@ -1,0 +1,2367 @@
+package upgrade
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
+)
+
+type mintRecord struct {
+	role      string
+	endpoints []string
+	expiresAt time.Time
+}
+
+type fakeTalosCluster struct {
+	mu sync.Mutex
+
+	mints          []mintRecord
+	events         []string
+	versions       map[string]string
+	bootIDs        map[string]string
+	identities     map[string]string
+	etcdEndpoints  [][]string
+	etcdHealth     EtcdHealth
+	serviceErr     map[string]error
+	skipBootRotate map[string]bool
+
+	nodeVersionHook func(ctx context.Context, endpoint string) (string, error)
+	bootIDHook      func(ctx context.Context, endpoint string) (string, error)
+	bootProofHook   func(ctx context.Context, endpoint string) (NodeBootProof, error)
+	upgradeOSHook   func(ctx context.Context, endpoint, image string, mode v1alpha1.TalosRebootMode) error
+	rebootHook      func(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
+	k8sHook         func(ctx context.Context, req UpgradeK8sRequest) (string, string, error)
+	snapshotData    []byte
+}
+
+func (f *fakeTalosCluster) ForRole(_ context.Context, role, _ string, expiresAt time.Time, endpoints []string, _ []byte) (Client, func(), error) {
+	f.mu.Lock()
+	f.mints = append(f.mints, mintRecord{
+		role:      role,
+		endpoints: slices.Clone(endpoints),
+		expiresAt: expiresAt,
+	})
+	f.mu.Unlock()
+	return &fakeTalosClient{cluster: f, role: role}, func() {}, nil
+}
+
+func (f *fakeTalosCluster) rolesUsed() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.mints))
+	for i, m := range f.mints {
+		out[i] = m.role
+	}
+	return out
+}
+
+func (f *fakeTalosCluster) recordEvent(ev string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, ev)
+}
+
+type fakeTalosClient struct {
+	cluster *fakeTalosCluster
+	role    string
+}
+
+func (c *fakeTalosClient) Close() error { return nil }
+
+func (c *fakeTalosClient) NodeVersion(ctx context.Context, endpoint string) (string, error) {
+	if c.cluster.nodeVersionHook != nil {
+		return c.cluster.nodeVersionHook(ctx, endpoint)
+	}
+	c.cluster.mu.Lock()
+	defer c.cluster.mu.Unlock()
+	v, ok := c.cluster.versions[endpoint]
+	if !ok {
+		return "", errors.New("unknown endpoint")
+	}
+	return v, nil
+}
+
+func (c *fakeTalosClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error) {
+	if c.cluster.bootProofHook != nil {
+		return c.cluster.bootProofHook(ctx, endpoint)
+	}
+	bootID := "boot-1-" + endpoint
+	if c.cluster.bootIDHook != nil {
+		id, err := c.cluster.bootIDHook(ctx, endpoint)
+		if err != nil {
+			return NodeBootProof{}, err
+		}
+		bootID = id
+	} else {
+		c.cluster.mu.Lock()
+		if id, ok := c.cluster.bootIDs[endpoint]; ok {
+			bootID = id
+		}
+		c.cluster.mu.Unlock()
+	}
+	c.cluster.mu.Lock()
+	identity := c.cluster.identities[endpoint]
+	c.cluster.mu.Unlock()
+	if identity == "" {
+		identity = "node-" + endpointHost(endpoint)
+	}
+	return NodeBootProof{BootID: bootID, Identity: identity}, nil
+}
+
+func (c *fakeTalosClient) EtcdHealth(_ context.Context, endpoints []string) (EtcdHealth, error) {
+	c.cluster.mu.Lock()
+	defer c.cluster.mu.Unlock()
+	c.cluster.etcdEndpoints = append(c.cluster.etcdEndpoints, slices.Clone(endpoints))
+	return c.cluster.etcdHealth, nil
+}
+
+func (c *fakeTalosClient) ServicesHealthy(_ context.Context, endpoint string) error {
+	c.cluster.mu.Lock()
+	defer c.cluster.mu.Unlock()
+	if err := c.cluster.serviceErr[endpoint]; err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *fakeTalosClient) UpgradeOS(ctx context.Context, endpoint, image string, mode v1alpha1.TalosRebootMode) error {
+	if c.role != talos.RoleAdmin {
+		return errors.New("UpgradeOS called without os:admin")
+	}
+	c.cluster.recordEvent("upgrade:" + endpoint)
+	if c.cluster.upgradeOSHook != nil {
+		if err := c.cluster.upgradeOSHook(ctx, endpoint, image, mode); err != nil {
+			return err
+		}
+	}
+	c.cluster.mu.Lock()
+	if ver, err := talos.ExtractImageVersion(image); err == nil {
+		c.cluster.versions[endpoint] = ver.String()
+	}
+	if !c.cluster.skipBootRotate[endpoint] {
+		if c.cluster.bootIDs == nil {
+			c.cluster.bootIDs = map[string]string{}
+		}
+		c.cluster.bootIDs[endpoint] = "boot-2-" + endpoint
+	}
+	c.cluster.mu.Unlock()
+	return nil
+}
+
+func (c *fakeTalosClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (string, string, error) {
+	if req.DryRun {
+		if c.role != talos.RoleReader {
+			return "", "", errors.New("UpgradeK8s dry-run must use os:reader, not " + c.role)
+		}
+	} else if c.role != talos.RoleAdmin {
+		return "", "", errors.New("UpgradeK8s live rollout called without os:admin")
+	}
+	c.cluster.recordEvent("upgradeK8s:" + req.ControlPlaneEndpoint)
+	if c.cluster.k8sHook != nil {
+		return c.cluster.k8sHook(ctx, req)
+	}
+	return "v1.33.1", "upgraded Kubernetes v1.33.1 -> " + req.ToVersion, nil
+}
+
+func (c *fakeTalosClient) Reboot(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error {
+	if c.role != talos.RoleOperator {
+		return errors.New("Reboot called without os:operator")
+	}
+	c.cluster.recordEvent("reboot:" + endpoint + ":" + string(mode))
+	if c.cluster.rebootHook != nil {
+		if err := c.cluster.rebootHook(ctx, endpoint, mode); err != nil {
+			return err
+		}
+	}
+	c.cluster.mu.Lock()
+	if !c.cluster.skipBootRotate[endpoint] {
+		if c.cluster.bootIDs == nil {
+			c.cluster.bootIDs = map[string]string{}
+		}
+		c.cluster.bootIDs[endpoint] = "boot-2-" + endpoint
+	}
+	c.cluster.mu.Unlock()
+	return nil
+}
+
+func (c *fakeTalosClient) EtcdSnapshot(_ context.Context, endpoint string, dst io.Writer, maxBytes int64) (int64, error) {
+	if c.role != talos.RoleEtcdBackup {
+		return 0, errors.New("EtcdSnapshot called without os:etcd:backup")
+	}
+	c.cluster.recordEvent("snapshot:" + endpoint)
+	data := c.cluster.snapshotData
+	if int64(len(data)) > maxBytes {
+		return int64(len(data)), errors.New("exceeded maxBytes")
+	}
+	n, err := dst.Write(data)
+	return int64(n), err
+}
+
+func makeRawJSON(t *testing.T, v any) *apiextensionsv1.JSON {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &apiextensionsv1.JSON{Raw: b}
+}
+
+func newTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, v1alpha1.AddToScheme} {
+		if err := add(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+func readyNodeWithIP(name, ip string) *corev1.Node {
+	n := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	if ip != "" {
+		n.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}}
+	}
+	return n
+}
+
+func readyNode(name string) *corev1.Node {
+	return readyNodeWithIP(name, "")
+}
+
+type fixtureOpts struct {
+	operation       v1alpha1.TalosUpgradeOperation
+	nodes           []string
+	upgradeOS       *v1alpha1.TalosUpgradeOSSpec
+	upgradeK8s      *v1alpha1.TalosUpgradeK8sSpec
+	reboot          *v1alpha1.TalosRebootSpec
+	snapshot        *v1alpha1.TalosEtcdSnapshotSpec
+	grantCfg        map[string]any
+	k8sNodes        []client.Object
+	etcdSnapshotDir string
+}
+
+func setupFixture(t *testing.T, opts fixtureOpts) (client.Client, *v1alpha1.TalosUpgrade, *v1alpha1.AccessRequest, *v1alpha1.AccessCatalog, *corev1.ServiceAccount, *fakeTalosCluster, *Reconciler, time.Time) {
+	t.Helper()
+	scheme := newTestScheme(t)
+	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	expires := metav1.NewTime(baseTime.Add(30 * time.Minute))
+	reqSA := v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"}
+
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+	}
+	grant := v1alpha1.CatalogGrant{
+		Name:            "talos-op",
+		Provider:        talos.ProviderName,
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config:          makeRawJSON(t, opts.grantCfg),
+	}
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects: []v1alpha1.Subject{{
+				Name:   "upgrader-sub",
+				Source: "kubernetes",
+				When: []v1alpha1.ClaimCondition{{
+					Claim:  "username",
+					Values: []string{"system:serviceaccount:agents:upgrader"},
+				}},
+				Grants: []string{grant.Name},
+			}},
+			Approvers: []v1alpha1.Approver{{
+				Name:     "alice",
+				Source:   "kubernetes",
+				When:     []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}},
+				Grants:   []string{"*"},
+				Subjects: []string{"*"},
+			}},
+			Grants: []v1alpha1.CatalogGrant{grant},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: talos.ProviderName},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               grant.Name,
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					Reason:             "Accepted",
+					ObservedGeneration: ac.Generation,
+					LastTransitionTime: metav1.NewTime(baseTime),
+				}},
+			}},
+		},
+	}
+	parsedCfg, err := talos.ParseConfig(grant)
+	if err != nil {
+		t.Fatalf("ParseConfig in setupFixture: %v", err)
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "op-1",
+			Namespace:         "jita",
+			UID:               "tu-uid-1",
+			CreationTimestamp: metav1.NewTime(baseTime.Add(-3 * time.Second)),
+		},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    reqSA,
+			RequesterUID: string(sa.UID),
+			Operation:    opts.operation,
+			Nodes:        opts.nodes,
+			UpgradeOS:    opts.upgradeOS,
+			UpgradeK8s:   opts.upgradeK8s,
+			Reboot:       opts.reboot,
+			EtcdSnapshot: opts.snapshot,
+		},
+		Status: v1alpha1.TalosUpgradeStatus{
+			Phase:             v1alpha1.TalosUpgradePhaseAuthorized,
+			AccessRequestName: "ar-1",
+			AccessRequestUID:  "ar-uid-1",
+			Grant:             grant.Name,
+		},
+	}
+	plan, err := talos.ComputeUpgradePlan(tu, parsedCfg)
+	if err != nil {
+		t.Fatalf("ComputeUpgradePlan in setupFixture: %v", err)
+	}
+	tu.Status.ApprovedPlanDigest = plan.Digest
+	tu.Status.ApprovedEndpoints = plan.Endpoints
+	tu.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+
+	granted := metav1.NewTime(baseTime)
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "ar-1",
+			Namespace:         "jita",
+			UID:               "ar-uid-1",
+			CreationTimestamp: metav1.NewTime(baseTime.Add(-2 * time.Second)),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        grant.Name,
+			Target:       talos.FormatControllerTarget(tu.Name, tu.UID),
+			Requester:    reqSA,
+			RequesterUID: string(sa.UID),
+			Subject: v1alpha1.SubjectDetails{
+				Entry: "upgrader-sub",
+				Claims: map[string]v1alpha1.ClaimRecord{
+					"username": {Matched: "system:serviceaccount:agents:upgrader"},
+				},
+			},
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseGranted,
+			Provider:  talos.ProviderName,
+			GrantRef:  talos.ControllerGrantRef(tu.Namespace, tu.Name, tu.UID),
+			GrantedAt: &granted,
+			ExpiresAt: &expires,
+			Approvals: []v1alpha1.Approval{{
+				By:         "kubernetes:alice",
+				RecordedBy: "alice",
+				Entry:      "alice",
+				At:         metav1.NewTime(baseTime.Add(-time.Second)),
+				Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+				PlanDigest: plan.Digest,
+			}},
+		},
+	}
+
+	objs := []client.Object{sa, ac, ap, tu, ar}
+	if opts.k8sNodes == nil {
+		seen := map[string]bool{}
+		for name, ep := range parsedCfg.Endpoints {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			objs = append(objs, readyNodeWithIP(name, talos.EndpointHost(ep)))
+		}
+		for name, ep := range parsedCfg.EtcdEndpoints {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			objs = append(objs, readyNodeWithIP(name, talos.EndpointHost(ep)))
+		}
+	} else {
+		objs = append(objs, opts.k8sNodes...)
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tu, ar, ap).WithObjects(objs...).Build()
+	cluster := &fakeTalosCluster{
+		versions: map[string]string{
+			"10.0.0.1:50000": "v1.11.5",
+			"10.0.0.2:50000": "v1.11.5",
+		},
+		bootIDs: map[string]string{
+			"10.0.0.1:50000": "boot-1-cp1",
+			"10.0.0.2:50000": "boot-1-cp2",
+		},
+		etcdHealth:     EtcdHealth{Members: 3, HealthyMembers: 3},
+		serviceErr:     map[string]error{},
+		skipBootRotate: map[string]bool{},
+	}
+	rec := &Reconciler{
+		Client:           fc,
+		APIReader:        fc,
+		UpgradeNamespace: "jita",
+		EtcdSnapshotDir:  opts.etcdSnapshotDir,
+		ClientFactory:    cluster,
+		Clock:            func() time.Time { return baseTime },
+		PollInterval:     time.Millisecond,
+		NodeWaitTimeout:  2 * time.Second,
+	}
+	return fc, tu, ar, ac, sa, cluster, rec, baseTime
+}
+
+func TestReconcilerUpgradeOSSequentialAndGuardrails(t *testing.T) {
+	baseGrantCfg := func() map[string]any {
+		return map[string]any{
+			"mode":                "controller",
+			"operation":           "UpgradeOS",
+			"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+			"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+			"maxMinorStep":        1,
+			"maxVersion":          "v1.12.9",
+		}
+	}
+
+	t.Run("multi-node sequential rollout succeeds with least-privilege roles", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1", "cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+				Image: "factory.talos.dev/installer/abc:v1.12.0",
+			},
+			grantCfg: baseGrantCfg(),
+		})
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(got.Status.Nodes) != 2 || got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseSucceeded || got.Status.Nodes[1].Phase != v1alpha1.TalosNodePhaseSucceeded {
+			t.Fatalf("expected both nodes Succeeded, got %+v", got.Status.Nodes)
+		}
+		if !slices.Equal(cluster.events, []string{"upgrade:10.0.0.1:50000", "upgrade:10.0.0.2:50000"}) {
+			t.Fatalf("expected strict sequential upgrade order, got %v", cluster.events)
+		}
+		roles := cluster.rolesUsed()
+		if roles[0] != talos.RoleReader {
+			t.Fatalf("expected pre-flight to start with os:reader, got %v", roles)
+		}
+		adminCount := 0
+		for _, r := range roles {
+			if r == talos.RoleAdmin {
+				adminCount++
+			}
+		}
+		if adminCount != 2 {
+			t.Fatalf("expected exactly 2 os:admin mints (1 per upgraded node), got %d in %v", adminCount, roles)
+		}
+	})
+
+	t.Run("already at target version never mints os:admin", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+				Image: "factory.talos.dev/installer/abc:v1.11.5",
+			},
+			grantCfg: baseGrantCfg(),
+		})
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if slices.Contains(cluster.rolesUsed(), talos.RoleAdmin) {
+			t.Fatalf("expected zero os:admin mints when already at target version, got %v", cluster.rolesUsed())
+		}
+	})
+
+	t.Run("downgrade rejected before minting os:admin", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+				Image: "factory.talos.dev/installer/abc:v1.11.4",
+			},
+			grantCfg: baseGrantCfg(),
+		})
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "downgrade") {
+			t.Fatalf("expected Failed with downgrade message, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if slices.Contains(cluster.rolesUsed(), talos.RoleAdmin) {
+			t.Fatalf("downgrade must fail before minting os:admin, got roles %v", cluster.rolesUsed())
+		}
+	})
+
+	t.Run("minor jump > 1 rejected before minting os:admin", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+				Image: "factory.talos.dev/installer/abc:v1.12.0",
+			},
+			grantCfg: baseGrantCfg(),
+		})
+		cluster.versions["10.0.0.1:50000"] = "v1.10.0"
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "exceeds maxMinorStep") {
+			t.Fatalf("expected Failed with maxMinorStep message, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if slices.Contains(cluster.rolesUsed(), talos.RoleAdmin) {
+			t.Fatalf("minor jump > 1 must fail before minting os:admin, got roles %v", cluster.rolesUsed())
+		}
+	})
+
+	t.Run("unhealthy etcd blocks upgrade before minting os:admin", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+				Image: "factory.talos.dev/installer/abc:v1.12.0",
+			},
+			grantCfg: baseGrantCfg(),
+		})
+		cluster.etcdHealth = EtcdHealth{Members: 3, HealthyMembers: 1}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "etcd") {
+			t.Fatalf("expected Failed with etcd health error, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if slices.Contains(cluster.rolesUsed(), talos.RoleAdmin) {
+			t.Fatalf("unhealthy etcd must block before minting os:admin, got roles %v", cluster.rolesUsed())
+		}
+	})
+
+	t.Run("NotReady Kubernetes node blocks upgrade before minting os:admin", func(t *testing.T) {
+		notReady := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "cp-2"},
+			Status: corev1.NodeStatus{
+				Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}},
+				Conditions: []corev1.NodeCondition{
+					{Type: corev1.NodeReady, Status: corev1.ConditionFalse},
+				},
+			},
+		}
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+				Image: "factory.talos.dev/installer/abc:v1.12.0",
+			},
+			grantCfg: baseGrantCfg(),
+			k8sNodes: []client.Object{readyNodeWithIP("cp-1", "10.0.0.1"), notReady},
+		})
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "not Ready") {
+			t.Fatalf("expected Failed with not Ready error, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if slices.Contains(cluster.rolesUsed(), talos.RoleAdmin) {
+			t.Fatalf("NotReady node must block before minting os:admin, got roles %v", cluster.rolesUsed())
+		}
+	})
+}
+
+func TestReconcilerUpgradeK8s(t *testing.T) {
+	fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+		operation: v1alpha1.TalosOperationUpgradeK8s,
+		nodes:     []string{"cp-1"},
+		upgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{
+			ToVersion: "v1.34.0",
+			DryRun:    true,
+		},
+		grantCfg: map[string]any{
+			"mode":         "controller",
+			"operation":    "UpgradeK8s",
+			"endpoints":    map[string]string{"cp-1": "10.0.0.1:50000"},
+			"maxMinorStep": 1,
+			"maxVersion":   "v1.34.5",
+		},
+	})
+
+	var gotDryRun bool
+	var gotStep int
+	var gotMax string
+	cluster.k8sHook = func(_ context.Context, req UpgradeK8sRequest) (string, string, error) {
+		gotDryRun = req.DryRun
+		gotStep = req.MaxMinorStep
+		if req.MaxVersion != nil {
+			gotMax = req.MaxVersion.String()
+		}
+		return "v1.33.2", "dry-run verified Kubernetes v1.33.2 -> " + req.ToVersion, nil
+	}
+
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("expected Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+	}
+	if !gotDryRun || gotStep != 1 || gotMax != "v1.34.5" {
+		t.Fatalf("unexpected UpgradeK8s args: dryRun=%v maxMinorStep=%d maxVersion=%q", gotDryRun, gotStep, gotMax)
+	}
+	if got.Status.CurrentVersion != "v1.33.2" || got.Status.TargetVersion != "v1.34.0" {
+		t.Fatalf("unexpected version status: current=%q target=%q", got.Status.CurrentVersion, got.Status.TargetVersion)
+	}
+	if slices.Contains(cluster.rolesUsed(), talos.RoleAdmin) {
+		t.Fatalf("UpgradeK8s dry-run must never mint os:admin, got roles %v", cluster.rolesUsed())
+	}
+}
+
+func TestReconcilerRebootSequentialUsesOperatorOnly(t *testing.T) {
+	fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+		operation: v1alpha1.TalosOperationReboot,
+		nodes:     []string{"cp-1", "cp-2"},
+		reboot: &v1alpha1.TalosRebootSpec{
+			Mode: v1alpha1.TalosRebootModePowercycle,
+		},
+		grantCfg: map[string]any{
+			"mode":            "controller",
+			"operation":       "Reboot",
+			"endpoints":       map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+			"allowPowercycle": true,
+		},
+	})
+
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("expected Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+	}
+	if !slices.Equal(cluster.events, []string{"reboot:10.0.0.1:50000:powercycle", "reboot:10.0.0.2:50000:powercycle"}) {
+		t.Fatalf("unexpected reboot sequence: %v", cluster.events)
+	}
+	roles := cluster.rolesUsed()
+	if slices.Contains(roles, talos.RoleAdmin) || slices.Contains(roles, talos.RoleEtcdBackup) {
+		t.Fatalf("Reboot must use only os:reader and os:operator, got %v", roles)
+	}
+	if !slices.Contains(roles, talos.RoleOperator) {
+		t.Fatalf("expected os:operator to be used for Reboot, got %v", roles)
+	}
+}
+
+func TestReconcilerEtcdSnapshotUsesBackupRoleOnly(t *testing.T) {
+	snapDir := t.TempDir()
+	fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+		operation:       v1alpha1.TalosOperationEtcdSnapshot,
+		nodes:           []string{"cp-1"},
+		snapshot:        &v1alpha1.TalosEtcdSnapshotSpec{},
+		etcdSnapshotDir: snapDir,
+		grantCfg: map[string]any{
+			"mode":             "controller",
+			"operation":        "EtcdSnapshot",
+			"endpoints":        map[string]string{"cp-1": "10.0.0.1:50000"},
+			"maxSnapshotBytes": 4096,
+		},
+	})
+	cluster.snapshotData = []byte("synthetic-etcd-snapshot-payload")
+
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("expected Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+	}
+	if got.Status.EtcdSnapshot == nil {
+		t.Fatal("expected status.etcdSnapshot metadata")
+	}
+	if got.Status.EtcdSnapshot.Node != "cp-1" || got.Status.EtcdSnapshot.SizeBytes != int64(len(cluster.snapshotData)) || len(got.Status.EtcdSnapshot.SHA256) != 64 {
+		t.Fatalf("unexpected snapshot status: %+v", got.Status.EtcdSnapshot)
+	}
+	info, err := os.Stat(filepath.Join(snapDir, got.Status.EtcdSnapshot.FileName))
+	if err != nil {
+		t.Fatalf("stat written snapshot: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 snapshot permissions, got %#o", info.Mode().Perm())
+	}
+	roles := cluster.rolesUsed()
+	if slices.Contains(roles, talos.RoleAdmin) || slices.Contains(roles, talos.RoleOperator) {
+		t.Fatalf("EtcdSnapshot must use only os:reader and os:etcd:backup, got %v", roles)
+	}
+	if !slices.Contains(roles, talos.RoleEtcdBackup) {
+		t.Fatalf("expected os:etcd:backup to be used, got %v", roles)
+	}
+}
+
+func TestReconcilerMidRolloutAuthorizationDriftAndCancel(t *testing.T) {
+	baseGrantCfg := func() map[string]any {
+		return map[string]any{
+			"mode":                "controller",
+			"operation":           "UpgradeOS",
+			"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+			"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+		}
+	}
+
+	t.Run("revoking AccessRequest between node 1 and node 2 cancels before node 2", func(t *testing.T) {
+		fc, tu, ar, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1", "cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseGrantCfg(),
+		})
+		cluster.upgradeOSHook = func(ctx context.Context, endpoint, _ string, _ v1alpha1.TalosRebootMode) error {
+			if endpoint == "10.0.0.1:50000" {
+				var liveAR v1alpha1.AccessRequest
+				if err := fc.Get(ctx, client.ObjectKeyFromObject(ar), &liveAR); err != nil {
+					return err
+				}
+				liveAR.Status.Phase = v1alpha1.PhaseRevoked
+				return fc.Status().Update(ctx, &liveAR)
+			}
+			return nil
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after mid-rollout revocation, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if !slices.Equal(cluster.events, []string{"upgrade:10.0.0.1:50000"}) {
+			t.Fatalf("node 2 must not be upgraded after revocation, got events %v", cluster.events)
+		}
+	})
+
+	t.Run("expiring AccessRequest between node 1 and node 2 cancels before node 2", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, baseTime := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1", "cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseGrantCfg(),
+		})
+		now := baseTime
+		rec.Clock = func() time.Time { return now }
+		cluster.upgradeOSHook = func(_ context.Context, endpoint, _ string, _ v1alpha1.TalosRebootMode) error {
+			if endpoint == "10.0.0.1:50000" {
+				now = baseTime.Add(time.Hour)
+			}
+			return nil
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after expiry, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if !slices.Equal(cluster.events, []string{"upgrade:10.0.0.1:50000"}) {
+			t.Fatalf("node 2 must not be upgraded after expiry, got events %v", cluster.events)
+		}
+	})
+
+	t.Run("narrowing AccessCatalog endpoints between node 1 and node 2 stops before node 2", func(t *testing.T) {
+		fc, tu, _, ac, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1", "cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseGrantCfg(),
+		})
+		cluster.upgradeOSHook = func(ctx context.Context, endpoint, _ string, _ v1alpha1.TalosRebootMode) error {
+			if endpoint == "10.0.0.1:50000" {
+				var liveAC v1alpha1.AccessCatalog
+				if err := fc.Get(ctx, client.ObjectKeyFromObject(ac), &liveAC); err != nil {
+					return err
+				}
+				narrowed := baseGrantCfg()
+				narrowed["endpoints"] = map[string]string{"cp-1": "10.0.0.1:50000"}
+				liveAC.Spec.Grants[0].Config = makeRawJSON(t, narrowed)
+				return fc.Update(ctx, &liveAC)
+			}
+			return nil
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after catalog endpoint removal, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if !slices.Equal(cluster.events, []string{"upgrade:10.0.0.1:50000"}) {
+			t.Fatalf("node 2 must not be upgraded after catalog narrowing, got events %v", cluster.events)
+		}
+	})
+
+	t.Run("requester ServiceAccount UID change between nodes cancels before node 2", func(t *testing.T) {
+		fc, tu, _, _, sa, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1", "cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseGrantCfg(),
+		})
+		cluster.upgradeOSHook = func(ctx context.Context, endpoint, _ string, _ v1alpha1.TalosRebootMode) error {
+			if endpoint == "10.0.0.1:50000" {
+				if err := fc.Delete(ctx, sa); err != nil {
+					return err
+				}
+				recreated := sa.DeepCopy()
+				recreated.ResourceVersion = ""
+				recreated.UID = "sa-uid-recreated"
+				return fc.Create(ctx, recreated)
+			}
+			return nil
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after SA UID change, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if !slices.Equal(cluster.events, []string{"upgrade:10.0.0.1:50000"}) {
+			t.Fatalf("node 2 must not be upgraded after SA recreation, got events %v", cluster.events)
+		}
+	})
+
+	t.Run("Cancel aborts in-flight RPC only for matching AccessRequest UID", func(t *testing.T) {
+		fc, tu, ar, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseGrantCfg(),
+		})
+		started := make(chan struct{})
+		cluster.upgradeOSHook = func(ctx context.Context, _, _ string, _ v1alpha1.TalosRebootMode) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+			done <- err
+		}()
+		<-started
+		// Mismatched AccessRequest UID must NOT cancel the active run.
+		rec.Cancel(tu.UID, "other-ar-uid")
+		select {
+		case err := <-done:
+			t.Fatalf("mismatched AccessRequest UID unexpectedly cancelled run (err=%v)", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+		// Matching (tu.UID, ar.UID) cancels the active run.
+		rec.Cancel(tu.UID, ar.UID)
+		if err := <-done; err != nil {
+			t.Fatalf("Reconcile returned error after Cancel: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after in-flight Cancel, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+	})
+}
+
+func TestReconcilerReviewRegressions(t *testing.T) {
+	baseOSGrant := func() map[string]any {
+		return map[string]any{
+			"mode":                "controller",
+			"operation":           "UpgradeOS",
+			"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+			"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+			"maxMinorStep":        1,
+			"maxVersion":          "v1.12.9",
+		}
+	}
+
+	t.Run("delayed reboot blocks advancing until pre-boot ID changes", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1", "cp-2"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+			},
+		})
+		cluster.skipBootRotate["10.0.0.1:50000"] = true
+		polls := 0
+		cluster.bootIDHook = func(_ context.Context, endpoint string) (string, error) {
+			if endpoint == "10.0.0.1:50000" {
+				polls++
+				// Poll 1 is pre-flight capture; polls 2-3 still report old boot ID
+				// (node has not rebooted yet); poll 4 reports new boot ID.
+				if polls < 4 {
+					return "boot-1-cp1", nil
+				}
+				return "boot-2-cp1", nil
+			}
+			cluster.mu.Lock()
+			defer cluster.mu.Unlock()
+			return cluster.bootIDs[endpoint], nil
+		}
+		cluster.rebootHook = func(_ context.Context, endpoint string, _ v1alpha1.TalosRebootMode) error {
+			if endpoint == "10.0.0.2:50000" && polls < 4 {
+				return errors.New("node 2 started rebooting before node 1 changed boot ID")
+			}
+			return nil
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded after delayed boot ID change, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if polls < 4 {
+			t.Fatalf("expected at least 4 boot ID polls before advancing, got %d", polls)
+		}
+	})
+
+	t.Run("restart after dispatch in WaitingForReady resumes without replaying Reboot", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, baseTime := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1", "cp-2"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+			},
+		})
+		dispatched := metav1.NewTime(baseTime.Add(5 * time.Second))
+		tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{
+			{
+				Name:         "cp-1",
+				Endpoint:     "10.0.0.1:50000",
+				Phase:        v1alpha1.TalosNodePhaseWaitingForReady,
+				PreBootID:    "boot-1-cp1",
+				NodeIdentity: "node-10.0.0.1",
+				DispatchedAt: &dispatched,
+			},
+			{Name: "cp-2", Endpoint: "10.0.0.2:50000", Phase: v1alpha1.TalosNodePhasePending},
+		}
+		if err := fc.Status().Update(context.Background(), tu); err != nil {
+			t.Fatal(err)
+		}
+		// cp-1 has already completed its reboot.
+		cluster.bootIDs["10.0.0.1:50000"] = "boot-2-cp1"
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded on resume, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		// cp-1 MUST NOT be rebooted a second time; only cp-2 is dispatched.
+		if !slices.Equal(cluster.events, []string{"reboot:10.0.0.2:50000:default"}) {
+			t.Fatalf("expected cp-1 not replayed, got events %v", cluster.events)
+		}
+	})
+
+	t.Run("restart after ambiguous dispatch in Rebooting fails closed without replay", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, baseTime := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		dispatched := metav1.NewTime(baseTime.Add(5 * time.Second))
+		tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:         "cp-1",
+			Endpoint:     "10.0.0.1:50000",
+			Phase:        v1alpha1.TalosNodePhaseRebooting,
+			PreBootID:    "boot-1-cp1",
+			NodeIdentity: "node-10.0.0.1",
+			DispatchedAt: &dispatched,
+		}}
+		if err := fc.Status().Update(context.Background(), tu); err != nil {
+			t.Fatal(err)
+		}
+		// Boot ID has not changed -> outcome is ambiguous; must fail closed, never replay!
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "ambiguous dispatch") {
+			t.Fatalf("expected Failed with ambiguous dispatch error, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("ambiguous dispatch must never replay RPCs, got events %v", cluster.events)
+		}
+	})
+
+	t.Run("subject rule drift revokes before node 2", func(t *testing.T) {
+		fc, tu, _, ac, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1", "cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseOSGrant(),
+		})
+		cluster.upgradeOSHook = func(ctx context.Context, endpoint, _ string, _ v1alpha1.TalosRebootMode) error {
+			if endpoint == "10.0.0.1:50000" {
+				var liveAC v1alpha1.AccessCatalog
+				if err := fc.Get(ctx, client.ObjectKeyFromObject(ac), &liveAC); err != nil {
+					return err
+				}
+				liveAC.Spec.Subjects = nil
+				return fc.Update(ctx, &liveAC)
+			}
+			return nil
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after subject rule removal, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if !slices.Equal(cluster.events, []string{"upgrade:10.0.0.1:50000"}) {
+			t.Fatalf("node 2 must not execute after subject rule removal, got %v", cluster.events)
+		}
+	})
+
+	t.Run("approver rule drift revokes before node 2", func(t *testing.T) {
+		fc, tu, _, ac, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1", "cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseOSGrant(),
+		})
+		cluster.upgradeOSHook = func(ctx context.Context, endpoint, _ string, _ v1alpha1.TalosRebootMode) error {
+			if endpoint == "10.0.0.1:50000" {
+				var liveAC v1alpha1.AccessCatalog
+				if err := fc.Get(ctx, client.ObjectKeyFromObject(ac), &liveAC); err != nil {
+					return err
+				}
+				liveAC.Spec.Approvers = nil
+				return fc.Update(ctx, &liveAC)
+			}
+			return nil
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after approver rule removal, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if !slices.Equal(cluster.events, []string{"upgrade:10.0.0.1:50000"}) {
+			t.Fatalf("node 2 must not execute after approver rule removal, got %v", cluster.events)
+		}
+	})
+
+	t.Run("stale AccessProvider acceptance pauses dispatch without minting os:admin", func(t *testing.T) {
+		fc, tu, _, ac, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseOSGrant(),
+		})
+		ac.Generation = 2
+		if err := fc.Update(context.Background(), ac); err != nil {
+			t.Fatal(err)
+		}
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter == 0 {
+			t.Fatalf("expected RequeueAfter while AccessProvider acceptance is stale, got %+v", res)
+		}
+		if len(cluster.events) != 0 || slices.Contains(cluster.rolesUsed(), talos.RoleAdmin) {
+			t.Fatalf("must not dispatch while AccessProvider acceptance is stale: events=%v roles=%v", cluster.events, cluster.rolesUsed())
+		}
+	})
+
+	t.Run("endpoint remapping after approval fails closed instead of dispatching", func(t *testing.T) {
+		fc, tu, _, ac, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseOSGrant(),
+		})
+		cluster.versions["10.0.0.99:50000"] = "v1.11.5"
+		cluster.bootIDs["10.0.0.99:50000"] = "boot-1-remapped"
+		remapped := false
+		cluster.bootIDHook = func(ctx context.Context, endpoint string) (string, error) {
+			if !remapped && endpoint == "10.0.0.1:50000" {
+				remapped = true
+				var liveAC v1alpha1.AccessCatalog
+				if err := fc.Get(ctx, client.ObjectKeyFromObject(ac), &liveAC); err != nil {
+					return "", err
+				}
+				updatedCfg := baseOSGrant()
+				updatedCfg["endpoints"] = map[string]string{"cp-1": "10.0.0.99:50000", "cp-2": "10.0.0.2:50000"}
+				liveAC.Spec.Grants[0].Config = makeRawJSON(t, updatedCfg)
+				if err := fc.Update(ctx, &liveAC); err != nil {
+					return "", err
+				}
+				return "boot-1-cp1", nil
+			}
+			cluster.mu.Lock()
+			defer cluster.mu.Unlock()
+			return cluster.bootIDs[endpoint], nil
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled when endpoint drifted from approved plan, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("must NOT dispatch to remapped endpoint after approval drift, got %v", cluster.events)
+		}
+	})
+
+	t.Run("grant expiry during blocked Talos RPC cancels operation via context deadline", func(t *testing.T) {
+		fc, tu, ar, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseOSGrant(),
+		})
+		// Use real wall clock with a very short remaining grant lifetime.
+		rec.Clock = time.Now
+		shortExp := metav1.NewTime(time.Now().UTC().Add(150 * time.Millisecond))
+		ar.Status.ExpiresAt = &shortExp
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		cluster.upgradeOSHook = func(ctx context.Context, _, _ string, _ v1alpha1.TalosRebootMode) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled when grant expires during blocked RPC, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+	})
+
+	t.Run("separate etcdEndpoints probes control planes while rebooting a worker", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"worker-1"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			k8sNodes: []client.Object{
+				readyNodeWithIP("cp-1", "10.0.0.1"),
+				readyNodeWithIP("cp-2", "10.0.0.2"),
+				readyNodeWithIP("cp-3", "10.0.0.3"),
+				readyNodeWithIP("worker-1", "10.0.0.10"),
+			},
+			grantCfg: map[string]any{
+				"mode":          "controller",
+				"operation":     "Reboot",
+				"endpoints":     map[string]string{"worker-1": "10.0.0.10:50000"},
+				"etcdEndpoints": map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"},
+			},
+		})
+		cluster.bootIDs["10.0.0.10:50000"] = "boot-1-worker1"
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded rebooting worker with separate etcdEndpoints, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		wantEtcd := []string{"10.0.0.1:50000", "10.0.0.2:50000", "10.0.0.3:50000"}
+		if len(cluster.etcdEndpoints) == 0 || !slices.Equal(cluster.etcdEndpoints[0], wantEtcd) {
+			t.Fatalf("expected EtcdHealth probed on %v, got %v", wantEtcd, cluster.etcdEndpoints)
+		}
+	})
+
+	t.Run("missing Kubernetes node evidence fails closed", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			k8sNodes:  []client.Object{},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "0 nodes") {
+			t.Fatalf("expected Failed on 0 K8s nodes, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("must not reboot when K8s node list is empty, got %v", cluster.events)
+		}
+	})
+
+	t.Run("snapshot filesystem error is redacted in TalosUpgrade status", func(t *testing.T) {
+		secretPath := "/nonexistent/internal-host-mount/etcd-snaps"
+		fc, tu, _, _, _, _, rec, _ := setupFixture(t, fixtureOpts{
+			operation:       v1alpha1.TalosOperationEtcdSnapshot,
+			nodes:           []string{"cp-1"},
+			snapshot:        &v1alpha1.TalosEtcdSnapshotSpec{},
+			etcdSnapshotDir: secretPath,
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "EtcdSnapshot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed on bad snapshot dir, got %s", got.Status.Phase)
+		}
+		if strings.Contains(got.Status.Message, "internal-host-mount") || strings.Contains(got.Status.Nodes[0].Message, "internal-host-mount") {
+			t.Fatalf("TalosUpgrade status leaked snapshot filesystem path: %q / %q", got.Status.Message, got.Status.Nodes[0].Message)
+		}
+	})
+
+	t.Run("node identity mismatch on post-reboot proof fails closed", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1", "cp-2"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+			},
+		})
+		rec.NodeWaitTimeout = 40 * time.Millisecond
+		calls := 0
+		cluster.bootProofHook = func(_ context.Context, endpoint string) (NodeBootProof, error) {
+			if endpoint == "10.0.0.1:50000" {
+				calls++
+				if calls == 1 {
+					return NodeBootProof{BootID: "boot-1-cp1", Identity: "cp-1-host"}, nil
+				}
+				// Different node answers with a new boot ID and different hostname!
+				return NodeBootProof{BootID: "boot-other-host", Identity: "wrong-host"}, nil
+			}
+			return NodeBootProof{BootID: "boot-1-cp2", Identity: "cp-2-host"}, nil
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled || !strings.Contains(got.Status.Message, "now identifies as") {
+			t.Fatalf("expected Cancelled with identity mismatch message, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if slices.Contains(cluster.events, "reboot:10.0.0.2:50000:default") {
+			t.Fatalf("must NOT advance to cp-2 when cp-1 identity mismatched, got events %v", cluster.events)
+		}
+	})
+
+	t.Run("UpgradeK8s with child Succeeded finalizes without replaying after failed terminal write", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, baseTime := setupFixture(t, fixtureOpts{
+			operation:  v1alpha1.TalosOperationUpgradeK8s,
+			upgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0", DryRun: false},
+			grantCfg: map[string]any{
+				"mode":         "controller",
+				"operation":    "UpgradeK8s",
+				"endpoints":    map[string]string{"cp-1": "10.0.0.1:50000"},
+				"maxMinorStep": 1,
+				"maxVersion":   "v1.34.9",
+			},
+		})
+		fin := metav1.NewTime(baseTime.Add(10 * time.Second))
+		tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:        "cp-1",
+			Endpoint:    "10.0.0.1:50000",
+			Phase:       v1alpha1.TalosNodePhaseSucceeded,
+			CompletedAt: &fin,
+			Message:     "upgraded Kubernetes v1.33.1 -> v1.34.0",
+		}}
+		if err := fc.Status().Update(context.Background(), tu); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded finalized from recorded child status, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("must NOT replay UpgradeK8s when child already Succeeded, got events %v", cluster.events)
+		}
+	})
+
+	t.Run("EtcdSnapshot with child Succeeded finalizes without replaying after failed terminal write", func(t *testing.T) {
+		snapDir := t.TempDir()
+		fc, tu, _, _, _, cluster, rec, baseTime := setupFixture(t, fixtureOpts{
+			operation:       v1alpha1.TalosOperationEtcdSnapshot,
+			nodes:           []string{"cp-1"},
+			snapshot:        &v1alpha1.TalosEtcdSnapshotSpec{},
+			etcdSnapshotDir: snapDir,
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "EtcdSnapshot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		fin := metav1.NewTime(baseTime.Add(10 * time.Second))
+		tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		tu.Status.EtcdSnapshot = &v1alpha1.TalosEtcdSnapshotStatus{
+			FileName:  "etcd-cp-1-snap.db",
+			SHA256:    "abc123",
+			SizeBytes: 1024,
+		}
+		tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:        "cp-1",
+			Endpoint:    "10.0.0.1:50000",
+			Phase:       v1alpha1.TalosNodePhaseSucceeded,
+			CompletedAt: &fin,
+			Message:     "snapshot saved",
+		}}
+		if err := fc.Status().Update(context.Background(), tu); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded finalized from recorded child status, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("must NOT replay EtcdSnapshot when child already Succeeded, got events %v", cluster.events)
+		}
+	})
+
+	t.Run("stale WaitingForApproval status write cannot overwrite Authorized binding", func(t *testing.T) {
+		fc, tu, _, _, _, _, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		// Simulate a stale reconciler snapshot captured BEFORE talos.Provider.Grant
+		// bumped ResourceVersion and wrote Authorized: older ResourceVersion + WaitingForApproval.
+		stale := tu.DeepCopy()
+		stale.ResourceVersion = "1"
+		stale.Status = v1alpha1.TalosUpgradeStatus{
+			Phase:   v1alpha1.TalosUpgradePhaseWaitingForApproval,
+			Message: "stale write",
+		}
+		// Advance live ResourceVersion past "1" so optimistic concurrency triggers conflict check.
+		tu.Status.Message = "authorized binding live"
+		if err := fc.Status().Update(context.Background(), tu); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.persistStatus(context.Background(), stale); !errors.Is(err, errStaleStatusWrite) {
+			t.Fatalf("expected errStaleStatusWrite on phase regression, got %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseAuthorized || got.Status.AccessRequestUID != "ar-uid-1" {
+			t.Fatalf("Authorized binding was corrupted by stale write: %+v", got.Status)
+		}
+	})
+
+	t.Run("name-only Kubernetes node without matching IP fails closed in Ready check", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			k8sNodes:  []client.Object{readyNode("cp-1")}, // matching name ONLY, no InternalIP/ExternalIP!
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed when Kubernetes node has no matching IP, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("must not reboot when Kubernetes Ready check lacked IP match, got %v", cluster.events)
+		}
+	})
+}
+
+func TestBootProofIndicatesReboot(t *testing.T) {
+	cases := []struct {
+		name      string
+		pre, post string
+		want      bool
+		wantErr   bool
+	}{
+		{"same boot-id", "boot-id:aaa", "boot-id:aaa", false, false},
+		{"different boot-id", "boot-id:aaa", "boot-id:bbb", true, false},
+		{"same boot-time", "boot-time:100", "boot-time:100", false, false},
+		{"different boot-time", "boot-time:100", "boot-time:200", true, false},
+		{"1.13 to 1.14 upgrade compares boot-time", "boot-time:100", "boot-id:bbb;boot-time:200", true, false},
+		{"1.13 to 1.14 unchanged boot-time", "boot-time:100", "boot-id:bbb;boot-time:100", false, false},
+		{"COSI disappeared with same boot-time does not spoof reboot", "boot-id:aaa;boot-time:100", "boot-time:100", false, false},
+		{"incomparable boot-id to boot-time fails closed", "boot-id:aaa", "boot-time:100", false, true},
+		{"incomparable boot-time to boot-id fails closed", "boot-time:100", "boot-id:bbb", false, true},
+		{"opaque unschemed proofs", "opaque-1", "opaque-2", true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := bootProofIndicatesReboot(tc.pre, tc.post)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for pre=%q post=%q, got %v", tc.pre, tc.post, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("bootProofIndicatesReboot(%q, %q) = %v, want %v", tc.pre, tc.post, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconcilerRound4Invariants(t *testing.T) {
+	t.Run("Reboot fails closed when post-op switches from boot-id to boot-time (COSI vanished)", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		rec.NodeWaitTimeout = 40 * time.Millisecond
+		rec.PollInterval = 5 * time.Millisecond
+		calls := 0
+		curTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		rec.Clock = func() time.Time { return curTime }
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			calls++
+			if calls == 1 {
+				return NodeBootProof{BootID: "boot-id:aaa", Identity: "cp-1-host"}, nil
+			}
+			curTime = curTime.Add(25 * time.Millisecond)
+			// COSI resource disappeared without boot-time in pre proof -> incomparable!
+			return NodeBootProof{BootID: "boot-time:1700000000", Identity: "cp-1-host"}, nil
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "incomparable boot proof schemes") {
+			t.Fatalf("expected Failed with incomparable boot proof schemes, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+	})
+
+	t.Run("RPC-boundary catalog endpoint remap aborts UpgradeOS, Reboot, and EtcdSnapshot before dispatch", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			op        v1alpha1.TalosUpgradeOperation
+			upgradeOS *v1alpha1.TalosUpgradeOSSpec
+			reboot    *v1alpha1.TalosRebootSpec
+			snapshot  *v1alpha1.TalosEtcdSnapshotSpec
+			grantCfg  map[string]any
+			remapped  map[string]any
+			forbidden string
+		}{
+			{
+				name:      "UpgradeOS",
+				op:        v1alpha1.TalosOperationUpgradeOS,
+				upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0", RebootMode: v1alpha1.TalosRebootModeDefault},
+				grantCfg: map[string]any{
+					"mode": "controller", "operation": "UpgradeOS",
+					"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+					"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+					"maxMinorStep":        1, "maxVersion": "v1.12.9",
+				},
+				remapped: map[string]any{
+					"mode": "controller", "operation": "UpgradeOS",
+					"endpoints":           map[string]string{"cp-1": "10.0.0.99:50000"},
+					"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+					"maxMinorStep":        1, "maxVersion": "v1.12.9",
+				},
+				forbidden: "upgrade:10.0.0.1:50000",
+			},
+			{
+				name:   "Reboot",
+				op:     v1alpha1.TalosOperationReboot,
+				reboot: &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+				grantCfg: map[string]any{
+					"mode": "controller", "operation": "Reboot",
+					"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+				},
+				remapped: map[string]any{
+					"mode": "controller", "operation": "Reboot",
+					"endpoints": map[string]string{"cp-1": "10.0.0.99:50000"},
+				},
+				forbidden: "reboot:10.0.0.1:50000",
+			},
+			{
+				name:     "EtcdSnapshot",
+				op:       v1alpha1.TalosOperationEtcdSnapshot,
+				snapshot: &v1alpha1.TalosEtcdSnapshotSpec{},
+				grantCfg: map[string]any{
+					"mode": "controller", "operation": "EtcdSnapshot",
+					"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+				},
+				remapped: map[string]any{
+					"mode": "controller", "operation": "EtcdSnapshot",
+					"endpoints": map[string]string{"cp-1": "10.0.0.99:50000"},
+				},
+				forbidden: "snapshot:10.0.0.1:50000",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+					operation:       tc.op,
+					nodes:           []string{"cp-1"},
+					upgradeOS:       tc.upgradeOS,
+					reboot:          tc.reboot,
+					snapshot:        tc.snapshot,
+					etcdSnapshotDir: t.TempDir(),
+					grantCfg:        tc.grantCfg,
+				})
+				// Mutate AccessCatalog endpoint mapping RIGHT when ForRole mints
+				// the mutating credential (after the dispatch fence write, right
+				// before the Talos RPC!).
+				origFactory := rec.ClientFactory
+				remapped := false
+				rec.ClientFactory = &hookClientFactory{
+					inner: origFactory,
+					onForRole: func(role string) {
+						if !remapped && (role == talos.RoleAdmin || role == talos.RoleOperator || role == talos.RoleEtcdBackup) {
+							remapped = true
+							var ac v1alpha1.AccessCatalog
+							if err := fc.Get(context.Background(), types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err == nil {
+								raw, _ := json.Marshal(tc.remapped)
+								ac.Spec.Grants[0].Config = &apiextensionsv1.JSON{Raw: raw}
+								_ = fc.Update(context.Background(), &ac)
+							}
+						}
+					},
+				}
+
+				if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+					t.Fatalf("Reconcile: %v", err)
+				}
+				var got v1alpha1.TalosUpgrade
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+					t.Fatal(err)
+				}
+				if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled || !strings.Contains(got.Status.Message, "plan changed since approval") {
+					t.Fatalf("expected Cancelled on RPC-boundary plan drift, got %s (%s)", got.Status.Phase, got.Status.Message)
+				}
+				for _, ev := range cluster.events {
+					if strings.HasPrefix(ev, tc.forbidden) {
+						t.Fatalf("mutating RPC %q was dispatched despite RPC-boundary plan drift (events=%v)", ev, cluster.events)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("durable child Succeeded finalizes as Succeeded even after AccessRequest expiry/revocation", func(t *testing.T) {
+		fc, tu, ar, _, _, cluster, rec, baseTime := setupFixture(t, fixtureOpts{
+			operation:  v1alpha1.TalosOperationUpgradeK8s,
+			upgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+			grantCfg: map[string]any{
+				"mode": "controller", "operation": "UpgradeK8s",
+				"endpoints":    map[string]string{"cp-1": "10.0.0.1:50000"},
+				"maxMinorStep": 1, "maxVersion": "v1.34.9",
+			},
+		})
+		fin := metav1.NewTime(baseTime.Add(10 * time.Second))
+		tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:        "cp-1",
+			Endpoint:    "10.0.0.1:50000",
+			Phase:       v1alpha1.TalosNodePhaseSucceeded,
+			CompletedAt: &fin,
+			Message:     "upgraded Kubernetes v1.33.1 -> v1.34.0",
+		}}
+		if err := fc.Status().Update(context.Background(), tu); err != nil {
+			t.Fatal(err)
+		}
+		// Expire and revoke the AccessRequest BEFORE the retry reconcile runs.
+		ar.Status.Phase = v1alpha1.PhaseExpired
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		rec.Clock = func() time.Time { return baseTime.Add(2 * time.Hour) }
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded finalized without re-authorizing after expiry, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero Talos RPCs during status-only finalization, got %v", cluster.events)
+		}
+	})
+
+	t.Run("persistStatus never overwrites terminal phase or rebases stale Running over fresher dispatch fence", func(t *testing.T) {
+		fc, tu, _, _, _, _, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			grantCfg: map[string]any{
+				"mode": "controller", "operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		// Capture stale copy before advancing server state to Running + fence.
+		var stale v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &stale); err != nil {
+			t.Fatal(err)
+		}
+		var latest v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &latest); err != nil {
+			t.Fatal(err)
+		}
+		latest.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		latest.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:      "cp-1",
+			Endpoint:  "10.0.0.1:50000",
+			Phase:     v1alpha1.TalosNodePhaseUpgrading,
+			PreBootID: "boot-id:fenced",
+		}}
+		if err := fc.Status().Update(context.Background(), &latest); err != nil {
+			t.Fatal(err)
+		}
+
+		// Stale Running write (missing PreBootID fence) must conflict and return errStaleStatusWrite.
+		stale.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		stale.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:     "cp-1",
+			Endpoint: "10.0.0.1:50000",
+			Phase:    v1alpha1.TalosNodePhasePending,
+		}}
+		if err := rec.persistStatus(context.Background(), &stale); !errors.Is(err, errStaleStatusWrite) {
+			t.Fatalf("expected errStaleStatusWrite on conflicting Running status, got %v", err)
+		}
+		var afterFence v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &afterFence); err != nil {
+			t.Fatal(err)
+		}
+		if afterFence.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseUpgrading || afterFence.Status.Nodes[0].PreBootID != "boot-id:fenced" {
+			t.Fatalf("fresher dispatch fence was clobbered: %+v", afterFence.Status.Nodes[0])
+		}
+
+		// Advance server to Succeeded, then attempt conflicting Failed write -> must NOT replace Succeeded.
+		staleBeforeTerm := afterFence.DeepCopy()
+		afterFence.Status.Phase = v1alpha1.TalosUpgradePhaseSucceeded
+		if err := fc.Status().Update(context.Background(), &afterFence); err != nil {
+			t.Fatal(err)
+		}
+		staleBeforeTerm.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
+		if err := rec.persistStatus(context.Background(), staleBeforeTerm); !errors.Is(err, errStaleStatusWrite) {
+			t.Fatalf("expected errStaleStatusWrite replacing Succeeded with Failed, got %v", err)
+		}
+		var afterTerm v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &afterTerm); err != nil {
+			t.Fatal(err)
+		}
+		if afterTerm.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("terminal Succeeded phase was overwritten with %s", afterTerm.Status.Phase)
+		}
+	})
+
+	t.Run("CancelActiveOnly leaves zero tombstones and terminal Reconcile clears cancelled entry", func(t *testing.T) {
+		fc, tu, ar, _, _, _, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			grantCfg: map[string]any{
+				"mode": "controller", "operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		// CancelActiveOnly with no active worker must leave zero entries in cancelled map.
+		rec.CancelActiveOnly("other-tu-uid", "other-ar-uid")
+		rec.mu.Lock()
+		if len(rec.cancelled) != 0 {
+			rec.mu.Unlock()
+			t.Fatalf("CancelActiveOnly leaked tombstone entries: %+v", rec.cancelled)
+		}
+		rec.mu.Unlock()
+
+		// Cancel records tombstone; once upgrade is terminal, Reconcile clears it.
+		rec.Cancel(tu.UID, ar.UID)
+		tu.Status.Phase = v1alpha1.TalosUpgradePhaseSucceeded
+		if err := fc.Status().Update(context.Background(), tu); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile terminal: %v", err)
+		}
+		rec.mu.Lock()
+		remaining := len(rec.cancelled)
+		rec.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("expected terminal Reconcile to clear cancelled tombstone, got %d entries", remaining)
+		}
+	})
+
+	t.Run("policy drift on maxMinorStep and maxSnapshotBytes fails closed at RPC boundary", func(t *testing.T) {
+		// UpgradeOS: tighten maxMinorStep (1 -> 0, patch-only) after approval while minting os:admin -> zero UpgradeOS RPCs.
+		fc, tu, _, ac, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+				Image: "factory.talos.dev/installer/abc:v1.12.0",
+			},
+			grantCfg: map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+				"maxMinorStep":        1,
+			},
+		})
+		cluster.versions["10.0.0.1:50000"] = "v1.11.5"
+		rec.ClientFactory = &hookClientFactory{
+			inner: cluster,
+			onForRole: func(role string) {
+				if role != talos.RoleAdmin {
+					return
+				}
+				var cur v1alpha1.AccessCatalog
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ac), &cur); err == nil {
+					cur.Spec.Grants[0].Config = makeRawJSON(t, map[string]any{
+						"mode":                "controller",
+						"operation":           "UpgradeOS",
+						"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+						"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+						"maxMinorStep":        0,
+					})
+					_ = fc.Update(context.Background(), &cur)
+				}
+			},
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile UpgradeOS policy drift: %v", err)
+		}
+		var gotOS v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &gotOS); err != nil {
+			t.Fatal(err)
+		}
+		if gotOS.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after maxMinorStep drift, got %s (%s)", gotOS.Status.Phase, gotOS.Status.Message)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero UpgradeOS RPCs after maxMinorStep drift, got %v", cluster.events)
+		}
+
+		// EtcdSnapshot: tighten maxSnapshotBytes after ForRole (before fetch RPC
+		// runs inside WriteEtcdSnapshot) -> aborts inside fetch with zero RPCs
+		// and zero leaked files in EtcdSnapshotDir.
+		snapDir := t.TempDir()
+		fcS, tuS, _, acS, _, clusterS, recS, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationEtcdSnapshot,
+			nodes:     []string{"cp-1"},
+			grantCfg: map[string]any{
+				"mode":             "controller",
+				"operation":        "EtcdSnapshot",
+				"endpoints":        map[string]string{"cp-1": "10.0.0.1:50000"},
+				"maxSnapshotBytes": 4096,
+			},
+		})
+		recS.EtcdSnapshotDir = snapDir
+		recS.ClientFactory = &hookClientFactory{
+			inner: clusterS,
+			onForRole: func(role string) {
+				if role != talos.RoleEtcdBackup {
+					return
+				}
+				var cur v1alpha1.AccessCatalog
+				if err := fcS.Get(context.Background(), client.ObjectKeyFromObject(acS), &cur); err == nil {
+					cur.Spec.Grants[0].Config = makeRawJSON(t, map[string]any{
+						"mode":             "controller",
+						"operation":        "EtcdSnapshot",
+						"endpoints":        map[string]string{"cp-1": "10.0.0.1:50000"},
+						"maxSnapshotBytes": 1024,
+					})
+					_ = fcS.Update(context.Background(), &cur)
+				}
+			},
+		}
+		if _, err := recS.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuS)}); err != nil {
+			t.Fatalf("Reconcile EtcdSnapshot policy drift: %v", err)
+		}
+		var gotSnap v1alpha1.TalosUpgrade
+		if err := fcS.Get(context.Background(), client.ObjectKeyFromObject(tuS), &gotSnap); err != nil {
+			t.Fatal(err)
+		}
+		if gotSnap.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after maxSnapshotBytes drift, got %s (%s)", gotSnap.Status.Phase, gotSnap.Status.Message)
+		}
+		if len(clusterS.events) != 0 {
+			t.Fatalf("expected zero EtcdSnapshot RPCs after maxSnapshotBytes drift, got %v", clusterS.events)
+		}
+		entries, err := os.ReadDir(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected zero leftover files in snapshot dir after fetch abort, got %d", len(entries))
+		}
+	})
+
+	t.Run("full Reconcile with stale DispatchedAt fence conflict against fresher durable success never writes Failed", func(t *testing.T) {
+		runCase := func(t *testing.T, name string, opts fixtureOpts, mutateFresher func(live *v1alpha1.TalosUpgrade, now metav1.Time)) {
+			t.Helper()
+			t.Run(name, func(t *testing.T) {
+				fc, tu, _, _, _, _, rec, clk := setupFixture(t, opts)
+				if opts.operation == v1alpha1.TalosOperationEtcdSnapshot {
+					rec.EtcdSnapshotDir = t.TempDir()
+				}
+				dispAt := metav1.NewTime(clk)
+				tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+				tu.Status.StartedAt = &dispAt
+				tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+					Name:         "cp-1",
+					Endpoint:     "10.0.0.1:50000",
+					Phase:        v1alpha1.TalosNodePhaseUpgrading,
+					DispatchedAt: &dispAt,
+				}}
+				if err := fc.Status().Update(context.Background(), tu); err != nil {
+					t.Fatal(err)
+				}
+				var staleCopy v1alpha1.TalosUpgrade
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &staleCopy); err != nil {
+					t.Fatal(err)
+				}
+				// Advance live server object to Running with durable child Succeeded.
+				var live v1alpha1.TalosUpgrade
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &live); err != nil {
+					t.Fatal(err)
+				}
+				mutateFresher(&live, metav1.NewTime(clk.Add(time.Second)))
+				if err := fc.Status().Update(context.Background(), &live); err != nil {
+					t.Fatal(err)
+				}
+
+				// First Reconcile reads staleCopy (real DispatchedAt fence) while
+				// Status().Update + conflict re-read see the fresher durable success.
+				// Reconcile MUST propagate errStaleStatusWrite (requeue, never Failed).
+				staleCli := &staleFirstGetClient{Client: fc, staleObj: &staleCopy}
+				rec.Client = staleCli
+				rec.APIReader = staleCli
+				res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+				if err != nil {
+					t.Fatalf("first Reconcile with stale DispatchedAt: %v", err)
+				}
+				if res.RequeueAfter == 0 {
+					t.Fatalf("expected requeue after stale DispatchedAt conflict, got %+v", res)
+				}
+				var afterFirst v1alpha1.TalosUpgrade
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &afterFirst); err != nil {
+					t.Fatal(err)
+				}
+				if afterFirst.Status.Phase == v1alpha1.TalosUpgradePhaseFailed {
+					t.Fatalf("stale DispatchedAt reconcile turned durable success into Failed: %+v", afterFirst.Status)
+				}
+				if afterFirst.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+					t.Fatalf("expected Running preserved after stale conflict requeue, got %s", afterFirst.Status.Phase)
+				}
+
+				// Second Reconcile reads live state and finalizes Succeeded cleanly.
+				res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+				if err != nil {
+					t.Fatalf("second Reconcile finalize: %v", err)
+				}
+				if res2.RequeueAfter != 0 {
+					t.Fatalf("expected clean terminal completion on second Reconcile, got %+v", res2)
+				}
+				var final v1alpha1.TalosUpgrade
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &final); err != nil {
+					t.Fatal(err)
+				}
+				if final.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+					t.Fatalf("expected Succeeded after requeue, got %s (%s)", final.Status.Phase, final.Status.Message)
+				}
+			})
+		}
+
+		runCase(t, "UpgradeK8s", fixtureOpts{
+			operation:  v1alpha1.TalosOperationUpgradeK8s,
+			nodes:      []string{"cp-1"},
+			upgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "UpgradeK8s",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		}, func(live *v1alpha1.TalosUpgrade, now metav1.Time) {
+			live.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSucceeded
+			live.Status.Nodes[0].CompletedAt = &now
+			live.Status.Nodes[0].Message = "upgraded k8s to v1.34.0"
+			live.Status.Message = "upgraded k8s to v1.34.0"
+		})
+
+		runCase(t, "EtcdSnapshot", fixtureOpts{
+			operation: v1alpha1.TalosOperationEtcdSnapshot,
+			nodes:     []string{"cp-1"},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "EtcdSnapshot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		}, func(live *v1alpha1.TalosUpgrade, now metav1.Time) {
+			live.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSucceeded
+			live.Status.Nodes[0].CompletedAt = &now
+			live.Status.Nodes[0].Message = "saved snapshot.db (1024 bytes)"
+			live.Status.EtcdSnapshot = &v1alpha1.TalosEtcdSnapshotStatus{
+				Node:      "cp-1",
+				SizeBytes: 1024,
+				SHA256:    "abc123",
+				FileName:  "snapshot.db",
+			}
+			live.Status.Message = "saved snapshot.db (1024 bytes)"
+		})
+	})
+
+	t.Run("EtcdSnapshot fetch-boundary awaiting-validation clears fence and retries with zero RPC or temp files", func(t *testing.T) {
+		fc, tu, _, ac, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationEtcdSnapshot,
+			nodes:     []string{"cp-1"},
+			snapshot:  &v1alpha1.TalosEtcdSnapshotSpec{},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "EtcdSnapshot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		cluster.snapshotData = []byte("fake-etcd-snapshot-bytes")
+		rec.EtcdSnapshotDir = t.TempDir()
+
+		// Bump AccessCatalog.Generation right after the dispatch fence is written
+		// (when ForRole is called), leaving AccessProvider.Status.ObservedCatalogGeneration
+		// behind so authorizeRPCBoundary inside WriteEtcdSnapshot's fetch callback
+		// returns errAwaitingValidation.
+		bumped := false
+		rec.ClientFactory = &hookClientFactory{
+			inner: rec.ClientFactory,
+			onForRole: func(role string) {
+				if role != talos.RoleEtcdBackup || bumped {
+					return
+				}
+				bumped = true
+				var curAC v1alpha1.AccessCatalog
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ac), &curAC); err != nil {
+					t.Errorf("get catalog in hook: %v", err)
+					return
+				}
+				curAC.Generation++
+				if err := fc.Update(context.Background(), &curAC); err != nil {
+					t.Errorf("bump catalog generation in hook: %v", err)
+				}
+			},
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("first Reconcile with fetch-boundary awaiting validation: %v", err)
+		}
+		if res.RequeueAfter != validationRetryDelay {
+			t.Fatalf("expected validation retry requeue (%v), got %+v", validationRetryDelay, res)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero EtcdSnapshot RPCs while awaiting validation, got %v", cluster.events)
+		}
+		entries, err := os.ReadDir(rec.EtcdSnapshotDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected zero temp or final files in EtcdSnapshotDir, got %d entries", len(entries))
+		}
+		var afterFirst v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &afterFirst); err != nil {
+			t.Fatal(err)
+		}
+		if afterFirst.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+			t.Fatalf("expected Running (not Failed) while awaiting validation, got %s (%s)", afterFirst.Status.Phase, afterFirst.Status.Message)
+		}
+		if len(afterFirst.Status.Nodes) != 1 || afterFirst.Status.Nodes[0].DispatchedAt != nil || afterFirst.Status.Nodes[0].Phase != v1alpha1.TalosNodePhasePending {
+			t.Fatalf("expected known-not-dispatched fence cleared back to Pending, got %+v", afterFirst.Status.Nodes)
+		}
+
+		// Once AccessProvider catches up to the new catalog generation, retry succeeds.
+		var curAC v1alpha1.AccessCatalog
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ac), &curAC); err != nil {
+			t.Fatal(err)
+		}
+		var curAP v1alpha1.AccessProvider
+		if err := fc.Get(context.Background(), types.NamespacedName{Name: "talos"}, &curAP); err != nil {
+			t.Fatal(err)
+		}
+		curAP.Status.ObservedCatalogGeneration = curAC.Generation
+		curAP.Status.Grants[0].Conditions[0].ObservedGeneration = curAC.Generation
+		if err := fc.Status().Update(context.Background(), &curAP); err != nil {
+			t.Fatal(err)
+		}
+
+		res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("second Reconcile after validation caught up: %v", err)
+		}
+		if res2.RequeueAfter != 0 {
+			t.Fatalf("expected terminal completion on retry, got %+v", res2)
+		}
+		if len(cluster.events) != 1 || !strings.HasPrefix(cluster.events[0], "snapshot:") {
+			t.Fatalf("expected 1 EtcdSnapshot RPC on retry, got %v", cluster.events)
+		}
+		var final v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &final); err != nil {
+			t.Fatal(err)
+		}
+		if final.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || final.Status.EtcdSnapshot == nil {
+			t.Fatalf("expected Succeeded with EtcdSnapshot status, got %+v", final.Status)
+		}
+	})
+
+	t.Run("transient non-conflict status write failure retries without terminalizing Failed", func(t *testing.T) {
+		t.Run("fenced UpgradeK8s resume persistFailure", func(t *testing.T) {
+			fc, tu, _, _, _, cluster, rec, clk := setupFixture(t, fixtureOpts{
+				operation:  v1alpha1.TalosOperationUpgradeK8s,
+				nodes:      []string{"cp-1"},
+				upgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+				grantCfg: map[string]any{
+					"mode":      "controller",
+					"operation": "UpgradeK8s",
+					"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+				},
+			})
+			now := metav1.NewTime(clk)
+			tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+			tu.Status.StartedAt = &now
+			tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+				Name:         "cp-1",
+				Endpoint:     "10.0.0.1:50000",
+				Phase:        v1alpha1.TalosNodePhaseUpgrading,
+				DispatchedAt: &now,
+			}}
+			if err := fc.Status().Update(context.Background(), tu); err != nil {
+				t.Fatal(err)
+			}
+
+			// Fail the 1st Status().Update (inside persistFailure) with a transient
+			// non-conflict timeout error. Reconcile MUST return the persistence error
+			// for controller-runtime backoff instead of dropping it or calling finishTerminal(Failed).
+			flakyCli := &failNthStatusUpdateClient{
+				Client: fc,
+				failOn: 1,
+				err:    apierrors.NewTimeoutError("transient apiserver status timeout", 1),
+			}
+			rec.Client = flakyCli
+			rec.APIReader = flakyCli
+
+			_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+			if !errors.Is(err, errStatusPersist) {
+				t.Fatalf("expected errStatusPersist on transient persistFailure timeout, got %v", err)
+			}
+			if len(cluster.events) != 0 {
+				t.Fatalf("fenced UpgradeK8s must not re-dispatch RPC, got %v", cluster.events)
+			}
+			if flakyCli.calls != 1 {
+				t.Fatalf("expected Reconcile to stop after failed persistFailure without calling finishTerminal(Failed), got %d status writes", flakyCli.calls)
+			}
+			var stored v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+				t.Fatalf("expected Running preserved after transient status write timeout, got %s", stored.Status.Phase)
+			}
+		})
+
+		t.Run("direct execution post-snapshot status write", func(t *testing.T) {
+			fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+				operation: v1alpha1.TalosOperationEtcdSnapshot,
+				nodes:     []string{"cp-1"},
+				snapshot:  &v1alpha1.TalosEtcdSnapshotSpec{},
+				grantCfg: map[string]any{
+					"mode":      "controller",
+					"operation": "EtcdSnapshot",
+					"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+				},
+			})
+			cluster.snapshotData = []byte("fake-etcd-snapshot-bytes")
+			rec.EtcdSnapshotDir = t.TempDir()
+
+			// Call 1: initialize Running + Pending node.
+			// Call 2: pre-dispatch fence (DispatchedAt).
+			// Call 3: post-snapshot persistStatus (Nodes[0].Phase = Succeeded + EtcdSnapshot).
+			// Fail Call 3 with a transient non-conflict timeout; Reconcile MUST return
+			// errStatusPersist and MUST NOT call finishTerminal(Failed).
+			flakyCli := &failNthStatusUpdateClient{
+				Client: fc,
+				failOn: 3,
+				err:    apierrors.NewTimeoutError("transient apiserver status timeout", 1),
+			}
+			rec.Client = flakyCli
+			rec.APIReader = flakyCli
+
+			_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+			if !errors.Is(err, errStatusPersist) {
+				var cur v1alpha1.TalosUpgrade
+				_ = fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &cur)
+				t.Fatalf("expected errStatusPersist on transient post-snapshot status write timeout, got %v (calls=%d, phase=%s, msg=%q)", err, flakyCli.calls, cur.Status.Phase, cur.Status.Message)
+			}
+			if len(cluster.events) != 1 || !strings.HasPrefix(cluster.events[0], "snapshot:") {
+				t.Fatalf("expected 1 EtcdSnapshot RPC before post-write failure, got %v", cluster.events)
+			}
+			if flakyCli.calls != 3 {
+				t.Fatalf("expected Reconcile to stop at failed status write #3 without calling finishTerminal(Failed), got %d writes", flakyCli.calls)
+			}
+			var stored v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+				t.Fatalf("expected Running preserved (never Failed) after transient post-snapshot status write failure, got %s", stored.Status.Phase)
+			}
+		})
+	})
+}
+
+type failNthStatusUpdateClient struct {
+	client.Client
+	failOn int
+	calls  int
+	err    error
+}
+
+func (f *failNthStatusUpdateClient) Status() client.SubResourceWriter {
+	return &failNthStatusWriter{SubResourceWriter: f.Client.Status(), parent: f}
+}
+
+type failNthStatusWriter struct {
+	client.SubResourceWriter
+	parent *failNthStatusUpdateClient
+}
+
+func (w *failNthStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if _, ok := obj.(*v1alpha1.TalosUpgrade); ok {
+		w.parent.calls++
+		if w.parent.calls == w.parent.failOn {
+			return w.parent.err
+		}
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+type staleFirstGetClient struct {
+	client.Client
+	staleObj *v1alpha1.TalosUpgrade
+	served   bool
+}
+
+func (s *staleFirstGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if tu, ok := obj.(*v1alpha1.TalosUpgrade); ok && !s.served && key == client.ObjectKeyFromObject(s.staleObj) {
+		s.served = true
+		s.staleObj.DeepCopyInto(tu)
+		return nil
+	}
+	return s.Client.Get(ctx, key, obj, opts...)
+}
+
+type hookClientFactory struct {
+	inner     ClientFactory
+	onForRole func(role string)
+}
+
+func (h *hookClientFactory) ForRole(ctx context.Context, role, cn string, expiresAt time.Time, endpoints []string, trustedCA []byte) (Client, func(), error) {
+	if h.onForRole != nil {
+		h.onForRole(role)
+	}
+	return h.inner.ForRole(ctx, role, cn, expiresAt, endpoints, trustedCA)
+}

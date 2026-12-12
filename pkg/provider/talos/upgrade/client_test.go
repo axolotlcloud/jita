@@ -1,0 +1,2047 @@
+package upgrade
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	cosiapi "github.com/cosi-project/runtime/api/v1alpha1"
+	cosistate "github.com/cosi-project/runtime/pkg/state"
+	"github.com/cosi-project/runtime/pkg/state/impl/inmem"
+	cosipbserver "github.com/cosi-project/runtime/pkg/state/protobuf/server"
+	"github.com/siderolabs/talos/pkg/machinery/api/common"
+	"github.com/siderolabs/talos/pkg/machinery/api/machine"
+	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
+	"github.com/siderolabs/talos/pkg/machinery/constants"
+	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
+	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+	appsv1 "k8s.io/api/apps/v1"
+	authzv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8sscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
+)
+
+type testPKI struct {
+	caCert    *x509.Certificate
+	caCertPEM []byte
+	caKeyPEM  []byte
+	srvTLS    *tls.Config
+}
+
+func newTestPKI(t *testing.T) testPKI {
+	t.Helper()
+	caPub, caPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-jita-talos-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caPKCS8, err := x509.MarshalPKCS8PrivateKey(caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: caPKCS8})
+
+	srvPub, srvPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, srvPub, caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPool := x509.NewCertPool()
+	clientPool.AddCert(caCert)
+	srvTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clientPool,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{srvDER}, PrivateKey: srvPriv}},
+	}
+	return testPKI{
+		caCert:    caCert,
+		caCertPEM: caCertPEM,
+		caKeyPEM:  caKeyPEM,
+		srvTLS:    srvTLS,
+	}
+}
+
+type fakeNodeEtcd struct {
+	members []*machine.EtcdMember
+	member  uint64
+	leader  uint64
+	learner bool
+}
+
+type fakeMachineServer struct {
+	machine.UnimplementedMachineServiceServer
+
+	mu            sync.Mutex
+	version       string
+	hostname      string
+	hostnameErr   error
+	bootTime      uint64
+	statHostname  string
+	perNode       map[string]fakeNodeEtcd
+	members       []*machine.EtcdMember
+	statusMember  uint64
+	statusLeader  uint64
+	statusLearner bool
+	calledMethods []string
+	lastClientOrg []string
+	onApplyConfig func(context.Context, *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error)
+}
+
+func (s *fakeMachineServer) etcdFor(ctx context.Context) fakeNodeEtcd {
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		for _, key := range []string{"node", "nodes"} {
+			if nodes := md.Get(key); len(nodes) > 0 {
+				if cfg, found := s.perNode[nodes[0]]; found {
+					return cfg
+				}
+			}
+		}
+	}
+	return fakeNodeEtcd{
+		members: s.members,
+		member:  s.statusMember,
+		leader:  s.statusLeader,
+		learner: s.statusLearner,
+	}
+}
+
+func (s *fakeMachineServer) record(ctx context.Context, method string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calledMethods = append(s.calledMethods, method)
+	if p, ok := peer.FromContext(ctx); ok {
+		if ti, ok := p.AuthInfo.(credentials.TLSInfo); ok && len(ti.State.VerifiedChains) > 0 && len(ti.State.VerifiedChains[0]) > 0 {
+			s.lastClientOrg = append([]string(nil), ti.State.VerifiedChains[0][0].Subject.Organization...)
+		}
+	}
+}
+
+func (s *fakeMachineServer) Version(ctx context.Context, _ *emptypb.Empty) (*machine.VersionResponse, error) {
+	s.record(ctx, "Version")
+	return &machine.VersionResponse{
+		Messages: []*machine.Version{{
+			Version: &machine.VersionInfo{Tag: s.version},
+		}},
+	}, nil
+}
+
+func (s *fakeMachineServer) EtcdMemberList(ctx context.Context, _ *machine.EtcdMemberListRequest) (*machine.EtcdMemberListResponse, error) {
+	s.record(ctx, "EtcdMemberList")
+	cfg := s.etcdFor(ctx)
+	return &machine.EtcdMemberListResponse{
+		Messages: []*machine.EtcdMembers{{Members: cfg.members}},
+	}, nil
+}
+
+func (s *fakeMachineServer) EtcdStatus(ctx context.Context, _ *emptypb.Empty) (*machine.EtcdStatusResponse, error) {
+	s.record(ctx, "EtcdStatus")
+	cfg := s.etcdFor(ctx)
+	return &machine.EtcdStatusResponse{
+		Messages: []*machine.EtcdStatus{{
+			MemberStatus: &machine.EtcdMemberStatus{
+				MemberId:  cfg.member,
+				Leader:    cfg.leader,
+				IsLearner: cfg.learner,
+			},
+		}},
+	}, nil
+}
+
+func (s *fakeMachineServer) Reset(ctx context.Context, _ *machine.ResetRequest) (*machine.ResetResponse, error) {
+	s.record(ctx, "Reset")
+	return &machine.ResetResponse{}, nil
+}
+
+func (s *fakeMachineServer) ApplyConfiguration(ctx context.Context, req *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error) {
+	s.record(ctx, "ApplyConfiguration")
+	if s.onApplyConfig != nil {
+		return s.onApplyConfig(ctx, req)
+	}
+	return &machine.ApplyConfigurationResponse{}, nil
+}
+
+func (s *fakeMachineServer) ImagePull(ctx context.Context, _ *machine.ImagePullRequest) (*machine.ImagePullResponse, error) {
+	s.record(ctx, "ImagePull")
+	return &machine.ImagePullResponse{}, nil
+}
+
+func (s *fakeMachineServer) Hostname(ctx context.Context, _ *emptypb.Empty) (*machine.HostnameResponse, error) {
+	s.record(ctx, "Hostname")
+	if s.hostnameErr != nil {
+		return nil, s.hostnameErr
+	}
+	return &machine.HostnameResponse{
+		Messages: []*machine.Hostname{{
+			Hostname: s.hostname,
+		}},
+	}, nil
+}
+
+func (s *fakeMachineServer) SystemStat(ctx context.Context, _ *emptypb.Empty) (*machine.SystemStatResponse, error) {
+	s.record(ctx, "SystemStat")
+	//nolint:staticcheck // Tests legacy Talos Metadata.Hostname fallback.
+	var md *common.Metadata
+	if s.statHostname != "" {
+		//nolint:staticcheck // Tests legacy Talos Metadata.Hostname fallback.
+		md = &common.Metadata{Hostname: s.statHostname}
+	}
+	return &machine.SystemStatResponse{
+		Messages: []*machine.SystemStat{{
+			Metadata: md,
+			BootTime: s.bootTime,
+		}},
+	}, nil
+}
+
+func (s *fakeMachineServer) Kubeconfig(_ *emptypb.Empty, _ grpc.ServerStreamingServer[common.Data]) error {
+	s.mu.Lock()
+	s.calledMethods = append(s.calledMethods, "Kubeconfig")
+	s.mu.Unlock()
+	return nil
+}
+
+func startFakeTalosServer(t *testing.T, pki testPKI, svc *fakeMachineServer) string {
+	return startFakeTalosServerWithCOSI(t, pki, svc, nil)
+}
+
+func startFakeTalosServerWithCOSI(t *testing.T, pki testPKI, svc *fakeMachineServer, cosi cosiapi.StateServer) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(pki.srvTLS)))
+	machine.RegisterMachineServiceServer(srv, svc)
+	if cosi != nil {
+		cosiapi.RegisterStateServer(srv, cosi)
+	}
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = lis.Close()
+	})
+	return lis.Addr().String()
+}
+
+func newLiveFactory(t *testing.T, pki testPKI, kubeCfg *rest.Config) *LiveClientFactory {
+	t.Helper()
+	scheme := newTestScheme(t)
+	caSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-ca", Namespace: "jita-system"},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       pki.caCertPEM,
+			corev1.TLSPrivateKeyKey: pki.caKeyPEM,
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(caSec).Build()
+	return &LiveClientFactory{
+		APIReader:  fc,
+		CASecret:   types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-ca"},
+		KubeConfig: kubeCfg,
+	}
+}
+
+func TestLiveClientFactoryKeyZeroingAndRPCGuard(t *testing.T) {
+	pki := newTestPKI(t)
+	svc := &fakeMachineServer{version: "v1.11.5"}
+	addr := startFakeTalosServer(t, pki, svc)
+
+	factory := newLiveFactory(t, pki, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita-controller:test", time.Now().Add(20*time.Minute), []string{addr}, pki.caCertPEM)
+	if err != nil {
+		t.Fatalf("ForRole: %v", err)
+	}
+	lc := cli.(*liveClient)
+
+	ver, err := lc.NodeVersion(ctx, addr)
+	if err != nil {
+		t.Fatalf("NodeVersion: %v", err)
+	}
+	if ver != "v1.11.5" {
+		t.Fatalf("expected v1.11.5, got %q", ver)
+	}
+	svc.mu.Lock()
+	gotOrg := append([]string(nil), svc.lastClientOrg...)
+	svc.mu.Unlock()
+	if len(gotOrg) != 1 || gotOrg[0] != talos.RoleAdmin {
+		t.Fatalf("expected client cert Organization [%s], got %v", talos.RoleAdmin, gotOrg)
+	}
+
+	// Hardcoded rpcGuard MUST block Reset, ApplyConfiguration (outside UpgradeK8s),
+	// Kubeconfig, and unapproved target nodes BEFORE reaching the server.
+	nodeCtx := talosclient.WithNode(ctx, endpointHost(addr))
+	if err := lc.raw.Reset(nodeCtx, true, false); err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("expected Reset blocked by rpcGuard, got %v", err)
+	}
+	if _, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{}); err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("expected ApplyConfiguration blocked outside UpgradeK8s, got %v", err)
+	}
+	if _, err := lc.raw.Kubeconfig(nodeCtx); err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("expected Kubeconfig RPC blocked by rpcGuard, got %v", err)
+	}
+	unapprovedCtx := talosclient.WithNode(ctx, "10.99.99.99")
+	if _, err := lc.raw.Version(unapprovedCtx); err == nil || !strings.Contains(err.Error(), "targets unapproved node") {
+		t.Fatalf("expected unapproved node blocked by rpcGuard, got %v", err)
+	}
+
+	svc.mu.Lock()
+	for _, m := range svc.calledMethods {
+		if m == "Reset" || m == "ApplyConfiguration" || m == "Kubeconfig" {
+			t.Fatalf("blocked method %s reached server!", m)
+		}
+	}
+	svc.mu.Unlock()
+
+	// Verify cleanup zeroes the owned ed25519.PrivateKey backing slice.
+	keySlice := lc.privKey
+	if len(keySlice) == 0 {
+		t.Fatal("expected non-empty owned privKey before cleanup")
+	}
+	cleanup()
+	for i, b := range keySlice {
+		if b != 0 {
+			t.Fatalf("privKey byte %d was not zeroed after cleanup: %#x", i, b)
+		}
+	}
+}
+
+func TestLiveClientEtcdHealthDistinctVoters(t *testing.T) {
+	pki := newTestPKI(t)
+	factory := newLiveFactory(t, pki, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	twoVoters := []*machine.EtcdMember{
+		{Id: 1, Hostname: "cp-1", IsLearner: false},
+		{Id: 2, Hostname: "cp-2", IsLearner: false},
+	}
+
+	t.Run("aliased endpoints returning the same member ID are counted once", func(t *testing.T) {
+		srv := &fakeMachineServer{perNode: map[string]fakeNodeEtcd{
+			"127.0.0.1": {members: twoVoters, member: 1, leader: 1},
+			"127.0.0.2": {members: twoVoters, member: 1, leader: 1},
+		}}
+		a := startFakeTalosServer(t, pki, srv)
+		// Single apid endpoint proxying two target node hosts (127.0.0.1 and 127.0.0.2).
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:etcd", time.Now().Add(time.Minute), []string{a, "127.0.0.2:50000"}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		health, err := cli.EtcdHealth(ctx, []string{"127.0.0.1:50000", "127.0.0.2:50000"})
+		if err != nil {
+			t.Fatalf("EtcdHealth: %v", err)
+		}
+		if health.Members != 2 || health.HealthyMembers != 1 {
+			t.Fatalf("expected 1/2 distinct healthy voters for aliased endpoints, got %+v", health)
+		}
+	})
+
+	t.Run("leader disagreement fails closed", func(t *testing.T) {
+		srv := &fakeMachineServer{perNode: map[string]fakeNodeEtcd{
+			"127.0.0.1": {members: twoVoters, member: 1, leader: 1},
+			"127.0.0.2": {members: twoVoters, member: 2, leader: 2},
+		}}
+		a := startFakeTalosServer(t, pki, srv)
+
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:etcd", time.Now().Add(time.Minute), []string{a, "127.0.0.2:50000"}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		if _, err := cli.EtcdHealth(ctx, []string{"127.0.0.1:50000", "127.0.0.2:50000"}); err == nil || !strings.Contains(err.Error(), "leader disagreement") {
+			t.Fatalf("expected leader disagreement error, got %v", err)
+		}
+	})
+
+	t.Run("membership disagreement fails closed", func(t *testing.T) {
+		srv := &fakeMachineServer{perNode: map[string]fakeNodeEtcd{
+			"127.0.0.1": {members: twoVoters, member: 1, leader: 1},
+			"127.0.0.2": {members: []*machine.EtcdMember{{Id: 1, Hostname: "cp-1"}, {Id: 3, Hostname: "cp-3"}}, member: 3, leader: 1},
+		}}
+		a := startFakeTalosServer(t, pki, srv)
+
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:etcd", time.Now().Add(time.Minute), []string{a, "127.0.0.2:50000"}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		if _, err := cli.EtcdHealth(ctx, []string{"127.0.0.1:50000", "127.0.0.2:50000"}); err == nil || !strings.Contains(err.Error(), "voting membership disagreement") {
+			t.Fatalf("expected membership disagreement error, got %v", err)
+		}
+	})
+
+	t.Run("distinct healthy voters report full quorum", func(t *testing.T) {
+		srv := &fakeMachineServer{perNode: map[string]fakeNodeEtcd{
+			"127.0.0.1": {members: twoVoters, member: 1, leader: 1},
+			"127.0.0.2": {members: twoVoters, member: 2, leader: 1},
+		}}
+		a := startFakeTalosServer(t, pki, srv)
+
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:etcd", time.Now().Add(time.Minute), []string{a, "127.0.0.2:50000"}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		health, err := cli.EtcdHealth(ctx, []string{"127.0.0.1:50000", "127.0.0.2:50000"})
+		if err != nil {
+			t.Fatalf("EtcdHealth: %v", err)
+		}
+		if health.Members != 2 || health.HealthyMembers != 2 {
+			t.Fatalf("expected 2/2 distinct healthy voters, got %+v", health)
+		}
+	})
+}
+
+func startFakeK8sAPIServer(t *testing.T, nodes []corev1.Node, pods []corev1.Pod) *rest.Config {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/nodes", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(corev1.NodeList{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+			Items:    nodes,
+		})
+	})
+	mux.HandleFunc("/api/v1/namespaces/kube-system/pods", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(corev1.PodList{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+			Items:    pods,
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy", func(w http.ResponseWriter, _ *http.Request) {
+		writeK8sNotFound(w, "kube-proxy")
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/deployments/coredns", func(w http.ResponseWriter, _ *http.Request) {
+		writeK8sNotFound(w, "coredns")
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return &rest.Config{Host: srv.URL}
+}
+
+func podOnNode(podName, nodeName, containerName, image string) corev1.Pod {
+	p := cpPod(podName, containerName, image)
+	p.Spec.NodeName = nodeName
+	return p
+}
+
+func k8sNodeWithIP(name, ip, kubeletVer string, controlPlane bool) corev1.Node {
+	labels := map[string]string{}
+	if controlPlane {
+		labels["node-role.kubernetes.io/control-plane"] = ""
+	}
+	return corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+		Status: corev1.NodeStatus{
+			Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}},
+			NodeInfo:  corev1.NodeSystemInfo{KubeletVersion: kubeletVer},
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+}
+
+func cpPod(podName, containerName, image string) corev1.Pod {
+	return corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: "kube-system"},
+		Spec: corev1.PodSpec{
+			NodeName:   "cp-1",
+			Containers: []corev1.Container{{Name: containerName, Image: image}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:  containerName,
+					Image: image,
+					Ready: true,
+					State: corev1.ContainerState{
+						Running: &corev1.ContainerStateRunning{},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestLiveClientUpgradeK8sScopeVersionsAndMutationGuard(t *testing.T) {
+	pki := newTestPKI(t)
+	svc := &fakeMachineServer{version: "v1.11.5"}
+	addr := startFakeTalosServer(t, pki, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	t.Run("unapproved cluster node fails closed before any Talos RPC", func(t *testing.T) {
+		kubeCfg := startFakeK8sAPIServer(t,
+			[]corev1.Node{
+				k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true),
+				k8sNodeWithIP("worker-rogue", "10.0.0.99", "v1.33.1", false),
+			},
+			[]corev1.Pod{
+				cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+			},
+		)
+		factory := newLiveFactory(t, pki, kubeCfg)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "outside approved UpgradeK8s grant endpoints") {
+			t.Fatalf("expected unapproved cluster node rejection, got %v", err)
+		}
+	})
+
+	t.Run("newer kubelet version blocks downgrade even when control-plane is older", func(t *testing.T) {
+		kubeCfg := startFakeK8sAPIServer(t,
+			[]corev1.Node{
+				k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true),
+				k8sNodeWithIP("worker-1", "10.0.0.10", "v1.34.2", false),
+			},
+			[]corev1.Pod{
+				cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+				cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+				cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+			},
+		)
+		factory := newLiveFactory(t, pki, kubeCfg)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s", time.Now().Add(time.Minute), []string{addr, "10.0.0.10:50000"}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr, "worker-1": "10.0.0.10:50000"},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "downgrade") {
+			t.Fatalf("expected downgrade rejection for newer kubelet, got %v", err)
+		}
+	})
+
+	t.Run("rpcGuard dry-run blocks ImagePull and mutation hook runs on live ApplyConfiguration", func(t *testing.T) {
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-guard", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		lc := cli.(*liveClient)
+		nodeCtx := talosclient.WithNode(ctx, endpointHost(addr))
+
+		// Enable read-only / dryRun guard -> ImagePull and ApplyConfiguration MUST be blocked.
+		lc.guard.setReadOnly(true)
+		//nolint:staticcheck // Intentionally tests blocking the deprecated MachineService/ImagePull RPC called by Talos UpgradeK8s.
+		if _, err := lc.raw.MachineClient.ImagePull(nodeCtx, &machine.ImagePullRequest{}); err == nil || !strings.Contains(err.Error(), "read-only") {
+			t.Fatalf("expected ImagePull blocked during dry-run, got %v", err)
+		}
+		if _, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{}); err == nil || !strings.Contains(err.Error(), "forbidden") {
+			t.Fatalf("expected ApplyConfiguration blocked during dry-run, got %v", err)
+		}
+		lc.guard.setReadOnly(false)
+
+		// Enable live UpgradeK8s guard with failing AuthorizeMutation -> blocks ApplyConfiguration before RPC reaches server.
+		hookCalled := false
+		lc.guard.setUpgradeK8sMutation(true, func(context.Context) error {
+			hookCalled = true
+			return errors.New("revoked before mutation")
+		})
+		if _, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{}); err == nil || !strings.Contains(err.Error(), "revoked before mutation") {
+			t.Fatalf("expected AuthorizeMutation denial, got %v", err)
+		}
+		if !hookCalled {
+			t.Fatal("expected AuthorizeMutation hook to be invoked on ApplyConfiguration")
+		}
+		lc.guard.setUpgradeK8sMutation(false, nil)
+
+		// Scoped K8s provider refuses Talos Kubeconfig RPC.
+		sp := &scopedK8sProvider{kubeConfig: &rest.Config{Host: "http://127.0.0.1:1"}}
+		if _, err := sp.Kubeconfig(ctx); err == nil || !strings.Contains(err.Error(), "disabled") {
+			t.Fatalf("expected scopedK8sProvider.Kubeconfig to be disabled, got %v", err)
+		}
+	})
+}
+
+func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
+	pki := newTestPKI(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	t.Run("Talos >= 1.14 uses COSI runtime.BootID and Hostname identity", func(t *testing.T) {
+		coreState := inmem.NewState()
+		st := cosistate.WrapCore(coreState)
+		bootRes := talosruntime.NewBootID()
+		bootRes.TypedSpec().BootID = "8f9b7c6d-1111-2222-3333-444455556666"
+		if err := st.Create(ctx, bootRes); err != nil {
+			t.Fatalf("seed COSI BootID: %v", err)
+		}
+		svc := &fakeMachineServer{
+			version:  "v1.14.8",
+			hostname: "cp-1.internal",
+			bootTime: 1700000001,
+		}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-cosi", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		proof, err := cli.NodeBootProof(ctx, addr)
+		if err != nil {
+			t.Fatalf("NodeBootProof: %v", err)
+		}
+		if proof.BootID != "boot-id:8f9b7c6d-1111-2222-3333-444455556666;boot-time:1700000001" {
+			t.Fatalf("expected COSI boot-id + boot-time, got %+v", proof)
+		}
+		if proof.Identity != "cp-1.internal" {
+			t.Fatalf("expected Hostname identity cp-1.internal, got %+v", proof)
+		}
+	})
+
+	t.Run("Talos 1.10-1.13 COSI access-filter PermissionDenied unsupported-type falls back to SystemStat", func(t *testing.T) {
+		svc := &fakeMachineServer{
+			version:  "v1.10.9",
+			hostname: "cp-1109",
+			bootTime: 1712345699,
+		}
+		// Reproduce the exact gRPC error returned by Talos 1.10.9-1.13.9
+		// internal/app/resources/access.go for an unregistered COSI type.
+		cosiSrv := &errCOSIStateServer{
+			getErr: status.Error(codes.PermissionDenied, `resource type "BootIDs.runtime.talos.dev" is not supported`),
+		}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiSrv)
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-legacy-permdenied", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		proof, err := cli.NodeBootProof(ctx, addr)
+		if err != nil {
+			t.Fatalf("NodeBootProof legacy PermissionDenied unsupported-type fallback: %v", err)
+		}
+		if proof.BootID != "boot-time:1712345699" || proof.Identity != "cp-1109" {
+			t.Fatalf("unexpected legacy boot proof: %+v", proof)
+		}
+	})
+
+	t.Run("generic COSI PermissionDenied (RBAC failure) fails closed without falling back", func(t *testing.T) {
+		svc := &fakeMachineServer{
+			version:  "v1.14.8",
+			hostname: "cp-rbac",
+			bootTime: 1712345700,
+		}
+		cosiSrv := &errCOSIStateServer{
+			getErr: status.Error(codes.PermissionDenied, "not authorized"),
+		}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiSrv)
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-rbac-denied", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		if _, err := cli.NodeBootProof(ctx, addr); err == nil || !strings.Contains(err.Error(), "not authorized") {
+			t.Fatalf("expected generic PermissionDenied to fail closed, got %v", err)
+		}
+	})
+
+	t.Run("near-match COSI PermissionDenied messages fail closed without falling back", func(t *testing.T) {
+		nearMatches := []string{
+			`resource type "Other.runtime.talos.dev" is not supported`,
+			`resource type "BootIDs.runtime.talos.dev" is not supported: forbidden by policy`,
+			`Resource Type "BootIDs.runtime.talos.dev" is not supported`,
+		}
+		for _, msg := range nearMatches {
+			svc := &fakeMachineServer{
+				version:  "v1.14.8",
+				hostname: "cp-near-match",
+				bootTime: 1712345701,
+			}
+			cosiSrv := &errCOSIStateServer{
+				getErr: status.Error(codes.PermissionDenied, msg),
+			}
+			addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiSrv)
+			factory := newLiveFactory(t, pki, nil)
+			cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-near-match", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = cli.NodeBootProof(ctx, addr)
+			cleanup()
+			if err == nil || !strings.Contains(err.Error(), msg) {
+				t.Fatalf("expected near-match PermissionDenied %q to fail closed, got %v", msg, err)
+			}
+		}
+	})
+
+	t.Run("Talos 1.10-1.13 legacy fallback when COSI runtime.BootID is NotFound", func(t *testing.T) {
+		// Empty COSI state returns NotFound for runtime.BootID.
+		coreState := inmem.NewState()
+		svc := &fakeMachineServer{
+			version:  "v1.10.9",
+			hostname: "cp-legacy-1",
+			bootTime: 1712345678,
+		}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-legacy-notfound", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		proof, err := cli.NodeBootProof(ctx, addr)
+		if err != nil {
+			t.Fatalf("NodeBootProof legacy NotFound fallback: %v", err)
+		}
+		if proof.BootID != "boot-time:1712345678" || proof.Identity != "cp-legacy-1" {
+			t.Fatalf("unexpected legacy boot proof: %+v", proof)
+		}
+	})
+
+	t.Run("legacy fallback when COSI StateService is Unimplemented", func(t *testing.T) {
+		svc := &fakeMachineServer{
+			version:      "v1.10.9",
+			statHostname: "cp-legacy-unimpl",
+			bootTime:     1712349999,
+		}
+		// Register only MachineService (no COSI StateService -> codes.Unimplemented).
+		addr := startFakeTalosServer(t, pki, svc)
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-legacy-unimpl", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		proof, err := cli.NodeBootProof(ctx, addr)
+		if err != nil {
+			t.Fatalf("NodeBootProof legacy Unimplemented fallback: %v", err)
+		}
+		if proof.BootID != "boot-time:1712349999" || proof.Identity != "cp-legacy-unimpl" {
+			t.Fatalf("unexpected legacy unimpl boot proof: %+v", proof)
+		}
+	})
+
+	t.Run("missing node identity fails closed", func(t *testing.T) {
+		svc := &fakeMachineServer{
+			version:  "v1.10.9",
+			bootTime: 1712345000,
+		}
+		addr := startFakeTalosServer(t, pki, svc)
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-no-id", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		if _, err := cli.NodeBootProof(ctx, addr); err == nil || !strings.Contains(err.Error(), "empty node identity") {
+			t.Fatalf("expected empty node identity error, got %v", err)
+		}
+	})
+}
+
+func writeK8sNotFound(w http.ResponseWriter, name string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusNotFound)
+	_ = json.NewEncoder(w).Encode(metav1.Status{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+		Status:   metav1.StatusFailure,
+		Message:  fmt.Sprintf("%q not found", name),
+		Reason:   metav1.StatusReasonNotFound,
+		Code:     http.StatusNotFound,
+	})
+}
+
+type errCOSIStateServer struct {
+	cosiapi.UnimplementedStateServer
+	getErr error
+}
+
+func (e *errCOSIStateServer) Get(context.Context, *cosiapi.GetRequest) (*cosiapi.GetResponse, error) {
+	return nil, e.getErr
+}
+
+func startFakeK8sAPIServerWithSSAR(
+	t *testing.T,
+	nodes []corev1.Node,
+	pods []corev1.Pod,
+	ssarAllow func(attrs *authzv1.ResourceAttributes) (bool, string),
+) (*rest.Config, *[]string) {
+	t.Helper()
+	var mu sync.Mutex
+	var mutatingReqs []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/nodes", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			mu.Lock()
+			mutatingReqs = append(mutatingReqs, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(corev1.NodeList{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+			Items:    nodes,
+		})
+	})
+	mux.HandleFunc("/api/v1/namespaces/kube-system/pods", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			mu.Lock()
+			mutatingReqs = append(mutatingReqs, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(corev1.PodList{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+			Items:    pods,
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy", func(w http.ResponseWriter, _ *http.Request) {
+		writeK8sNotFound(w, "kube-proxy")
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/deployments/coredns", func(w http.ResponseWriter, _ *http.Request) {
+		writeK8sNotFound(w, "coredns")
+	})
+	mux.HandleFunc("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", func(w http.ResponseWriter, r *http.Request) {
+		var review authzv1.SelfSubjectAccessReview
+		if err := json.NewDecoder(r.Body).Decode(&review); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		allowed, reason := true, ""
+		if ssarAllow != nil {
+			allowed, reason = ssarAllow(review.Spec.ResourceAttributes)
+		}
+		review.Status.Allowed = allowed
+		review.Status.Reason = reason
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(review)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			mu.Lock()
+			mutatingReqs = append(mutatingReqs, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/api") && !strings.Contains(r.URL.Path, "namespaces") {
+			_ = json.NewEncoder(w).Encode(metav1.APIResourceList{APIResources: []metav1.APIResource{}})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return &rest.Config{Host: srv.URL, ContentType: "application/json"}, &mutatingReqs
+}
+
+func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
+	pki := newTestPKI(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("preflightUpgradeK8sRBAC blocks before any Talos mutation when pod watch is denied", func(t *testing.T) {
+		coreState := inmem.NewState()
+		svc := &fakeMachineServer{version: "v1.11.5"}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+
+		kubeCfg, mutatingReqs := startFakeK8sAPIServerWithSSAR(t,
+			[]corev1.Node{k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true)},
+			[]corev1.Pod{
+				cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+				cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+				cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+			},
+			func(attrs *authzv1.ResourceAttributes) (bool, string) {
+				if attrs != nil && attrs.Resource == "pods" && attrs.Verb == "watch" {
+					return false, "pod watch denied"
+				}
+				return true, ""
+			},
+		)
+
+		factory := newLiveFactory(t, pki, kubeCfg)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-ssar-watch", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "lacks required permission watch") {
+			t.Fatalf("expected SSAR pod watch denial, got %v", err)
+		}
+		if slices.Contains(svc.calledMethods, "ApplyConfiguration") || slices.Contains(svc.calledMethods, "ImagePull") {
+			t.Fatalf("must NOT dispatch Talos mutations when RBAC preflight fails, got %v", svc.calledMethods)
+		}
+		if len(*mutatingReqs) != 0 {
+			t.Fatalf("must NOT send mutating K8s requests when RBAC preflight fails, got %v", *mutatingReqs)
+		}
+	})
+
+	t.Run("preflightUpgradeK8sRBAC blocks forbidden bootstrap manifest kinds and denied manifest RBAC", func(t *testing.T) {
+		coreState := inmem.NewState()
+		st := cosistate.WrapCore(coreState)
+		// Seed a bootstrap manifest targeting a Secret (forbidden by controller guardrails).
+		manifest := talosk8sres.NewManifest(talosk8sres.ControlPlaneNamespaceName, "00-bad-secret.yaml")
+		manifest.TypedSpec().Items = []talosk8sres.SingleManifest{{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Secret",
+				"metadata":   map[string]any{"name": "rogue-secret", "namespace": "kube-system"},
+			},
+		}}
+		if err := st.Create(ctx, manifest); err != nil {
+			t.Fatalf("seed manifest: %v", err)
+		}
+		svc := &fakeMachineServer{version: "v1.11.5"}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+
+		kubeCfg, _ := startFakeK8sAPIServerWithSSAR(t,
+			[]corev1.Node{k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true)},
+			[]corev1.Pod{
+				cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+				cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+				cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+			},
+			nil,
+		)
+		factory := newLiveFactory(t, pki, kubeCfg)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-forbid", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "forbidden Kubernetes resource") {
+			t.Fatalf("expected forbidden bootstrap manifest rejection, got %v", err)
+		}
+
+		// Now replace with a legitimate kube-system ConfigMap manifest, but deny patch in SSAR.
+		if err := st.Destroy(ctx, manifest.Metadata()); err != nil {
+			t.Fatal(err)
+		}
+		cmManifest := talosk8sres.NewManifest(talosk8sres.ControlPlaneNamespaceName, "01-coredns-cm.yaml")
+		cmManifest.TypedSpec().Items = []talosk8sres.SingleManifest{{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "coredns", "namespace": "kube-system"},
+			},
+		}}
+		if err := st.Create(ctx, cmManifest); err != nil {
+			t.Fatal(err)
+		}
+		kubeCfgDenyPatch, _ := startFakeK8sAPIServerWithSSAR(t,
+			[]corev1.Node{k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true)},
+			[]corev1.Pod{
+				cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+				cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+				cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+			},
+			func(attrs *authzv1.ResourceAttributes) (bool, string) {
+				if attrs != nil && attrs.Resource == "configmaps" && attrs.Name == "coredns" && attrs.Verb == "patch" {
+					return false, "coredns patch denied"
+				}
+				return true, ""
+			},
+		)
+		factory2 := newLiveFactory(t, pki, kubeCfgDenyPatch)
+		cli2, cleanup2, err := factory2.ForRole(ctx, talos.RoleAdmin, "jita:k8s-ssar-cm", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup2()
+		_, _, err = cli2.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "lacks required permission patch") {
+			t.Fatalf("expected SSAR configmap patch denial, got %v", err)
+		}
+	})
+
+	t.Run("k8sMutationGuard enforces readOnly, allowedTargets, forbidden kinds, onMutate, and TOCTOU node list", func(t *testing.T) {
+		var upstreamHits []string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamHits = append(upstreamHits, r.Method+" "+r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/api/v1/nodes" {
+				_ = json.NewEncoder(w).Encode(corev1.NodeList{
+					Items: []corev1.Node{
+						k8sNodeWithIP("cp-1", "10.0.0.1", "v1.33.1", true),
+						k8sNodeWithIP("rogue-node", "10.0.0.99", "v1.33.1", false),
+					},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer upstream.Close()
+
+		assertBlocked := func(rt http.RoundTripper, req *http.Request, wantSubstr string) {
+			t.Helper()
+			resp, err := rt.RoundTrip(req)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), wantSubstr) {
+				t.Fatalf("expected error containing %q, got resp=%v err=%v", wantSubstr, resp, err)
+			}
+		}
+
+		// 1. Read-only mode blocks PATCH before reaching upstream.
+		roGuard := &k8sMutationGuard{base: http.DefaultTransport, readOnly: true}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPatch, upstream.URL+"/api/v1/namespaces/kube-system/configmaps/coredns", strings.NewReader(`{}`))
+		assertBlocked(roGuard, req, "read-only")
+		if len(upstreamHits) != 0 {
+			t.Fatalf("read-only mutation reached upstream: %v", upstreamHits)
+		}
+
+		// 2. Live mode enforces allowedTargets, forbidden kinds, onMutate, and
+		// exact pinnedClusterNodes verification (JSON and protobuf).
+		mutateChecks := 0
+		var mutateErr error
+		pinned := &pinnedClusterNodes{
+			byName: map[string]pinnedNode{
+				"cp-1": {Name: "cp-1", IP: "10.0.0.1", IsControlPlane: true},
+			},
+			byIP: map[string]pinnedNode{
+				"10.0.0.1": {Name: "cp-1", IP: "10.0.0.1", IsControlPlane: true},
+			},
+			cpNodes: map[string]pinnedNode{
+				"cp-1": {Name: "cp-1", IP: "10.0.0.1", IsControlPlane: true},
+			},
+			workerNodes: map[string]pinnedNode{},
+			cpNames:     []string{"cp-1"},
+			cpIPs:       []string{"10.0.0.1"},
+		}
+		liveGuard := &k8sMutationGuard{
+			base: http.DefaultTransport,
+			allowedTargets: map[k8sMutationTarget]struct{}{
+				{Group: "", Resource: "configmaps", Namespace: "kube-system", Name: "coredns"}: {},
+			},
+			pinnedNodes: pinned,
+			onMutate: func(context.Context) error {
+				mutateChecks++
+				return mutateErr
+			},
+		}
+
+		// Allowed target succeeds and invokes onMutate.
+		reqOK, _ := http.NewRequestWithContext(ctx, http.MethodPatch, upstream.URL+"/api/v1/namespaces/kube-system/configmaps/coredns", strings.NewReader(`{}`))
+		resp, err := liveGuard.RoundTrip(reqOK)
+		if err != nil {
+			t.Fatalf("expected allowed ConfigMap PATCH to succeed, got %v", err)
+		}
+		_ = resp.Body.Close()
+		if mutateChecks != 1 {
+			t.Fatalf("expected onMutate called once, got %d", mutateChecks)
+		}
+
+		// Protobuf POST Create decodes metadata.name/namespace for allowlist check.
+		pbInfo, ok := k8sruntime.SerializerInfoForMediaType(k8sscheme.Codecs.SupportedMediaTypes(), "application/vnd.kubernetes.protobuf")
+		if !ok {
+			t.Fatal("protobuf serializer not registered in client-go scheme")
+		}
+		var pbCM bytes.Buffer
+		cmObj := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
+		}
+		pbEncoder := k8sscheme.Codecs.EncoderForVersion(pbInfo.Serializer, corev1.SchemeGroupVersion)
+		if err := pbEncoder.Encode(cmObj, &pbCM); err != nil {
+			t.Fatalf("encode protobuf ConfigMap: %v", err)
+		}
+		reqPBCreate, _ := http.NewRequestWithContext(ctx, http.MethodPost, upstream.URL+"/api/v1/namespaces/kube-system/configmaps", bytes.NewReader(pbCM.Bytes()))
+		reqPBCreate.Header.Set("Content-Type", "application/vnd.kubernetes.protobuf")
+		respPB, err := liveGuard.RoundTrip(reqPBCreate)
+		if err != nil {
+			t.Fatalf("expected allowed protobuf ConfigMap POST to succeed, got %v", err)
+		}
+		_ = respPB.Body.Close()
+		if mutateChecks != 2 {
+			t.Fatalf("expected onMutate called twice, got %d", mutateChecks)
+		}
+
+		// Unapproved target is blocked before hitting upstream.
+		reqUnapproved, _ := http.NewRequestWithContext(ctx, http.MethodPatch, upstream.URL+"/api/v1/namespaces/kube-system/configmaps/other-cm", strings.NewReader(`{}`))
+		assertBlocked(liveGuard, reqUnapproved, "outside preflight-verified")
+
+		// Forbidden kind (Secret) is blocked by hardcoded guardrails even via POST.
+		reqForbidden, _ := http.NewRequestWithContext(ctx, http.MethodPost, upstream.URL+"/api/v1/namespaces/kube-system/secrets", bytes.NewReader([]byte(`{"metadata":{"name":"x"}}`)))
+		assertBlocked(liveGuard, reqForbidden, "forbidden")
+
+		// Unapproved ClusterRoleBinding is blocked outside preflight-verified bootstrap manifests.
+		reqCRB, _ := http.NewRequestWithContext(ctx, http.MethodPost, upstream.URL+"/apis/rbac.authorization.k8s.io/v1/clusterrolebindings", bytes.NewReader([]byte(`{"metadata":{"name":"x"}}`)))
+		assertBlocked(liveGuard, reqCRB, "outside preflight-verified")
+
+		// Failing onMutate aborts before forwarding allowed PATCH to upstream.
+		mutateErr = errors.New("grant expired before K8s manifest write")
+		hitsBefore := len(upstreamHits)
+		reqAborted, _ := http.NewRequestWithContext(ctx, http.MethodPatch, upstream.URL+"/api/v1/namespaces/kube-system/configmaps/coredns", strings.NewReader(`{}`))
+		assertBlocked(liveGuard, reqAborted, "grant expired")
+		if len(upstreamHits) != hitsBefore {
+			t.Fatalf("aborted K8s mutation still hit upstream: %v", upstreamHits)
+		}
+
+		// TOCTOU GET /api/v1/nodes rejects unapproved newly-discovered node IP.
+		reqNodes, _ := http.NewRequestWithContext(ctx, http.MethodGet, upstream.URL+"/api/v1/nodes", nil)
+		assertBlocked(liveGuard, reqNodes, "outside verified UpgradeK8s node set")
+
+		// Protobuf GET /api/v1/nodes decodes stock client-go protobuf and
+		// enforces exact node set (Ready, no missing/duplicate nodes, role match,
+		// and cpIPs[0] order).
+		var pbResponseNodes []corev1.Node
+		pbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/vnd.kubernetes.protobuf")
+			var buf bytes.Buffer
+			if err := pbEncoder.Encode(&corev1.NodeList{Items: pbResponseNodes}, &buf); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(buf.Bytes())
+		}))
+		defer pbSrv.Close()
+
+		twoCPPin := &pinnedClusterNodes{
+			byName: map[string]pinnedNode{
+				"cp-1":     {Name: "cp-1", IP: "10.0.0.1", IsControlPlane: true},
+				"cp-2":     {Name: "cp-2", IP: "10.0.0.2", IsControlPlane: true},
+				"worker-1": {Name: "worker-1", IP: "10.0.0.3", IsControlPlane: false},
+			},
+			byIP: map[string]pinnedNode{
+				"10.0.0.1": {Name: "cp-1", IP: "10.0.0.1", IsControlPlane: true},
+				"10.0.0.2": {Name: "cp-2", IP: "10.0.0.2", IsControlPlane: true},
+				"10.0.0.3": {Name: "worker-1", IP: "10.0.0.3", IsControlPlane: false},
+			},
+			cpNodes: map[string]pinnedNode{
+				"cp-1": {Name: "cp-1", IP: "10.0.0.1", IsControlPlane: true},
+				"cp-2": {Name: "cp-2", IP: "10.0.0.2", IsControlPlane: true},
+			},
+			workerNodes: map[string]pinnedNode{
+				"worker-1": {Name: "worker-1", IP: "10.0.0.3", IsControlPlane: false},
+			},
+			cpNames:   []string{"cp-1", "cp-2"},
+			cpIPs:     []string{"10.0.0.1", "10.0.0.2"},
+			workerIPs: []string{"10.0.0.3"},
+		}
+		pbGuard := &k8sMutationGuard{base: http.DefaultTransport, pinnedNodes: twoCPPin}
+
+		// Valid protobuf control-plane list in pinned order succeeds.
+		pbResponseNodes = []corev1.Node{
+			k8sNodeWithIP("cp-1", "10.0.0.1", "v1.33.1", true),
+			k8sNodeWithIP("cp-2", "10.0.0.2", "v1.33.1", true),
+		}
+		reqCPPB, _ := http.NewRequestWithContext(ctx, http.MethodGet, pbSrv.URL+"/api/v1/nodes?labelSelector=node-role.kubernetes.io/control-plane", nil)
+		respCP, err := pbGuard.RoundTrip(reqCPPB)
+		if err != nil {
+			t.Fatalf("expected valid protobuf CP NodeList to pass, got %v", err)
+		}
+		_ = respCP.Body.Close()
+
+		// Reordered control-plane list (first IP changed -> manifest source drift) is rejected.
+		pbResponseNodes = []corev1.Node{
+			k8sNodeWithIP("cp-2", "10.0.0.2", "v1.33.1", true),
+			k8sNodeWithIP("cp-1", "10.0.0.1", "v1.33.1", true),
+		}
+		assertBlocked(pbGuard, reqCPPB, "discovery order changed")
+
+		// Missing control-plane node is rejected.
+		pbResponseNodes = []corev1.Node{
+			k8sNodeWithIP("cp-1", "10.0.0.1", "v1.33.1", true),
+		}
+		assertBlocked(pbGuard, reqCPPB, "expected 2 pinned nodes")
+
+		// NotReady node in protobuf NodeList is rejected.
+		nr := k8sNodeWithIP("cp-2", "10.0.0.2", "v1.33.1", true)
+		nr.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+		pbResponseNodes = []corev1.Node{
+			k8sNodeWithIP("cp-1", "10.0.0.1", "v1.33.1", true),
+			nr,
+		}
+		assertBlocked(pbGuard, reqCPPB, "not Ready")
+
+		// Duplicate IP in protobuf NodeList is rejected.
+		pbResponseNodes = []corev1.Node{
+			k8sNodeWithIP("cp-1", "10.0.0.1", "v1.33.1", true),
+			k8sNodeWithIP("cp-2", "10.0.0.1", "v1.33.1", true),
+		}
+		assertBlocked(pbGuard, reqCPPB, "duplicate cluster node IP")
+	})
+
+	t.Run("preflightUpgradeK8sRBAC checks namespaces/kube-system, workload gets, and empty-name create SSAR", func(t *testing.T) {
+		var observed []authzv1.ResourceAttributes
+		kubeCfg, _ := startFakeK8sAPIServerWithSSAR(t,
+			[]corev1.Node{k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true)},
+			[]corev1.Pod{
+				cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+				cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+				cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+			},
+			func(attrs *authzv1.ResourceAttributes) (bool, string) {
+				if attrs != nil {
+					observed = append(observed, *attrs)
+				}
+				return true, ""
+			},
+		)
+		cs, err := kubernetes.NewForConfig(kubeCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := preflightUpgradeK8sRBAC(ctx, cs, nil); err != nil {
+			t.Fatalf("preflightUpgradeK8sRBAC: %v", err)
+		}
+		hasCheck := func(group, res, ns, name, verb string) bool {
+			for _, a := range observed {
+				if a.Group == group && a.Resource == res && a.Namespace == ns && a.Name == name && a.Verb == verb {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasCheck("", "namespaces", "", "kube-system", "get") {
+			t.Fatalf("missing namespaces/kube-system get SSAR; observed=%+v", observed)
+		}
+		if !hasCheck("apps", "daemonsets", "kube-system", "kube-proxy", "get") {
+			t.Fatalf("missing daemonsets/kube-proxy get SSAR; observed=%+v", observed)
+		}
+		if !hasCheck("apps", "deployments", "kube-system", "coredns", "get") {
+			t.Fatalf("missing deployments/coredns get SSAR; observed=%+v", observed)
+		}
+		if !hasCheck("apps", "replicasets", "kube-system", "", "list") {
+			t.Fatalf("missing replicasets list SSAR; observed=%+v", observed)
+		}
+		if !hasCheck("", "configmaps", "kube-system", "", "create") {
+			t.Fatalf("expected empty-name collection create SSAR for configmaps; observed=%+v", observed)
+		}
+		if hasCheck("", "configmaps", "kube-system", constants.KubernetesBootstrapManifestsInventoryName, "create") {
+			t.Fatalf("collection create SSAR must NOT pass a resource name; observed=%+v", observed)
+		}
+		if !hasCheck("", "configmaps", "kube-system", constants.KubernetesBootstrapManifestsInventoryName, "patch") {
+			t.Fatalf("expected named patch SSAR for inventory configmap; observed=%+v", observed)
+		}
+	})
+
+	t.Run("verifyK8sConverged checks pinned nodes, kubelets, CP pods, kube-proxy DaemonSet, and CoreDNS Deployment", func(t *testing.T) {
+		targetVer, err := talos.ParseSemver("v1.34.0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed := map[string]string{
+			"cp-1":     "10.0.0.1:50000",
+			"worker-1": "10.0.0.2:50000",
+		}
+		goodNodes := []corev1.Node{
+			k8sNodeWithIP("cp-1", "10.0.0.1", "v1.34.0", true),
+			k8sNodeWithIP("worker-1", "10.0.0.2", "v1.34.0", false),
+		}
+		pinned := &pinnedClusterNodes{
+			byName: map[string]pinnedNode{
+				"cp-1":     {Name: "cp-1", IP: "10.0.0.1", IsControlPlane: true},
+				"worker-1": {Name: "worker-1", IP: "10.0.0.2", IsControlPlane: false},
+			},
+			byIP: map[string]pinnedNode{
+				"10.0.0.1": {Name: "cp-1", IP: "10.0.0.1", IsControlPlane: true},
+				"10.0.0.2": {Name: "worker-1", IP: "10.0.0.2", IsControlPlane: false},
+			},
+			cpNodes:     map[string]pinnedNode{"cp-1": {Name: "cp-1", IP: "10.0.0.1", IsControlPlane: true}},
+			workerNodes: map[string]pinnedNode{"worker-1": {Name: "worker-1", IP: "10.0.0.2", IsControlPlane: false}},
+			cpNames:     []string{"cp-1"},
+			cpIPs:       []string{"10.0.0.1"},
+			workerIPs:   []string{"10.0.0.2"},
+		}
+		goodPods := []corev1.Pod{
+			cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.34.0"),
+			cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.34.0"),
+			cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0"),
+		}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{}); err != nil {
+			t.Fatalf("expected converged cluster to pass, got %v", err)
+		}
+
+		// Missing pinned worker node after rollout fails convergence.
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "differs from preflight pinned count") {
+			t.Fatalf("expected missing pinned node failure, got %v", err)
+		}
+
+		// Stale worker kubelet fails convergence.
+		staleWorker := k8sNodeWithIP("worker-1", "10.0.0.2", "v1.33.1", false)
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &staleWorker, &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "v1.33.1") {
+			t.Fatalf("expected stale worker kubelet failure, got %v", err)
+		}
+
+		// NotReady node fails convergence.
+		notReadyWorker := k8sNodeWithIP("worker-1", "10.0.0.2", "v1.34.0", false)
+		notReadyWorker.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &notReadyWorker, &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "not Ready") {
+			t.Fatalf("expected NotReady node failure, got %v", err)
+		}
+
+		// Missing kube-scheduler pod fails convergence.
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1]), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "kube-scheduler") {
+			t.Fatalf("expected missing kube-scheduler failure, got %v", err)
+		}
+
+		// Unready control-plane pod fails convergence.
+		unreadySched := cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0")
+		unreadySched.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &unreadySched), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "not Running and Ready") {
+			t.Fatalf("expected unready CP pod failure, got %v", err)
+		}
+
+		// Stale control-plane container image fails convergence.
+		staleSched := cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1")
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &staleSched), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "v1.33.1") {
+			t.Fatalf("expected stale CP pod version failure, got %v", err)
+		}
+
+		// Pinned enabled workloads MUST NOT be silently skipped on NotFound.
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "kube-system/kube-proxy DaemonSet not found") {
+			t.Fatalf("expected pinned missing kube-proxy failure, got %v", err)
+		}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{expectCoreDNS: true}); err == nil || !strings.Contains(err.Error(), "kube-system/coredns Deployment not found") {
+			t.Fatalf("expected pinned missing coredns failure, got %v", err)
+		}
+
+		// Authoritative kube-proxy DaemonSet requires workload-owned per-node Ready coverage and target version.
+		proxyDS := &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "kube-proxy", Namespace: "kube-system", UID: "ds-proxy-uid", Generation: 2},
+			Spec: appsv1.DaemonSetSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-proxy"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-proxy"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "kube-proxy", Image: "registry.k8s.io/kube-proxy:v1.34.0"}}},
+				},
+			},
+			Status: appsv1.DaemonSetStatus{
+				ObservedGeneration:     2,
+				DesiredNumberScheduled: 2,
+				NumberReady:            2,
+				UpdatedNumberScheduled: 2,
+			},
+		}
+		isCtrl := true
+		proxyOwner := []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "kube-proxy", UID: "ds-proxy-uid", Controller: &isCtrl}}
+		proxyCP := podOnNode("kube-proxy-cp-1", "cp-1", "kube-proxy", "registry.k8s.io/kube-proxy:v1.34.0")
+		proxyCP.Labels = map[string]string{"k8s-app": "kube-proxy"}
+		proxyCP.OwnerReferences = proxyOwner
+		proxyWorker := podOnNode("kube-proxy-worker-1", "worker-1", "kube-proxy", "registry.k8s.io/kube-proxy:v1.34.0")
+		proxyWorker.Labels = map[string]string{"k8s-app": "kube-proxy"}
+		proxyWorker.OwnerReferences = proxyOwner
+
+		// Unowned/unrelated pod with container name "kube-proxy" MUST NOT satisfy coverage.
+		rogueProxyWorker := podOnNode("rogue-proxy-worker-1", "worker-1", "kube-proxy", "registry.k8s.io/kube-proxy:v1.34.0")
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &rogueProxyWorker), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "missing Running+Ready workload-owned kube-proxy pod on pinned node") {
+			t.Fatalf("expected unowned rogue kube-proxy pod rejection, got %v", err)
+		}
+		// Pod with non-controller or wrong-UID DaemonSet ownerRef MUST NOT satisfy coverage.
+		nonCtrlProxyWorker := proxyWorker.DeepCopy()
+		nonCtrlProxyWorker.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "kube-proxy", UID: "ds-proxy-uid"}}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, nonCtrlProxyWorker), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "missing Running+Ready workload-owned kube-proxy pod on pinned node") {
+			t.Fatalf("expected non-controller DaemonSet ownerRef rejection, got %v", err)
+		}
+		wrongUIDProxyWorker := proxyWorker.DeepCopy()
+		wrongUIDProxyWorker.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "kube-proxy", UID: "ds-other-uid", Controller: &isCtrl}}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, wrongUIDProxyWorker), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "missing Running+Ready workload-owned kube-proxy pod on pinned node") {
+			t.Fatalf("expected wrong-UID DaemonSet ownerRef rejection, got %v", err)
+		}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "missing Running+Ready workload-owned kube-proxy pod on pinned node") {
+			t.Fatalf("expected missing worker kube-proxy pod failure, got %v", err)
+		}
+
+		// Authoritative CoreDNS Deployment requires true controller ownerRef chain
+		// (Pod -> ReplicaSet -> Deployment by UID) and expected bootstrap manifest image.
+		replicas := int32(1)
+		coreDNSDeploy := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system", UID: "deploy-coredns-uid", Generation: 2},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: &replicas,
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-dns"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "coredns", Image: "registry.k8s.io/coredns/coredns:v1.11.3"}}},
+				},
+			},
+			Status: appsv1.DeploymentStatus{
+				ObservedGeneration: 2,
+				UpdatedReplicas:    1,
+				ReadyReplicas:      1,
+				AvailableReplicas:  1,
+			},
+		}
+		coreDNSRS := &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "coredns-6f9c7b9d8f",
+				Namespace: "kube-system",
+				UID:       "rs-coredns-uid",
+				Labels:    map[string]string{"k8s-app": "kube-dns"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "Deployment",
+					Name:       "coredns",
+					UID:        coreDNSDeploy.UID,
+					Controller: &isCtrl,
+				}},
+			},
+		}
+		coreDNSOwner := []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: coreDNSRS.Name, UID: coreDNSRS.UID, Controller: &isCtrl}}
+		coreDNSPod := podOnNode("coredns-1", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.11.3")
+		coreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
+		coreDNSPod.OwnerReferences = coreDNSOwner
+		expectedAddons := pinnedAddons{
+			expectKubeProxy:      true,
+			expectCoreDNS:        true,
+			expectedCoreDNSImage: "registry.k8s.io/coredns/coredns:v1.12.0",
+		}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, coreDNSRS, &coreDNSPod), allowed, pinned, targetVer, expectedAddons); err == nil || !strings.Contains(err.Error(), "expected bootstrap manifest image") {
+			t.Fatalf("expected stale CoreDNS image failure, got %v", err)
+		}
+
+		// Unrelated unowned pod with container name "coredns" MUST NOT satisfy Deployment readiness.
+		coreDNSDeploy.Spec.Template.Spec.Containers[0].Image = "registry.k8s.io/coredns/coredns:v1.12.0"
+		rogueCoreDNSPod := podOnNode("rogue-coredns", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.12.0")
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, coreDNSRS, &rogueCoreDNSPod), allowed, pinned, targetVer, expectedAddons); err == nil || !strings.Contains(err.Error(), "0 Running+Ready workload-owned pods") {
+			t.Fatalf("expected unowned rogue coredns pod rejection, got %v", err)
+		}
+
+		// Unrelated ReplicaSet with matching labels AND "coredns-" name prefix
+		// (controlled by a different Deployment UID) MUST NOT satisfy CoreDNS ownership!
+		unrelatedCoreDNSRS := &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "coredns-rogue-rs",
+				Namespace: "kube-system",
+				UID:       "rs-unrelated-uid",
+				Labels:    map[string]string{"k8s-app": "kube-dns"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "Deployment",
+					Name:       "coredns",
+					UID:        "deploy-other-uid",
+					Controller: &isCtrl,
+				}},
+			},
+		}
+		unrelatedCoreDNSPod := podOnNode("coredns-rogue-pod", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.12.0")
+		unrelatedCoreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
+		unrelatedCoreDNSPod.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "apps/v1",
+			Kind:       "ReplicaSet",
+			Name:       unrelatedCoreDNSRS.Name,
+			UID:        unrelatedCoreDNSRS.UID,
+			Controller: &isCtrl,
+		}}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, unrelatedCoreDNSRS, &unrelatedCoreDNSPod), allowed, pinned, targetVer, expectedAddons); err == nil || !strings.Contains(err.Error(), "0 Running+Ready workload-owned pods") {
+			t.Fatalf("expected unrelated ReplicaSet (matching labels + coredns- prefix, wrong Deployment UID) pod rejection, got %v", err)
+		}
+
+		// When CoreDNS converges to expected bootstrap manifest image with a true
+		// Deployment->ReplicaSet->Pod controller UID chain, full check passes.
+		coreDNSPod = podOnNode("coredns-1", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.12.0")
+		coreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
+		coreDNSPod.OwnerReferences = coreDNSOwner
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, coreDNSRS, &coreDNSPod), allowed, pinned, targetVer, expectedAddons); err != nil {
+			t.Fatalf("expected full converged cluster with kube-proxy + coredns to pass, got %v", err)
+		}
+
+		// waitForK8sConverged polls delayed convergence until workloads converge
+		// within the grant deadline, and fails on deadline expiry.
+		delayedCS := k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, coreDNSRS)
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			_, _ = delayedCS.CoreV1().Pods("kube-system").Create(context.Background(), coreDNSPod.DeepCopy(), metav1.CreateOptions{})
+		}()
+		pollCtx, pollCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer pollCancel()
+		if err := waitForK8sConverged(pollCtx, delayedCS, allowed, pinned, targetVer, expectedAddons, 5*time.Millisecond); err != nil {
+			t.Fatalf("expected waitForK8sConverged to succeed after delayed pod convergence, got %v", err)
+		}
+
+		stuckCS := k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, coreDNSRS)
+		expCtx, expCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer expCancel()
+		if err := waitForK8sConverged(expCtx, stuckCS, allowed, pinned, targetVer, expectedAddons, 5*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected waitForK8sConverged to fail with DeadlineExceeded when rollout never converges, got %v", err)
+		}
+	})
+
+	t.Run("real UpgradeK8s dry-run executes strictly read-only with zero mutations on Talos and K8s", func(t *testing.T) {
+		coreState := inmem.NewState()
+		svc := &fakeMachineServer{version: "v1.11.5"}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+
+		kubeCfg, mutatingReqs := startFakeK8sAPIServerWithSSAR(t,
+			[]corev1.Node{k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true)},
+			[]corev1.Pod{
+				cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+				cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+				cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+			},
+			nil,
+		)
+		factory := newLiveFactory(t, pki, kubeCfg)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-dryrun", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		// Even if compatibility checks fail due to minimal fake COSI state,
+		// dry-run MUST NEVER invoke ImagePull, ApplyConfiguration, Kubeconfig,
+		// or any mutating K8s HTTP verb.
+		_, _, _ = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr},
+			ToVersion:            "v1.34.0",
+			DryRun:               true,
+			MaxMinorStep:         1,
+		})
+		for _, forbidden := range []string{"ImagePull", "ApplyConfiguration", "Kubeconfig", "Reset", "Upgrade", "Reboot"} {
+			if slices.Contains(svc.calledMethods, forbidden) {
+				t.Fatalf("dry-run invoked forbidden Talos RPC %q (called: %v)", forbidden, svc.calledMethods)
+			}
+		}
+		if len(*mutatingReqs) != 0 {
+			t.Fatalf("dry-run sent mutating K8s HTTP requests: %v", *mutatingReqs)
+		}
+		_ = io.Discard
+	})
+
+	t.Run("real live UpgradeK8s passes SSAR preflight, enters talosk8s.Upgrade, and never calls Kubeconfig", func(t *testing.T) {
+		coreState := inmem.NewState()
+		svc := &fakeMachineServer{version: "v1.11.5"}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+
+		// Inject a second unapproved node ONLY on the second GET /api/v1/nodes
+		// (when talosk8s.Upgrade runs inside scopedK8sProvider) to prove the
+		// real Talos SDK rollout is wired through k8sMutationGuard's TOCTOU check!
+		var nodeGets int
+		var mu sync.Mutex
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/nodes", func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			nodeGets++
+			call := nodeGets
+			mu.Unlock()
+			nodes := []corev1.Node{k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true)}
+			if call >= 2 {
+				nodes = append(nodes, k8sNodeWithIP("rogue-after-preflight", "10.0.0.99", "v1.33.1", false))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.NodeList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+				Items:    nodes,
+			})
+		})
+		mux.HandleFunc("/api/v1/namespaces/kube-system/pods", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.PodList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+				Items: []corev1.Pod{
+					cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+					cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+					cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+				},
+			})
+		})
+		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy", func(w http.ResponseWriter, _ *http.Request) {
+			writeK8sNotFound(w, "kube-proxy")
+		})
+		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/deployments/coredns", func(w http.ResponseWriter, _ *http.Request) {
+			writeK8sNotFound(w, "coredns")
+		})
+		mux.HandleFunc("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", func(w http.ResponseWriter, r *http.Request) {
+			var review authzv1.SelfSubjectAccessReview
+			_ = json.NewDecoder(r.Body).Decode(&review)
+			review.Status.Allowed = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(review)
+		})
+		srv := httptest.NewUnstartedServer(mux)
+		srv.TLS = &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: pki.srvTLS.Certificates,
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		factory := newLiveFactory(t, pki, &rest.Config{
+			Host:            srv.URL,
+			ContentType:     "application/json",
+			TLSClientConfig: rest.TLSClientConfig{CAData: pki.caCertPEM},
+		})
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-live-sdk", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "outside verified UpgradeK8s node set") {
+			t.Fatalf("expected live talosk8s.Upgrade TOCTOU node discovery rejection via k8sMutationGuard, got %v", err)
+		}
+		if slices.Contains(svc.calledMethods, "Kubeconfig") {
+			t.Fatalf("live UpgradeK8s must NEVER call Talos Kubeconfig RPC, got %v", svc.calledMethods)
+		}
+		if slices.Contains(svc.calledMethods, "ApplyConfiguration") {
+			t.Fatalf("live UpgradeK8s must abort before ApplyConfiguration on TOCTOU node drift, got %v", svc.calledMethods)
+		}
+	})
+
+	t.Run("real live UpgradeK8s rejects unfiltered two-CP reorder before any mutation", func(t *testing.T) {
+		coreState := inmem.NewState()
+		svc := &fakeMachineServer{version: "v1.13.5"}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+
+		// Preflight sees [cp-1 (127.0.0.1), cp-2 (10.0.0.2)], pinning cp-1 as
+		// manifest source. On the real Talos SDK's unfiltered GET /api/v1/nodes
+		// (empty labelSelector), return [cp-2, cp-1] — must fail closed before
+		// any Talos or Kubernetes mutation!
+		var nodeGets int
+		var mu sync.Mutex
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/nodes", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			nodeGets++
+			call := nodeGets
+			mu.Unlock()
+			nodes := []corev1.Node{
+				k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true),
+				k8sNodeWithIP("cp-2", "10.0.0.2", "v1.33.1", true),
+			}
+			if call >= 2 {
+				if r.URL.Query().Get("labelSelector") != "" {
+					t.Errorf("expected real Talos SDK NodeIPs to use unfiltered GET /api/v1/nodes, got selector %q", r.URL.Query().Get("labelSelector"))
+				}
+				nodes = []corev1.Node{nodes[1], nodes[0]}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.NodeList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+				Items:    nodes,
+			})
+		})
+		mux.HandleFunc("/api/v1/namespaces/kube-system/pods", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.PodList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+				Items: []corev1.Pod{
+					cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+					cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+					cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+					podOnNode("kube-apiserver-cp-2", "cp-2", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+					podOnNode("kube-controller-manager-cp-2", "cp-2", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+					podOnNode("kube-scheduler-cp-2", "cp-2", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+				},
+			})
+		})
+		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy", func(w http.ResponseWriter, _ *http.Request) {
+			writeK8sNotFound(w, "kube-proxy")
+		})
+		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/deployments/coredns", func(w http.ResponseWriter, _ *http.Request) {
+			writeK8sNotFound(w, "coredns")
+		})
+		mux.HandleFunc("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", func(w http.ResponseWriter, r *http.Request) {
+			var review authzv1.SelfSubjectAccessReview
+			_ = json.NewDecoder(r.Body).Decode(&review)
+			review.Status.Allowed = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(review)
+		})
+		srv := httptest.NewUnstartedServer(mux)
+		srv.TLS = &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: pki.srvTLS.Certificates,
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		factory := newLiveFactory(t, pki, &rest.Config{
+			Host:            srv.URL,
+			ContentType:     "application/json",
+			TLSClientConfig: rest.TLSClientConfig{CAData: pki.caCertPEM},
+		})
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-two-cp-reorder", time.Now().Add(time.Minute), []string{addr, "10.0.0.2:50000"}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr, "cp-2": "10.0.0.2:50000"},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "control-plane node discovery order changed") {
+			t.Fatalf("expected unfiltered two-CP reorder rejection, got %v", err)
+		}
+		if slices.Contains(svc.calledMethods, "ApplyConfiguration") {
+			t.Fatalf("must abort before ApplyConfiguration on unfiltered two-CP reorder, got %v", svc.calledMethods)
+		}
+	})
+
+	t.Run("allAtTarget fast path does not skip when CoreDNS image differs from bootstrap manifest on cpIPs[0]", func(t *testing.T) {
+		coreState := inmem.NewState()
+		// Add a bootstrap manifest on cpIPs[0] (10.0.0.1) specifying CoreDNS v1.12.0,
+		// while the cluster CoreDNS Deployment is still on v1.11.3.
+		mf := talosk8sres.NewManifest(talosk8sres.ControlPlaneNamespaceName, "01-coredns")
+		mf.TypedSpec().Items = []talosk8sres.SingleManifest{{
+			Object: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "coredns", "namespace": "kube-system"},
+				"spec": map[string]any{
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{
+								map[string]any{"name": "coredns", "image": "registry.k8s.io/coredns/coredns:v1.12.0"},
+							},
+						},
+					},
+				},
+			},
+		}}
+		if err := coreState.Create(ctx, mf); err != nil {
+			t.Fatal(err)
+		}
+		var manifestTargetNode string
+		cosiProxy := &nodeCaptureCOSIServer{
+			inner: cosipbserver.NewState(coreState),
+			onList: func(ctx context.Context) {
+				if md, ok := metadata.FromIncomingContext(ctx); ok {
+					if nodes := md.Get("node"); len(nodes) > 0 {
+						manifestTargetNode = nodes[0]
+					} else if nodes := md.Get("nodes"); len(nodes) > 0 {
+						manifestTargetNode = nodes[0]
+					}
+				}
+			},
+		}
+		svc := &fakeMachineServer{version: "v1.13.5"}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiProxy)
+
+		replicas := int32(1)
+		isCtrl := true
+		staleCoreDNS := &appsv1.Deployment{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+			ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system", UID: "deploy-coredns-1", Generation: 1},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: &replicas,
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-dns"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "coredns", Image: "registry.k8s.io/coredns/coredns:v1.11.3"}}},
+				},
+			},
+			Status: appsv1.DeploymentStatus{
+				ObservedGeneration: 1,
+				UpdatedReplicas:    1,
+				ReadyReplicas:      1,
+				AvailableReplicas:  1,
+			},
+		}
+		staleCoreDNSRS := appsv1.ReplicaSet{
+			TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "ReplicaSet"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "coredns-6f9c7b9d8f",
+				Namespace: "kube-system",
+				UID:       "rs-coredns-1",
+				Labels:    map[string]string{"k8s-app": "kube-dns"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "Deployment",
+					Name:       "coredns",
+					UID:        staleCoreDNS.UID,
+					Controller: &isCtrl,
+				}},
+			},
+		}
+		staleCoreDNSPod := podOnNode("coredns-1", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.11.3")
+		staleCoreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
+		staleCoreDNSPod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: staleCoreDNSRS.Name, UID: staleCoreDNSRS.UID, Controller: &isCtrl}}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/nodes", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.NodeList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+				Items: []corev1.Node{
+					k8sNodeWithIP("cp-1", "10.0.0.1", "v1.34.0", true),
+					k8sNodeWithIP("cp-2", "127.0.0.1", "v1.34.0", true),
+				},
+			})
+		})
+		mux.HandleFunc("/api/v1/namespaces/kube-system/pods", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.PodList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+				Items: []corev1.Pod{
+					cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.34.0"),
+					cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.34.0"),
+					cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0"),
+					podOnNode("kube-apiserver-cp-2", "cp-2", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.34.0"),
+					podOnNode("kube-controller-manager-cp-2", "cp-2", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.34.0"),
+					podOnNode("kube-scheduler-cp-2", "cp-2", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0"),
+					staleCoreDNSPod,
+				},
+			})
+		})
+		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy", func(w http.ResponseWriter, _ *http.Request) {
+			writeK8sNotFound(w, "kube-proxy")
+		})
+		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/deployments/coredns", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(staleCoreDNS)
+		})
+		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/replicasets", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(appsv1.ReplicaSetList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "ReplicaSetList"},
+				Items:    []appsv1.ReplicaSet{staleCoreDNSRS},
+			})
+		})
+		mux.HandleFunc("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", func(w http.ResponseWriter, r *http.Request) {
+			var review authzv1.SelfSubjectAccessReview
+			_ = json.NewDecoder(r.Body).Decode(&review)
+			// Deny Deployment patch so if allAtTarget did NOT skip, preflight fails cleanly!
+			if review.Spec.ResourceAttributes != nil && review.Spec.ResourceAttributes.Resource == "deployments" && review.Spec.ResourceAttributes.Verb == "patch" {
+				review.Status.Allowed = false
+				review.Status.Reason = "missing coredns patch RBAC"
+			} else {
+				review.Status.Allowed = true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(review)
+		})
+		srv := httptest.NewUnstartedServer(mux)
+		srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: pki.srvTLS.Certificates}
+		srv.StartTLS()
+		defer srv.Close()
+
+		factory := newLiveFactory(t, pki, &rest.Config{
+			Host:            srv.URL,
+			ContentType:     "application/json",
+			TLSClientConfig: rest.TLSClientConfig{CAData: pki.caCertPEM},
+		})
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-coredns-fastpath", time.Now().Add(time.Minute), []string{"10.0.0.1:50000", addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		// ControlPlaneEndpoint is cp-2 (127.0.0.1), while cpIPs[0] is cp-1 (10.0.0.1)!
+		// Preflight MUST read bootstrap manifests from cpIPs[0] (10.0.0.1), NOT
+		// ControlPlaneEndpoint, AND MUST NOT take the allAtTarget fast path because
+		// CoreDNS is still at v1.11.3 instead of the bootstrap manifest's v1.12.0.
+		_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": addr},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "missing coredns patch RBAC") {
+			t.Fatalf("expected allAtTarget fast path to be blocked by stale CoreDNS and reach SSAR preflight, got %v", err)
+		}
+		if manifestTargetNode != "10.0.0.1" {
+			t.Fatalf("expected bootstrap manifest preflight to target cpIPs[0] (10.0.0.1), got %q", manifestTargetNode)
+		}
+	})
+
+	t.Run("allAtTarget fails closed when bootstrap manifest declares missing CoreDNS Deployment", func(t *testing.T) {
+		coreState := inmem.NewState()
+		mf := talosk8sres.NewManifest(talosk8sres.ControlPlaneNamespaceName, "01-coredns")
+		mf.TypedSpec().Items = []talosk8sres.SingleManifest{{
+			Object: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "coredns", "namespace": "kube-system"},
+				"spec": map[string]any{
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{
+								map[string]any{"name": "coredns", "image": "registry.k8s.io/coredns/coredns:v1.12.0"},
+							},
+						},
+					},
+				},
+			},
+		}}
+		if err := coreState.Create(ctx, mf); err != nil {
+			t.Fatal(err)
+		}
+		svc := &fakeMachineServer{version: "v1.13.5"}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+
+		kubeCfg, _ := startFakeK8sAPIServerWithSSAR(t,
+			[]corev1.Node{k8sNodeWithIP("cp-1", "127.0.0.1", "v1.34.0", true)},
+			[]corev1.Pod{
+				cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.34.0"),
+				cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.34.0"),
+				cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0"),
+			},
+			nil,
+		)
+		factory := newLiveFactory(t, pki, kubeCfg)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-missing-coredns", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "kube-system/coredns Deployment not found") {
+			t.Fatalf("expected missing manifest-declared CoreDNS Deployment to fail closed on allAtTarget, got %v", err)
+		}
+	})
+}
+
+type nodeCaptureCOSIServer struct {
+	cosiapi.StateServer
+	inner  cosiapi.StateServer
+	onList func(context.Context)
+}
+
+func (n *nodeCaptureCOSIServer) Get(ctx context.Context, req *cosiapi.GetRequest) (*cosiapi.GetResponse, error) {
+	return n.inner.Get(ctx, req)
+}
+
+func (n *nodeCaptureCOSIServer) List(req *cosiapi.ListRequest, stream cosiapi.State_ListServer) error {
+	if n.onList != nil {
+		n.onList(stream.Context())
+	}
+	return n.inner.List(req, stream)
+}
+
+func (n *nodeCaptureCOSIServer) Watch(req *cosiapi.WatchRequest, stream cosiapi.State_WatchServer) error {
+	return n.inner.Watch(req, stream)
+}

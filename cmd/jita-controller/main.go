@@ -23,6 +23,7 @@ import (
 	"github.com/axolotlcloud/jita/pkg/provider"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 	talosprovider "github.com/axolotlcloud/jita/pkg/provider/talos"
+	talosupgrade "github.com/axolotlcloud/jita/pkg/provider/talos/upgrade"
 )
 
 type providerOptions struct {
@@ -83,6 +84,7 @@ func main() {
 		syncCatalogStatus          bool
 		talosCredNamespaces        string
 		talosCredCleanupNamespaces string
+		talosEtcdSnapshotDir       string
 		leaderElect                bool
 		leaderElectionID           string
 		leaderElectionNamespace    string
@@ -96,6 +98,7 @@ func main() {
 	flag.BoolVar(&syncCatalogStatus, "sync-catalog-status", true, "Sync AccessProvider and IdentitySource registrations into AccessCatalog.status. Set false on dedicated secondary provider deployments.")
 	flag.StringVar(&talosCredNamespaces, "talos-credential-namespaces", "", "Optional comma-separated allowlist of requester namespaces where the talos provider may deliver credential Secrets (jita-system is forbidden).")
 	flag.StringVar(&talosCredCleanupNamespaces, "talos-credential-cleanup-namespaces", "", "Optional comma-separated list of retired requester namespaces kept in watch and orphan-cleanup scope until drained (jita-system is forbidden).")
+	flag.StringVar(&talosEtcdSnapshotDir, "talos-etcd-snapshot-dir", "", "Optional absolute directory path where the Tier 2 Talos controller stores approved etcd snapshots. Empty disables EtcdSnapshot operations.")
 	flag.BoolVar(&leaderElect, "leader-elect", true, "Enable Lease leader election for the controller manager.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "", "Lease name for leader election (defaults to jita-controller-<providers>).")
 	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", "jita-system", "Namespace for the leader-election Lease.")
@@ -117,6 +120,8 @@ func main() {
 			},
 			CredentialNamespaces:        parseCSV(talosCredNamespaces),
 			CredentialCleanupNamespaces: parseCSV(talosCredCleanupNamespaces),
+			UpgradeNamespace:            namespace,
+			EtcdSnapshotDir:             talosEtcdSnapshotDir,
 		},
 	})
 	if err != nil {
@@ -168,6 +173,30 @@ func main() {
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "register AccessRequest controller")
 		os.Exit(1)
+	}
+
+	for _, p := range providers {
+		if tp, ok := p.(*talosprovider.Provider); ok {
+			upgradeReconciler := &talosupgrade.Reconciler{
+				Client:           mgr.GetClient(),
+				APIReader:        mgr.GetAPIReader(),
+				UpgradeNamespace: namespace,
+				EtcdSnapshotDir:  talosEtcdSnapshotDir,
+				GrantVerifier:    reconciler,
+				TalosProvider:    tp,
+				ClientFactory: &talosupgrade.LiveClientFactory{
+					APIReader:  mgr.GetAPIReader(),
+					CASecret:   tp.CASecret,
+					KubeConfig: mgr.GetConfig(),
+				},
+			}
+			tp.OnRevokeUpgrade = upgradeReconciler.Cancel
+			tp.OnCancelActiveUpgrade = upgradeReconciler.CancelActiveOnly
+			if err := upgradeReconciler.SetupWithManager(mgr); err != nil {
+				setupLog.Error(err, "register TalosUpgrade controller")
+				os.Exit(1)
+			}
+		}
 	}
 
 	if syncCatalogStatus {

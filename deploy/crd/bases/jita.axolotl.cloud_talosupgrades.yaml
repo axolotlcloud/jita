@@ -1,0 +1,448 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: talosupgrades.jita.axolotl.cloud
+spec:
+  group: jita.axolotl.cloud
+  names:
+    kind: TalosUpgrade
+    listKind: TalosUpgradeList
+    plural: talosupgrades
+    shortNames:
+    - tu
+    singular: talosupgrade
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.operation
+      name: Operation
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.currentNode
+      name: Node
+      type: string
+    - jsonPath: .status.targetVersion
+      name: Target
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          TalosUpgrade requests a bounded Talos OS or Kubernetes upgrade executed by
+          the in-cluster upgrade controller after a jita AccessRequest approval.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              TalosUpgradeSpec defines the requested bounded Talos operation. The entire
+              spec is immutable after creation so an agent cannot alter the requester,
+              operation, target nodes, image, or version after requesting or receiving
+              jita approval.
+            properties:
+              etcdSnapshot:
+                description: |-
+                  EtcdSnapshot requests a single-node etcd snapshot stored exclusively in
+                  the controller's configured snapshot directory. Snapshot bytes are never
+                  returned to the requester because etcd snapshots contain cluster Secrets
+                  including the Talos signing CA.
+                type: object
+              nodes:
+                description: |-
+                  Nodes lists the logical node names (matching keys in the grant's
+                  config.endpoints) to operate on sequentially, one node at a time.
+                  Required for UpgradeOS and Reboot; must contain exactly one node for
+                  EtcdSnapshot; optional for UpgradeK8s.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$
+                  type: string
+                maxItems: 64
+                type: array
+              operation:
+                description: |-
+                  Operation selects the bounded Talos action to run: UpgradeOS,
+                  UpgradeK8s, Reboot, or EtcdSnapshot.
+                enum:
+                - UpgradeOS
+                - UpgradeK8s
+                - Reboot
+                - EtcdSnapshot
+                type: string
+              reboot:
+                description: Reboot configures a rolling node reboot (default or powercycle).
+                properties:
+                  mode:
+                    description: |-
+                      Mode optionally selects "default" or "powercycle". Defaults to "default".
+                      Powercycle requires allowPowercycle: true in the grant config.
+                    enum:
+                    - default
+                    - powercycle
+                    type: string
+                type: object
+              requester:
+                description: |-
+                  Requester is the ServiceAccount creating this TalosUpgrade. Admission
+                  enforces that it matches the calling ServiceAccount, and the Talos
+                  provider requires the authorizing AccessRequest to belong to the same
+                  ServiceAccount.
+                properties:
+                  name:
+                    description: Name is the ServiceAccount's name.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  namespace:
+                    description: Namespace is the ServiceAccount's namespace.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
+              requesterUID:
+                description: |-
+                  RequesterUID is the UID of the creating ServiceAccount. Admission
+                  enforces that it equals request.userInfo.uid at creation so a deleted
+                  and recreated ServiceAccount of the same name cannot hijack this object.
+                maxLength: 64
+                minLength: 1
+                type: string
+              upgradeK8s:
+                description: |-
+                  UpgradeK8s configures a Kubernetes control-plane and kubelet upgrade.
+                  The controller pins official upstream image registries and never accepts
+                  arbitrary container images or machine config patches.
+                properties:
+                  dryRun:
+                    description: |-
+                      DryRun runs the Kubernetes upgrade planner without modifying nodes or
+                      cluster manifests and records the summary in status.message.
+                    type: boolean
+                  toVersion:
+                    description: |-
+                      ToVersion is the target Kubernetes semver (for example "1.34.1" or
+                      "v1.34.1"). Must be a same-minor patch bump or at most +1 minor version.
+                    maxLength: 32
+                    minLength: 1
+                    pattern: ^v?[0-9]+\.[0-9]+\.[0-9]+$
+                    type: string
+                required:
+                - toVersion
+                type: object
+              upgradeOS:
+                description: |-
+                  UpgradeOS configures a rolling Talos OS upgrade. The controller always
+                  enforces preserve=true, stage=false, and force=false.
+                properties:
+                  image:
+                    description: |-
+                      Image is the Talos installer image reference (for example a pinned Image
+                      Factory SecureBoot schematic image with a semver tag).
+                    maxLength: 512
+                    minLength: 1
+                    type: string
+                  rebootMode:
+                    description: |-
+                      RebootMode optionally selects "default" or "powercycle". Defaults to
+                      "default". Powercycle requires allowPowercycle: true in the grant config.
+                    enum:
+                    - default
+                    - powercycle
+                    type: string
+                required:
+                - image
+                type: object
+            required:
+            - operation
+            - requester
+            - requesterUID
+            type: object
+            x-kubernetes-validations:
+            - message: spec is immutable
+              rule: self == oldSelf
+            - message: UpgradeOS requires upgradeOS and at least one node, and forbids
+                other operation blocks
+              rule: self.operation != 'UpgradeOS' || (has(self.upgradeOS) && !has(self.upgradeK8s)
+                && !has(self.reboot) && !has(self.etcdSnapshot) && has(self.nodes)
+                && size(self.nodes) > 0)
+            - message: UpgradeK8s requires upgradeK8s and forbids other operation
+                blocks
+              rule: self.operation != 'UpgradeK8s' || (has(self.upgradeK8s) && !has(self.upgradeOS)
+                && !has(self.reboot) && !has(self.etcdSnapshot))
+            - message: Reboot requires reboot and at least one node, and forbids other
+                operation blocks
+              rule: self.operation != 'Reboot' || (has(self.reboot) && !has(self.upgradeOS)
+                && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && has(self.nodes)
+                && size(self.nodes) > 0)
+            - message: EtcdSnapshot requires etcdSnapshot and exactly one node, and
+                forbids other operation blocks
+              rule: self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) &&
+                !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot)
+                && has(self.nodes) && size(self.nodes) == 1)
+          status:
+            description: |-
+              TalosUpgradeStatus records authorization binding, per-node progress, and
+              final outcome. Only the upgrade controller updates status.
+            properties:
+              accessRequestName:
+                description: |-
+                  AccessRequestName is the name of the single jita AccessRequest in the
+                  same namespace that authorized this upgrade.
+                type: string
+              accessRequestUID:
+                description: AccessRequestUID is the UID of the authorizing AccessRequest.
+                type: string
+              approvedEndpoints:
+                additionalProperties:
+                  type: string
+                description: |-
+                  ApprovedEndpoints pins the logical node -> Talos API endpoint mapping
+                  that was authorized for this upgrade so execution never dispatches to a
+                  remapped endpoint or polls a different node.
+                type: object
+              approvedEtcdEndpoints:
+                description: |-
+                  ApprovedEtcdEndpoints pins the sorted etcd health-check endpoints
+                  authorized for this upgrade.
+                items:
+                  type: string
+                type: array
+              approvedPlanDigest:
+                description: |-
+                  ApprovedPlanDigest is the canonical SHA-256 digest of the resolved
+                  execution plan (object UID, operation spec, resolved node endpoints,
+                  etcd endpoints, and version bounds) pinned when the upgrade was
+                  authorized. Any catalog endpoint remapping or plan drift causes execution
+                  to fail closed and require fresh approval.
+                type: string
+              authorizedAt:
+                description: AuthorizedAt is when the jita approval bound this upgrade.
+                format: date-time
+                type: string
+              completedAt:
+                description: CompletedAt is when execution finished (Succeeded, Failed,
+                  or Cancelled).
+                format: date-time
+                type: string
+              conditions:
+                description: Conditions describe standard status conditions for this
+                  upgrade.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              currentNode:
+                description: |-
+                  CurrentNode is the node currently undergoing pre-flight, upgrade, or
+                  health checks.
+                type: string
+              currentVersion:
+                description: CurrentVersion is the cluster version detected before
+                  execution began.
+                type: string
+              etcdSnapshot:
+                description: |-
+                  EtcdSnapshot records safe metadata (node, size, SHA-256, basename) after
+                  an EtcdSnapshot operation writes to the controller's configured snapshot
+                  directory. Raw snapshot bytes are never stored here.
+                properties:
+                  fileName:
+                    type: string
+                  node:
+                    type: string
+                  sha256:
+                    type: string
+                  sizeBytes:
+                    format: int64
+                    type: integer
+                required:
+                - fileName
+                - node
+                - sha256
+                - sizeBytes
+                type: object
+              expiresAt:
+                description: ExpiresAt is the expiry of the authorizing AccessRequest.
+                format: date-time
+                type: string
+              grant:
+                description: Grant is the AccessCatalog grant name used to authorize
+                  this upgrade.
+                type: string
+              message:
+                description: |-
+                  Message holds a bounded human-readable summary or error message. It never
+                  contains private keys, certificates, kubeconfigs, or machine configs.
+                type: string
+              nodes:
+                description: Nodes tracks sequential one-node-at-a-time operation
+                  progress.
+                items:
+                  description: |-
+                    TalosUpgradeNodeStatus reports the progress of one node during a rolling
+                    upgrade.
+                  properties:
+                    completedAt:
+                      format: date-time
+                      type: string
+                    dispatchedAt:
+                      description: |-
+                        DispatchedAt is persisted immediately before invoking a mutating Talos
+                        RPC (UpgradeOS, UpgradeK8s, Reboot, or EtcdSnapshot) so a controller
+                        restart or failed status write never replays the operation.
+                      format: date-time
+                      type: string
+                    endpoint:
+                      type: string
+                    fromVersion:
+                      type: string
+                    message:
+                      type: string
+                    name:
+                      type: string
+                    nodeIdentity:
+                      description: |-
+                        NodeIdentity records the target node's stable identity (Talos machine
+                        hostname) read at the dispatched endpoint before invoking a Reboot or
+                        UpgradeOS so post-operation polls verify the same node rebooted.
+                      type: string
+                    phase:
+                      description: |-
+                        TalosUpgradeNodePhase tracks the state of a single node within a rolling
+                        TalosUpgrade.
+                      enum:
+                      - Pending
+                      - PreFlight
+                      - Upgrading
+                      - Rebooting
+                      - WaitingForReady
+                      - HealthCheck
+                      - Snapshotting
+                      - Succeeded
+                      - Failed
+                      - Skipped
+                      type: string
+                    preBootID:
+                      description: |-
+                        PreBootID records the node's kernel boot proof (COSI runtime.BootID on
+                        Talos >= 1.14 or SystemStat boot_time on Talos < 1.14) read before
+                        dispatching a Reboot or UpgradeOS so the controller proves the node
+                        actually rebooted before advancing to the next node.
+                      type: string
+                    startedAt:
+                      format: date-time
+                      type: string
+                    toVersion:
+                      type: string
+                  required:
+                  - name
+                  - phase
+                  type: object
+                type: array
+              phase:
+                description: Phase is the overall lifecycle state of this upgrade.
+                enum:
+                - WaitingForApproval
+                - Authorized
+                - Running
+                - Succeeded
+                - Failed
+                - Cancelled
+                type: string
+              startedAt:
+                description: StartedAt is when execution began.
+                format: date-time
+                type: string
+              targetVersion:
+                description: TargetVersion is the validated target version for this
+                  upgrade.
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

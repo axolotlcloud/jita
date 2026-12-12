@@ -1,0 +1,56 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jita-talosupgrade
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - jita.axolotl.cloud
+        apiVersions:
+          - v1alpha1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - talosupgrades
+          - talosupgrades/status
+  variables:
+    - name: isStatus
+      expression: "has(request.subResource) && request.subResource == 'status'"
+    - name: isCreate
+      expression: "request.operation == 'CREATE' && !variables.isStatus"
+    - name: isUpdate
+      expression: "request.operation == 'UPDATE' && !variables.isStatus"
+    - name: controllerUsername
+      expression: "'system:serviceaccount:jita-system:jita-talos-provider'"
+    - name: isController
+      expression: "request.userInfo.username == variables.controllerUsername"
+    - name: requesterUsername
+      expression: >-
+        has(object.spec.requester)
+          ? 'system:serviceaccount:' + object.spec.requester['namespace'] + ':' + object.spec.requester.name
+          : ''
+  validations:
+    - expression: "!variables.isCreate || request.userInfo.username == variables.requesterUsername"
+      message: "spec.requester must match the ServiceAccount creating the TalosUpgrade"
+    - expression: "!variables.isCreate || (has(request.userInfo.uid) && request.userInfo.uid != '' && object.spec.requesterUID == request.userInfo.uid)"
+      message: "spec.requesterUID must match the UID of the ServiceAccount creating the TalosUpgrade"
+    - expression: "!variables.isUpdate || object.spec == oldObject.spec"
+      message: "TalosUpgrade spec is immutable"
+    - expression: "variables.isStatus || variables.isController || !has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0"
+      message: "non-controller callers may not set finalizers on TalosUpgrade"
+    - expression: "variables.isStatus || variables.isController || !has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0"
+      message: "non-controller callers may not set ownerReferences on TalosUpgrade"
+    - expression: "!variables.isStatus || variables.isController"
+      message: "only jita-talos-provider may update TalosUpgrade status"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jita-talosupgrade
+spec:
+  policyName: jita-talosupgrade
+  validationActions:
+    - Deny

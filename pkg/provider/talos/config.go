@@ -4,6 +4,8 @@ package talos
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
@@ -32,46 +37,164 @@ const (
 	RoleOperator     = "os:operator"
 	RoleAdmin        = "os:admin"
 	RoleImpersonator = "os:impersonator"
+
+	// ModeCert issues short-lived os:reader talosconfig credentials (default).
+	ModeCert = "cert"
+	// ModeController authorizes one bounded TalosUpgrade executed in-cluster
+	// without delivering any client certificate to the requester.
+	ModeController = "controller"
+
+	// ControllerGrantRefPrefix prefixes AccessRequest.status.grantRef for
+	// Tier 2 controller-executed TalosUpgrade grants.
+	ControllerGrantRefPrefix = "talosupgrade/"
+
+	// DefaultMaxSnapshotBytes caps streamed etcd snapshots at 2 GiB unless
+	// overridden in grant config (up to MaxAllowedSnapshotBytes).
+	DefaultMaxSnapshotBytes int64 = 2 << 30
+	MaxAllowedSnapshotBytes int64 = 16 << 30
 )
 
 var (
 	validNodeNameRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
 	validContextNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
 	validHostLabelRe   = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+	validUIDRe         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,63}$`)
 )
 
 // GrantConfig is the JSON configuration decoded from CatalogGrant.spec.config
 // for the talos provider.
 type GrantConfig struct {
-	// Roles are the Talos RBAC roles written to the minted certificate's
-	// Subject.Organization. Only os:reader is permitted for requester-held
-	// certificates; os:admin, os:impersonator, os:etcd:backup, and os:operator
-	// are rejected.
-	Roles []string `json:"roles"`
+	// Mode selects "cert" (Tier 1 os:reader talosconfig delivery, the default)
+	// or "controller" (Tier 2 in-cluster execution of one TalosUpgrade object).
+	Mode string `json:"mode,omitempty"`
 
-	// Endpoints maps logical node names (used as AccessRequest.spec.target
-	// when target is Required) to Talos apid addresses (IP, IP:port, hostname,
-	// or hostname:port).
+	// Roles are the Talos RBAC roles written to the minted certificate's
+	// Subject.Organization (mode "cert" only). Only os:reader is permitted for
+	// requester-held certificates; os:admin, os:impersonator, os:etcd:backup,
+	// and os:operator are rejected.
+	Roles []string `json:"roles,omitempty"`
+
+	// Endpoints maps logical node names to Talos apid addresses (IP, IP:port,
+	// hostname, or hostname:port).
 	Endpoints map[string]string `json:"endpoints"`
 
-	// ContextName optionally overrides the talosconfig context name.
-	// Defaults to "jita-<grant>".
+	// EtcdEndpoints optionally maps control-plane / etcd member node names to
+	// Talos apid addresses used strictly with os:reader for etcd quorum health
+	// checks (mode "controller" only). When omitted, Endpoints is used for
+	// etcd checks. Set this explicitly for worker-only or mixed grants so
+	// worker targets are separated from etcd health probes.
+	EtcdEndpoints map[string]string `json:"etcdEndpoints,omitempty"`
+
+	// ContextName optionally overrides the talosconfig context name (mode
+	// "cert" only). Defaults to "jita-<grant>".
 	ContextName string `json:"contextName,omitempty"`
 
-	// ServerCA optionally provides the PEM-encoded CA certificate(s) used by
-	// talosctl to verify apid's server certificate (for example when the
-	// signing CA Secret only contains a dedicated jita client CA without a
-	// ca.crt key).
+	// ServerCA optionally provides the PEM-encoded CA certificate(s) used to
+	// verify apid's server certificate (for example when the signing CA Secret
+	// only contains a dedicated jita client CA without a ca.crt key).
 	ServerCA string `json:"serverCA,omitempty"`
 
+	// Operation selects which TalosUpgrade operation this controller grant
+	// authorizes (mode "controller" only): UpgradeOS, UpgradeK8s, Reboot, or
+	// EtcdSnapshot.
+	Operation v1alpha1.TalosUpgradeOperation `json:"operation,omitempty"`
+
+	// AllowedImagePattern is an anchored regular expression (^...$) matching
+	// permitted Talos installer images (required when operation is UpgradeOS).
+	AllowedImagePattern string `json:"allowedImagePattern,omitempty"`
+
+	// MaxMinorStep bounds the maximum forward minor-version jump for UpgradeOS
+	// and UpgradeK8s. Defaults to 1; allowed values are 0 or 1.
+	MaxMinorStep *int `json:"maxMinorStep,omitempty"`
+
+	// MaxVersion optionally sets an upper semver bound for UpgradeOS or
+	// UpgradeK8s (for example "1.11.99" or "1.34.99").
+	MaxVersion string `json:"maxVersion,omitempty"`
+
+	// AllowPowercycle allows rebootMode/mode "powercycle" for UpgradeOS or
+	// Reboot. Defaults to false.
+	AllowPowercycle bool `json:"allowPowercycle,omitempty"`
+
+	// RequireFullQuorum requires every configured endpoint to be a healthy etcd
+	// member and Ready Kubernetes node before executing an operation. Defaults
+	// to true.
+	RequireFullQuorum *bool `json:"requireFullQuorum,omitempty"`
+
+	// MaxSnapshotBytes optionally overrides the maximum etcd snapshot size in
+	// bytes (operation EtcdSnapshot only). Defaults to 2 GiB, max 16 GiB.
+	MaxSnapshotBytes int64 `json:"maxSnapshotBytes,omitempty"`
+
 	// serverCAPEM holds the parsed, re-encoded CERTIFICATE-only PEM bundle from
-	// ServerCA so raw config bytes are never copied into requester credentials.
-	serverCAPEM []byte
+	// ServerCA so raw config bytes are never copied into credentials or clients.
+	serverCAPEM    []byte
+	allowedImageRe *regexp.Regexp
+	maxSemver      *Semver
+}
+
+// EffectiveMode returns ModeCert when Mode is empty, otherwise Mode.
+func (c GrantConfig) EffectiveMode() string {
+	if c.Mode == "" {
+		return ModeCert
+	}
+	return c.Mode
+}
+
+// ServerCAPEM returns a copy of the sanitized ServerCA PEM bundle, if configured.
+func (c GrantConfig) ServerCAPEM() []byte {
+	return slices.Clone(c.serverCAPEM)
+}
+
+// EffectiveMaxMinorStep returns the configured MaxMinorStep or 1 if unset.
+func (c GrantConfig) EffectiveMaxMinorStep() int {
+	if c.MaxMinorStep == nil {
+		return 1
+	}
+	return *c.MaxMinorStep
+}
+
+// EffectiveMaxVersion returns the parsed MaxVersion ceiling, if configured.
+func (c GrantConfig) EffectiveMaxVersion() *Semver {
+	if c.maxSemver == nil {
+		return nil
+	}
+	v := *c.maxSemver
+	return &v
+}
+
+// EffectiveEtcdEndpoints returns EtcdEndpoints when configured, otherwise
+// Endpoints.
+func (c GrantConfig) EffectiveEtcdEndpoints() map[string]string {
+	if len(c.EtcdEndpoints) > 0 {
+		return c.EtcdEndpoints
+	}
+	return c.Endpoints
+}
+
+// EffectiveRequireFullQuorum reports whether full cluster quorum / readiness is
+// required before executing controller operations (defaults to true).
+func (c GrantConfig) EffectiveRequireFullQuorum() bool {
+	if c.RequireFullQuorum == nil {
+		return true
+	}
+	return *c.RequireFullQuorum
+}
+
+// EffectiveMaxSnapshotBytes returns the configured snapshot cap or the default.
+func (c GrantConfig) EffectiveMaxSnapshotBytes() int64 {
+	if c.MaxSnapshotBytes <= 0 {
+		return DefaultMaxSnapshotBytes
+	}
+	return c.MaxSnapshotBytes
+}
+
+// ParseConfig decodes and validates a CatalogGrant's talos config.
+func ParseConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
+	return parseConfig(grant)
 }
 
 func parseConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
 	if grant.Config == nil || len(bytes.TrimSpace(grant.Config.Raw)) == 0 {
-		return GrantConfig{}, fmt.Errorf("grant %q requires talos config with roles and endpoints", grant.Name)
+		return GrantConfig{}, fmt.Errorf("grant %q requires talos config", grant.Name)
 	}
 	var cfg GrantConfig
 	dec := json.NewDecoder(bytes.NewReader(grant.Config.Raw))
@@ -83,14 +206,8 @@ func parseConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
 		return GrantConfig{}, fmt.Errorf("grant %q has trailing data in talos config", grant.Name)
 	}
 
-	if err := validateRoles(grant.Name, cfg.Roles); err != nil {
-		return GrantConfig{}, err
-	}
 	if err := validateEndpoints(grant.Name, cfg.Endpoints); err != nil {
 		return GrantConfig{}, err
-	}
-	if cfg.ContextName != "" && !validContextNameRe.MatchString(cfg.ContextName) {
-		return GrantConfig{}, fmt.Errorf("grant %q has invalid config.contextName %q", grant.Name, cfg.ContextName)
 	}
 	if cfg.ServerCA != "" {
 		_, sanitized, err := parseAndSanitizeCertBundlePEM([]byte(cfg.ServerCA))
@@ -99,7 +216,446 @@ func parseConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
 		}
 		cfg.serverCAPEM = sanitized
 	}
+
+	switch cfg.EffectiveMode() {
+	case ModeCert:
+		if err := validateCertModeConfig(grant.Name, &cfg); err != nil {
+			return GrantConfig{}, err
+		}
+	case ModeController:
+		if err := validateControllerModeConfig(grant, &cfg); err != nil {
+			return GrantConfig{}, err
+		}
+	default:
+		return GrantConfig{}, fmt.Errorf("grant %q has unsupported config.mode %q (allowed: %s, %s)",
+			grant.Name, cfg.Mode, ModeCert, ModeController)
+	}
 	return cfg, nil
+}
+
+func validateCertModeConfig(grantName string, cfg *GrantConfig) error {
+	if cfg.Operation != "" || cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil ||
+		cfg.MaxVersion != "" || cfg.AllowPowercycle || cfg.RequireFullQuorum != nil ||
+		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 {
+		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes, etcdEndpoints)",
+			grantName, ModeCert)
+	}
+	if err := validateRoles(grantName, cfg.Roles); err != nil {
+		return err
+	}
+	if cfg.ContextName != "" && !validContextNameRe.MatchString(cfg.ContextName) {
+		return fmt.Errorf("grant %q has invalid config.contextName %q", grantName, cfg.ContextName)
+	}
+	return nil
+}
+
+func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig) error {
+	if grant.Target != v1alpha1.TargetRequired {
+		return fmt.Errorf("grant %q in mode %q must set target: Required (target pins \"<name>@<uid>\" of the TalosUpgrade object)",
+			grant.Name, ModeController)
+	}
+	if len(cfg.Roles) > 0 {
+		return fmt.Errorf("grant %q in mode %q forbids config.roles (controller selects least-privilege internal roles)",
+			grant.Name, ModeController)
+	}
+	if cfg.ContextName != "" {
+		return fmt.Errorf("grant %q in mode %q forbids config.contextName", grant.Name, ModeController)
+	}
+	if len(cfg.EtcdEndpoints) > 0 {
+		if err := validateEndpointMap(grant.Name, "config.etcdEndpoints", cfg.EtcdEndpoints); err != nil {
+			return err
+		}
+	}
+
+	switch cfg.Operation {
+	case v1alpha1.TalosOperationUpgradeOS:
+		if cfg.AllowedImagePattern == "" {
+			return fmt.Errorf("grant %q with operation %s requires config.allowedImagePattern", grant.Name, cfg.Operation)
+		}
+		if !strings.HasPrefix(cfg.AllowedImagePattern, "^") || !strings.HasSuffix(cfg.AllowedImagePattern, "$") {
+			return fmt.Errorf("grant %q config.allowedImagePattern must be anchored with ^ and $", grant.Name)
+		}
+		re, err := regexp.Compile(cfg.AllowedImagePattern)
+		if err != nil {
+			return fmt.Errorf("grant %q has invalid config.allowedImagePattern: %w", grant.Name, err)
+		}
+		cfg.allowedImageRe = re
+		if err := validateVersionBounds(grant.Name, cfg); err != nil {
+			return err
+		}
+		if cfg.MaxSnapshotBytes != 0 {
+			return fmt.Errorf("grant %q with operation %s forbids config.maxSnapshotBytes", grant.Name, cfg.Operation)
+		}
+	case v1alpha1.TalosOperationUpgradeK8s:
+		if cfg.AllowedImagePattern != "" {
+			return fmt.Errorf("grant %q with operation %s forbids config.allowedImagePattern (upstream registries are hardcoded)", grant.Name, cfg.Operation)
+		}
+		if cfg.AllowPowercycle {
+			return fmt.Errorf("grant %q with operation %s forbids config.allowPowercycle", grant.Name, cfg.Operation)
+		}
+		if cfg.MaxSnapshotBytes != 0 {
+			return fmt.Errorf("grant %q with operation %s forbids config.maxSnapshotBytes", grant.Name, cfg.Operation)
+		}
+		if err := validateVersionBounds(grant.Name, cfg); err != nil {
+			return err
+		}
+	case v1alpha1.TalosOperationReboot:
+		if cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil || cfg.MaxVersion != "" || cfg.MaxSnapshotBytes != 0 {
+			return fmt.Errorf("grant %q with operation %s forbids upgrade/snapshot config fields", grant.Name, cfg.Operation)
+		}
+	case v1alpha1.TalosOperationEtcdSnapshot:
+		if cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil || cfg.MaxVersion != "" || cfg.AllowPowercycle {
+			return fmt.Errorf("grant %q with operation %s forbids upgrade/reboot config fields", grant.Name, cfg.Operation)
+		}
+		if cfg.MaxSnapshotBytes < 0 || cfg.MaxSnapshotBytes > MaxAllowedSnapshotBytes {
+			return fmt.Errorf("grant %q config.maxSnapshotBytes must be between 1 and %d", grant.Name, MaxAllowedSnapshotBytes)
+		}
+	default:
+		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot}, got %q",
+			grant.Name, ModeController, cfg.Operation)
+	}
+	return nil
+}
+
+func validateVersionBounds(grantName string, cfg *GrantConfig) error {
+	if cfg.MaxMinorStep != nil && (*cfg.MaxMinorStep < 0 || *cfg.MaxMinorStep > 1) {
+		return fmt.Errorf("grant %q config.maxMinorStep must be 0 or 1, got %d", grantName, *cfg.MaxMinorStep)
+	}
+	if cfg.MaxVersion != "" {
+		v, err := ParseSemver(cfg.MaxVersion)
+		if err != nil {
+			return fmt.Errorf("grant %q has invalid config.maxVersion %q: %w", grantName, cfg.MaxVersion, err)
+		}
+		cfg.maxSemver = &v
+	}
+	return nil
+}
+
+// ValidateUpgradeAgainstConfig verifies that tu satisfies the static guardrails
+// of a mode:"controller" grant config (operation match, allowed nodes, no
+// duplicate nodes, installer image regex and semver tag, reboot/powercycle
+// policy, maxVersion ceiling, and configured snapshot storage for EtcdSnapshot).
+func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, etcdSnapshotDir string) error {
+	if tu == nil {
+		return errors.New("TalosUpgrade is nil")
+	}
+	if cfg.EffectiveMode() != ModeController {
+		return fmt.Errorf("grant is not in %q mode", ModeController)
+	}
+	if tu.Spec.Operation != cfg.Operation {
+		return fmt.Errorf("TalosUpgrade operation %q does not match grant operation %q", tu.Spec.Operation, cfg.Operation)
+	}
+
+	seen := make(map[string]struct{}, len(tu.Spec.Nodes))
+	for _, node := range tu.Spec.Nodes {
+		if _, dup := seen[node]; dup {
+			return fmt.Errorf("duplicate node %q in spec.nodes", node)
+		}
+		seen[node] = struct{}{}
+		if _, ok := cfg.Endpoints[node]; !ok {
+			return fmt.Errorf("node %q is not in grant config.endpoints", node)
+		}
+	}
+
+	switch tu.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS:
+		if tu.Spec.UpgradeOS == nil || len(tu.Spec.Nodes) == 0 {
+			return errors.New("UpgradeOS requires spec.upgradeOS and at least one node")
+		}
+		if cfg.allowedImageRe == nil || !cfg.allowedImageRe.MatchString(tu.Spec.UpgradeOS.Image) {
+			return fmt.Errorf("installer image %q does not match grant allowedImagePattern", tu.Spec.UpgradeOS.Image)
+		}
+		ver, err := ExtractImageVersion(tu.Spec.UpgradeOS.Image)
+		if err != nil {
+			return err
+		}
+		if cfg.maxSemver != nil && ver.Compare(*cfg.maxSemver) > 0 {
+			return fmt.Errorf("target Talos version %s exceeds grant maxVersion %s", ver, *cfg.maxSemver)
+		}
+		if tu.Spec.UpgradeOS.RebootMode == v1alpha1.TalosRebootModePowercycle && !cfg.AllowPowercycle {
+			return errors.New("rebootMode powercycle requires allowPowercycle: true in grant config")
+		}
+	case v1alpha1.TalosOperationUpgradeK8s:
+		if tu.Spec.UpgradeK8s == nil {
+			return errors.New("UpgradeK8s requires spec.upgradeK8s")
+		}
+		ver, err := ParseSemver(tu.Spec.UpgradeK8s.ToVersion)
+		if err != nil {
+			return err
+		}
+		if cfg.maxSemver != nil && ver.Compare(*cfg.maxSemver) > 0 {
+			return fmt.Errorf("target Kubernetes version %s exceeds grant maxVersion %s", ver, *cfg.maxSemver)
+		}
+	case v1alpha1.TalosOperationReboot:
+		if tu.Spec.Reboot == nil || len(tu.Spec.Nodes) == 0 {
+			return errors.New("reboot requires spec.reboot and at least one node")
+		}
+		if tu.Spec.Reboot.Mode == v1alpha1.TalosRebootModePowercycle && !cfg.AllowPowercycle {
+			return errors.New("reboot mode powercycle requires allowPowercycle: true in grant config")
+		}
+	case v1alpha1.TalosOperationEtcdSnapshot:
+		if tu.Spec.EtcdSnapshot == nil || len(tu.Spec.Nodes) != 1 {
+			return errors.New("EtcdSnapshot requires spec.etcdSnapshot and exactly one node")
+		}
+		if strings.TrimSpace(etcdSnapshotDir) == "" {
+			return errors.New("EtcdSnapshot is disabled: controller --talos-etcd-snapshot-dir is not configured")
+		}
+	default:
+		return fmt.Errorf("unsupported TalosUpgrade operation %q", tu.Spec.Operation)
+	}
+	return nil
+}
+
+// UpgradePlan captures the exact resolved Talos API endpoints, selected
+// control-plane endpoint (for UpgradeK8s), etcd health endpoints, and
+// canonical SHA-256 plan digest for a TalosUpgrade evaluated against a
+// GrantConfig.
+type UpgradePlan struct {
+	Digest               string
+	Endpoints            map[string]string
+	ControlPlaneNode     string
+	ControlPlaneEndpoint string
+	EtcdEndpoints        []string
+}
+
+// HasDurableSuccess reports whether tu is still non-terminal (Running) but all
+// durable child work for its operation has already been persisted as Succeeded
+// (for example, when the parent terminal status write failed transiently).
+// Finalizing such an upgrade is status-only and must never re-run mutations or
+// misreport the already-completed operation as Cancelled.
+func HasDurableSuccess(tu *v1alpha1.TalosUpgrade) bool {
+	if tu == nil || tu.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+		return false
+	}
+	switch tu.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot:
+		if len(tu.Spec.Nodes) == 0 || len(tu.Status.Nodes) != len(tu.Spec.Nodes) {
+			return false
+		}
+		for i := range tu.Status.Nodes {
+			if tu.Status.Nodes[i].Phase != v1alpha1.TalosNodePhaseSucceeded {
+				return false
+			}
+		}
+		return true
+	case v1alpha1.TalosOperationUpgradeK8s:
+		return len(tu.Status.Nodes) > 0 && tu.Status.Nodes[0].Phase == v1alpha1.TalosNodePhaseSucceeded
+	case v1alpha1.TalosOperationEtcdSnapshot:
+		return len(tu.Status.Nodes) > 0 &&
+			tu.Status.Nodes[0].Phase == v1alpha1.TalosNodePhaseSucceeded &&
+			tu.Status.EtcdSnapshot != nil
+	default:
+		return false
+	}
+}
+
+type canonicalPlanNode struct {
+	Name     string `json:"name"`
+	Endpoint string `json:"endpoint"`
+}
+
+type canonicalUpgradePlan struct {
+	Namespace           string              `json:"namespace"`
+	Name                string              `json:"name"`
+	UID                 string              `json:"uid"`
+	Operation           string              `json:"operation"`
+	Nodes               []canonicalPlanNode `json:"nodes"`
+	ControlPlaneNode    string              `json:"controlPlaneNode,omitempty"`
+	EtcdEndpoints       []string            `json:"etcdEndpoints"`
+	Image               string              `json:"image,omitempty"`
+	KubernetesVersion   string              `json:"kubernetesVersion,omitempty"`
+	RebootMode          string              `json:"rebootMode,omitempty"`
+	DryRun              bool                `json:"dryRun,omitempty"`
+	RequireFullQuorum   bool                `json:"requireFullQuorum"`
+	AllowPowercycle     bool                `json:"allowPowercycle"`
+	AllowedImagePattern string              `json:"allowedImagePattern,omitempty"`
+	MaxMinorStep        *int                `json:"maxMinorStep,omitempty"`
+	MaxVersion          string              `json:"maxVersion,omitempty"`
+	MaxSnapshotBytes    int64               `json:"maxSnapshotBytes,omitempty"`
+}
+
+// ComputeUpgradePlan resolves the exact target and etcd endpoints for tu under
+// cfg and computes a deterministic SHA-256 digest ("sha256:<hex>") used to
+// bind approver confirmation to the exact executed endpoints and parameters.
+func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePlan, error) {
+	if tu == nil {
+		return nil, errors.New("TalosUpgrade is nil")
+	}
+	if tu.UID == "" {
+		return nil, errors.New("TalosUpgrade has empty UID")
+	}
+
+	resolved := make(map[string]string)
+	var nodes []canonicalPlanNode
+	var cpNode string
+
+	if tu.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s {
+		allNames := SortedEndpointNames(cfg.Endpoints)
+		if len(allNames) == 0 {
+			return nil, errors.New("UpgradeK8s requires at least one configured endpoint")
+		}
+		nodes = make([]canonicalPlanNode, 0, len(allNames))
+		for _, n := range allNames {
+			ep := cfg.Endpoints[n]
+			resolved[n] = ep
+			nodes = append(nodes, canonicalPlanNode{Name: n, Endpoint: ep})
+		}
+		if len(tu.Spec.Nodes) > 0 {
+			cpNode = tu.Spec.Nodes[0]
+			if _, ok := cfg.Endpoints[cpNode]; !ok {
+				return nil, fmt.Errorf("node %q is not in grant config.endpoints", cpNode)
+			}
+		} else {
+			cpNode = allNames[0]
+		}
+	} else {
+		nodes = make([]canonicalPlanNode, 0, len(tu.Spec.Nodes))
+		for _, n := range tu.Spec.Nodes {
+			ep, ok := cfg.Endpoints[n]
+			if !ok {
+				return nil, fmt.Errorf("node %q is not in grant config.endpoints", n)
+			}
+			resolved[n] = ep
+			nodes = append(nodes, canonicalPlanNode{Name: n, Endpoint: ep})
+		}
+	}
+
+	etcdMap := cfg.EffectiveEtcdEndpoints()
+	etcdEps := make([]string, 0, len(etcdMap))
+	for _, n := range SortedEndpointNames(etcdMap) {
+		etcdEps = append(etcdEps, etcdMap[n])
+	}
+	slices.Sort(etcdEps)
+
+	canon := canonicalUpgradePlan{
+		Namespace:         tu.Namespace,
+		Name:              tu.Name,
+		UID:               string(tu.UID),
+		Operation:         string(tu.Spec.Operation),
+		Nodes:             nodes,
+		ControlPlaneNode:  cpNode,
+		EtcdEndpoints:     etcdEps,
+		RequireFullQuorum: cfg.EffectiveRequireFullQuorum(),
+		AllowPowercycle:   cfg.AllowPowercycle,
+	}
+	switch tu.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS:
+		canon.AllowedImagePattern = cfg.AllowedImagePattern
+		step := cfg.EffectiveMaxMinorStep()
+		canon.MaxMinorStep = &step
+		if mv := cfg.EffectiveMaxVersion(); mv != nil {
+			canon.MaxVersion = mv.String()
+		}
+		if tu.Spec.UpgradeOS != nil {
+			canon.Image = tu.Spec.UpgradeOS.Image
+			mode := tu.Spec.UpgradeOS.RebootMode
+			if mode == "" {
+				mode = v1alpha1.TalosRebootModeDefault
+			}
+			canon.RebootMode = string(mode)
+		}
+	case v1alpha1.TalosOperationUpgradeK8s:
+		step := cfg.EffectiveMaxMinorStep()
+		canon.MaxMinorStep = &step
+		if mv := cfg.EffectiveMaxVersion(); mv != nil {
+			canon.MaxVersion = mv.String()
+		}
+		if tu.Spec.UpgradeK8s != nil {
+			if ver, err := ParseSemver(tu.Spec.UpgradeK8s.ToVersion); err == nil {
+				canon.KubernetesVersion = ver.String()
+			} else {
+				canon.KubernetesVersion = tu.Spec.UpgradeK8s.ToVersion
+			}
+			canon.DryRun = tu.Spec.UpgradeK8s.DryRun
+		}
+	case v1alpha1.TalosOperationReboot:
+		if tu.Spec.Reboot != nil {
+			mode := tu.Spec.Reboot.Mode
+			if mode == "" {
+				mode = v1alpha1.TalosRebootModeDefault
+			}
+			canon.RebootMode = string(mode)
+		}
+	case v1alpha1.TalosOperationEtcdSnapshot:
+		canon.MaxSnapshotBytes = cfg.EffectiveMaxSnapshotBytes()
+	}
+
+	raw, err := json.Marshal(canon)
+	if err != nil {
+		return nil, fmt.Errorf("marshal canonical TalosUpgrade plan: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return &UpgradePlan{
+		Digest:               "sha256:" + hex.EncodeToString(sum[:]),
+		Endpoints:            resolved,
+		ControlPlaneNode:     cpNode,
+		ControlPlaneEndpoint: resolved[cpNode],
+		EtcdEndpoints:        etcdEps,
+	}, nil
+}
+
+// FormatControllerTarget formats the immutable "<name>@<uid>" target string
+// required by Tier 2 controller-mode AccessRequests.
+func FormatControllerTarget(name string, uid types.UID) string {
+	return name + "@" + string(uid)
+}
+
+// ParseControllerTarget parses and validates a Tier 2 "<name>@<uid>" target.
+func ParseControllerTarget(target string) (string, types.UID, error) {
+	name, uidStr, ok := strings.Cut(target, "@")
+	if !ok || name == "" || uidStr == "" || strings.Contains(uidStr, "@") {
+		return "", "", fmt.Errorf("target %q must have format \"<talosupgrade-name>@<uid>\"", target)
+	}
+	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+		return "", "", fmt.Errorf("target %q has invalid TalosUpgrade name %q: %s", target, name, strings.Join(errs, "; "))
+	}
+	if !validUIDRe.MatchString(uidStr) {
+		return "", "", fmt.Errorf("target %q has invalid TalosUpgrade UID %q", target, uidStr)
+	}
+	return name, types.UID(uidStr), nil
+}
+
+// ControllerGrantRef returns the AccessRequest.status.grantRef value binding
+// a Tier 2 AccessRequest to a specific TalosUpgrade object and UID.
+func ControllerGrantRef(namespace, name string, uid types.UID) string {
+	return ControllerGrantRefPrefix + namespace + "/" + FormatControllerTarget(name, uid)
+}
+
+// ParseControllerGrantRef parses a Tier 2 grantRef ("talosupgrade/<ns>/<name>@<uid>")
+// into the TalosUpgrade's namespace, name, and UID.
+func ParseControllerGrantRef(grantRef string) (namespace, name string, uid types.UID, ok bool) {
+	rest, found := strings.CutPrefix(grantRef, ControllerGrantRefPrefix)
+	if !found {
+		return "", "", "", false
+	}
+	ns, target, found := strings.Cut(rest, "/")
+	if !found || ns == "" || target == "" || strings.Contains(target, "/") {
+		return "", "", "", false
+	}
+	n, u, err := ParseControllerTarget(target)
+	if err != nil {
+		return "", "", "", false
+	}
+	return ns, n, u, true
+}
+
+// EndpointHost strips any optional :port suffix (and IPv6 brackets) from a
+// Talos apid endpoint string.
+func EndpointHost(ep string) string {
+	if h, _, err := net.SplitHostPort(ep); err == nil {
+		return h
+	}
+	return strings.Trim(ep, "[]")
+}
+
+// SortedEndpointNames returns the sorted logical node names from endpoints.
+func SortedEndpointNames(endpoints map[string]string) []string {
+	names := make([]string, 0, len(endpoints))
+	for name := range endpoints {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 func validateRoles(grantName string, roles []string) error {
@@ -130,15 +686,19 @@ func validateRoles(grantName string, roles []string) error {
 }
 
 func validateEndpoints(grantName string, endpoints map[string]string) error {
+	return validateEndpointMap(grantName, "config.endpoints", endpoints)
+}
+
+func validateEndpointMap(grantName, field string, endpoints map[string]string) error {
 	if len(endpoints) == 0 {
-		return fmt.Errorf("grant %q requires at least one entry in config.endpoints", grantName)
+		return fmt.Errorf("grant %q requires at least one entry in %s", grantName, field)
 	}
 	for node, addr := range endpoints {
 		if !validNodeNameRe.MatchString(node) {
-			return fmt.Errorf("grant %q has invalid node name %q in config.endpoints", grantName, node)
+			return fmt.Errorf("grant %q has invalid node name %q in %s", grantName, node, field)
 		}
 		if err := validateEndpointAddress(addr); err != nil {
-			return fmt.Errorf("grant %q has invalid endpoint %q for node %q: %w", grantName, addr, node, err)
+			return fmt.Errorf("grant %q has invalid endpoint %q for node %q in %s: %w", grantName, addr, node, field, err)
 		}
 	}
 	return nil

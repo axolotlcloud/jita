@@ -182,10 +182,10 @@ spec:
                 type: object
               target:
                 description: |-
-                  Target scopes the grant (for example, a Kubernetes namespace or
-                  repository). It may only contain printable ASCII characters other than
-                  space.
-                maxLength: 63
+                  Target scopes the grant (for example, a Kubernetes namespace, repository,
+                  or a bound "<name>@<uid>" object reference). It may only contain
+                  printable ASCII characters other than space.
+                maxLength: 128
                 pattern: ^[!-~]+$
                 type: string
             required:
@@ -287,6 +287,16 @@ spec:
                       maxLength: 40
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    planDigest:
+                      description: |-
+                        PlanDigest is an optional SHA-256 digest of the resolved execution plan
+                        (such as a TalosUpgrade's resolved node endpoints, etcd endpoints, and
+                        operation parameters) shown to the approver at confirmation time. When
+                        set, providers and controllers reject execution if the resolved plan
+                        drifts from what was approved.
+                      maxLength: 128
+                      pattern: ^sha256:[0-9a-f]{64}$
                       type: string
                     recordedBy:
                       description: |-

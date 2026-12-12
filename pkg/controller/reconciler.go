@@ -1016,6 +1016,101 @@ func (c liveGrantCheck) ok() bool {
 	return !c.deleted && !c.phaseChanged && !c.awaitingValidation && c.transientErr == nil && c.revokePhase == "" && c.live != nil && c.ac != nil && c.validated != nil
 }
 
+// LiveGrantVerification is the outcome of a fresh uncached live authorization
+// check for an active Granted AccessRequest. Secondary controllers (such as
+// controller-mode providers) call VerifyLiveGrant so they enforce the exact
+// same live requester UID, subject, approver, IdentitySource, AccessProvider
+// acceptance, catalog, provider validation, and expiry checks as
+// AccessRequestReconciler before dispatching privileged operations.
+type LiveGrantVerification struct {
+	Request            *v1alpha1.AccessRequest
+	Catalog            *v1alpha1.AccessCatalog
+	Grant              v1alpha1.CatalogGrant
+	AwaitingValidation bool
+	Revoked            bool
+	RevokeReason       string
+	RevokeMessage      string
+}
+
+// VerifyLiveGrant runs a fresh uncached live authorization check for the
+// AccessRequest identified by key and uid against p. It returns a non-nil
+// error only for transient API failures. Callers must not dispatch privileged
+// operations unless error == nil && !Revoked && !AwaitingValidation.
+func (r *AccessRequestReconciler) VerifyLiveGrant(
+	ctx context.Context,
+	key client.ObjectKey,
+	uid types.UID,
+	p provider.Provider,
+) (LiveGrantVerification, error) {
+	if uid == "" {
+		return LiveGrantVerification{
+			Revoked:       true,
+			RevokeReason:  "AccessRequestUIDMissing",
+			RevokeMessage: "authorizing AccessRequest UID is empty",
+		}, nil
+	}
+	stub := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: key.Namespace,
+			Name:      key.Name,
+			UID:       uid,
+		},
+	}
+	check := r.evaluateLiveGrant(ctx, stub, p)
+	if check.transientErr != nil {
+		return LiveGrantVerification{}, check.transientErr
+	}
+	if check.deleted {
+		return LiveGrantVerification{
+			Revoked:       true,
+			RevokeReason:  "AccessRequestDeleted",
+			RevokeMessage: "authorizing AccessRequest no longer exists or was replaced",
+		}, nil
+	}
+	if check.phaseChanged {
+		phase := ""
+		if check.live != nil {
+			phase = string(check.live.Status.Phase)
+		}
+		return LiveGrantVerification{
+			Request:       check.live,
+			Revoked:       true,
+			RevokeReason:  "NotGranted",
+			RevokeMessage: fmt.Sprintf("authorizing AccessRequest is in phase %q", phase),
+		}, nil
+	}
+	if check.revokePhase != "" {
+		return LiveGrantVerification{
+			Request:       check.live,
+			Catalog:       check.ac,
+			Revoked:       true,
+			RevokeReason:  check.revokeReason,
+			RevokeMessage: check.revokeMsg,
+		}, nil
+	}
+	if check.awaitingValidation {
+		return LiveGrantVerification{
+			Request:            check.live,
+			Catalog:            check.ac,
+			AwaitingValidation: true,
+			RevokeReason:       ReasonGrantNotAccepted,
+			RevokeMessage:      "AccessProvider has not yet validated the current AccessCatalog generation",
+		}, nil
+	}
+	if !check.ok() {
+		return LiveGrantVerification{
+			Revoked:       true,
+			RevokeReason:  "NotAuthorized",
+			RevokeMessage: "live grant verification did not succeed",
+		}, nil
+	}
+	return LiveGrantVerification{
+		Request: check.live,
+		Catalog: check.ac,
+		Grant:   check.validated.Grant,
+	}, nil
+}
+
 // evaluateLiveGrant rereads both the AccessRequest and AccessCatalog uncached
 // and runs the full live authorization check against requester ServiceAccount
 // UID, subjects, approvals/IdentitySources, AccessProvider acceptance, provider

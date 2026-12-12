@@ -8,6 +8,7 @@ rules:
       - jita.axolotl.cloud
     resources:
       - accessrequests
+      - talosupgrades
     verbs:
       - get
       - list
@@ -16,8 +17,10 @@ rules:
       - jita.axolotl.cloud
     resources:
       - accessrequests/status
+      - talosupgrades/status
     verbs:
       - update
+      - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -149,6 +152,30 @@ rules:
       - get
       - list
       - watch
+  # Read-only Kubernetes Node status for pre-flight and inter-node Ready gates.
+  - apiGroups:
+      - ""
+    resources:
+      - nodes
+    verbs:
+      - get
+      - list
+  # Read-only kube-system Namespace check required by Talos SSA manifest sync.
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    resourceNames:
+      - kube-system
+    verbs:
+      - get
+  # Preflight RBAC checks before starting live UpgradeK8s mutations.
+  - apiGroups:
+      - authorization.k8s.io
+    resources:
+      - selfsubjectaccessreviews
+    verbs:
+      - create
   - apiGroups:
       - jita.axolotl.cloud
     resources:
@@ -178,3 +205,78 @@ subjects:
   - kind: ServiceAccount
     name: jita-talos-provider
     namespace: jita-system
+---
+# Read-only Pod access in kube-system for UpgradeK8s control-plane version
+# detection using the controller's own bound projected ServiceAccount token
+# (never a Talos-minted system:masters kubeconfig). Operators who enable live
+# UpgradeK8s manifest sync grant only the specific manifest verbs required for
+# their cluster rather than cluster-admin.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-provider-k8s-inspect
+  namespace: kube-system
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - apps
+    resources:
+      - daemonsets
+    resourceNames:
+      - kube-proxy
+    verbs:
+      - get
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - coredns
+    verbs:
+      - get
+  - apiGroups:
+      - apps
+    resources:
+      - replicasets
+    verbs:
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-talos-provider-k8s-inspect
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-talos-provider-k8s-inspect
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system
+---
+# Optional Role for requesters allowed to create and watch TalosUpgrade
+# requests in the jita namespace. Bind this Role to each authorized requester
+# ServiceAccount alongside jita-requester.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-upgrade-requester
+  namespace: jita
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - talosupgrades
+    verbs:
+      - create
+      - get
+      - list
+      - watch

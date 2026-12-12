@@ -251,6 +251,121 @@ kubectl apply -k deploy/providers/talos
 
 **Revocation and session lifetime:** Releasing or revoking a grant deletes the Kubernetes `Secret`, `Role`, and `RoleBinding`, which stops future credential retrieval only. Talos `apid` checks certificate `NotAfter` during TLS handshakes, not per-RPC on already-established gRPC connections or streams. For emergency revocation, remove the compromised CA from `machine.acceptedCAs` on every node and terminate existing `apid` sessions — rotating or deleting the Kubernetes CA `Secret` alone does not revoke already-issued certificates.
 
+### Tier 2: in-cluster `TalosUpgrade` operations (`mode: "controller"`)
+
+Privileged Talos maintenance — OS upgrades (`UpgradeOS`), Kubernetes upgrades (`UpgradeK8s`), node reboots including powercycle (`Reboot`), and etcd snapshots (`EtcdSnapshot`) — is never delegated to requesters as client certificates. Instead, an agent creates a `TalosUpgrade` object (`jita.axolotl.cloud/v1alpha1`) in the `jita` namespace, requests a `mode: "controller"` `talos` grant whose `spec.target` pins that exact object by `<name>@<uid>`, and waits for human approval. `jita-web` resolves the bound `TalosUpgrade` by UID, computes a SHA-256 `planDigest` over the exact operation, target nodes, resolved `apid`, `etcdEndpoints`, and `UpgradeK8s` control-plane endpoint addresses, image/version, reboot/dry-run mode, policy bounds (`allowedImagePattern`, `maxMinorStep`, `maxVersion`, `maxSnapshotBytes`), and UID, displays the complete resolved plan and `planDigest` visibly before confirmation, and records `planDigest` on the `AccessRequest` approval entry (`status.approvals[].planDigest`); missing or UID-mismatched objects block approval, and any post-confirmation endpoint or policy drift fails closed (returning HTTP 409 on confirmation drift and aborting before any RPC dispatch).
+
+When the `AccessRequest` becomes `Granted`, the `talos` provider's in-cluster `TalosUpgrade` controller executes the approved operation itself using ephemeral, per-call client certificates minted from `jita-system/jita-talos-ca` (capped at 5 minutes or the remaining grant lifetime, with least-privilege roles: `os:admin` for live `UpgradeOS`/`UpgradeK8s`, `os:operator` for `Reboot`, `os:etcd:backup` for `EtcdSnapshot`, `os:reader` for health checks and `UpgradeK8s` dry-run). Every RPC context is bounded by the grant's `expiresAt` deadline. Certificate private keys live only in controller memory, are never written to a `Secret` or exposed to any requester, and are explicitly zeroed (both PEM buffers and the controller-owned `ed25519.PrivateKey` slice) when the client closes.
+
+#### Controller-mode grant configuration
+
+Controller-mode grants must use `target: Required` (pinning `<talosupgrade-name>@<uid>`) and omit `roles`:
+
+```yaml
+- name: talos-upgrade-os
+  provider: talos
+  defaultDuration: 30m
+  maxDuration: 2h
+  target: Required
+  config:
+    mode: controller
+    operation: UpgradeOS
+    endpoints:
+      cp-1: 10.0.0.11:50000
+      cp-2: 10.0.0.12:50000
+      cp-3: 10.0.0.13:50000
+      worker-1: 10.0.0.21:50000
+    etcdEndpoints:
+      cp-1: 10.0.0.11:50000
+      cp-2: 10.0.0.12:50000
+      cp-3: 10.0.0.13:50000
+    allowedImagePattern: '^factory\.talos\.dev/installer/[0-9a-f]{64}:v1\.[0-9]+\.[0-9]+$'
+    maxMinorStep: 1
+    maxVersion: v1.12.9
+
+- name: talos-upgrade-k8s
+  provider: talos
+  defaultDuration: 30m
+  maxDuration: 2h
+  target: Required
+  config:
+    mode: controller
+    operation: UpgradeK8s
+    endpoints:
+      cp-1: 10.0.0.11:50000
+      cp-2: 10.0.0.12:50000
+      cp-3: 10.0.0.13:50000
+      worker-1: 10.0.0.21:50000
+    etcdEndpoints:
+      cp-1: 10.0.0.11:50000
+      cp-2: 10.0.0.12:50000
+      cp-3: 10.0.0.13:50000
+    maxMinorStep: 1
+    maxVersion: v1.33.9
+
+- name: talos-reboot
+  provider: talos
+  defaultDuration: 15m
+  maxDuration: 1h
+  target: Required
+  config:
+    mode: controller
+    operation: Reboot
+    endpoints:
+      worker-1: 10.0.0.21:50000
+    etcdEndpoints:
+      cp-1: 10.0.0.11:50000
+      cp-2: 10.0.0.12:50000
+      cp-3: 10.0.0.13:50000
+    allowPowercycle: true
+
+- name: talos-etcd-snapshot
+  provider: talos
+  defaultDuration: 15m
+  maxDuration: 30m
+  target: Required
+  config:
+    mode: controller
+    operation: EtcdSnapshot
+    endpoints:
+      cp-1: 10.0.0.11:50000
+    maxSnapshotBytes: 2147483648
+```
+
+| Config field (`mode: controller`) | Required | Description |
+| --- | --- | --- |
+| `mode` | Yes | Must be `"controller"` (default `"cert"` issues Tier 1 `os:reader` `talosconfig` Secrets). |
+| `operation` | Yes | One of `UpgradeOS`, `UpgradeK8s`, `Reboot`, `EtcdSnapshot`. Must match `TalosUpgrade.spec.operation`. |
+| `endpoints` | Yes | Map of allowed node names to Talos `apid` addresses. Every node in `TalosUpgrade.spec.nodes` must exist in `endpoints`. For `UpgradeK8s` (which is cluster-wide), `endpoints` must cover every Kubernetes node in the cluster. |
+| `etcdEndpoints` | No | Optional map of control-plane etcd endpoints used for quorum health probes (defaults to `endpoints`). Set this when targeting worker nodes or when `endpoints` contains non-etcd nodes. |
+| `allowedImagePattern` | `UpgradeOS` | Anchored (`^...$`) RE2 regex every `UpgradeOS` installer image must match (required for `UpgradeOS`). |
+| `maxMinorStep` | No | Maximum allowed minor version jump (`0` or `1`; `1` by default; `UpgradeOS` and `UpgradeK8s` only). Downgrades and major jumps are always rejected. |
+| `maxVersion` | No | Optional upper semver bound (`vX.Y.Z` or `X.Y.Z`) for `UpgradeOS` and `UpgradeK8s`. |
+| `allowPowercycle` | No | Required (`true`) before `UpgradeOS` or `Reboot` accepts `powercycle` reboot mode (default `false`). |
+| `requireFullQuorum` | No | Require every distinct voting etcd member across `etcdEndpoints` (or `endpoints`) to be healthy with an agreed leader and membership, and every target Kubernetes node to be `Ready` (default `true`). |
+| `maxSnapshotBytes` | No | Maximum streamed etcd snapshot size in bytes for `EtcdSnapshot` (default 2 GiB, maximum 16 GiB). |
+| `serverCA` | No | PEM-encoded `CERTIFICATE`-only CA bundle used by the controller to verify `apid`'s server certificate (overrides `ca.crt` in `jita-system/jita-talos-ca`). |
+
+Controller flags for Tier 2:
+
+- `--talos-etcd-snapshot-dir`: controller-local absolute directory (for example a mounted backup PVC) where `EtcdSnapshot` atomically writes `0600` snapshot files. Requesters cannot choose paths or read snapshot bytes back; if empty, `EtcdSnapshot` fails closed.
+
+#### `TalosUpgrade` lifecycle and hardcoded guardrails
+
+1. An agent creates a `TalosUpgrade` in `jita` specifying `operation`, `nodes` (unique logical names), and the matching spec block (`upgradeOS`, `upgradeK8s`, `reboot`, or `etcdSnapshot`). The `jita-talosupgrade` `ValidatingAdmissionPolicy` (`deploy/providers/talos/validatingadmissionpolicy.yaml`) requires `spec.requester` and `spec.requesterUID` to match the creating `ServiceAccount`, forbids `metadata.ownerReferences` on create (preventing indirect garbage-collection deletion), makes `spec` immutable after creation, and restricts `status` and `finalizers` updates strictly to `jita-talos-provider`.
+2. The agent requests the corresponding `mode: controller` grant via `jita request` with `--target <talosupgrade-name>@<uid>`. Both `jita-web` and the controller reject bare names, missing objects, or UID mismatches.
+3. Before every cluster check, right at the RPC dispatch boundary for `UpgradeOS`, `Reboot`, and `EtcdSnapshot`, and at every mutating Talos RPC and Kubernetes API write boundary in live `UpgradeK8s`, the `TalosUpgrade` controller reuses core `AccessRequestReconciler.VerifyLiveGrant` to perform a full uncached live authorization check verifying:
+   - the `AccessRequest` is `PhaseGranted`, unreleased, unexpired, and owned by `talos`;
+   - `spec.requester` and `spec.requesterUID` match the `TalosUpgrade`'s `spec.requester`, `spec.requesterUID`, and the live non-terminating `ServiceAccount` UID;
+   - `spec.target` (`<name>@<uid>`) and `status.grantRef` (`talosupgrade/<ns>/<name>@<uid>`) match the exact `TalosUpgrade` UID;
+   - the `AccessCatalog` grant still exists, matches `spec.operation`, produces the exact `planDigest` recorded at approval (`status.approvals[].planDigest` and `TalosUpgrade.status.approvedPlanDigest` / `approvedEndpoints` / `approvedEtcdEndpoints` — failing closed on any endpoint remapping), and its `AccessProvider` acceptance matches the live catalog UID and generation;
+   - the live subject entry, every recorded approval, and every live `IdentitySource` still satisfy the catalog.
+4. Execution enforces hardcoded guardrails that cannot be overridden by catalog or request fields:
+   - **gRPC and Kubernetes transport guardrails:** the Talos gRPC interceptor blocks `Reset`, `Kubeconfig`, `Read`, `Copy`, `GenerateClientConfiguration`, `EtcdRemoveMemberByID`, `EtcdLeaveCluster`, `EtcdForfeitLeadership`, `Bootstrap`, `Shutdown`, `WipeDisk`, `MetaWrite`, `MetaDelete`, `BlockDeviceWipe`, unapproved node targets, and `ApplyConfiguration` outside live `UpgradeK8s`. For `UpgradeK8s`, the controller dials only the pinned control-plane Talos endpoint (routing worker nodes via `apid` metadata guarded by the approved endpoint set), and a Kubernetes `http.RoundTripper` guard supporting both stock `client-go` protobuf and JSON enforces read-only mode in dry-run, restricts live Kubernetes writes to preflight-verified Talos bootstrap manifests (blocking `jita.axolotl.cloud`, `admissionregistration.k8s.io`, `authentication.k8s.io`, `secrets`, and `*/token`), re-checks live authorization and health before every Kubernetes write, and verifies `GET /api/v1/nodes` responses (including unfiltered node lists) against the exact pinned cluster node set, roles, first control-plane ordering, and `Ready` status to prevent TOCTOU node drift.
+   - **One node at a time (`UpgradeOS` and `Reboot`) with compatible same-scheme boot proof, node identity binding, and monotonic dispatch fencing:** captures the target node's pre-operation boot proof (`NodeBootProof` — COSI `runtime.BootID` plus `MachineService.SystemStat` `BootTime` when available, with explicit Talos 1.10–1.13 fallback when COSI returns `NotFound`, `Unimplemented`, or `PermissionDenied` for an unregistered `BootID` resource type) and node hostname identity (`preIdentity`), persists a dispatch fence (`dispatchedAt` + `preBootID` + `preIdentity`) in `TalosUpgrade.status` before sending any mutating RPC, finalizes durable child `Succeeded` status as `Succeeded` without re-authorizing or replaying on restart/expiry, waits for a comparable same-scheme boot proof change on the exact same node identity (never treating a missing COSI resource as a reboot, plus Talos version convergence for `UpgradeOS`, distinct-voter etcd quorum, Talos services, and IP-matched Kubernetes node `Ready` status), and re-verifies live authorization before advancing to the next node. Status writes use optimistic concurrency and strictly monotonic terminal/fence protection (requeuing on conflicting progress instead of rebasing stale status), and cancellation is keyed by `(talosUpgradeUID, accessRequestUID)` and cleaned up on terminal reconciliation. Any failure, revocation, release, or expiry halts remaining nodes immediately without rolling back completed nodes.
+   - **Cluster-wide `UpgradeK8s` scope, RBAC preflight, convergence verification, and read-only dry-run:** `UpgradeK8s` discovers and pins every Kubernetes node (matched strictly by `InternalIP`/`ExternalIP`, mirroring the Talos SDK's `NodeIPs`) and every control-plane node's `Running` + `Ready` component static pods plus authoritative `kube-proxy` `DaemonSet` and `coredns` `Deployment` workloads using the controller's own bound `ServiceAccount` credentials (never calling Talos's `Kubeconfig` RPC), verifies every cluster node is covered by `config.endpoints` and `Ready`, validates every control-plane component and every node's kubelet version against downgrades, major bumps, `maxMinorStep`, and `maxVersion`, runs `dryRun: true` strictly read-only with `os:reader` and `PrePullImages: false`, reads bootstrap manifests from the SDK's first discovered control-plane node (`cpIPs[0]`), prefights live Kubernetes RBAC (`nodes`, `namespaces/kube-system`, `kube-system` `pods` `get`/`list`/`watch`, `apps` `daemonsets/kube-proxy`, `deployments/coredns`, `replicasets` `list`, and every Talos bootstrap manifest object with empty-name collection `create` checks) via `SelfSubjectAccessReview` before the first Talos mutation, runs SSA with `NoPrune: true` (never pruning resources outside the allowlist), and polls post-rollout convergence under the grant deadline against the pinned node set across all kubelets, control-plane static pods, and pinned `kube-proxy`/`coredns` workloads (verifying controller owner-reference UID chains `Pod -> DaemonSet` and `Pod -> ReplicaSet -> Deployment` and image convergence, including on the `allAtTarget` fast path) before reporting `Succeeded`.
+   - **`EtcdSnapshot` isolation:** streams the etcd snapshot straight from a single control-plane node into the controller's `--talos-etcd-snapshot-dir` using an atomic temp-file + `fsync` + `0600` rename capped at `maxSnapshotBytes`, verifies non-empty content and computes SHA-256 while streaming, redacts controller filesystem/OS errors before writing `status.message`, and writes only safe metadata (`node`, `sizeBytes`, `sha256`, `fileName`) to `TalosUpgrade.status.etcdSnapshot` — never exposing raw snapshot bytes or full filesystem paths to the requester.
+
 ## Writing an out-of-tree provider
 
 External providers run as separate `Deployment` objects in `jita-system` alongside `jita-controller` and reuse `pkg/provider` and `pkg/controller`.
