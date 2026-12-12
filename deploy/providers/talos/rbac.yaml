@@ -1,0 +1,180 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-provider
+  namespace: jita
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessrequests
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessrequests/status
+    verbs:
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-talos-provider
+  namespace: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-talos-provider
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system
+---
+# Credential delivery RBAC in the requester namespace. Duplicate this Role and
+# RoleBinding into each requester namespace listed in
+# --talos-credential-namespaces (for example devbox).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-provider-credentials
+  namespace: jita
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - roles
+      - rolebindings
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-talos-provider-credentials
+  namespace: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-talos-provider-credentials
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-provider
+  namespace: jita-system
+rules:
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - create
+      - patch
+  # Read only the configured Talos signing CA Secret.
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      - jita-talos-ca
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-talos-provider
+  namespace: jita-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-talos-provider
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-talos-provider
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accesscatalogs
+      - accessproviders
+      - identitysources
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessproviders/status
+    resourceNames:
+      - talos
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - events.k8s.io
+    resources:
+      - events
+    verbs:
+      - create
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jita-talos-provider
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jita-talos-provider
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system

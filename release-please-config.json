@@ -22,6 +22,7 @@
       "extra-files": [
         { "type": "generic", "path": "flake.nix" },
         { "type": "generic", "path": "deploy/controller/kustomization.yaml" },
+        { "type": "generic", "path": "deploy/providers/talos/kustomization.yaml" },
         { "type": "generic", "path": "deploy/web/kustomization.yaml" },
         { "type": "generic", "path": "README.md" }
       ]
