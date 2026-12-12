@@ -42,16 +42,16 @@ func startPolicyEnv(t *testing.T, pendingTimeout time.Duration, extraGrants ...v
 	ctx := context.Background()
 
 	var ac v1alpha1.AccessCatalog
-	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &ac)
+	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "examples", "accesscatalog.yaml"), &ac)
 	ac.Spec.Grants = append(ac.Spec.Grants, extraGrants...)
 	ac.Spec.Approvers = append(ac.Spec.Approvers, testApprovers()...)
 	if err := admin.Update(ctx, &ac); err != nil {
 		t.Fatalf("add grants and approvers to the AccessCatalog: %v", err)
 	}
 	var k8sAP v1alpha1.AccessProvider
-	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
+	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "deploy", "controller", "accessprovider.yaml"), &k8sAP)
 	var ssoSrc v1alpha1.IdentitySource
-	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "config", "web", "identitysource.yaml"), &ssoSrc)
+	applyManifestYAML(t, ctx, admin, filepath.Join("..", "..", "examples", "identitysource.yaml"), &ssoSrc)
 
 	applyPolicies(t, ctx, admin)
 	waitForVAPActive(t, ctx, admin)

@@ -46,11 +46,19 @@ Install the base manifests from a release tag:
 
 <!-- x-release-please-start-version -->
 ```sh
-kubectl apply -k "github.com/axolotlcloud/jita/config?ref=v0.2.0"
+kubectl apply -k "github.com/axolotlcloud/jita/deploy?ref=v0.2.0"
 ```
 <!-- x-release-please-end -->
 
-This creates the CRDs, the admission policies, jita-controller, a sample catalog, and a sample requester, `jita/jita-requester`. Replace the sample catalog with your own, such as this one with one subject, one approver, and two grants, using `kubectl apply -f catalog.yaml`:
+This installs jita itself: the CRDs, the admission policies, jita-controller, and the requester and approver roles. `examples/` has a sample catalog and a sample requester, `jita/jita-requester`, to try it with:
+
+<!-- x-release-please-start-version -->
+```sh
+kubectl apply -k "github.com/axolotlcloud/jita/examples?ref=v0.2.0"
+```
+<!-- x-release-please-end -->
+
+For real use, write your own catalog instead, such as this one with one subject, one approver, and two grants, and apply it with `kubectl apply -f catalog.yaml`:
 
 ```yaml
 apiVersion: jita.axolotl.cloud/v1alpha1
@@ -200,7 +208,7 @@ An `AccessRequest` asks for one grant for one requester, with immutable `spec` f
 
 ## Web interface
 
-`jita-web` (`config/web/`) lets approvers sign in via OIDC and manage requests across Pending, Active, History, and Request pages. Pages update live over server-sent events, filter to covered grants and subjects, and offer step-up sign-in when `maxAge` or MFA claims are missing. It also sends Discord and signed JSON webhook notifications; see [Web interface](docs/web.md).
+`jita-web` (`deploy/web/`) lets approvers sign in via OIDC and manage requests across Pending, Active, History, and Request pages. Pages update live over server-sent events, filter to covered grants and subjects, and offer step-up sign-in when `maxAge` or MFA claims are missing. It also sends Discord and signed JSON webhook notifications; see [Web interface](docs/web.md).
 
 ## CLI
 

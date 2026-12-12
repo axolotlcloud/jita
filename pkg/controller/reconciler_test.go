@@ -101,7 +101,7 @@ func applyPolicies(t *testing.T, ctx context.Context, c client.Client) {
 	t.Helper()
 	var arVAP, acVAP admissionv1.ValidatingAdmissionPolicy
 	var arVAPB, acVAPB admissionv1.ValidatingAdmissionPolicyBinding
-	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"),
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "deploy", "policy", "validatingadmissionpolicy.yaml"),
 		&arVAP, &arVAPB, &acVAP, &acVAPB)
 }
 
@@ -193,7 +193,7 @@ func startTestEnv(t *testing.T) (*rest.Config, client.Client, *runtime.Scheme) {
 	t.Helper()
 	scheme := testScheme(t)
 	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "deploy", "crd", "bases")},
 		ErrorIfCRDPathMissing: true,
 	}
 	cfg, err := env.Start()
@@ -269,7 +269,12 @@ func applyManifestYAML(t *testing.T, ctx context.Context, c client.Client, path 
 		if err := dec.Decode(obj); err != nil {
 			t.Fatalf("decode doc %d of %s: %v", i, path, err)
 		}
-		if err := c.Create(ctx, obj); err != nil {
+		if err := c.Create(ctx, obj); apierrors.IsAlreadyExists(err) {
+			err = c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+			if err != nil {
+				t.Fatalf("get existing object from %s: %v", path, err)
+			}
+		} else if err != nil {
 			t.Fatalf("create doc %d from %s: %v", i, path, err)
 		}
 	}
@@ -442,7 +447,7 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 	ctx := context.Background()
 
 	var accessCatalog v1alpha1.AccessCatalog
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "examples", "accesscatalog.yaml"), &accessCatalog)
 	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 
 	// Add custom grants exercising Required, None, and omitted target defaulting.
@@ -1590,9 +1595,9 @@ func TestControllerLifecycleAndSecurity(t *testing.T) {
 	ctx := context.Background()
 
 	var accessCatalog v1alpha1.AccessCatalog
-	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "examples", "accesscatalog.yaml"), &accessCatalog)
 	var k8sAP v1alpha1.AccessProvider
-	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "deploy", "controller", "accessprovider.yaml"), &k8sAP)
 	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, testApprovers()...)
 	accessCatalog.Spec.Approvers = append(accessCatalog.Spec.Approvers, v1alpha1.Approver{
 		Name:     "sso-agent-a-leads",
@@ -2826,9 +2831,9 @@ func TestMultiProviderIsolation(t *testing.T) {
 	ctx := context.Background()
 
 	var accessCatalog v1alpha1.AccessCatalog
-	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "examples", "accesscatalog.yaml"), &accessCatalog)
 	var k8sAP v1alpha1.AccessProvider
-	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "deploy", "controller", "accessprovider.yaml"), &k8sAP)
 	mockAP := &v1alpha1.AccessProvider{
 		ObjectMeta: metav1.ObjectMeta{Name: "mock-cloud"},
 		Spec: v1alpha1.AccessProviderSpec{
@@ -2973,11 +2978,11 @@ func TestRBACManifests(t *testing.T) {
 	ctx := context.Background()
 
 	var accessCatalog v1alpha1.AccessCatalog
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "examples", "accesscatalog.yaml"), &accessCatalog)
 	var k8sAP v1alpha1.AccessProvider
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "controller", "accessprovider.yaml"), &k8sAP)
 	var ssoIS v1alpha1.IdentitySource
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "web", "identitysource.yaml"), &ssoIS)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "examples", "identitysource.yaml"), &ssoIS)
 	otherAP := &v1alpha1.AccessProvider{
 		ObjectMeta: metav1.ObjectMeta{Name: "other-provider"},
 		Spec: v1alpha1.AccessProviderSpec{
@@ -2993,8 +2998,11 @@ func TestRBACManifests(t *testing.T) {
 	var requesterBinding rbacv1.RoleBinding
 	var requesterClusterRole rbacv1.ClusterRole
 	var requesterClusterBinding rbacv1.ClusterRoleBinding
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "requester_rbac.yaml"),
-		&requesterRole, &requesterBinding, &requesterClusterRole, &requesterClusterBinding)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "rbac", "requester_rbac.yaml"),
+		&requesterRole, &requesterClusterRole)
+	var exampleRequesterSA corev1.ServiceAccount
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "examples", "requester.yaml"),
+		&exampleRequesterSA, &requesterBinding, &requesterClusterBinding)
 
 	var ctrlRole rbacv1.Role
 	var ctrlRoleBinding rbacv1.RoleBinding
@@ -3002,7 +3010,7 @@ func TestRBACManifests(t *testing.T) {
 	var leaderRoleBinding rbacv1.RoleBinding
 	var ctrlClusterRole rbacv1.ClusterRole
 	var ctrlClusterRoleBinding rbacv1.ClusterRoleBinding
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "controller_rbac.yaml"),
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "rbac", "controller_rbac.yaml"),
 		&ctrlRole, &ctrlRoleBinding, &leaderRole, &leaderRoleBinding, &ctrlClusterRole, &ctrlClusterRoleBinding)
 
 	unlistedCR := &rbacv1.ClusterRole{
@@ -3015,7 +3023,7 @@ func TestRBACManifests(t *testing.T) {
 		t.Fatalf("create unlisted ClusterRole: %v", err)
 	}
 	var secretsReader, podOperator, podExec rbacv1.ClusterRole
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "grant_roles.yaml"), &secretsReader, &podOperator, &podExec)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "rbac", "grant_roles.yaml"), &secretsReader, &podOperator, &podExec)
 
 	reqUID := saUID(t, ctx, adminClient, testRequester)
 	requesterClient := impersonatedClientWithUID(t, cfg, scheme, testRequesterUsername, reqUID, "system:serviceaccounts", "system:serviceaccounts:jita")
@@ -3165,14 +3173,14 @@ func TestWebRBACManifest(t *testing.T) {
 	ctx := context.Background()
 
 	var accessCatalog v1alpha1.AccessCatalog
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "examples", "accesscatalog.yaml"), &accessCatalog)
 	var k8sAP v1alpha1.AccessProvider
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "controller", "accessprovider.yaml"), &k8sAP)
 	var role rbacv1.Role
 	var roleBinding rbacv1.RoleBinding
 	var clusterRole rbacv1.ClusterRole
 	var clusterRoleBinding rbacv1.ClusterRoleBinding
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "config", "web", "rbac.yaml"), &role, &roleBinding, &clusterRole, &clusterRoleBinding)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "web", "rbac.yaml"), &role, &roleBinding, &clusterRole, &clusterRoleBinding)
 
 	reqUID := saUID(t, ctx, adminClient, testRequester)
 	ar := podExecRequest("web-rbac-", testRequester, reqUID)

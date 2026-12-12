@@ -67,7 +67,7 @@ gh release verify-asset vX.Y.Z jita-linux-amd64 --repo axolotlcloud/jita
 
 ## Release process
 
-[axolotlcloud/releases](https://github.com/axolotlcloud/releases) runs [release-please](https://github.com/googleapis/release-please) for jita from the Conventional Commits on `main`, using `release-please-config.json` and `.release-please-manifest.json`. After each push to `main`, the `request-release` job in `.github/workflows/ci.yaml` asks it to open or update a release pull request that bumps the version, updates `CHANGELOG.md`, updates the version in `flake.nix`, and updates the image tags in `config/controller/kustomization.yaml` and `config/web/kustomization.yaml`.
+[axolotlcloud/releases](https://github.com/axolotlcloud/releases) runs [release-please](https://github.com/googleapis/release-please) for jita from the Conventional Commits on `main`, using `release-please-config.json` and `.release-please-manifest.json`. After each push to `main`, the `request-release` job in `.github/workflows/ci.yaml` asks it to open or update a release pull request that bumps the version, updates `CHANGELOG.md`, updates the version in `flake.nix`, and updates the image tags in `deploy/controller/kustomization.yaml` and `deploy/web/kustomization.yaml`, and the release refs in `README.md`.
 
 While jita is below `1.0.0`, `feat` commits bump the minor version and `fix` commits bump the patch version. Once the release pull request is merged, the next `release-please` run creates the `vX.Y.Z` tag and a draft GitHub release. Nobody tags releases by hand.
 
