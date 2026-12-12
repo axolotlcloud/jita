@@ -42,7 +42,7 @@ sequenceDiagram
 
 ## Quick start
 
-Install the base manifests from a release tag:
+jita needs Kubernetes 1.33 or later. Install the base manifests from a release tag:
 
 <!-- x-release-please-start-version -->
 ```sh
