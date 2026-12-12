@@ -339,10 +339,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
 		case errors.Is(err, errRequestCancelled):
 			logger.Info("cancelling TalosUpgrade", "reason", err.Error())
-			return ctrl.Result{}, r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, err.Error())
+			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, err.Error()); fErr != nil {
+				if errors.Is(fErr, errStaleStatusWrite) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				return ctrl.Result{}, fErr
+			}
+			return ctrl.Result{}, nil
 		case errors.Is(err, errValidationFailed):
 			logger.Info("failing TalosUpgrade authorization", "reason", err.Error())
-			return ctrl.Result{}, r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, err.Error())
+			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, err.Error()); fErr != nil {
+				if errors.Is(fErr, errStaleStatusWrite) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				return ctrl.Result{}, fErr
+			}
+			return ctrl.Result{}, nil
 		default:
 			return ctrl.Result{}, err
 		}
@@ -365,12 +377,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	} else if len(u.Spec.Nodes) > 0 && len(u.Status.Nodes) != len(u.Spec.Nodes) {
 		u.Status.Nodes = initialNodeStatuses(u.Spec.Nodes, auth.approvedEndpoints)
 		if err := r.persistStatus(ctx, &u); err != nil {
+			if errors.Is(err, errStaleStatusWrite) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
 			return ctrl.Result{}, err
 		}
 	}
 
 	if r.ClientFactory == nil {
-		return ctrl.Result{}, r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, "Talos client factory is not configured")
+		if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, "Talos client factory is not configured"); fErr != nil {
+			if errors.Is(fErr, errStaleStatusWrite) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
+			return ctrl.Result{}, fErr
+		}
+		return ctrl.Result{}, nil
 	}
 
 	opCtx, cleanup := r.registerActive(u.UID, auth.request.UID, ctx)
@@ -705,8 +726,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			r.setPreFlightCondition(u, false, err.Error())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 
 		// Query current version and pre-reboot boot proof using os:reader only.
@@ -719,16 +739,14 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			r.setPreFlightCondition(u, false, err.Error())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 		currentVer, err := talos.ParseSemver(currentRaw)
 		if err != nil {
 			r.setPreFlightCondition(u, false, err.Error())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = fmt.Sprintf("parse current version %q: %v", currentRaw, err)
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 		if u.Status.CurrentVersion == "" {
 			u.Status.CurrentVersion = currentVer.String()
@@ -740,8 +758,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			r.setPreFlightCondition(u, false, err.Error())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 
 		if currentVer.Compare(targetVer) == 0 {
@@ -765,8 +782,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			r.setPreFlightCondition(u, false, err.Error())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (%s -> %s)", nodeName, currentVer, targetVer))
 
@@ -806,8 +822,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseWaitingForReady
@@ -822,8 +837,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 
 		done := metav1.NewTime(r.now())
@@ -857,8 +871,7 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 			}
 			u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[idx].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 		done := metav1.NewTime(r.now())
 		u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseSucceeded
@@ -899,8 +912,7 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 		nodeName, u.Status.Nodes[idx].DispatchedAt.UTC().Format(time.RFC3339))
 	u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 	u.Status.Nodes[idx].Message = msg
-	_ = r.persistStatus(ctx, u)
-	return errors.New(msg)
+	return r.persistFailure(ctx, u, errors.New(msg))
 }
 
 func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, _ *authorizedContext) error {
@@ -948,8 +960,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			r.setPreFlightCondition(u, false, err.Error())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 
 		preProof, err := r.readNodeBootProof(ctx, u, liveAuth, endpoint)
@@ -961,8 +972,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			r.setPreFlightCondition(u, false, err.Error())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy before rebooting %s", nodeName))
 
@@ -1002,8 +1012,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseWaitingForReady
@@ -1018,8 +1027,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 
 		done := metav1.NewTime(r.now())
@@ -1053,8 +1061,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 			u.Status.Nodes[0].DispatchedAt.UTC().Format(time.RFC3339))
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = msg
-		_ = r.persistStatus(ctx, u)
-		return errors.New(msg)
+		return r.persistFailure(ctx, u, errors.New(msg))
 	}
 
 	liveAuth, err := r.verifyLiveAuthorization(ctx, u)
@@ -1068,8 +1075,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 			return err
 		}
 		r.setPreFlightCondition(u, false, err.Error())
-		_ = r.persistStatus(ctx, u)
-		return err
+		return r.persistFailure(ctx, u, err)
 	}
 	r.setPreFlightCondition(u, true, "cluster pre-flight healthy")
 
@@ -1135,8 +1141,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].FromVersion = fromVer
 		u.Status.Nodes[0].Message = err.Error()
-		_ = r.persistStatus(ctx, u)
-		return err
+		return r.persistFailure(ctx, u, err)
 	}
 
 	if !u.Spec.UpgradeK8s.DryRun {
@@ -1156,8 +1161,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 			}
 			u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[0].Message = err.Error()
-			_ = r.persistStatus(ctx, u)
-			return err
+			return r.persistFailure(ctx, u, err)
 		}
 	}
 
@@ -1190,8 +1194,7 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 			u.Status.Nodes[0].Name, u.Status.Nodes[0].DispatchedAt.UTC().Format(time.RFC3339))
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = msg
-		_ = r.persistStatus(ctx, u)
-		return errors.New(msg)
+		return r.persistFailure(ctx, u, errors.New(msg))
 	}
 
 	liveAuth, err := r.verifyLiveAuthorization(ctx, u)
@@ -1233,25 +1236,23 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 		}
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = err.Error()
-		_ = r.persistStatus(ctx, u)
-		return err
+		return r.persistFailure(ctx, u, err)
 	}
 	defer cleanup()
 
-	// Re-verify live authorization and pinned endpoint right at the RPC
-	// boundary after status fence persistence and credential setup.
-	liveAuth, err = r.authorizeRPCBoundary(opCtx, u, 0, nodeName, endpoint)
-	if err != nil {
-		return err
-	}
-	rpcCtx, rpcCancel, err := r.grantDeadlineContext(opCtx, liveAuth.expiresAt)
-	if err != nil {
-		return err
-	}
-	defer rpcCancel()
-
 	res, err := WriteEtcdSnapshot(r.EtcdSnapshotDir, nodeName, liveAuth.request.UID, r.now(), maxBytes, func(dst io.Writer) (int64, error) {
-		return cli.EtcdSnapshot(rpcCtx, endpoint, dst, maxBytes)
+		// Re-verify live authorization, pinned endpoint, and bound snapshot
+		// policy right at the RPC boundary after filesystem setup.
+		rpcAuth, authErr := r.authorizeRPCBoundary(opCtx, u, 0, nodeName, endpoint)
+		if authErr != nil {
+			return 0, authErr
+		}
+		rpcCtx, rpcCancel, deadlineErr := r.grantDeadlineContext(opCtx, rpcAuth.expiresAt)
+		if deadlineErr != nil {
+			return 0, deadlineErr
+		}
+		defer rpcCancel()
+		return cli.EtcdSnapshot(rpcCtx, endpoint, dst, rpcAuth.cfg.EffectiveMaxSnapshotBytes())
 	})
 	if err != nil {
 		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
@@ -1262,8 +1263,7 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 		safeMsg := SafeSnapshotError(err)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = safeMsg
-		_ = r.persistStatus(ctx, u)
-		return errors.New(safeMsg)
+		return r.persistFailure(ctx, u, errors.New(safeMsg))
 	}
 
 	done := metav1.NewTime(r.now())
@@ -1670,6 +1670,9 @@ func (r *Reconciler) setPreFlightCondition(u *v1alpha1.TalosUpgrade, ok bool, ms
 }
 
 func (r *Reconciler) finishTerminal(ctx context.Context, u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string) error {
+	if phase != v1alpha1.TalosUpgradePhaseSucceeded && talos.HasDurableSuccess(u) {
+		return errStaleStatusWrite
+	}
 	now := metav1.NewTime(r.now())
 	u.Status.Phase = phase
 	u.Status.CurrentNode = ""
@@ -1774,7 +1777,23 @@ func upgradePhaseRank(p v1alpha1.TalosUpgradePhase) int {
 	}
 }
 
+// persistFailure persists a node/pre-flight failure status before returning
+// origErr. If persistStatus detects a stale conflict (for example a concurrent
+// reconcile recorded fresher Running progress, durable child success, or a
+// terminal phase) or cancellation, propagate that error instead of origErr so
+// Reconcile requeues cleanly instead of overwriting fresher progress with
+// Failed.
+func (r *Reconciler) persistFailure(ctx context.Context, u *v1alpha1.TalosUpgrade, origErr error) error {
+	if pErr := r.persistStatus(ctx, u); errors.Is(pErr, errStaleStatusWrite) || errors.Is(pErr, errRequestCancelled) {
+		return pErr
+	}
+	return origErr
+}
+
 func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	if u.Status.Phase.IsTerminal() && u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded && talos.HasDurableSuccess(u) {
+		return errStaleStatusWrite
+	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
 	defer cancel()
 

@@ -635,13 +635,14 @@ func TestTalosUpgradeK8sRealSDKEnvtest(t *testing.T) {
 	createNode("cp-1", "127.0.0.1", "v1.33.1", true)
 	createNode("worker-1", "127.0.0.2", "v1.33.1", false)
 
-	createReadyPod := func(name, nodeName, hostIP, labelApp, containerName, image, cfgVer string) {
+	createReadyPod := func(name, nodeName, hostIP, labelApp, containerName, image, cfgVer string, owners ...metav1.OwnerReference) {
 		t.Helper()
 		p := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: "kube-system",
-				Labels:    map[string]string{"k8s-app": labelApp},
+				Name:            name,
+				Namespace:       "kube-system",
+				Labels:          map[string]string{"k8s-app": labelApp},
+				OwnerReferences: owners,
 			},
 			Spec: corev1.PodSpec{
 				NodeName:   nodeName,
@@ -696,8 +697,9 @@ func TestTalosUpgradeK8sRealSDKEnvtest(t *testing.T) {
 	if err := admin.Status().Update(ctx, proxyDS); err != nil {
 		t.Fatalf("update kube-proxy DaemonSet status: %v", err)
 	}
-	createReadyPod("kube-proxy-cp-1", "cp-1", "127.0.0.1", "kube-proxy", "kube-proxy", "registry.k8s.io/kube-proxy:v1.33.1", "")
-	createReadyPod("kube-proxy-worker-1", "worker-1", "127.0.0.2", "kube-proxy", "kube-proxy", "registry.k8s.io/kube-proxy:v1.33.1", "")
+	proxyOwner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "DaemonSet", Name: proxyDS.Name, UID: proxyDS.UID}
+	createReadyPod("kube-proxy-cp-1", "cp-1", "127.0.0.1", "kube-proxy", "kube-proxy", "registry.k8s.io/kube-proxy:v1.33.1", "", proxyOwner)
+	createReadyPod("kube-proxy-worker-1", "worker-1", "127.0.0.2", "kube-proxy", "kube-proxy", "registry.k8s.io/kube-proxy:v1.33.1", "", proxyOwner)
 
 	replicas := int32(1)
 	coreDNSDeploy := &appsv1.Deployment{
@@ -724,7 +726,8 @@ func TestTalosUpgradeK8sRealSDKEnvtest(t *testing.T) {
 	if err := admin.Status().Update(ctx, coreDNSDeploy); err != nil {
 		t.Fatalf("update coredns Deployment status: %v", err)
 	}
-	createReadyPod("coredns-1", "cp-1", "127.0.0.1", "kube-dns", "coredns", "registry.k8s.io/coredns/coredns:v1.11.3", "")
+	coreDNSOwner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "coredns-6f9c7b9d8f", UID: "rs-coredns-1"}
+	createReadyPod("coredns-1", "cp-1", "127.0.0.1", "kube-dns", "coredns", "registry.k8s.io/coredns/coredns:v1.11.3", "", coreDNSOwner)
 
 	unrelatedCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "unrelated-keep-me", Namespace: "kube-system"},

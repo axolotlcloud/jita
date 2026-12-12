@@ -556,10 +556,6 @@ func (p *Provider) cancelActiveOnly(upgradeUID, accessRequestUID types.UID) {
 	}
 	if p.OnCancelActiveUpgrade != nil {
 		p.OnCancelActiveUpgrade(upgradeUID, accessRequestUID)
-		return
-	}
-	if p.OnRevokeUpgrade != nil {
-		p.OnRevokeUpgrade(upgradeUID, accessRequestUID)
 	}
 }
 
