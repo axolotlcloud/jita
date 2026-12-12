@@ -17,6 +17,7 @@
     <div><dt>Requester</dt><dd class="mono">{{$r.Requester}}</dd></div>
     <div><dt>Grant</dt><dd>{{$r.Grant}}{{if $r.Provider}} <span class="muted">({{$r.Provider}})</span>{{end}}{{if $r.GrantMissing}} <span class="muted">(no longer in the catalog)</span>{{else if $r.GrantUnavailable}} <span class="muted">(unavailable)</span>{{end}}</dd></div>
     <div><dt>{{$r.TargetLabel}}</dt><dd>{{if $r.Target}}<span class="mono">{{$r.Target}}</span>{{else}}None (cluster-wide){{end}}</dd></div>
+    {{range $r.TargetDetails}}<div><dt>{{.Label}}</dt><dd{{if .Mono}} class="mono"{{end}}>{{.Value}}</dd></div>{{end}}
     <div><dt>Duration</dt><dd>{{$r.Duration}}</dd></div>
     <div><dt>Requested</dt><dd class="num"><time datetime="{{iso $r.Created}}">{{clock $r.Created}}</time> <span class="muted">(<span data-since="{{iso $r.Created}}">{{ago $r.Created}}</span>)</span></dd></div>
     {{range $r.Approvals}}<div><dt>Approved</dt><dd class="num"><time datetime="{{iso .At}}">{{clock .At}}</time> by {{template "approvalBy" .}}</dd></div>{{if .Claims}}<div><dt>Matched claims</dt><dd class="mono">{{.Claims}}</dd></div>{{end}}{{end}}

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -2026,5 +2027,101 @@ func TestMultipleApprovalsAppendOnly(t *testing.T) {
 	body := e.get("/requests/pod-exec-a1", erin).Body.String()
 	if !strings.Contains(body, "You approved this request") || strings.Contains(body, "/requests/pod-exec-a1/approve") {
 		t.Fatalf("detail page after own approval missing callout or still shows approve button")
+	}
+}
+
+func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
+	ac := testCatalog()
+	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-upgrade-os",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"UpgradeOS",
+			"endpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000"},
+			"allowedImagePattern":"^factory\\.talos\\.dev/installer/abc:v1\\.[0-9]+\\.[0-9]+$"
+		}`)},
+	})
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "talos-upgrade-os",
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: ac.Generation,
+				}},
+			}},
+		},
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-cp", Namespace: "jita", UID: types.UID("uid-tu-1")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1", "cp-2"},
+			UpgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+				Image:      "factory.talos.dev/installer/abc:v1.12.0",
+				RebootMode: v1alpha1.TalosRebootModeDefault,
+			},
+		},
+	}
+	ar := testRequest("talos-req-1", "talos-upgrade-os", "upgrade-cp@uid-tu-1", v1alpha1.PhasePending, "upgrade control plane")
+	ar.Spec.RequesterUID = "uid-agent-1"
+
+	e := newTestEnv(t, ac, testAccessProvider(), ap, tu, ar)
+	erin := e.session("sub-erin", time.Minute)
+
+	// Detail page and pending card show the resolved operation, nodes+endpoints, image, mode, and UID.
+	detailBody := e.get("/requests/talos-req-1", erin).Body.String()
+	for _, want := range []string{
+		"UpgradeOS",
+		"cp-1 (10.0.0.1:50000)",
+		"cp-2 (10.0.0.2:50000)",
+		"factory.talos.dev/installer/abc:v1.12.0",
+		"default",
+		"uid-tu-1",
+	} {
+		if !strings.Contains(detailBody, want) {
+			t.Fatalf("detail page missing resolved TalosUpgrade field %q", want)
+		}
+	}
+	pendingBody := e.get("/", erin).Body.String()
+	if !strings.Contains(pendingBody, "UpgradeOS") || !strings.Contains(pendingBody, "cp-1 (10.0.0.1:50000)") {
+		t.Fatalf("pending card missing resolved TalosUpgrade summary")
+	}
+
+	// Valid UID-bound TalosUpgrade can be approved.
+	if rr := e.post("/requests/talos-req-1/approve", erin, confirmed(erin)); rr.Code != http.StatusSeeOther {
+		t.Fatalf("approve valid TalosUpgrade = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	// Replace the TalosUpgrade with a different UID for a second request targeting uid-old.
+	arMismatch := testRequest("talos-req-mismatch", "talos-upgrade-os", "upgrade-cp@uid-old", v1alpha1.PhasePending, "stale target")
+	arMismatch.Spec.RequesterUID = "uid-agent-1"
+	if err := e.c.Create(context.Background(), arMismatch); err != nil {
+		t.Fatal(err)
+	}
+	mismatchBody := e.get("/requests/talos-req-mismatch", erin).Body.String()
+	if !strings.Contains(mismatchBody, "UID does not match") {
+		t.Fatalf("expected UID mismatch warning on detail page")
+	}
+	if rr := e.post("/requests/talos-req-mismatch/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve UID-mismatched TalosUpgrade = %d, want 409", rr.Code)
+	}
+	if got := e.request(t, "talos-req-mismatch").Status.Approvals; len(got) != 0 {
+		t.Fatalf("UID-mismatched TalosUpgrade recorded approvals: %+v", got)
 	}
 }

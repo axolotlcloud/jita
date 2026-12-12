@@ -15,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
+
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
 
@@ -53,6 +56,7 @@ var (
 	validNodeNameRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
 	validContextNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
 	validHostLabelRe   = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+	validUIDRe         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,63}$`)
 )
 
 // GrantConfig is the JSON configuration decoded from CatalogGrant.spec.config
@@ -71,6 +75,13 @@ type GrantConfig struct {
 	// Endpoints maps logical node names to Talos apid addresses (IP, IP:port,
 	// hostname, or hostname:port).
 	Endpoints map[string]string `json:"endpoints"`
+
+	// EtcdEndpoints optionally maps control-plane / etcd member node names to
+	// Talos apid addresses used strictly with os:reader for etcd quorum health
+	// checks (mode "controller" only). When omitted, Endpoints is used for
+	// etcd checks. Set this explicitly for worker-only or mixed grants so
+	// worker targets are separated from etcd health probes.
+	EtcdEndpoints map[string]string `json:"etcdEndpoints,omitempty"`
 
 	// ContextName optionally overrides the talosconfig context name (mode
 	// "cert" only). Defaults to "jita-<grant>".
@@ -148,6 +159,15 @@ func (c GrantConfig) EffectiveMaxVersion() *Semver {
 	return &v
 }
 
+// EffectiveEtcdEndpoints returns EtcdEndpoints when configured, otherwise
+// Endpoints.
+func (c GrantConfig) EffectiveEtcdEndpoints() map[string]string {
+	if len(c.EtcdEndpoints) > 0 {
+		return c.EtcdEndpoints
+	}
+	return c.Endpoints
+}
+
 // EffectiveRequireFullQuorum reports whether full cluster quorum / readiness is
 // required before executing controller operations (defaults to true).
 func (c GrantConfig) EffectiveRequireFullQuorum() bool {
@@ -213,8 +233,9 @@ func parseConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
 
 func validateCertModeConfig(grantName string, cfg *GrantConfig) error {
 	if cfg.Operation != "" || cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil ||
-		cfg.MaxVersion != "" || cfg.AllowPowercycle || cfg.RequireFullQuorum != nil || cfg.MaxSnapshotBytes != 0 {
-		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes)",
+		cfg.MaxVersion != "" || cfg.AllowPowercycle || cfg.RequireFullQuorum != nil ||
+		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 {
+		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes, etcdEndpoints)",
 			grantName, ModeCert)
 	}
 	if err := validateRoles(grantName, cfg.Roles); err != nil {
@@ -228,7 +249,7 @@ func validateCertModeConfig(grantName string, cfg *GrantConfig) error {
 
 func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig) error {
 	if grant.Target != v1alpha1.TargetRequired {
-		return fmt.Errorf("grant %q in mode %q must set target: Required (target names the TalosUpgrade object)",
+		return fmt.Errorf("grant %q in mode %q must set target: Required (target pins \"<name>@<uid>\" of the TalosUpgrade object)",
 			grant.Name, ModeController)
 	}
 	if len(cfg.Roles) > 0 {
@@ -237,6 +258,11 @@ func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig)
 	}
 	if cfg.ContextName != "" {
 		return fmt.Errorf("grant %q in mode %q forbids config.contextName", grant.Name, ModeController)
+	}
+	if len(cfg.EtcdEndpoints) > 0 {
+		if err := validateEndpointMap(grant.Name, "config.etcdEndpoints", cfg.EtcdEndpoints); err != nil {
+			return err
+		}
 	}
 
 	switch cfg.Operation {
@@ -378,24 +404,58 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 	return nil
 }
 
-// ControllerGrantRef returns the AccessRequest.status.grantRef value binding
-// a Tier 2 AccessRequest to its TalosUpgrade object.
-func ControllerGrantRef(namespace, name string) string {
-	return ControllerGrantRefPrefix + namespace + "/" + name
+// FormatControllerTarget formats the immutable "<name>@<uid>" target string
+// required by Tier 2 controller-mode AccessRequests.
+func FormatControllerTarget(name string, uid types.UID) string {
+	return name + "@" + string(uid)
 }
 
-// ParseControllerGrantRef parses a Tier 2 grantRef into the TalosUpgrade's
-// namespace and name.
-func ParseControllerGrantRef(grantRef string) (namespace, name string, ok bool) {
+// ParseControllerTarget parses and validates a Tier 2 "<name>@<uid>" target.
+func ParseControllerTarget(target string) (string, types.UID, error) {
+	name, uidStr, ok := strings.Cut(target, "@")
+	if !ok || name == "" || uidStr == "" || strings.Contains(uidStr, "@") {
+		return "", "", fmt.Errorf("target %q must have format \"<talosupgrade-name>@<uid>\"", target)
+	}
+	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+		return "", "", fmt.Errorf("target %q has invalid TalosUpgrade name %q: %s", target, name, strings.Join(errs, "; "))
+	}
+	if !validUIDRe.MatchString(uidStr) {
+		return "", "", fmt.Errorf("target %q has invalid TalosUpgrade UID %q", target, uidStr)
+	}
+	return name, types.UID(uidStr), nil
+}
+
+// ControllerGrantRef returns the AccessRequest.status.grantRef value binding
+// a Tier 2 AccessRequest to a specific TalosUpgrade object and UID.
+func ControllerGrantRef(namespace, name string, uid types.UID) string {
+	return ControllerGrantRefPrefix + namespace + "/" + FormatControllerTarget(name, uid)
+}
+
+// ParseControllerGrantRef parses a Tier 2 grantRef ("talosupgrade/<ns>/<name>@<uid>")
+// into the TalosUpgrade's namespace, name, and UID.
+func ParseControllerGrantRef(grantRef string) (namespace, name string, uid types.UID, ok bool) {
 	rest, found := strings.CutPrefix(grantRef, ControllerGrantRefPrefix)
 	if !found {
-		return "", "", false
+		return "", "", "", false
 	}
-	ns, n, found := strings.Cut(rest, "/")
-	if !found || ns == "" || n == "" || strings.Contains(n, "/") {
-		return "", "", false
+	ns, target, found := strings.Cut(rest, "/")
+	if !found || ns == "" || target == "" || strings.Contains(target, "/") {
+		return "", "", "", false
 	}
-	return ns, n, true
+	n, u, err := ParseControllerTarget(target)
+	if err != nil {
+		return "", "", "", false
+	}
+	return ns, n, u, true
+}
+
+// EndpointHost strips any optional :port suffix (and IPv6 brackets) from a
+// Talos apid endpoint string.
+func EndpointHost(ep string) string {
+	if h, _, err := net.SplitHostPort(ep); err == nil {
+		return h
+	}
+	return strings.Trim(ep, "[]")
 }
 
 // SortedEndpointNames returns the sorted logical node names from endpoints.
@@ -436,15 +496,19 @@ func validateRoles(grantName string, roles []string) error {
 }
 
 func validateEndpoints(grantName string, endpoints map[string]string) error {
+	return validateEndpointMap(grantName, "config.endpoints", endpoints)
+}
+
+func validateEndpointMap(grantName, field string, endpoints map[string]string) error {
 	if len(endpoints) == 0 {
-		return fmt.Errorf("grant %q requires at least one entry in config.endpoints", grantName)
+		return fmt.Errorf("grant %q requires at least one entry in %s", grantName, field)
 	}
 	for node, addr := range endpoints {
 		if !validNodeNameRe.MatchString(node) {
-			return fmt.Errorf("grant %q has invalid node name %q in config.endpoints", grantName, node)
+			return fmt.Errorf("grant %q has invalid node name %q in %s", grantName, node, field)
 		}
 		if err := validateEndpointAddress(addr); err != nil {
-			return fmt.Errorf("grant %q has invalid endpoint %q for node %q: %w", grantName, addr, node, err)
+			return fmt.Errorf("grant %q has invalid endpoint %q for node %q in %s: %w", grantName, addr, node, field, err)
 		}
 	}
 	return nil

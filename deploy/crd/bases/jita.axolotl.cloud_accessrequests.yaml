@@ -182,10 +182,10 @@ spec:
                 type: object
               target:
                 description: |-
-                  Target scopes the grant (for example, a Kubernetes namespace or
-                  repository). It may only contain printable ASCII characters other than
-                  space.
-                maxLength: 63
+                  Target scopes the grant (for example, a Kubernetes namespace, repository,
+                  or a bound "<name>@<uid>" object reference). It may only contain
+                  printable ASCII characters other than space.
+                maxLength: 128
                 pattern: ^[!-~]+$
                 type: string
             required:

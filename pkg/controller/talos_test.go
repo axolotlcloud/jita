@@ -63,13 +63,13 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "serviceaccount.yaml"), &provSA)
 
 	var (
-		jitaRole, jitaCredRole, sysRole, upgradeReqRole rbacv1.Role
-		jitaRB, jitaCredRB, sysRB                       rbacv1.RoleBinding
-		provCR                                          rbacv1.ClusterRole
-		provCRB                                         rbacv1.ClusterRoleBinding
+		jitaRole, jitaCredRole, sysRole, k8sInspectRole, upgradeReqRole rbacv1.Role
+		jitaRB, jitaCredRB, sysRB, k8sInspectRB                         rbacv1.RoleBinding
+		provCR                                                          rbacv1.ClusterRole
+		provCRB                                                         rbacv1.ClusterRoleBinding
 	)
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "rbac.yaml"),
-		&jitaRole, &jitaRB, &jitaCredRole, &jitaCredRB, &sysRole, &sysRB, &provCR, &provCRB, &upgradeReqRole)
+		&jitaRole, &jitaRB, &jitaCredRole, &jitaCredRB, &sysRole, &sysRB, &provCR, &provCRB, &k8sInspectRole, &k8sInspectRB, &upgradeReqRole)
 
 	var ap v1alpha1.AccessProvider
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "accessprovider.yaml"), &ap)

@@ -41,6 +41,8 @@ spec:
       message: "TalosUpgrade spec is immutable"
     - expression: "variables.isStatus || variables.isController || !has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0"
       message: "non-controller callers may not set finalizers on TalosUpgrade"
+    - expression: "variables.isStatus || variables.isController || !has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0"
+      message: "non-controller callers may not set ownerReferences on TalosUpgrade"
     - expression: "!variables.isStatus || variables.isController"
       message: "only jita-talos-provider may update TalosUpgrade status"
 ---

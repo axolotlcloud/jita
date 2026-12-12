@@ -217,19 +217,24 @@ func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, gr
 }
 
 func (p *Provider) validateControllerRequest(ctx context.Context, req *v1alpha1.AccessRequest, cfg GrantConfig) error {
-	if req.Spec.Target == "" {
-		return fmt.Errorf("%w: target TalosUpgrade name is required", provider.ErrRejected)
+	name, uid, err := ParseControllerTarget(req.Spec.Target)
+	if err != nil {
+		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
 	if p.reader() == nil {
 		return errors.New("kubernetes client is not configured")
 	}
 	var tu v1alpha1.TalosUpgrade
-	key := types.NamespacedName{Namespace: req.Namespace, Name: req.Spec.Target}
+	key := types.NamespacedName{Namespace: req.Namespace, Name: name}
 	if err := p.reader().Get(ctx, key, &tu); err != nil {
 		if apierrors.IsNotFound(err) {
 			return fmt.Errorf("%w: TalosUpgrade %s/%s not found", provider.ErrRejected, key.Namespace, key.Name)
 		}
 		return err
+	}
+	if tu.UID != uid {
+		return fmt.Errorf("%w: TalosUpgrade %s/%s UID %q does not match target UID %q",
+			provider.ErrRejected, tu.Namespace, tu.Name, tu.UID, uid)
 	}
 	if err := ValidateUpgradeBinding(&tu, req, cfg, p.EtcdSnapshotDir); err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
@@ -237,9 +242,25 @@ func (p *Provider) validateControllerRequest(ctx context.Context, req *v1alpha1.
 	return nil
 }
 
-// ValidateUpgradeBinding checks that tu is validly bound to req and satisfies
-// all static guardrails of cfg.
+// ValidateUpgradeBinding checks that tu is validly bound to req (including
+// exact "<name>@<uid>" identity) and satisfies all static guardrails of cfg.
 func ValidateUpgradeBinding(tu *v1alpha1.TalosUpgrade, req *v1alpha1.AccessRequest, cfg GrantConfig, etcdSnapshotDir string) error {
+	targetName, targetUID, err := ParseControllerTarget(req.Spec.Target)
+	if err != nil {
+		return err
+	}
+	if tu.Namespace != req.Namespace || tu.Name != targetName {
+		return fmt.Errorf("TalosUpgrade %s/%s does not match target %s/%s",
+			tu.Namespace, tu.Name, req.Namespace, targetName)
+	}
+	if tu.UID == "" || tu.UID != targetUID {
+		return fmt.Errorf("TalosUpgrade %s/%s UID %q does not match target UID %q",
+			tu.Namespace, tu.Name, tu.UID, targetUID)
+	}
+	if !tu.CreationTimestamp.IsZero() && !req.CreationTimestamp.IsZero() && tu.CreationTimestamp.After(req.CreationTimestamp.Time) {
+		return fmt.Errorf("TalosUpgrade %s/%s was created after AccessRequest %s/%s",
+			tu.Namespace, tu.Name, req.Namespace, req.Name)
+	}
 	if !tu.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("TalosUpgrade %s/%s is being deleted", tu.Namespace, tu.Name)
 	}
@@ -249,15 +270,8 @@ func ValidateUpgradeBinding(tu *v1alpha1.TalosUpgrade, req *v1alpha1.AccessReque
 			tu.Spec.Requester.Namespace, tu.Spec.Requester.Name,
 			req.Spec.Requester.Namespace, req.Spec.Requester.Name)
 	}
-	if tu.Spec.RequesterUID != req.Spec.RequesterUID {
+	if tu.Spec.RequesterUID == "" || req.Spec.RequesterUID == "" || tu.Spec.RequesterUID != req.Spec.RequesterUID {
 		return fmt.Errorf("TalosUpgrade %s/%s requesterUID does not match AccessRequest requesterUID", tu.Namespace, tu.Name)
-	}
-	// Anti-swap guard: the TalosUpgrade must exist before (or at the same
-	// second as) the AccessRequest so an approver always approves the exact
-	// immutable spec, never a recreated object with the same name.
-	if !req.CreationTimestamp.IsZero() && !tu.CreationTimestamp.IsZero() && tu.CreationTimestamp.After(req.CreationTimestamp.Time) {
-		return fmt.Errorf("TalosUpgrade %s/%s was created after AccessRequest %s/%s",
-			tu.Namespace, tu.Name, req.Namespace, req.Name)
 	}
 	if tu.Status.AccessRequestUID != "" && tu.Status.AccessRequestUID != req.UID {
 		return fmt.Errorf("TalosUpgrade %s/%s is already bound to another AccessRequest (%s)",
@@ -270,10 +284,13 @@ func ValidateUpgradeBinding(tu *v1alpha1.TalosUpgrade, req *v1alpha1.AccessReque
 }
 
 // NewGrantRef returns the deterministic grant reference for req: a Secret name
-// for mode "cert" or "talosupgrade/<ns>/<name>" for mode "controller".
+// for mode "cert" or "talosupgrade/<ns>/<name>@<uid>" for mode "controller".
 func (p *Provider) NewGrantRef(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) string {
 	if cfg, err := parseConfig(grant); err == nil && cfg.EffectiveMode() == ModeController {
-		return ControllerGrantRef(req.Namespace, req.Spec.Target)
+		if name, uid, pErr := ParseControllerTarget(req.Spec.Target); pErr == nil {
+			return ControllerGrantRef(req.Namespace, name, uid)
+		}
+		return ControllerGrantRefPrefix + req.Namespace + "/" + req.Spec.Target
 	}
 	return credential.SecretName(ProviderName, req.UID)
 }
@@ -435,13 +452,21 @@ func (p *Provider) grantController(ctx context.Context, gctx provider.GrantConte
 	if p.Client == nil {
 		return errors.New("kubernetes client is not configured")
 	}
+	name, uid, err := ParseControllerTarget(gctx.Request.Spec.Target)
+	if err != nil {
+		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+	}
 	var tu v1alpha1.TalosUpgrade
-	key := types.NamespacedName{Namespace: gctx.Request.Namespace, Name: gctx.Request.Spec.Target}
+	key := types.NamespacedName{Namespace: gctx.Request.Namespace, Name: name}
 	if err := p.reader().Get(ctx, key, &tu); err != nil {
 		if apierrors.IsNotFound(err) {
 			return fmt.Errorf("%w: TalosUpgrade %s/%s not found", provider.ErrPermanent, key.Namespace, key.Name)
 		}
 		return err
+	}
+	if tu.UID != uid {
+		return fmt.Errorf("%w: TalosUpgrade %s/%s UID %q does not match target UID %q",
+			provider.ErrPermanent, tu.Namespace, tu.Name, tu.UID, uid)
 	}
 	if err := ValidateUpgradeBinding(&tu, gctx.Request, cfg, p.EtcdSnapshotDir); err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
@@ -478,18 +503,24 @@ func (p *Provider) grantController(ctx context.Context, gctx provider.GrantConte
 	return nil
 }
 
-func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessRequest, ns, name string) error {
+func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessRequest, ns, name string, uid types.UID) error {
 	if p.Client == nil {
 		return nil
 	}
 	var tu v1alpha1.TalosUpgrade
 	if err := p.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &tu); err != nil {
 		if apierrors.IsNotFound(err) {
+			if p.OnRevokeUpgrade != nil && uid != "" {
+				p.OnRevokeUpgrade(uid)
+			}
 			return nil
 		}
 		return err
 	}
-	if tu.Status.AccessRequestUID != req.UID {
+	if tu.UID != uid || tu.Status.AccessRequestUID != req.UID {
+		if p.OnRevokeUpgrade != nil && uid != "" {
+			p.OnRevokeUpgrade(uid)
+		}
 		return nil
 	}
 	if p.OnRevokeUpgrade != nil {
@@ -531,18 +562,23 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 }
 
 func (p *Provider) isActiveController(ctx context.Context, gctx provider.GrantContext, cfg GrantConfig) (bool, error) {
-	if gctx.Request.Spec.Target == "" {
+	name, uid, err := ParseControllerTarget(gctx.Request.Spec.Target)
+	if err != nil {
 		return false, nil
 	}
+	if gctx.GrantRef != ControllerGrantRef(gctx.Request.Namespace, name, uid) {
+		return false, fmt.Errorf("%w: grantRef %q does not match target %s/%s@%s",
+			provider.ErrGrantChanged, gctx.GrantRef, gctx.Request.Namespace, name, uid)
+	}
 	var tu v1alpha1.TalosUpgrade
-	key := types.NamespacedName{Namespace: gctx.Request.Namespace, Name: gctx.Request.Spec.Target}
+	key := types.NamespacedName{Namespace: gctx.Request.Namespace, Name: name}
 	if err := p.reader().Get(ctx, key, &tu); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
 		return false, err
 	}
-	if tu.Status.AccessRequestUID != gctx.Request.UID {
+	if tu.UID != uid || tu.Status.AccessRequestUID != gctx.Request.UID {
 		return false, nil
 	}
 	if err := ValidateUpgradeBinding(&tu, gctx.Request, cfg, p.EtcdSnapshotDir); err != nil {
@@ -565,8 +601,8 @@ func (p *Provider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, gran
 	if ref == "" {
 		ref = req.Status.GrantRef
 	}
-	if ns, name, ok := ParseControllerGrantRef(ref); ok {
-		return p.revokeController(ctx, req, ns, name)
+	if ns, name, uid, ok := ParseControllerGrantRef(ref); ok {
+		return p.revokeController(ctx, req, ns, name, uid)
 	}
 
 	store := p.store()

@@ -34,11 +34,11 @@ type AccessRequestSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Grant string `json:"grant"`
 
-	// Target scopes the grant (for example, a Kubernetes namespace or
-	// repository). It may only contain printable ASCII characters other than
-	// space.
+	// Target scopes the grant (for example, a Kubernetes namespace, repository,
+	// or a bound "<name>@<uid>" object reference). It may only contain
+	// printable ASCII characters other than space.
 	// +optional
-	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[!-~]+$`
 	Target string `json:"target,omitempty"`
 

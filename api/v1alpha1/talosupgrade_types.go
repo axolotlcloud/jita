@@ -204,9 +204,17 @@ type TalosUpgradeNodeStatus struct {
 	Phase       TalosUpgradeNodePhase `json:"phase"`
 	FromVersion string                `json:"fromVersion,omitempty"`
 	ToVersion   string                `json:"toVersion,omitempty"`
-	StartedAt   *metav1.Time          `json:"startedAt,omitempty"`
-	CompletedAt *metav1.Time          `json:"completedAt,omitempty"`
-	Message     string                `json:"message,omitempty"`
+	// PreBootID records the node's kernel boot ID read before dispatching a
+	// Reboot or UpgradeOS so the controller proves the node actually rebooted
+	// before advancing to the next node.
+	PreBootID string `json:"preBootID,omitempty"`
+	// DispatchedAt is persisted immediately before invoking a mutating Talos
+	// RPC (UpgradeOS, UpgradeK8s, Reboot, or EtcdSnapshot) so a controller
+	// restart or failed status write never replays the operation.
+	DispatchedAt *metav1.Time `json:"dispatchedAt,omitempty"`
+	StartedAt    *metav1.Time `json:"startedAt,omitempty"`
+	CompletedAt  *metav1.Time `json:"completedAt,omitempty"`
+	Message      string       `json:"message,omitempty"`
 }
 
 // TalosUpgradeStatus records authorization binding, per-node progress, and
