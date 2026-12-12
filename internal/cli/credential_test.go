@@ -384,6 +384,7 @@ func TestCLICredentialDelivery(t *testing.T) {
 	if err := adminClient.Create(ctx, ac); err != nil {
 		t.Fatalf("create AccessCatalog: %v", err)
 	}
+	waitForValidatingAdmissionPolicy(t, ctx, adminClient)
 
 	ctrlCfg := rest.CopyConfig(baseCfg)
 	ctrlCfg.Impersonate = rest.ImpersonationConfig{
