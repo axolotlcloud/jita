@@ -331,6 +331,19 @@ func (a *App) createRequest(ctx context.Context, c client.Client, cfg *rest.Conf
 	return ar, nil
 }
 
+func isReadyDecision(ar *v1alpha1.AccessRequest) bool {
+	if ar.Status.Phase.IsTerminal() {
+		return true
+	}
+	if ar.Status.Phase != v1alpha1.PhaseGranted {
+		return false
+	}
+	if cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionCredentialPublished); cond != nil && cond.Status != metav1.ConditionTrue {
+		return false
+	}
+	return true
+}
+
 func waitForDecision(ctx context.Context, c client.WithWatch, namespace, name string) (*v1alpha1.AccessRequest, error) {
 	key := types.NamespacedName{Namespace: namespace, Name: name}
 
@@ -339,7 +352,7 @@ func waitForDecision(ctx context.Context, c client.WithWatch, namespace, name st
 		if err := c.Get(ctx, key, &current); err != nil {
 			return nil, err
 		}
-		if current.Status.Phase == v1alpha1.PhaseGranted || current.Status.Phase.IsTerminal() {
+		if isReadyDecision(&current) {
 			return &current, nil
 		}
 
@@ -388,7 +401,7 @@ func consumeWatch(ctx context.Context, watcher watch.Interface, name string) (*v
 				if !ok {
 					continue
 				}
-				if ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase.IsTerminal() {
+				if isReadyDecision(ar) {
 					return ar, false, nil
 				}
 			}
@@ -1111,18 +1124,41 @@ func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.Ac
 		return nil, nil, err
 	}
 
+	if ar.Spec.Released {
+		return nil, nil, fmt.Errorf("AccessRequest %s has been released", ar.Name)
+	}
+	if ar.Status.ExpiresAt != nil && !time.Now().Before(ar.Status.ExpiresAt.Time) {
+		return nil, nil, fmt.Errorf("AccessRequest %s has expired", ar.Name)
+	}
+
+	verifiedAR := ar
+	twoPhase := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionCredentialPublished) != nil
+	if twoPhase {
+		var err error
+		verifiedAR, err = waitForPublishedRequest(ctx, c, ar)
+		if err != nil {
+			return nil, nil, err
+		}
+		cred = verifiedAR.Status.Credential
+	}
+
 	var sec corev1.Secret
 	secKey := types.NamespacedName{
 		Namespace: cred.SecretRef.Namespace,
 		Name:      cred.SecretRef.Name,
 	}
-	if err := fetchCredentialSecret(ctx, c, ar, secKey, &sec); err != nil {
+	if err := fetchCredentialSecret(ctx, c, verifiedAR, secKey, &sec); err != nil {
 		return nil, nil, fmt.Errorf("read credential Secret %s/%s: %w",
 			cred.SecretRef.Namespace, cred.SecretRef.Name, err)
 	}
-	if err := credential.MatchesRequestMetadata(&sec, ar, ar.Status.Provider); err != nil {
+	if err := credential.MatchesRequestMetadata(&sec, verifiedAR, verifiedAR.Status.Provider); err != nil {
 		return nil, nil, fmt.Errorf("credential Secret %s/%s failed verification for AccessRequest %s: %w",
-			cred.SecretRef.Namespace, cred.SecretRef.Name, ar.Name, err)
+			cred.SecretRef.Namespace, cred.SecretRef.Name, verifiedAR.Name, err)
+	}
+	if twoPhase {
+		if _, err := verifyPublishedRequestOnce(ctx, c, verifiedAR); err != nil {
+			return nil, nil, err
+		}
 	}
 	payload, ok := sec.Data[cred.Key]
 	if !ok {
@@ -1156,14 +1192,96 @@ func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.Ac
 	return env, cleanup, nil
 }
 
+func checkLivePublishedRequest(expected, live *v1alpha1.AccessRequest) (ready bool, err error) {
+	if live.UID != expected.UID || !live.DeletionTimestamp.IsZero() {
+		return false, fmt.Errorf("AccessRequest %s was deleted or replaced", expected.Name)
+	}
+	if live.Spec.Released {
+		return false, fmt.Errorf("AccessRequest %s has been released", expected.Name)
+	}
+	if live.Status.Phase != v1alpha1.PhaseGranted {
+		return false, fmt.Errorf("AccessRequest %s is no longer granted (phase %s)", expected.Name, live.Status.Phase)
+	}
+	if live.Status.ExpiresAt == nil || !time.Now().Before(live.Status.ExpiresAt.Time) {
+		return false, fmt.Errorf("AccessRequest %s has expired", expected.Name)
+	}
+	if live.Status.Credential == nil || expected.Status.Credential == nil || *live.Status.Credential != *expected.Status.Credential {
+		return false, fmt.Errorf("AccessRequest %s credential reference changed", expected.Name)
+	}
+	cond := meta.FindStatusCondition(live.Status.Conditions, v1alpha1.ConditionCredentialPublished)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		return false, nil
+	}
+	if cond.ObservedGeneration != 0 && cond.ObservedGeneration != live.Generation {
+		return false, nil
+	}
+	return true, nil
+}
+
+func verifyPublishedRequestOnce(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest) (*v1alpha1.AccessRequest, error) {
+	if ar.Namespace == "" || ar.Name == "" {
+		return nil, errors.New("AccessRequest namespace and name are required for live publication verification")
+	}
+	var live v1alpha1.AccessRequest
+	if err := c.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: ar.Name}, &live); err != nil {
+		return nil, fmt.Errorf("verify live AccessRequest %s: %w", ar.Name, err)
+	}
+	ready, err := checkLivePublishedRequest(ar, &live)
+	if err != nil {
+		return nil, err
+	}
+	if !ready {
+		return nil, fmt.Errorf("credential for AccessRequest %s is not published and verified", ar.Name)
+	}
+	return &live, nil
+}
+
+// waitForPublishedRequest waits until a two-phase AccessRequest reports live
+// CredentialPublished=True on the same unreleased, unexpired Granted request
+// before allowing the CLI to read or materialize the Secret.
+func waitForPublishedRequest(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest) (*v1alpha1.AccessRequest, error) {
+	if ar.Namespace == "" || ar.Name == "" {
+		return nil, errors.New("AccessRequest namespace and name are required for live publication verification")
+	}
+	const (
+		maxWait = 5 * time.Second
+		poll    = 50 * time.Millisecond
+	)
+	key := types.NamespacedName{Namespace: ar.Namespace, Name: ar.Name}
+	deadline := time.Now().Add(maxWait)
+	for {
+		var live v1alpha1.AccessRequest
+		if err := c.Get(ctx, key, &live); err != nil {
+			return nil, fmt.Errorf("verify live AccessRequest %s: %w", ar.Name, err)
+		}
+		ready, err := checkLivePublishedRequest(ar, &live)
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			return &live, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("credential for AccessRequest %s was not published and verified before deadline", ar.Name)
+		}
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // fetchCredentialSecret reads the delivered Secret, briefly retrying Forbidden
-// responses while two-phase CredentialPublisher providers finish creating the
-// per-grant Role/RoleBinding right after PhaseGranted commits.
+// responses while RBAC propagation completes on an already verified grant.
 func fetchCredentialSecret(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest, secKey types.NamespacedName, out *corev1.Secret) error {
 	const (
 		maxWait = 5 * time.Second
 		poll    = 50 * time.Millisecond
 	)
+	twoPhase := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionCredentialPublished) != nil
 	deadline := time.Now().Add(maxWait)
 	for {
 		err := c.Get(ctx, secKey, out)
@@ -1173,7 +1291,11 @@ func fetchCredentialSecret(ctx context.Context, c client.Client, ar *v1alpha1.Ac
 		if ar.Namespace != "" && ar.Name != "" {
 			var cur v1alpha1.AccessRequest
 			if getErr := c.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: ar.Name}, &cur); getErr == nil {
-				if cur.Status.Phase != v1alpha1.PhaseGranted {
+				if twoPhase {
+					if _, checkErr := checkLivePublishedRequest(ar, &cur); checkErr != nil {
+						return checkErr
+					}
+				} else if cur.Status.Phase != v1alpha1.PhaseGranted {
 					return err
 				}
 			}

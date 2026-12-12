@@ -55,6 +55,7 @@ const (
 	AnnotationReason            = "jita.axolotl.cloud/reason"
 	AnnotationExpiresAt         = "jita.axolotl.cloud/expires-at"
 	AnnotationGrantHash         = "jita.axolotl.cloud/grant-hash"
+	AnnotationCatalogUID        = "jita.axolotl.cloud/catalog-uid"
 	AnnotationCatalogGeneration = "jita.axolotl.cloud/catalog-generation"
 	AnnotationRequestGeneration = "jita.axolotl.cloud/request-generation"
 	AnnotationRequesterUID      = "jita.axolotl.cloud/requester-uid"
@@ -243,10 +244,12 @@ func (s *SecretStore) Stage(ctx context.Context, gctx provider.GrantContext, dat
 	return nil
 }
 
-// Publish verifies that the staged immutable Secret for gctx exists and
-// matches gctx's expiry and config hash, then creates the single-secret Role
-// and RoleBinding granting read access to gctx.Requester.
-func (s *SecretStore) Publish(ctx context.Context, gctx provider.GrantContext, expectedKeys ...string) error {
+// PreparePublish verifies that the staged immutable Secret for gctx exists and
+// matches gctx's expiry, catalog version, and config hash, then ensures the
+// single-secret Role exists. It does NOT create the RoleBinding, so all
+// preparatory Secret and Role I/O finishes before the controller's final live
+// authorization check.
+func (s *SecretStore) PreparePublish(ctx context.Context, gctx provider.GrantContext, expectedKeys ...string) error {
 	if s.ProviderName == "" {
 		return fmt.Errorf("%w: credential store provider name is empty", provider.ErrPermanent)
 	}
@@ -281,7 +284,32 @@ func (s *SecretStore) Publish(ctx context.Context, gctx provider.GrantContext, e
 		}
 		return err
 	}
-	if err := s.ensureRoleBinding(ctx, gctx, ns, name); err != nil {
+	return nil
+}
+
+// Publish performs ONLY the final RoleBinding creation that enables requester
+// read access, with no preceding Secret, Role, or RoleBinding GET I/O, so
+// live authorization immediately precedes binding creation. Known pre-binding
+// rejections wrap provider.ErrPreBind; any ambiguous transport or server error
+// from Create is returned without ErrPreBind so the controller withdraws any
+// possibly committed binding before retrying.
+func (s *SecretStore) Publish(ctx context.Context, gctx provider.GrantContext) error {
+	if s.ProviderName == "" {
+		return fmt.Errorf("%w: %w: credential store provider name is empty", provider.ErrPreBind, provider.ErrPermanent)
+	}
+	if gctx.Request == nil || gctx.Request.UID == "" {
+		return fmt.Errorf("%w: %w: request UID is empty", provider.ErrPreBind, provider.ErrPermanent)
+	}
+	if err := s.ValidateNamespace(gctx.Requester.Namespace); err != nil {
+		return fmt.Errorf("%w: %w: %w", provider.ErrPreBind, provider.ErrPermanent, err)
+	}
+	if gctx.Requester.Name == "" {
+		return fmt.Errorf("%w: %w: requester ServiceAccount name is empty", provider.ErrPreBind, provider.ErrPermanent)
+	}
+
+	ns := gctx.Requester.Namespace
+	name := SecretName(s.ProviderName, gctx.Request.UID)
+	if err := s.createRoleBinding(ctx, gctx, ns, name); err != nil {
 		if errors.Is(err, provider.ErrPermanent) {
 			_ = s.Delete(ctx, gctx.Request)
 		}
@@ -290,10 +318,44 @@ func (s *SecretStore) Publish(ctx context.Context, gctx provider.GrantContext, e
 	return nil
 }
 
-// Ensure idempotently stages the immutable credential Secret and publishes
-// its single-secret Role and RoleBinding for gctx.Requester. Prefer splitting
-// Stage (in Provider.Grant) and Publish (in CredentialPublisher.Publish) when
-// used with AccessRequestReconciler so read access is gated on PhaseGranted.
+// Unpublish idempotently deletes only the owned RoleBinding for req within the
+// store's configured cleanup scope, withdrawing unverified read access while
+// leaving the staged Secret and Role intact for safe retry.
+func (s *SecretStore) Unpublish(ctx context.Context, req *v1alpha1.AccessRequest) error {
+	if req == nil || req.UID == "" || req.Spec.Requester.Namespace == "" {
+		return nil
+	}
+	scopeNS, restricted := s.cacheNamespaces()
+	if restricted && len(scopeNS) == 0 {
+		return nil
+	}
+	name := SecretName(s.ProviderName, req.UID)
+	targetNS := s.scopedDirectNamespaces(req, scopeNS, restricted)
+	var errs []error
+	for _, ns := range targetNS {
+		key := types.NamespacedName{Namespace: ns, Name: name}
+		var rb rbacv1.RoleBinding
+		if err := s.reader().Get(ctx, key, &rb); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			errs = append(errs, err)
+			continue
+		}
+		if OwnedBy(rb.Labels, req, s.ProviderName) {
+			if err := s.deleteOwned(ctx, &rb); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Ensure idempotently stages the immutable credential Secret, prepares its
+// single-secret Role, and publishes its RoleBinding for gctx.Requester. Prefer
+// splitting Stage (in Provider.Grant), PreparePublish, and Publish (in
+// CredentialPublisher) when used with AccessRequestReconciler so read access
+// is gated on PhaseGranted and immediate live authorization.
 func (s *SecretStore) Ensure(ctx context.Context, gctx provider.GrantContext, data map[string][]byte) error {
 	if err := s.Stage(ctx, gctx, data); err != nil {
 		return err
@@ -302,26 +364,49 @@ func (s *SecretStore) Ensure(ctx context.Context, gctx provider.GrantContext, da
 	for k := range data {
 		expectedKeys = append(expectedKeys, k)
 	}
-	return s.Publish(ctx, gctx, expectedKeys...)
+	if err := s.PreparePublish(ctx, gctx, expectedKeys...); err != nil {
+		return err
+	}
+	return s.Publish(ctx, gctx)
+}
+
+func (s *SecretStore) scopedDirectNamespaces(req *v1alpha1.AccessRequest, scopeNS []string, restricted bool) []string {
+	candidates := []string{req.Spec.Requester.Namespace}
+	if req.Status.Credential != nil &&
+		req.Status.Credential.SecretRef.Namespace != "" &&
+		!slices.Contains(candidates, req.Status.Credential.SecretRef.Namespace) {
+		candidates = append(candidates, req.Status.Credential.SecretRef.Namespace)
+	}
+	if !restricted {
+		return candidates
+	}
+	out := make([]string, 0, len(candidates))
+	for _, ns := range candidates {
+		if slices.Contains(scopeNS, ns) {
+			out = append(out, ns)
+		}
+	}
+	return out
 }
 
 // Delete idempotently removes the RoleBinding, Role, and Secret created by this
-// store for req. It performs direct deletion in the requester and recorded
-// credential namespaces plus a request-UID label-selector sweep across the
-// entire cleanup scope (Namespaces ∪ CleanupNamespaces, or cluster-wide when
-// unrestricted). It revokes RBAC before deleting the Secret, still attempts
-// Secret payload deletion if RBAC cleanup fails, and surfaces all errors.
+// store for req within the configured cleanup scope (Namespaces ∪
+// CleanupNamespaces when restricted, or cluster-wide when unrestricted). Once a
+// retired namespace has been drained via VerifyDrained and removed from both
+// Namespaces and CleanupNamespaces, Delete no longer queries that namespace so
+// retained terminal requests do not retry Forbidden indefinitely. It revokes
+// RBAC before deleting the Secret, still attempts Secret payload deletion if
+// RBAC cleanup fails, and surfaces all errors.
 func (s *SecretStore) Delete(ctx context.Context, req *v1alpha1.AccessRequest) error {
 	if req == nil || req.UID == "" || req.Spec.Requester.Namespace == "" {
 		return nil
 	}
-	name := SecretName(s.ProviderName, req.UID)
-	directNS := []string{req.Spec.Requester.Namespace}
-	if req.Status.Credential != nil &&
-		req.Status.Credential.SecretRef.Namespace != "" &&
-		!slices.Contains(directNS, req.Status.Credential.SecretRef.Namespace) {
-		directNS = append(directNS, req.Status.Credential.SecretRef.Namespace)
+	scopeNS, restricted := s.cacheNamespaces()
+	if restricted && len(scopeNS) == 0 {
+		return nil
 	}
+	name := SecretName(s.ProviderName, req.UID)
+	directNS := s.scopedDirectNamespaces(req, scopeNS, restricted)
 
 	var errs []error
 	for _, ns := range directNS {
@@ -343,22 +428,13 @@ func (s *SecretStore) Delete(ctx context.Context, req *v1alpha1.AccessRequest) e
 	}
 
 	sel := requestSelector(s.ProviderName, req.Namespace, req.Name, req.UID)
-	scopeNS, restricted := s.cacheNamespaces()
 	if !restricted {
 		if err := s.cleanupInNamespaces(ctx, s.reader(), sel, nil, ""); err != nil {
 			errs = append(errs, err)
 		}
-	} else {
-		sweepNS := slices.Clone(scopeNS)
-		for _, ns := range directNS {
-			if !slices.Contains(sweepNS, ns) {
-				sweepNS = append(sweepNS, ns)
-			}
-		}
-		if len(sweepNS) > 0 {
-			if err := s.cleanupInNamespaces(ctx, s.reader(), sel, sweepNS, ""); err != nil {
-				errs = append(errs, err)
-			}
+	} else if len(scopeNS) > 0 {
+		if err := s.cleanupInNamespaces(ctx, s.reader(), sel, scopeNS, ""); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -579,6 +655,9 @@ func (s *SecretStore) objectMeta(gctx provider.GrantContext, ns, name string) me
 	if gctx.Request.Spec.RequesterUID != "" {
 		annotations[AnnotationRequesterUID] = gctx.Request.Spec.RequesterUID
 	}
+	if gctx.CatalogUID != "" {
+		annotations[AnnotationCatalogUID] = string(gctx.CatalogUID)
+	}
 	if gctx.CatalogGeneration > 0 {
 		annotations[AnnotationCatalogGeneration] = strconv.FormatInt(gctx.CatalogGeneration, 10)
 	}
@@ -699,21 +778,8 @@ func (s *SecretStore) ensureRole(ctx context.Context, gctx provider.GrantContext
 	return nil
 }
 
-func (s *SecretStore) ensureRoleBinding(ctx context.Context, gctx provider.GrantContext, ns, name string) error {
+func (s *SecretStore) createRoleBinding(ctx context.Context, gctx provider.GrantContext, ns, name string) error {
 	key := types.NamespacedName{Namespace: ns, Name: name}
-
-	var existing rbacv1.RoleBinding
-	err := s.reader().Get(ctx, key, &existing)
-	if err == nil {
-		if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) || !matchesRoleBinding(&existing, name, gctx.Requester) {
-			return fmt.Errorf("existing RoleBinding %s/%s does not match AccessRequest %s", ns, name, gctx.Request.Name)
-		}
-		return nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return err
-	}
-
 	rb := &rbacv1.RoleBinding{
 		ObjectMeta: s.objectMeta(gctx, ns, name),
 		RoleRef:    secretRoleRef(name),
@@ -721,14 +787,21 @@ func (s *SecretStore) ensureRoleBinding(ctx context.Context, gctx provider.Grant
 	}
 	if err := s.Client.Create(ctx, rb); err != nil {
 		if apierrors.IsForbidden(err) {
-			return fmt.Errorf("%w: provider may not create credential RoleBinding in namespace %q: %w", provider.ErrPermanent, ns, err)
+			return fmt.Errorf("%w: %w: provider may not create credential RoleBinding in namespace %q: %w",
+				provider.ErrPreBind, provider.ErrPermanent, ns, err)
+		}
+		if apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) {
+			return fmt.Errorf("%w: %w: invalid credential RoleBinding in namespace %q: %w",
+				provider.ErrPreBind, provider.ErrPermanent, ns, err)
 		}
 		if apierrors.IsAlreadyExists(err) {
+			var existing rbacv1.RoleBinding
 			if getErr := s.reader().Get(ctx, key, &existing); getErr != nil {
 				return getErr
 			}
 			if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) || !matchesRoleBinding(&existing, name, gctx.Requester) {
-				return fmt.Errorf("existing RoleBinding %s/%s does not match AccessRequest %s", ns, name, gctx.Request.Name)
+				return fmt.Errorf("%w: existing RoleBinding %s/%s does not match AccessRequest %s",
+					provider.ErrGrantChanged, ns, name, gctx.Request.Name)
 			}
 			return nil
 		}
@@ -822,7 +895,7 @@ func grantFingerprint(gctx provider.GrantContext) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func matchesSecret(sec *corev1.Secret, expectedKeys []string, gctx provider.GrantContext, checkCatalogGeneration bool) bool {
+func matchesSecret(sec *corev1.Secret, expectedKeys []string, gctx provider.GrantContext, checkCatalogVersion bool) bool {
 	if sec.Type != corev1.SecretTypeOpaque || sec.Immutable == nil || !*sec.Immutable {
 		return false
 	}
@@ -840,8 +913,11 @@ func matchesSecret(sec *corev1.Secret, expectedKeys []string, gctx provider.Gran
 			return false
 		}
 	}
-	if checkCatalogGeneration && gctx.CatalogGeneration > 0 {
-		if sec.Annotations[AnnotationCatalogGeneration] != strconv.FormatInt(gctx.CatalogGeneration, 10) {
+	if checkCatalogVersion {
+		if gctx.CatalogUID != "" && sec.Annotations[AnnotationCatalogUID] != string(gctx.CatalogUID) {
+			return false
+		}
+		if gctx.CatalogGeneration > 0 && sec.Annotations[AnnotationCatalogGeneration] != strconv.FormatInt(gctx.CatalogGeneration, 10) {
 			return false
 		}
 	}

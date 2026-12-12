@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -103,8 +105,12 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 
-	expiresAt := metav1.NewTime(time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC))
+	expiresAt := metav1.NewTime(time.Now().UTC().Truncate(time.Second).Add(time.Hour))
+	expiresAtStr := expiresAt.UTC().Format(time.RFC3339)
 	req := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "talos-abc",
@@ -143,7 +149,7 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 			Annotations: map[string]string{
 				credential.AnnotationRequestGeneration: "1",
 				credential.AnnotationRequesterUID:      "sa-uid-1",
-				credential.AnnotationExpiresAt:         "2026-12-12T12:00:00Z",
+				credential.AnnotationExpiresAt:         expiresAtStr,
 			},
 		},
 		Immutable: &immutable,
@@ -263,6 +269,60 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects two-phase grant while CredentialPublished is False even if Secret is readable", func(t *testing.T) {
+		pendingAR := req.DeepCopy()
+		pendingAR.Status.Phase = v1alpha1.PhaseGranted
+		pendingAR.Status.Conditions = []metav1.Condition{
+			{
+				Type:   v1alpha1.ConditionCredentialPublished,
+				Status: metav1.ConditionFalse,
+				Reason: "PendingPublication",
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pendingAR, goodSecret).Build()
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		if _, _, err := materializeCredential(ctx, c, pendingAR); err == nil {
+			t.Fatal("expected error when CredentialPublished=False even though Secret GET succeeds")
+		}
+	})
+
+	t.Run("rejects two-phase grant revoked or released in live cluster state", func(t *testing.T) {
+		publishedAR := req.DeepCopy()
+		publishedAR.Status.Phase = v1alpha1.PhaseGranted
+		publishedAR.Status.Conditions = []metav1.Condition{
+			{
+				Type:               v1alpha1.ConditionCredentialPublished,
+				Status:             metav1.ConditionTrue,
+				Reason:             "Published",
+				ObservedGeneration: 1,
+			},
+		}
+		revokedLive := publishedAR.DeepCopy()
+		revokedLive.Status.Phase = v1alpha1.PhaseRevoked
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(revokedLive, goodSecret).Build()
+		if _, _, err := materializeCredential(context.Background(), c, publishedAR); err == nil {
+			t.Fatal("expected error when live AccessRequest is Revoked")
+		}
+
+		releasedLive := publishedAR.DeepCopy()
+		releasedLive.Spec.Released = true
+		c2 := fake.NewClientBuilder().WithScheme(scheme).WithObjects(releasedLive, goodSecret).Build()
+		if _, _, err := materializeCredential(context.Background(), c2, publishedAR); err == nil {
+			t.Fatal("expected error when live AccessRequest is Released")
+		}
+
+		c3 := fake.NewClientBuilder().WithScheme(scheme).WithObjects(publishedAR, goodSecret).Build()
+		env, cleanup, err := materializeCredential(context.Background(), c3, publishedAR)
+		if err != nil {
+			t.Fatalf("expected published two-phase grant to materialize, got %v", err)
+		}
+		cleanup()
+		if env["TALOSCONFIG"] == "" {
+			t.Fatal("expected TALOSCONFIG env var")
+		}
+	})
+
 	t.Run("cleanup does not block if child replaces file with FIFO", func(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(goodSecret).Build()
 		env, cleanup, err := materializeCredential(context.Background(), c, req)
@@ -294,11 +354,15 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 }
 
 type testCredProvider struct {
-	name   string
-	store  credential.SecretStore
-	key    string
-	envVar string
+	name         string
+	store        credential.SecretStore
+	key          string
+	envVar       string
+	mu           sync.Mutex
+	afterPublish func(ctx context.Context, gctx provider.GrantContext)
 }
+
+var _ provider.CredentialPublisher = (*testCredProvider)(nil)
 
 func (p *testCredProvider) Name() string                                    { return p.name }
 func (p *testCredProvider) ValidateGrantConfig(v1alpha1.CatalogGrant) error { return nil }
@@ -312,9 +376,27 @@ func (p *testCredProvider) CredentialRef(req *v1alpha1.AccessRequest, _ v1alpha1
 	return p.store.CredentialRef(req, p.key, p.envVar)
 }
 func (p *testCredProvider) Grant(ctx context.Context, gctx provider.GrantContext) error {
-	return p.store.Ensure(ctx, gctx, map[string][]byte{
+	return p.store.Stage(ctx, gctx, map[string][]byte{
 		p.key: []byte("talosconfig-for-" + gctx.Request.Name),
 	})
+}
+func (p *testCredProvider) PreparePublish(ctx context.Context, gctx provider.GrantContext) error {
+	return p.store.PreparePublish(ctx, gctx, p.key)
+}
+func (p *testCredProvider) Publish(ctx context.Context, gctx provider.GrantContext) error {
+	if err := p.store.Publish(ctx, gctx); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	hook := p.afterPublish
+	p.mu.Unlock()
+	if hook != nil {
+		hook(ctx, gctx)
+	}
+	return nil
+}
+func (p *testCredProvider) Unpublish(ctx context.Context, req *v1alpha1.AccessRequest) error {
+	return p.store.Unpublish(ctx, req)
 }
 func (p *testCredProvider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, _ string) error {
 	return p.store.Delete(ctx, req)
@@ -653,6 +735,72 @@ func TestCLICredentialDelivery(t *testing.T) {
 			if err := adminClient.Get(ctx, secKey, obj); !apierrors.IsNotFound(err) {
 				t.Fatalf("expected %T NotFound after jita run release, got %v", obj, err)
 			}
+		}
+	})
+
+	t.Run("jita run does not start child when post-verification revokes pending publication", func(t *testing.T) {
+		origCatalog := &v1alpha1.AccessCatalog{}
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, origCatalog); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+
+		marker := filepath.Join(t.TempDir(), "child-ran")
+		var mutated atomic.Bool
+		credProv.mu.Lock()
+		credProv.afterPublish = func(hookCtx context.Context, _ provider.GrantContext) {
+			if !mutated.CompareAndSwap(false, true) {
+				return
+			}
+			// Mutate catalog right after RoleBinding creation while
+			// CredentialPublished is still False so post-verification revokes.
+			var liveCat v1alpha1.AccessCatalog
+			if err := adminClient.Get(hookCtx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err != nil {
+				t.Errorf("get catalog in afterPublish: %v", err)
+				return
+			}
+			liveCat.Spec.Grants[0].DefaultDuration = metav1.Duration{Duration: 10 * time.Minute}
+			if err := adminClient.Update(hookCtx, &liveCat); err != nil {
+				t.Errorf("mutate catalog in afterPublish: %v", err)
+			}
+		}
+		credProv.mu.Unlock()
+		t.Cleanup(func() {
+			credProv.mu.Lock()
+			credProv.afterPublish = nil
+			credProv.mu.Unlock()
+			var liveCat v1alpha1.AccessCatalog
+			if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err == nil {
+				liveCat.Spec = origCatalog.Spec
+				_ = adminClient.Update(ctx, &liveCat)
+			}
+		})
+
+		done := make(chan struct {
+			stdout string
+			stderr string
+			err    error
+		}, 1)
+		go func() {
+			out, errOut, err := runCLI(t, ctx, requesterCfg,
+				"run", "talos-reader", "15m", "should not run", "--",
+				"sh", "-c", `touch "$1"`, "_", marker)
+			done <- struct {
+				stdout string
+				stderr string
+				err    error
+			}{stdout: out, stderr: errOut, err: err}
+		}()
+
+		reqName := findNewest(t, "talos-reader-")
+		if _, _, err := runCLI(t, ctx, approverCfg, "approve", "--yes", reqName); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		res := <-done
+		if res.err == nil {
+			t.Fatalf("expected jita run to fail when post-verification revokes, stdout=%q stderr=%q", res.stdout, res.stderr)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("child command MUST NOT start when post-verification revokes (marker stat err=%v)", err)
 		}
 	})
 }

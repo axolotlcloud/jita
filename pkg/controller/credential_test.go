@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -41,12 +42,16 @@ type fakeCredProvider struct {
 	overrideCredNS string
 	mu             sync.Mutex
 	grantCalls     int
+	prepareCalls   int
 	publishCalls   int
+	unpublishCalls int
 	revokeCalls    int
 	afterGrant     func(ctx context.Context, gctx provider.GrantContext)
+	afterPrepare   func(ctx context.Context, gctx provider.GrantContext)
 	beforePublish  func(ctx context.Context, gctx provider.GrantContext)
 	afterPublish   func(ctx context.Context, gctx provider.GrantContext)
 	publishErr     func(ctx context.Context, gctx provider.GrantContext) error
+	publishHook    func(ctx context.Context, gctx provider.GrantContext) error
 }
 
 var _ provider.CredentialPublisher = (*fakeCredProvider)(nil)
@@ -90,12 +95,27 @@ func (p *fakeCredProvider) Grant(ctx context.Context, gctx provider.GrantContext
 	return nil
 }
 
+func (p *fakeCredProvider) PreparePublish(ctx context.Context, gctx provider.GrantContext) error {
+	p.mu.Lock()
+	p.prepareCalls++
+	hook := p.afterPrepare
+	p.mu.Unlock()
+	if err := p.store.PreparePublish(ctx, gctx, p.key); err != nil {
+		return err
+	}
+	if hook != nil {
+		hook(ctx, gctx)
+	}
+	return nil
+}
+
 func (p *fakeCredProvider) Publish(ctx context.Context, gctx provider.GrantContext) error {
 	p.mu.Lock()
 	p.publishCalls++
 	beforeHook := p.beforePublish
 	afterHook := p.afterPublish
 	errFn := p.publishErr
+	customFn := p.publishHook
 	p.mu.Unlock()
 	if beforeHook != nil {
 		beforeHook(ctx, gctx)
@@ -105,13 +125,23 @@ func (p *fakeCredProvider) Publish(ctx context.Context, gctx provider.GrantConte
 			return err
 		}
 	}
-	if err := p.store.Publish(ctx, gctx, p.key); err != nil {
+	if customFn != nil {
+		return customFn(ctx, gctx)
+	}
+	if err := p.store.Publish(ctx, gctx); err != nil {
 		return err
 	}
 	if afterHook != nil {
 		afterHook(ctx, gctx)
 	}
 	return nil
+}
+
+func (p *fakeCredProvider) Unpublish(ctx context.Context, req *v1alpha1.AccessRequest) error {
+	p.mu.Lock()
+	p.unpublishCalls++
+	p.mu.Unlock()
+	return p.store.Unpublish(ctx, req)
 }
 
 func (p *fakeCredProvider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, _ string) error {
@@ -668,7 +698,7 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 		credProv.mu.Lock()
 		credProv.publishErr = func(_ context.Context, _ provider.GrantContext) error {
 			if attempts.Add(1) == 1 {
-				return errors.New("simulated transient publish apiserver error")
+				return fmt.Errorf("%w: simulated pre-bind apiserver error", provider.ErrPreBind)
 			}
 			return nil
 		}
@@ -707,6 +737,174 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 		}
 		revoked := waitPhase(ar.Name, v1alpha1.PhaseRevoked)
 		assertCredentialGone(revoked)
+	})
+
+	t.Run("authorization change after PreparePublish never creates RoleBinding", func(t *testing.T) {
+		origCatalog := &v1alpha1.AccessCatalog{}
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, origCatalog); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+		credProv.mu.Lock()
+		publishBefore := credProv.publishCalls
+		credProv.mu.Unlock()
+
+		var mutated atomic.Bool
+		credProv.mu.Lock()
+		credProv.afterPrepare = func(hookCtx context.Context, _ provider.GrantContext) {
+			if !mutated.CompareAndSwap(false, true) {
+				return
+			}
+			var liveCat v1alpha1.AccessCatalog
+			if err := adminClient.Get(hookCtx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err != nil {
+				t.Errorf("get catalog in afterPrepare hook: %v", err)
+				return
+			}
+			// Remove the requester subject AFTER PreparePublish (Secret check + Role
+			// creation) has completed, immediately before the final pre-bind check.
+			liveCat.Spec.Subjects = []v1alpha1.Subject{saSubjectEntry("other-requester", v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "nobody"})}
+			if err := adminClient.Update(hookCtx, &liveCat); err != nil {
+				t.Errorf("update catalog in afterPrepare hook: %v", err)
+			}
+		}
+		credProv.mu.Unlock()
+		t.Cleanup(func() {
+			credProv.mu.Lock()
+			credProv.afterPrepare = nil
+			credProv.mu.Unlock()
+			var liveCat v1alpha1.AccessCatalog
+			if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err == nil {
+				liveCat.Spec = origCatalog.Spec
+				_ = adminClient.Update(ctx, &liveCat)
+			}
+		})
+
+		ar := createAndApprove("cred-race-after-prepare", nil)
+		revoked := waitPhase(ar.Name, v1alpha1.PhaseRevoked)
+		assertCredentialGone(revoked)
+
+		credProv.mu.Lock()
+		publishAfter := credProv.publishCalls
+		credProv.mu.Unlock()
+		if publishAfter != publishBefore {
+			t.Fatalf("Publish (RoleBinding Create) must NEVER be called when authorization changes after PreparePublish (calls %d -> %d)", publishBefore, publishAfter)
+		}
+		// Restore catalog immediately for subsequent subtests.
+		var liveCat v1alpha1.AccessCatalog
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err != nil {
+			t.Fatalf("get catalog to restore: %v", err)
+		}
+		liveCat.Spec = origCatalog.Spec
+		if err := adminClient.Update(ctx, &liveCat); err != nil {
+			t.Fatalf("restore catalog: %v", err)
+		}
+	})
+
+	t.Run("recreated AccessCatalog with same generation between publish and post-verify revokes", func(t *testing.T) {
+		origCatalog := &v1alpha1.AccessCatalog{}
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, origCatalog); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+		var recreated atomic.Bool
+		credProv.mu.Lock()
+		credProv.afterPublish = func(hookCtx context.Context, _ provider.GrantContext) {
+			if !recreated.CompareAndSwap(false, true) {
+				return
+			}
+			// Delete and recreate AccessCatalog so metadata.generation resets to 1
+			// while UID changes.
+			if err := adminClient.Delete(hookCtx, &v1alpha1.AccessCatalog{
+				ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
+			}); err != nil {
+				t.Errorf("delete catalog in afterPublish: %v", err)
+				return
+			}
+			fresh := &v1alpha1.AccessCatalog{
+				ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
+				Spec:       origCatalog.Spec,
+			}
+			if err := adminClient.Create(hookCtx, fresh); err != nil {
+				t.Errorf("recreate catalog in afterPublish: %v", err)
+				return
+			}
+			// Re-mirror AccessProvider binding on the recreated catalog status.
+			fresh.Status = origCatalog.Status
+			if err := ctrlClient.Status().Update(hookCtx, fresh); err != nil {
+				t.Errorf("update recreated catalog status: %v", err)
+			}
+		}
+		credProv.mu.Unlock()
+		t.Cleanup(func() {
+			credProv.mu.Lock()
+			credProv.afterPublish = nil
+			credProv.mu.Unlock()
+		})
+
+		ar := createAndApprove("cred-race-recreated-catalog-uid", nil)
+		revoked := waitPhase(ar.Name, v1alpha1.PhaseRevoked)
+		assertCredentialGone(revoked)
+		if cond := meta.FindStatusCondition(revoked.Status.Conditions, v1alpha1.ConditionCredentialPublished); cond != nil && cond.Status == metav1.ConditionTrue {
+			t.Fatalf("expected CredentialPublished never True when AccessCatalog UID changed during publish, got %+v", cond)
+		}
+		// Wait for GrantStatusReconciler to re-validate the recreated catalog UID
+		// before subsequent subtests run.
+		waitUntil(t, 10*time.Second, "AccessProvider synced to recreated catalog UID", func() bool {
+			var curCat v1alpha1.AccessCatalog
+			var curAP v1alpha1.AccessProvider
+			if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &curCat); err != nil {
+				return false
+			}
+			if err := adminClient.Get(ctx, types.NamespacedName{Name: credProv.name}, &curAP); err != nil {
+				return false
+			}
+			return curAP.Status.ObservedCatalogUID == string(curCat.UID) && curAP.Status.ObservedCatalogGeneration == curCat.Generation
+		})
+	})
+
+	t.Run("ambiguous Publish error withdraws committed RoleBinding immediately before retry", func(t *testing.T) {
+		var attempts atomic.Int32
+		unpubBefore := 0
+		credProv.mu.Lock()
+		unpubBefore = credProv.unpublishCalls
+		credProv.publishHook = func(hookCtx context.Context, gctx provider.GrantContext) error {
+			if attempts.Add(1) == 1 {
+				// Commit the RoleBinding to the API server, then return a simulated
+				// lost-response/timeout error (not wrapping ErrPreBind).
+				if err := credProv.store.Publish(hookCtx, gctx); err != nil {
+					return err
+				}
+				return errors.New("simulated lost response after RoleBinding commit")
+			}
+			return credProv.store.Publish(hookCtx, gctx)
+		}
+		credProv.mu.Unlock()
+		t.Cleanup(func() {
+			credProv.mu.Lock()
+			credProv.publishHook = nil
+			credProv.mu.Unlock()
+		})
+
+		ar := createAndApprove("cred-ambiguous-publish", nil)
+		waitUntil(t, 10*time.Second, "CredentialPublished=True after ambiguous publish withdrawal and retry", func() bool {
+			var cur v1alpha1.AccessRequest
+			if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: ar.Name}, &cur); err != nil {
+				return false
+			}
+			cond := meta.FindStatusCondition(cur.Status.Conditions, v1alpha1.ConditionCredentialPublished)
+			return cur.Status.Phase == v1alpha1.PhaseGranted && cond != nil && cond.Status == metav1.ConditionTrue
+		})
+		credProv.mu.Lock()
+		unpubAfter := credProv.unpublishCalls
+		credProv.mu.Unlock()
+		if unpubAfter <= unpubBefore {
+			t.Fatalf("expected Unpublish to withdraw committed RoleBinding after ambiguous Publish error (calls %d -> %d)", unpubBefore, unpubAfter)
+		}
+		// Clean up.
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
+		if err := reqClient.Patch(ctx, ar, patch); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+		waitPhase(ar.Name, v1alpha1.PhaseReleased)
+		assertCredentialGone(ar)
 	})
 
 	t.Run("restart retiring last delivery namespace sweeps orphans under namespaced RBAC", func(t *testing.T) {
@@ -872,6 +1070,13 @@ func TestReconcileProvisionedCatalogReadErrorSpanningExpiryRequeuesPositive(t *t
 			GrantRef:  "ref",
 			GrantedAt: &grantedAt,
 			ExpiresAt: &expires,
+			Conditions: []metav1.Condition{
+				{
+					Type:   v1alpha1.ConditionCredentialPublished,
+					Status: metav1.ConditionTrue,
+					Reason: "Published",
+				},
+			},
 		},
 	}
 	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ar).Build()
@@ -898,6 +1103,98 @@ func TestReconcileProvisionedCatalogReadErrorSpanningExpiryRequeuesPositive(t *t
 	}
 	if res.RequeueAfter <= 0 {
 		t.Fatalf("expected positive RequeueAfter when catalog read error spans expiry, got %v", res.RequeueAfter)
+	}
+}
+
+// TestPendingPublicationWithdrawsLeftoverBindingWhenAuthUnavailable verifies
+// that if a crash or ambiguous write left a readable RoleBinding while
+// CredentialPublished=False (PendingPublication), and live authorization is
+// unavailable on retry (for example a catalog read failure), the controller
+// actively deletes the unverified RoleBinding while keeping the staged Secret
+// intact for retry.
+func TestPendingPublicationWithdrawsLeftoverBindingWhenAuthUnavailable(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	grantedAt := metav1.NewTime(baseTime.Add(-1 * time.Minute))
+	expires := metav1.NewTime(baseTime.Add(15 * time.Minute))
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "interrupted-ar", Namespace: "jita", UID: "uid-int", Generation: 1},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "cred-grant",
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"},
+			RequesterUID: "sa-uid-1",
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseGranted,
+			Provider:  "cred-test",
+			GrantRef:  "ref",
+			GrantedAt: &grantedAt,
+			ExpiresAt: &expires,
+			Conditions: []metav1.Condition{
+				{
+					Type:   v1alpha1.ConditionCredentialPublished,
+					Status: metav1.ConditionFalse,
+					Reason: "PendingPublication",
+				},
+			},
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ar).Build()
+	store := credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}
+	gctx := provider.GrantContext{
+		Request:   ar,
+		Requester: ar.Spec.Requester,
+		ExpiresAt: expires.Time,
+	}
+	// Simulate a crash right after RoleBinding Create committed, before
+	// post-verification and ConditionCredentialPublished=True were written.
+	if err := store.Ensure(context.Background(), gctx, map[string][]byte{"talosconfig": []byte("secret")}); err != nil {
+		t.Fatalf("seed leftover credential objects: %v", err)
+	}
+
+	key := types.NamespacedName{Namespace: "jita", Name: credential.SecretName("cred-test", ar.UID)}
+	if err := fc.Get(context.Background(), key, &rbacv1.RoleBinding{}); err != nil {
+		t.Fatalf("expected seeded RoleBinding to exist: %v", err)
+	}
+
+	reader := &failingCatalogReader{
+		Reader: fc,
+		err:    errors.New("simulated catalog read outage after restart"),
+	}
+	rec := &AccessRequestReconciler{
+		Client:    fc,
+		APIReader: reader,
+		Namespace: "jita",
+		Clock:     func() time.Time { return baseTime },
+	}
+	p := &fakeCredProvider{name: "cred-test", store: store, key: "talosconfig", envVar: "TALOSCONFIG"}
+	res, err := rec.reconcileProvisioned(context.Background(), ar, p)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("expected positive RequeueAfter, got %v", res.RequeueAfter)
+	}
+	// Leftover unverified RoleBinding MUST be withdrawn immediately.
+	if err := fc.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected leftover unverified RoleBinding deleted when auth unavailable, got %v", err)
+	}
+	// Staged Secret and Role remain intact for retry once auth recovers.
+	if err := fc.Get(context.Background(), key, &corev1.Secret{}); err != nil {
+		t.Fatalf("expected staged Secret preserved for retry, got %v", err)
+	}
+	if err := fc.Get(context.Background(), key, &rbacv1.Role{}); err != nil {
+		t.Fatalf("expected staged Role preserved for retry, got %v", err)
 	}
 }
 

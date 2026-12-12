@@ -397,27 +397,32 @@ func TestSecretStoreEnvtest(t *testing.T) {
 		t.Fatalf("expected stale Secret deleted on narrowed-config reuse failure, got %v", err)
 	}
 
-	// Narrowed namespace allowlist: IsActive flags ErrGrantChanged and Delete
-	// still removes objects in the dropped namespace instead of silently no-oping.
+	// Draining a retired namespace: moving "agents" from Namespaces into
+	// CleanupNamespaces flags active grants as ErrGrantChanged while Delete
+	// still removes objects in "agents" until VerifyDrained confirms zero left.
 	if err := store.Ensure(ctx, cfgCtx, map[string][]byte{"talosconfig": []byte("active")}); err != nil {
 		t.Fatalf("Ensure before namespace narrowing failed: %v", err)
 	}
 	narrowedStore := &SecretStore{
-		ProviderName: "talos",
-		Client:       providerClient,
-		APIReader:    providerClient,
-		Namespaces:   []string{"other-allowed-ns"},
+		ProviderName:      "talos",
+		Client:            providerClient,
+		APIReader:         providerClient,
+		Namespaces:        []string{"other-allowed-ns"},
+		CleanupNamespaces: []string{"agents"},
 	}
 	if active, err := narrowedStore.IsActive(ctx, cfgCtx, "talosconfig"); active || !errors.Is(err, provider.ErrGrantChanged) {
 		t.Fatalf("IsActive after namespace narrowed = (%v, %v), want (false, ErrGrantChanged)", active, err)
 	}
 	if err := narrowedStore.Delete(ctx, req); err != nil {
-		t.Fatalf("Delete after namespace narrowed failed: %v", err)
+		t.Fatalf("Delete while draining retired namespace failed: %v", err)
 	}
 	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.Secret{}} {
 		if err := adminClient.Get(ctx, key, obj); !apierrors.IsNotFound(err) {
-			t.Fatalf("expected %T deleted even after namespace narrowed, got %v", obj, err)
+			t.Fatalf("expected %T deleted while draining retired namespace, got %v", obj, err)
 		}
+	}
+	if err := narrowedStore.VerifyDrained(ctx, "agents"); err != nil {
+		t.Fatalf("VerifyDrained after draining Delete failed: %v", err)
 	}
 
 	// RBAC cleanup failure must still delete the Secret payload and surface the error.
@@ -561,20 +566,88 @@ func TestSecretStoreEnvtest(t *testing.T) {
 		t.Fatalf("deny-all CleanupOrphans failed: %v", err)
 	}
 
-	// Publish must reject a staged Secret when CatalogGeneration changed between
-	// Stage and Publish, deleting the stale Secret fail-closed.
+	// PreparePublish must reject a staged Secret when CatalogGeneration or
+	// CatalogUID changed between Stage and PreparePublish, deleting the stale
+	// Secret fail-closed without creating a RoleBinding.
 	genCtx1 := cfgCtx
+	genCtx1.CatalogUID = "cat-uid-1"
 	genCtx1.CatalogGeneration = 4
 	if err := store.Stage(ctx, genCtx1, map[string][]byte{"talosconfig": []byte("gen-4")}); err != nil {
 		t.Fatalf("Stage gen 4 failed: %v", err)
 	}
 	genCtx2 := genCtx1
 	genCtx2.CatalogGeneration = 5
-	if err := store.Publish(ctx, genCtx2, "talosconfig"); !errors.Is(err, provider.ErrPermanent) {
-		t.Fatalf("Publish with mismatched CatalogGeneration = %v, want ErrPermanent", err)
+	if err := store.PreparePublish(ctx, genCtx2, "talosconfig"); !errors.Is(err, provider.ErrPermanent) {
+		t.Fatalf("PreparePublish with mismatched CatalogGeneration = %v, want ErrPermanent", err)
 	}
 	if err := adminClient.Get(ctx, key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected stale Secret deleted on CatalogGeneration mismatch, got %v", err)
+	}
+
+	if err := store.Stage(ctx, genCtx1, map[string][]byte{"talosconfig": []byte("uid-1")}); err != nil {
+		t.Fatalf("Stage uid-1 failed: %v", err)
+	}
+	uidCtx2 := genCtx1
+	uidCtx2.CatalogUID = "cat-uid-2" // same generation, recreated catalog UID
+	if err := store.PreparePublish(ctx, uidCtx2, "talosconfig"); !errors.Is(err, provider.ErrPermanent) {
+		t.Fatalf("PreparePublish with mismatched CatalogUID = %v, want ErrPermanent", err)
+	}
+	if err := adminClient.Get(ctx, key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected stale Secret deleted on CatalogUID mismatch, got %v", err)
+	}
+
+	// Unpublish withdraws only the RoleBinding (revoking requester read access)
+	// while keeping the staged Secret and Role intact for retry.
+	if err := store.Ensure(ctx, genCtx1, map[string][]byte{"talosconfig": []byte("unpublish-test")}); err != nil {
+		t.Fatalf("Ensure for Unpublish test failed: %v", err)
+	}
+	if err := store.Unpublish(ctx, req); err != nil {
+		t.Fatalf("Unpublish failed: %v", err)
+	}
+	if err := adminClient.Get(ctx, key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected RoleBinding deleted by Unpublish, got %v", err)
+	}
+	if err := agentAClient.Get(ctx, key, &corev1.Secret{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected agent-a Forbidden after Unpublish, got %v", err)
+	}
+	if err := adminClient.Get(ctx, key, &corev1.Secret{}); err != nil {
+		t.Fatalf("expected staged Secret preserved by Unpublish, got %v", err)
+	}
+	if err := adminClient.Get(ctx, key, &rbacv1.Role{}); err != nil {
+		t.Fatalf("expected Role preserved by Unpublish, got %v", err)
+	}
+	if err := store.Delete(ctx, req); err != nil {
+		t.Fatalf("Delete after Unpublish test failed: %v", err)
+	}
+	if err := store.VerifyDrained(ctx, "agents"); err != nil {
+		t.Fatalf("VerifyDrained before RBAC drop failed: %v", err)
+	}
+
+	// After a verified drain, dropping the retired namespace from both Namespaces
+	// and CleanupNamespaces and removing its provider RBAC must let Delete succeed
+	// cleanly for retained terminal requests without retrying Forbidden forever.
+	if err := adminClient.Delete(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-cred-provider", Namespace: "agents"},
+	}); err != nil {
+		t.Fatalf("drop provider RoleBinding in retired namespace: %v", err)
+	}
+	// Sanity check: providerClient truly has no permissions in "agents" anymore.
+	if err := providerClient.List(ctx, &corev1.SecretList{}, client.InNamespace("agents")); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected providerClient Forbidden in retired namespace after RBAC drop, got %v", err)
+	}
+	retiredReq := req.DeepCopy()
+	retiredReq.Status.Credential = store.CredentialRef(req, "talosconfig", "TALOSCONFIG")
+	retiredStore := &SecretStore{
+		ProviderName: "talos",
+		Client:       providerClient,
+		APIReader:    providerClient,
+		Namespaces:   []string{"other-allowed-ns"},
+	}
+	if err := retiredStore.Delete(ctx, retiredReq); err != nil {
+		t.Fatalf("Delete for retained terminal request in retired namespace returned error after drain/RBAC removal: %v", err)
+	}
+	if err := denyAllStore.Delete(ctx, retiredReq); err != nil {
+		t.Fatalf("Delete in deny-all mode returned error after drain/RBAC removal: %v", err)
 	}
 }
 

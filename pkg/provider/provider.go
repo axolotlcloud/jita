@@ -31,6 +31,12 @@ var ErrPermanent = errors.New("permanent grant error")
 // a different role. The controller then revokes it.
 var ErrGrantChanged = errors.New("grant no longer matches the AccessCatalog")
 
+// ErrPreBind marks a Publish failure that occurred strictly before attempting
+// to create requester read access. Any Publish error that does not wrap
+// ErrPreBind is treated fail-closed as possibly committed so the controller
+// withdraws any unverified read access before retrying.
+var ErrPreBind = errors.New("pre-binding publish error")
+
 // GrantContext describes one validated grant to provision.
 type GrantContext struct {
 	Request *v1alpha1.AccessRequest
@@ -42,9 +48,11 @@ type GrantContext struct {
 	GrantRef  string
 	ExpiresAt time.Time
 	Remaining time.Duration
-	// CatalogGeneration is the AccessCatalog metadata.generation validated for
-	// this grant. Two-phase credential stores bind staged payloads to this
-	// generation so a catalog edit during staging blocks first publication.
+	// CatalogUID and CatalogGeneration identify the exact AccessCatalog object
+	// version validated for this grant. Two-phase credential stores bind staged
+	// payloads to both so a catalog edit or delete+recreate during staging
+	// blocks first publication.
+	CatalogUID        types.UID
 	CatalogGeneration int64
 }
 
@@ -116,8 +124,22 @@ type CredentialProvider interface {
 
 // CredentialPublisher is optionally implemented by credential providers that
 // stage the credential payload during Grant without granting requester read
-// access, and only publish read access in Publish after PhaseGranted is
-// committed and live AccessRequest authorization is rechecked.
+// access, and publish read access only after PhaseGranted is committed and
+// live authorization is rechecked immediately before binding.
 type CredentialPublisher interface {
+	// PreparePublish runs preparatory I/O (such as verifying the staged payload
+	// and creating the single-secret Role) before the final live authorization
+	// check, without granting requester read access.
+	PreparePublish(ctx context.Context, gctx GrantContext) error
+
+	// Publish performs only the final write that grants requester read access
+	// (such as creating the single-secret RoleBinding) immediately after live
+	// authorization. Wrap ErrPreBind when the write definitely did not occur;
+	// any other error is treated fail-closed as possibly committed.
 	Publish(ctx context.Context, gctx GrantContext) error
+
+	// Unpublish idempotently withdraws unverified requester read access (such
+	// as deleting the RoleBinding) while leaving the staged payload intact so
+	// PendingPublication can retry safely once live authorization succeeds.
+	Unpublish(ctx context.Context, req *v1alpha1.AccessRequest) error
 }
