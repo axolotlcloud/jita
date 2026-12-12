@@ -2165,6 +2165,456 @@ func TestMixedCredentialPublisherSkipsPublicationForNilCredentialRef(t *testing.
 	p.mu.Unlock()
 }
 
+type postBindStallClient struct {
+	client.Client
+	stallOnGet    bool
+	stallOnStatus bool
+
+	bindingCreated atomic.Bool
+	stalled        atomic.Bool
+	sawDeadline    atomic.Bool
+}
+
+type postBindStallWriter struct {
+	client.SubResourceWriter
+	parent *postBindStallClient
+}
+
+func (c *postBindStallClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if err := c.Client.Create(ctx, obj, opts...); err != nil {
+		return err
+	}
+	if _, ok := obj.(*rbacv1.RoleBinding); ok {
+		c.bindingCreated.Store(true)
+	}
+	return nil
+}
+
+func (c *postBindStallClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if c.stallOnGet && c.bindingCreated.Load() {
+		if _, ok := obj.(*v1alpha1.AccessRequest); ok && c.stalled.CompareAndSwap(false, true) {
+			if _, ok := ctx.Deadline(); ok {
+				c.sawDeadline.Store(true)
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *postBindStallClient) Status() client.SubResourceWriter {
+	return postBindStallWriter{SubResourceWriter: c.Client.Status(), parent: c}
+}
+
+func (w postBindStallWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if w.parent.stallOnStatus && w.parent.bindingCreated.Load() {
+		if ar, ok := obj.(*v1alpha1.AccessRequest); ok {
+			cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionCredentialPublished)
+			if cond != nil && cond.Status == metav1.ConditionTrue && w.parent.stalled.CompareAndSwap(false, true) {
+				if _, ok := ctx.Deadline(); ok {
+					w.parent.sawDeadline.Store(true)
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+func (c *postBindStallClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+// TestPublishPostBindStallTimesOutAndWithdrawsBindingWithoutExternalCancel
+// verifies that Publish, post-bind live verification, and the publication
+// status update all run under a short deadline capped by remaining grant
+// lifetime. When a post-bind read or status write stalls without any external
+// reconcile cancellation, the deadline fires and independent rollback removes
+// the committed RoleBinding.
+func TestPublishPostBindStallTimesOutAndWithdrawsBindingWithoutExternalCancel(t *testing.T) {
+	newFixture := func(t *testing.T, baseTime, expiresAt time.Time, stallGet, stallStatus bool) (
+		client.Client, *postBindStallClient, *AccessRequestReconciler, *fakeCredProvider, *v1alpha1.AccessRequest, client.ObjectKey,
+	) {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		for _, add := range []func(*runtime.Scheme) error{
+			corev1.AddToScheme,
+			rbacv1.AddToScheme,
+			v1alpha1.AddToScheme,
+		} {
+			if err := add(scheme); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		grantedAt := metav1.NewTime(baseTime.Add(-1 * time.Minute))
+		expires := metav1.NewTime(expiresAt)
+		approvedAt := metav1.NewTime(baseTime.Add(-2 * time.Minute))
+
+		reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+		sa := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+		}
+		grant := v1alpha1.CatalogGrant{
+			Name:            "cred-grant",
+			Provider:        "cred-test",
+			Target:          v1alpha1.TargetNone,
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		}
+		ac := &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+				Approvers: testApprovers(),
+				Grants:    []v1alpha1.CatalogGrant{grant},
+			},
+		}
+		ap := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+			},
+			Status: v1alpha1.AccessProviderStatus{
+				ObservedCatalogUID:        string(ac.UID),
+				ObservedCatalogGeneration: ac.Generation,
+				Grants: []v1alpha1.GrantValidationStatus{{
+					Name:               "cred-grant",
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation},
+					},
+				}},
+			},
+		}
+		secName := credential.SecretName("cred-test", "uid-postbind-stall")
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "postbind-stall-ar", Namespace: "jita", UID: "uid-postbind-stall", Generation: 1},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        "cred-grant",
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Subject:      subjectDetailsFor("agent-sub", reqSA),
+				Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+				Reason:       "post-bind stall deadline test",
+			},
+			Status: v1alpha1.AccessRequestStatus{
+				Phase:     v1alpha1.PhaseGranted,
+				Provider:  "cred-test",
+				GrantRef:  "secret/jita/" + secName,
+				GrantedAt: &grantedAt,
+				ExpiresAt: &expires,
+				Approvals: []v1alpha1.Approval{{
+					By:         "kubernetes:alice",
+					RecordedBy: "alice",
+					Entry:      "alice",
+					At:         approvedAt,
+					Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+				}},
+				Credential: &v1alpha1.CredentialRef{
+					SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: secName},
+					Key:       "talosconfig",
+					EnvVar:    "TALOSCONFIG",
+				},
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionFalse, Reason: "PendingPublication", ObservedGeneration: 1},
+				},
+			},
+		}
+
+		rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+		stageStore := credential.SecretStore{ProviderName: "cred-test", Client: rawFC, APIReader: rawFC}
+		if err := stageStore.Stage(context.Background(), provider.GrantContext{
+			Request:           ar,
+			Grant:             grant,
+			Requester:         ar.Spec.Requester,
+			ExpiresAt:         expires.Time,
+			CatalogUID:        ac.UID,
+			CatalogGeneration: ac.Generation,
+		}, map[string][]byte{"talosconfig": []byte("secret-bytes")}); err != nil {
+			t.Fatalf("Stage: %v", err)
+		}
+
+		fc := &postBindStallClient{
+			Client:        rawFC,
+			stallOnGet:    stallGet,
+			stallOnStatus: stallStatus,
+		}
+		p := &fakeCredProvider{
+			name:   "cred-test",
+			store:  credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc},
+			key:    "talosconfig",
+			envVar: "TALOSCONFIG",
+		}
+		rec := &AccessRequestReconciler{
+			Client:    fc,
+			APIReader: fc,
+			Namespace: "jita",
+			Providers: []provider.Provider{p},
+			Clock:     func() time.Time { return baseTime },
+		}
+		return rawFC, fc, rec, p, ar, client.ObjectKey{Namespace: "jita", Name: secName}
+	}
+
+	t.Run("post-bind verification read stalls until publishSequenceTimeout", func(t *testing.T) {
+		origSeq := publishSequenceTimeout
+		publishSequenceTimeout = 60 * time.Millisecond
+		t.Cleanup(func() { publishSequenceTimeout = origSeq })
+
+		baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		rawFC, fc, rec, p, ar, key := newFixture(t, baseTime, baseTime.Add(15*time.Minute), true, false)
+
+		start := time.Now()
+		_, err := rec.reconcileProvisioned(context.Background(), ar, p)
+		elapsed := time.Since(start)
+
+		if !fc.bindingCreated.Load() || !fc.stalled.Load() {
+			t.Fatalf("expected RoleBinding create + post-bind Get stall; bindingCreated=%v stalled=%v err=%v",
+				fc.bindingCreated.Load(), fc.stalled.Load(), err)
+		}
+		if !fc.sawDeadline.Load() {
+			t.Fatal("expected post-bind AccessRequest Get to receive a bounded context deadline")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded from stalled post-bind read, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected bounded completion near publishSequenceTimeout, took %s", elapsed)
+		}
+		if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected committed RoleBinding to be withdrawn after post-bind timeout, got %v", err)
+		}
+		if err := rawFC.Get(context.Background(), key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected staged Secret to be revoked after post-bind timeout, got %v", err)
+		}
+	})
+
+	t.Run("status update stalls and is capped by remaining grant lifetime", func(t *testing.T) {
+		origSeq := publishSequenceTimeout
+		publishSequenceTimeout = 5 * time.Second
+		t.Cleanup(func() { publishSequenceTimeout = origSeq })
+
+		expiresAt := time.Date(2026, 12, 12, 12, 0, 1, 0, time.UTC)
+		baseTime := expiresAt.Add(-80 * time.Millisecond)
+		rawFC, fc, rec, p, ar, key := newFixture(t, baseTime, expiresAt, false, true)
+
+		start := time.Now()
+		_, err := rec.reconcileProvisioned(context.Background(), ar, p)
+		elapsed := time.Since(start)
+
+		if !fc.bindingCreated.Load() || !fc.stalled.Load() {
+			t.Fatalf("expected RoleBinding create + Status().Update stall; bindingCreated=%v stalled=%v err=%v",
+				fc.bindingCreated.Load(), fc.stalled.Load(), err)
+		}
+		if !fc.sawDeadline.Load() {
+			t.Fatal("expected publication Status().Update to receive a bounded context deadline")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded from stalled status write, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected deadline capped by remaining grant lifetime (80ms), took %s", elapsed)
+		}
+		if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected committed RoleBinding to be withdrawn after status-write timeout, got %v", err)
+		}
+	})
+}
+
+// TestGrantedConfigDriftRevokesWhileProviderAcceptanceStale verifies that a
+// published credential whose catalog grant config was narrowed is immediately
+// revoked (both RoleBinding and Secret deleted) even when AccessProvider.status
+// is still stuck on the previous catalog generation, while an unrelated catalog
+// generation bump without config drift requeues without revoking.
+func TestGrantedConfigDriftRevokesWhileProviderAcceptanceStale(t *testing.T) {
+	runCase := func(t *testing.T, newConfig string, wantRevoked bool) {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		for _, add := range []func(*runtime.Scheme) error{
+			corev1.AddToScheme,
+			rbacv1.AddToScheme,
+			v1alpha1.AddToScheme,
+		} {
+			if err := add(scheme); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		grantedAt := metav1.NewTime(baseTime.Add(-1 * time.Minute))
+		expires := metav1.NewTime(baseTime.Add(15 * time.Minute))
+		approvedAt := metav1.NewTime(baseTime.Add(-2 * time.Minute))
+
+		reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+		sa := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+		}
+		oldGrant := v1alpha1.CatalogGrant{
+			Name:            "cred-grant",
+			Provider:        "cred-test",
+			Target:          v1alpha1.TargetNone,
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"scope":"broad"}`)},
+		}
+		newGrant := oldGrant
+		newGrant.Config = &apiextensionsv1.JSON{Raw: []byte(newConfig)}
+
+		// AccessCatalog is at generation 2, while AccessProvider.status is
+		// still at generation 1 (simulating a blocked status write).
+		ac := &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 2},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+				Approvers: testApprovers(),
+				Grants:    []v1alpha1.CatalogGrant{newGrant},
+			},
+		}
+		ap := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+			},
+			Status: v1alpha1.AccessProviderStatus{
+				ObservedCatalogUID:        string(ac.UID),
+				ObservedCatalogGeneration: 1,
+				Grants: []v1alpha1.GrantValidationStatus{{
+					Name:               "cred-grant",
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+					},
+				}},
+			},
+		}
+		secName := credential.SecretName("cred-test", "uid-stale-drift")
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "stale-drift-ar", Namespace: "jita", UID: "uid-stale-drift", Generation: 1},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        "cred-grant",
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Subject:      subjectDetailsFor("agent-sub", reqSA),
+				Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+				Reason:       "stale acceptance drift test",
+			},
+			Status: v1alpha1.AccessRequestStatus{
+				Phase:     v1alpha1.PhaseGranted,
+				Provider:  "cred-test",
+				GrantRef:  "secret/jita/" + secName,
+				GrantedAt: &grantedAt,
+				ExpiresAt: &expires,
+				Approvals: []v1alpha1.Approval{{
+					By:         "kubernetes:alice",
+					RecordedBy: "alice",
+					Entry:      "alice",
+					At:         approvedAt,
+					Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+				}},
+				Credential: &v1alpha1.CredentialRef{
+					SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: secName},
+					Key:       "talosconfig",
+					EnvVar:    "TALOSCONFIG",
+				},
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionTrue, Reason: "Published", ObservedGeneration: 1},
+				},
+			},
+		}
+
+		fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+		store := credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}
+		oldCtx := provider.GrantContext{
+			Request:           ar,
+			Grant:             oldGrant,
+			Requester:         ar.Spec.Requester,
+			ExpiresAt:         expires.Time,
+			CatalogUID:        ac.UID,
+			CatalogGeneration: 1,
+		}
+		if err := store.Stage(context.Background(), oldCtx, map[string][]byte{"talosconfig": []byte("broad-secret")}); err != nil {
+			t.Fatalf("Stage: %v", err)
+		}
+		if err := store.PreparePublish(context.Background(), oldCtx, "talosconfig"); err != nil {
+			t.Fatalf("PreparePublish: %v", err)
+		}
+		if err := store.Publish(context.Background(), oldCtx); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+
+		p := &fakeCredProvider{
+			name:   "cred-test",
+			store:  store,
+			key:    "talosconfig",
+			envVar: "TALOSCONFIG",
+		}
+		rec := &AccessRequestReconciler{
+			Client:    fc,
+			APIReader: fc,
+			Namespace: "jita",
+			Providers: []provider.Provider{p},
+			Clock:     func() time.Time { return baseTime },
+		}
+
+		res, err := rec.reconcileProvisioned(context.Background(), ar, p)
+		if err != nil {
+			t.Fatalf("reconcileProvisioned: %v", err)
+		}
+
+		var updated v1alpha1.AccessRequest
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &updated); err != nil {
+			t.Fatalf("get updated AccessRequest: %v", err)
+		}
+		key := client.ObjectKey{Namespace: "jita", Name: secName}
+
+		if wantRevoked {
+			if updated.Status.Phase != v1alpha1.PhaseRevoked {
+				t.Fatalf("expected PhaseRevoked on config drift while acceptance stale, got %s", updated.Status.Phase)
+			}
+			if err := fc.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected RoleBinding deleted on config drift while acceptance stale, got %v", err)
+			}
+			if err := fc.Get(context.Background(), key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected Secret deleted on config drift while acceptance stale, got %v", err)
+			}
+			return
+		}
+
+		if updated.Status.Phase != v1alpha1.PhaseGranted {
+			t.Fatalf("expected unchanged grant to stay PhaseGranted while acceptance stale, got %s", updated.Status.Phase)
+		}
+		if res.RequeueAfter <= 0 {
+			t.Fatalf("expected positive requeue while waiting for AccessProvider validation, got %+v", res)
+		}
+		if err := fc.Get(context.Background(), key, &rbacv1.RoleBinding{}); err != nil {
+			t.Fatalf("expected RoleBinding preserved for unchanged grant, got %v", err)
+		}
+		if err := fc.Get(context.Background(), key, &corev1.Secret{}); err != nil {
+			t.Fatalf("expected Secret preserved for unchanged grant, got %v", err)
+		}
+	}
+
+	t.Run("narrowed config revokes despite stale AccessProvider acceptance", func(t *testing.T) {
+		runCase(t, `{"scope":"narrow"}`, true)
+	})
+	t.Run("unrelated catalog bump requeues without revoking", func(t *testing.T) {
+		runCase(t, `{"scope":"broad"}`, false)
+	})
+}
+
 func TestCacheOptionsMixedProvidersOrderIndependent(t *testing.T) {
 	kubeProv := &kubeprovider.Provider{}
 	credProv := &fakeCredProvider{

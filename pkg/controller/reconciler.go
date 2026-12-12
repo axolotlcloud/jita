@@ -968,9 +968,6 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		log.FromContext(ctx).Error(check.transientErr, "recheck live grant authorization failed; retrying", "provider", p.Name())
 		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
 	}
-	if check.awaitingValidation {
-		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), providerValidationRetry), nil
-	}
 	if check.revokePhase != "" {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 			return ctrl.Result{}, err
@@ -979,8 +976,9 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	}
 
 	// Verify the current grant's live provider state and revoke on config drift
-	// BEFORE sweeping unrelated orphans, so an orphan-list error in another
-	// namespace can never keep a drifted credential readable.
+	// BEFORE checking awaitingValidation or sweeping unrelated orphans, so
+	// neither a lagging AccessProvider.status write nor an orphan-list error in
+	// another namespace can keep a drifted credential readable.
 	active, err := p.IsActive(ctx, r.grantContext(ar, check.validated, ac))
 	if errors.Is(err, provider.ErrGrantChanged) {
 		return r.revokeCatalogChanged(ctx, ar, p, err)
@@ -990,6 +988,10 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	}
 	if !active {
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantRevokedExternally", "grant is no longer active")
+	}
+
+	if check.awaitingValidation {
+		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), providerValidationRetry), nil
 	}
 
 	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
@@ -1178,9 +1180,6 @@ func (r *AccessRequestReconciler) evaluateGrantedState(
 	if accErr != nil {
 		return liveGrantCheck{transientErr: accErr}
 	}
-	if acceptance == grantAwaitingValidation {
-		return liveGrantCheck{awaitingValidation: true}
-	}
 	if acceptance == grantRejected {
 		return liveGrantCheck{
 			revokePhase:  v1alpha1.PhaseRevoked,
@@ -1226,10 +1225,29 @@ func (r *AccessRequestReconciler) evaluateGrantedState(
 		}
 	}
 
-	return liveGrantCheck{validated: validated}
+	return liveGrantCheck{
+		validated:          validated,
+		awaitingValidation: acceptance == grantAwaitingValidation,
+	}
 }
 
-var publishRollbackTimeout = 10 * time.Second
+var (
+	publishSequenceTimeout = 10 * time.Second
+	publishRollbackTimeout = 10 * time.Second
+)
+
+func (r *AccessRequestReconciler) publishSequenceContext(ctx context.Context, expiresAt time.Time) (context.Context, context.CancelFunc, bool) {
+	remaining := expiresAt.Sub(r.now())
+	if remaining <= 0 {
+		return nil, nil, false
+	}
+	d := publishSequenceTimeout
+	if remaining < d {
+		d = remaining
+	}
+	pubCtx, cancel := context.WithTimeout(ctx, d)
+	return pubCtx, cancel, true
+}
 
 func rollbackContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), publishRollbackTimeout)
@@ -1408,8 +1426,21 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 			"grant authorization or AccessCatalog changed before credential publication")
 	}
 
+	// Bound the entire create-through-status publication sequence by a short
+	// deadline (capped by remaining grant lifetime) so a stalled bind response,
+	// post-bind verification read, or status write cannot leave an unverified
+	// RoleBinding readable indefinitely before independent rollback runs.
+	pubCtx, pubCancel, stillActive := r.publishSequenceContext(ctx, pre.live.Status.ExpiresAt.Time)
+	if !stillActive {
+		if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
+			return ctrl.Result{}, revErr
+		}
+		return r.rollbackSetPhase(ctx, pre.live, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+	}
+	defer pubCancel()
+
 	// Step 5: publish read access (RoleBinding Create ONLY).
-	if err := pub.Publish(ctx, r.grantContext(pre.live, pre.validated, pre.ac)); err != nil {
+	if err := pub.Publish(pubCtx, r.grantContext(pre.live, pre.validated, pre.ac)); err != nil {
 		if errors.Is(err, provider.ErrPermanent) || errors.Is(err, provider.ErrGrantChanged) {
 			if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
 				return ctrl.Result{}, revErr
@@ -1434,7 +1465,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	// Step 6: post-publish verification immediately confirms catalog UID,
 	// catalog generation, request generation, expiry, requester, and effective
 	// grant did not change while creating the read binding.
-	post := r.evaluateLiveGrant(ctx, pre.live, p)
+	post := r.evaluateLiveGrant(pubCtx, pre.live, p)
 	drift := !post.ok() || !sameGrantAuthorization(pre, post)
 	if drift {
 		if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
@@ -1465,7 +1496,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	// attempting any follow-up AccessRequest read or full revocation so a
 	// stalled read can never starve withdrawal of the committed RoleBinding.
 	setCredentialPublishedCondition(post.live, metav1.ConditionTrue, "Published", "credential read access published and verified")
-	if err := r.Status().Update(ctx, post.live); err != nil {
+	if err := r.Status().Update(pubCtx, post.live); err != nil {
 		if unpubErr := r.rollbackUnpublish(ctx, pub, post.live); unpubErr != nil {
 			return ctrl.Result{}, errors.Join(err, unpubErr)
 		}
