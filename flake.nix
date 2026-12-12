@@ -22,7 +22,7 @@
         let
           jita = pkgs.buildGoModule {
             pname = "jita";
-            version = "0.1.0"; # x-release-please-version
+            version = "0.2.0"; # x-release-please-version
             src = ./.;
             subPackages = [ "cmd/jita" ];
             vendorHash = "sha256-D+mZFZxpNglc3O+ZDWuoWoCUf8WXgtRtx+zGW3mSDjU=";

@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.2.0](https://github.com/axolotlcloud/jita/compare/v0.1.0...v0.2.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* install jita from deploy/ and move samples to examples/ ([#14](https://github.com/axolotlcloud/jita/issues/14))
+* scope approvers by subject, default grant target from provider, and remove built-in namespace floor
+* add AccessProvider, IdentitySource, unified subjects, and approval list
+* replace requireRecentAuth with maxAge claim conditions and harden web auth
+* key approver entries by name, record single matched value, and raise limits
+* replace oidc and kubernetes approver keys with named sources and claim matching
+* move target filtering into providers and replace scope with target
+
+### Features
+
+* add AccessProvider, IdentitySource, unified subjects, and approval list ([3f71c91](https://github.com/axolotlcloud/jita/commit/3f71c9170f1ff14e92f317ffc7de072f9f9bbcc4))
+* install jita from deploy/ and move samples to examples/ ([#14](https://github.com/axolotlcloud/jita/issues/14)) ([b4afb99](https://github.com/axolotlcloud/jita/commit/b4afb999d8a65848463735abdb87d587247e7117))
+* key approver entries by name, record single matched value, and raise limits ([7cfe0a3](https://github.com/axolotlcloud/jita/commit/7cfe0a3d7a2b3c5e9bef6dd03cc55c8fbafca568))
+* **kubernetes:** add namespaceSelector to grant config ([b2863b9](https://github.com/axolotlcloud/jita/commit/b2863b979a25ac1455d5f2632cffd47e9fbcc853))
+* move target filtering into providers and replace scope with target ([f9424f8](https://github.com/axolotlcloud/jita/commit/f9424f85ae6d3cd86e939523733a0d7b90fc5d5f))
+* replace oidc and kubernetes approver keys with named sources and claim matching ([9306b58](https://github.com/axolotlcloud/jita/commit/9306b581fade500daae992a0af8779a03e80df16))
+* replace requireRecentAuth with maxAge claim conditions and harden web auth ([cefddc1](https://github.com/axolotlcloud/jita/commit/cefddc154107d246c24c2f6992d920746e1795c2))
+* scope approvers by subject, default grant target from provider, and remove built-in namespace floor ([6ac6563](https://github.com/axolotlcloud/jita/commit/6ac6563893b113f55c1ca4c2f9252c2405cbd8d5))
+
+
+### Bug Fixes
+
+* **controller:** keep expiry on time when provider validation retries ([1eec78c](https://github.com/axolotlcloud/jita/commit/1eec78c142689b86ab4052b62ad8a18c3ed10c7b))
+* **controller:** retry transient Validate errors and deny rejected requests early ([38e1f3e](https://github.com/axolotlcloud/jita/commit/38e1f3e0014675fbf7287c7d42bf7eef19233bff))
+* fail closed on unknown or unchecked claims and harden approver checks ([76adbd7](https://github.com/axolotlcloud/jita/commit/76adbd75939ac178afd5358509e0770ea235fd0d))
+* harden controller scoping, identity binding, requester uid, and cel cost bounds ([6ba7a03](https://github.com/axolotlcloud/jita/commit/6ba7a036df1cdfc5b140075e4e063cfa02ef0b1d))
+* harden ownerless cleanup, approval deadline, live source sync, and cookie versioning ([bb7f2d5](https://github.com/axolotlcloud/jita/commit/bb7f2d5b3be27af021acaa15d0a467f6820727a7))
+
+
+### Documentation
+
+* call RouterOS by its name ([7e0f5e5](https://github.com/axolotlcloud/jita/commit/7e0f5e58fe229de9d904ef1edb43dd2b016e700d))
+* name example providers in the readme ([8fe27c2](https://github.com/axolotlcloud/jita/commit/8fe27c213562508e2e860e33f27021dd0e56c12a))
+* restructure the readme and move reference material to docs/ ([c709073](https://github.com/axolotlcloud/jita/commit/c709073a511a7b381fe4d83dd650e1398a16adc3))
+* use e.g. in the example providers ([89b7764](https://github.com/axolotlcloud/jita/commit/89b7764753053d615f6d74c5d6f86bbcf2baf3d9))
+* use the full product names for example providers ([4947cc1](https://github.com/axolotlcloud/jita/commit/4947cc1d7724a9babef04f71c6c7ac9f6dbe314d))
+
 ## 0.1.0 (2026-12-11)
 
 
