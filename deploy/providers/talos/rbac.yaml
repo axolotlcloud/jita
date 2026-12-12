@@ -160,6 +160,15 @@ rules:
     verbs:
       - get
       - list
+  # Read-only kube-system Namespace check required by Talos SSA manifest sync.
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    resourceNames:
+      - kube-system
+    verbs:
+      - get
   # Preflight RBAC checks before starting live UpgradeK8s mutations.
   - apiGroups:
       - authorization.k8s.io
@@ -216,6 +225,22 @@ rules:
       - get
       - list
       - watch
+  - apiGroups:
+      - apps
+    resources:
+      - daemonsets
+    resourceNames:
+      - kube-proxy
+    verbs:
+      - get
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - coredns
+    verbs:
+      - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

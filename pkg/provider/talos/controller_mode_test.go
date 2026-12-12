@@ -672,3 +672,136 @@ func TestProviderControllerModeLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrRejected for UID mismatch, got %v", err)
 	}
 }
+
+func TestRevokeControllerMonotonicDurableSuccessAndTerminalSkip(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	t.Run("Revoke finalizes durable child Succeeded as Succeeded instead of Cancelled", func(t *testing.T) {
+		fin := metav1.NewTime(now)
+		tu := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-durable", Namespace: "jita", UID: "tu-uid-durable"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: "sa-uid-1",
+				Operation:    v1alpha1.TalosOperationReboot,
+				Nodes:        []string{"cp-1"},
+				Reboot:       &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			},
+			Status: v1alpha1.TalosUpgradeStatus{
+				Phase:             v1alpha1.TalosUpgradePhaseRunning,
+				AccessRequestName: "ar-durable",
+				AccessRequestUID:  "ar-uid-durable",
+				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+					Name:        "cp-1",
+					Endpoint:    "10.0.0.1:50000",
+					Phase:       v1alpha1.TalosNodePhaseSucceeded,
+					CompletedAt: &fin,
+					Message:     "reboot verified",
+				}},
+			},
+		}
+		fc := fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.TalosUpgrade{}).
+			WithObjects(tu).Build()
+		var revokeCalls, cancelActiveCalls int
+		p := New(Options{
+			UpgradeNamespace: "jita",
+			Clock:            func() time.Time { return now },
+		})
+		p.Client = fc
+		p.APIReader = fc
+		p.OnRevokeUpgrade = func(types.UID, types.UID) {
+			revokeCalls++
+		}
+		p.OnCancelActiveUpgrade = func(types.UID, types.UID) {
+			cancelActiveCalls++
+		}
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ar-durable", Namespace: "jita", UID: "ar-uid-durable"},
+		}
+		ref := ControllerGrantRef("jita", tu.Name, tu.UID)
+		if err := p.Revoke(context.Background(), ar, ref); err != nil {
+			t.Fatalf("Revoke: %v", err)
+		}
+		if revokeCalls != 0 {
+			t.Fatalf("expected OnRevokeUpgrade NOT called on durable success, got %d", revokeCalls)
+		}
+		if cancelActiveCalls != 1 {
+			t.Fatalf("expected OnCancelActiveUpgrade called once, got %d", cancelActiveCalls)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded finalized from durable child completion, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+	})
+
+	t.Run("Revoke on already-terminal upgrade skips OnRevokeUpgrade, and NotFound/UID-mismatch uses OnCancelActiveUpgrade", func(t *testing.T) {
+		tuTerm := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-term", Namespace: "jita", UID: "tu-uid-term"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: "sa-uid-1",
+				Operation:    v1alpha1.TalosOperationReboot,
+				Nodes:        []string{"cp-1"},
+				Reboot:       &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			},
+			Status: v1alpha1.TalosUpgradeStatus{
+				Phase:             v1alpha1.TalosUpgradePhaseSucceeded,
+				AccessRequestName: "ar-term",
+				AccessRequestUID:  "ar-uid-term",
+			},
+		}
+		fc := fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.TalosUpgrade{}).
+			WithObjects(tuTerm).Build()
+		var revokeCalls, cancelActiveCalls int
+		p := New(Options{
+			UpgradeNamespace: "jita",
+			Clock:            func() time.Time { return now },
+		})
+		p.Client = fc
+		p.APIReader = fc
+		p.OnRevokeUpgrade = func(types.UID, types.UID) {
+			revokeCalls++
+		}
+		p.OnCancelActiveUpgrade = func(types.UID, types.UID) {
+			cancelActiveCalls++
+		}
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ar-term", Namespace: "jita", UID: "ar-uid-term"},
+		}
+		// Terminal upgrade -> zero OnRevokeUpgrade calls, zero OnCancelActiveUpgrade calls.
+		if err := p.Revoke(context.Background(), ar, ControllerGrantRef("jita", tuTerm.Name, tuTerm.UID)); err != nil {
+			t.Fatalf("Revoke terminal: %v", err)
+		}
+		if revokeCalls != 0 || cancelActiveCalls != 0 {
+			t.Fatalf("expected zero cancel hooks for terminal upgrade, got revoke=%d active=%d", revokeCalls, cancelActiveCalls)
+		}
+
+		// Missing upgrade -> OnCancelActiveUpgrade only (no tombstone leak).
+		if err := p.Revoke(context.Background(), ar, ControllerGrantRef("jita", "missing-upg", "tu-uid-missing")); err != nil {
+			t.Fatalf("Revoke missing: %v", err)
+		}
+		if revokeCalls != 0 || cancelActiveCalls != 1 {
+			t.Fatalf("expected OnCancelActiveUpgrade only for missing upgrade, got revoke=%d active=%d", revokeCalls, cancelActiveCalls)
+		}
+
+		// Replaced upgrade (UID mismatch) -> OnCancelActiveUpgrade only (no tombstone leak).
+		if err := p.Revoke(context.Background(), ar, ControllerGrantRef("jita", tuTerm.Name, "tu-uid-old")); err != nil {
+			t.Fatalf("Revoke UID mismatch: %v", err)
+		}
+		if revokeCalls != 0 || cancelActiveCalls != 2 {
+			t.Fatalf("expected OnCancelActiveUpgrade only for UID mismatch, got revoke=%d active=%d", revokeCalls, cancelActiveCalls)
+		}
+	})
+}

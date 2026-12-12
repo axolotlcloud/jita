@@ -53,10 +53,17 @@ type Options struct {
 	EtcdSnapshotDir string
 
 	// OnRevokeUpgrade is called when an AccessRequest authorizing a
-	// TalosUpgrade is revoked, released, or expires so an in-flight execution
-	// for that exact (upgradeUID, accessRequestUID) binding can be cancelled
-	// immediately without cancelling another AccessRequest's authorized run.
+	// non-terminal TalosUpgrade is revoked, released, or expires so an
+	// in-flight execution for that exact (upgradeUID, accessRequestUID) binding
+	// can be cancelled immediately without cancelling another AccessRequest's
+	// authorized run.
 	OnRevokeUpgrade func(upgradeUID, accessRequestUID types.UID)
+
+	// OnCancelActiveUpgrade is an optional narrower hook invoked when the
+	// target TalosUpgrade is already missing or replaced by a different UID.
+	// It aborts any in-flight RPC for the exact pair without creating a
+	// cancellation tombstone. When nil, OnRevokeUpgrade is used as fallback.
+	OnCancelActiveUpgrade func(upgradeUID, accessRequestUID types.UID)
 
 	// Clock overrides the wall clock (for tests). Defaults to time.Now.
 	Clock func() time.Time
@@ -69,12 +76,13 @@ type Provider struct {
 	Client    client.Client
 	APIReader client.Reader
 
-	CASecret         types.NamespacedName
-	Store            credential.SecretStore
-	UpgradeNamespace string
-	EtcdSnapshotDir  string
-	OnRevokeUpgrade  func(upgradeUID, accessRequestUID types.UID)
-	Clock            func() time.Time
+	CASecret              types.NamespacedName
+	Store                 credential.SecretStore
+	UpgradeNamespace      string
+	EtcdSnapshotDir       string
+	OnRevokeUpgrade       func(upgradeUID, accessRequestUID types.UID)
+	OnCancelActiveUpgrade func(upgradeUID, accessRequestUID types.UID)
+	Clock                 func() time.Time
 }
 
 var (
@@ -132,10 +140,11 @@ func New(opts Options) *Provider {
 			Namespaces:        slices.Clone(opts.CredentialNamespaces),
 			CleanupNamespaces: slices.Clone(opts.CredentialCleanupNamespaces),
 		},
-		UpgradeNamespace: opts.UpgradeNamespace,
-		EtcdSnapshotDir:  opts.EtcdSnapshotDir,
-		OnRevokeUpgrade:  opts.OnRevokeUpgrade,
-		Clock:            opts.Clock,
+		UpgradeNamespace:      opts.UpgradeNamespace,
+		EtcdSnapshotDir:       opts.EtcdSnapshotDir,
+		OnRevokeUpgrade:       opts.OnRevokeUpgrade,
+		OnCancelActiveUpgrade: opts.OnCancelActiveUpgrade,
+		Clock:                 opts.Clock,
 	}
 }
 
@@ -541,6 +550,19 @@ func (p *Provider) grantController(ctx context.Context, gctx provider.GrantConte
 	return nil
 }
 
+func (p *Provider) cancelActiveOnly(upgradeUID, accessRequestUID types.UID) {
+	if upgradeUID == "" || accessRequestUID == "" {
+		return
+	}
+	if p.OnCancelActiveUpgrade != nil {
+		p.OnCancelActiveUpgrade(upgradeUID, accessRequestUID)
+		return
+	}
+	if p.OnRevokeUpgrade != nil {
+		p.OnRevokeUpgrade(upgradeUID, accessRequestUID)
+	}
+}
+
 func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessRequest, ns, name string, uid types.UID) error {
 	if p.Client == nil {
 		return nil
@@ -548,9 +570,7 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 	var tu v1alpha1.TalosUpgrade
 	if err := p.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &tu); err != nil {
 		if apierrors.IsNotFound(err) {
-			if p.OnRevokeUpgrade != nil && uid != "" && req.UID != "" {
-				p.OnRevokeUpgrade(uid, req.UID)
-			}
+			p.cancelActiveOnly(uid, req.UID)
 			return nil
 		}
 		return err
@@ -558,22 +578,45 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 	// Do not touch or cancel a TalosUpgrade bound to a different AccessRequest
 	// (for example when a competing AccessRequest rolls back).
 	if tu.UID != uid {
-		if p.OnRevokeUpgrade != nil && uid != "" && req.UID != "" {
-			p.OnRevokeUpgrade(uid, req.UID)
-		}
+		p.cancelActiveOnly(uid, req.UID)
 		return nil
 	}
 	if tu.Status.AccessRequestUID != req.UID {
 		return nil
-	}
-	if p.OnRevokeUpgrade != nil && req.UID != "" {
-		p.OnRevokeUpgrade(tu.UID, req.UID)
 	}
 	if tu.Status.Phase.IsTerminal() {
 		return nil
 	}
 
 	now := metav1.NewTime(p.now())
+	// If all durable child work already succeeded (for example the parent
+	// terminal status write failed transiently before authorization ended),
+	// finalize as Succeeded rather than misreporting completed work as Cancelled.
+	if HasDurableSuccess(&tu) {
+		tu.Status.Phase = v1alpha1.TalosUpgradePhaseSucceeded
+		tu.Status.CompletedAt = &now
+		tu.Status.CurrentNode = ""
+		if tu.Status.Message == "" && len(tu.Status.Nodes) > 0 {
+			tu.Status.Message = tu.Status.Nodes[len(tu.Status.Nodes)-1].Message
+		}
+		meta.SetStatusCondition(&tu.Status.Conditions, metav1.Condition{
+			Type:               v1alpha1.ConditionTalosUpgradeComplete,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: tu.Generation,
+			Reason:             string(v1alpha1.TalosUpgradePhaseSucceeded),
+			Message:            tu.Status.Message,
+		})
+		if err := p.Client.Status().Update(ctx, &tu); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		p.cancelActiveOnly(tu.UID, req.UID)
+		return nil
+	}
+
+	if p.OnRevokeUpgrade != nil && req.UID != "" {
+		p.OnRevokeUpgrade(tu.UID, req.UID)
+	}
+
 	tu.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
 	tu.Status.CompletedAt = &now
 	tu.Status.CurrentNode = ""

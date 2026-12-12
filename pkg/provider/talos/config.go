@@ -406,13 +406,47 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 	return nil
 }
 
-// UpgradePlan captures the exact resolved Talos API endpoints, etcd health
-// endpoints, and canonical SHA-256 plan digest for a TalosUpgrade evaluated
-// against a GrantConfig.
+// UpgradePlan captures the exact resolved Talos API endpoints, selected
+// control-plane endpoint (for UpgradeK8s), etcd health endpoints, and
+// canonical SHA-256 plan digest for a TalosUpgrade evaluated against a
+// GrantConfig.
 type UpgradePlan struct {
-	Digest        string
-	Endpoints     map[string]string
-	EtcdEndpoints []string
+	Digest               string
+	Endpoints            map[string]string
+	ControlPlaneNode     string
+	ControlPlaneEndpoint string
+	EtcdEndpoints        []string
+}
+
+// HasDurableSuccess reports whether tu is still non-terminal (Running) but all
+// durable child work for its operation has already been persisted as Succeeded
+// (for example, when the parent terminal status write failed transiently).
+// Finalizing such an upgrade is status-only and must never re-run mutations or
+// misreport the already-completed operation as Cancelled.
+func HasDurableSuccess(tu *v1alpha1.TalosUpgrade) bool {
+	if tu == nil || tu.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+		return false
+	}
+	switch tu.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot:
+		if len(tu.Spec.Nodes) == 0 || len(tu.Status.Nodes) != len(tu.Spec.Nodes) {
+			return false
+		}
+		for i := range tu.Status.Nodes {
+			if tu.Status.Nodes[i].Phase != v1alpha1.TalosNodePhaseSucceeded {
+				return false
+			}
+		}
+		return true
+	case v1alpha1.TalosOperationUpgradeK8s:
+		return len(tu.Status.Nodes) > 0 && tu.Status.Nodes[0].Phase == v1alpha1.TalosNodePhaseSucceeded
+	case v1alpha1.TalosOperationEtcdSnapshot:
+		return len(tu.Status.Nodes) > 0 &&
+			tu.Status.Nodes[0].Phase == v1alpha1.TalosNodePhaseSucceeded &&
+			tu.Status.EtcdSnapshot != nil
+	default:
+		return false
+	}
 }
 
 type canonicalPlanNode struct {
@@ -535,9 +569,11 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 	}
 	sum := sha256.Sum256(raw)
 	return &UpgradePlan{
-		Digest:        "sha256:" + hex.EncodeToString(sum[:]),
-		Endpoints:     resolved,
-		EtcdEndpoints: etcdEps,
+		Digest:               "sha256:" + hex.EncodeToString(sum[:]),
+		Endpoints:            resolved,
+		ControlPlaneNode:     cpNode,
+		ControlPlaneEndpoint: resolved[cpNode],
+		EtcdEndpoints:        etcdEps,
 	}, nil
 }
 
