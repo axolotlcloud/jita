@@ -13,6 +13,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1153,6 +1154,11 @@ func TestPendingPublicationWithdrawsLeftoverBindingWhenAuthUnavailable(t *testin
 			GrantRef:  "ref",
 			GrantedAt: &grantedAt,
 			ExpiresAt: &expires,
+			Credential: &v1alpha1.CredentialRef{
+				SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: credential.SecretName("cred-test", "uid-int")},
+				Key:       "talosconfig",
+				EnvVar:    "TALOSCONFIG",
+			},
 			Conditions: []metav1.Condition{
 				{
 					Type:   v1alpha1.ConditionCredentialPublished,
@@ -1297,6 +1303,11 @@ func TestPendingPublicationRecoveryWithdrawsBindingOnFailedOrphanSweep(t *testin
 			GrantRef:  "ref",
 			GrantedAt: &grantedAt,
 			ExpiresAt: &expires,
+			Credential: &v1alpha1.CredentialRef{
+				SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: credential.SecretName("cred-test", "uid-orphan-err")},
+				Key:       "talosconfig",
+				EnvVar:    "TALOSCONFIG",
+			},
 			Conditions: []metav1.Condition{
 				{
 					Type:   v1alpha1.ConditionCredentialPublished,
@@ -1523,6 +1534,635 @@ func TestPublishCancellationAfterCommitWithdrawsBinding(t *testing.T) {
 			}
 		})
 	}
+}
+
+type statusCancelAndStalledGetClient struct {
+	client.Client
+	cancelReconcile   context.CancelFunc
+	onStalledGetCheck func()
+	statusUpdateFired atomic.Bool
+	getStalled        atomic.Bool
+}
+
+type statusCancelWriter struct {
+	client.SubResourceWriter
+	parent *statusCancelAndStalledGetClient
+}
+
+func (c *statusCancelAndStalledGetClient) Status() client.SubResourceWriter {
+	return statusCancelWriter{SubResourceWriter: c.Client.Status(), parent: c}
+}
+
+func (w statusCancelWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if ar, ok := obj.(*v1alpha1.AccessRequest); ok {
+		cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionCredentialPublished)
+		if cond != nil && cond.Status == metav1.ConditionTrue {
+			w.parent.statusUpdateFired.Store(true)
+			w.parent.cancelReconcile()
+			return context.Canceled
+		}
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+func (c *statusCancelAndStalledGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.AccessRequest); ok && c.statusUpdateFired.Load() {
+		if c.onStalledGetCheck != nil {
+			c.onStalledGetCheck()
+		}
+		<-ctx.Done()
+		c.getStalled.Store(true)
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *statusCancelAndStalledGetClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+// TestPublishStatusUpdateCancelWithdrawsBindingBeforeStalledGet verifies that
+// when the CredentialPublished=True status update fails/cancels and a follow-up
+// AccessRequest Get stalls until its rollback timeout expires, the committed
+// RoleBinding is ALREADY withdrawn on its own dedicated rollback budget before
+// the stalled Get even begins.
+func TestPublishStatusUpdateCancelWithdrawsBindingBeforeStalledGet(t *testing.T) {
+	origTimeout := publishRollbackTimeout
+	publishRollbackTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { publishRollbackTimeout = origTimeout })
+
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	grantedAt := metav1.NewTime(baseTime.Add(-1 * time.Minute))
+	expires := metav1.NewTime(baseTime.Add(15 * time.Minute))
+	approvedAt := metav1.NewTime(baseTime.Add(-2 * time.Minute))
+
+	reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+	}
+	grant := v1alpha1.CatalogGrant{
+		Name:            "cred-grant",
+		Provider:        "cred-test",
+		Target:          v1alpha1.TargetNone,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+	}
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+			Approvers: testApprovers(),
+			Grants:    []v1alpha1.CatalogGrant{grant},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{
+				{
+					Name:               "cred-grant",
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation},
+					},
+				},
+			},
+		},
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "stalled-get-ar", Namespace: "jita", UID: "uid-stalled-get", Generation: 1},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "cred-grant",
+			Requester:    reqSA,
+			RequesterUID: "sa-uid-1",
+			Subject:      subjectDetailsFor("agent-sub", reqSA),
+			Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+			Reason:       "stalled get rollback test",
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseGranted,
+			Provider:  "cred-test",
+			GrantRef:  "secret/jita/" + credential.SecretName("cred-test", "uid-stalled-get"),
+			GrantedAt: &grantedAt,
+			ExpiresAt: &expires,
+			Approvals: []v1alpha1.Approval{
+				{
+					By:         "kubernetes:alice",
+					RecordedBy: "alice",
+					Entry:      "alice",
+					At:         approvedAt,
+					Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+				},
+			},
+			Credential: &v1alpha1.CredentialRef{
+				SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: credential.SecretName("cred-test", "uid-stalled-get")},
+				Key:       "talosconfig",
+				EnvVar:    "TALOSCONFIG",
+			},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionFalse, Reason: "PendingPublication"},
+			},
+		},
+	}
+
+	rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+	reconcileCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	key := types.NamespacedName{Namespace: "jita", Name: credential.SecretName("cred-test", ar.UID)}
+	var bindingGoneBeforeGet atomic.Bool
+	fc := &statusCancelAndStalledGetClient{
+		Client:          rawFC,
+		cancelReconcile: cancel,
+		onStalledGetCheck: func() {
+			if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); apierrors.IsNotFound(err) {
+				bindingGoneBeforeGet.Store(true)
+			}
+		},
+	}
+
+	store := credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}
+	stageCtx := provider.GrantContext{
+		Request:           ar,
+		Grant:             grant,
+		Requester:         ar.Spec.Requester,
+		ExpiresAt:         expires.Time,
+		CatalogUID:        ac.UID,
+		CatalogGeneration: ac.Generation,
+	}
+	if err := store.Stage(context.Background(), stageCtx, map[string][]byte{"talosconfig": []byte("secret")}); err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+
+	p := &fakeCredProvider{name: "cred-test", store: store, key: "talosconfig", envVar: "TALOSCONFIG"}
+	rec := &AccessRequestReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Namespace: "jita",
+		Providers: []provider.Provider{p},
+		Clock:     func() time.Time { return baseTime },
+	}
+
+	_, err := rec.reconcileProvisioned(reconcileCtx, ar, p)
+	if !fc.statusUpdateFired.Load() {
+		t.Fatalf("expected CredentialPublished=True Status().Update to run; err=%v", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from status update, got %v", err)
+	}
+	if !bindingGoneBeforeGet.Load() {
+		t.Fatal("expected committed RoleBinding to be withdrawn BEFORE the stalled follow-up AccessRequest Get")
+	}
+	if !fc.getStalled.Load() {
+		t.Fatal("expected follow-up AccessRequest Get to stall until its own rollback timeout")
+	}
+	if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected RoleBinding absent after status-update cancel + stalled Get, got %v", err)
+	}
+}
+
+// TestGrantedConfigDriftRevokesDespiteOrphanSweepFailure verifies that
+// reconcileGranted checks IsActive and revokes a published credential whose
+// effective catalog grant config drifted BEFORE sweeping unrelated orphans, so
+// an orphan-list error in another namespace cannot keep a broader credential
+// downloadable.
+func TestGrantedConfigDriftRevokesDespiteOrphanSweepFailure(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	grantedAt := metav1.NewTime(baseTime.Add(-1 * time.Minute))
+	expires := metav1.NewTime(baseTime.Add(15 * time.Minute))
+	approvedAt := metav1.NewTime(baseTime.Add(-2 * time.Minute))
+
+	reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+	}
+	oldGrant := v1alpha1.CatalogGrant{
+		Name:            "cred-grant",
+		Provider:        "cred-test",
+		Target:          v1alpha1.TargetNone,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config:          &apiextensionsv1.JSON{Raw: []byte(`{"scope":"broad"}`)},
+	}
+	newGrant := oldGrant
+	newGrant.Config = &apiextensionsv1.JSON{Raw: []byte(`{"scope":"narrow"}`)}
+
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 2},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+			Approvers: testApprovers(),
+			Grants:    []v1alpha1.CatalogGrant{newGrant},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{
+				{
+					Name:               "cred-grant",
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation},
+					},
+				},
+			},
+		},
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "drift-ar", Namespace: "jita", UID: "uid-drift", Generation: 1},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "cred-grant",
+			Requester:    reqSA,
+			RequesterUID: "sa-uid-1",
+			Subject:      subjectDetailsFor("agent-sub", reqSA),
+			Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+			Reason:       "config drift vs orphan sweep test",
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseGranted,
+			Provider:  "cred-test",
+			GrantRef:  "secret/jita/" + credential.SecretName("cred-test", "uid-drift"),
+			GrantedAt: &grantedAt,
+			ExpiresAt: &expires,
+			Approvals: []v1alpha1.Approval{
+				{
+					By:         "kubernetes:alice",
+					RecordedBy: "alice",
+					Entry:      "alice",
+					At:         approvedAt,
+					Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+				},
+			},
+			Credential: &v1alpha1.CredentialRef{
+				SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: credential.SecretName("cred-test", "uid-drift")},
+				Key:       "talosconfig",
+				EnvVar:    "TALOSCONFIG",
+			},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionTrue, Reason: "Published", ObservedGeneration: 1},
+			},
+		},
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+	store := credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}
+	oldCtx := provider.GrantContext{
+		Request:           ar,
+		Grant:             oldGrant,
+		Requester:         ar.Spec.Requester,
+		ExpiresAt:         expires.Time,
+		CatalogUID:        ac.UID,
+		CatalogGeneration: 1,
+	}
+	if err := store.Stage(context.Background(), oldCtx, map[string][]byte{"talosconfig": []byte("broad-secret")}); err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if err := store.PreparePublish(context.Background(), oldCtx, "talosconfig"); err != nil {
+		t.Fatalf("PreparePublish: %v", err)
+	}
+	if err := store.Publish(context.Background(), oldCtx); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	p := &fakeCredProvider{
+		name:       "cred-test",
+		store:      store,
+		key:        "talosconfig",
+		envVar:     "TALOSCONFIG",
+		cleanupErr: errors.New("unrelated cleanup namespace list failed"),
+	}
+	rec := &AccessRequestReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Namespace: "jita",
+		Providers: []provider.Provider{p},
+		Clock:     func() time.Time { return baseTime },
+	}
+
+	if _, err := rec.reconcileProvisioned(context.Background(), ar, p); err != nil {
+		t.Fatalf("reconcileProvisioned: %v", err)
+	}
+
+	var updated v1alpha1.AccessRequest
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &updated); err != nil {
+		t.Fatalf("get updated AccessRequest: %v", err)
+	}
+	if updated.Status.Phase != v1alpha1.PhaseRevoked {
+		t.Fatalf("expected PhaseRevoked on grant config drift despite failing orphan sweep, got %s", updated.Status.Phase)
+	}
+	key := types.NamespacedName{Namespace: "jita", Name: credential.SecretName("cred-test", ar.UID)}
+	if err := fc.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected RoleBinding deleted on config drift, got %v", err)
+	}
+	if err := fc.Get(context.Background(), key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected Secret deleted on config drift, got %v", err)
+	}
+}
+
+type mixedCredProvider struct {
+	fakeCredProvider
+	noCredGrant string
+
+	mu            sync.Mutex
+	activeNoCred  map[types.UID]bool
+	prepareCalls  map[types.UID]int
+	publishCalls  map[types.UID]int
+	unpubCallsMap map[types.UID]int
+}
+
+func (p *mixedCredProvider) CredentialRef(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) *v1alpha1.CredentialRef {
+	if grant.Name == p.noCredGrant {
+		return nil
+	}
+	return p.fakeCredProvider.CredentialRef(req, grant)
+}
+
+func (p *mixedCredProvider) NewGrantRef(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) string {
+	if grant.Name == p.noCredGrant {
+		return "controller/" + string(req.UID)
+	}
+	return p.fakeCredProvider.NewGrantRef(req, grant)
+}
+
+func (p *mixedCredProvider) Grant(ctx context.Context, gctx provider.GrantContext) error {
+	if gctx.Grant.Name == p.noCredGrant {
+		p.mu.Lock()
+		p.activeNoCred[gctx.Request.UID] = true
+		p.mu.Unlock()
+		return nil
+	}
+	return p.fakeCredProvider.Grant(ctx, gctx)
+}
+
+func (p *mixedCredProvider) PreparePublish(ctx context.Context, gctx provider.GrantContext) error {
+	p.mu.Lock()
+	p.prepareCalls[gctx.Request.UID]++
+	p.mu.Unlock()
+	return p.fakeCredProvider.PreparePublish(ctx, gctx)
+}
+
+func (p *mixedCredProvider) Publish(ctx context.Context, gctx provider.GrantContext) error {
+	p.mu.Lock()
+	p.publishCalls[gctx.Request.UID]++
+	p.mu.Unlock()
+	return p.fakeCredProvider.Publish(ctx, gctx)
+}
+
+func (p *mixedCredProvider) Unpublish(ctx context.Context, req *v1alpha1.AccessRequest) error {
+	p.mu.Lock()
+	p.unpubCallsMap[req.UID]++
+	p.mu.Unlock()
+	return p.fakeCredProvider.Unpublish(ctx, req)
+}
+
+func (p *mixedCredProvider) IsActive(ctx context.Context, gctx provider.GrantContext) (bool, error) {
+	if gctx.Grant.Name == p.noCredGrant {
+		p.mu.Lock()
+		active := p.activeNoCred[gctx.Request.UID]
+		p.mu.Unlock()
+		return active, nil
+	}
+	return p.fakeCredProvider.IsActive(ctx, gctx)
+}
+
+func (p *mixedCredProvider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, grantRef string) error {
+	if req.Spec.Grant == p.noCredGrant {
+		p.mu.Lock()
+		delete(p.activeNoCred, req.UID)
+		p.mu.Unlock()
+		return nil
+	}
+	return p.fakeCredProvider.Revoke(ctx, req, grantRef)
+}
+
+// TestMixedCredentialPublisherSkipsPublicationForNilCredentialRef verifies that
+// a provider implementing CredentialPublisher can serve both credential-bearing
+// grants (two-phase publish) and credential-less grants (nil CredentialRef,
+// single-phase) without stalling or revoking the credential-less grant on
+// activation or resume from Granted.
+func TestMixedCredentialPublisherSkipsPublicationForNilCredentialRef(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	approvedAt := metav1.NewTime(baseTime.Add(-1 * time.Minute))
+	reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+	}
+
+	noCredGrant := v1alpha1.CatalogGrant{
+		Name:            "controller-grant",
+		Provider:        "mixed-prov",
+		Target:          v1alpha1.TargetNone,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+	}
+	credGrant := v1alpha1.CatalogGrant{
+		Name:            "cred-grant",
+		Provider:        "mixed-prov",
+		Target:          v1alpha1.TargetNone,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+	}
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+			Approvers: testApprovers(),
+			Grants:    []v1alpha1.CatalogGrant{noCredGrant, credGrant},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "mixed-prov"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "mixed-prov"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{
+				{
+					Name:               noCredGrant.Name,
+					ObservedCatalogUID: string(ac.UID),
+					Conditions:         []metav1.Condition{{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation}},
+				},
+				{
+					Name:               credGrant.Name,
+					ObservedCatalogUID: string(ac.UID),
+					Conditions:         []metav1.Condition{{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation}},
+				},
+			},
+		},
+	}
+
+	makeApprovedAR := func(name string, uid types.UID, grantName string) *v1alpha1.AccessRequest {
+		return &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              name,
+				Namespace:         "jita",
+				UID:               uid,
+				Generation:        1,
+				ResourceVersion:   "1",
+				CreationTimestamp: metav1.NewTime(baseTime.Add(-2 * time.Minute)),
+			},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        grantName,
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Subject:      subjectDetailsFor("agent-sub", reqSA),
+				Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+				Reason:       "mixed provider test",
+			},
+			Status: v1alpha1.AccessRequestStatus{
+				Phase: v1alpha1.PhaseApproved,
+				Approvals: []v1alpha1.Approval{
+					{
+						By:         "kubernetes:alice",
+						RecordedBy: "alice",
+						Entry:      "alice",
+						At:         approvedAt,
+						Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+					},
+				},
+			},
+		}
+	}
+
+	noCredAR := makeApprovedAR("no-cred-ar", "uid-nocred", noCredGrant.Name)
+	credAR := makeApprovedAR("cred-ar", "uid-cred", credGrant.Name)
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(noCredAR, credAR).WithObjects(sa, ac, ap, noCredAR, credAR).Build()
+	p := &mixedCredProvider{
+		fakeCredProvider: fakeCredProvider{
+			name:   "mixed-prov",
+			store:  credential.SecretStore{ProviderName: "mixed-prov", Client: fc, APIReader: fc},
+			key:    "talosconfig",
+			envVar: "TALOSCONFIG",
+		},
+		noCredGrant:   noCredGrant.Name,
+		activeNoCred:  map[types.UID]bool{},
+		prepareCalls:  map[types.UID]int{},
+		publishCalls:  map[types.UID]int{},
+		unpubCallsMap: map[types.UID]int{},
+	}
+	rec := &AccessRequestReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Namespace: "jita",
+		Providers: []provider.Provider{p},
+		Clock:     func() time.Time { return baseTime },
+	}
+
+	// 1. Activate the credential-less grant and resume it from Granted.
+	if _, err := rec.reconcileApproved(context.Background(), noCredAR, ac, p); err != nil {
+		t.Fatalf("reconcileApproved(no-cred): %v", err)
+	}
+	var liveNoCred v1alpha1.AccessRequest
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(noCredAR), &liveNoCred); err != nil {
+		t.Fatalf("get no-cred AR: %v", err)
+	}
+	if liveNoCred.Status.Phase != v1alpha1.PhaseGranted {
+		t.Fatalf("expected no-cred PhaseGranted, got %s", liveNoCred.Status.Phase)
+	}
+	if liveNoCred.Status.Credential != nil {
+		t.Fatalf("expected nil status.credential for controller-only grant, got %+v", liveNoCred.Status.Credential)
+	}
+	if cond := meta.FindStatusCondition(liveNoCred.Status.Conditions, v1alpha1.ConditionCredentialPublished); cond != nil {
+		t.Fatalf("expected no CredentialPublished condition for controller-only grant, got %+v", cond)
+	}
+
+	// Resume from Granted (simulating controller restart or steady-state reconcile).
+	if _, err := rec.reconcileProvisioned(context.Background(), &liveNoCred, p); err != nil {
+		t.Fatalf("reconcileProvisioned(no-cred resume): %v", err)
+	}
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(noCredAR), &liveNoCred); err != nil {
+		t.Fatalf("get resumed no-cred AR: %v", err)
+	}
+	if liveNoCred.Status.Phase != v1alpha1.PhaseGranted {
+		t.Fatalf("expected resumed no-cred AR to stay PhaseGranted, got %s", liveNoCred.Status.Phase)
+	}
+	p.mu.Lock()
+	if p.prepareCalls[noCredAR.UID] != 0 || p.publishCalls[noCredAR.UID] != 0 || p.unpubCallsMap[noCredAR.UID] != 0 {
+		t.Fatalf("expected zero publication calls for nil CredentialRef grant, got prepare=%d publish=%d unpublish=%d",
+			p.prepareCalls[noCredAR.UID], p.publishCalls[noCredAR.UID], p.unpubCallsMap[noCredAR.UID])
+	}
+	p.mu.Unlock()
+
+	// 2. Verify the credential-bearing grant on the SAME provider still uses two-phase publication.
+	if _, err := rec.reconcileApproved(context.Background(), credAR, ac, p); err != nil {
+		t.Fatalf("reconcileApproved(cred): %v", err)
+	}
+	var liveCred v1alpha1.AccessRequest
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(credAR), &liveCred); err != nil {
+		t.Fatalf("get cred AR: %v", err)
+	}
+	if liveCred.Status.Phase != v1alpha1.PhaseGranted {
+		t.Fatalf("expected cred PhaseGranted, got %s", liveCred.Status.Phase)
+	}
+	if liveCred.Status.Credential == nil {
+		t.Fatal("expected non-nil status.credential for credential-bearing grant")
+	}
+	cond := meta.FindStatusCondition(liveCred.Status.Conditions, v1alpha1.ConditionCredentialPublished)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("expected CredentialPublished=True for credential-bearing grant, got %+v", cond)
+	}
+	p.mu.Lock()
+	if p.prepareCalls[credAR.UID] != 1 || p.publishCalls[credAR.UID] != 1 {
+		t.Fatalf("expected prepare=1 publish=1 for credential-bearing grant, got prepare=%d publish=%d",
+			p.prepareCalls[credAR.UID], p.publishCalls[credAR.UID])
+	}
+	p.mu.Unlock()
 }
 
 func TestCacheOptionsMixedProvidersOrderIndependent(t *testing.T) {

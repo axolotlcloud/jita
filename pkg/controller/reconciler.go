@@ -367,7 +367,7 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 	// failure actively withdraws any unverified RoleBinding left by an
 	// ambiguous write or crash/restart.
 	if ar.Status.Phase == v1alpha1.PhaseGranted {
-		if pub, isPub := p.(provider.CredentialPublisher); isPub && !isCredentialPublished(ar) {
+		if pub, isPub := credentialPublisherFor(p, ar); isPub && !isCredentialPublished(ar) {
 			return r.publishAndVerifyCredential(ctx, ar, p, pub)
 		}
 	}
@@ -881,7 +881,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return ctrl.Result{}, err
 	}
 
-	pub, isPub := p.(provider.CredentialPublisher)
+	pub, isPub := credentialPublisherFor(p, ar)
 	ar.Status.Phase = v1alpha1.PhaseGranted
 	setGrantedCondition(ar, metav1.ConditionTrue, "Granted", fmt.Sprintf("grant %s active until %s", ar.Status.GrantRef, ar.Status.ExpiresAt.UTC().Format(time.RFC3339)))
 	if isPub {
@@ -889,9 +889,10 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	}
 	if err := r.Status().Update(ctx, ar); err != nil {
 		// Roll back the just-provisioned or staged grant on any lost activation
-		// (for example a concurrent revoke/release conflict or deletion) so no
-		// binding or credential stays live without a Granted status.
-		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+		// (for example a concurrent revoke/release conflict, deletion, or
+		// cancellation) using an independent rollback context so no binding or
+		// credential stays live without a Granted status.
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, errors.Join(err, revErr)
 		}
 		if apierrors.IsNotFound(err) {
@@ -958,7 +959,7 @@ func credentialRefEqual(a, b *v1alpha1.CredentialRef) bool {
 // catalog no longer allows it, or completes pending two-phase credential
 // publication after fresh live authorization checks.
 func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, p provider.Provider) (ctrl.Result, error) {
-	if pub, isPub := p.(provider.CredentialPublisher); isPub && !isCredentialPublished(ar) {
+	if pub, isPub := credentialPublisherFor(p, ar); isPub && !isCredentialPublished(ar) {
 		return r.publishAndVerifyCredential(ctx, ar, p, pub)
 	}
 
@@ -977,10 +978,9 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		return r.setPhase(ctx, ar, check.revokePhase, metav1.ConditionFalse, check.revokeReason, check.revokeMsg)
 	}
 
-	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
-		return ctrl.Result{}, err
-	}
-
+	// Verify the current grant's live provider state and revoke on config drift
+	// BEFORE sweeping unrelated orphans, so an orphan-list error in another
+	// namespace can never keep a drifted credential readable.
 	active, err := p.IsActive(ctx, r.grantContext(ar, check.validated, ac))
 	if errors.Is(err, provider.ErrGrantChanged) {
 		return r.revokeCatalogChanged(ctx, ar, p, err)
@@ -990,6 +990,10 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	}
 	if !active {
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantRevokedExternally", "grant is no longer active")
+	}
+
+	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), 0), nil
@@ -1225,10 +1229,42 @@ func (r *AccessRequestReconciler) evaluateGrantedState(
 	return liveGrantCheck{validated: validated}
 }
 
-const publishRollbackTimeout = 10 * time.Second
+var publishRollbackTimeout = 10 * time.Second
 
 func rollbackContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), publishRollbackTimeout)
+}
+
+func credentialPublisherFor(p provider.Provider, ar *v1alpha1.AccessRequest) (provider.CredentialPublisher, bool) {
+	if ar.Status.Credential == nil {
+		return nil, false
+	}
+	pub, ok := p.(provider.CredentialPublisher)
+	return pub, ok
+}
+
+func (r *AccessRequestReconciler) rollbackUnpublish(ctx context.Context, pub provider.CredentialPublisher, ar *v1alpha1.AccessRequest) error {
+	rbCtx, cancel := rollbackContext(ctx)
+	defer cancel()
+	return pub.Unpublish(rbCtx, ar)
+}
+
+func (r *AccessRequestReconciler) rollbackRevoke(ctx context.Context, p provider.Provider, ar *v1alpha1.AccessRequest) error {
+	rbCtx, cancel := rollbackContext(ctx)
+	defer cancel()
+	return p.Revoke(rbCtx, ar, ar.Status.GrantRef)
+}
+
+func (r *AccessRequestReconciler) rollbackSetPhase(
+	ctx context.Context,
+	ar *v1alpha1.AccessRequest,
+	phase v1alpha1.Phase,
+	status metav1.ConditionStatus,
+	reason, msg string,
+) (ctrl.Result, error) {
+	rbCtx, cancel := rollbackContext(ctx)
+	defer cancel()
+	return r.setPhase(rbCtx, ar, phase, status, reason, msg)
 }
 
 func sameGrantAuthorization(a, b liveGrantCheck) bool {
@@ -1247,9 +1283,7 @@ func (r *AccessRequestReconciler) withdrawUnverifiedAndRequeue(
 	causeErr error,
 	retryDelay time.Duration,
 ) (ctrl.Result, error) {
-	rbCtx, cancel := rollbackContext(ctx)
-	defer cancel()
-	if unpubErr := pub.Unpublish(rbCtx, ar); unpubErr != nil {
+	if unpubErr := r.rollbackUnpublish(ctx, pub, ar); unpubErr != nil {
 		return ctrl.Result{}, errors.Join(causeErr, unpubErr)
 	}
 	if ar.Status.ExpiresAt != nil {
@@ -1274,15 +1308,15 @@ func (r *AccessRequestReconciler) withdrawUnverifiedAndRequeue(
 //     immediately before pub.Publish, with zero intervening I/O.
 //  4. Call pub.Publish (RoleBinding Create ONLY). Treat any error not wrapping
 //     provider.ErrPreBind as possibly committed and immediately withdraw
-//     unverified read access via pub.Unpublish using a short bounded rollback
-//     context independent of reconcile cancellation.
+//     unverified read access via pub.Unpublish using a dedicated bounded
+//     rollback context independent of reconcile cancellation.
 //  5. Immediately re-run live uncached authorization and confirm catalog UID,
 //     catalog generation, request generation, expiry, requester, and effective
 //     grant are unchanged; on any drift or error (including cancellation),
-//     revoke fail-closed using the independent rollback context.
+//     revoke fail-closed using a dedicated bounded rollback context.
 //  6. Record ConditionCredentialPublished=True; on any failure to persist that
-//     status, withdraw unverified read access (or revoke if no longer Granted)
-//     using the independent rollback context.
+//     status, withdraw read access FIRST on its own dedicated rollback context
+//     before any follow-up AccessRequest read or additional revocation.
 func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	ctx context.Context,
 	ar *v1alpha1.AccessRequest,
@@ -1293,10 +1327,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	// access yet. Withdraw any lingering unverified RoleBinding BEFORE running
 	// unrelated orphan sweeps so a failing orphan sweep or restart recovery
 	// never leaves a committed binding readable.
-	initRbCtx, initCancel := rollbackContext(ctx)
-	unpubErr := pub.Unpublish(initRbCtx, ar)
-	initCancel()
-	if unpubErr != nil {
+	if unpubErr := r.rollbackUnpublish(ctx, pub, ar); unpubErr != nil {
 		return ctrl.Result{}, unpubErr
 	}
 
@@ -1311,9 +1342,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	// any unverified RoleBinding and retry.
 	prep := r.evaluateLiveGrant(ctx, ar, p)
 	if prep.deleted || prep.phaseChanged {
-		rbCtx, cancel := rollbackContext(ctx)
-		defer cancel()
-		if revErr := p.Revoke(rbCtx, ar, ar.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return ctrl.Result{}, nil
@@ -1326,28 +1355,24 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 		return r.withdrawUnverifiedAndRequeue(ctx, ar, pub, nil, providerValidationRetry)
 	}
 	if prep.revokePhase != "" {
-		rbCtx, cancel := rollbackContext(ctx)
-		defer cancel()
-		if revErr := p.Revoke(rbCtx, prep.live, prep.live.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, prep.live); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
-		return r.setPhase(rbCtx, prep.live, prep.revokePhase, metav1.ConditionFalse, prep.revokeReason, prep.revokeMsg)
+		return r.rollbackSetPhase(ctx, prep.live, prep.revokePhase, metav1.ConditionFalse, prep.revokeReason, prep.revokeMsg)
 	}
 
 	if err := pub.PreparePublish(ctx, r.grantContext(prep.live, prep.validated, prep.ac)); err != nil {
-		rbCtx, cancel := rollbackContext(ctx)
-		defer cancel()
 		if errors.Is(err, provider.ErrPermanent) || errors.Is(err, provider.ErrGrantChanged) {
-			if revErr := p.Revoke(rbCtx, prep.live, prep.live.Status.GrantRef); revErr != nil {
+			if revErr := r.rollbackRevoke(ctx, p, prep.live); revErr != nil {
 				return ctrl.Result{}, revErr
 			}
 			reason := "PublishFailed"
 			if errors.Is(err, provider.ErrGrantChanged) {
 				reason = ReasonCatalogChanged
 			}
-			return r.setPhase(rbCtx, prep.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, reason, err.Error())
+			return r.rollbackSetPhase(ctx, prep.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, reason, err.Error())
 		}
-		if unpubErr := pub.Unpublish(rbCtx, prep.live); unpubErr != nil {
+		if unpubErr := r.rollbackUnpublish(ctx, pub, prep.live); unpubErr != nil {
 			return ctrl.Result{}, errors.Join(err, unpubErr)
 		}
 		return ctrl.Result{}, err
@@ -1357,9 +1382,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	// RoleBinding creation (zero unrelated or preparatory I/O after this).
 	pre := r.evaluateLiveGrant(ctx, prep.live, p)
 	if pre.deleted || pre.phaseChanged {
-		rbCtx, cancel := rollbackContext(ctx)
-		defer cancel()
-		if revErr := p.Revoke(rbCtx, prep.live, prep.live.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, prep.live); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return ctrl.Result{}, nil
@@ -1372,42 +1395,36 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 		return r.withdrawUnverifiedAndRequeue(ctx, prep.live, pub, nil, providerValidationRetry)
 	}
 	if pre.revokePhase != "" {
-		rbCtx, cancel := rollbackContext(ctx)
-		defer cancel()
-		if revErr := p.Revoke(rbCtx, pre.live, pre.live.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
-		return r.setPhase(rbCtx, pre.live, pre.revokePhase, metav1.ConditionFalse, pre.revokeReason, pre.revokeMsg)
+		return r.rollbackSetPhase(ctx, pre.live, pre.revokePhase, metav1.ConditionFalse, pre.revokeReason, pre.revokeMsg)
 	}
 	if !sameGrantAuthorization(prep, pre) {
-		rbCtx, cancel := rollbackContext(ctx)
-		defer cancel()
-		if revErr := p.Revoke(rbCtx, pre.live, pre.live.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
-		return r.setPhase(rbCtx, pre.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged,
+		return r.rollbackSetPhase(ctx, pre.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged,
 			"grant authorization or AccessCatalog changed before credential publication")
 	}
 
 	// Step 5: publish read access (RoleBinding Create ONLY).
 	if err := pub.Publish(ctx, r.grantContext(pre.live, pre.validated, pre.ac)); err != nil {
-		rbCtx, cancel := rollbackContext(ctx)
-		defer cancel()
 		if errors.Is(err, provider.ErrPermanent) || errors.Is(err, provider.ErrGrantChanged) {
-			if revErr := p.Revoke(rbCtx, pre.live, pre.live.Status.GrantRef); revErr != nil {
+			if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
 				return ctrl.Result{}, revErr
 			}
 			reason := "PublishFailed"
 			if errors.Is(err, provider.ErrGrantChanged) {
 				reason = ReasonCatalogChanged
 			}
-			return r.setPhase(rbCtx, pre.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, reason, err.Error())
+			return r.rollbackSetPhase(ctx, pre.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, reason, err.Error())
 		}
 		if !errors.Is(err, provider.ErrPreBind) {
 			// Ambiguous binding write: Create may have committed before the
 			// error or cancellation was returned, so withdraw any unverified
-			// binding immediately using the independent rollback context.
-			if unpubErr := pub.Unpublish(rbCtx, pre.live); unpubErr != nil {
+			// binding immediately using a dedicated rollback context.
+			if unpubErr := r.rollbackUnpublish(ctx, pub, pre.live); unpubErr != nil {
 				return ctrl.Result{}, errors.Join(err, unpubErr)
 			}
 		}
@@ -1420,9 +1437,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	post := r.evaluateLiveGrant(ctx, pre.live, p)
 	drift := !post.ok() || !sameGrantAuthorization(pre, post)
 	if drift {
-		rbCtx, cancel := rollbackContext(ctx)
-		defer cancel()
-		if revErr := p.Revoke(rbCtx, pre.live, pre.live.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
 			if post.transientErr != nil {
 				return ctrl.Result{}, errors.Join(post.transientErr, revErr)
 			}
@@ -1432,7 +1447,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 			return ctrl.Result{}, nil
 		}
 		if post.revokePhase != "" {
-			return r.setPhase(rbCtx, post.live, post.revokePhase, metav1.ConditionFalse, post.revokeReason, post.revokeMsg)
+			return r.rollbackSetPhase(ctx, post.live, post.revokePhase, metav1.ConditionFalse, post.revokeReason, post.revokeMsg)
 		}
 		if post.transientErr != nil {
 			return ctrl.Result{}, post.transientErr
@@ -1441,28 +1456,29 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 		if post.live != nil {
 			target = post.live
 		}
-		return r.setPhase(rbCtx, target, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged,
+		return r.rollbackSetPhase(ctx, target, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged,
 			"grant authorization or AccessCatalog changed during credential publication")
 	}
 
-	// Step 7: record CredentialPublished=True; withdraw unverified read access
-	// (or revoke if no longer Granted) using the independent rollback context
-	// if the status update fails or the reconcile context is canceled.
+	// Step 7: record CredentialPublished=True; on any failure or cancellation,
+	// withdraw read access FIRST on its own dedicated rollback context before
+	// attempting any follow-up AccessRequest read or full revocation so a
+	// stalled read can never starve withdrawal of the committed RoleBinding.
 	setCredentialPublishedCondition(post.live, metav1.ConditionTrue, "Published", "credential read access published and verified")
 	if err := r.Status().Update(ctx, post.live); err != nil {
-		rbCtx, cancel := rollbackContext(ctx)
-		defer cancel()
+		if unpubErr := r.rollbackUnpublish(ctx, pub, post.live); unpubErr != nil {
+			return ctrl.Result{}, errors.Join(err, unpubErr)
+		}
+		checkCtx, checkCancel := rollbackContext(ctx)
 		var cur v1alpha1.AccessRequest
-		getErr := r.reader().Get(rbCtx, client.ObjectKeyFromObject(post.live), &cur)
+		getErr := r.reader().Get(checkCtx, client.ObjectKeyFromObject(post.live), &cur)
+		checkCancel()
 		if apierrors.IsNotFound(getErr) ||
 			(getErr == nil && (cur.UID != post.live.UID || !cur.DeletionTimestamp.IsZero() || cur.Spec.Released || cur.Status.Phase != v1alpha1.PhaseGranted)) {
-			if revErr := p.Revoke(rbCtx, post.live, post.live.Status.GrantRef); revErr != nil {
+			if revErr := r.rollbackRevoke(ctx, p, post.live); revErr != nil {
 				return ctrl.Result{}, errors.Join(err, revErr)
 			}
 			return ctrl.Result{}, nil
-		}
-		if unpubErr := pub.Unpublish(rbCtx, post.live); unpubErr != nil {
-			return ctrl.Result{}, errors.Join(err, unpubErr)
 		}
 		return ctrl.Result{}, err
 	}
