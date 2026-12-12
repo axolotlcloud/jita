@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -210,6 +211,35 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		cleanup()
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Fatalf("expected temp dir removed after cleanup, err=%v", err)
+		}
+	})
+
+	t.Run("cleanup does not block if child replaces file with FIFO", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(goodSecret).Build()
+		env, cleanup, err := materializeCredential(context.Background(), c, req)
+		if err != nil {
+			t.Fatalf("materializeCredential: %v", err)
+		}
+		path := env["TALOSCONFIG"]
+		dir := filepath.Dir(path)
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("unlink credential file: %v", err)
+		}
+		if err := syscall.Mkfifo(path, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		done := make(chan struct{})
+		go func() {
+			cleanup()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cleanup blocked on child-created FIFO")
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("expected temp dir removed after FIFO cleanup, err=%v", err)
 		}
 	})
 }

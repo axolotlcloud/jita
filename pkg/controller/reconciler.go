@@ -838,9 +838,32 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
 	}
 
+	// Recheck live uncached request state right before provisioning so a
+	// concurrent revocation, release, or deletion observed after step 1 does
+	// not publish a new binding or credential.
+	var live v1alpha1.AccessRequest
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(ar), &live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, p.Revoke(ctx, ar, ar.Status.GrantRef)
+		}
+		return ctrl.Result{}, err
+	}
+	if live.UID != ar.UID || !live.DeletionTimestamp.IsZero() || live.Spec.Released || live.Status.Phase != v1alpha1.PhaseApproved {
+		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+			return ctrl.Result{}, revErr
+		}
+		return ctrl.Result{}, nil
+	}
+	if live.ResourceVersion != ar.ResourceVersion {
+		return ctrl.Result{RequeueAfter: 50 * time.Millisecond}, nil
+	}
+
 	// Step 2 of two-step grant: provision access via the provider.
 	if err := p.Grant(ctx, r.grantContext(ar, validated)); err != nil {
 		if errors.Is(err, provider.ErrPermanent) {
+			if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+				return ctrl.Result{}, revErr
+			}
 			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "GrantFailed", err.Error())
 		}
 		return ctrl.Result{}, err
@@ -849,17 +872,19 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	ar.Status.Phase = v1alpha1.PhaseGranted
 	setGrantedCondition(ar, metav1.ConditionTrue, "Granted", fmt.Sprintf("grant %s active until %s", ar.Status.GrantRef, ar.Status.ExpiresAt.UTC().Format(time.RFC3339)))
 	if err := r.Status().Update(ctx, ar); err != nil {
+		// Roll back the just-provisioned grant on any lost activation (for
+		// example a concurrent revoke/release conflict or deletion) so no
+		// binding or credential stays live without a Granted status.
+		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+			return ctrl.Result{}, errors.Join(err, revErr)
+		}
 		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, p.Revoke(ctx, ar, ar.Status.GrantRef)
+			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}
 
-	remaining = ar.Status.ExpiresAt.Sub(r.now())
-	if remaining < 0 {
-		remaining = 0
-	}
-	return ctrl.Result{RequeueAfter: remaining}, nil
+	return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), 0), nil
 }
 
 // prepareGrant fills in the controller-owned grant fields and reports whether
@@ -910,7 +935,7 @@ func credentialRefEqual(a, b *v1alpha1.CredentialRef) bool {
 func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, p provider.Provider) (ctrl.Result, error) {
 	if uidOK, uidMsg, err := r.checkRequesterUID(ctx, ar); err != nil {
 		log.FromContext(ctx).Error(err, "read requester ServiceAccount failed; retrying", "provider", p.Name())
-		return ctrl.Result{RequeueAfter: min(catalogRetryInterval, ar.Status.ExpiresAt.Sub(r.now()))}, nil
+		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
 	} else if !uidOK {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 			return ctrl.Result{}, err
@@ -935,7 +960,7 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	validCount, reason, msg, err := r.validateApprovals(ctx, ac, ar, false)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "read IdentitySource failed; retrying", "provider", p.Name())
-		return ctrl.Result{RequeueAfter: min(catalogRetryInterval, ar.Status.ExpiresAt.Sub(r.now()))}, nil
+		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
 	}
 	if reason != "" {
 		if reason == ReasonApproverNotListed {
@@ -975,10 +1000,10 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	acceptance, ap, _, rejectMsg, accErr := r.checkGrantAccepted(ctx, ac, grant)
 	if accErr != nil {
 		log.FromContext(ctx).Error(accErr, "read AccessProvider failed; retrying", "provider", p.Name())
-		return ctrl.Result{RequeueAfter: min(catalogRetryInterval, ar.Status.ExpiresAt.Sub(r.now()))}, nil
+		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
 	}
 	if acceptance == grantAwaitingValidation {
-		return ctrl.Result{RequeueAfter: min(providerValidationRetry, ar.Status.ExpiresAt.Sub(r.now()))}, nil
+		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), providerValidationRetry), nil
 	}
 	if acceptance == grantRejected {
 		return r.revokeCatalogChanged(ctx, ar, p, errors.New(rejectMsg))
@@ -991,7 +1016,7 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		if !errors.Is(err, provider.ErrRejected) {
 			// Retry on a short interval, not error backoff, so expiry stays on time.
 			log.FromContext(ctx).Error(err, "provider validation failed; retrying", "provider", p.Name())
-			return ctrl.Result{RequeueAfter: min(catalogRetryInterval, ar.Status.ExpiresAt.Sub(r.now()))}, nil
+			return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
 		}
 		return r.revokeCatalogChanged(ctx, ar, p, err)
 	}
@@ -1021,7 +1046,22 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantRevokedExternally", "grant is no longer active")
 	}
 
-	return ctrl.Result{RequeueAfter: ar.Status.ExpiresAt.Sub(r.now())}, nil
+	return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), 0), nil
+}
+
+// requeueBefore schedules the next reconcile no later than until (optionally
+// capped at capDelay). If until has already passed while reconciling, it
+// returns a minimal positive delay so controller-runtime always requeues
+// instead of treating a <= 0 duration as no-requeue.
+func requeueBefore(until, now time.Time, capDelay time.Duration) ctrl.Result {
+	d := until.Sub(now)
+	if capDelay > 0 && d > capDelay {
+		d = capDelay
+	}
+	if d <= 0 {
+		d = time.Millisecond
+	}
+	return ctrl.Result{RequeueAfter: d}
 }
 
 func (r *AccessRequestReconciler) revokeCatalogChanged(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider, cause error) (ctrl.Result, error) {

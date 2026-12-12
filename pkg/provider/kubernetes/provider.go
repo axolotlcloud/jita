@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"reflect"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -326,8 +327,19 @@ func (p *Provider) ConfigureCache(opts *cache.Options) {
 	managedSelector := labels.SelectorFromSet(labels.Set{
 		LabelManagedBy: ManagedByValue,
 	})
-	opts.ByObject[&rbacv1.RoleBinding{}] = cache.ByObject{Label: managedSelector}
-	opts.ByObject[&rbacv1.ClusterRoleBinding{}] = cache.ByObject{Label: managedSelector}
+	setClusterWideByObject(opts.ByObject, &rbacv1.RoleBinding{}, cache.ByObject{Label: managedSelector})
+	setClusterWideByObject(opts.ByObject, &rbacv1.ClusterRoleBinding{}, cache.ByObject{Label: managedSelector})
+}
+
+func setClusterWideByObject(m map[client.Object]cache.ByObject, target client.Object, val cache.ByObject) {
+	wantType := reflect.TypeOf(target)
+	for existingKey := range m {
+		if reflect.TypeOf(existingKey) == wantType {
+			m[existingKey] = val
+			return
+		}
+	}
+	m[target] = val
 }
 
 func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(request types.NamespacedName) reconcile.Request) error {

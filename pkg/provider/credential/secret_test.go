@@ -3,17 +3,21 @@ package credential
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -112,7 +116,7 @@ func TestSecretStoreEnvtest(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	for _, ns := range []string{"agents", "forbidden-ns"} {
+	for _, ns := range []string{"agents", "forbidden-ns", "jita-system"} {
 		if err := adminClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
 			t.Fatalf("create namespace %s: %v", ns, err)
 		}
@@ -122,6 +126,41 @@ func TestSecretStoreEnvtest(t *testing.T) {
 			t.Fatalf("create sa %s: %v", sa, err)
 		}
 	}
+	if err := adminClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "cred-provider", Namespace: "jita-system"}}); err != nil {
+		t.Fatalf("create provider sa: %v", err)
+	}
+	// Grant the provider ServiceAccount ONLY minimal namespaced RBAC in "agents"
+	// (no cluster-admin, no permissions in "forbidden-ns") so tests exercise real
+	// RBAC privilege-escalation checks when creating Roles/RoleBindings.
+	providerRole := &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-cred-provider", Namespace: "agents"},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch", "create", "delete"}},
+			{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"roles", "rolebindings"}, Verbs: []string{"get", "list", "watch", "create", "delete"}},
+		},
+	}
+	if err := adminClient.Create(ctx, providerRole); err != nil {
+		t.Fatalf("create provider role: %v", err)
+	}
+	providerRB := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-cred-provider", Namespace: "agents"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: providerRole.Name},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "cred-provider", Namespace: "jita-system"}},
+	}
+	if err := adminClient.Create(ctx, providerRB); err != nil {
+		t.Fatalf("create provider rolebinding: %v", err)
+	}
+
+	providerCfg := rest.CopyConfig(cfg)
+	providerCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:jita-system:cred-provider",
+		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:jita-system", "system:authenticated"},
+	}
+	providerClient, err := client.New(providerCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create provider client: %v", err)
+	}
+
 	// Pre-existing unrelated secret in the same namespace to verify RBAC isolation.
 	otherSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "unrelated-secret", Namespace: "agents"},
@@ -133,8 +172,8 @@ func TestSecretStoreEnvtest(t *testing.T) {
 
 	store := &SecretStore{
 		ProviderName: "talos",
-		Client:       adminClient,
-		APIReader:    adminClient,
+		Client:       providerClient,
+		APIReader:    providerClient,
 		Namespaces:   []string{"agents"},
 	}
 
@@ -306,4 +345,168 @@ func TestSecretStoreEnvtest(t *testing.T) {
 	if err := adminClient.Get(ctx, key, &corev1.Secret{}); err != nil {
 		t.Fatalf("unowned secret should not have been deleted: %v", err)
 	}
+	if err := adminClient.Delete(ctx, unowned); err != nil {
+		t.Fatalf("cleanup unowned secret: %v", err)
+	}
+
+	// Partial provisioning drift: immutable Secret reuse must fail closed and
+	// delete the stale Secret if ExpiresAt is shortened or Grant.Config changes.
+	cfgCtx := gctx
+	cfgCtx.Grant = v1alpha1.CatalogGrant{
+		Name:     "talos-reader",
+		Provider: "talos",
+		Target:   v1alpha1.TargetNone,
+		Config:   &apiextensionsv1.JSON{Raw: []byte(`{"roles":["os:operator"]}`)},
+	}
+	cfgCtx.ExpiresAt = time.Now().UTC().Truncate(time.Second).Add(30 * time.Minute)
+	if err := store.Ensure(ctx, cfgCtx, map[string][]byte{"talosconfig": []byte("wide-or-long")}); err != nil {
+		t.Fatalf("initial Ensure with config failed: %v", err)
+	}
+
+	// IsActive rejects shortened expiry or narrowed config as ErrGrantChanged.
+	shorterCtx := cfgCtx
+	shorterCtx.ExpiresAt = cfgCtx.ExpiresAt.Add(-15 * time.Minute)
+	if active, err := store.IsActive(ctx, shorterCtx, "talosconfig"); active || !errors.Is(err, provider.ErrGrantChanged) {
+		t.Fatalf("IsActive with shorter expiry = (%v, %v), want (false, ErrGrantChanged)", active, err)
+	}
+	narrowerCtx := cfgCtx
+	narrowerCtx.Grant.Config = &apiextensionsv1.JSON{Raw: []byte(`{"roles":["os:reader"]}`)}
+	if active, err := store.IsActive(ctx, narrowerCtx, "talosconfig"); active || !errors.Is(err, provider.ErrGrantChanged) {
+		t.Fatalf("IsActive with narrowed config = (%v, %v), want (false, ErrGrantChanged)", active, err)
+	}
+
+	// Simulate partial provisioning (only Secret left) followed by shorter expiry:
+	// Ensure must delete the stale Secret and fail closed with ErrPermanent.
+	if err := store.Ensure(ctx, shorterCtx, map[string][]byte{"talosconfig": []byte("shorter")}); !errors.Is(err, provider.ErrPermanent) {
+		t.Fatalf("Ensure with shorter expiry on existing Secret = %v, want ErrPermanent", err)
+	}
+	if err := adminClient.Get(ctx, key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected stale Secret deleted on shorter-expiry reuse failure, got %v", err)
+	}
+
+	// Repeat for narrowed config after partial provisioning.
+	if err := store.Ensure(ctx, cfgCtx, map[string][]byte{"talosconfig": []byte("wide")}); err != nil {
+		t.Fatalf("Ensure wide failed: %v", err)
+	}
+	if err := store.Ensure(ctx, narrowerCtx, map[string][]byte{"talosconfig": []byte("narrow")}); !errors.Is(err, provider.ErrPermanent) {
+		t.Fatalf("Ensure with narrowed config on existing Secret = %v, want ErrPermanent", err)
+	}
+	if err := adminClient.Get(ctx, key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected stale Secret deleted on narrowed-config reuse failure, got %v", err)
+	}
+
+	// Narrowed namespace allowlist: IsActive flags ErrGrantChanged and Delete
+	// still removes objects in the dropped namespace instead of silently no-oping.
+	if err := store.Ensure(ctx, cfgCtx, map[string][]byte{"talosconfig": []byte("active")}); err != nil {
+		t.Fatalf("Ensure before namespace narrowing failed: %v", err)
+	}
+	narrowedStore := &SecretStore{
+		ProviderName: "talos",
+		Client:       providerClient,
+		APIReader:    providerClient,
+		Namespaces:   []string{"other-allowed-ns"},
+	}
+	if active, err := narrowedStore.IsActive(ctx, cfgCtx, "talosconfig"); active || !errors.Is(err, provider.ErrGrantChanged) {
+		t.Fatalf("IsActive after namespace narrowed = (%v, %v), want (false, ErrGrantChanged)", active, err)
+	}
+	if err := narrowedStore.Delete(ctx, req); err != nil {
+		t.Fatalf("Delete after namespace narrowed failed: %v", err)
+	}
+	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.Secret{}} {
+		if err := adminClient.Get(ctx, key, obj); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected %T deleted even after namespace narrowed, got %v", obj, err)
+		}
+	}
+
+	// RBAC cleanup failure must still delete the Secret payload and surface the error.
+	if err := store.Ensure(ctx, cfgCtx, map[string][]byte{"talosconfig": []byte("payload-must-die")}); err != nil {
+		t.Fatalf("Ensure before rbac-fail delete failed: %v", err)
+	}
+	rbacFailErr := errors.New("injected rolebinding delete failure")
+	failingStore := &SecretStore{
+		ProviderName: "talos",
+		Client:       &failRBDeleteClient{Client: providerClient, err: rbacFailErr},
+		APIReader:    providerClient,
+		Namespaces:   []string{"agents"},
+	}
+	if err := failingStore.Delete(ctx, req); !errors.Is(err, rbacFailErr) {
+		t.Fatalf("Delete with failing RBAC delete = %v, want %v", err, rbacFailErr)
+	}
+	if err := adminClient.Get(ctx, key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected Secret payload deleted despite RoleBinding delete failure, got %v", err)
+	}
+	// Clean up remaining RBAC objects with real client.
+	if err := store.Delete(ctx, req); err != nil {
+		t.Fatalf("cleanup after rbac-fail test: %v", err)
+	}
+}
+
+type failRBDeleteClient struct {
+	client.Client
+	err error
+}
+
+func (f *failRBDeleteClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*rbacv1.RoleBinding); ok {
+		return f.err
+	}
+	return f.Client.Delete(ctx, obj, opts...)
+}
+
+func TestConfigureCacheDeduplicatesByObject(t *testing.T) {
+	countByType := func(m map[client.Object]cache.ByObject, target client.Object) (int, cache.ByObject) {
+		want := reflect.TypeOf(target)
+		n := 0
+		var found cache.ByObject
+		for k, v := range m {
+			if reflect.TypeOf(k) == want {
+				n++
+				found = v
+			}
+		}
+		return n, found
+	}
+
+	t.Run("cluster-wide RoleBinding before namespace-scoped SecretStore", func(t *testing.T) {
+		opts := &cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&rbacv1.RoleBinding{}: {Label: labels.SelectorFromSet(labels.Set{LabelManagedBy: ManagedByValue})},
+			},
+		}
+		s := &SecretStore{ProviderName: "talos", Namespaces: []string{"agents"}}
+		s.ConfigureCache(opts)
+
+		n, rbCfg := countByType(opts.ByObject, &rbacv1.RoleBinding{})
+		if n != 1 {
+			t.Fatalf("expected 1 RoleBinding ByObject entry, got %d", n)
+		}
+		if len(rbCfg.Namespaces) != 0 {
+			t.Fatalf("expected cluster-wide RoleBinding entry preserved, got namespaces %v", rbCfg.Namespaces)
+		}
+		nSec, secCfg := countByType(opts.ByObject, &corev1.Secret{})
+		if nSec != 1 || len(secCfg.Namespaces) != 1 {
+			t.Fatalf("expected 1 namespace-scoped Secret entry, got count=%d ns=%v", nSec, secCfg.Namespaces)
+		}
+	})
+
+	t.Run("two SecretStores merge namespaces without duplicate keys", func(t *testing.T) {
+		opts := &cache.Options{}
+		s1 := &SecretStore{ProviderName: "p1", Namespaces: []string{"ns-a"}}
+		s2 := &SecretStore{ProviderName: "p2", Namespaces: []string{"ns-b"}}
+		s1.ConfigureCache(opts)
+		s2.ConfigureCache(opts)
+
+		for _, obj := range []client.Object{&corev1.Secret{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+			n, cfg := countByType(opts.ByObject, obj)
+			if n != 1 {
+				t.Fatalf("expected 1 %T entry, got %d", obj, n)
+			}
+			if _, okA := cfg.Namespaces["ns-a"]; !okA {
+				t.Fatalf("expected ns-a in %T namespaces: %v", obj, cfg.Namespaces)
+			}
+			if _, okB := cfg.Namespaces["ns-b"]; !okB {
+				t.Fatalf("expected ns-b in %T namespaces: %v", obj, cfg.Namespaces)
+			}
+		}
+	})
 }

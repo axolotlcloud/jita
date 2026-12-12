@@ -1133,7 +1133,8 @@ func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.Ac
 		return nil, nil, fmt.Errorf("create credential temp directory: %w", err)
 	}
 
-	if err := writeCredentialFile(dir, cred.Key, payload); err != nil {
+	credFile, err := writeCredentialFile(dir, cred.Key, payload)
+	if err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, nil, err
 	}
@@ -1146,43 +1147,42 @@ func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.Ac
 		env[cred.EnvVar] = path
 	}
 
+	payloadLen := len(payload)
 	cleanup := func() {
-		wipeAndRemoveCredentialDir(dir, cred.Key)
+		wipeAndRemoveCredentialDir(dir, credFile, payloadLen)
 	}
 	return env, cleanup, nil
 }
 
-func writeCredentialFile(dir, name string, payload []byte) error {
+func writeCredentialFile(dir, name string, payload []byte) (*os.File, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return fmt.Errorf("open credential temp directory: %w", err)
+		return nil, fmt.Errorf("open credential temp directory: %w", err)
 	}
 	defer func() { _ = root.Close() }()
 
-	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	// Keep the original O_EXCL file handle open (O_CLOEXEC by default in Go so
+	// child processes never inherit it) so cleanup wipes the original inode
+	// without ever reopening a child-controlled path.
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
-		return fmt.Errorf("create credential file: %w", err)
+		return nil, fmt.Errorf("create credential file: %w", err)
 	}
 	if _, err := f.Write(payload); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("write credential file: %w", err)
+		return nil, fmt.Errorf("write credential file: %w", err)
 	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close credential file: %w", err)
-	}
-	return nil
+	return f, nil
 }
 
-func wipeAndRemoveCredentialDir(dir, name string) {
-	if root, err := os.OpenRoot(dir); err == nil {
-		if f, err := root.OpenFile(name, os.O_WRONLY, 0o600); err == nil {
-			if info, err := f.Stat(); err == nil && info.Size() > 0 {
-				zeros := make([]byte, info.Size())
-				_, _ = f.WriteAt(zeros, 0)
-			}
-			_ = f.Close()
+func wipeAndRemoveCredentialDir(dir string, f *os.File, payloadLen int) {
+	if f != nil {
+		if payloadLen > 0 {
+			zeros := make([]byte, payloadLen)
+			_, _ = f.WriteAt(zeros, 0)
 		}
-		_ = root.Close()
+		_ = f.Truncate(0)
+		_ = f.Close()
 	}
 	_ = os.RemoveAll(dir)
 }

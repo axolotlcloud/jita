@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/credential"
+	kubeprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
 
 type fakeCredProvider struct {
@@ -36,6 +38,7 @@ type fakeCredProvider struct {
 	mu             sync.Mutex
 	grantCalls     int
 	revokeCalls    int
+	afterGrant     func(ctx context.Context, gctx provider.GrantContext)
 }
 
 func (p *fakeCredProvider) Name() string { return p.name }
@@ -61,10 +64,17 @@ func (p *fakeCredProvider) CredentialRef(req *v1alpha1.AccessRequest, _ v1alpha1
 func (p *fakeCredProvider) Grant(ctx context.Context, gctx provider.GrantContext) error {
 	p.mu.Lock()
 	p.grantCalls++
+	hook := p.afterGrant
 	p.mu.Unlock()
-	return p.store.Ensure(ctx, gctx, map[string][]byte{
+	if err := p.store.Ensure(ctx, gctx, map[string][]byte{
 		p.key: []byte("minted-for-" + string(gctx.Request.UID)),
-	})
+	}); err != nil {
+		return err
+	}
+	if hook != nil {
+		hook(ctx, gctx)
+	}
+	return nil
 }
 
 func (p *fakeCredProvider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, _ string) error {
@@ -374,4 +384,88 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 			t.Fatalf("Grant should not have been called for cross-namespace CredentialRef (calls %d -> %d)", beforeCalls, afterCalls)
 		}
 	})
+
+	t.Run("concurrent revocation during Grant rolls back provisioned credential", func(t *testing.T) {
+		var once sync.Once
+		revokedCh := make(chan struct{})
+		credProv.mu.Lock()
+		credProv.afterGrant = func(ctx context.Context, gctx provider.GrantContext) {
+			if gctx.Request.Name != "cred-concurrent-revoke" {
+				return
+			}
+			once.Do(func() {
+				var live v1alpha1.AccessRequest
+				if err := adminClient.Get(ctx, client.ObjectKeyFromObject(gctx.Request), &live); err != nil {
+					t.Errorf("get live request during Grant: %v", err)
+					close(revokedCh)
+					return
+				}
+				live.Status.Phase = v1alpha1.PhaseRevoked
+				live.Status.Decision = &v1alpha1.Decision{
+					By:    "kubernetes:alice",
+					At:    metav1.NewTime(nowFn()),
+					Entry: "alice",
+				}
+				if err := aliceClient.Status().Update(ctx, &live); err != nil {
+					t.Errorf("concurrent revoke during Grant: %v", err)
+				}
+				close(revokedCh)
+			})
+		}
+		credProv.mu.Unlock()
+		t.Cleanup(func() {
+			credProv.mu.Lock()
+			credProv.afterGrant = nil
+			credProv.mu.Unlock()
+		})
+
+		ar := createAndApprove("cred-concurrent-revoke", nil)
+		select {
+		case <-revokedCh:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for concurrent revoke hook to fire")
+		}
+		waitPhase(ar.Name, v1alpha1.PhaseRevoked)
+		assertCredentialGone(ar)
+	})
+}
+
+func TestCacheOptionsMixedProvidersOrderIndependent(t *testing.T) {
+	kubeProv := &kubeprovider.Provider{}
+	credProv := &fakeCredProvider{
+		name:  "cred-test",
+		store: credential.SecretStore{ProviderName: "cred-test", Namespaces: []string{"agents"}},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		providers []provider.Provider
+	}{
+		{name: "kubernetes then credential", providers: []provider.Provider{kubeProv, credProv}},
+		{name: "credential then kubernetes", providers: []provider.Provider{credProv, kubeProv}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := CacheOptions("jita", tc.providers...)
+			counts := map[reflect.Type]int{}
+			var rbCfg cache.ByObject
+			for k, v := range opts.ByObject {
+				rt := reflect.TypeOf(k)
+				counts[rt]++
+				if rt == reflect.TypeOf(&rbacv1.RoleBinding{}) {
+					rbCfg = v
+				}
+			}
+			for rt, n := range counts {
+				if n != 1 {
+					t.Errorf("expected exactly 1 ByObject entry for %v, got %d", rt, n)
+				}
+			}
+			if counts[reflect.TypeOf(&rbacv1.RoleBinding{})] != 1 {
+				t.Fatal("missing RoleBinding ByObject entry")
+			}
+			if len(rbCfg.Namespaces) != 0 {
+				t.Fatalf("expected cluster-wide RoleBinding cache for mixed providers, got namespaces %v", rbCfg.Namespaces)
+			}
+		})
+	}
 }

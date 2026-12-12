@@ -9,11 +9,14 @@
 package credential
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -49,6 +52,7 @@ const (
 
 	AnnotationReason    = "jita.axolotl.cloud/reason"
 	AnnotationExpiresAt = "jita.axolotl.cloud/expires-at"
+	AnnotationGrantHash = "jita.axolotl.cloud/grant-hash"
 )
 
 // SecretName returns the deterministic DNS-1123 name for a credential Secret
@@ -146,6 +150,9 @@ func (s *SecretStore) Ensure(ctx context.Context, gctx provider.GrantContext, da
 	name := SecretName(s.ProviderName, gctx.Request.UID)
 
 	if err := s.ensureSecret(ctx, gctx, ns, name, data); err != nil {
+		if errors.Is(err, provider.ErrPermanent) {
+			_ = s.Delete(ctx, gctx.Request)
+		}
 		return err
 	}
 	if err := s.ensureRole(ctx, gctx, ns, name); err != nil {
@@ -164,48 +171,55 @@ func (s *SecretStore) Ensure(ctx context.Context, gctx provider.GrantContext, da
 }
 
 // Delete idempotently removes the RoleBinding, Role, and Secret created by this
-// store for req. It revokes RBAC before deleting the Secret and deletes only
-// objects whose ownership labels match req.UID, using UID preconditions.
+// store for req. It attempts deletion even if s.Namespaces was narrowed so
+// active credentials in removed namespaces are still cleaned up when RBAC
+// permits. It revokes RBAC before deleting the Secret, still attempts Secret
+// payload deletion if RBAC cleanup fails, and surfaces all errors.
 func (s *SecretStore) Delete(ctx context.Context, req *v1alpha1.AccessRequest) error {
 	if req == nil || req.UID == "" || req.Spec.Requester.Namespace == "" {
 		return nil
 	}
 	ns := req.Spec.Requester.Namespace
-	if len(s.Namespaces) > 0 && !slices.Contains(s.Namespaces, ns) {
-		return nil
-	}
-
 	name := SecretName(s.ProviderName, req.UID)
 	key := types.NamespacedName{Namespace: ns, Name: name}
 
+	var errs []error
 	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.Secret{}} {
 		if err := s.reader().Get(ctx, key, obj); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if OwnedBy(obj.GetLabels(), req, s.ProviderName) {
 			if err := s.deleteOwned(ctx, obj); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 		}
 	}
 
 	sel := requestSelector(s.ProviderName, req.Namespace, req.Name, req.UID)
-	return s.cleanupInNamespaces(ctx, s.reader(), sel, []string{ns}, "")
+	if err := s.cleanupInNamespaces(ctx, s.reader(), sel, []string{ns}, ""); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // IsActive checks uncached state to verify that the credential Secret, Role,
 // and RoleBinding all exist, belong to gctx.Request, bind only gctx.Requester,
-// and expose expectedKeys. It returns (false, nil) when all three are absent,
-// and wraps provider.ErrGrantChanged if only a subset remains or any object was
-// altered so the controller triggers Revoke to clean up cleanly.
+// remain within s.Namespaces, and match gctx's issuance expiry, effective
+// config, and expectedKeys. It returns (false, nil) when all three are absent,
+// and wraps provider.ErrGrantChanged if only a subset remains or any object no
+// longer matches so the controller triggers Revoke to clean up cleanly.
 func (s *SecretStore) IsActive(ctx context.Context, gctx provider.GrantContext, expectedKeys ...string) (bool, error) {
 	if gctx.Request == nil || gctx.Request.UID == "" || gctx.Requester.Namespace == "" {
 		return false, nil
 	}
 	ns := gctx.Requester.Namespace
+	if err := s.ValidateNamespace(ns); err != nil {
+		return false, fmt.Errorf("%w: %w", provider.ErrGrantChanged, err)
+	}
 	name := SecretName(s.ProviderName, gctx.Request.UID)
 	key := types.NamespacedName{Namespace: ns, Name: name}
 
@@ -231,8 +245,8 @@ func (s *SecretStore) IsActive(ctx context.Context, gctx provider.GrantContext, 
 	if !secExists || !roleExists || !rbExists {
 		return false, fmt.Errorf("%w: credential objects for %s/%s are incomplete", provider.ErrGrantChanged, ns, name)
 	}
-	if !matchesSecret(&sec, expectedKeys) {
-		return false, fmt.Errorf("%w: credential Secret %s/%s no longer matches expected keys", provider.ErrGrantChanged, ns, name)
+	if !matchesSecret(&sec, expectedKeys, gctx) {
+		return false, fmt.Errorf("%w: credential Secret %s/%s no longer matches expected keys, expiry, or grant config", provider.ErrGrantChanged, ns, name)
 	}
 	if !matchesRole(&role, name) {
 		return false, fmt.Errorf("%w: credential Role %s/%s no longer matches single-secret get rule", provider.ErrGrantChanged, ns, name)
@@ -252,7 +266,9 @@ func (s *SecretStore) CleanupOrphans(ctx context.Context, request types.Namespac
 
 // ConfigureCache attaches label-filtered (and optionally namespace-filtered)
 // cache selectors for Secrets, Roles, and RoleBindings so the controller cache
-// never holds non-jita Secrets.
+// never holds non-jita Secrets. When multiple providers register the same GVK,
+// their entries are merged into a single ByObject entry covering the union of
+// namespaces so mixed-provider managers remain deterministic.
 func (s *SecretStore) ConfigureCache(opts *cache.Options) {
 	if opts.ByObject == nil {
 		opts.ByObject = map[client.Object]cache.ByObject{}
@@ -268,17 +284,38 @@ func (s *SecretStore) ConfigureCache(opts *cache.Options) {
 		}
 	}
 
-	if _, exists := opts.ByObject[&corev1.Secret{}]; !exists {
-		opts.ByObject[&corev1.Secret{}] = byObj
+	mergeByObject(opts.ByObject, &corev1.Secret{}, byObj)
+	mergeByObject(opts.ByObject, &rbacv1.Role{}, byObj)
+	mergeByObject(opts.ByObject, &rbacv1.RoleBinding{}, byObj)
+}
+
+func mergeByObject(m map[client.Object]cache.ByObject, target client.Object, add cache.ByObject) {
+	wantType := reflect.TypeOf(target)
+	for existingKey, existing := range m {
+		if reflect.TypeOf(existingKey) != wantType {
+			continue
+		}
+		merged := existing
+		if len(existing.Namespaces) == 0 || len(add.Namespaces) == 0 {
+			// Cluster-wide wins over any namespace-restricted selector.
+			merged.Namespaces = nil
+		} else {
+			ns := make(map[string]cache.Config, len(existing.Namespaces)+len(add.Namespaces))
+			for k, v := range existing.Namespaces {
+				ns[k] = v
+			}
+			for k, v := range add.Namespaces {
+				ns[k] = v
+			}
+			merged.Namespaces = ns
+		}
+		if merged.Label == nil {
+			merged.Label = add.Label
+		}
+		m[existingKey] = merged
+		return
 	}
-	if _, exists := opts.ByObject[&rbacv1.Role{}]; !exists {
-		opts.ByObject[&rbacv1.Role{}] = byObj
-	}
-	// Preserve a broader cluster-wide RoleBinding selector if another provider
-	// (such as the built-in kubernetes provider) already registered one.
-	if _, exists := opts.ByObject[&rbacv1.RoleBinding{}]; !exists {
-		opts.ByObject[&rbacv1.RoleBinding{}] = byObj
-	}
+	m[target] = add
 }
 
 // SetupWatch watches credential Secrets, Roles, and RoleBindings owned by this
@@ -323,10 +360,11 @@ func (s *SecretStore) matchesProvider(lbls map[string]string) bool {
 
 func (s *SecretStore) objectMeta(gctx provider.GrantContext, ns, name string) metav1.ObjectMeta {
 	annotations := map[string]string{
-		AnnotationReason: gctx.Request.Spec.Reason,
+		AnnotationReason:    gctx.Request.Spec.Reason,
+		AnnotationGrantHash: grantFingerprint(gctx),
 	}
 	if !gctx.ExpiresAt.IsZero() {
-		annotations[AnnotationExpiresAt] = gctx.ExpiresAt.UTC().Format(time.RFC3339)
+		annotations[AnnotationExpiresAt] = formatExpiresAt(gctx.ExpiresAt)
 	}
 	return metav1.ObjectMeta{
 		Name:      name,
@@ -354,10 +392,7 @@ func (s *SecretStore) ensureSecret(ctx context.Context, gctx provider.GrantConte
 	var existing corev1.Secret
 	err := s.reader().Get(ctx, key, &existing)
 	if err == nil {
-		if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) || !matchesSecret(&existing, expectedKeys) {
-			return fmt.Errorf("existing Secret %s/%s does not match AccessRequest %s", ns, name, gctx.Request.Name)
-		}
-		return nil
+		return s.verifyExistingSecret(ctx, gctx, &existing, expectedKeys)
 	}
 	if !apierrors.IsNotFound(err) {
 		return err
@@ -380,12 +415,30 @@ func (s *SecretStore) ensureSecret(ctx context.Context, gctx provider.GrantConte
 			if getErr := s.reader().Get(ctx, key, &existing); getErr != nil {
 				return getErr
 			}
-			if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) || !matchesSecret(&existing, expectedKeys) {
-				return fmt.Errorf("existing Secret %s/%s does not match AccessRequest %s", ns, name, gctx.Request.Name)
-			}
-			return nil
+			return s.verifyExistingSecret(ctx, gctx, &existing, expectedKeys)
 		}
 		return err
+	}
+	return nil
+}
+
+// verifyExistingSecret permits reusing an already-created immutable Secret only
+// when it belongs to gctx.Request AND matches gctx's issuance expiry, effective
+// grant config, and expected keys. On drift after partial provisioning, it
+// deletes the stale owned Secret and fails closed so an older longer-lived or
+// wider-scoped credential is never bound.
+func (s *SecretStore) verifyExistingSecret(ctx context.Context, gctx provider.GrantContext, existing *corev1.Secret, expectedKeys []string) error {
+	if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) {
+		return fmt.Errorf("%w: existing Secret %s/%s does not belong to AccessRequest %s",
+			provider.ErrPermanent, existing.Namespace, existing.Name, gctx.Request.Name)
+	}
+	if !matchesSecret(existing, expectedKeys, gctx) {
+		if delErr := s.deleteOwned(ctx, existing); delErr != nil {
+			return fmt.Errorf("stale credential Secret %s/%s does not match current grant expiry or config (cleanup failed: %w)",
+				existing.Namespace, existing.Name, delErr)
+		}
+		return fmt.Errorf("%w: existing credential Secret %s/%s did not match current grant expiry or config and was removed",
+			provider.ErrPermanent, existing.Namespace, existing.Name)
 	}
 	return nil
 }
@@ -494,8 +547,62 @@ func requesterSubjects(requester v1alpha1.ServiceAccountReference) []rbacv1.Subj
 	}
 }
 
-func matchesSecret(sec *corev1.Secret, expectedKeys []string) bool {
+func formatExpiresAt(t time.Time) string {
+	return t.UTC().Truncate(time.Second).Format(time.RFC3339)
+}
+
+func grantFingerprint(gctx provider.GrantContext) string {
+	var canonicalConfig string
+	if gctx.Grant.Config != nil && len(bytes.TrimSpace(gctx.Grant.Config.Raw)) > 0 {
+		var v any
+		if err := json.Unmarshal(gctx.Grant.Config.Raw, &v); err == nil {
+			if b, err := json.Marshal(v); err == nil {
+				canonicalConfig = string(b)
+			}
+		}
+		if canonicalConfig == "" {
+			canonicalConfig = string(bytes.TrimSpace(gctx.Grant.Config.Raw))
+		}
+	}
+	target := ""
+	if gctx.Request != nil {
+		target = gctx.Request.Spec.Target
+	}
+	expires := ""
+	if !gctx.ExpiresAt.IsZero() {
+		expires = formatExpiresAt(gctx.ExpiresAt)
+	}
+	payload, _ := json.Marshal(struct {
+		Grant     string `json:"grant"`
+		Provider  string `json:"provider"`
+		Mode      string `json:"mode"`
+		Target    string `json:"target"`
+		Config    string `json:"config"`
+		ReqNS     string `json:"reqNS"`
+		ReqName   string `json:"reqName"`
+		ExpiresAt string `json:"expiresAt"`
+	}{
+		Grant:     gctx.Grant.Name,
+		Provider:  gctx.Grant.Provider,
+		Mode:      string(gctx.Grant.Target),
+		Target:    target,
+		Config:    canonicalConfig,
+		ReqNS:     gctx.Requester.Namespace,
+		ReqName:   gctx.Requester.Name,
+		ExpiresAt: expires,
+	})
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
+}
+
+func matchesSecret(sec *corev1.Secret, expectedKeys []string, gctx provider.GrantContext) bool {
 	if sec.Type != corev1.SecretTypeOpaque || sec.Immutable == nil || !*sec.Immutable {
+		return false
+	}
+	if sec.Annotations[AnnotationGrantHash] != grantFingerprint(gctx) {
+		return false
+	}
+	if !gctx.ExpiresAt.IsZero() && sec.Annotations[AnnotationExpiresAt] != formatExpiresAt(gctx.ExpiresAt) {
 		return false
 	}
 	for _, k := range expectedKeys {
@@ -573,15 +680,16 @@ func (s *SecretStore) cleanupInNamespaces(
 	if len(namespaces) == 0 {
 		return s.cleanupScope(ctx, listReader, selector, "", keep)
 	}
+	var errs []error
 	for _, ns := range namespaces {
 		if err := s.cleanupScope(ctx, listReader, selector, ns, keep); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (s *SecretStore) cleanupScope(
@@ -593,36 +701,41 @@ func (s *SecretStore) cleanupScope(
 ) error {
 	opts := &client.ListOptions{LabelSelector: selector, Namespace: namespace}
 
+	var errs []error
+	var objs []client.Object
+
 	var rbList rbacv1.RoleBindingList
 	if err := listReader.List(ctx, &rbList, opts); err != nil {
-		return err
+		errs = append(errs, err)
+	} else {
+		for i := range rbList.Items {
+			objs = append(objs, &rbList.Items[i])
+		}
 	}
 	var roleList rbacv1.RoleList
 	if err := listReader.List(ctx, &roleList, opts); err != nil {
-		return err
+		errs = append(errs, err)
+	} else {
+		for i := range roleList.Items {
+			objs = append(objs, &roleList.Items[i])
+		}
 	}
 	var secList corev1.SecretList
 	if err := listReader.List(ctx, &secList, opts); err != nil {
-		return err
+		errs = append(errs, err)
+	} else {
+		for i := range secList.Items {
+			objs = append(objs, &secList.Items[i])
+		}
 	}
 
-	objs := make([]client.Object, 0, len(rbList.Items)+len(roleList.Items)+len(secList.Items))
-	for i := range rbList.Items {
-		objs = append(objs, &rbList.Items[i])
-	}
-	for i := range roleList.Items {
-		objs = append(objs, &roleList.Items[i])
-	}
-	for i := range secList.Items {
-		objs = append(objs, &secList.Items[i])
-	}
 	for _, obj := range objs {
 		if keep != "" && obj.GetLabels()[LabelRequestUID] == string(keep) {
 			continue
 		}
 		if err := s.deleteOwned(ctx, obj); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
