@@ -52,6 +52,7 @@ type fakeCredProvider struct {
 	afterPublish   func(ctx context.Context, gctx provider.GrantContext)
 	publishErr     func(ctx context.Context, gctx provider.GrantContext) error
 	publishHook    func(ctx context.Context, gctx provider.GrantContext) error
+	cleanupErr     error
 }
 
 var _ provider.CredentialPublisher = (*fakeCredProvider)(nil)
@@ -156,6 +157,12 @@ func (p *fakeCredProvider) IsActive(ctx context.Context, gctx provider.GrantCont
 }
 
 func (p *fakeCredProvider) CleanupOrphans(ctx context.Context, request types.NamespacedName, keep types.UID) error {
+	p.mu.Lock()
+	err := p.cleanupErr
+	p.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	return p.store.CleanupOrphans(ctx, request, keep)
 }
 
@@ -862,17 +869,26 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 
 	t.Run("ambiguous Publish error withdraws committed RoleBinding immediately before retry", func(t *testing.T) {
 		var attempts atomic.Int32
-		unpubBefore := 0
+		var absentOnRetry atomic.Bool
 		credProv.mu.Lock()
-		unpubBefore = credProv.unpublishCalls
 		credProv.publishHook = func(hookCtx context.Context, gctx provider.GrantContext) error {
-			if attempts.Add(1) == 1 {
+			n := attempts.Add(1)
+			if n == 1 {
 				// Commit the RoleBinding to the API server, then return a simulated
 				// lost-response/timeout error (not wrapping ErrPreBind).
 				if err := credProv.store.Publish(hookCtx, gctx); err != nil {
 					return err
 				}
 				return errors.New("simulated lost response after RoleBinding commit")
+			}
+			// Before attempt 2 creates the RoleBinding, verify attempt 1's
+			// committed RoleBinding was actually withdrawn.
+			key := types.NamespacedName{
+				Namespace: gctx.Requester.Namespace,
+				Name:      credential.SecretName(credProv.name, gctx.Request.UID),
+			}
+			if err := adminClient.Get(hookCtx, key, &rbacv1.RoleBinding{}); apierrors.IsNotFound(err) {
+				absentOnRetry.Store(true)
 			}
 			return credProv.store.Publish(hookCtx, gctx)
 		}
@@ -892,11 +908,8 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 			cond := meta.FindStatusCondition(cur.Status.Conditions, v1alpha1.ConditionCredentialPublished)
 			return cur.Status.Phase == v1alpha1.PhaseGranted && cond != nil && cond.Status == metav1.ConditionTrue
 		})
-		credProv.mu.Lock()
-		unpubAfter := credProv.unpublishCalls
-		credProv.mu.Unlock()
-		if unpubAfter <= unpubBefore {
-			t.Fatalf("expected Unpublish to withdraw committed RoleBinding after ambiguous Publish error (calls %d -> %d)", unpubBefore, unpubAfter)
+		if !absentOnRetry.Load() {
+			t.Fatal("expected RoleBinding committed during ambiguous attempt 1 to be withdrawn before attempt 2")
 		}
 		// Clean up.
 		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
@@ -1195,6 +1208,320 @@ func TestPendingPublicationWithdrawsLeftoverBindingWhenAuthUnavailable(t *testin
 	}
 	if err := fc.Get(context.Background(), key, &rbacv1.Role{}); err != nil {
 		t.Fatalf("expected staged Role preserved for retry, got %v", err)
+	}
+}
+
+type ctxCheckingClient struct {
+	client.Client
+}
+
+func (c *ctxCheckingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *ctxCheckingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func (c *ctxCheckingClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c *ctxCheckingClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func (c *ctxCheckingClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+func (c *ctxCheckingClient) Status() client.SubResourceWriter {
+	return &ctxCheckingStatusWriter{SubResourceWriter: c.Client.Status()}
+}
+
+type ctxCheckingStatusWriter struct {
+	client.SubResourceWriter
+}
+
+func (w *ctxCheckingStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+// TestPendingPublicationRecoveryWithdrawsBindingOnFailedOrphanSweep verifies
+// that recovering a PendingPublication request with a leftover RoleBinding
+// withdraws the unverified binding BEFORE an unrelated orphan-sweep error can
+// block recovery.
+func TestPendingPublicationRecoveryWithdrawsBindingOnFailedOrphanSweep(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	grantedAt := metav1.NewTime(baseTime.Add(-1 * time.Minute))
+	expires := metav1.NewTime(baseTime.Add(15 * time.Minute))
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "orphan-err-ar", Namespace: "jita", UID: "uid-orphan-err", Generation: 1},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "cred-grant",
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"},
+			RequesterUID: "sa-uid-1",
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseGranted,
+			Provider:  "cred-test",
+			GrantRef:  "ref",
+			GrantedAt: &grantedAt,
+			ExpiresAt: &expires,
+			Conditions: []metav1.Condition{
+				{
+					Type:   v1alpha1.ConditionCredentialPublished,
+					Status: metav1.ConditionFalse,
+					Reason: "PendingPublication",
+				},
+			},
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ar).Build()
+	store := credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}
+	gctx := provider.GrantContext{
+		Request:   ar,
+		Requester: ar.Spec.Requester,
+		ExpiresAt: expires.Time,
+	}
+	if err := store.Ensure(context.Background(), gctx, map[string][]byte{"talosconfig": []byte("secret")}); err != nil {
+		t.Fatalf("seed leftover credential objects: %v", err)
+	}
+	key := types.NamespacedName{Namespace: "jita", Name: credential.SecretName("cred-test", ar.UID)}
+	if err := fc.Get(context.Background(), key, &rbacv1.RoleBinding{}); err != nil {
+		t.Fatalf("expected seeded RoleBinding to exist: %v", err)
+	}
+
+	orphanErr := errors.New("simulated orphan sweep list failure")
+	p := &fakeCredProvider{
+		name:       "cred-test",
+		store:      store,
+		key:        "talosconfig",
+		envVar:     "TALOSCONFIG",
+		cleanupErr: orphanErr,
+	}
+	rec := &AccessRequestReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Namespace: "jita",
+		Providers: []provider.Provider{p},
+		Clock:     func() time.Time { return baseTime },
+	}
+
+	_, err := rec.reconcileProvisioned(context.Background(), ar, p)
+	if !errors.Is(err, orphanErr) {
+		t.Fatalf("expected orphan sweep error %v, got %v", orphanErr, err)
+	}
+	// Even though orphan cleanup failed, the leftover unverified RoleBinding
+	// MUST already be deleted.
+	if err := fc.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected leftover unverified RoleBinding deleted before failed orphan sweep, got %v", err)
+	}
+	if err := fc.Get(context.Background(), key, &corev1.Secret{}); err != nil {
+		t.Fatalf("expected staged Secret preserved for retry, got %v", err)
+	}
+}
+
+// TestPublishCancellationAfterCommitWithdrawsBinding verifies that if the
+// reconcile context is canceled immediately after RoleBinding Create commits
+// (either returning context.Canceled from Publish or hitting post-verify with
+// a canceled context), rollback still reaches the API server using an
+// independent bounded context and deletes the unverified binding.
+func TestPublishCancellationAfterCommitWithdrawsBinding(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		returnErrOnHook bool
+	}{
+		{name: "cancel returned by Publish after RoleBinding commits", returnErrOnHook: true},
+		{name: "cancel hits post-verify immediately after Publish commits", returnErrOnHook: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+			grantedAt := metav1.NewTime(baseTime.Add(-1 * time.Minute))
+			expires := metav1.NewTime(baseTime.Add(15 * time.Minute))
+			approvedAt := metav1.NewTime(baseTime.Add(-2 * time.Minute))
+
+			sa := &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "agent", Namespace: "jita", UID: "sa-uid-1"},
+			}
+			grant := v1alpha1.CatalogGrant{
+				Name:            "cred-grant",
+				Provider:        "cred-test",
+				Target:          v1alpha1.TargetNone,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+			}
+			ac := &v1alpha1.AccessCatalog{
+				ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+				Spec: v1alpha1.AccessCatalogSpec{
+					Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"})},
+					Approvers: testApprovers(),
+					Grants:    []v1alpha1.CatalogGrant{grant},
+				},
+			}
+			ap := &v1alpha1.AccessProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+				Spec: v1alpha1.AccessProviderSpec{
+					ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+					Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+				},
+				Status: v1alpha1.AccessProviderStatus{
+					ObservedCatalogUID:        string(ac.UID),
+					ObservedCatalogGeneration: ac.Generation,
+					Grants: []v1alpha1.GrantValidationStatus{
+						{
+							Name:               "cred-grant",
+							ObservedCatalogUID: string(ac.UID),
+							Conditions: []metav1.Condition{
+								{
+									Type:               v1alpha1.ConditionAccepted,
+									Status:             metav1.ConditionTrue,
+									ObservedGeneration: ac.Generation,
+								},
+							},
+						},
+					},
+				},
+			}
+			reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "cancel-ar", Namespace: "jita", UID: "uid-cancel", Generation: 1},
+				Spec: v1alpha1.AccessRequestSpec{
+					Grant:        "cred-grant",
+					Requester:    reqSA,
+					RequesterUID: "sa-uid-1",
+					Subject:      subjectDetailsFor("agent-sub", reqSA),
+					Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+					Reason:       "cancel test",
+				},
+				Status: v1alpha1.AccessRequestStatus{
+					Phase:     v1alpha1.PhaseGranted,
+					Provider:  "cred-test",
+					GrantRef:  "secret/jita/" + credential.SecretName("cred-test", "uid-cancel"),
+					GrantedAt: &grantedAt,
+					ExpiresAt: &expires,
+					Approvals: []v1alpha1.Approval{
+						{
+							By:         "kubernetes:alice",
+							RecordedBy: "alice",
+							Entry:      "alice",
+							At:         approvedAt,
+							Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+						},
+					},
+					Credential: &v1alpha1.CredentialRef{
+						SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: credential.SecretName("cred-test", "uid-cancel")},
+						Key:       "talosconfig",
+						EnvVar:    "TALOSCONFIG",
+					},
+					Conditions: []metav1.Condition{
+						{
+							Type:   v1alpha1.ConditionCredentialPublished,
+							Status: metav1.ConditionFalse,
+							Reason: "PendingPublication",
+						},
+					},
+				},
+			}
+
+			rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+			fc := &ctxCheckingClient{Client: rawFC}
+			store := credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}
+			stageCtx := provider.GrantContext{
+				Request:           ar,
+				Grant:             grant,
+				Requester:         ar.Spec.Requester,
+				ExpiresAt:         expires.Time,
+				CatalogUID:        ac.UID,
+				CatalogGeneration: ac.Generation,
+			}
+			if err := store.Stage(context.Background(), stageCtx, map[string][]byte{"talosconfig": []byte("secret")}); err != nil {
+				t.Fatalf("Stage: %v", err)
+			}
+
+			reconcileCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var publishCalled bool
+			p := &fakeCredProvider{
+				name:   "cred-test",
+				store:  store,
+				key:    "talosconfig",
+				envVar: "TALOSCONFIG",
+				publishHook: func(hookCtx context.Context, gctx provider.GrantContext) error {
+					publishCalled = true
+					if err := store.Publish(hookCtx, gctx); err != nil {
+						return err
+					}
+					// Reconcile context is canceled immediately after RoleBinding commits.
+					cancel()
+					if tc.returnErrOnHook {
+						return context.Canceled
+					}
+					return nil
+				},
+			}
+			rec := &AccessRequestReconciler{
+				Client:    fc,
+				APIReader: fc,
+				Namespace: "jita",
+				Providers: []provider.Provider{p},
+				Clock:     func() time.Time { return baseTime },
+			}
+
+			_, err := rec.reconcileProvisioned(reconcileCtx, ar, p)
+			if !publishCalled {
+				t.Fatalf("expected publishHook to run before cancellation; err=%v", err)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+
+			key := types.NamespacedName{Namespace: "jita", Name: credential.SecretName("cred-test", ar.UID)}
+			if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected committed RoleBinding withdrawn using independent rollback context, got %v", err)
+			}
+		})
 	}
 }
 

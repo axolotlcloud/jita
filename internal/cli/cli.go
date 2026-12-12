@@ -507,13 +507,18 @@ func (a *App) newReleaseCmd() *cobra.Command {
 }
 
 func (a *App) newRunCmd() *cobra.Command {
-	return &cobra.Command{
+	var allowCredEnv []string
+	cmd := &cobra.Command{
 		Use:   "run <grant> [target] <duration> <reason> -- <command...>",
 		Short: "Request access, run a command once granted, and always release afterwards",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dash := cmd.ArgsLenAtDash()
 			if dash < 0 || dash >= len(args) {
 				return errors.New("usage: jita run <grant> [target] <duration> <reason> -- <command...>")
+			}
+			allowedEnvSet, err := parseAllowedCredentialEnvVars(allowCredEnv)
+			if err != nil {
+				return err
 			}
 			params, err := parseRequestArgs(args[:dash])
 			if err != nil {
@@ -558,7 +563,7 @@ func (a *App) newRunCmd() *cobra.Command {
 			var extraEnv map[string]string
 			if decided.Status.Credential != nil {
 				var cleanup func()
-				extraEnv, cleanup, err = materializeCredential(cmd.Context(), c, decided)
+				extraEnv, cleanup, err = materializeCredential(cmd.Context(), c, decided, allowedEnvSet)
 				if err != nil {
 					return err
 				}
@@ -587,6 +592,9 @@ func (a *App) newRunCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringSliceVar(&allowCredEnv, "allow-credential-env", nil,
+		"Explicitly allow the provider's advertised credential environment variable (for example TALOSCONFIG); by default only JITA_CREDENTIAL_FILE is set")
+	return cmd
 }
 
 // childWaitDelay is how long jita run waits for the command to exit after
@@ -1105,7 +1113,25 @@ func validateCredentialEnvVar(name string) error {
 	return nil
 }
 
-func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest) (map[string]string, func(), error) {
+func parseAllowedCredentialEnvVars(names []string) (map[string]struct{}, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]struct{}, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if err := validateCredentialEnvVar(name); err != nil {
+			return nil, fmt.Errorf("--allow-credential-env: %w", err)
+		}
+		out[name] = struct{}{}
+	}
+	return out, nil
+}
+
+func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest, allowedEnvVars map[string]struct{}) (map[string]string, func(), error) {
 	cred := ar.Status.Credential
 	if cred == nil {
 		return nil, func() {}, nil
@@ -1182,7 +1208,9 @@ func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.Ac
 		credentialFileEnvVar: path,
 	}
 	if cred.EnvVar != "" {
-		env[cred.EnvVar] = path
+		if _, allowed := allowedEnvVars[cred.EnvVar]; allowed {
+			env[cred.EnvVar] = path
+		}
 	}
 
 	payloadLen := len(payload)

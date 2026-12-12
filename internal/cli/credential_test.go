@@ -161,7 +161,7 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		bad := req.DeepCopy()
 		bad.Status.Credential.SecretRef.Namespace = "other"
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(goodSecret).Build()
-		if _, _, err := materializeCredential(context.Background(), c, bad); err == nil {
+		if _, _, err := materializeCredential(context.Background(), c, bad, nil); err == nil {
 			t.Fatal("expected error for cross-namespace SecretRef")
 		}
 	})
@@ -170,7 +170,7 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		unowned := goodSecret.DeepCopy()
 		unowned.Labels = map[string]string{"unrelated": "true"}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(unowned).Build()
-		if _, _, err := materializeCredential(context.Background(), c, req); err == nil {
+		if _, _, err := materializeCredential(context.Background(), c, req, nil); err == nil {
 			t.Fatal("expected error for unowned Secret")
 		}
 	})
@@ -179,7 +179,7 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		stale := goodSecret.DeepCopy()
 		stale.Annotations[credential.AnnotationRequestGeneration] = "2"
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
-		if _, _, err := materializeCredential(context.Background(), c, req); err == nil {
+		if _, _, err := materializeCredential(context.Background(), c, req, nil); err == nil {
 			t.Fatal("expected error for mismatched request generation annotation")
 		}
 	})
@@ -188,7 +188,7 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		stale := goodSecret.DeepCopy()
 		stale.Annotations[credential.AnnotationRequesterUID] = "sa-uid-other"
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
-		if _, _, err := materializeCredential(context.Background(), c, req); err == nil {
+		if _, _, err := materializeCredential(context.Background(), c, req, nil); err == nil {
 			t.Fatal("expected error for mismatched requester UID annotation")
 		}
 	})
@@ -197,7 +197,7 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		stale := goodSecret.DeepCopy()
 		stale.Annotations[credential.AnnotationExpiresAt] = "2026-12-12T13:00:00Z"
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
-		if _, _, err := materializeCredential(context.Background(), c, req); err == nil {
+		if _, _, err := materializeCredential(context.Background(), c, req, nil); err == nil {
 			t.Fatal("expected error for mismatched expires-at annotation")
 		}
 	})
@@ -207,7 +207,7 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		f := false
 		mut.Immutable = &f
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mut).Build()
-		if _, _, err := materializeCredential(context.Background(), c, req); err == nil {
+		if _, _, err := materializeCredential(context.Background(), c, req, nil); err == nil {
 			t.Fatal("expected error for mutable Secret")
 		}
 	})
@@ -216,8 +216,28 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		bad := req.DeepCopy()
 		bad.Status.Credential.EnvVar = "LD_PRELOAD"
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(goodSecret).Build()
-		if _, _, err := materializeCredential(context.Background(), c, bad); err == nil {
+		if _, _, err := materializeCredential(context.Background(), c, bad, nil); err == nil {
 			t.Fatal("expected error for blocked envVar")
+		}
+		if _, err := parseAllowedCredentialEnvVars([]string{"LD_PRELOAD"}); err == nil {
+			t.Fatal("expected --allow-credential-env to reject blocked envVar")
+		}
+	})
+
+	t.Run("does not export provider envVar without explicit local opt-in", func(t *testing.T) {
+		gitCfg := req.DeepCopy()
+		gitCfg.Status.Credential.EnvVar = "GIT_CONFIG_GLOBAL"
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(goodSecret).Build()
+		env, cleanup, err := materializeCredential(context.Background(), c, gitCfg, nil)
+		if err != nil {
+			t.Fatalf("materializeCredential: %v", err)
+		}
+		defer cleanup()
+		if env[credentialFileEnvVar] == "" {
+			t.Fatal("expected JITA_CREDENTIAL_FILE to be set by default")
+		}
+		if _, ok := env["GIT_CONFIG_GLOBAL"]; ok {
+			t.Fatalf("provider envVar GIT_CONFIG_GLOBAL must NOT be exported without explicit opt-in, got %v", env)
 		}
 	})
 
@@ -225,14 +245,15 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		bad := req.DeepCopy()
 		bad.Status.Credential.Key = "other"
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(goodSecret).Build()
-		if _, _, err := materializeCredential(context.Background(), c, bad); err == nil {
+		if _, _, err := materializeCredential(context.Background(), c, bad, nil); err == nil {
 			t.Fatal("expected error for missing key")
 		}
 	})
 
 	t.Run("writes 0600 file in 0700 dir and wipes on cleanup", func(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(goodSecret).Build()
-		env, cleanup, err := materializeCredential(context.Background(), c, req)
+		allowed := map[string]struct{}{"TALOSCONFIG": {}}
+		env, cleanup, err := materializeCredential(context.Background(), c, req, allowed)
 		if err != nil {
 			t.Fatalf("materializeCredential: %v", err)
 		}
@@ -282,7 +303,7 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pendingAR, goodSecret).Build()
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
-		if _, _, err := materializeCredential(ctx, c, pendingAR); err == nil {
+		if _, _, err := materializeCredential(ctx, c, pendingAR, nil); err == nil {
 			t.Fatal("expected error when CredentialPublished=False even though Secret GET succeeds")
 		}
 	})
@@ -301,35 +322,38 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		revokedLive := publishedAR.DeepCopy()
 		revokedLive.Status.Phase = v1alpha1.PhaseRevoked
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(revokedLive, goodSecret).Build()
-		if _, _, err := materializeCredential(context.Background(), c, publishedAR); err == nil {
+		if _, _, err := materializeCredential(context.Background(), c, publishedAR, nil); err == nil {
 			t.Fatal("expected error when live AccessRequest is Revoked")
 		}
 
 		releasedLive := publishedAR.DeepCopy()
 		releasedLive.Spec.Released = true
 		c2 := fake.NewClientBuilder().WithScheme(scheme).WithObjects(releasedLive, goodSecret).Build()
-		if _, _, err := materializeCredential(context.Background(), c2, publishedAR); err == nil {
+		if _, _, err := materializeCredential(context.Background(), c2, publishedAR, nil); err == nil {
 			t.Fatal("expected error when live AccessRequest is Released")
 		}
 
 		c3 := fake.NewClientBuilder().WithScheme(scheme).WithObjects(publishedAR, goodSecret).Build()
-		env, cleanup, err := materializeCredential(context.Background(), c3, publishedAR)
+		env, cleanup, err := materializeCredential(context.Background(), c3, publishedAR, nil)
 		if err != nil {
 			t.Fatalf("expected published two-phase grant to materialize, got %v", err)
 		}
 		cleanup()
-		if env["TALOSCONFIG"] == "" {
-			t.Fatal("expected TALOSCONFIG env var")
+		if env[credentialFileEnvVar] == "" {
+			t.Fatal("expected JITA_CREDENTIAL_FILE env var")
+		}
+		if _, ok := env["TALOSCONFIG"]; ok {
+			t.Fatalf("expected TALOSCONFIG not exported without opt-in, got %v", env)
 		}
 	})
 
 	t.Run("cleanup does not block if child replaces file with FIFO", func(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(goodSecret).Build()
-		env, cleanup, err := materializeCredential(context.Background(), c, req)
+		env, cleanup, err := materializeCredential(context.Background(), c, req, nil)
 		if err != nil {
 			t.Fatalf("materializeCredential: %v", err)
 		}
-		path := env["TALOSCONFIG"]
+		path := env[credentialFileEnvVar]
 		dir := filepath.Dir(path)
 		if err := os.Remove(path); err != nil {
 			t.Fatalf("unlink credential file: %v", err)
@@ -675,7 +699,46 @@ func TestCLICredentialDelivery(t *testing.T) {
 		}
 	})
 
-	t.Run("jita run materializes credential file, sets TALOSCONFIG, cleans up, and releases", func(t *testing.T) {
+	t.Run("jita run defaults to JITA_CREDENTIAL_FILE only and exports TALOSCONFIG with explicit opt-in", func(t *testing.T) {
+		// Default (no --allow-credential-env): sets JITA_CREDENTIAL_FILE only,
+		// does not export TALOSCONFIG.
+		t.Setenv("TALOSCONFIG", "")
+		doneDefault := make(chan struct {
+			stdout string
+			stderr string
+			err    error
+		}, 1)
+		go func() {
+			out, errOut, err := runCLI(t, ctx, requesterCfg,
+				"run", "talos-reader", "15m", "default env only", "--",
+				"sh", "-c", `printf "%s|%s|%s" "$TALOSCONFIG" "$JITA_CREDENTIAL_FILE" "$(cat "$JITA_CREDENTIAL_FILE")"`)
+			doneDefault <- struct {
+				stdout string
+				stderr string
+				err    error
+			}{stdout: out, stderr: errOut, err: err}
+		}()
+		defaultReq := findNewest(t, "talos-reader-")
+		if _, _, err := runCLI(t, ctx, approverCfg, "approve", "--yes", defaultReq); err != nil {
+			t.Fatalf("approve default: %v", err)
+		}
+		resDefault := <-doneDefault
+		if resDefault.err != nil {
+			t.Fatalf("jita run default failed: %v\nstderr:\n%s", resDefault.err, resDefault.stderr)
+		}
+		defParts := strings.Split(resDefault.stdout, "|")
+		if len(defParts) != 3 {
+			t.Fatalf("unexpected default stdout %q", resDefault.stdout)
+		}
+		if defParts[0] != "" {
+			t.Fatalf("expected TALOSCONFIG unset without --allow-credential-env, got %q", defParts[0])
+		}
+		if defParts[1] == "" || defParts[2] != "talosconfig-for-"+defaultReq {
+			t.Fatalf("unexpected default credential delivery: %q", resDefault.stdout)
+		}
+
+		// With explicit --allow-credential-env=TALOSCONFIG: sets both
+		// JITA_CREDENTIAL_FILE and TALOSCONFIG, cleans up, and releases.
 		done := make(chan struct {
 			stdout string
 			stderr string
@@ -683,7 +746,7 @@ func TestCLICredentialDelivery(t *testing.T) {
 		}, 1)
 		go func() {
 			out, errOut, err := runCLI(t, ctx, requesterCfg,
-				"run", "talos-reader", "15m", "run talosctl", "--",
+				"run", "--allow-credential-env=TALOSCONFIG", "talos-reader", "15m", "run talosctl", "--",
 				"sh", "-c", `printf "%s|%s|%s" "$TALOSCONFIG" "$JITA_CREDENTIAL_FILE" "$(cat "$TALOSCONFIG")"`)
 			done <- struct {
 				stdout string
