@@ -332,10 +332,12 @@ func (s *SecretStore) Unpublish(ctx context.Context, req *v1alpha1.AccessRequest
 	name := SecretName(s.ProviderName, req.UID)
 	targetNS := s.scopedDirectNamespaces(req, scopeNS, restricted)
 	var errs []error
-	for _, ns := range targetNS {
+	for i, ns := range targetNS {
+		stepCtx, cancel := deleteStepContext(ctx, len(targetNS)-i)
 		key := types.NamespacedName{Namespace: ns, Name: name}
 		var rb rbacv1.RoleBinding
-		if err := s.reader().Get(ctx, key, &rb); err != nil {
+		if err := s.reader().Get(stepCtx, key, &rb); err != nil {
+			cancel()
 			if apierrors.IsNotFound(err) {
 				continue
 			}
@@ -343,10 +345,11 @@ func (s *SecretStore) Unpublish(ctx context.Context, req *v1alpha1.AccessRequest
 			continue
 		}
 		if OwnedBy(rb.Labels, req, s.ProviderName) {
-			if err := s.deleteOwned(ctx, &rb); err != nil {
+			if err := s.deleteOwned(stepCtx, &rb); err != nil {
 				errs = append(errs, err)
 			}
 		}
+		cancel()
 	}
 	return errors.Join(errs...)
 }
@@ -492,7 +495,9 @@ func (s *SecretStore) IsActive(ctx context.Context, gctx provider.GrantContext, 
 	key := types.NamespacedName{Namespace: ns, Name: name}
 
 	var sec corev1.Secret
-	secExists, err := s.getIfOwned(ctx, key, &sec, gctx.Request)
+	secCtx, secCancel := deleteStepContext(ctx, 3)
+	secExists, err := s.getIfOwned(secCtx, key, &sec, gctx.Request)
+	secCancel()
 	if err != nil {
 		return false, err
 	}
@@ -501,7 +506,9 @@ func (s *SecretStore) IsActive(ctx context.Context, gctx provider.GrantContext, 
 	}
 
 	var role rbacv1.Role
-	roleExists, err := s.getIfOwned(ctx, key, &role, gctx.Request)
+	roleCtx, roleCancel := deleteStepContext(ctx, 2)
+	roleExists, err := s.getIfOwned(roleCtx, key, &role, gctx.Request)
+	roleCancel()
 	if err != nil {
 		return false, err
 	}
@@ -510,7 +517,9 @@ func (s *SecretStore) IsActive(ctx context.Context, gctx provider.GrantContext, 
 	}
 
 	var rb rbacv1.RoleBinding
-	rbExists, err := s.getIfOwned(ctx, key, &rb, gctx.Request)
+	rbCtx, rbCancel := deleteStepContext(ctx, 1)
+	rbExists, err := s.getIfOwned(rbCtx, key, &rb, gctx.Request)
+	rbCancel()
 	if err != nil {
 		return false, err
 	}

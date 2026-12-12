@@ -2765,10 +2765,14 @@ type faultInjectClient struct {
 	failRBDelete  error
 	stallRBGet    bool
 	stallRBDelete bool
+	onRBGetStall  func()
 }
 
 func (c *faultInjectClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if _, ok := obj.(*rbacv1.RoleBinding); ok && c.stallRBGet {
+		if c.onRBGetStall != nil {
+			c.onRBGetStall()
+		}
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -3234,5 +3238,232 @@ func TestPublishedCredentialRevocationDeletesPayloadWhenRBACStalls(t *testing.T)
 				t.Fatalf("expected final phase %s, got %s", tc.wantPhase, finalAR.Status.Phase)
 			}
 		})
+	}
+}
+
+// TestSteadyStateIsActiveStallDoesNotBlockReleasePayloadDeletion verifies that
+// when steady-state published reconciliation stalls on RoleBinding GET inside
+// IsActive, the steady-state check times out promptly on its own bounded
+// deadline (without external cancellation) so a release recorded while the GET
+// was stalled runs on the next reconcile and deletes the published Secret
+// payload immediately even while the RoleBinding stall persists.
+func TestSteadyStateIsActiveStallDoesNotBlockReleasePayloadDeletion(t *testing.T) {
+	origReconcile := reconcileTimeout
+	origVerify := steadyStateVerifyTimeout
+	origRollback := publishRollbackTimeout
+	reconcileTimeout = 2 * time.Second
+	steadyStateVerifyTimeout = 150 * time.Millisecond
+	publishRollbackTimeout = 200 * time.Millisecond
+	t.Cleanup(func() {
+		reconcileTimeout = origReconcile
+		steadyStateVerifyTimeout = origVerify
+		publishRollbackTimeout = origRollback
+	})
+
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	grantedAt := metav1.NewTime(baseTime.Add(-2 * time.Minute))
+	expires := metav1.NewTime(baseTime.Add(15 * time.Minute))
+	approvedAt := metav1.NewTime(baseTime.Add(-3 * time.Minute))
+
+	reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+	}
+	grant := v1alpha1.CatalogGrant{
+		Name:            "cred-grant",
+		Provider:        "cred-test",
+		Target:          v1alpha1.TargetNone,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config:          &apiextensionsv1.JSON{Raw: []byte(`{"scope":"broad"}`)},
+	}
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+			Approvers: testApprovers(),
+			Grants:    []v1alpha1.CatalogGrant{grant},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: 1,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "cred-grant",
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+				},
+			}},
+		},
+	}
+
+	uid := types.UID("uid-steady-stall-release")
+	secName := credential.SecretName("cred-test", uid)
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "steady-stall-release",
+			Namespace:  "jita",
+			UID:        uid,
+			Generation: 1,
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "cred-grant",
+			Requester:    reqSA,
+			RequesterUID: "sa-uid-1",
+			Subject:      subjectDetailsFor("agent-sub", reqSA),
+			Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+			Reason:       "steady-state stall regression",
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseGranted,
+			Provider:  "cred-test",
+			GrantRef:  "secret/jita/" + secName,
+			GrantedAt: &grantedAt,
+			ExpiresAt: &expires,
+			Approvals: []v1alpha1.Approval{{
+				By:         "kubernetes:alice",
+				RecordedBy: "alice",
+				Entry:      "alice",
+				At:         approvedAt,
+				Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+			}},
+			Credential: &v1alpha1.CredentialRef{
+				SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: secName},
+				Key:       "talosconfig",
+				EnvVar:    "TALOSCONFIG",
+			},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionTrue, Reason: "Published", ObservedGeneration: 1},
+			},
+		},
+	}
+
+	rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+	seedStore := credential.SecretStore{ProviderName: "cred-test", Client: rawFC, APIReader: rawFC}
+	gctx := provider.GrantContext{
+		Request:           ar,
+		Grant:             grant,
+		Requester:         ar.Spec.Requester,
+		ExpiresAt:         expires.Time,
+		CatalogUID:        ac.UID,
+		CatalogGeneration: 1,
+	}
+	if err := seedStore.Stage(context.Background(), gctx, map[string][]byte{"talosconfig": []byte("published-secret")}); err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if err := seedStore.PreparePublish(context.Background(), gctx, "talosconfig"); err != nil {
+		t.Fatalf("PreparePublish: %v", err)
+	}
+	if err := seedStore.Publish(context.Background(), gctx); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	var once sync.Once
+	rbGetEntered := make(chan struct{})
+	fc := &faultInjectClient{
+		Client:        rawFC,
+		stallRBGet:    true,
+		stallRBDelete: true,
+		onRBGetStall: func() {
+			once.Do(func() { close(rbGetEntered) })
+		},
+	}
+	p := &fakeCredProvider{
+		name:   "cred-test",
+		store:  credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc},
+		key:    "talosconfig",
+		envVar: "TALOSCONFIG",
+	}
+	rec := &AccessRequestReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Namespace: "jita",
+		Providers: []provider.Provider{p},
+		Clock:     func() time.Time { return baseTime },
+	}
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}
+	steadyDone := make(chan error, 1)
+	go func() {
+		_, err := rec.Reconcile(context.Background(), req)
+		steadyDone <- err
+	}()
+
+	// Wait until steady-state IsActive is actively stalled on RoleBinding GET,
+	// then record requester release while the GET is still blocked.
+	select {
+	case <-rbGetEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for steady-state IsActive RoleBinding GET to stall")
+	}
+
+	var liveAR v1alpha1.AccessRequest
+	if err := rawFC.Get(context.Background(), req.NamespacedName, &liveAR); err != nil {
+		t.Fatalf("get live AccessRequest for release: %v", err)
+	}
+	liveAR.Spec.Released = true
+	if err := rawFC.Update(context.Background(), &liveAR); err != nil {
+		t.Fatalf("record requester release during stall: %v", err)
+	}
+
+	// Steady-state Reconcile MUST finish promptly on its bounded deadline
+	// without external cancellation.
+	select {
+	case err := <-steadyDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected steady-state Reconcile DeadlineExceeded, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("steady-state Reconcile remained wedged on stalled RoleBinding GET")
+	}
+
+	// Follow-up Reconcile runs while the RoleBinding stall STILL persists:
+	// it MUST observe spec.released, run bounded Revoke, delete the published
+	// Secret payload immediately, and surface the RBAC cleanup error for retry.
+	_, err := rec.Reconcile(context.Background(), req)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected release Reconcile to surface stalled RBAC DeadlineExceeded, got %v", err)
+	}
+
+	key := client.ObjectKey{Namespace: "jita", Name: secName}
+	if err := rawFC.Get(context.Background(), key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected published Secret deleted while RoleBinding stall persists, got %v", err)
+	}
+	if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); err != nil {
+		t.Fatalf("expected stalled RoleBinding to remain pending retry, got %v", err)
+	}
+
+	// Once the RBAC stall clears, retry completes RoleBinding cleanup and marks Released.
+	fc.stallRBGet = false
+	fc.stallRBDelete = false
+	if _, err := rec.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("retry Reconcile after stall cleared: %v", err)
+	}
+	if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected RoleBinding deleted after retry, got %v", err)
+	}
+	if err := rawFC.Get(context.Background(), req.NamespacedName, &liveAR); err != nil {
+		t.Fatalf("get final AccessRequest: %v", err)
+	}
+	if liveAR.Status.Phase != v1alpha1.PhaseReleased {
+		t.Fatalf("expected final phase PhaseReleased, got %s", liveAR.Status.Phase)
 	}
 }

@@ -724,7 +724,16 @@ func TestConfigureCacheDeduplicatesByObject(t *testing.T) {
 
 type stallingDeleteClient struct {
 	client.Client
+	stallRBGet    bool
 	stallRBDelete bool
+}
+
+func (c *stallingDeleteClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*rbacv1.RoleBinding); ok && c.stallRBGet {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }
 
 func (c *stallingDeleteClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
@@ -733,6 +742,62 @@ func (c *stallingDeleteClient) Delete(ctx context.Context, obj client.Object, op
 		return ctx.Err()
 	}
 	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func TestSecretStoreIsActiveBoundsStalledRBACWithoutCallerDeadline(t *testing.T) {
+	origStep := defaultDeleteStepTimeout
+	defaultDeleteStepTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { defaultDeleteStepTimeout = origStep })
+
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rawFC := fake.NewClientBuilder().WithScheme(scheme).Build()
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "req-stalled-isactive",
+			Namespace:  "jita",
+			UID:        "uid-stalled-isactive",
+			Generation: 1,
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "reader",
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "bot"},
+			RequesterUID: "sa-uid-1",
+		},
+	}
+	gctx := provider.GrantContext{
+		Request: ar,
+		Grant: v1alpha1.CatalogGrant{
+			Name:     "reader",
+			Provider: "talos",
+			Target:   v1alpha1.TargetNone,
+		},
+		Requester:         ar.Spec.Requester,
+		ExpiresAt:         time.Date(2026, 12, 12, 12, 15, 0, 0, time.UTC),
+		CatalogUID:        "cat-uid-1",
+		CatalogGeneration: 1,
+	}
+	seedStore := SecretStore{ProviderName: "talos", Client: rawFC, APIReader: rawFC}
+	if err := seedStore.Stage(context.Background(), gctx, map[string][]byte{"talosconfig": []byte("payload")}); err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if err := seedStore.PreparePublish(context.Background(), gctx, "talosconfig"); err != nil {
+		t.Fatalf("PreparePublish: %v", err)
+	}
+	if err := seedStore.Publish(context.Background(), gctx); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	fc := &stallingDeleteClient{Client: rawFC, stallRBGet: true}
+	store := SecretStore{ProviderName: "talos", Client: fc, APIReader: fc}
+	_, err := store.IsActive(context.Background(), gctx, "talosconfig")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded from stalled RoleBinding GET with undated context, got %v", err)
+	}
 }
 
 func TestSecretStoreDeleteBoundsStalledRBACWithoutCallerDeadline(t *testing.T) {

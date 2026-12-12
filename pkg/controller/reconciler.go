@@ -174,6 +174,14 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	// Bound every Reconcile execution with a finite deadline so no stalled
+	// read or steady-state provider check can wedge controller-runtime's
+	// per-key queue and block a later release, expiry, or revocation for the
+	// same AccessRequest. Revocation/rollback calls derive their own
+	// independent budget via rollbackContext(WithoutCancel).
+	ctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
+	defer cancel()
+
 	var ar v1alpha1.AccessRequest
 	if err := r.reader().Get(ctx, req.NamespacedName, &ar); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -978,8 +986,19 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	// Verify the current grant's live provider state and revoke on config drift
 	// BEFORE checking awaitingValidation or sweeping unrelated orphans, so
 	// neither a lagging AccessProvider.status write nor an orphan-list error in
-	// another namespace can keep a drifted credential readable.
-	active, err := p.IsActive(ctx, r.grantContext(ar, check.validated, ac))
+	// another namespace can keep a drifted credential readable. Bound the
+	// steady-state check independently of the revocation budget so a stalled
+	// provider read returns promptly and lets queued release/expiry/revoke
+	// reconciles run.
+	verifyCtx, verifyCancel, ok := r.steadyStateContext(ctx, ar.Status.ExpiresAt.Time)
+	if !ok {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+	}
+	active, err := p.IsActive(verifyCtx, r.grantContext(ar, check.validated, ac))
+	verifyCancel()
 	if errors.Is(err, provider.ErrGrantChanged) {
 		return r.revokeCatalogChanged(ctx, ar, p, err)
 	}
@@ -994,7 +1013,16 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), providerValidationRetry), nil
 	}
 
-	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
+	sweepCtx, sweepCancel, ok := r.steadyStateContext(ctx, ar.Status.ExpiresAt.Time)
+	if !ok {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+	}
+	err = r.cleanupOrphansAll(sweepCtx, client.ObjectKeyFromObject(ar), ar.UID)
+	sweepCancel()
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -1232,9 +1260,24 @@ func (r *AccessRequestReconciler) evaluateGrantedState(
 }
 
 var (
-	publishSequenceTimeout = 10 * time.Second
-	publishRollbackTimeout = 10 * time.Second
+	reconcileTimeout         = 30 * time.Second
+	steadyStateVerifyTimeout = 5 * time.Second
+	publishSequenceTimeout   = 10 * time.Second
+	publishRollbackTimeout   = 10 * time.Second
 )
+
+func (r *AccessRequestReconciler) steadyStateContext(ctx context.Context, expiresAt time.Time) (context.Context, context.CancelFunc, bool) {
+	remaining := expiresAt.Sub(r.now())
+	if remaining <= 0 {
+		return nil, nil, false
+	}
+	d := steadyStateVerifyTimeout
+	if remaining < d {
+		d = remaining
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, d)
+	return verifyCtx, cancel, true
+}
 
 func (r *AccessRequestReconciler) publishSequenceContext(ctx context.Context, expiresAt time.Time) (context.Context, context.CancelFunc, bool) {
 	remaining := expiresAt.Sub(r.now())
