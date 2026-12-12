@@ -196,9 +196,10 @@ func (r *AccessRequestReconciler) persistRevocationDueFallback(ctx context.Conte
 // revokeAndTerminate latches an irreversible revocation decision in memory
 // before attempting provider revocation, runs Revoke on an independent
 // rollback budget, and transitions the request to its terminal phase. If
-// provider revocation fails transiently, it persists an immediately due
-// status.expiresAt fallback so neither same-reconciler retries nor restarts
-// before the original deadline can drop the revocation or wait on catalog I/O.
+// either provider revocation or the terminal status write fails transiently,
+// it persists an immediately due status.expiresAt fallback so neither
+// same-reconciler retries nor restarts before the original deadline can drop
+// the revocation, resurrect the binding, or wait on catalog I/O.
 func (r *AccessRequestReconciler) revokeAndTerminate(
 	ctx context.Context,
 	ar *v1alpha1.AccessRequest,
@@ -211,7 +212,12 @@ func (r *AccessRequestReconciler) revokeAndTerminate(
 		r.persistRevocationDueFallback(ctx, ar)
 		return ctrl.Result{}, err
 	}
-	return r.rollbackSetPhase(ctx, ar, phase, metav1.ConditionFalse, reason, msg)
+	res, err := r.rollbackSetPhase(ctx, ar, phase, metav1.ConditionFalse, reason, msg)
+	if err != nil {
+		r.persistRevocationDueFallback(ctx, ar)
+		return res, err
+	}
+	return res, nil
 }
 
 func isTerminalPhase(p v1alpha1.Phase) bool {

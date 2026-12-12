@@ -5525,3 +5525,187 @@ func (w *tripleFaultStatusWriter) Update(ctx context.Context, obj client.Object,
 	}
 	return w.SubResourceWriter.Update(ctx, obj, opts...)
 }
+
+// TestSuccessfulDeleteFailedTerminalStatusWriteFailoverDoesNotResurrectBinding
+// covers the exact failover window where a prepared Approved grant's tightened
+// expiry status write fails, rollbackRevoke succeeds (deleting the binding),
+// and the terminal rollbackSetPhase status write ALSO fails transiently. When
+// a fresh replacement reconciler starts BEFORE the shortened deadline with
+// healthy catalog/acceptance, it must honor the due-expiry fallback without
+// reading AccessCatalog and must NEVER resurrect the deleted binding or mark
+// the request Granted.
+func TestSuccessfulDeleteFailedTerminalStatusWriteFailoverDoesNotResurrectBinding(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Date(2026, 12, 12, 12, 0, 10, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	// Approved grant prepared at t=0 with old 10m expiry; catalog default is
+	// lowered to 60s (shortened deadline at t=60s, still 50s in the future).
+	grantedAt := metav1.NewTime(now.Add(-10 * time.Second))
+	approvedAt := metav1.NewTime(grantedAt.Add(-time.Second))
+	oldExpires := metav1.NewTime(grantedAt.Add(10 * time.Minute))
+
+	reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+	}
+	grant := v1alpha1.CatalogGrant{
+		Name:            "cluster-reader",
+		Provider:        "kubernetes",
+		Target:          v1alpha1.TargetNone,
+		DefaultDuration: metav1.Duration{Duration: time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"view"}`)},
+	}
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 2},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+			Approvers: testApprovers(),
+			Grants:    []v1alpha1.CatalogGrant{grant},
+		},
+	}
+	// Healthy, up-to-date AccessProvider acceptance on the shortened catalog.
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubernetes"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               grant.Name,
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation},
+				},
+			}},
+		},
+	}
+
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "failover-no-resurrect",
+			Namespace:         "jita",
+			UID:               types.UID("uid-failover-no-resurrect"),
+			Generation:        1,
+			CreationTimestamp: metav1.NewTime(approvedAt.Add(-time.Second)),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        grant.Name,
+			Requester:    reqSA,
+			RequesterUID: "sa-uid-1",
+			Subject:      subjectDetailsFor("agent-sub", reqSA),
+			Reason:       "successful delete plus failed terminal write failover regression",
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:      v1alpha1.PhaseApproved,
+			Provider:   "kubernetes",
+			ApprovedAt: &approvedAt,
+			GrantedAt:  &grantedAt,
+			ExpiresAt:  &oldExpires,
+			Approvals: []v1alpha1.Approval{{
+				By:         "kubernetes:alice",
+				RecordedBy: "alice",
+				Entry:      "alice",
+				At:         approvedAt,
+				Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+			}},
+		},
+	}
+
+	rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+	kpSeed := &kubeprovider.Provider{Client: rawFC, APIReader: rawFC}
+	grantRef := kpSeed.NewGrantRef(ar, grant)
+	ar.Status.GrantRef = grantRef
+	if err := rawFC.Status().Update(context.Background(), ar); err != nil {
+		t.Fatalf("seed grantRef: %v", err)
+	}
+	if err := kpSeed.Grant(context.Background(), provider.GrantContext{
+		Request:           ar,
+		Grant:             grant,
+		Requester:         ar.Spec.Requester,
+		GrantRef:          grantRef,
+		ExpiresAt:         oldExpires.Time,
+		CatalogUID:        ac.UID,
+		CatalogGeneration: 1,
+	}); err != nil {
+		t.Fatalf("seed ClusterRoleBinding: %v", err)
+	}
+	crbName := strings.TrimPrefix(grantRef, "clusterrolebinding/")
+
+	// Inject TWO pre-commit status update failures:
+	//  1. tightened-expiry status write fails
+	//  2. rollbackRevoke SUCCEEDS and deletes the ClusterRoleBinding
+	//  3. terminal rollbackSetPhase status write fails
+	//  4. persistRevocationDueFallback succeeds and records due expiresAt <= now
+	fc := &tripleFaultClient{
+		Client:          rawFC,
+		failStatusCount: 2,
+		failDeleteCount: 0,
+	}
+	kp := &kubeprovider.Provider{Client: fc, APIReader: fc}
+	rec1 := &AccessRequestReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Namespace: "jita",
+		Providers: []provider.Provider{kp},
+		Clock:     clock,
+	}
+
+	if _, err := rec1.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err == nil {
+		t.Fatal("expected terminal status update error on reconcile 1")
+	}
+	if err := rawFC.Get(context.Background(), client.ObjectKey{Name: crbName}, &rbacv1.ClusterRoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected ClusterRoleBinding deleted on reconcile 1, got %v", err)
+	}
+
+	// Simulate failover to a brand-new reconciler (empty in-memory intents)
+	// still BEFORE the shortened deadline with healthy catalog and acceptance.
+	fc.mu.Lock()
+	fc.catalogGets = 0
+	fc.mu.Unlock()
+	rec2 := &AccessRequestReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Namespace: "jita",
+		Providers: []provider.Provider{kp},
+		Clock:     clock,
+	}
+
+	res2, err := rec2.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)})
+	if err != nil {
+		t.Fatalf("reconcile 2 on replacement reconciler: %v", err)
+	}
+	if res2.RequeueAfter != 0 {
+		t.Fatalf("expected immediate terminal transition without requeue, got %s", res2.RequeueAfter)
+	}
+	fc.mu.Lock()
+	catGets := fc.catalogGets
+	fc.mu.Unlock()
+	if catGets != 0 {
+		t.Fatalf("expected zero AccessCatalog reads on replacement reconciler, got %d", catGets)
+	}
+	if err := rawFC.Get(context.Background(), client.ObjectKey{Name: crbName}, &rbacv1.ClusterRoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("replacement reconciler resurrected deleted ClusterRoleBinding: %v", err)
+	}
+	var finalAR v1alpha1.AccessRequest
+	if err := rawFC.Get(context.Background(), client.ObjectKeyFromObject(ar), &finalAR); err != nil {
+		t.Fatalf("get final AR: %v", err)
+	}
+	if finalAR.Status.Phase == v1alpha1.PhaseGranted || !isTerminalPhase(finalAR.Status.Phase) {
+		t.Fatalf("expected terminal phase (never Granted) after failover, got %s", finalAR.Status.Phase)
+	}
+}
