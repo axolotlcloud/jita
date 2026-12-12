@@ -191,6 +191,7 @@ func main() {
 				},
 			}
 			tp.OnRevokeUpgrade = upgradeReconciler.Cancel
+			tp.OnCancelActiveUpgrade = upgradeReconciler.CancelActiveOnly
 			if err := upgradeReconciler.SetupWithManager(mgr); err != nil {
 				setupLog.Error(err, "register TalosUpgrade controller")
 				os.Exit(1)

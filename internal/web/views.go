@@ -335,7 +335,10 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 	}
 	switch tu.Spec.Operation {
 	case v1alpha1.TalosOperationUpgradeOS:
-		facts = append(facts, detailFact{Label: "Nodes", Value: formatResolvedNodes(tu.Spec.Nodes, cfg.Endpoints), Mono: true})
+		facts = append(facts, detailFact{Label: "Nodes", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
+		if len(plan.EtcdEndpoints) > 0 {
+			facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
+		}
 		if tu.Spec.UpgradeOS != nil {
 			facts = append(facts, detailFact{Label: "Image", Value: notify.Clean(tu.Spec.UpgradeOS.Image, 200), Mono: true})
 			mode := tu.Spec.UpgradeOS.RebootMode
@@ -345,12 +348,22 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			facts = append(facts, detailFact{Label: "Reboot mode", Value: notify.Clean(string(mode), 32), Mono: true})
 		}
 	case v1alpha1.TalosOperationUpgradeK8s:
-		allNodes := talos.SortedEndpointNames(cfg.Endpoints)
+		allNodes := talos.SortedEndpointNames(plan.Endpoints)
 		facts = append(facts, detailFact{
 			Label: "Scope",
-			Value: "Cluster-wide Kubernetes rollout (" + formatResolvedNodes(allNodes, cfg.Endpoints) + ")",
+			Value: "Cluster-wide Kubernetes rollout (" + formatResolvedNodes(allNodes, plan.Endpoints) + ")",
 			Mono:  true,
 		})
+		if plan.ControlPlaneNode != "" && plan.ControlPlaneEndpoint != "" {
+			facts = append(facts, detailFact{
+				Label: "Control-plane endpoint",
+				Value: notify.Clean(plan.ControlPlaneNode, 64) + " (" + notify.Clean(plan.ControlPlaneEndpoint, 64) + ")",
+				Mono:  true,
+			})
+		}
+		if len(plan.EtcdEndpoints) > 0 {
+			facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
+		}
 		if tu.Spec.UpgradeK8s != nil {
 			facts = append(facts, detailFact{Label: "Target version", Value: notify.Clean(tu.Spec.UpgradeK8s.ToVersion, 64), Mono: true})
 			mode := "Live rollout"
@@ -360,7 +373,10 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			facts = append(facts, detailFact{Label: "Mode", Value: mode})
 		}
 	case v1alpha1.TalosOperationReboot:
-		facts = append(facts, detailFact{Label: "Nodes", Value: formatResolvedNodes(tu.Spec.Nodes, cfg.Endpoints), Mono: true})
+		facts = append(facts, detailFact{Label: "Nodes", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
+		if len(plan.EtcdEndpoints) > 0 {
+			facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
+		}
 		if tu.Spec.Reboot != nil {
 			mode := tu.Spec.Reboot.Mode
 			if mode == "" {
@@ -369,10 +385,21 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			facts = append(facts, detailFact{Label: "Reboot mode", Value: notify.Clean(string(mode), 32), Mono: true})
 		}
 	case v1alpha1.TalosOperationEtcdSnapshot:
-		facts = append(facts, detailFact{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, cfg.Endpoints), Mono: true})
+		facts = append(facts, detailFact{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
 	}
-	facts = append(facts, detailFact{Label: "Object UID", Value: notify.Clean(string(tu.UID), 64), Mono: true})
+	facts = append(facts,
+		detailFact{Label: "Object UID", Value: notify.Clean(string(tu.UID), 64), Mono: true},
+		detailFact{Label: "Plan digest", Value: notify.Clean(plan.Digest, 80), Mono: true},
+	)
 	rv.TargetDetails = facts
+}
+
+func formatEndpointList(endpoints []string) string {
+	parts := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		parts = append(parts, notify.Clean(ep, 64))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func formatResolvedNodes(nodes []string, endpoints map[string]string) string {
