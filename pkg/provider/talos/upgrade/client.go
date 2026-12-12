@@ -1376,11 +1376,11 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	}
 
 	// 6. Post-rollout convergence verification: poll under the grant deadline
-	// (legacy non-SSA manifest sync returns immediately after writing objects)
-	// until the exact pinned node set is Ready with every kubelet at
-	// targetVer, every control-plane component pod on every control-plane node
-	// Running+Ready at targetVer, and all pinned kube-proxy/coredns workloads
-	// converged with workload-owned Running+Ready pods.
+	// until the controller's stricter checks converge (exact pinned node set
+	// Ready with every kubelet at targetVer, every control-plane component pod
+	// on every control-plane node Running+Ready at targetVer, and all pinned
+	// kube-proxy/coredns workloads converged with controller-owned
+	// Running+Ready pods).
 	if err := waitForK8sConverged(ctx, inspectCS, req.AllowedEndpoints, pinned, targetVer, addons, c.convergencePollInterval); err != nil {
 		return minVer.String(), "", fmt.Errorf("post-rollout Kubernetes convergence check failed: %w", err)
 	}
@@ -1406,6 +1406,7 @@ func preflightUpgradeK8sRBAC(
 		{Group: "", Namespace: "kube-system", Resource: "pods", Verb: "watch"},
 		{Group: "apps", Namespace: "kube-system", Resource: "daemonsets", Name: "kube-proxy", Verb: "get"},
 		{Group: "apps", Namespace: "kube-system", Resource: "deployments", Name: "coredns", Verb: "get"},
+		{Group: "apps", Namespace: "kube-system", Resource: "replicasets", Verb: "list"},
 	}
 	for _, ra := range baseChecks {
 		if err := requireSSAR(ctx, cs, ra); err != nil {
@@ -1699,31 +1700,26 @@ func extractAddonsFromManifests(objects []*unstructured.Unstructured) pinnedAddo
 }
 
 func podOwnedByDaemonSet(pod *corev1.Pod, ds *appsv1.DaemonSet, sel labels.Selector) bool {
-	if ds == nil || sel == nil || !sel.Matches(labels.Set(pod.Labels)) {
+	if ds == nil || ds.UID == "" || sel == nil || !sel.Matches(labels.Set(pod.Labels)) {
 		return false
 	}
-	for _, ref := range pod.OwnerReferences {
-		if ref.Kind == "DaemonSet" && ref.Name == ds.Name {
-			if ds.UID != "" && ref.UID != "" && ref.UID != ds.UID {
-				return false
-			}
-			return true
-		}
-	}
-	return false
+	controllerRef := metav1.GetControllerOf(pod)
+	return controllerRef != nil &&
+		controllerRef.Kind == "DaemonSet" &&
+		controllerRef.Name == ds.Name &&
+		controllerRef.UID == ds.UID
 }
 
-func podOwnedByDeployment(pod *corev1.Pod, deploy *appsv1.Deployment, sel labels.Selector) bool {
-	if deploy == nil || sel == nil || !sel.Matches(labels.Set(pod.Labels)) {
+func podOwnedByDeployment(pod *corev1.Pod, ownedRSUIDs map[types.UID]struct{}, sel labels.Selector) bool {
+	if len(ownedRSUIDs) == 0 || sel == nil || !sel.Matches(labels.Set(pod.Labels)) {
 		return false
 	}
-	prefix := deploy.Name + "-"
-	for _, ref := range pod.OwnerReferences {
-		if ref.Kind == "ReplicaSet" && strings.HasPrefix(ref.Name, prefix) && len(ref.Name) > len(prefix) {
-			return true
-		}
+	controllerRef := metav1.GetControllerOf(pod)
+	if controllerRef == nil || controllerRef.Kind != "ReplicaSet" {
+		return false
 	}
-	return false
+	_, ok := ownedRSUIDs[controllerRef.UID]
+	return ok
 }
 
 var requiredControlPlaneComponents = []string{
@@ -1824,6 +1820,9 @@ func inspectEnabledComponents(
 		}
 	} else {
 		observed.expectKubeProxy = true
+		if ds.UID == "" {
+			return nil, observed, false, errors.New("kube-system/kube-proxy DaemonSet has empty UID")
+		}
 		if ds.Spec.Selector == nil {
 			return nil, observed, false, errors.New("kube-system/kube-proxy DaemonSet has nil selector")
 		}
@@ -1835,8 +1834,9 @@ func inspectEnabledComponents(
 	}
 
 	var (
-		coreDNSDeploy *appsv1.Deployment
-		coreDNSSel    labels.Selector
+		coreDNSDeploy      *appsv1.Deployment
+		coreDNSSel         labels.Selector
+		ownedCoreDNSRSUIDs map[types.UID]struct{}
 	)
 	deploy, err := cs.AppsV1().Deployments("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
 	if err != nil {
@@ -1848,6 +1848,9 @@ func inspectEnabledComponents(
 		}
 	} else {
 		observed.expectCoreDNS = true
+		if deploy.UID == "" {
+			return nil, observed, false, errors.New("kube-system/coredns Deployment has empty UID")
+		}
 		if deploy.Spec.Selector == nil {
 			return nil, observed, false, errors.New("kube-system/coredns Deployment has nil selector")
 		}
@@ -1856,6 +1859,21 @@ func inspectEnabledComponents(
 			return nil, observed, false, fmt.Errorf("parse kube-system/coredns Deployment selector: %w", err)
 		}
 		coreDNSDeploy = deploy
+		rsList, rsErr := cs.AppsV1().ReplicaSets("kube-system").List(ctx, metav1.ListOptions{LabelSelector: coreDNSSel.String()})
+		if rsErr != nil {
+			return nil, observed, false, fmt.Errorf("list kube-system ReplicaSets for coredns ownership: %w", rsErr)
+		}
+		ownedCoreDNSRSUIDs = make(map[types.UID]struct{}, len(rsList.Items))
+		for i := range rsList.Items {
+			rs := &rsList.Items[i]
+			if rs.UID == "" {
+				continue
+			}
+			ref := metav1.GetControllerOf(rs)
+			if ref != nil && ref.Kind == "Deployment" && ref.Name == coreDNSDeploy.Name && ref.UID == coreDNSDeploy.UID {
+				ownedCoreDNSRSUIDs[rs.UID] = struct{}{}
+			}
+		}
 	}
 
 	pods, err := cs.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{})
@@ -1875,7 +1893,7 @@ func inspectEnabledComponents(
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		isProxyPod := podOwnedByDaemonSet(pod, proxyDS, proxySel)
-		isCoreDNSPod := podOwnedByDeployment(pod, coreDNSDeploy, coreDNSSel)
+		isCoreDNSPod := podOwnedByDeployment(pod, ownedCoreDNSRSUIDs, coreDNSSel)
 
 		for _, c := range pod.Spec.Containers {
 			switch {

@@ -697,7 +697,8 @@ func TestTalosUpgradeK8sRealSDKEnvtest(t *testing.T) {
 	if err := admin.Status().Update(ctx, proxyDS); err != nil {
 		t.Fatalf("update kube-proxy DaemonSet status: %v", err)
 	}
-	proxyOwner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "DaemonSet", Name: proxyDS.Name, UID: proxyDS.UID}
+	isCtrl := true
+	proxyOwner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "DaemonSet", Name: proxyDS.Name, UID: proxyDS.UID, Controller: &isCtrl}
 	createReadyPod("kube-proxy-cp-1", "cp-1", "127.0.0.1", "kube-proxy", "kube-proxy", "registry.k8s.io/kube-proxy:v1.33.1", "", proxyOwner)
 	createReadyPod("kube-proxy-worker-1", "worker-1", "127.0.0.2", "kube-proxy", "kube-proxy", "registry.k8s.io/kube-proxy:v1.33.1", "", proxyOwner)
 
@@ -726,7 +727,29 @@ func TestTalosUpgradeK8sRealSDKEnvtest(t *testing.T) {
 	if err := admin.Status().Update(ctx, coreDNSDeploy); err != nil {
 		t.Fatalf("update coredns Deployment status: %v", err)
 	}
-	coreDNSOwner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "coredns-6f9c7b9d8f", UID: "rs-coredns-1"}
+	coreDNSRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "coredns-6f9c7b9d8f",
+			Namespace: "kube-system",
+			Labels:    map[string]string{"k8s-app": "kube-dns"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "Deployment",
+				Name:       coreDNSDeploy.Name,
+				UID:        coreDNSDeploy.UID,
+				Controller: &isCtrl,
+			}},
+		},
+		Spec: appsv1.ReplicaSetSpec{
+			Replicas: &replicas,
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
+			Template: coreDNSDeploy.Spec.Template,
+		},
+	}
+	if err := admin.Create(ctx, coreDNSRS); err != nil {
+		t.Fatalf("create coredns ReplicaSet: %v", err)
+	}
+	coreDNSOwner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: coreDNSRS.Name, UID: coreDNSRS.UID, Controller: &isCtrl}
 	createReadyPod("coredns-1", "cp-1", "127.0.0.1", "kube-dns", "coredns", "registry.k8s.io/coredns/coredns:v1.11.3", "", coreDNSOwner)
 
 	unrelatedCM := &corev1.ConfigMap{
@@ -809,6 +832,7 @@ cluster:
 	var applyMu sync.Mutex
 	var applyCount int
 	var talosMutationsComplete bool
+	var holdWorkerProxy bool
 	updatePodImageAndVer := func(podName, image, cfgVer string) {
 		var p corev1.Pod
 		if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: podName}, &p); err != nil {
@@ -879,8 +903,14 @@ cluster:
 					_ = admin.Status().Update(ctx, &ds)
 				}
 				updatePodImageAndVer("kube-proxy-cp-1", "registry.k8s.io/kube-proxy:v1.34.0", "")
-				updatePodImageAndVer("kube-proxy-worker-1", "registry.k8s.io/kube-proxy:v1.34.0", "")
-				// Also simulate kubelet reaching v1.34.0 on both pinned nodes.
+				applyMu.Lock()
+				deferWorkerProxy := holdWorkerProxy
+				applyMu.Unlock()
+				if !deferWorkerProxy {
+					updatePodImageAndVer("kube-proxy-worker-1", "registry.k8s.io/kube-proxy:v1.34.0", "")
+				}
+				// Also simulate kubelet reaching v1.34.0 on pinned nodes so
+				// Talos SDK upgradeKubelet completes before legacy manifest sync.
 				for _, nodeName := range []string{"cp-1", "worker-1"} {
 					var n corev1.Node
 					if err := admin.Get(ctx, types.NamespacedName{Name: nodeName}, &n); err == nil {
@@ -1028,5 +1058,102 @@ cluster:
 	}
 	if slices.Contains(svc.calledMethods, "Kubeconfig") {
 		t.Fatalf("UpgradeK8s must NEVER call Talos Kubeconfig RPC: %v", svc.calledMethods)
+	}
+
+	// Step 5: Pre-1.13 (v1.12.5) legacy non-SSA real-SDK rollout with delayed
+	// worker kube-proxy pod convergence polled by live UpgradeK8s -> waitForK8sConverged.
+	// Reset kube-proxy DaemonSet + pods and kubelets to v1.33.1 so preflight
+	// sees a clean v1.33.1 baseline, and delete SSA inventory + coredns ConfigMaps.
+	resetLegacyBaseline := func() {
+		for _, cmName := range []string{constants.KubernetesBootstrapManifestsInventoryName, "coredns"} {
+			_ = admin.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: cmName, Namespace: "kube-system"}})
+		}
+		var ds appsv1.DaemonSet
+		if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "kube-proxy"}, &ds); err != nil {
+			t.Fatal(err)
+		}
+		ds.Spec.Template.Spec.Containers[0].Image = "registry.k8s.io/kube-proxy:v1.33.1"
+		if err := admin.Update(ctx, &ds); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "kube-proxy"}, &ds); err != nil {
+			t.Fatal(err)
+		}
+		ds.Status.ObservedGeneration = ds.Generation
+		if err := admin.Status().Update(ctx, &ds); err != nil {
+			t.Fatal(err)
+		}
+		updatePodImageAndVer("kube-proxy-cp-1", "registry.k8s.io/kube-proxy:v1.33.1", "")
+		updatePodImageAndVer("kube-proxy-worker-1", "registry.k8s.io/kube-proxy:v1.33.1", "")
+		for _, nodeName := range []string{"cp-1", "worker-1"} {
+			var n corev1.Node
+			if err := admin.Get(ctx, types.NamespacedName{Name: nodeName}, &n); err != nil {
+				t.Fatal(err)
+			}
+			n.Status.NodeInfo.KubeletVersion = "v1.33.1"
+			if err := admin.Status().Update(ctx, &n); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	svc.mu.Lock()
+	svc.version = "v1.12.5"
+	svc.mu.Unlock()
+	applyMu.Lock()
+	holdWorkerProxy = true
+	applyMu.Unlock()
+	resetLegacyBaseline()
+
+	fastFactory := newLiveFactory(t, pki, talosSACfg)
+	fastFactory.ConvergencePollInterval = 25 * time.Millisecond
+	legacyCli, legacyCleanup, err := fastFactory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-envtest-legacy", time.Now().Add(2*time.Minute), []string{talosAddr, "127.0.0.2:50000"}, pki.caCertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyCleanup()
+
+	// Wait for the legacy non-SSA SDK sync to create kube-system/coredns
+	// ConfigMap (after upgradeKubelet completes), then delay kube-proxy-worker-1
+	// pod image convergence by 150ms so live UpgradeK8s MUST poll waitForK8sConverged.
+	workerUpdated := make(chan struct{})
+	go func() {
+		defer close(workerUpdated)
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			var cm corev1.ConfigMap
+			if admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &cm) == nil {
+				time.Sleep(150 * time.Millisecond)
+				updatePodImageAndVer("kube-proxy-worker-1", "registry.k8s.io/kube-proxy:v1.34.0", "")
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}()
+
+	legacyFrom, legacySummary, err := legacyCli.UpgradeK8s(ctx, fullReq)
+	<-workerUpdated
+	if err != nil {
+		t.Fatalf("pre-1.13 legacy non-SSA UpgradeK8s with delayed convergence failed: %v", err)
+	}
+	if legacyFrom != "v1.33.1" || !strings.Contains(legacySummary, "v1.34.0") {
+		t.Fatalf("unexpected legacy UpgradeK8s result: fromVer=%q summary=%q", legacyFrom, legacySummary)
+	}
+	// Confirm pre-1.13 legacy non-SSA path ran: coredns ConfigMap was written,
+	// while the SSA inventory ConfigMap was NOT created.
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &corednsCM); err != nil {
+		t.Fatalf("expected legacy non-SSA sync to create coredns ConfigMap: %v", err)
+	}
+	if getErr := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: constants.KubernetesBootstrapManifestsInventoryName}, &invCM); !apierrors.IsNotFound(getErr) {
+		t.Fatalf("expected pre-1.13 legacy non-SSA path NOT to create SSA inventory ConfigMap, got err=%v", getErr)
+	}
+
+	// Step 6: Pre-1.13 legacy non-SSA convergence deadline expiry through live
+	// UpgradeK8s when kube-proxy-worker-1 never reaches v1.34.0 before the grant deadline.
+	resetLegacyBaseline()
+	shortCtx, shortCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer shortCancel()
+	_, _, err = legacyCli.UpgradeK8s(shortCtx, fullReq)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "post-rollout Kubernetes convergence check failed") {
+		t.Fatalf("expected pre-1.13 live UpgradeK8s convergence deadline failure, got %v", err)
 	}
 }

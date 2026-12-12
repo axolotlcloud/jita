@@ -1325,6 +1325,9 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		if !hasCheck("apps", "deployments", "kube-system", "coredns", "get") {
 			t.Fatalf("missing deployments/coredns get SSAR; observed=%+v", observed)
 		}
+		if !hasCheck("apps", "replicasets", "kube-system", "", "list") {
+			t.Fatalf("missing replicasets list SSAR; observed=%+v", observed)
+		}
 		if !hasCheck("", "configmaps", "kube-system", "", "create") {
 			t.Fatalf("expected empty-name collection create SSAR for configmaps; observed=%+v", observed)
 		}
@@ -1434,7 +1437,8 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 				UpdatedNumberScheduled: 2,
 			},
 		}
-		proxyOwner := []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "kube-proxy", UID: "ds-proxy-uid"}}
+		isCtrl := true
+		proxyOwner := []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "kube-proxy", UID: "ds-proxy-uid", Controller: &isCtrl}}
 		proxyCP := podOnNode("kube-proxy-cp-1", "cp-1", "kube-proxy", "registry.k8s.io/kube-proxy:v1.34.0")
 		proxyCP.Labels = map[string]string{"k8s-app": "kube-proxy"}
 		proxyCP.OwnerReferences = proxyOwner
@@ -1447,14 +1451,26 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &rogueProxyWorker), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "missing Running+Ready workload-owned kube-proxy pod on pinned node") {
 			t.Fatalf("expected unowned rogue kube-proxy pod rejection, got %v", err)
 		}
+		// Pod with non-controller or wrong-UID DaemonSet ownerRef MUST NOT satisfy coverage.
+		nonCtrlProxyWorker := proxyWorker.DeepCopy()
+		nonCtrlProxyWorker.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "kube-proxy", UID: "ds-proxy-uid"}}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, nonCtrlProxyWorker), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "missing Running+Ready workload-owned kube-proxy pod on pinned node") {
+			t.Fatalf("expected non-controller DaemonSet ownerRef rejection, got %v", err)
+		}
+		wrongUIDProxyWorker := proxyWorker.DeepCopy()
+		wrongUIDProxyWorker.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "kube-proxy", UID: "ds-other-uid", Controller: &isCtrl}}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, wrongUIDProxyWorker), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "missing Running+Ready workload-owned kube-proxy pod on pinned node") {
+			t.Fatalf("expected wrong-UID DaemonSet ownerRef rejection, got %v", err)
+		}
 		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "missing Running+Ready workload-owned kube-proxy pod on pinned node") {
 			t.Fatalf("expected missing worker kube-proxy pod failure, got %v", err)
 		}
 
-		// Authoritative CoreDNS Deployment requires workload-owned readiness and expected bootstrap manifest image.
+		// Authoritative CoreDNS Deployment requires true controller ownerRef chain
+		// (Pod -> ReplicaSet -> Deployment by UID) and expected bootstrap manifest image.
 		replicas := int32(1)
 		coreDNSDeploy := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system", Generation: 2},
+			ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system", UID: "deploy-coredns-uid", Generation: 2},
 			Spec: appsv1.DeploymentSpec{
 				Replicas: &replicas,
 				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
@@ -1470,7 +1486,22 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 				AvailableReplicas:  1,
 			},
 		}
-		coreDNSOwner := []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "coredns-6f9c7b9d8f", UID: "rs-coredns-1"}}
+		coreDNSRS := &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "coredns-6f9c7b9d8f",
+				Namespace: "kube-system",
+				UID:       "rs-coredns-uid",
+				Labels:    map[string]string{"k8s-app": "kube-dns"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "Deployment",
+					Name:       "coredns",
+					UID:        coreDNSDeploy.UID,
+					Controller: &isCtrl,
+				}},
+			},
+		}
+		coreDNSOwner := []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: coreDNSRS.Name, UID: coreDNSRS.UID, Controller: &isCtrl}}
 		coreDNSPod := podOnNode("coredns-1", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.11.3")
 		coreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
 		coreDNSPod.OwnerReferences = coreDNSOwner
@@ -1479,28 +1510,59 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 			expectCoreDNS:        true,
 			expectedCoreDNSImage: "registry.k8s.io/coredns/coredns:v1.12.0",
 		}
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, &coreDNSPod), allowed, pinned, targetVer, expectedAddons); err == nil || !strings.Contains(err.Error(), "expected bootstrap manifest image") {
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, coreDNSRS, &coreDNSPod), allowed, pinned, targetVer, expectedAddons); err == nil || !strings.Contains(err.Error(), "expected bootstrap manifest image") {
 			t.Fatalf("expected stale CoreDNS image failure, got %v", err)
 		}
 
 		// Unrelated unowned pod with container name "coredns" MUST NOT satisfy Deployment readiness.
 		coreDNSDeploy.Spec.Template.Spec.Containers[0].Image = "registry.k8s.io/coredns/coredns:v1.12.0"
 		rogueCoreDNSPod := podOnNode("rogue-coredns", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.12.0")
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, &rogueCoreDNSPod), allowed, pinned, targetVer, expectedAddons); err == nil || !strings.Contains(err.Error(), "0 Running+Ready workload-owned pods") {
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, coreDNSRS, &rogueCoreDNSPod), allowed, pinned, targetVer, expectedAddons); err == nil || !strings.Contains(err.Error(), "0 Running+Ready workload-owned pods") {
 			t.Fatalf("expected unowned rogue coredns pod rejection, got %v", err)
 		}
 
-		// When CoreDNS converges to expected bootstrap manifest image with an owned pod, full check passes.
+		// Unrelated ReplicaSet with matching labels AND "coredns-" name prefix
+		// (controlled by a different Deployment UID) MUST NOT satisfy CoreDNS ownership!
+		unrelatedCoreDNSRS := &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "coredns-rogue-rs",
+				Namespace: "kube-system",
+				UID:       "rs-unrelated-uid",
+				Labels:    map[string]string{"k8s-app": "kube-dns"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "Deployment",
+					Name:       "coredns",
+					UID:        "deploy-other-uid",
+					Controller: &isCtrl,
+				}},
+			},
+		}
+		unrelatedCoreDNSPod := podOnNode("coredns-rogue-pod", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.12.0")
+		unrelatedCoreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
+		unrelatedCoreDNSPod.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "apps/v1",
+			Kind:       "ReplicaSet",
+			Name:       unrelatedCoreDNSRS.Name,
+			UID:        unrelatedCoreDNSRS.UID,
+			Controller: &isCtrl,
+		}}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, unrelatedCoreDNSRS, &unrelatedCoreDNSPod), allowed, pinned, targetVer, expectedAddons); err == nil || !strings.Contains(err.Error(), "0 Running+Ready workload-owned pods") {
+			t.Fatalf("expected unrelated ReplicaSet (matching labels + coredns- prefix, wrong Deployment UID) pod rejection, got %v", err)
+		}
+
+		// When CoreDNS converges to expected bootstrap manifest image with a true
+		// Deployment->ReplicaSet->Pod controller UID chain, full check passes.
 		coreDNSPod = podOnNode("coredns-1", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.12.0")
 		coreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
 		coreDNSPod.OwnerReferences = coreDNSOwner
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, &coreDNSPod), allowed, pinned, targetVer, expectedAddons); err != nil {
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, coreDNSRS, &coreDNSPod), allowed, pinned, targetVer, expectedAddons); err != nil {
 			t.Fatalf("expected full converged cluster with kube-proxy + coredns to pass, got %v", err)
 		}
 
-		// waitForK8sConverged polls delayed convergence (e.g. legacy non-SSA sync)
-		// until workloads converge within the grant deadline, and fails on deadline expiry.
-		delayedCS := k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy)
+		// waitForK8sConverged polls delayed convergence until workloads converge
+		// within the grant deadline, and fails on deadline expiry.
+		delayedCS := k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, coreDNSRS)
 		go func() {
 			time.Sleep(25 * time.Millisecond)
 			_, _ = delayedCS.CoreV1().Pods("kube-system").Create(context.Background(), coreDNSPod.DeepCopy(), metav1.CreateOptions{})
@@ -1511,7 +1573,7 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 			t.Fatalf("expected waitForK8sConverged to succeed after delayed pod convergence, got %v", err)
 		}
 
-		stuckCS := k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy)
+		stuckCS := k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, coreDNSRS)
 		expCtx, expCancel := context.WithTimeout(ctx, 30*time.Millisecond)
 		defer expCancel()
 		if err := waitForK8sConverged(expCtx, stuckCS, allowed, pinned, targetVer, expectedAddons, 5*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
@@ -1783,9 +1845,10 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiProxy)
 
 		replicas := int32(1)
+		isCtrl := true
 		staleCoreDNS := &appsv1.Deployment{
 			TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
-			ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system", Generation: 1},
+			ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system", UID: "deploy-coredns-1", Generation: 1},
 			Spec: appsv1.DeploymentSpec{
 				Replicas: &replicas,
 				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
@@ -1801,9 +1864,25 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 				AvailableReplicas:  1,
 			},
 		}
+		staleCoreDNSRS := appsv1.ReplicaSet{
+			TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "ReplicaSet"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "coredns-6f9c7b9d8f",
+				Namespace: "kube-system",
+				UID:       "rs-coredns-1",
+				Labels:    map[string]string{"k8s-app": "kube-dns"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "Deployment",
+					Name:       "coredns",
+					UID:        staleCoreDNS.UID,
+					Controller: &isCtrl,
+				}},
+			},
+		}
 		staleCoreDNSPod := podOnNode("coredns-1", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.11.3")
 		staleCoreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
-		staleCoreDNSPod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "coredns-6f9c7b9d8f", UID: "rs-coredns-1"}}
+		staleCoreDNSPod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: staleCoreDNSRS.Name, UID: staleCoreDNSRS.UID, Controller: &isCtrl}}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/api/v1/nodes", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -1836,6 +1915,13 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/deployments/coredns", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(staleCoreDNS)
+		})
+		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/replicasets", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(appsv1.ReplicaSetList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "ReplicaSetList"},
+				Items:    []appsv1.ReplicaSet{staleCoreDNSRS},
+			})
 		})
 		mux.HandleFunc("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", func(w http.ResponseWriter, r *http.Request) {
 			var review authzv1.SelfSubjectAccessReview

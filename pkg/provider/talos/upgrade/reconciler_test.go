@@ -15,6 +15,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -2106,6 +2107,236 @@ func TestReconcilerRound4Invariants(t *testing.T) {
 			live.Status.Message = "saved snapshot.db (1024 bytes)"
 		})
 	})
+
+	t.Run("EtcdSnapshot fetch-boundary awaiting-validation clears fence and retries with zero RPC or temp files", func(t *testing.T) {
+		fc, tu, _, ac, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationEtcdSnapshot,
+			nodes:     []string{"cp-1"},
+			snapshot:  &v1alpha1.TalosEtcdSnapshotSpec{},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "EtcdSnapshot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		cluster.snapshotData = []byte("fake-etcd-snapshot-bytes")
+		rec.EtcdSnapshotDir = t.TempDir()
+
+		// Bump AccessCatalog.Generation right after the dispatch fence is written
+		// (when ForRole is called), leaving AccessProvider.Status.ObservedCatalogGeneration
+		// behind so authorizeRPCBoundary inside WriteEtcdSnapshot's fetch callback
+		// returns errAwaitingValidation.
+		bumped := false
+		rec.ClientFactory = &hookClientFactory{
+			inner: rec.ClientFactory,
+			onForRole: func(role string) {
+				if role != talos.RoleEtcdBackup || bumped {
+					return
+				}
+				bumped = true
+				var curAC v1alpha1.AccessCatalog
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ac), &curAC); err != nil {
+					t.Errorf("get catalog in hook: %v", err)
+					return
+				}
+				curAC.Generation++
+				if err := fc.Update(context.Background(), &curAC); err != nil {
+					t.Errorf("bump catalog generation in hook: %v", err)
+				}
+			},
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("first Reconcile with fetch-boundary awaiting validation: %v", err)
+		}
+		if res.RequeueAfter != validationRetryDelay {
+			t.Fatalf("expected validation retry requeue (%v), got %+v", validationRetryDelay, res)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero EtcdSnapshot RPCs while awaiting validation, got %v", cluster.events)
+		}
+		entries, err := os.ReadDir(rec.EtcdSnapshotDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected zero temp or final files in EtcdSnapshotDir, got %d entries", len(entries))
+		}
+		var afterFirst v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &afterFirst); err != nil {
+			t.Fatal(err)
+		}
+		if afterFirst.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+			t.Fatalf("expected Running (not Failed) while awaiting validation, got %s (%s)", afterFirst.Status.Phase, afterFirst.Status.Message)
+		}
+		if len(afterFirst.Status.Nodes) != 1 || afterFirst.Status.Nodes[0].DispatchedAt != nil || afterFirst.Status.Nodes[0].Phase != v1alpha1.TalosNodePhasePending {
+			t.Fatalf("expected known-not-dispatched fence cleared back to Pending, got %+v", afterFirst.Status.Nodes)
+		}
+
+		// Once AccessProvider catches up to the new catalog generation, retry succeeds.
+		var curAC v1alpha1.AccessCatalog
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ac), &curAC); err != nil {
+			t.Fatal(err)
+		}
+		var curAP v1alpha1.AccessProvider
+		if err := fc.Get(context.Background(), types.NamespacedName{Name: "talos"}, &curAP); err != nil {
+			t.Fatal(err)
+		}
+		curAP.Status.ObservedCatalogGeneration = curAC.Generation
+		curAP.Status.Grants[0].Conditions[0].ObservedGeneration = curAC.Generation
+		if err := fc.Status().Update(context.Background(), &curAP); err != nil {
+			t.Fatal(err)
+		}
+
+		res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("second Reconcile after validation caught up: %v", err)
+		}
+		if res2.RequeueAfter != 0 {
+			t.Fatalf("expected terminal completion on retry, got %+v", res2)
+		}
+		if len(cluster.events) != 1 || !strings.HasPrefix(cluster.events[0], "snapshot:") {
+			t.Fatalf("expected 1 EtcdSnapshot RPC on retry, got %v", cluster.events)
+		}
+		var final v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &final); err != nil {
+			t.Fatal(err)
+		}
+		if final.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || final.Status.EtcdSnapshot == nil {
+			t.Fatalf("expected Succeeded with EtcdSnapshot status, got %+v", final.Status)
+		}
+	})
+
+	t.Run("transient non-conflict status write failure retries without terminalizing Failed", func(t *testing.T) {
+		t.Run("fenced UpgradeK8s resume persistFailure", func(t *testing.T) {
+			fc, tu, _, _, _, cluster, rec, clk := setupFixture(t, fixtureOpts{
+				operation:  v1alpha1.TalosOperationUpgradeK8s,
+				nodes:      []string{"cp-1"},
+				upgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+				grantCfg: map[string]any{
+					"mode":      "controller",
+					"operation": "UpgradeK8s",
+					"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+				},
+			})
+			now := metav1.NewTime(clk)
+			tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+			tu.Status.StartedAt = &now
+			tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+				Name:         "cp-1",
+				Endpoint:     "10.0.0.1:50000",
+				Phase:        v1alpha1.TalosNodePhaseUpgrading,
+				DispatchedAt: &now,
+			}}
+			if err := fc.Status().Update(context.Background(), tu); err != nil {
+				t.Fatal(err)
+			}
+
+			// Fail the 1st Status().Update (inside persistFailure) with a transient
+			// non-conflict timeout error. Reconcile MUST return the persistence error
+			// for controller-runtime backoff instead of dropping it or calling finishTerminal(Failed).
+			flakyCli := &failNthStatusUpdateClient{
+				Client: fc,
+				failOn: 1,
+				err:    apierrors.NewTimeoutError("transient apiserver status timeout", 1),
+			}
+			rec.Client = flakyCli
+			rec.APIReader = flakyCli
+
+			_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+			if !errors.Is(err, errStatusPersist) {
+				t.Fatalf("expected errStatusPersist on transient persistFailure timeout, got %v", err)
+			}
+			if len(cluster.events) != 0 {
+				t.Fatalf("fenced UpgradeK8s must not re-dispatch RPC, got %v", cluster.events)
+			}
+			if flakyCli.calls != 1 {
+				t.Fatalf("expected Reconcile to stop after failed persistFailure without calling finishTerminal(Failed), got %d status writes", flakyCli.calls)
+			}
+			var stored v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+				t.Fatalf("expected Running preserved after transient status write timeout, got %s", stored.Status.Phase)
+			}
+		})
+
+		t.Run("direct execution post-snapshot status write", func(t *testing.T) {
+			fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+				operation: v1alpha1.TalosOperationEtcdSnapshot,
+				nodes:     []string{"cp-1"},
+				snapshot:  &v1alpha1.TalosEtcdSnapshotSpec{},
+				grantCfg: map[string]any{
+					"mode":      "controller",
+					"operation": "EtcdSnapshot",
+					"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+				},
+			})
+			cluster.snapshotData = []byte("fake-etcd-snapshot-bytes")
+			rec.EtcdSnapshotDir = t.TempDir()
+
+			// Call 1: initialize Running + Pending node.
+			// Call 2: pre-dispatch fence (DispatchedAt).
+			// Call 3: post-snapshot persistStatus (Nodes[0].Phase = Succeeded + EtcdSnapshot).
+			// Fail Call 3 with a transient non-conflict timeout; Reconcile MUST return
+			// errStatusPersist and MUST NOT call finishTerminal(Failed).
+			flakyCli := &failNthStatusUpdateClient{
+				Client: fc,
+				failOn: 3,
+				err:    apierrors.NewTimeoutError("transient apiserver status timeout", 1),
+			}
+			rec.Client = flakyCli
+			rec.APIReader = flakyCli
+
+			_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+			if !errors.Is(err, errStatusPersist) {
+				var cur v1alpha1.TalosUpgrade
+				_ = fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &cur)
+				t.Fatalf("expected errStatusPersist on transient post-snapshot status write timeout, got %v (calls=%d, phase=%s, msg=%q)", err, flakyCli.calls, cur.Status.Phase, cur.Status.Message)
+			}
+			if len(cluster.events) != 1 || !strings.HasPrefix(cluster.events[0], "snapshot:") {
+				t.Fatalf("expected 1 EtcdSnapshot RPC before post-write failure, got %v", cluster.events)
+			}
+			if flakyCli.calls != 3 {
+				t.Fatalf("expected Reconcile to stop at failed status write #3 without calling finishTerminal(Failed), got %d writes", flakyCli.calls)
+			}
+			var stored v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+				t.Fatalf("expected Running preserved (never Failed) after transient post-snapshot status write failure, got %s", stored.Status.Phase)
+			}
+		})
+	})
+}
+
+type failNthStatusUpdateClient struct {
+	client.Client
+	failOn int
+	calls  int
+	err    error
+}
+
+func (f *failNthStatusUpdateClient) Status() client.SubResourceWriter {
+	return &failNthStatusWriter{SubResourceWriter: f.Client.Status(), parent: f}
+}
+
+type failNthStatusWriter struct {
+	client.SubResourceWriter
+	parent *failNthStatusUpdateClient
+}
+
+func (w *failNthStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if _, ok := obj.(*v1alpha1.TalosUpgrade); ok {
+		w.parent.calls++
+		if w.parent.calls == w.parent.failOn {
+			return w.parent.err
+		}
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
 }
 
 type staleFirstGetClient struct {
