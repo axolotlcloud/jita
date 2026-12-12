@@ -82,6 +82,13 @@ func (p Phase) IsTerminal() bool {
 // ConditionGranted is the condition type reporting whether the grant is active.
 const ConditionGranted = "Granted"
 
+// ConditionCredentialPublished is the condition type reporting whether a
+// two-phase credential provider has published requester read access after
+// PhaseGranted committed and passed post-publication authorization verification.
+//
+//nolint:gosec // Condition type name, not a credential.
+const ConditionCredentialPublished = "CredentialPublished"
+
 // AccessRequestStatus is written through the status subresource. Approvers
 // append approvals or record a deny/revoke decision; the controller owns
 // phase Approved and every other field.

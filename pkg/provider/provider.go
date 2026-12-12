@@ -42,6 +42,10 @@ type GrantContext struct {
 	GrantRef  string
 	ExpiresAt time.Time
 	Remaining time.Duration
+	// CatalogGeneration is the AccessCatalog metadata.generation validated for
+	// this grant. Two-phase credential stores bind staged payloads to this
+	// generation so a catalog edit during staging blocks first publication.
+	CatalogGeneration int64
 }
 
 // Provider fulfills AccessRequests whose resolved CatalogGrant.Provider matches Name().

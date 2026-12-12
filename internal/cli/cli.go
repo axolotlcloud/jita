@@ -1120,9 +1120,9 @@ func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.Ac
 		return nil, nil, fmt.Errorf("read credential Secret %s/%s: %w",
 			cred.SecretRef.Namespace, cred.SecretRef.Name, err)
 	}
-	if !credential.OwnedBy(sec.Labels, ar, ar.Status.Provider) {
-		return nil, nil, fmt.Errorf("credential Secret %s/%s does not match AccessRequest %s",
-			cred.SecretRef.Namespace, cred.SecretRef.Name, ar.Name)
+	if err := credential.MatchesRequestMetadata(&sec, ar, ar.Status.Provider); err != nil {
+		return nil, nil, fmt.Errorf("credential Secret %s/%s failed verification for AccessRequest %s: %w",
+			cred.SecretRef.Namespace, cred.SecretRef.Name, ar.Name, err)
 	}
 	payload, ok := sec.Data[cred.Key]
 	if !ok {

@@ -2,9 +2,11 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,12 +15,14 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -41,6 +45,8 @@ type fakeCredProvider struct {
 	revokeCalls    int
 	afterGrant     func(ctx context.Context, gctx provider.GrantContext)
 	beforePublish  func(ctx context.Context, gctx provider.GrantContext)
+	afterPublish   func(ctx context.Context, gctx provider.GrantContext)
+	publishErr     func(ctx context.Context, gctx provider.GrantContext) error
 }
 
 var _ provider.CredentialPublisher = (*fakeCredProvider)(nil)
@@ -87,12 +93,25 @@ func (p *fakeCredProvider) Grant(ctx context.Context, gctx provider.GrantContext
 func (p *fakeCredProvider) Publish(ctx context.Context, gctx provider.GrantContext) error {
 	p.mu.Lock()
 	p.publishCalls++
-	hook := p.beforePublish
+	beforeHook := p.beforePublish
+	afterHook := p.afterPublish
+	errFn := p.publishErr
 	p.mu.Unlock()
-	if hook != nil {
-		hook(ctx, gctx)
+	if beforeHook != nil {
+		beforeHook(ctx, gctx)
 	}
-	return p.store.Publish(ctx, gctx, p.key)
+	if errFn != nil {
+		if err := errFn(ctx, gctx); err != nil {
+			return err
+		}
+	}
+	if err := p.store.Publish(ctx, gctx, p.key); err != nil {
+		return err
+	}
+	if afterHook != nil {
+		afterHook(ctx, gctx)
+	}
+	return nil
 }
 
 func (p *fakeCredProvider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, _ string) error {
@@ -498,7 +517,199 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("restart with retired namespace in CleanupNamespaces sweeps orphans after request deleted", func(t *testing.T) {
+	t.Run("catalog change during staging blocks first publication", func(t *testing.T) {
+		origCatalog := &v1alpha1.AccessCatalog{}
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, origCatalog); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+		var mutated atomic.Bool
+		credProv.mu.Lock()
+		credProv.afterGrant = func(hookCtx context.Context, _ provider.GrantContext) {
+			if !mutated.CompareAndSwap(false, true) {
+				return
+			}
+			var liveCat v1alpha1.AccessCatalog
+			if err := adminClient.Get(hookCtx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err != nil {
+				t.Errorf("get catalog in hook: %v", err)
+				return
+			}
+			// Remove the requester subject while staging is complete, before Publish.
+			liveCat.Spec.Subjects = []v1alpha1.Subject{saSubjectEntry("other-requester", v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "nobody"})}
+			if err := adminClient.Update(hookCtx, &liveCat); err != nil {
+				t.Errorf("update catalog in hook: %v", err)
+			}
+		}
+		credProv.mu.Unlock()
+		t.Cleanup(func() {
+			credProv.mu.Lock()
+			credProv.afterGrant = nil
+			credProv.mu.Unlock()
+			var liveCat v1alpha1.AccessCatalog
+			if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err == nil {
+				liveCat.Spec = origCatalog.Spec
+				_ = adminClient.Update(ctx, &liveCat)
+			}
+		})
+
+		ar := createAndApprove("cred-race-catalog-stage", nil)
+		revoked := waitPhase(ar.Name, v1alpha1.PhaseRevoked)
+		assertCredentialGone(revoked)
+		if cond := meta.FindStatusCondition(revoked.Status.Conditions, v1alpha1.ConditionCredentialPublished); cond != nil && cond.Status == metav1.ConditionTrue {
+			t.Fatalf("expected CredentialPublished never True when catalog changed during staging, got %+v", cond)
+		}
+		// Restore catalog immediately for subsequent subtests.
+		var liveCat v1alpha1.AccessCatalog
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err != nil {
+			t.Fatalf("get catalog to restore: %v", err)
+		}
+		liveCat.Spec = origCatalog.Spec
+		if err := adminClient.Update(ctx, &liveCat); err != nil {
+			t.Fatalf("restore catalog: %v", err)
+		}
+	})
+
+	t.Run("requester ServiceAccount replacement during staging blocks first publication", func(t *testing.T) {
+		var replaced atomic.Bool
+		credProv.mu.Lock()
+		credProv.afterGrant = func(hookCtx context.Context, _ provider.GrantContext) {
+			if !replaced.CompareAndSwap(false, true) {
+				return
+			}
+			if err := adminClient.Delete(hookCtx, &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "jita-requester", Namespace: "jita"},
+			}); err != nil {
+				t.Errorf("delete requester SA in hook: %v", err)
+				return
+			}
+			if err := adminClient.Create(hookCtx, &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "jita-requester", Namespace: "jita"},
+			}); err != nil {
+				t.Errorf("recreate requester SA in hook: %v", err)
+			}
+		}
+		credProv.mu.Unlock()
+		t.Cleanup(func() {
+			credProv.mu.Lock()
+			credProv.afterGrant = nil
+			credProv.mu.Unlock()
+		})
+
+		ar := createAndApprove("cred-race-sa-uid-stage", nil)
+		revoked := waitPhase(ar.Name, v1alpha1.PhaseRevoked)
+		assertCredentialGone(revoked)
+		if cond := meta.FindStatusCondition(revoked.Status.Conditions, v1alpha1.ConditionCredentialPublished); cond != nil && cond.Status == metav1.ConditionTrue {
+			t.Fatalf("expected CredentialPublished never True when requester SA replaced during staging, got %+v", cond)
+		}
+		// Refresh reqSA and reqClient with the recreated SA UID for subsequent subtests.
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: "jita-requester"}, reqSA); err != nil {
+			t.Fatalf("refresh recreated requester SA: %v", err)
+		}
+		reqCfg.Impersonate.UID = string(reqSA.UID)
+		var err error
+		reqClient, err = client.New(reqCfg, client.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatalf("recreate reqClient: %v", err)
+		}
+	})
+
+	t.Run("catalog change between publish and post-verify triggers immediate rollback", func(t *testing.T) {
+		origCatalog := &v1alpha1.AccessCatalog{}
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, origCatalog); err != nil {
+			t.Fatalf("get catalog: %v", err)
+		}
+		var mutated atomic.Bool
+		credProv.mu.Lock()
+		credProv.afterPublish = func(hookCtx context.Context, _ provider.GrantContext) {
+			if !mutated.CompareAndSwap(false, true) {
+				return
+			}
+			var liveCat v1alpha1.AccessCatalog
+			if err := adminClient.Get(hookCtx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err != nil {
+				t.Errorf("get catalog in afterPublish hook: %v", err)
+				return
+			}
+			// Mutate catalog after Role/RoleBinding creation, before post-publish verify.
+			liveCat.Spec.Grants[0].DefaultDuration = metav1.Duration{Duration: 10 * time.Minute}
+			if err := adminClient.Update(hookCtx, &liveCat); err != nil {
+				t.Errorf("update catalog in afterPublish hook: %v", err)
+			}
+		}
+		credProv.mu.Unlock()
+		t.Cleanup(func() {
+			credProv.mu.Lock()
+			credProv.afterPublish = nil
+			credProv.mu.Unlock()
+			var liveCat v1alpha1.AccessCatalog
+			if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err == nil {
+				liveCat.Spec = origCatalog.Spec
+				_ = adminClient.Update(ctx, &liveCat)
+			}
+		})
+
+		ar := createAndApprove("cred-race-post-verify", nil)
+		revoked := waitPhase(ar.Name, v1alpha1.PhaseRevoked)
+		assertCredentialGone(revoked)
+		if cond := meta.FindStatusCondition(revoked.Status.Conditions, v1alpha1.ConditionCredentialPublished); cond != nil && cond.Status == metav1.ConditionTrue {
+			t.Fatalf("expected CredentialPublished never True on post-verify mismatch, got %+v", cond)
+		}
+		// Restore catalog immediately for subsequent subtests.
+		var liveCat v1alpha1.AccessCatalog
+		if err := adminClient.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveCat); err != nil {
+			t.Fatalf("get catalog to restore: %v", err)
+		}
+		liveCat.Spec = origCatalog.Spec
+		if err := adminClient.Update(ctx, &liveCat); err != nil {
+			t.Fatalf("restore catalog: %v", err)
+		}
+	})
+
+	t.Run("transient publish failure retries safely while post-publication drift revokes", func(t *testing.T) {
+		var attempts atomic.Int32
+		credProv.mu.Lock()
+		credProv.publishErr = func(_ context.Context, _ provider.GrantContext) error {
+			if attempts.Add(1) == 1 {
+				return errors.New("simulated transient publish apiserver error")
+			}
+			return nil
+		}
+		credProv.mu.Unlock()
+		t.Cleanup(func() {
+			credProv.mu.Lock()
+			credProv.publishErr = nil
+			credProv.mu.Unlock()
+		})
+
+		ar := createAndApprove("cred-publish-retry", nil)
+		waitUntil(t, 10*time.Second, "CredentialPublished=True after transient Publish retry", func() bool {
+			var cur v1alpha1.AccessRequest
+			if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: ar.Name}, &cur); err != nil {
+				return false
+			}
+			cond := meta.FindStatusCondition(cur.Status.Conditions, v1alpha1.ConditionCredentialPublished)
+			return cur.Status.Phase == v1alpha1.PhaseGranted && cond != nil && cond.Status == metav1.ConditionTrue
+		})
+		if attempts.Load() < 2 {
+			t.Fatalf("expected at least 2 Publish attempts, got %d", attempts.Load())
+		}
+
+		// After publication succeeded, deleting the RoleBinding must be treated as
+		// external drift and revoke the grant rather than resurrecting the binding.
+		var published v1alpha1.AccessRequest
+		if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: ar.Name}, &published); err != nil {
+			t.Fatalf("get published request: %v", err)
+		}
+		rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{
+			Namespace: published.Spec.Requester.Namespace,
+			Name:      credential.SecretName(credProv.name, published.UID),
+		}}
+		if err := adminClient.Delete(ctx, rb); err != nil {
+			t.Fatalf("delete RoleBinding after publish: %v", err)
+		}
+		revoked := waitPhase(ar.Name, v1alpha1.PhaseRevoked)
+		assertCredentialGone(revoked)
+	})
+
+	t.Run("restart retiring last delivery namespace sweeps orphans under namespaced RBAC", func(t *testing.T) {
 		ar := createAndApprove("cred-restart-orphan", nil)
 		granted := waitPhase(ar.Name, v1alpha1.PhaseGranted)
 		secKey := types.NamespacedName{
@@ -525,19 +736,68 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 			t.Fatalf("delete AccessRequest while controller offline: %v", err)
 		}
 
-		// Restart controller with "jita" moved out of Namespaces into CleanupNamespaces.
+		// Grant the restarted controller ONLY namespaced Secret/Role/RoleBinding
+		// permissions in "jita" (no cluster-wide list!) plus normal controller read RBAC.
+		cleanupRole := &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Name: "cred-cleanup-only", Namespace: "jita"},
+			Rules: []rbacv1.PolicyRule{
+				{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch", "delete"}},
+				{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"roles", "rolebindings"}, Verbs: []string{"get", "list", "watch", "delete"}},
+				{APIGroups: []string{"jita.axolotl.cloud"}, Resources: []string{"accessrequests"}, Verbs: []string{"get", "list", "watch"}},
+				{APIGroups: []string{"jita.axolotl.cloud"}, Resources: []string{"accessrequests/status"}, Verbs: []string{"update"}},
+			},
+		}
+		if err := adminClient.Create(ctx, cleanupRole); err != nil {
+			t.Fatalf("create cleanup Role: %v", err)
+		}
+		cleanupRB := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "cred-cleanup-only", Namespace: "jita"},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "jita-controller", Namespace: "jita-system"}},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: cleanupRole.Name},
+		}
+		if err := adminClient.Create(ctx, cleanupRB); err != nil {
+			t.Fatalf("create cleanup RoleBinding: %v", err)
+		}
+		cleanupClusterRole := &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: "cred-cleanup-only-reads"},
+			Rules: []rbacv1.PolicyRule{
+				{APIGroups: []string{""}, Resources: []string{"serviceaccounts"}, Verbs: []string{"get", "list", "watch"}},
+				{APIGroups: []string{"jita.axolotl.cloud"}, Resources: []string{"accesscatalogs", "accessproviders", "identitysources"}, Verbs: []string{"get", "list", "watch"}},
+				{APIGroups: []string{"jita.axolotl.cloud"}, Resources: []string{"accessproviders/status"}, ResourceNames: []string{credProv.name}, Verbs: []string{"update", "patch"}},
+			},
+		}
+		if err := adminClient.Create(ctx, cleanupClusterRole); err != nil {
+			t.Fatalf("create cleanup ClusterRole: %v", err)
+		}
+		cleanupCRB := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "cred-cleanup-only-reads"},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "jita-controller", Namespace: "jita-system"}},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: cleanupClusterRole.Name},
+		}
+		if err := adminClient.Create(ctx, cleanupCRB); err != nil {
+			t.Fatalf("create cleanup ClusterRoleBinding: %v", err)
+		}
+		namespacedCtrlCfg := rest.CopyConfig(cfg)
+		namespacedCtrlCfg.Impersonate = rest.ImpersonationConfig{
+			UserName: testControllerUsername,
+			Groups:   []string{"system:authenticated"},
+		}
+
+		// Restart controller with ALL delivery namespaces retired (Namespaces empty,
+		// CleanupNamespaces: ["jita"]). It must stay in cleanup-only mode and NEVER
+		// attempt cluster-wide Secret/Role/RoleBinding lists.
 		restartedProv := &fakeCredProvider{
 			name:   "cred-test",
 			key:    "talosconfig",
 			envVar: "TALOSCONFIG",
 			store: credential.SecretStore{
 				ProviderName:      "cred-test",
-				Namespaces:        []string{"other-ns"},
+				Namespaces:        nil,
 				CleanupNamespaces: []string{"jita"},
 			},
 		}
 		skip := true
-		mgr2, err := ctrl.NewManager(ctrlCfg, ctrl.Options{
+		mgr2, err := ctrl.NewManager(namespacedCtrlCfg, ctrl.Options{
 			Scheme:                 scheme,
 			Cache:                  CacheOptions("jita", restartedProv),
 			Metrics:                metricsserver.Options{BindAddress: "0"},
@@ -574,9 +834,71 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 
 		assertCredentialGone(granted)
 		if err := restartedProv.store.VerifyDrained(ctx, "jita"); err != nil {
-			t.Fatalf("VerifyDrained after restart orphan sweep failed: %v", err)
+			t.Fatalf("VerifyDrained after cleanup-only restart orphan sweep failed: %v", err)
 		}
 	})
+}
+
+type failingCatalogReader struct {
+	client.Reader
+	onGet func()
+	err   error
+}
+
+func (f *failingCatalogReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.AccessCatalog); ok {
+		if f.onGet != nil {
+			f.onGet()
+		}
+		return f.err
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestReconcileProvisionedCatalogReadErrorSpanningExpiryRequeuesPositive(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	grantedAt := metav1.NewTime(baseTime.Add(-10 * time.Minute))
+	expires := metav1.NewTime(baseTime.Add(500 * time.Millisecond))
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "expiring-ar", Namespace: "jita", UID: "uid-exp"},
+		Spec:       v1alpha1.AccessRequestSpec{Grant: "cred-grant", Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseGranted,
+			Provider:  "cred-test",
+			GrantRef:  "ref",
+			GrantedAt: &grantedAt,
+			ExpiresAt: &expires,
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ar).Build()
+
+	now := baseTime
+	reader := &failingCatalogReader{
+		Reader: fc,
+		onGet: func() {
+			// Simulate readCatalog latency spanning past ExpiresAt.
+			now = baseTime.Add(2 * time.Second)
+		},
+		err: errors.New("transient apiserver read error"),
+	}
+	rec := &AccessRequestReconciler{
+		Client:    fc,
+		APIReader: reader,
+		Namespace: "jita",
+		Clock:     func() time.Time { return now },
+	}
+	p := &fakeCredProvider{name: "cred-test", store: credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}}
+	res, err := rec.reconcileProvisioned(context.Background(), ar, p)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("expected positive RequeueAfter when catalog read error spans expiry, got %v", res.RequeueAfter)
+	}
 }
 
 func TestCacheOptionsMixedProvidersOrderIndependent(t *testing.T) {

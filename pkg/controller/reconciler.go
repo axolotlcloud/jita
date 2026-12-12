@@ -364,11 +364,10 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 	ac, err := r.readCatalog(ctx)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "read default AccessCatalog")
-		retryAfter := catalogRetryInterval
 		if ar.Status.ExpiresAt != nil {
-			retryAfter = min(retryAfter, ar.Status.ExpiresAt.Sub(r.now()))
+			return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
 		}
-		return ctrl.Result{RequeueAfter: retryAfter}, nil
+		return ctrl.Result{RequeueAfter: catalogRetryInterval}, nil
 	}
 	if ac == nil {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
@@ -860,7 +859,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 
 	// Step 2 of two-step grant: provision (or stage, for CredentialPublisher)
 	// access via the provider.
-	gctx := r.grantContext(ar, validated)
+	gctx := r.grantContext(ar, validated, ac.Generation)
 	if err := p.Grant(ctx, gctx); err != nil {
 		if errors.Is(err, provider.ErrPermanent) {
 			if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
@@ -871,8 +870,12 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return ctrl.Result{}, err
 	}
 
+	pub, isPub := p.(provider.CredentialPublisher)
 	ar.Status.Phase = v1alpha1.PhaseGranted
 	setGrantedCondition(ar, metav1.ConditionTrue, "Granted", fmt.Sprintf("grant %s active until %s", ar.Status.GrantRef, ar.Status.ExpiresAt.UTC().Format(time.RFC3339)))
+	if isPub {
+		setCredentialPublishedCondition(ar, metav1.ConditionFalse, "PendingPublication", "credential staged; awaiting live verification and publication")
+	}
 	if err := r.Status().Update(ctx, ar); err != nil {
 		// Roll back the just-provisioned or staged grant on any lost activation
 		// (for example a concurrent revoke/release conflict or deletion) so no
@@ -886,37 +889,12 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return ctrl.Result{}, err
 	}
 
-	// Step 3 (for two-phase credential providers): only after PhaseGranted has
-	// been committed, recheck live uncached authorization immediately before
-	// publishing read access to the requester.
-	if pub, ok := p.(provider.CredentialPublisher); ok {
-		var postLive v1alpha1.AccessRequest
-		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(ar), &postLive); err != nil {
-			if apierrors.IsNotFound(err) {
-				return ctrl.Result{}, p.Revoke(ctx, ar, ar.Status.GrantRef)
-			}
-			return ctrl.Result{}, err
-		}
-		if postLive.UID != ar.UID ||
-			!postLive.DeletionTimestamp.IsZero() ||
-			postLive.Spec.Released ||
-			postLive.Status.Phase != v1alpha1.PhaseGranted ||
-			postLive.Status.ExpiresAt == nil ||
-			!r.now().Before(postLive.Status.ExpiresAt.Time) {
-			if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
-				return ctrl.Result{}, revErr
-			}
-			return ctrl.Result{}, nil
-		}
-		if err := pub.Publish(ctx, r.grantContext(&postLive, validated)); err != nil {
-			if errors.Is(err, provider.ErrPermanent) {
-				if revErr := p.Revoke(ctx, &postLive, postLive.Status.GrantRef); revErr != nil {
-					return ctrl.Result{}, revErr
-				}
-				return r.setPhase(ctx, &postLive, v1alpha1.PhaseRevoked, metav1.ConditionFalse, "PublishFailed", err.Error())
-			}
-			return ctrl.Result{}, err
-		}
+	// Step 3 (for two-phase credential providers): re-authorize all live
+	// uncached inputs, publish read access bound to the validated catalog
+	// generation and config hash, immediately re-verify all live inputs
+	// (publish-then-verify), and mark CredentialPublished=True.
+	if isPub {
+		return r.publishAndVerifyCredential(ctx, ar, p, pub)
 	}
 
 	return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), 0), nil
@@ -966,111 +944,33 @@ func credentialRefEqual(a, b *v1alpha1.CredentialRef) bool {
 
 // reconcileGranted runs after reconcileProvisioned has checked that the grant
 // isn't released and hasn't expired. It revokes the grant if the current
-// catalog no longer allows it.
+// catalog no longer allows it, or completes pending two-phase credential
+// publication after fresh live authorization checks.
 func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, p provider.Provider) (ctrl.Result, error) {
-	if uidOK, uidMsg, err := r.checkRequesterUID(ctx, ar); err != nil {
-		log.FromContext(ctx).Error(err, "read requester ServiceAccount failed; retrying", "provider", p.Name())
-		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
-	} else if !uidOK {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonRequesterChanged, uidMsg)
+	if pub, isPub := p.(provider.CredentialPublisher); isPub && !isCredentialPublished(ar) {
+		return r.publishAndVerifyCredential(ctx, ar, p, pub)
 	}
 
-	if !catalog.IsSubject(ac, ar.Spec.Grant, ar.Spec.Requester, ar.Spec.Subject) {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.setSubjectRemoved(ctx, ar)
-	}
-
-	if len(ar.Status.Approvals) == 0 {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonApproverRemoved, "granted request has no recorded approvals")
-	}
-
-	validCount, reason, msg, err := r.validateApprovals(ctx, ac, ar, false)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "read IdentitySource failed; retrying", "provider", p.Name())
+	check := r.evaluateGrantedState(ctx, ar, ac, p)
+	if check.transientErr != nil {
+		log.FromContext(ctx).Error(check.transientErr, "recheck live grant authorization failed; retrying", "provider", p.Name())
 		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
 	}
-	if reason != "" {
-		if reason == ReasonApproverNotListed {
-			reason = ReasonApproverRemoved
-		}
-		log.FromContext(ctx).Info("revoking grant whose approvals are no longer valid in the AccessCatalog", "reason", reason, "detail", msg)
+	if check.awaitingValidation {
+		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), providerValidationRetry), nil
+	}
+	if check.revokePhase != "" {
 		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
 			return ctrl.Result{}, err
 		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, reason, msg)
-	}
-	if !approvalsSatisfied(validCount) {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonApproverRemoved, "approval requirements are no longer satisfied")
-	}
-
-	if ar.Status.GrantRef == "" {
-		if err := p.Revoke(ctx, ar, ""); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantMissing", "grantRef is empty")
+		return r.setPhase(ctx, ar, check.revokePhase, metav1.ConditionFalse, check.revokeReason, check.revokeMsg)
 	}
 
 	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
-	if !found {
-		return r.revokeCatalogChanged(ctx, ar, p, fmt.Errorf("grant %q is not in the AccessCatalog", ar.Spec.Grant))
-	}
-	if grant.Provider != p.Name() {
-		return r.revokeCatalogChanged(ctx, ar, p, fmt.Errorf("grant %q is now fulfilled by provider %q", grant.Name, grant.Provider))
-	}
-	acceptance, ap, _, rejectMsg, accErr := r.checkGrantAccepted(ctx, ac, grant)
-	if accErr != nil {
-		log.FromContext(ctx).Error(accErr, "read AccessProvider failed; retrying", "provider", p.Name())
-		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
-	}
-	if acceptance == grantAwaitingValidation {
-		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), providerValidationRetry), nil
-	}
-	if acceptance == grantRejected {
-		return r.revokeCatalogChanged(ctx, ar, p, errors.New(rejectMsg))
-	}
-	validated, err := catalog.ValidateRequest(ar.Spec, ac, ap)
-	if err != nil {
-		return r.revokeCatalogChanged(ctx, ar, p, err)
-	}
-	if err := p.Validate(ctx, ar, validated.Grant); err != nil {
-		if !errors.Is(err, provider.ErrRejected) {
-			// Retry on a short interval, not error backoff, so expiry stays on time.
-			log.FromContext(ctx).Error(err, "provider validation failed; retrying", "provider", p.Name())
-			return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
-		}
-		return r.revokeCatalogChanged(ctx, ar, p, err)
-	}
-
-	if msg, ok := r.checkExpiry(ar, validated.Grant.MaxDuration.Duration); !ok {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonMaxDurationExceeded, msg)
-	}
-
-	if cp, ok := p.(provider.CredentialProvider); ok {
-		wantCred := cp.CredentialRef(ar, validated.Grant)
-		if !credentialRefEqual(ar.Status.Credential, wantCred) {
-			return r.revokeCatalogChanged(ctx, ar, p, errors.New("grant credential reference changed"))
-		}
-	}
-
-	active, err := p.IsActive(ctx, r.grantContext(ar, validated))
+	active, err := p.IsActive(ctx, r.grantContext(ar, check.validated, ac.Generation))
 	if errors.Is(err, provider.ErrGrantChanged) {
 		return r.revokeCatalogChanged(ctx, ar, p, err)
 	}
@@ -1082,6 +982,339 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 	}
 
 	return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), 0), nil
+}
+
+type liveGrantCheck struct {
+	live               *v1alpha1.AccessRequest
+	ac                 *v1alpha1.AccessCatalog
+	validated          *catalog.ValidatedRequest
+	deleted            bool
+	phaseChanged       bool
+	awaitingValidation bool
+	transientErr       error
+	revokePhase        v1alpha1.Phase
+	revokeReason       string
+	revokeMsg          string
+}
+
+func (c liveGrantCheck) ok() bool {
+	return !c.deleted && !c.phaseChanged && !c.awaitingValidation && c.transientErr == nil && c.revokePhase == "" && c.live != nil && c.ac != nil && c.validated != nil
+}
+
+// evaluateLiveGrant rereads both the AccessRequest and AccessCatalog uncached
+// and runs the full live authorization check against requester ServiceAccount
+// UID, subjects, approvals/IdentitySources, AccessProvider acceptance, provider
+// validation, maxDuration, and credentialRef.
+func (r *AccessRequestReconciler) evaluateLiveGrant(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) liveGrantCheck {
+	var live v1alpha1.AccessRequest
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(ar), &live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return liveGrantCheck{deleted: true}
+		}
+		return liveGrantCheck{transientErr: err}
+	}
+	if live.UID != ar.UID || !live.DeletionTimestamp.IsZero() {
+		return liveGrantCheck{deleted: true}
+	}
+	if live.Status.Phase != v1alpha1.PhaseGranted {
+		return liveGrantCheck{live: &live, phaseChanged: true}
+	}
+	if live.Spec.Released {
+		return liveGrantCheck{
+			live:         &live,
+			revokePhase:  v1alpha1.PhaseReleased,
+			revokeReason: "Released",
+			revokeMsg:    "released by requester",
+		}
+	}
+	if live.Status.ExpiresAt == nil || !r.now().Before(live.Status.ExpiresAt.Time) {
+		return liveGrantCheck{
+			live:         &live,
+			revokePhase:  v1alpha1.PhaseExpired,
+			revokeReason: "Expired",
+			revokeMsg:    "grant expired",
+		}
+	}
+	if m, ok := r.checkExpiry(&live, catalog.MaxDuration); !ok {
+		return liveGrantCheck{
+			live:         &live,
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonMaxDurationExceeded,
+			revokeMsg:    m,
+		}
+	}
+	if live.Status.Provider != p.Name() {
+		return liveGrantCheck{
+			live:         &live,
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonCatalogChanged,
+			revokeMsg:    fmt.Sprintf("status.provider %q does not match provider %q", live.Status.Provider, p.Name()),
+		}
+	}
+
+	ac, err := r.readCatalog(ctx)
+	if err != nil {
+		return liveGrantCheck{live: &live, transientErr: err}
+	}
+	if ac == nil {
+		return liveGrantCheck{
+			live:         &live,
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonCatalogMissing,
+			revokeMsg:    "the default AccessCatalog doesn't exist",
+		}
+	}
+
+	res := r.evaluateGrantedState(ctx, &live, ac, p)
+	res.live = &live
+	res.ac = ac
+	return res
+}
+
+// evaluateGrantedState validates a Granted AccessRequest against ac and live
+// uncached ServiceAccount, IdentitySource, AccessProvider, and provider rules.
+func (r *AccessRequestReconciler) evaluateGrantedState(
+	ctx context.Context,
+	ar *v1alpha1.AccessRequest,
+	ac *v1alpha1.AccessCatalog,
+	p provider.Provider,
+) liveGrantCheck {
+	if uidOK, uidMsg, err := r.checkRequesterUID(ctx, ar); err != nil {
+		return liveGrantCheck{transientErr: err}
+	} else if !uidOK {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonRequesterChanged,
+			revokeMsg:    uidMsg,
+		}
+	}
+
+	if !catalog.IsSubject(ac, ar.Spec.Grant, ar.Spec.Requester, ar.Spec.Subject) {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonSubjectRemoved,
+			revokeMsg:    fmt.Sprintf("requester %s/%s is no longer a subject of the AccessCatalog", ar.Spec.Requester.Namespace, ar.Spec.Requester.Name),
+		}
+	}
+
+	if len(ar.Status.Approvals) == 0 {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonApproverRemoved,
+			revokeMsg:    "granted request has no recorded approvals",
+		}
+	}
+
+	validCount, reason, msg, err := r.validateApprovals(ctx, ac, ar, false)
+	if err != nil {
+		return liveGrantCheck{transientErr: err}
+	}
+	if reason != "" {
+		if reason == ReasonApproverNotListed {
+			reason = ReasonApproverRemoved
+		}
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: reason,
+			revokeMsg:    msg,
+		}
+	}
+	if !approvalsSatisfied(validCount) {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonApproverRemoved,
+			revokeMsg:    "approval requirements are no longer satisfied",
+		}
+	}
+
+	if ar.Status.GrantRef == "" {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseExpired,
+			revokeReason: "GrantMissing",
+			revokeMsg:    "grantRef is empty",
+		}
+	}
+
+	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
+	if !found {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonCatalogChanged,
+			revokeMsg:    fmt.Sprintf("grant %q is not in the AccessCatalog", ar.Spec.Grant),
+		}
+	}
+	if grant.Provider != p.Name() {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonCatalogChanged,
+			revokeMsg:    fmt.Sprintf("grant %q is now fulfilled by provider %q", grant.Name, grant.Provider),
+		}
+	}
+	acceptance, ap, _, rejectMsg, accErr := r.checkGrantAccepted(ctx, ac, grant)
+	if accErr != nil {
+		return liveGrantCheck{transientErr: accErr}
+	}
+	if acceptance == grantAwaitingValidation {
+		return liveGrantCheck{awaitingValidation: true}
+	}
+	if acceptance == grantRejected {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonCatalogChanged,
+			revokeMsg:    rejectMsg,
+		}
+	}
+	validated, err := catalog.ValidateRequest(ar.Spec, ac, ap)
+	if err != nil {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonCatalogChanged,
+			revokeMsg:    err.Error(),
+		}
+	}
+	if err := p.Validate(ctx, ar, validated.Grant); err != nil {
+		if !errors.Is(err, provider.ErrRejected) {
+			return liveGrantCheck{transientErr: err}
+		}
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonCatalogChanged,
+			revokeMsg:    err.Error(),
+		}
+	}
+
+	if msg, ok := r.checkExpiry(ar, validated.Grant.MaxDuration.Duration); !ok {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonMaxDurationExceeded,
+			revokeMsg:    msg,
+		}
+	}
+
+	if cp, ok := p.(provider.CredentialProvider); ok {
+		wantCred := cp.CredentialRef(ar, validated.Grant)
+		if !credentialRefEqual(ar.Status.Credential, wantCred) {
+			return liveGrantCheck{
+				revokePhase:  v1alpha1.PhaseRevoked,
+				revokeReason: ReasonCatalogChanged,
+				revokeMsg:    "grant credential reference changed",
+			}
+		}
+	}
+
+	return liveGrantCheck{validated: validated}
+}
+
+// publishAndVerifyCredential implements protocol invariant I1 (publish-then-verify):
+//  1. Re-authorize all live uncached inputs (AccessRequest, AccessCatalog,
+//     AccessProvider, IdentitySources, requester ServiceAccount UID, provider
+//     Validate, expiry, and credentialRef).
+//  2. Publish read access via pub.Publish, which binds the staged Secret to
+//     the validated catalog generation, request generation, requester UID,
+//     expiry, and effective config hash.
+//  3. Immediately re-run full live uncached authorization and confirm the
+//     catalog generation, request generation, and expiry did not change; on
+//     any drift or verification failure, immediately revoke fail-closed.
+//  4. Record ConditionCredentialPublished=True so subsequent reconciles treat
+//     missing bindings as external drift rather than pending publication.
+func (r *AccessRequestReconciler) publishAndVerifyCredential(
+	ctx context.Context,
+	ar *v1alpha1.AccessRequest,
+	p provider.Provider,
+	pub provider.CredentialPublisher,
+) (ctrl.Result, error) {
+	pre := r.evaluateLiveGrant(ctx, ar, p)
+	if pre.deleted || pre.phaseChanged {
+		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+			return ctrl.Result{}, revErr
+		}
+		return ctrl.Result{}, nil
+	}
+	if pre.transientErr != nil {
+		log.FromContext(ctx).Error(pre.transientErr, "pre-publish live authorization check failed; retrying", "provider", p.Name())
+		if ar.Status.ExpiresAt != nil {
+			return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
+		}
+		return ctrl.Result{RequeueAfter: catalogRetryInterval}, nil
+	}
+	if pre.awaitingValidation {
+		if ar.Status.ExpiresAt != nil {
+			return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), providerValidationRetry), nil
+		}
+		return ctrl.Result{RequeueAfter: providerValidationRetry}, nil
+	}
+	if pre.revokePhase != "" {
+		if revErr := p.Revoke(ctx, pre.live, pre.live.Status.GrantRef); revErr != nil {
+			return ctrl.Result{}, revErr
+		}
+		return r.setPhase(ctx, pre.live, pre.revokePhase, metav1.ConditionFalse, pre.revokeReason, pre.revokeMsg)
+	}
+
+	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(pre.live), pre.live.UID); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if err := pub.Publish(ctx, r.grantContext(pre.live, pre.validated, pre.ac.Generation)); err != nil {
+		if errors.Is(err, provider.ErrPermanent) || errors.Is(err, provider.ErrGrantChanged) {
+			if revErr := p.Revoke(ctx, pre.live, pre.live.Status.GrantRef); revErr != nil {
+				return ctrl.Result{}, revErr
+			}
+			reason := "PublishFailed"
+			if errors.Is(err, provider.ErrGrantChanged) {
+				reason = ReasonCatalogChanged
+			}
+			return r.setPhase(ctx, pre.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, reason, err.Error())
+		}
+		return ctrl.Result{}, err
+	}
+
+	// Post-publish verification (publish-then-verify): immediately confirm no
+	// authorization input, catalog generation, or request state changed while
+	// creating the read binding. On any mismatch or error, revoke fail-closed.
+	post := r.evaluateLiveGrant(ctx, pre.live, p)
+	drift := !post.ok() ||
+		post.ac.Generation != pre.ac.Generation ||
+		post.live.Generation != pre.live.Generation ||
+		!post.live.Status.ExpiresAt.Equal(pre.live.Status.ExpiresAt)
+	if drift {
+		if revErr := p.Revoke(ctx, pre.live, pre.live.Status.GrantRef); revErr != nil {
+			if post.transientErr != nil {
+				return ctrl.Result{}, errors.Join(post.transientErr, revErr)
+			}
+			return ctrl.Result{}, revErr
+		}
+		if post.deleted || post.phaseChanged {
+			return ctrl.Result{}, nil
+		}
+		if post.revokePhase != "" {
+			return r.setPhase(ctx, post.live, post.revokePhase, metav1.ConditionFalse, post.revokeReason, post.revokeMsg)
+		}
+		if post.transientErr != nil {
+			return ctrl.Result{}, post.transientErr
+		}
+		target := pre.live
+		if post.live != nil {
+			target = post.live
+		}
+		return r.setPhase(ctx, target, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged,
+			"grant authorization or AccessCatalog generation changed during credential publication")
+	}
+
+	setCredentialPublishedCondition(post.live, metav1.ConditionTrue, "Published", "credential read access published and verified")
+	if err := r.Status().Update(ctx, post.live); err != nil {
+		var cur v1alpha1.AccessRequest
+		getErr := r.reader().Get(ctx, client.ObjectKeyFromObject(post.live), &cur)
+		if apierrors.IsNotFound(getErr) ||
+			(getErr == nil && (cur.UID != post.live.UID || !cur.DeletionTimestamp.IsZero() || cur.Spec.Released || cur.Status.Phase != v1alpha1.PhaseGranted)) {
+			if revErr := p.Revoke(ctx, post.live, post.live.Status.GrantRef); revErr != nil {
+				return ctrl.Result{}, errors.Join(err, revErr)
+			}
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	return requeueBefore(post.live.Status.ExpiresAt.Time, r.now(), 0), nil
 }
 
 // requeueBefore schedules the next reconcile no later than until (optionally
@@ -1107,15 +1340,16 @@ func (r *AccessRequestReconciler) revokeCatalogChanged(ctx context.Context, ar *
 	return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged, cause.Error())
 }
 
-func (r *AccessRequestReconciler) grantContext(ar *v1alpha1.AccessRequest, validated *catalog.ValidatedRequest) provider.GrantContext {
+func (r *AccessRequestReconciler) grantContext(ar *v1alpha1.AccessRequest, validated *catalog.ValidatedRequest, catalogGeneration int64) provider.GrantContext {
 	return provider.GrantContext{
 		// A copy, so a provider can't change the status the controller writes.
-		Request:   ar.DeepCopy(),
-		Grant:     validated.Grant,
-		Requester: validated.Requester,
-		GrantRef:  ar.Status.GrantRef,
-		ExpiresAt: ar.Status.ExpiresAt.Time,
-		Remaining: ar.Status.ExpiresAt.Sub(r.now()),
+		Request:           ar.DeepCopy(),
+		Grant:             validated.Grant,
+		Requester:         validated.Requester,
+		GrantRef:          ar.Status.GrantRef,
+		ExpiresAt:         ar.Status.ExpiresAt.Time,
+		Remaining:         ar.Status.ExpiresAt.Sub(r.now()),
+		CatalogGeneration: catalogGeneration,
 	}
 }
 
@@ -1160,13 +1394,6 @@ func (r *AccessRequestReconciler) ensureDecisionCondition(ctx context.Context, a
 // activeReasons are the Granted condition reasons of non-terminal phases. A
 // terminal phase with one of them was set by an approver.
 var activeReasons = []string{"PendingApproval", "Approved", "Granted"}
-
-func (r *AccessRequestReconciler) setSubjectRemoved(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
-	log.FromContext(ctx).Info("revoking grant whose requester is no longer a subject of the AccessCatalog",
-		"requester", ar.Spec.Requester.Namespace+"/"+ar.Spec.Requester.Name)
-	return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonSubjectRemoved,
-		fmt.Sprintf("requester %s/%s is no longer a subject of the AccessCatalog", ar.Spec.Requester.Namespace, ar.Spec.Requester.Name))
-}
 
 func (r *AccessRequestReconciler) reconcileTerminal(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
 	grantRef := ""
@@ -1228,6 +1455,21 @@ func setGrantedCondition(ar *v1alpha1.AccessRequest, status metav1.ConditionStat
 		Reason:             reason,
 		Message:            message,
 	})
+}
+
+func setCredentialPublishedCondition(ar *v1alpha1.AccessRequest, status metav1.ConditionStatus, reason, message string) {
+	meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionCredentialPublished,
+		Status:             status,
+		ObservedGeneration: ar.Generation,
+		Reason:             reason,
+		Message:            message,
+	})
+}
+
+func isCredentialPublished(ar *v1alpha1.AccessRequest) bool {
+	cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionCredentialPublished)
+	return cond != nil && cond.Status == metav1.ConditionTrue
 }
 
 func (r *AccessRequestReconciler) warnInvalidCatalogGrants(ac *v1alpha1.AccessCatalog) {

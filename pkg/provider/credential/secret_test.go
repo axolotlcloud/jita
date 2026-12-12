@@ -499,6 +499,83 @@ func TestSecretStoreEnvtest(t *testing.T) {
 	if err := drainingStore.VerifyDrained(ctx, "agents"); err != nil {
 		t.Fatalf("VerifyDrained after CleanupOrphans failed: %v", err)
 	}
+
+	// Retiring the LAST delivery namespace (Namespaces empty, CleanupNamespaces non-empty)
+	// must enter cleanup-only mode — NEVER falling back to cluster-wide delivery or list.
+	if err := store.Ensure(ctx, cfgCtx, map[string][]byte{"talosconfig": []byte("last-ns-orphan")}); err != nil {
+		t.Fatalf("Ensure before last-namespace retirement failed: %v", err)
+	}
+	cleanupOnlyStore := &SecretStore{
+		ProviderName:      "talos",
+		Client:            providerClient, // strictly namespaced RBAC in "agents" only!
+		APIReader:         providerClient,
+		Namespaces:        nil,
+		CleanupNamespaces: []string{"agents"},
+	}
+	for _, ns := range []string{"agents", "other-allowed-ns", "default"} {
+		if err := cleanupOnlyStore.ValidateNamespace(ns); err == nil {
+			t.Fatalf("cleanup-only store must reject new delivery to %q", ns)
+		}
+	}
+	cleanupCacheOpts := cache.Options{}
+	cleanupOnlyStore.ConfigureCache(&cleanupCacheOpts)
+	for _, obj := range []client.Object{&corev1.Secret{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		var found cache.ByObject
+		for k, v := range cleanupCacheOpts.ByObject {
+			if reflect.TypeOf(k) == reflect.TypeOf(obj) {
+				found = v
+			}
+		}
+		if len(found.Namespaces) != 1 {
+			t.Fatalf("cleanup-only store must scope %T cache to [agents], got %v", obj, found.Namespaces)
+		}
+		if _, ok := found.Namespaces["agents"]; !ok {
+			t.Fatalf("cleanup-only store missing agents in %T cache: %v", obj, found.Namespaces)
+		}
+	}
+	// Under namespaced-only RBAC, CleanupOrphans must sweep only "agents" and succeed.
+	if err := cleanupOnlyStore.CleanupOrphans(ctx, types.NamespacedName{Namespace: "jita", Name: req.Name}, ""); err != nil {
+		t.Fatalf("cleanup-only CleanupOrphans under namespaced RBAC failed: %v", err)
+	}
+	if err := cleanupOnlyStore.VerifyDrained(ctx, "agents"); err != nil {
+		t.Fatalf("VerifyDrained after cleanup-only sweep failed: %v", err)
+	}
+
+	// Explicit RestrictNamespaces with empty delivery and cleanup lists denies all
+	// deliveries and registers no cluster-wide cache selectors.
+	denyAllStore := &SecretStore{
+		ProviderName:       "talos",
+		Client:             providerClient,
+		APIReader:          providerClient,
+		RestrictNamespaces: true,
+	}
+	if err := denyAllStore.ValidateNamespace("agents"); err == nil {
+		t.Fatal("deny-all store must reject delivery")
+	}
+	denyAllCache := cache.Options{}
+	denyAllStore.ConfigureCache(&denyAllCache)
+	if len(denyAllCache.ByObject) != 0 {
+		t.Fatalf("deny-all store must not register cluster-wide cache entries, got %d", len(denyAllCache.ByObject))
+	}
+	if err := denyAllStore.CleanupOrphans(ctx, types.NamespacedName{Namespace: "jita", Name: req.Name}, ""); err != nil {
+		t.Fatalf("deny-all CleanupOrphans failed: %v", err)
+	}
+
+	// Publish must reject a staged Secret when CatalogGeneration changed between
+	// Stage and Publish, deleting the stale Secret fail-closed.
+	genCtx1 := cfgCtx
+	genCtx1.CatalogGeneration = 4
+	if err := store.Stage(ctx, genCtx1, map[string][]byte{"talosconfig": []byte("gen-4")}); err != nil {
+		t.Fatalf("Stage gen 4 failed: %v", err)
+	}
+	genCtx2 := genCtx1
+	genCtx2.CatalogGeneration = 5
+	if err := store.Publish(ctx, genCtx2, "talosconfig"); !errors.Is(err, provider.ErrPermanent) {
+		t.Fatalf("Publish with mismatched CatalogGeneration = %v, want ErrPermanent", err)
+	}
+	if err := adminClient.Get(ctx, key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected stale Secret deleted on CatalogGeneration mismatch, got %v", err)
+	}
 }
 
 type failRBDeleteClient struct {

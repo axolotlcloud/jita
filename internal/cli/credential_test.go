@@ -104,17 +104,21 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	expiresAt := metav1.NewTime(time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC))
 	req := &v1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "talos-abc",
-			Namespace: "jita",
-			UID:       "uid-1",
+			Name:       "talos-abc",
+			Namespace:  "jita",
+			UID:        "uid-1",
+			Generation: 1,
 		},
 		Spec: v1alpha1.AccessRequestSpec{
-			Requester: v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"},
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"},
+			RequesterUID: "sa-uid-1",
 		},
 		Status: v1alpha1.AccessRequestStatus{
-			Provider: "talos",
+			Provider:  "talos",
+			ExpiresAt: &expiresAt,
 			Credential: &v1alpha1.CredentialRef{
 				SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: "jita-cred-talos-11111111"},
 				Key:       "talosconfig",
@@ -123,6 +127,7 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		},
 	}
 
+	immutable := true
 	goodSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "jita-cred-talos-11111111",
@@ -135,8 +140,15 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 				credential.LabelRequestNamespace: "jita",
 				credential.LabelRequestUID:       "uid-1",
 			},
+			Annotations: map[string]string{
+				credential.AnnotationRequestGeneration: "1",
+				credential.AnnotationRequesterUID:      "sa-uid-1",
+				credential.AnnotationExpiresAt:         "2026-12-12T12:00:00Z",
+			},
 		},
-		Data: map[string][]byte{"talosconfig": []byte("context: default\n")},
+		Immutable: &immutable,
+		Type:      corev1.SecretTypeOpaque,
+		Data:      map[string][]byte{"talosconfig": []byte("context: default\n")},
 	}
 
 	t.Run("rejects cross-namespace SecretRef", func(t *testing.T) {
@@ -154,6 +166,43 @@ func TestMaterializeCredentialValidation(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(unowned).Build()
 		if _, _, err := materializeCredential(context.Background(), c, req); err == nil {
 			t.Fatal("expected error for unowned Secret")
+		}
+	})
+
+	t.Run("rejects mismatched request generation annotation", func(t *testing.T) {
+		stale := goodSecret.DeepCopy()
+		stale.Annotations[credential.AnnotationRequestGeneration] = "2"
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
+		if _, _, err := materializeCredential(context.Background(), c, req); err == nil {
+			t.Fatal("expected error for mismatched request generation annotation")
+		}
+	})
+
+	t.Run("rejects mismatched requester UID annotation", func(t *testing.T) {
+		stale := goodSecret.DeepCopy()
+		stale.Annotations[credential.AnnotationRequesterUID] = "sa-uid-other"
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
+		if _, _, err := materializeCredential(context.Background(), c, req); err == nil {
+			t.Fatal("expected error for mismatched requester UID annotation")
+		}
+	})
+
+	t.Run("rejects mismatched expires-at annotation", func(t *testing.T) {
+		stale := goodSecret.DeepCopy()
+		stale.Annotations[credential.AnnotationExpiresAt] = "2026-12-12T13:00:00Z"
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
+		if _, _, err := materializeCredential(context.Background(), c, req); err == nil {
+			t.Fatal("expected error for mismatched expires-at annotation")
+		}
+	})
+
+	t.Run("rejects mutable Secret", func(t *testing.T) {
+		mut := goodSecret.DeepCopy()
+		f := false
+		mut.Immutable = &f
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mut).Build()
+		if _, _, err := materializeCredential(context.Background(), c, req); err == nil {
+			t.Fatal("expected error for mutable Secret")
 		}
 	})
 
