@@ -1261,10 +1261,19 @@ func credentialPublisherFor(p provider.Provider, ar *v1alpha1.AccessRequest) (pr
 	return pub, ok
 }
 
-func (r *AccessRequestReconciler) rollbackUnpublish(ctx context.Context, pub provider.CredentialPublisher, ar *v1alpha1.AccessRequest) error {
+func (r *AccessRequestReconciler) rollbackUnpublish(ctx context.Context, p provider.Provider, pub provider.CredentialPublisher, ar *v1alpha1.AccessRequest) error {
 	rbCtx, cancel := rollbackContext(ctx)
-	defer cancel()
-	return pub.Unpublish(rbCtx, ar)
+	unpubErr := pub.Unpublish(rbCtx, ar)
+	cancel()
+	if unpubErr == nil {
+		return nil
+	}
+	// If withdrawing the RoleBinding fails (for example RBAC delete is denied
+	// or stalls), fall back to full Revoke on a fresh bounded rollback budget
+	// so the staged Secret payload is removed immediately while continuing to
+	// surface and retry the RBAC cleanup error.
+	revErr := r.rollbackRevoke(ctx, p, ar)
+	return errors.Join(unpubErr, revErr)
 }
 
 func (r *AccessRequestReconciler) rollbackRevoke(ctx context.Context, p provider.Provider, ar *v1alpha1.AccessRequest) error {
@@ -1297,11 +1306,12 @@ func sameGrantAuthorization(a, b liveGrantCheck) bool {
 func (r *AccessRequestReconciler) withdrawUnverifiedAndRequeue(
 	ctx context.Context,
 	ar *v1alpha1.AccessRequest,
+	p provider.Provider,
 	pub provider.CredentialPublisher,
 	causeErr error,
 	retryDelay time.Duration,
 ) (ctrl.Result, error) {
-	if unpubErr := r.rollbackUnpublish(ctx, pub, ar); unpubErr != nil {
+	if unpubErr := r.rollbackUnpublish(ctx, p, pub, ar); unpubErr != nil {
 		return ctrl.Result{}, errors.Join(causeErr, unpubErr)
 	}
 	if ar.Status.ExpiresAt != nil {
@@ -1345,7 +1355,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	// access yet. Withdraw any lingering unverified RoleBinding BEFORE running
 	// unrelated orphan sweeps so a failing orphan sweep or restart recovery
 	// never leaves a committed binding readable.
-	if unpubErr := r.rollbackUnpublish(ctx, pub, ar); unpubErr != nil {
+	if unpubErr := r.rollbackUnpublish(ctx, p, pub, ar); unpubErr != nil {
 		return ctrl.Result{}, unpubErr
 	}
 
@@ -1367,10 +1377,10 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	}
 	if prep.transientErr != nil {
 		log.FromContext(ctx).Error(prep.transientErr, "pre-publish live authorization check failed; withdrawing any unverified binding and retrying", "provider", p.Name())
-		return r.withdrawUnverifiedAndRequeue(ctx, ar, pub, prep.transientErr, catalogRetryInterval)
+		return r.withdrawUnverifiedAndRequeue(ctx, ar, p, pub, prep.transientErr, catalogRetryInterval)
 	}
 	if prep.awaitingValidation {
-		return r.withdrawUnverifiedAndRequeue(ctx, ar, pub, nil, providerValidationRetry)
+		return r.withdrawUnverifiedAndRequeue(ctx, ar, p, pub, nil, providerValidationRetry)
 	}
 	if prep.revokePhase != "" {
 		if revErr := r.rollbackRevoke(ctx, p, prep.live); revErr != nil {
@@ -1390,7 +1400,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 			}
 			return r.rollbackSetPhase(ctx, prep.live, v1alpha1.PhaseRevoked, metav1.ConditionFalse, reason, err.Error())
 		}
-		if unpubErr := r.rollbackUnpublish(ctx, pub, prep.live); unpubErr != nil {
+		if unpubErr := r.rollbackUnpublish(ctx, p, pub, prep.live); unpubErr != nil {
 			return ctrl.Result{}, errors.Join(err, unpubErr)
 		}
 		return ctrl.Result{}, err
@@ -1407,10 +1417,10 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	}
 	if pre.transientErr != nil {
 		log.FromContext(ctx).Error(pre.transientErr, "final pre-bind live authorization check failed; withdrawing any unverified binding and retrying", "provider", p.Name())
-		return r.withdrawUnverifiedAndRequeue(ctx, prep.live, pub, pre.transientErr, catalogRetryInterval)
+		return r.withdrawUnverifiedAndRequeue(ctx, prep.live, p, pub, pre.transientErr, catalogRetryInterval)
 	}
 	if pre.awaitingValidation {
-		return r.withdrawUnverifiedAndRequeue(ctx, prep.live, pub, nil, providerValidationRetry)
+		return r.withdrawUnverifiedAndRequeue(ctx, prep.live, p, pub, nil, providerValidationRetry)
 	}
 	if pre.revokePhase != "" {
 		if revErr := r.rollbackRevoke(ctx, p, pre.live); revErr != nil {
@@ -1454,8 +1464,9 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 		if !errors.Is(err, provider.ErrPreBind) {
 			// Ambiguous binding write: Create may have committed before the
 			// error or cancellation was returned, so withdraw any unverified
-			// binding immediately using a dedicated rollback context.
-			if unpubErr := r.rollbackUnpublish(ctx, pub, pre.live); unpubErr != nil {
+			// binding immediately using a dedicated rollback context (falling
+			// back to staged Secret deletion if binding withdrawal fails).
+			if unpubErr := r.rollbackUnpublish(ctx, p, pub, pre.live); unpubErr != nil {
 				return ctrl.Result{}, errors.Join(err, unpubErr)
 			}
 		}
@@ -1497,7 +1508,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 	// stalled read can never starve withdrawal of the committed RoleBinding.
 	setCredentialPublishedCondition(post.live, metav1.ConditionTrue, "Published", "credential read access published and verified")
 	if err := r.Status().Update(pubCtx, post.live); err != nil {
-		if unpubErr := r.rollbackUnpublish(ctx, pub, post.live); unpubErr != nil {
+		if unpubErr := r.rollbackUnpublish(ctx, p, pub, post.live); unpubErr != nil {
 			return ctrl.Result{}, errors.Join(err, unpubErr)
 		}
 		checkCtx, checkCancel := rollbackContext(ctx)

@@ -2613,6 +2613,355 @@ func TestGrantedConfigDriftRevokesWhileProviderAcceptanceStale(t *testing.T) {
 	t.Run("unrelated catalog bump requeues without revoking", func(t *testing.T) {
 		runCase(t, `{"scope":"broad"}`, false)
 	})
+	t.Run("narrowed config withdraws read access despite stale acceptance and Role read failure", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		for _, add := range []func(*runtime.Scheme) error{
+			corev1.AddToScheme,
+			rbacv1.AddToScheme,
+			v1alpha1.AddToScheme,
+		} {
+			if err := add(scheme); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		grantedAt := metav1.NewTime(baseTime.Add(-1 * time.Minute))
+		expires := metav1.NewTime(baseTime.Add(15 * time.Minute))
+		approvedAt := metav1.NewTime(baseTime.Add(-2 * time.Minute))
+
+		reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+		sa := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+		}
+		oldGrant := v1alpha1.CatalogGrant{
+			Name:            "cred-grant",
+			Provider:        "cred-test",
+			Target:          v1alpha1.TargetNone,
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"scope":"broad"}`)},
+		}
+		newGrant := oldGrant
+		newGrant.Config = &apiextensionsv1.JSON{Raw: []byte(`{"scope":"narrow"}`)}
+
+		ac := &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 2},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+				Approvers: testApprovers(),
+				Grants:    []v1alpha1.CatalogGrant{newGrant},
+			},
+		}
+		ap := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+			},
+			Status: v1alpha1.AccessProviderStatus{
+				ObservedCatalogUID:        string(ac.UID),
+				ObservedCatalogGeneration: 1,
+				Grants: []v1alpha1.GrantValidationStatus{{
+					Name:               "cred-grant",
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+					},
+				}},
+			},
+		}
+		secName := credential.SecretName("cred-test", "uid-stale-role-err")
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "stale-role-err-ar", Namespace: "jita", UID: "uid-stale-role-err", Generation: 1},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        "cred-grant",
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Subject:      subjectDetailsFor("agent-sub", reqSA),
+				Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+				Reason:       "stale acceptance with role read failure",
+			},
+			Status: v1alpha1.AccessRequestStatus{
+				Phase:     v1alpha1.PhaseGranted,
+				Provider:  "cred-test",
+				GrantRef:  "secret/jita/" + secName,
+				GrantedAt: &grantedAt,
+				ExpiresAt: &expires,
+				Approvals: []v1alpha1.Approval{{
+					By:         "kubernetes:alice",
+					RecordedBy: "alice",
+					Entry:      "alice",
+					At:         approvedAt,
+					Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+				}},
+				Credential: &v1alpha1.CredentialRef{
+					SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: secName},
+					Key:       "talosconfig",
+					EnvVar:    "TALOSCONFIG",
+				},
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionTrue, Reason: "Published", ObservedGeneration: 1},
+				},
+			},
+		}
+
+		rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+		seedStore := credential.SecretStore{ProviderName: "cred-test", Client: rawFC, APIReader: rawFC}
+		oldCtx := provider.GrantContext{
+			Request:           ar,
+			Grant:             oldGrant,
+			Requester:         ar.Spec.Requester,
+			ExpiresAt:         expires.Time,
+			CatalogUID:        ac.UID,
+			CatalogGeneration: 1,
+		}
+		if err := seedStore.Stage(context.Background(), oldCtx, map[string][]byte{"talosconfig": []byte("broad-secret")}); err != nil {
+			t.Fatalf("Stage: %v", err)
+		}
+		if err := seedStore.PreparePublish(context.Background(), oldCtx, "talosconfig"); err != nil {
+			t.Fatalf("PreparePublish: %v", err)
+		}
+		if err := seedStore.Publish(context.Background(), oldCtx); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+
+		roleGetErr := errors.New("simulated transient Role GET failure")
+		fc := &faultInjectClient{Client: rawFC, failRoleGet: roleGetErr}
+		store := credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}
+		p := &fakeCredProvider{
+			name:   "cred-test",
+			store:  store,
+			key:    "talosconfig",
+			envVar: "TALOSCONFIG",
+		}
+		rec := &AccessRequestReconciler{
+			Client:    fc,
+			APIReader: fc,
+			Namespace: "jita",
+			Providers: []provider.Provider{p},
+			Clock:     func() time.Time { return baseTime },
+		}
+
+		// Revoke still returns the Role GET error so Role cleanup retries,
+		// while BOTH the RoleBinding and Secret MUST already be deleted.
+		_, err := rec.reconcileProvisioned(context.Background(), ar, p)
+		if !errors.Is(err, roleGetErr) {
+			t.Fatalf("expected Role cleanup retry error %v, got %v", roleGetErr, err)
+		}
+		key := client.ObjectKey{Namespace: "jita", Name: secName}
+		if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected RoleBinding withdrawn despite Role GET failure, got %v", err)
+		}
+		if err := rawFC.Get(context.Background(), key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected Secret deleted despite Role GET failure, got %v", err)
+		}
+	})
+}
+
+type faultInjectClient struct {
+	client.Client
+	failRoleGet   error
+	failRBDelete  error
+	stallRBDelete bool
+}
+
+func (c *faultInjectClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if c.failRoleGet != nil {
+		if _, ok := obj.(*rbacv1.Role); ok {
+			return c.failRoleGet
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *faultInjectClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*rbacv1.RoleBinding); ok {
+		if c.stallRBDelete {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		if c.failRBDelete != nil {
+			return c.failRBDelete
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+// TestPublishRollbackDeletesPayloadWhenBindingDeletionFails verifies that if a
+// committed RoleBinding cannot be deleted during publication rollback (either
+// because RoleBinding deletion is denied or because it stalls past its
+// rollback deadline), rollback falls back to deleting the staged Secret
+// payload on a fresh bounded budget while still surfacing the RBAC cleanup
+// error for retry.
+func TestPublishRollbackDeletesPayloadWhenBindingDeletionFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stallRB bool
+	}{
+		{name: "RoleBinding delete denied", stallRB: false},
+		{name: "RoleBinding delete stalls past deadline", stallRB: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origRollback := publishRollbackTimeout
+			if tc.stallRB {
+				publishRollbackTimeout = 150 * time.Millisecond
+			}
+			t.Cleanup(func() { publishRollbackTimeout = origRollback })
+
+			scheme := runtime.NewScheme()
+			for _, add := range []func(*runtime.Scheme) error{
+				corev1.AddToScheme,
+				rbacv1.AddToScheme,
+				v1alpha1.AddToScheme,
+			} {
+				if err := add(scheme); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+			grantedAt := metav1.NewTime(baseTime.Add(-1 * time.Minute))
+			expires := metav1.NewTime(baseTime.Add(15 * time.Minute))
+			approvedAt := metav1.NewTime(baseTime.Add(-2 * time.Minute))
+
+			reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+			sa := &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+			}
+			grant := v1alpha1.CatalogGrant{
+				Name:            "cred-grant",
+				Provider:        "cred-test",
+				Target:          v1alpha1.TargetNone,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+			}
+			ac := &v1alpha1.AccessCatalog{
+				ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+				Spec: v1alpha1.AccessCatalogSpec{
+					Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+					Approvers: testApprovers(),
+					Grants:    []v1alpha1.CatalogGrant{grant},
+				},
+			}
+			ap := &v1alpha1.AccessProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+				Spec: v1alpha1.AccessProviderSpec{
+					ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+					Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+				},
+				Status: v1alpha1.AccessProviderStatus{
+					ObservedCatalogUID:        string(ac.UID),
+					ObservedCatalogGeneration: ac.Generation,
+					Grants: []v1alpha1.GrantValidationStatus{{
+						Name:               "cred-grant",
+						ObservedCatalogUID: string(ac.UID),
+						Conditions: []metav1.Condition{
+							{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation},
+						},
+					}},
+				},
+			}
+			secName := credential.SecretName("cred-test", "uid-rb-del-fail")
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "rb-del-fail-ar", Namespace: "jita", UID: "uid-rb-del-fail", Generation: 1},
+				Spec: v1alpha1.AccessRequestSpec{
+					Grant:        "cred-grant",
+					Requester:    reqSA,
+					RequesterUID: "sa-uid-1",
+					Subject:      subjectDetailsFor("agent-sub", reqSA),
+					Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+					Reason:       "binding delete failure fallback test",
+				},
+				Status: v1alpha1.AccessRequestStatus{
+					Phase:     v1alpha1.PhaseGranted,
+					Provider:  "cred-test",
+					GrantRef:  "secret/jita/" + secName,
+					GrantedAt: &grantedAt,
+					ExpiresAt: &expires,
+					Approvals: []v1alpha1.Approval{{
+						By:         "kubernetes:alice",
+						RecordedBy: "alice",
+						Entry:      "alice",
+						At:         approvedAt,
+						Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+					}},
+					Credential: &v1alpha1.CredentialRef{
+						SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: secName},
+						Key:       "talosconfig",
+						EnvVar:    "TALOSCONFIG",
+					},
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionFalse, Reason: "PendingPublication"},
+					},
+				},
+			}
+
+			rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+			rbDelErr := errors.New("simulated RoleBinding delete forbidden")
+			fc := &faultInjectClient{
+				Client:        rawFC,
+				failRBDelete:  rbDelErr,
+				stallRBDelete: tc.stallRB,
+			}
+			store := credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}
+			stageCtx := provider.GrantContext{
+				Request:           ar,
+				Grant:             grant,
+				Requester:         ar.Spec.Requester,
+				ExpiresAt:         expires.Time,
+				CatalogUID:        ac.UID,
+				CatalogGeneration: ac.Generation,
+			}
+			if err := store.Stage(context.Background(), stageCtx, map[string][]byte{"talosconfig": []byte("sensitive-cert")}); err != nil {
+				t.Fatalf("Stage: %v", err)
+			}
+
+			publishErr := errors.New("ambiguous error after RoleBinding commit")
+			p := &fakeCredProvider{
+				name:   "cred-test",
+				store:  store,
+				key:    "talosconfig",
+				envVar: "TALOSCONFIG",
+				publishHook: func(hookCtx context.Context, gctx provider.GrantContext) error {
+					if err := store.Publish(hookCtx, gctx); err != nil {
+						return err
+					}
+					return publishErr
+				},
+			}
+			rec := &AccessRequestReconciler{
+				Client:    fc,
+				APIReader: fc,
+				Namespace: "jita",
+				Providers: []provider.Provider{p},
+				Clock:     func() time.Time { return baseTime },
+			}
+
+			_, err := rec.reconcileProvisioned(context.Background(), ar, p)
+			if err == nil {
+				t.Fatal("expected rollback error to be surfaced for RBAC cleanup retry")
+			}
+			if tc.stallRB {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected DeadlineExceeded in error chain, got %v", err)
+				}
+			} else if !errors.Is(err, rbDelErr) {
+				t.Fatalf("expected RoleBinding delete error %v in error chain, got %v", rbDelErr, err)
+			}
+
+			key := client.ObjectKey{Namespace: "jita", Name: secName}
+			if err := rawFC.Get(context.Background(), key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected staged Secret payload removed when binding withdrawal fails, got %v", err)
+			}
+		})
+	}
 }
 
 func TestCacheOptionsMixedProvidersOrderIndependent(t *testing.T) {

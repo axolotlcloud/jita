@@ -411,8 +411,12 @@ func (s *SecretStore) Delete(ctx context.Context, req *v1alpha1.AccessRequest) e
 	var errs []error
 	for _, ns := range directNS {
 		key := types.NamespacedName{Namespace: ns, Name: name}
-		for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.Secret{}} {
-			if err := s.reader().Get(ctx, key, obj); err != nil {
+		objs := []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.Secret{}}
+		for i, obj := range objs {
+			stepCtx, cancel := deleteStepContext(ctx, len(objs)-i)
+			err := s.reader().Get(stepCtx, key, obj)
+			if err != nil {
+				cancel()
 				if apierrors.IsNotFound(err) {
 					continue
 				}
@@ -420,10 +424,11 @@ func (s *SecretStore) Delete(ctx context.Context, req *v1alpha1.AccessRequest) e
 				continue
 			}
 			if OwnedBy(obj.GetLabels(), req, s.ProviderName) {
-				if err := s.deleteOwned(ctx, obj); err != nil {
+				if err := s.deleteOwned(stepCtx, obj); err != nil {
 					errs = append(errs, err)
 				}
 			}
+			cancel()
 		}
 	}
 
@@ -440,13 +445,32 @@ func (s *SecretStore) Delete(ctx context.Context, req *v1alpha1.AccessRequest) e
 	return errors.Join(errs...)
 }
 
+// deleteStepContext bounds one object's Get+Delete step to an equal share of
+// any remaining context deadline so a stalled RBAC deletion cannot exhaust the
+// rollback budget before Secret payload deletion runs.
+func deleteStepContext(ctx context.Context, remainingSteps int) (context.Context, context.CancelFunc) {
+	if remainingSteps <= 1 {
+		return ctx, func() {}
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ctx, func() {}
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, rem/time.Duration(remainingSteps))
+}
+
 // IsActive checks uncached state to verify that the credential Secret, Role,
 // and RoleBinding all exist, belong to gctx.Request, bind only gctx.Requester,
 // remain within s.Namespaces, and match gctx's issuance expiry, effective
-// config, request metadata, and expectedKeys. It returns (false, nil) when all
-// three are absent, and wraps provider.ErrGrantChanged if only a subset remains
-// or any object no longer matches so the controller triggers Revoke to clean up
-// cleanly.
+// config, request metadata, and expectedKeys. It checks each owned object as
+// soon as it is read so a transient RBAC read failure cannot mask known Secret
+// drift. It returns (false, nil) when all three are absent, and wraps
+// provider.ErrGrantChanged if only a subset remains or any object no longer
+// matches so the controller triggers Revoke to clean up cleanly.
 func (s *SecretStore) IsActive(ctx context.Context, gctx provider.GrantContext, expectedKeys ...string) (bool, error) {
 	if gctx.Request == nil || gctx.Request.UID == "" || gctx.Requester.Namespace == "" {
 		return false, nil
@@ -463,15 +487,26 @@ func (s *SecretStore) IsActive(ctx context.Context, gctx provider.GrantContext, 
 	if err != nil {
 		return false, err
 	}
+	if secExists && !matchesSecret(&sec, expectedKeys, gctx, false) {
+		return false, fmt.Errorf("%w: credential Secret %s/%s no longer matches expected keys, expiry, or grant config", provider.ErrGrantChanged, ns, name)
+	}
+
 	var role rbacv1.Role
 	roleExists, err := s.getIfOwned(ctx, key, &role, gctx.Request)
 	if err != nil {
 		return false, err
 	}
+	if roleExists && !matchesRole(&role, name) {
+		return false, fmt.Errorf("%w: credential Role %s/%s no longer matches single-secret get rule", provider.ErrGrantChanged, ns, name)
+	}
+
 	var rb rbacv1.RoleBinding
 	rbExists, err := s.getIfOwned(ctx, key, &rb, gctx.Request)
 	if err != nil {
 		return false, err
+	}
+	if rbExists && !matchesRoleBinding(&rb, name, gctx.Requester) {
+		return false, fmt.Errorf("%w: credential RoleBinding %s/%s no longer matches requester", provider.ErrGrantChanged, ns, name)
 	}
 
 	if !secExists && !roleExists && !rbExists {
@@ -479,15 +514,6 @@ func (s *SecretStore) IsActive(ctx context.Context, gctx provider.GrantContext, 
 	}
 	if !secExists || !roleExists || !rbExists {
 		return false, fmt.Errorf("%w: credential objects for %s/%s are incomplete", provider.ErrGrantChanged, ns, name)
-	}
-	if !matchesSecret(&sec, expectedKeys, gctx, false) {
-		return false, fmt.Errorf("%w: credential Secret %s/%s no longer matches expected keys, expiry, or grant config", provider.ErrGrantChanged, ns, name)
-	}
-	if !matchesRole(&role, name) {
-		return false, fmt.Errorf("%w: credential Role %s/%s no longer matches single-secret get rule", provider.ErrGrantChanged, ns, name)
-	}
-	if !matchesRoleBinding(&rb, name, gctx.Requester) {
-		return false, fmt.Errorf("%w: credential RoleBinding %s/%s no longer matches requester", provider.ErrGrantChanged, ns, name)
 	}
 	return true, nil
 }
