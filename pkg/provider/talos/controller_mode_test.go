@@ -803,5 +803,18 @@ func TestRevokeControllerMonotonicDurableSuccessAndTerminalSkip(t *testing.T) {
 		if revokeCalls != 0 || cancelActiveCalls != 2 {
 			t.Fatalf("expected OnCancelActiveUpgrade only for UID mismatch, got revoke=%d active=%d", revokeCalls, cancelActiveCalls)
 		}
+
+		// Even when only OnRevokeUpgrade is wired (OnCancelActiveUpgrade == nil),
+		// NotFound / UID-mismatch must NOT fall back to OnRevokeUpgrade (no tombstone).
+		p.OnCancelActiveUpgrade = nil
+		if err := p.Revoke(context.Background(), ar, ControllerGrantRef("jita", "missing-upg-2", "tu-uid-missing-2")); err != nil {
+			t.Fatalf("Revoke missing without OnCancelActiveUpgrade: %v", err)
+		}
+		if err := p.Revoke(context.Background(), ar, ControllerGrantRef("jita", tuTerm.Name, "tu-uid-old-2")); err != nil {
+			t.Fatalf("Revoke UID mismatch without OnCancelActiveUpgrade: %v", err)
+		}
+		if revokeCalls != 0 {
+			t.Fatalf("expected OnRevokeUpgrade NOT invoked as fallback when OnCancelActiveUpgrade is nil, got %d", revokeCalls)
+		}
 	})
 }

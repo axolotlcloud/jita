@@ -742,6 +742,35 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("near-match COSI PermissionDenied messages fail closed without falling back", func(t *testing.T) {
+		nearMatches := []string{
+			`resource type "Other.runtime.talos.dev" is not supported`,
+			`resource type "BootIDs.runtime.talos.dev" is not supported: forbidden by policy`,
+			`Resource Type "BootIDs.runtime.talos.dev" is not supported`,
+		}
+		for _, msg := range nearMatches {
+			svc := &fakeMachineServer{
+				version:  "v1.14.8",
+				hostname: "cp-near-match",
+				bootTime: 1712345701,
+			}
+			cosiSrv := &errCOSIStateServer{
+				getErr: status.Error(codes.PermissionDenied, msg),
+			}
+			addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiSrv)
+			factory := newLiveFactory(t, pki, nil)
+			cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-near-match", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = cli.NodeBootProof(ctx, addr)
+			cleanup()
+			if err == nil || !strings.Contains(err.Error(), msg) {
+				t.Fatalf("expected near-match PermissionDenied %q to fail closed, got %v", msg, err)
+			}
+		}
+	})
+
 	t.Run("Talos 1.10-1.13 legacy fallback when COSI runtime.BootID is NotFound", func(t *testing.T) {
 		// Empty COSI state returns NotFound for runtime.BootID.
 		coreState := inmem.NewState()
@@ -1340,52 +1369,62 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 			cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.34.0"),
 			cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0"),
 		}
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, ""); err != nil {
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{}); err != nil {
 			t.Fatalf("expected converged cluster to pass, got %v", err)
 		}
 
 		// Missing pinned worker node after rollout fails convergence.
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, ""); err == nil || !strings.Contains(err.Error(), "differs from preflight pinned count") {
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "differs from preflight pinned count") {
 			t.Fatalf("expected missing pinned node failure, got %v", err)
 		}
 
 		// Stale worker kubelet fails convergence.
 		staleWorker := k8sNodeWithIP("worker-1", "10.0.0.2", "v1.33.1", false)
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &staleWorker, &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, ""); err == nil || !strings.Contains(err.Error(), "v1.33.1") {
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &staleWorker, &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "v1.33.1") {
 			t.Fatalf("expected stale worker kubelet failure, got %v", err)
 		}
 
 		// NotReady node fails convergence.
 		notReadyWorker := k8sNodeWithIP("worker-1", "10.0.0.2", "v1.34.0", false)
 		notReadyWorker.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &notReadyWorker, &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, ""); err == nil || !strings.Contains(err.Error(), "not Ready") {
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &notReadyWorker, &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "not Ready") {
 			t.Fatalf("expected NotReady node failure, got %v", err)
 		}
 
 		// Missing kube-scheduler pod fails convergence.
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1]), allowed, pinned, targetVer, ""); err == nil || !strings.Contains(err.Error(), "kube-scheduler") {
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1]), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "kube-scheduler") {
 			t.Fatalf("expected missing kube-scheduler failure, got %v", err)
 		}
 
 		// Unready control-plane pod fails convergence.
 		unreadySched := cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0")
 		unreadySched.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &unreadySched), allowed, pinned, targetVer, ""); err == nil || !strings.Contains(err.Error(), "not Running and Ready") {
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &unreadySched), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "not Running and Ready") {
 			t.Fatalf("expected unready CP pod failure, got %v", err)
 		}
 
 		// Stale control-plane container image fails convergence.
 		staleSched := cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1")
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &staleSched), allowed, pinned, targetVer, ""); err == nil || !strings.Contains(err.Error(), "v1.33.1") {
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &staleSched), allowed, pinned, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "v1.33.1") {
 			t.Fatalf("expected stale CP pod version failure, got %v", err)
 		}
 
-		// Authoritative kube-proxy DaemonSet requires per-node Ready coverage and target version.
+		// Pinned enabled workloads MUST NOT be silently skipped on NotFound.
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "kube-system/kube-proxy DaemonSet not found") {
+			t.Fatalf("expected pinned missing kube-proxy failure, got %v", err)
+		}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2]), allowed, pinned, targetVer, pinnedAddons{expectCoreDNS: true}); err == nil || !strings.Contains(err.Error(), "kube-system/coredns Deployment not found") {
+			t.Fatalf("expected pinned missing coredns failure, got %v", err)
+		}
+
+		// Authoritative kube-proxy DaemonSet requires workload-owned per-node Ready coverage and target version.
 		proxyDS := &appsv1.DaemonSet{
-			ObjectMeta: metav1.ObjectMeta{Name: "kube-proxy", Namespace: "kube-system", Generation: 2},
+			ObjectMeta: metav1.ObjectMeta{Name: "kube-proxy", Namespace: "kube-system", UID: "ds-proxy-uid", Generation: 2},
 			Spec: appsv1.DaemonSetSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-proxy"}},
 				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "kube-proxy", Image: "registry.k8s.io/kube-proxy:v1.34.0"}}},
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-proxy"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "kube-proxy", Image: "registry.k8s.io/kube-proxy:v1.34.0"}}},
 				},
 			},
 			Status: appsv1.DaemonSetStatus{
@@ -1395,20 +1434,33 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 				UpdatedNumberScheduled: 2,
 			},
 		}
+		proxyOwner := []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "kube-proxy", UID: "ds-proxy-uid"}}
 		proxyCP := podOnNode("kube-proxy-cp-1", "cp-1", "kube-proxy", "registry.k8s.io/kube-proxy:v1.34.0")
+		proxyCP.Labels = map[string]string{"k8s-app": "kube-proxy"}
+		proxyCP.OwnerReferences = proxyOwner
 		proxyWorker := podOnNode("kube-proxy-worker-1", "worker-1", "kube-proxy", "registry.k8s.io/kube-proxy:v1.34.0")
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP), allowed, pinned, targetVer, ""); err == nil || !strings.Contains(err.Error(), "missing Running+Ready kube-proxy pod on pinned node") {
+		proxyWorker.Labels = map[string]string{"k8s-app": "kube-proxy"}
+		proxyWorker.OwnerReferences = proxyOwner
+
+		// Unowned/unrelated pod with container name "kube-proxy" MUST NOT satisfy coverage.
+		rogueProxyWorker := podOnNode("rogue-proxy-worker-1", "worker-1", "kube-proxy", "registry.k8s.io/kube-proxy:v1.34.0")
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &rogueProxyWorker), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "missing Running+Ready workload-owned kube-proxy pod on pinned node") {
+			t.Fatalf("expected unowned rogue kube-proxy pod rejection, got %v", err)
+		}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP), allowed, pinned, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "missing Running+Ready workload-owned kube-proxy pod on pinned node") {
 			t.Fatalf("expected missing worker kube-proxy pod failure, got %v", err)
 		}
 
-		// Authoritative CoreDNS Deployment requires readiness and expected bootstrap manifest image.
+		// Authoritative CoreDNS Deployment requires workload-owned readiness and expected bootstrap manifest image.
 		replicas := int32(1)
 		coreDNSDeploy := &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system", Generation: 2},
 			Spec: appsv1.DeploymentSpec{
 				Replicas: &replicas,
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
 				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "coredns", Image: "registry.k8s.io/coredns/coredns:v1.11.3"}}},
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-dns"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "coredns", Image: "registry.k8s.io/coredns/coredns:v1.11.3"}}},
 				},
 			},
 			Status: appsv1.DeploymentStatus{
@@ -1418,16 +1470,52 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 				AvailableReplicas:  1,
 			},
 		}
+		coreDNSOwner := []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "coredns-6f9c7b9d8f", UID: "rs-coredns-1"}}
 		coreDNSPod := podOnNode("coredns-1", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.11.3")
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, &coreDNSPod), allowed, pinned, targetVer, "registry.k8s.io/coredns/coredns:v1.12.0"); err == nil || !strings.Contains(err.Error(), "expected bootstrap manifest image") {
+		coreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
+		coreDNSPod.OwnerReferences = coreDNSOwner
+		expectedAddons := pinnedAddons{
+			expectKubeProxy:      true,
+			expectCoreDNS:        true,
+			expectedCoreDNSImage: "registry.k8s.io/coredns/coredns:v1.12.0",
+		}
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, &coreDNSPod), allowed, pinned, targetVer, expectedAddons); err == nil || !strings.Contains(err.Error(), "expected bootstrap manifest image") {
 			t.Fatalf("expected stale CoreDNS image failure, got %v", err)
 		}
 
-		// When CoreDNS converges to expected bootstrap manifest image, full check passes.
+		// Unrelated unowned pod with container name "coredns" MUST NOT satisfy Deployment readiness.
 		coreDNSDeploy.Spec.Template.Spec.Containers[0].Image = "registry.k8s.io/coredns/coredns:v1.12.0"
+		rogueCoreDNSPod := podOnNode("rogue-coredns", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.12.0")
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, &rogueCoreDNSPod), allowed, pinned, targetVer, expectedAddons); err == nil || !strings.Contains(err.Error(), "0 Running+Ready workload-owned pods") {
+			t.Fatalf("expected unowned rogue coredns pod rejection, got %v", err)
+		}
+
+		// When CoreDNS converges to expected bootstrap manifest image with an owned pod, full check passes.
 		coreDNSPod = podOnNode("coredns-1", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.12.0")
-		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, &coreDNSPod), allowed, pinned, targetVer, "registry.k8s.io/coredns/coredns:v1.12.0"); err != nil {
+		coreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
+		coreDNSPod.OwnerReferences = coreDNSOwner
+		if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy, &coreDNSPod), allowed, pinned, targetVer, expectedAddons); err != nil {
 			t.Fatalf("expected full converged cluster with kube-proxy + coredns to pass, got %v", err)
+		}
+
+		// waitForK8sConverged polls delayed convergence (e.g. legacy non-SSA sync)
+		// until workloads converge within the grant deadline, and fails on deadline expiry.
+		delayedCS := k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy)
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			_, _ = delayedCS.CoreV1().Pods("kube-system").Create(context.Background(), coreDNSPod.DeepCopy(), metav1.CreateOptions{})
+		}()
+		pollCtx, pollCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer pollCancel()
+		if err := waitForK8sConverged(pollCtx, delayedCS, allowed, pinned, targetVer, expectedAddons, 5*time.Millisecond); err != nil {
+			t.Fatalf("expected waitForK8sConverged to succeed after delayed pod convergence, got %v", err)
+		}
+
+		stuckCS := k8sfake.NewClientset(&goodNodes[0], &goodNodes[1], &goodPods[0], &goodPods[1], &goodPods[2], proxyDS, &proxyCP, &proxyWorker, coreDNSDeploy)
+		expCtx, expCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer expCancel()
+		if err := waitForK8sConverged(expCtx, stuckCS, allowed, pinned, targetVer, expectedAddons, 5*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected waitForK8sConverged to fail with DeadlineExceeded when rollout never converges, got %v", err)
 		}
 	})
 
@@ -1560,6 +1648,100 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		}
 	})
 
+	t.Run("real live UpgradeK8s rejects unfiltered two-CP reorder before any mutation", func(t *testing.T) {
+		coreState := inmem.NewState()
+		svc := &fakeMachineServer{version: "v1.13.5"}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+
+		// Preflight sees [cp-1 (127.0.0.1), cp-2 (10.0.0.2)], pinning cp-1 as
+		// manifest source. On the real Talos SDK's unfiltered GET /api/v1/nodes
+		// (empty labelSelector), return [cp-2, cp-1] — must fail closed before
+		// any Talos or Kubernetes mutation!
+		var nodeGets int
+		var mu sync.Mutex
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/nodes", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			nodeGets++
+			call := nodeGets
+			mu.Unlock()
+			nodes := []corev1.Node{
+				k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true),
+				k8sNodeWithIP("cp-2", "10.0.0.2", "v1.33.1", true),
+			}
+			if call >= 2 {
+				if r.URL.Query().Get("labelSelector") != "" {
+					t.Errorf("expected real Talos SDK NodeIPs to use unfiltered GET /api/v1/nodes, got selector %q", r.URL.Query().Get("labelSelector"))
+				}
+				nodes = []corev1.Node{nodes[1], nodes[0]}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.NodeList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+				Items:    nodes,
+			})
+		})
+		mux.HandleFunc("/api/v1/namespaces/kube-system/pods", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.PodList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+				Items: []corev1.Pod{
+					cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+					cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+					cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+					podOnNode("kube-apiserver-cp-2", "cp-2", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+					podOnNode("kube-controller-manager-cp-2", "cp-2", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+					podOnNode("kube-scheduler-cp-2", "cp-2", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+				},
+			})
+		})
+		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy", func(w http.ResponseWriter, _ *http.Request) {
+			writeK8sNotFound(w, "kube-proxy")
+		})
+		mux.HandleFunc("/apis/apps/v1/namespaces/kube-system/deployments/coredns", func(w http.ResponseWriter, _ *http.Request) {
+			writeK8sNotFound(w, "coredns")
+		})
+		mux.HandleFunc("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", func(w http.ResponseWriter, r *http.Request) {
+			var review authzv1.SelfSubjectAccessReview
+			_ = json.NewDecoder(r.Body).Decode(&review)
+			review.Status.Allowed = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(review)
+		})
+		srv := httptest.NewUnstartedServer(mux)
+		srv.TLS = &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: pki.srvTLS.Certificates,
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		factory := newLiveFactory(t, pki, &rest.Config{
+			Host:            srv.URL,
+			ContentType:     "application/json",
+			TLSClientConfig: rest.TLSClientConfig{CAData: pki.caCertPEM},
+		})
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-two-cp-reorder", time.Now().Add(time.Minute), []string{addr, "10.0.0.2:50000"}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr, "cp-2": "10.0.0.2:50000"},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "control-plane node discovery order changed") {
+			t.Fatalf("expected unfiltered two-CP reorder rejection, got %v", err)
+		}
+		if slices.Contains(svc.calledMethods, "ApplyConfiguration") {
+			t.Fatalf("must abort before ApplyConfiguration on unfiltered two-CP reorder, got %v", svc.calledMethods)
+		}
+	})
+
 	t.Run("allAtTarget fast path does not skip when CoreDNS image differs from bootstrap manifest on cpIPs[0]", func(t *testing.T) {
 		coreState := inmem.NewState()
 		// Add a bootstrap manifest on cpIPs[0] (10.0.0.1) specifying CoreDNS v1.12.0,
@@ -1606,8 +1788,10 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system", Generation: 1},
 			Spec: appsv1.DeploymentSpec{
 				Replicas: &replicas,
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
 				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "coredns", Image: "registry.k8s.io/coredns/coredns:v1.11.3"}}},
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-dns"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "coredns", Image: "registry.k8s.io/coredns/coredns:v1.11.3"}}},
 				},
 			},
 			Status: appsv1.DeploymentStatus{
@@ -1617,6 +1801,9 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 				AvailableReplicas:  1,
 			},
 		}
+		staleCoreDNSPod := podOnNode("coredns-1", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.11.3")
+		staleCoreDNSPod.Labels = map[string]string{"k8s-app": "kube-dns"}
+		staleCoreDNSPod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "coredns-6f9c7b9d8f", UID: "rs-coredns-1"}}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/api/v1/nodes", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -1639,7 +1826,7 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 					podOnNode("kube-apiserver-cp-2", "cp-2", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.34.0"),
 					podOnNode("kube-controller-manager-cp-2", "cp-2", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.34.0"),
 					podOnNode("kube-scheduler-cp-2", "cp-2", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0"),
-					podOnNode("coredns-1", "cp-1", "coredns", "registry.k8s.io/coredns/coredns:v1.11.3"),
+					staleCoreDNSPod,
 				},
 			})
 		})
@@ -1695,6 +1882,59 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		}
 		if manifestTargetNode != "10.0.0.1" {
 			t.Fatalf("expected bootstrap manifest preflight to target cpIPs[0] (10.0.0.1), got %q", manifestTargetNode)
+		}
+	})
+
+	t.Run("allAtTarget fails closed when bootstrap manifest declares missing CoreDNS Deployment", func(t *testing.T) {
+		coreState := inmem.NewState()
+		mf := talosk8sres.NewManifest(talosk8sres.ControlPlaneNamespaceName, "01-coredns")
+		mf.TypedSpec().Items = []talosk8sres.SingleManifest{{
+			Object: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "coredns", "namespace": "kube-system"},
+				"spec": map[string]any{
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{
+								map[string]any{"name": "coredns", "image": "registry.k8s.io/coredns/coredns:v1.12.0"},
+							},
+						},
+					},
+				},
+			},
+		}}
+		if err := coreState.Create(ctx, mf); err != nil {
+			t.Fatal(err)
+		}
+		svc := &fakeMachineServer{version: "v1.13.5"}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+
+		kubeCfg, _ := startFakeK8sAPIServerWithSSAR(t,
+			[]corev1.Node{k8sNodeWithIP("cp-1", "127.0.0.1", "v1.34.0", true)},
+			[]corev1.Pod{
+				cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.34.0"),
+				cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.34.0"),
+				cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0"),
+			},
+			nil,
+		)
+		factory := newLiveFactory(t, pki, kubeCfg)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-missing-coredns", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+			ControlPlaneEndpoint: addr,
+			AllowedEndpoints:     map[string]string{"cp-1": addr},
+			ToVersion:            "v1.34.0",
+			DryRun:               false,
+			MaxMinorStep:         1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "kube-system/coredns Deployment not found") {
+			t.Fatalf("expected missing manifest-declared CoreDNS Deployment to fail closed on allAtTarget, got %v", err)
 		}
 	})
 }

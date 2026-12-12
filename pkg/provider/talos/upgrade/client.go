@@ -37,12 +37,14 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
+	appsv1 "k8s.io/api/apps/v1"
 	authzv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8smeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -61,6 +63,8 @@ const (
 	MaxEphemeralCertLifetime = 5 * time.Minute
 
 	maxStatusSummaryBytes = 512
+
+	defaultConvergencePollInterval = 2 * time.Second
 )
 
 // EtcdHealth summarizes etcd cluster voting membership and healthy voter count.
@@ -126,11 +130,12 @@ type ClientFactory interface {
 // Kubernetes API operations during UpgradeK8s use KubeConfig (the controller's
 // own bound ServiceAccount credentials) instead of Talos's Kubeconfig RPC.
 type LiveClientFactory struct {
-	APIReader   k8sclient.Reader
-	CASecret    types.NamespacedName
-	KubeConfig  *rest.Config
-	Clock       func() time.Time
-	DialOptions []grpc.DialOption
+	APIReader               k8sclient.Reader
+	CASecret                types.NamespacedName
+	KubeConfig              *rest.Config
+	Clock                   func() time.Time
+	DialOptions             []grpc.DialOption
+	ConvergencePollInterval time.Duration
 }
 
 func (f *LiveClientFactory) now() time.Time {
@@ -228,14 +233,15 @@ func (f *LiveClientFactory) ForRole(
 	}
 
 	lc := &liveClient{
-		raw:          rawClient,
-		tlsCfg:       tlsCfg,
-		privKey:      privKey,
-		role:         role,
-		allowedHosts: allowedHosts,
-		guard:        guard,
-		dialOpts:     dialOpts,
-		kubeConfig:   f.KubeConfig,
+		raw:                     rawClient,
+		tlsCfg:                  tlsCfg,
+		privKey:                 privKey,
+		role:                    role,
+		allowedHosts:            allowedHosts,
+		guard:                   guard,
+		dialOpts:                dialOpts,
+		kubeConfig:              f.KubeConfig,
+		convergencePollInterval: f.ConvergencePollInterval,
 	}
 	cleanup := func() {
 		_ = lc.Close()
@@ -432,14 +438,15 @@ func (g *rpcGuard) streamInterceptor(
 }
 
 type liveClient struct {
-	raw          *talosclient.Client
-	tlsCfg       *tls.Config
-	privKey      ed25519.PrivateKey
-	role         string
-	allowedHosts map[string]struct{}
-	guard        *rpcGuard
-	dialOpts     []grpc.DialOption
-	kubeConfig   *rest.Config
+	raw                     *talosclient.Client
+	tlsCfg                  *tls.Config
+	privKey                 ed25519.PrivateKey
+	role                    string
+	allowedHosts            map[string]struct{}
+	guard                   *rpcGuard
+	dialOpts                []grpc.DialOption
+	kubeConfig              *rest.Config
+	convergencePollInterval time.Duration
 }
 
 func (c *liveClient) Close() error {
@@ -577,8 +584,7 @@ func isUnsupportedCOSIResourceError(err error) bool {
 	case codes.NotFound, codes.Unimplemented:
 		return true
 	case codes.PermissionDenied:
-		msg := strings.ToLower(st.Message())
-		return strings.Contains(msg, "resource type") && strings.Contains(msg, "is not supported")
+		return st.Message() == fmt.Sprintf("resource type %q is not supported", talosruntime.BootIDType)
 	default:
 		return false
 	}
@@ -773,10 +779,15 @@ func (p *pinnedClusterNodes) verifyNodeList(list *corev1.NodeList, labelSelector
 		requireFirstCP = true
 	default:
 		expected = p.byName
+		// Talos SDK NodeIPs lists nodes with an empty ListOptions selector and
+		// derives controlPlaneNodes[0] from the first control-plane node in
+		// the unfiltered list, so enforce first-CP parity here too.
+		requireFirstCP = true
 	}
 
 	seenNames := make(map[string]struct{}, len(list.Items))
 	seenIPs := make(map[string]struct{}, len(list.Items))
+	firstCPIP := ""
 	for i := range list.Items {
 		n := &list.Items[i]
 		if !isK8sNodeReady(n) {
@@ -806,14 +817,16 @@ func (p *pinnedClusterNodes) verifyNodeList(list *corev1.NodeList, labelSelector
 		if isCP != pinned.IsControlPlane {
 			return fmt.Errorf("SDK discovered cluster node %q with changed control-plane role (got %v, pinned %v)", n.Name, isCP, pinned.IsControlPlane)
 		}
+		if isCP && firstCPIP == "" {
+			firstCPIP = ip
+		}
 	}
 	if len(seenNames) != len(expected) {
 		return fmt.Errorf("SDK discovered %d cluster nodes for selector %q (expected %d pinned nodes)", len(seenNames), labelSelector, len(expected))
 	}
-	if requireFirstCP && len(p.cpIPs) > 0 && len(list.Items) > 0 {
-		firstIP := nodeSDKAddress(&list.Items[0])
-		if firstIP != p.cpIPs[0] {
-			return fmt.Errorf("SDK control-plane node discovery order changed (first IP %s != preflight manifest source %s)", firstIP, p.cpIPs[0])
+	if requireFirstCP && len(p.cpIPs) > 0 {
+		if firstCPIP != p.cpIPs[0] {
+			return fmt.Errorf("SDK control-plane node discovery order changed (first IP %s != preflight manifest source %s)", firstCPIP, p.cpIPs[0])
 		}
 	}
 	return nil
@@ -1220,7 +1233,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	// kube-proxy DaemonSet + per-node pods, authoritative coredns Deployment +
 	// pods, and ALL node kubelets, validating every version against
 	// no-downgrade, maxMinorStep, and maxVersion before making any Talos RPC.
-	componentVersions, _, err := inspectEnabledComponents(ctx, inspectCS, pinned, "", false)
+	componentVersions, observedAddons, _, err := inspectEnabledComponents(ctx, inspectCS, pinned, pinnedAddons{}, false)
 	if err != nil {
 		return "", "", err
 	}
@@ -1245,33 +1258,31 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	// Talos SDK PerformManifestsSync reads bootstrap manifests from its first
 	// discovered control-plane IP (options.controlPlaneNodes[0]). Preflight
 	// MUST inspect that exact source node so the allowlist and expected
-	// CoreDNS image match execution.
+	// add-on workloads match execution.
 	manifestSourceIP := pinned.cpIPs[0]
 
-	var (
-		bootstrapObjects     []*unstructured.Unstructured
-		expectedCoreDNSImage string
-	)
+	addons := observedAddons
+	var bootstrapObjects []*unstructured.Unstructured
 	if !req.DryRun {
 		bootstrapObjects, err = manifests.GetBootstrapManifests(talosclient.WithNode(ctx, manifestSourceIP), cpRaw.COSI, nil)
 		if err != nil {
 			return minVer.String(), "", fmt.Errorf("read Talos bootstrap manifests from %s: %w", manifestSourceIP, err)
 		}
-		expectedCoreDNSImage = extractCoreDNSImageFromManifests(bootstrapObjects)
+		addons.merge(extractAddonsFromManifests(bootstrapObjects))
 	} else if objs, bErr := manifests.GetBootstrapManifests(talosclient.WithNode(ctx, manifestSourceIP), cpRaw.COSI, nil); bErr == nil {
-		expectedCoreDNSImage = extractCoreDNSImageFromManifests(objs)
+		addons.merge(extractAddonsFromManifests(objs))
 	}
 
 	if allVersionsAtTarget {
-		coreDNSConverged := true
-		if expectedCoreDNSImage != "" {
-			if _, converged, cErr := inspectEnabledComponents(ctx, inspectCS, pinned, expectedCoreDNSImage, false); cErr != nil {
+		addonsConverged := true
+		if addons.expectKubeProxy || addons.expectCoreDNS || addons.expectedCoreDNSImage != "" {
+			if _, _, converged, cErr := inspectEnabledComponents(ctx, inspectCS, pinned, addons, false); cErr != nil {
 				return minVer.String(), "", cErr
 			} else {
-				coreDNSConverged = converged
+				addonsConverged = converged
 			}
 		}
-		if coreDNSConverged {
+		if addonsConverged {
 			return minVer.String(), fmt.Sprintf("all control-plane components, kubelets, and enabled cluster add-ons are already at Kubernetes %s", targetVer), nil
 		}
 	}
@@ -1364,11 +1375,13 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 		return minVer.String(), "", fmt.Errorf("upgrade Kubernetes %s -> %s: %w", minVer, targetVer, err)
 	}
 
-	// 6. Post-rollout convergence verification: require the exact pinned node
-	// set Ready with every kubelet at targetVer, every control-plane component
-	// pod on every control-plane node Running+Ready at targetVer, and enabled
-	// kube-proxy/coredns workloads converged.
-	if err := verifyK8sConverged(ctx, inspectCS, req.AllowedEndpoints, pinned, targetVer, expectedCoreDNSImage); err != nil {
+	// 6. Post-rollout convergence verification: poll under the grant deadline
+	// (legacy non-SSA manifest sync returns immediately after writing objects)
+	// until the exact pinned node set is Ready with every kubelet at
+	// targetVer, every control-plane component pod on every control-plane node
+	// Running+Ready at targetVer, and all pinned kube-proxy/coredns workloads
+	// converged with workload-owned Running+Ready pods.
+	if err := waitForK8sConverged(ctx, inspectCS, req.AllowedEndpoints, pinned, targetVer, addons, c.convergencePollInterval); err != nil {
 		return minVer.String(), "", fmt.Errorf("post-rollout Kubernetes convergence check failed: %w", err)
 	}
 
@@ -1623,12 +1636,40 @@ func inspectClusterNodesForUpgradeK8s(
 	return pinned, kubeletVersions, nil
 }
 
-func extractCoreDNSImageFromManifests(objects []*unstructured.Unstructured) string {
+// pinnedAddons records which cluster add-on workloads are enabled (observed at
+// preflight and/or declared in Talos bootstrap manifests) so a missing enabled
+// workload cannot be silently treated as disabled during allAtTarget or
+// post-rollout convergence checks.
+type pinnedAddons struct {
+	expectKubeProxy      bool
+	expectCoreDNS        bool
+	expectedCoreDNSImage string
+}
+
+func (a *pinnedAddons) merge(other pinnedAddons) {
+	a.expectKubeProxy = a.expectKubeProxy || other.expectKubeProxy
+	a.expectCoreDNS = a.expectCoreDNS || other.expectCoreDNS
+	if other.expectedCoreDNSImage != "" {
+		a.expectedCoreDNSImage = other.expectedCoreDNSImage
+	}
+}
+
+func extractAddonsFromManifests(objects []*unstructured.Unstructured) pinnedAddons {
+	var out pinnedAddons
 	for _, obj := range objects {
 		gvk := obj.GroupVersionKind()
-		if gvk.Group != "apps" || gvk.Kind != "Deployment" || obj.GetNamespace() != "kube-system" || obj.GetName() != "coredns" {
+		ns := obj.GetNamespace()
+		if ns != "" && ns != "kube-system" {
 			continue
 		}
+		if gvk.Group == "apps" && gvk.Kind == "DaemonSet" && obj.GetName() == "kube-proxy" {
+			out.expectKubeProxy = true
+			continue
+		}
+		if gvk.Group != "apps" || gvk.Kind != "Deployment" || obj.GetName() != "coredns" {
+			continue
+		}
+		out.expectCoreDNS = true
 		containers, found, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
 		if err != nil || !found {
 			continue
@@ -1645,14 +1686,44 @@ func extractCoreDNSImageFromManifests(objects []*unstructured.Unstructured) stri
 				firstImg = img
 			}
 			if name == "coredns" && img != "" {
-				return img
+				out.expectedCoreDNSImage = img
+				firstImg = ""
+				break
 			}
 		}
-		if firstImg != "" {
-			return firstImg
+		if out.expectedCoreDNSImage == "" && firstImg != "" {
+			out.expectedCoreDNSImage = firstImg
 		}
 	}
-	return ""
+	return out
+}
+
+func podOwnedByDaemonSet(pod *corev1.Pod, ds *appsv1.DaemonSet, sel labels.Selector) bool {
+	if ds == nil || sel == nil || !sel.Matches(labels.Set(pod.Labels)) {
+		return false
+	}
+	for _, ref := range pod.OwnerReferences {
+		if ref.Kind == "DaemonSet" && ref.Name == ds.Name {
+			if ds.UID != "" && ref.UID != "" && ref.UID != ds.UID {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func podOwnedByDeployment(pod *corev1.Pod, deploy *appsv1.Deployment, sel labels.Selector) bool {
+	if deploy == nil || sel == nil || !sel.Matches(labels.Set(pod.Labels)) {
+		return false
+	}
+	prefix := deploy.Name + "-"
+	for _, ref := range pod.OwnerReferences {
+		if ref.Kind == "ReplicaSet" && strings.HasPrefix(ref.Name, prefix) && len(ref.Name) > len(prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 var requiredControlPlaneComponents = []string{
@@ -1722,21 +1793,74 @@ func runningContainerVersion(pod *corev1.Pod, container corev1.Container) (talos
 //   - all required control-plane static pods (kube-apiserver,
 //     kube-controller-manager, kube-scheduler) on every pinned control-plane node,
 //   - authoritative kube-proxy DaemonSet rollout status and per-node pod
-//     coverage/version when DaemonSet kube-system/kube-proxy exists, and
+//     coverage/version for pods matching its selector and DaemonSet owner, and
 //   - authoritative coredns Deployment rollout status, pod readiness, and
 //     image convergence (including against expectedCoreDNSImage from Talos
-//     bootstrap manifests when available) when Deployment kube-system/coredns
-//     exists.
+//     bootstrap manifests when available) for pods matching its selector and
+//     ReplicaSet owner.
+//
+// If expected marks kube-proxy or coredns as enabled, NotFound fails closed
+// instead of treating the workload as disabled.
 func inspectEnabledComponents(
 	ctx context.Context,
 	cs kubernetes.Interface,
 	pinned *pinnedClusterNodes,
-	expectedCoreDNSImage string,
+	expected pinnedAddons,
 	requireConverged bool,
-) ([]talos.Semver, bool, error) {
+) ([]talos.Semver, pinnedAddons, bool, error) {
+	observed := expected
+
+	var (
+		proxyDS  *appsv1.DaemonSet
+		proxySel labels.Selector
+	)
+	ds, err := cs.AppsV1().DaemonSets("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, observed, false, fmt.Errorf("inspect kube-system/kube-proxy DaemonSet: %w", err)
+		}
+		if expected.expectKubeProxy {
+			return nil, observed, false, errors.New("expected enabled kube-system/kube-proxy DaemonSet not found")
+		}
+	} else {
+		observed.expectKubeProxy = true
+		if ds.Spec.Selector == nil {
+			return nil, observed, false, errors.New("kube-system/kube-proxy DaemonSet has nil selector")
+		}
+		proxySel, err = metav1.LabelSelectorAsSelector(ds.Spec.Selector)
+		if err != nil {
+			return nil, observed, false, fmt.Errorf("parse kube-system/kube-proxy DaemonSet selector: %w", err)
+		}
+		proxyDS = ds
+	}
+
+	var (
+		coreDNSDeploy *appsv1.Deployment
+		coreDNSSel    labels.Selector
+	)
+	deploy, err := cs.AppsV1().Deployments("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, observed, false, fmt.Errorf("inspect kube-system/coredns Deployment: %w", err)
+		}
+		if expected.expectCoreDNS {
+			return nil, observed, false, errors.New("expected enabled kube-system/coredns Deployment not found")
+		}
+	} else {
+		observed.expectCoreDNS = true
+		if deploy.Spec.Selector == nil {
+			return nil, observed, false, errors.New("kube-system/coredns Deployment has nil selector")
+		}
+		coreDNSSel, err = metav1.LabelSelectorAsSelector(deploy.Spec.Selector)
+		if err != nil {
+			return nil, observed, false, fmt.Errorf("parse kube-system/coredns Deployment selector: %w", err)
+		}
+		coreDNSDeploy = deploy
+	}
+
 	pods, err := cs.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return nil, false, fmt.Errorf("list kube-system pods for component inspection: %w", err)
+		return nil, observed, false, fmt.Errorf("list kube-system pods for component inspection: %w", err)
 	}
 
 	seenCP := make(map[string]map[string]bool, len(pinned.cpNames))
@@ -1750,33 +1874,41 @@ func inspectEnabledComponents(
 
 	for i := range pods.Items {
 		pod := &pods.Items[i]
+		isProxyPod := podOwnedByDaemonSet(pod, proxyDS, proxySel)
+		isCoreDNSPod := podOwnedByDeployment(pod, coreDNSDeploy, coreDNSSel)
+
 		for _, c := range pod.Spec.Containers {
 			switch {
 			case slices.Contains(requiredControlPlaneComponents, c.Name):
+				if pod.Spec.NodeName == "" || pod.Name != c.Name+"-"+pod.Spec.NodeName {
+					continue
+				}
+				comps, onPinnedCP := seenCP[pod.Spec.NodeName]
+				if !onPinnedCP {
+					continue
+				}
 				v, vErr := runningContainerVersion(pod, c)
 				if vErr != nil {
-					return nil, false, vErr
+					return nil, observed, false, vErr
 				}
 				versions = append(versions, v)
-				if comps, ok := seenCP[pod.Spec.NodeName]; ok {
-					comps[c.Name] = true
-				}
-			case c.Name == "kube-proxy":
+				comps[c.Name] = true
+			case c.Name == "kube-proxy" && isProxyPod:
 				v, vErr := runningContainerVersion(pod, c)
 				if vErr != nil {
-					return nil, false, vErr
+					return nil, observed, false, vErr
 				}
 				versions = append(versions, v)
 				if pod.Spec.NodeName != "" {
 					proxyByNode[pod.Spec.NodeName] = v
 				}
-			case c.Name == "coredns":
+			case c.Name == "coredns" && isCoreDNSPod:
 				img, iErr := runningContainerImage(pod, c)
 				if iErr != nil {
-					return nil, false, iErr
+					return nil, observed, false, iErr
 				}
 				if img != c.Image {
-					return nil, false, fmt.Errorf("kube-system pod %s container coredns spec image %q differs from running image %q",
+					return nil, observed, false, fmt.Errorf("kube-system pod %s container coredns spec image %q differs from running image %q",
 						pod.Name, c.Image, img)
 				}
 				coreDNSPodImages = append(coreDNSPodImages, img)
@@ -1787,32 +1919,27 @@ func inspectEnabledComponents(
 	for _, nodeName := range pinned.cpNames {
 		for _, comp := range requiredControlPlaneComponents {
 			if !seenCP[nodeName][comp] {
-				return nil, false, fmt.Errorf("missing Running+Ready %s pod on control-plane node %q in kube-system", comp, nodeName)
+				return nil, observed, false, fmt.Errorf("missing Running+Ready %s pod on control-plane node %q in kube-system", comp, nodeName)
 			}
 		}
 	}
 	if len(versions) == 0 {
-		return nil, false, errors.New("no Kubernetes control-plane component pods found in kube-system")
+		return nil, observed, false, errors.New("no Kubernetes control-plane component pods found in kube-system")
 	}
 
 	// Authoritative kube-proxy DaemonSet check.
-	proxyDS, err := cs.AppsV1().DaemonSets("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			return nil, false, fmt.Errorf("inspect kube-system/kube-proxy DaemonSet: %w", err)
-		}
-	} else {
+	if proxyDS != nil {
 		if proxyDS.Status.ObservedGeneration < proxyDS.Generation {
-			return nil, false, fmt.Errorf("kube-system/kube-proxy DaemonSet status is stale (observedGeneration=%d < generation=%d)",
+			return nil, observed, false, fmt.Errorf("kube-system/kube-proxy DaemonSet status is stale (observedGeneration=%d < generation=%d)",
 				proxyDS.Status.ObservedGeneration, proxyDS.Generation)
 		}
 		if int(proxyDS.Status.DesiredNumberScheduled) != len(pinned.byName) {
-			return nil, false, fmt.Errorf("kube-system/kube-proxy DaemonSet desired=%d does not cover all %d pinned nodes",
+			return nil, observed, false, fmt.Errorf("kube-system/kube-proxy DaemonSet desired=%d does not cover all %d pinned nodes",
 				proxyDS.Status.DesiredNumberScheduled, len(pinned.byName))
 		}
 		if proxyDS.Status.NumberReady != proxyDS.Status.DesiredNumberScheduled ||
 			proxyDS.Status.UpdatedNumberScheduled != proxyDS.Status.DesiredNumberScheduled {
-			return nil, false, fmt.Errorf("kube-system/kube-proxy DaemonSet not converged (ready=%d updated=%d desired=%d)",
+			return nil, observed, false, fmt.Errorf("kube-system/kube-proxy DaemonSet not converged (ready=%d updated=%d desired=%d)",
 				proxyDS.Status.NumberReady, proxyDS.Status.UpdatedNumberScheduled, proxyDS.Status.DesiredNumberScheduled)
 		}
 		var dsSpecVer *talos.Semver
@@ -1820,47 +1947,45 @@ func inspectEnabledComponents(
 			if c.Name == "kube-proxy" {
 				v, vErr := talos.ExtractImageVersion(c.Image)
 				if vErr != nil {
-					return nil, false, fmt.Errorf("parse kube-proxy DaemonSet image %q: %w", c.Image, vErr)
+					return nil, observed, false, fmt.Errorf("parse kube-proxy DaemonSet image %q: %w", c.Image, vErr)
 				}
 				dsSpecVer = &v
 				versions = append(versions, v)
 				break
 			}
 		}
+		if dsSpecVer == nil {
+			return nil, observed, false, errors.New("kube-system/kube-proxy DaemonSet has no kube-proxy container")
+		}
 		for nodeName := range pinned.byName {
 			podVer, ok := proxyByNode[nodeName]
 			if !ok {
-				return nil, false, fmt.Errorf("missing Running+Ready kube-proxy pod on pinned node %q", nodeName)
+				return nil, observed, false, fmt.Errorf("missing Running+Ready workload-owned kube-proxy pod on pinned node %q", nodeName)
 			}
-			if dsSpecVer != nil && podVer.Compare(*dsSpecVer) != 0 {
-				return nil, false, fmt.Errorf("kube-proxy pod on node %q runs %s (DaemonSet spec is %s)", nodeName, podVer, *dsSpecVer)
+			if podVer.Compare(*dsSpecVer) != 0 {
+				return nil, observed, false, fmt.Errorf("kube-proxy pod on node %q runs %s (DaemonSet spec is %s)", nodeName, podVer, *dsSpecVer)
 			}
 		}
 	}
 
 	// Authoritative CoreDNS Deployment check.
 	coreDNSConverged := true
-	coreDNSDeploy, err := cs.AppsV1().Deployments("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			return nil, false, fmt.Errorf("inspect kube-system/coredns Deployment: %w", err)
-		}
-	} else {
+	if coreDNSDeploy != nil {
 		expectedReplicas := int32(1)
 		if coreDNSDeploy.Spec.Replicas != nil {
 			expectedReplicas = *coreDNSDeploy.Spec.Replicas
 		}
 		if expectedReplicas <= 0 {
-			return nil, false, fmt.Errorf("kube-system/coredns Deployment has non-positive replicas=%d", expectedReplicas)
+			return nil, observed, false, fmt.Errorf("kube-system/coredns Deployment has non-positive replicas=%d", expectedReplicas)
 		}
 		if coreDNSDeploy.Status.ObservedGeneration < coreDNSDeploy.Generation {
-			return nil, false, fmt.Errorf("kube-system/coredns Deployment status is stale (observedGeneration=%d < generation=%d)",
+			return nil, observed, false, fmt.Errorf("kube-system/coredns Deployment status is stale (observedGeneration=%d < generation=%d)",
 				coreDNSDeploy.Status.ObservedGeneration, coreDNSDeploy.Generation)
 		}
 		if coreDNSDeploy.Status.UpdatedReplicas != expectedReplicas ||
 			coreDNSDeploy.Status.ReadyReplicas != expectedReplicas ||
 			coreDNSDeploy.Status.AvailableReplicas != expectedReplicas {
-			return nil, false, fmt.Errorf("kube-system/coredns Deployment not converged (ready=%d available=%d updated=%d desired=%d)",
+			return nil, observed, false, fmt.Errorf("kube-system/coredns Deployment not converged (ready=%d available=%d updated=%d desired=%d)",
 				coreDNSDeploy.Status.ReadyReplicas, coreDNSDeploy.Status.AvailableReplicas,
 				coreDNSDeploy.Status.UpdatedReplicas, expectedReplicas)
 		}
@@ -1875,23 +2000,54 @@ func inspectEnabledComponents(
 			}
 		}
 		if len(coreDNSPodImages) < int(expectedReplicas) {
-			return nil, false, fmt.Errorf("kube-system/coredns has %d Running+Ready pods (expected %d)",
+			return nil, observed, false, fmt.Errorf("kube-system/coredns has %d Running+Ready workload-owned pods (expected %d)",
 				len(coreDNSPodImages), expectedReplicas)
 		}
 		for _, podImg := range coreDNSPodImages {
 			if deployImg != "" && podImg != deployImg {
-				return nil, false, fmt.Errorf("kube-system/coredns pod runs image %q (Deployment spec is %q)", podImg, deployImg)
+				return nil, observed, false, fmt.Errorf("kube-system/coredns pod runs image %q (Deployment spec is %q)", podImg, deployImg)
 			}
 		}
-		if expectedCoreDNSImage != "" && deployImg != expectedCoreDNSImage {
+		if expected.expectedCoreDNSImage != "" && deployImg != expected.expectedCoreDNSImage {
 			coreDNSConverged = false
 			if requireConverged {
-				return nil, false, fmt.Errorf("kube-system/coredns runs image %q (expected bootstrap manifest image %q)", deployImg, expectedCoreDNSImage)
+				return nil, observed, false, fmt.Errorf("kube-system/coredns runs image %q (expected bootstrap manifest image %q)", deployImg, expected.expectedCoreDNSImage)
 			}
 		}
 	}
 
-	return versions, coreDNSConverged, nil
+	return versions, observed, coreDNSConverged, nil
+}
+
+func waitForK8sConverged(
+	ctx context.Context,
+	cs kubernetes.Interface,
+	allowedEndpoints map[string]string,
+	pinned *pinnedClusterNodes,
+	targetVer talos.Semver,
+	expected pinnedAddons,
+	interval time.Duration,
+) error {
+	if interval <= 0 {
+		interval = defaultConvergencePollInterval
+	}
+	lastErr := verifyK8sConverged(ctx, cs, allowedEndpoints, pinned, targetVer, expected)
+	if lastErr == nil {
+		return nil
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (last convergence error: %w)", ctx.Err(), lastErr)
+		case <-ticker.C:
+			lastErr = verifyK8sConverged(ctx, cs, allowedEndpoints, pinned, targetVer, expected)
+			if lastErr == nil {
+				return nil
+			}
+		}
+	}
 }
 
 func verifyK8sConverged(
@@ -1900,7 +2056,7 @@ func verifyK8sConverged(
 	allowedEndpoints map[string]string,
 	pinned *pinnedClusterNodes,
 	targetVer talos.Semver,
-	expectedCoreDNSImage string,
+	expected pinnedAddons,
 ) error {
 	postPinned, kubeletVersions, err := inspectClusterNodesForUpgradeK8s(ctx, cs, allowedEndpoints)
 	if err != nil {
@@ -1911,7 +2067,7 @@ func verifyK8sConverged(
 			return err
 		}
 	}
-	componentVersions, _, err := inspectEnabledComponents(ctx, cs, postPinned, expectedCoreDNSImage, true)
+	componentVersions, _, _, err := inspectEnabledComponents(ctx, cs, postPinned, expected, true)
 	if err != nil {
 		return err
 	}

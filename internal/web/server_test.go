@@ -2263,4 +2263,20 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 			t.Fatalf("UpgradeK8s detail page (status=%d) missing %q:\n%s", k8sRR.Code, want, k8sDetail)
 		}
 	}
+
+	// Long valid DNS hostnames (>64 chars) are shown untruncated on confirmation.
+	longHost := "cp-01.very-long-production-talos-control-plane-cluster-west.internal.example.com:50000"
+	curAC.Spec.Grants[len(curAC.Spec.Grants)-1].Config = &apiextensionsv1.JSON{Raw: []byte(`{
+		"mode":"controller",
+		"operation":"UpgradeK8s",
+		"endpoints":{"cp-1":"` + longHost + `"},
+		"etcdEndpoints":{"cp-1":"` + longHost + `"}
+	}`)}
+	if err := e.c.Update(context.Background(), &curAC); err != nil {
+		t.Fatal(err)
+	}
+	longDetail := e.get("/requests/talos-req-k8s", erin).Body.String()
+	if !strings.Contains(longDetail, longHost) {
+		t.Fatalf("expected untruncated long hostname %q in confirmation page", longHost)
+	}
 }

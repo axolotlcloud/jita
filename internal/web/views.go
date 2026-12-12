@@ -357,7 +357,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		if plan.ControlPlaneNode != "" && plan.ControlPlaneEndpoint != "" {
 			facts = append(facts, detailFact{
 				Label: "Control-plane endpoint",
-				Value: notify.Clean(plan.ControlPlaneNode, 64) + " (" + notify.Clean(plan.ControlPlaneEndpoint, 64) + ")",
+				Value: notify.Clean(plan.ControlPlaneNode, 300) + " (" + notify.Clean(plan.ControlPlaneEndpoint, 300) + ")",
 				Mono:  true,
 			})
 		}
@@ -397,7 +397,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 func formatEndpointList(endpoints []string) string {
 	parts := make([]string, 0, len(endpoints))
 	for _, ep := range endpoints {
-		parts = append(parts, notify.Clean(ep, 64))
+		parts = append(parts, notify.Clean(ep, 300))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -407,9 +407,9 @@ func formatResolvedNodes(nodes []string, endpoints map[string]string) string {
 	for _, n := range nodes {
 		ep := endpoints[n]
 		if ep != "" {
-			parts = append(parts, notify.Clean(n, 64)+" ("+notify.Clean(ep, 64)+")")
+			parts = append(parts, notify.Clean(n, 300)+" ("+notify.Clean(ep, 300)+")")
 		} else {
-			parts = append(parts, notify.Clean(n, 64))
+			parts = append(parts, notify.Clean(n, 300))
 		}
 	}
 	return strings.Join(parts, ", ")

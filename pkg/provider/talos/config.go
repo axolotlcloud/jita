@@ -455,19 +455,23 @@ type canonicalPlanNode struct {
 }
 
 type canonicalUpgradePlan struct {
-	Namespace         string              `json:"namespace"`
-	Name              string              `json:"name"`
-	UID               string              `json:"uid"`
-	Operation         string              `json:"operation"`
-	Nodes             []canonicalPlanNode `json:"nodes"`
-	ControlPlaneNode  string              `json:"controlPlaneNode,omitempty"`
-	EtcdEndpoints     []string            `json:"etcdEndpoints"`
-	Image             string              `json:"image,omitempty"`
-	KubernetesVersion string              `json:"kubernetesVersion,omitempty"`
-	RebootMode        string              `json:"rebootMode,omitempty"`
-	DryRun            bool                `json:"dryRun,omitempty"`
-	RequireFullQuorum bool                `json:"requireFullQuorum"`
-	AllowPowercycle   bool                `json:"allowPowercycle"`
+	Namespace           string              `json:"namespace"`
+	Name                string              `json:"name"`
+	UID                 string              `json:"uid"`
+	Operation           string              `json:"operation"`
+	Nodes               []canonicalPlanNode `json:"nodes"`
+	ControlPlaneNode    string              `json:"controlPlaneNode,omitempty"`
+	EtcdEndpoints       []string            `json:"etcdEndpoints"`
+	Image               string              `json:"image,omitempty"`
+	KubernetesVersion   string              `json:"kubernetesVersion,omitempty"`
+	RebootMode          string              `json:"rebootMode,omitempty"`
+	DryRun              bool                `json:"dryRun,omitempty"`
+	RequireFullQuorum   bool                `json:"requireFullQuorum"`
+	AllowPowercycle     bool                `json:"allowPowercycle"`
+	AllowedImagePattern string              `json:"allowedImagePattern,omitempty"`
+	MaxMinorStep        *int                `json:"maxMinorStep,omitempty"`
+	MaxVersion          string              `json:"maxVersion,omitempty"`
+	MaxSnapshotBytes    int64               `json:"maxSnapshotBytes,omitempty"`
 }
 
 // ComputeUpgradePlan resolves the exact target and etcd endpoints for tu under
@@ -536,6 +540,12 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 	}
 	switch tu.Spec.Operation {
 	case v1alpha1.TalosOperationUpgradeOS:
+		canon.AllowedImagePattern = cfg.AllowedImagePattern
+		step := cfg.EffectiveMaxMinorStep()
+		canon.MaxMinorStep = &step
+		if mv := cfg.EffectiveMaxVersion(); mv != nil {
+			canon.MaxVersion = mv.String()
+		}
 		if tu.Spec.UpgradeOS != nil {
 			canon.Image = tu.Spec.UpgradeOS.Image
 			mode := tu.Spec.UpgradeOS.RebootMode
@@ -545,6 +555,11 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 			canon.RebootMode = string(mode)
 		}
 	case v1alpha1.TalosOperationUpgradeK8s:
+		step := cfg.EffectiveMaxMinorStep()
+		canon.MaxMinorStep = &step
+		if mv := cfg.EffectiveMaxVersion(); mv != nil {
+			canon.MaxVersion = mv.String()
+		}
 		if tu.Spec.UpgradeK8s != nil {
 			if ver, err := ParseSemver(tu.Spec.UpgradeK8s.ToVersion); err == nil {
 				canon.KubernetesVersion = ver.String()
@@ -561,6 +576,8 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 			}
 			canon.RebootMode = string(mode)
 		}
+	case v1alpha1.TalosOperationEtcdSnapshot:
+		canon.MaxSnapshotBytes = cfg.EffectiveMaxSnapshotBytes()
 	}
 
 	raw, err := json.Marshal(canon)
