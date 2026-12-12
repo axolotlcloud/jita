@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"slices"
 	"strings"
@@ -90,11 +91,17 @@ type SecretStore struct {
 	Client       client.Client
 	APIReader    client.Reader
 
-	// Namespaces optionally limits credential delivery, watches, and orphan
-	// cleanup to an explicit allowlist of requester namespaces so the provider
-	// controller can run with namespaced RBAC instead of cluster-wide Secret
-	// permissions.
+	// Namespaces optionally limits new credential delivery to an explicit
+	// allowlist of requester namespaces so the provider controller can run
+	// with namespaced RBAC instead of cluster-wide Secret permissions.
 	Namespaces []string
+
+	// CleanupNamespaces lists retired delivery namespaces that remain in the
+	// cache, watch, and CleanupOrphans scope while rejecting new deliveries
+	// and flagging active grants as changed. Keep a removed namespace here
+	// (with its RBAC intact) until VerifyDrained confirms zero remaining
+	// delivery objects, including orphans from requests deleted while offline.
+	CleanupNamespaces []string
 }
 
 func (s *SecretStore) reader() client.Reader {
@@ -102,6 +109,26 @@ func (s *SecretStore) reader() client.Reader {
 		return s.APIReader
 	}
 	return s.Client
+}
+
+// cacheNamespaces returns the namespaces watched and swept for orphans.
+// Empty means cluster-wide (when Namespaces is empty).
+func (s *SecretStore) cacheNamespaces() []string {
+	if len(s.Namespaces) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.Namespaces)+len(s.CleanupNamespaces))
+	for _, ns := range s.Namespaces {
+		if ns != "" && !slices.Contains(out, ns) {
+			out = append(out, ns)
+		}
+	}
+	for _, ns := range s.CleanupNamespaces {
+		if ns != "" && !slices.Contains(out, ns) {
+			out = append(out, ns)
+		}
+	}
+	return out
 }
 
 // ValidateNamespace checks whether ns is permitted by s.Namespaces.
@@ -127,9 +154,12 @@ func (s *SecretStore) CredentialRef(req *v1alpha1.AccessRequest, key, envVar str
 	}
 }
 
-// Ensure idempotently creates the immutable credential Secret, single-secret
-// Role, and RoleBinding for gctx.Requester in gctx.Requester.Namespace.
-func (s *SecretStore) Ensure(ctx context.Context, gctx provider.GrantContext, data map[string][]byte) error {
+// Stage idempotently creates the immutable credential Secret for gctx without
+// creating the Role or RoleBinding that grants requester read access. Use
+// Stage in Provider.Grant and Publish in CredentialPublisher.Publish so a
+// revocation that lands before PhaseGranted is committed never exposes a
+// readable credential.
+func (s *SecretStore) Stage(ctx context.Context, gctx provider.GrantContext, data map[string][]byte) error {
 	if s.ProviderName == "" {
 		return fmt.Errorf("%w: credential store provider name is empty", provider.ErrPermanent)
 	}
@@ -155,6 +185,41 @@ func (s *SecretStore) Ensure(ctx context.Context, gctx provider.GrantContext, da
 		}
 		return err
 	}
+	return nil
+}
+
+// Publish verifies that the staged immutable Secret for gctx exists and
+// matches gctx's expiry and config hash, then creates the single-secret Role
+// and RoleBinding granting read access to gctx.Requester.
+func (s *SecretStore) Publish(ctx context.Context, gctx provider.GrantContext, expectedKeys ...string) error {
+	if s.ProviderName == "" {
+		return fmt.Errorf("%w: credential store provider name is empty", provider.ErrPermanent)
+	}
+	if gctx.Request == nil || gctx.Request.UID == "" {
+		return fmt.Errorf("%w: request UID is empty", provider.ErrPermanent)
+	}
+	if err := s.ValidateNamespace(gctx.Requester.Namespace); err != nil {
+		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+	}
+	if gctx.Requester.Name == "" {
+		return fmt.Errorf("%w: requester ServiceAccount name is empty", provider.ErrPermanent)
+	}
+
+	ns := gctx.Requester.Namespace
+	name := SecretName(s.ProviderName, gctx.Request.UID)
+	var existing corev1.Secret
+	if err := s.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &existing); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: staged credential Secret %s/%s is missing", provider.ErrPermanent, ns, name)
+		}
+		return err
+	}
+	if err := s.verifyExistingSecret(ctx, gctx, &existing, expectedKeys); err != nil {
+		if errors.Is(err, provider.ErrPermanent) {
+			_ = s.Delete(ctx, gctx.Request)
+		}
+		return err
+	}
 	if err := s.ensureRole(ctx, gctx, ns, name); err != nil {
 		if errors.Is(err, provider.ErrPermanent) {
 			_ = s.Delete(ctx, gctx.Request)
@@ -168,6 +233,21 @@ func (s *SecretStore) Ensure(ctx context.Context, gctx provider.GrantContext, da
 		return err
 	}
 	return nil
+}
+
+// Ensure idempotently stages the immutable credential Secret and publishes
+// its single-secret Role and RoleBinding for gctx.Requester. Prefer splitting
+// Stage (in Provider.Grant) and Publish (in CredentialPublisher.Publish) when
+// used with AccessRequestReconciler so read access is gated on PhaseGranted.
+func (s *SecretStore) Ensure(ctx context.Context, gctx provider.GrantContext, data map[string][]byte) error {
+	if err := s.Stage(ctx, gctx, data); err != nil {
+		return err
+	}
+	expectedKeys := make([]string, 0, len(data))
+	for k := range data {
+		expectedKeys = append(expectedKeys, k)
+	}
+	return s.Publish(ctx, gctx, expectedKeys...)
 }
 
 // Delete idempotently removes the RoleBinding, Role, and Secret created by this
@@ -258,17 +338,56 @@ func (s *SecretStore) IsActive(ctx context.Context, gctx provider.GrantContext, 
 }
 
 // CleanupOrphans deletes credential RoleBindings, Roles, and Secrets labeled
-// for request whose request UID is not keep.
+// for request whose request UID is not keep across Namespaces and
+// CleanupNamespaces.
 func (s *SecretStore) CleanupOrphans(ctx context.Context, request types.NamespacedName, keep types.UID) error {
 	sel := requestSelector(s.ProviderName, request.Namespace, request.Name, "")
-	return s.cleanupInNamespaces(ctx, s.reader(), sel, s.Namespaces, keep)
+	return s.cleanupInNamespaces(ctx, s.reader(), sel, s.cacheNamespaces(), keep)
+}
+
+// VerifyDrained checks uncached API state in namespace and returns an error if
+// any credential Secret, Role, or RoleBinding owned by this provider (including
+// orphans from deleted AccessRequests) remains. Call this before removing a
+// retired namespace from CleanupNamespaces and dropping its provider RBAC.
+func (s *SecretStore) VerifyDrained(ctx context.Context, namespace string) error {
+	if namespace == "" {
+		return errors.New("namespace is empty")
+	}
+	sel := labels.SelectorFromSet(labels.Set{
+		LabelManagedBy:  ManagedByValue,
+		LabelCredential: "true",
+		LabelProvider:   s.ProviderName,
+	})
+	opts := []client.ListOption{
+		client.InNamespace(namespace),
+		client.MatchingLabelsSelector{Selector: sel},
+	}
+
+	var rbs rbacv1.RoleBindingList
+	if err := s.reader().List(ctx, &rbs, opts...); err != nil {
+		return err
+	}
+	var roles rbacv1.RoleList
+	if err := s.reader().List(ctx, &roles, opts...); err != nil {
+		return err
+	}
+	var secrets corev1.SecretList
+	if err := s.reader().List(ctx, &secrets, opts...); err != nil {
+		return err
+	}
+	if len(rbs.Items) > 0 || len(roles.Items) > 0 || len(secrets.Items) > 0 {
+		return fmt.Errorf("namespace %q still has %d credential Secret(s), %d Role(s), and %d RoleBinding(s) for provider %q",
+			namespace, len(secrets.Items), len(roles.Items), len(rbs.Items), s.ProviderName)
+	}
+	return nil
 }
 
 // ConfigureCache attaches label-filtered (and optionally namespace-filtered)
 // cache selectors for Secrets, Roles, and RoleBindings so the controller cache
 // never holds non-jita Secrets. When multiple providers register the same GVK,
 // their entries are merged into a single ByObject entry covering the union of
-// namespaces so mixed-provider managers remain deterministic.
+// namespaces (including CleanupNamespaces) so mixed-provider managers remain
+// deterministic.
 func (s *SecretStore) ConfigureCache(opts *cache.Options) {
 	if opts.ByObject == nil {
 		opts.ByObject = map[client.Object]cache.ByObject{}
@@ -277,9 +396,10 @@ func (s *SecretStore) ConfigureCache(opts *cache.Options) {
 		LabelManagedBy: ManagedByValue,
 	})
 	byObj := cache.ByObject{Label: managedSelector}
-	if len(s.Namespaces) > 0 {
-		byObj.Namespaces = make(map[string]cache.Config, len(s.Namespaces))
-		for _, ns := range s.Namespaces {
+	namespaces := s.cacheNamespaces()
+	if len(namespaces) > 0 {
+		byObj.Namespaces = make(map[string]cache.Config, len(namespaces))
+		for _, ns := range namespaces {
 			byObj.Namespaces[ns] = cache.Config{}
 		}
 	}
@@ -554,10 +674,14 @@ func formatExpiresAt(t time.Time) string {
 func grantFingerprint(gctx provider.GrantContext) string {
 	var canonicalConfig string
 	if gctx.Grant.Config != nil && len(bytes.TrimSpace(gctx.Grant.Config.Raw)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(gctx.Grant.Config.Raw))
+		dec.UseNumber()
 		var v any
-		if err := json.Unmarshal(gctx.Grant.Config.Raw, &v); err == nil {
-			if b, err := json.Marshal(v); err == nil {
-				canonicalConfig = string(b)
+		if err := dec.Decode(&v); err == nil {
+			if err := dec.Decode(&struct{}{}); errors.Is(err, io.EOF) {
+				if b, err := json.Marshal(v); err == nil {
+					canonicalConfig = string(b)
+				}
 			}
 		}
 		if canonicalConfig == "" {

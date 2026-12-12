@@ -858,8 +858,10 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return ctrl.Result{RequeueAfter: 50 * time.Millisecond}, nil
 	}
 
-	// Step 2 of two-step grant: provision access via the provider.
-	if err := p.Grant(ctx, r.grantContext(ar, validated)); err != nil {
+	// Step 2 of two-step grant: provision (or stage, for CredentialPublisher)
+	// access via the provider.
+	gctx := r.grantContext(ar, validated)
+	if err := p.Grant(ctx, gctx); err != nil {
 		if errors.Is(err, provider.ErrPermanent) {
 			if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
 				return ctrl.Result{}, revErr
@@ -872,8 +874,8 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	ar.Status.Phase = v1alpha1.PhaseGranted
 	setGrantedCondition(ar, metav1.ConditionTrue, "Granted", fmt.Sprintf("grant %s active until %s", ar.Status.GrantRef, ar.Status.ExpiresAt.UTC().Format(time.RFC3339)))
 	if err := r.Status().Update(ctx, ar); err != nil {
-		// Roll back the just-provisioned grant on any lost activation (for
-		// example a concurrent revoke/release conflict or deletion) so no
+		// Roll back the just-provisioned or staged grant on any lost activation
+		// (for example a concurrent revoke/release conflict or deletion) so no
 		// binding or credential stays live without a Granted status.
 		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
 			return ctrl.Result{}, errors.Join(err, revErr)
@@ -882,6 +884,39 @@ func (r *AccessRequestReconciler) reconcileApproved(
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
+	}
+
+	// Step 3 (for two-phase credential providers): only after PhaseGranted has
+	// been committed, recheck live uncached authorization immediately before
+	// publishing read access to the requester.
+	if pub, ok := p.(provider.CredentialPublisher); ok {
+		var postLive v1alpha1.AccessRequest
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(ar), &postLive); err != nil {
+			if apierrors.IsNotFound(err) {
+				return ctrl.Result{}, p.Revoke(ctx, ar, ar.Status.GrantRef)
+			}
+			return ctrl.Result{}, err
+		}
+		if postLive.UID != ar.UID ||
+			!postLive.DeletionTimestamp.IsZero() ||
+			postLive.Spec.Released ||
+			postLive.Status.Phase != v1alpha1.PhaseGranted ||
+			postLive.Status.ExpiresAt == nil ||
+			!r.now().Before(postLive.Status.ExpiresAt.Time) {
+			if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+				return ctrl.Result{}, revErr
+			}
+			return ctrl.Result{}, nil
+		}
+		if err := pub.Publish(ctx, r.grantContext(&postLive, validated)); err != nil {
+			if errors.Is(err, provider.ErrPermanent) {
+				if revErr := p.Revoke(ctx, &postLive, postLive.Status.GrantRef); revErr != nil {
+					return ctrl.Result{}, revErr
+				}
+				return r.setPhase(ctx, &postLive, v1alpha1.PhaseRevoked, metav1.ConditionFalse, "PublishFailed", err.Error())
+			}
+			return ctrl.Result{}, err
+		}
 	}
 
 	return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), 0), nil

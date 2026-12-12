@@ -37,15 +37,22 @@ type fakeCredProvider struct {
 	overrideCredNS string
 	mu             sync.Mutex
 	grantCalls     int
+	publishCalls   int
 	revokeCalls    int
 	afterGrant     func(ctx context.Context, gctx provider.GrantContext)
+	beforePublish  func(ctx context.Context, gctx provider.GrantContext)
 }
+
+var _ provider.CredentialPublisher = (*fakeCredProvider)(nil)
 
 func (p *fakeCredProvider) Name() string { return p.name }
 
 func (p *fakeCredProvider) ValidateGrantConfig(v1alpha1.CatalogGrant) error { return nil }
 
-func (p *fakeCredProvider) Validate(context.Context, *v1alpha1.AccessRequest, v1alpha1.CatalogGrant) error {
+func (p *fakeCredProvider) Validate(_ context.Context, req *v1alpha1.AccessRequest, _ v1alpha1.CatalogGrant) error {
+	if err := p.store.ValidateNamespace(req.Spec.Requester.Namespace); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -66,7 +73,7 @@ func (p *fakeCredProvider) Grant(ctx context.Context, gctx provider.GrantContext
 	p.grantCalls++
 	hook := p.afterGrant
 	p.mu.Unlock()
-	if err := p.store.Ensure(ctx, gctx, map[string][]byte{
+	if err := p.store.Stage(ctx, gctx, map[string][]byte{
 		p.key: []byte("minted-for-" + string(gctx.Request.UID)),
 	}); err != nil {
 		return err
@@ -75,6 +82,17 @@ func (p *fakeCredProvider) Grant(ctx context.Context, gctx provider.GrantContext
 		hook(ctx, gctx)
 	}
 	return nil
+}
+
+func (p *fakeCredProvider) Publish(ctx context.Context, gctx provider.GrantContext) error {
+	p.mu.Lock()
+	p.publishCalls++
+	hook := p.beforePublish
+	p.mu.Unlock()
+	if hook != nil {
+		hook(ctx, gctx)
+	}
+	return p.store.Publish(ctx, gctx, p.key)
 }
 
 func (p *fakeCredProvider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, _ string) error {
@@ -232,9 +250,17 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 	mgrCtx, cancelMgr := context.WithCancel(ctx)
 	mgrDone := make(chan error, 1)
 	go func() { mgrDone <- mgr.Start(mgrCtx) }()
+	var stopMgrOnce sync.Once
+	var mgrStopErr error
+	stopMgr := func() error {
+		stopMgrOnce.Do(func() {
+			cancelMgr()
+			mgrStopErr = <-mgrDone
+		})
+		return mgrStopErr
+	}
 	t.Cleanup(func() {
-		cancelMgr()
-		if err := <-mgrDone; err != nil {
+		if err := stopMgr(); err != nil {
 			t.Errorf("manager exited with error: %v", err)
 		}
 	})
@@ -385,7 +411,23 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("concurrent revocation during Grant rolls back provisioned credential", func(t *testing.T) {
+	t.Run("concurrent revocation during staging never exposes readable credential", func(t *testing.T) {
+		// Unprivileged requester client (no system:masters) to verify read access
+		// is NEVER granted when revocation lands before activation commits.
+		unprivReqCfg := rest.CopyConfig(cfg)
+		unprivReqCfg.Impersonate = rest.ImpersonationConfig{
+			UserName: testRequesterUsername,
+			Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:jita", "system:authenticated"},
+		}
+		unprivReqClient, err := client.New(unprivReqCfg, client.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatalf("create unprivileged requester client: %v", err)
+		}
+
+		credProv.mu.Lock()
+		publishBefore := credProv.publishCalls
+		credProv.mu.Unlock()
+
 		var once sync.Once
 		revokedCh := make(chan struct{})
 		credProv.mu.Lock()
@@ -394,6 +436,18 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 				return
 			}
 			once.Do(func() {
+				// Staged Secret exists, but requester MUST NOT be able to read it yet.
+				secKey := types.NamespacedName{
+					Namespace: gctx.Requester.Namespace,
+					Name:      credential.SecretName(credProv.name, gctx.Request.UID),
+				}
+				if err := adminClient.Get(ctx, secKey, &corev1.Secret{}); err != nil {
+					t.Errorf("expected staged Secret to exist during Grant: %v", err)
+				}
+				if err := unprivReqClient.Get(ctx, secKey, &corev1.Secret{}); !apierrors.IsForbidden(err) {
+					t.Errorf("requester read staged Secret before activation: got %v, want Forbidden", err)
+				}
+
 				var live v1alpha1.AccessRequest
 				if err := adminClient.Get(ctx, client.ObjectKeyFromObject(gctx.Request), &live); err != nil {
 					t.Errorf("get live request during Grant: %v", err)
@@ -427,6 +481,101 @@ func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
 		}
 		waitPhase(ar.Name, v1alpha1.PhaseRevoked)
 		assertCredentialGone(ar)
+
+		credProv.mu.Lock()
+		publishAfter := credProv.publishCalls
+		credProv.mu.Unlock()
+		if publishAfter != publishBefore {
+			t.Fatalf("Publish must not run after pre-activation revocation (calls %d -> %d)", publishBefore, publishAfter)
+		}
+
+		secKey := types.NamespacedName{
+			Namespace: ar.Spec.Requester.Namespace,
+			Name:      credential.SecretName(credProv.name, ar.UID),
+		}
+		if err := unprivReqClient.Get(ctx, secKey, &corev1.Secret{}); !apierrors.IsForbidden(err) {
+			t.Fatalf("requester Get after revoked rollback = %v, want Forbidden", err)
+		}
+	})
+
+	t.Run("restart with retired namespace in CleanupNamespaces sweeps orphans after request deleted", func(t *testing.T) {
+		ar := createAndApprove("cred-restart-orphan", nil)
+		granted := waitPhase(ar.Name, v1alpha1.PhaseGranted)
+		secKey := types.NamespacedName{
+			Namespace: granted.Spec.Requester.Namespace,
+			Name:      credential.SecretName(credProv.name, granted.UID),
+		}
+		// Wait for two-phase Publish to finish creating Role and RoleBinding
+		// before stopping the manager.
+		waitUntil(t, 10*time.Second, "credential published before restart", func() bool {
+			for _, obj := range []client.Object{&corev1.Secret{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+				if err := adminClient.Get(ctx, secKey, obj); err != nil {
+					return false
+				}
+			}
+			return true
+		})
+
+		// Stop the active manager before deleting the AccessRequest so the
+		// credential Secret, Role, and RoleBinding are stranded while offline.
+		if err := stopMgr(); err != nil {
+			t.Fatalf("initial manager stop: %v", err)
+		}
+		if err := adminClient.Delete(ctx, granted); err != nil {
+			t.Fatalf("delete AccessRequest while controller offline: %v", err)
+		}
+
+		// Restart controller with "jita" moved out of Namespaces into CleanupNamespaces.
+		restartedProv := &fakeCredProvider{
+			name:   "cred-test",
+			key:    "talosconfig",
+			envVar: "TALOSCONFIG",
+			store: credential.SecretStore{
+				ProviderName:      "cred-test",
+				Namespaces:        []string{"other-ns"},
+				CleanupNamespaces: []string{"jita"},
+			},
+		}
+		skip := true
+		mgr2, err := ctrl.NewManager(ctrlCfg, ctrl.Options{
+			Scheme:                 scheme,
+			Cache:                  CacheOptions("jita", restartedProv),
+			Metrics:                metricsserver.Options{BindAddress: "0"},
+			HealthProbeBindAddress: "0",
+			Controller:             config.Controller{SkipNameValidation: &skip},
+		})
+		if err != nil {
+			t.Fatalf("create restarted manager: %v", err)
+		}
+		restartedProv.store.Client = mgr2.GetClient()
+		restartedProv.store.APIReader = mgr2.GetAPIReader()
+		rec2 := &AccessRequestReconciler{
+			Client:    mgr2.GetClient(),
+			APIReader: mgr2.GetAPIReader(),
+			Providers: []provider.Provider{restartedProv},
+			Namespace: "jita",
+			Clock:     nowFn,
+		}
+		if err := rec2.SetupWithManager(mgr2); err != nil {
+			t.Fatalf("setup restarted reconciler: %v", err)
+		}
+		mgr2Ctx, cancelMgr2 := context.WithCancel(ctx)
+		mgr2Done := make(chan error, 1)
+		go func() { mgr2Done <- mgr2.Start(mgr2Ctx) }()
+		t.Cleanup(func() {
+			cancelMgr2()
+			if err := <-mgr2Done; err != nil {
+				t.Errorf("restarted manager exit error: %v", err)
+			}
+		})
+		if !mgr2.GetCache().WaitForCacheSync(ctx) {
+			t.Fatal("restarted cache did not sync")
+		}
+
+		assertCredentialGone(granted)
+		if err := restartedProv.store.VerifyDrained(ctx, "jita"); err != nil {
+			t.Fatalf("VerifyDrained after restart orphan sweep failed: %v", err)
+		}
 	})
 }
 

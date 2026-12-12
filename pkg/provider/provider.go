@@ -109,3 +109,11 @@ type CredentialProvider interface {
 	// SecretRef.Namespace must equal req.Spec.Requester.Namespace.
 	CredentialRef(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) *v1alpha1.CredentialRef
 }
+
+// CredentialPublisher is optionally implemented by credential providers that
+// stage the credential payload during Grant without granting requester read
+// access, and only publish read access in Publish after PhaseGranted is
+// committed and live AccessRequest authorization is rechecked.
+type CredentialPublisher interface {
+	Publish(ctx context.Context, gctx GrantContext) error
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/spf13/cobra"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1111,10 +1112,11 @@ func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.Ac
 	}
 
 	var sec corev1.Secret
-	if err := c.Get(ctx, types.NamespacedName{
+	secKey := types.NamespacedName{
 		Namespace: cred.SecretRef.Namespace,
 		Name:      cred.SecretRef.Name,
-	}, &sec); err != nil {
+	}
+	if err := fetchCredentialSecret(ctx, c, ar, secKey, &sec); err != nil {
 		return nil, nil, fmt.Errorf("read credential Secret %s/%s: %w",
 			cred.SecretRef.Namespace, cred.SecretRef.Name, err)
 	}
@@ -1152,6 +1154,41 @@ func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.Ac
 		wipeAndRemoveCredentialDir(dir, credFile, payloadLen)
 	}
 	return env, cleanup, nil
+}
+
+// fetchCredentialSecret reads the delivered Secret, briefly retrying Forbidden
+// responses while two-phase CredentialPublisher providers finish creating the
+// per-grant Role/RoleBinding right after PhaseGranted commits.
+func fetchCredentialSecret(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest, secKey types.NamespacedName, out *corev1.Secret) error {
+	const (
+		maxWait = 5 * time.Second
+		poll    = 50 * time.Millisecond
+	)
+	deadline := time.Now().Add(maxWait)
+	for {
+		err := c.Get(ctx, secKey, out)
+		if err == nil || !apierrors.IsForbidden(err) {
+			return err
+		}
+		if ar.Namespace != "" && ar.Name != "" {
+			var cur v1alpha1.AccessRequest
+			if getErr := c.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: ar.Name}, &cur); getErr == nil {
+				if cur.Status.Phase != v1alpha1.PhaseGranted {
+					return err
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func writeCredentialFile(dir, name string, payload []byte) (*os.File, error) {

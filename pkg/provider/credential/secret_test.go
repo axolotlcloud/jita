@@ -116,7 +116,7 @@ func TestSecretStoreEnvtest(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	for _, ns := range []string{"agents", "forbidden-ns", "jita-system"} {
+	for _, ns := range []string{"agents", "other-allowed-ns", "forbidden-ns", "jita-system"} {
 		if err := adminClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
 			t.Fatalf("create namespace %s: %v", ns, err)
 		}
@@ -129,26 +129,28 @@ func TestSecretStoreEnvtest(t *testing.T) {
 	if err := adminClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "cred-provider", Namespace: "jita-system"}}); err != nil {
 		t.Fatalf("create provider sa: %v", err)
 	}
-	// Grant the provider ServiceAccount ONLY minimal namespaced RBAC in "agents"
-	// (no cluster-admin, no permissions in "forbidden-ns") so tests exercise real
-	// RBAC privilege-escalation checks when creating Roles/RoleBindings.
-	providerRole := &rbacv1.Role{
-		ObjectMeta: metav1.ObjectMeta{Name: "jita-cred-provider", Namespace: "agents"},
-		Rules: []rbacv1.PolicyRule{
-			{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch", "create", "delete"}},
-			{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"roles", "rolebindings"}, Verbs: []string{"get", "list", "watch", "create", "delete"}},
-		},
-	}
-	if err := adminClient.Create(ctx, providerRole); err != nil {
-		t.Fatalf("create provider role: %v", err)
-	}
-	providerRB := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "jita-cred-provider", Namespace: "agents"},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: providerRole.Name},
-		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "cred-provider", Namespace: "jita-system"}},
-	}
-	if err := adminClient.Create(ctx, providerRB); err != nil {
-		t.Fatalf("create provider rolebinding: %v", err)
+	// Grant the provider ServiceAccount ONLY minimal namespaced RBAC in allowed
+	// namespaces (no cluster-admin, no permissions in "forbidden-ns") so tests
+	// exercise real RBAC privilege-escalation checks when creating Roles/RoleBindings.
+	for _, ns := range []string{"agents", "other-allowed-ns"} {
+		providerRole := &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Name: "jita-cred-provider", Namespace: ns},
+			Rules: []rbacv1.PolicyRule{
+				{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch", "create", "delete"}},
+				{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"roles", "rolebindings"}, Verbs: []string{"get", "list", "watch", "create", "delete"}},
+			},
+		}
+		if err := adminClient.Create(ctx, providerRole); err != nil {
+			t.Fatalf("create provider role in %s: %v", ns, err)
+		}
+		providerRB := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "jita-cred-provider", Namespace: ns},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: providerRole.Name},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "cred-provider", Namespace: "jita-system"}},
+		}
+		if err := adminClient.Create(ctx, providerRB); err != nil {
+			t.Fatalf("create provider rolebinding in %s: %v", ns, err)
+		}
 	}
 
 	providerCfg := rest.CopyConfig(cfg)
@@ -438,6 +440,64 @@ func TestSecretStoreEnvtest(t *testing.T) {
 	// Clean up remaining RBAC objects with real client.
 	if err := store.Delete(ctx, req); err != nil {
 		t.Fatalf("cleanup after rbac-fail test: %v", err)
+	}
+
+	// Large integer precision in grantFingerprint: distinct 64-bit integers that
+	// collapse under float64 must NOT share a fingerprint or reuse a Secret.
+	intCtxA := cfgCtx
+	intCtxA.Grant.Config = &apiextensionsv1.JSON{Raw: []byte(`{"accountId":9007199254740992}`)}
+	intCtxB := cfgCtx
+	intCtxB.Grant.Config = &apiextensionsv1.JSON{Raw: []byte(`{"accountId":9007199254740993}`)}
+	if grantFingerprint(intCtxA) == grantFingerprint(intCtxB) {
+		t.Fatal("expected distinct grantFingerprint for 9007199254740992 vs 9007199254740993")
+	}
+	if err := store.Stage(ctx, intCtxA, map[string][]byte{"talosconfig": []byte("acct-a")}); err != nil {
+		t.Fatalf("Stage intCtxA failed: %v", err)
+	}
+	if err := store.Stage(ctx, intCtxB, map[string][]byte{"talosconfig": []byte("acct-b")}); !errors.Is(err, provider.ErrPermanent) {
+		t.Fatalf("Stage intCtxB reusing intCtxA Secret = %v, want ErrPermanent", err)
+	}
+	if err := adminClient.Get(ctx, key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected stale intCtxA Secret deleted on precision mismatch, got %v", err)
+	}
+
+	// CleanupNamespaces retains watches/orphan sweep across restart even after
+	// the AccessRequest is gone while forbidding new deliveries.
+	if err := store.Ensure(ctx, cfgCtx, map[string][]byte{"talosconfig": []byte("orphan-after-restart")}); err != nil {
+		t.Fatalf("Ensure before restart failed: %v", err)
+	}
+	drainingStore := &SecretStore{
+		ProviderName:      "talos",
+		Client:            providerClient,
+		APIReader:         providerClient,
+		Namespaces:        []string{"other-allowed-ns"},
+		CleanupNamespaces: []string{"agents"},
+	}
+	if err := drainingStore.ValidateNamespace("agents"); err == nil {
+		t.Fatal("expected retired namespace in CleanupNamespaces to reject new deliveries")
+	}
+	if err := drainingStore.VerifyDrained(ctx, "agents"); err == nil {
+		t.Fatal("expected VerifyDrained to report remaining objects before orphan cleanup")
+	}
+	cacheOpts := cache.Options{}
+	drainingStore.ConfigureCache(&cacheOpts)
+	for _, obj := range []client.Object{&corev1.Secret{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		var found cache.ByObject
+		for k, v := range cacheOpts.ByObject {
+			if reflect.TypeOf(k) == reflect.TypeOf(obj) {
+				found = v
+			}
+		}
+		if _, ok := found.Namespaces["agents"]; !ok {
+			t.Fatalf("expected CleanupNamespaces entry 'agents' in cache config for %T", obj)
+		}
+	}
+	// Request is already deleted (keep == ""): CleanupOrphans sweeps the retired namespace.
+	if err := drainingStore.CleanupOrphans(ctx, types.NamespacedName{Namespace: "jita", Name: req.Name}, ""); err != nil {
+		t.Fatalf("CleanupOrphans on CleanupNamespaces failed: %v", err)
+	}
+	if err := drainingStore.VerifyDrained(ctx, "agents"); err != nil {
+		t.Fatalf("VerifyDrained after CleanupOrphans failed: %v", err)
 	}
 }
 
