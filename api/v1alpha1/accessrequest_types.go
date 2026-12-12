@@ -272,6 +272,16 @@ type Approval struct {
 	// +kubebuilder:validation:MaxProperties=8
 	// +kubebuilder:validation:XValidation:rule="self.all(k, size(k) >= 1 && size(k) <= 128 && k.matches('^[A-Za-z0-9_./:-]+$'))",message="claim names must be 1-128 characters matching ^[A-Za-z0-9_./:-]+$"
 	Claims map[string]ClaimRecord `json:"claims"`
+
+	// PlanDigest is an optional SHA-256 digest of the resolved execution plan
+	// (such as a TalosUpgrade's resolved node endpoints, etcd endpoints, and
+	// operation parameters) shown to the approver at confirmation time. When
+	// set, providers and controllers reject execution if the resolved plan
+	// drifts from what was approved.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	PlanDigest string `json:"planDigest,omitempty"`
 }
 
 // Decision records an approver's Deny or Revoke decision.

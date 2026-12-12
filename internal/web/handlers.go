@@ -315,6 +315,15 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderConfirm(w, r, v, http.StatusUnprocessableEntity, confirm)
 		return
 	}
+	if action == "approve" && rv.PlanDigest != "" {
+		submitted := strings.TrimSpace(r.PostFormValue("planDigest"))
+		if submitted == "" || submitted != rv.PlanDigest {
+			s.metrics.decisions.WithLabelValues(action, "plan_changed").Inc()
+			confirm.Error = "The resolved target plan changed since this confirmation form was rendered. Review the updated details and approve again."
+			s.renderConfirm(w, r, v, http.StatusConflict, confirm)
+			return
+		}
+	}
 
 	note := strings.TrimSpace(notify.Clean(r.PostFormValue("note"), maxDecisionReasonRunes))
 	now := metav1.NewTime(nowTime)
@@ -327,6 +336,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 			Entry:       match.Approver.Name,
 			DisplayName: v.sess.approverDisplayName(),
 			Claims:      match.Claims,
+			PlanDigest:  rv.PlanDigest,
 		})
 	case "deny", "revoke":
 		ar.Status.Phase = v1alpha1.PhaseDenied

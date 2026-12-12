@@ -4,6 +4,8 @@ package talos
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -402,6 +404,141 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 		return fmt.Errorf("unsupported TalosUpgrade operation %q", tu.Spec.Operation)
 	}
 	return nil
+}
+
+// UpgradePlan captures the exact resolved Talos API endpoints, etcd health
+// endpoints, and canonical SHA-256 plan digest for a TalosUpgrade evaluated
+// against a GrantConfig.
+type UpgradePlan struct {
+	Digest        string
+	Endpoints     map[string]string
+	EtcdEndpoints []string
+}
+
+type canonicalPlanNode struct {
+	Name     string `json:"name"`
+	Endpoint string `json:"endpoint"`
+}
+
+type canonicalUpgradePlan struct {
+	Namespace         string              `json:"namespace"`
+	Name              string              `json:"name"`
+	UID               string              `json:"uid"`
+	Operation         string              `json:"operation"`
+	Nodes             []canonicalPlanNode `json:"nodes"`
+	ControlPlaneNode  string              `json:"controlPlaneNode,omitempty"`
+	EtcdEndpoints     []string            `json:"etcdEndpoints"`
+	Image             string              `json:"image,omitempty"`
+	KubernetesVersion string              `json:"kubernetesVersion,omitempty"`
+	RebootMode        string              `json:"rebootMode,omitempty"`
+	DryRun            bool                `json:"dryRun,omitempty"`
+	RequireFullQuorum bool                `json:"requireFullQuorum"`
+	AllowPowercycle   bool                `json:"allowPowercycle"`
+}
+
+// ComputeUpgradePlan resolves the exact target and etcd endpoints for tu under
+// cfg and computes a deterministic SHA-256 digest ("sha256:<hex>") used to
+// bind approver confirmation to the exact executed endpoints and parameters.
+func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePlan, error) {
+	if tu == nil {
+		return nil, errors.New("TalosUpgrade is nil")
+	}
+	if tu.UID == "" {
+		return nil, errors.New("TalosUpgrade has empty UID")
+	}
+
+	resolved := make(map[string]string)
+	var nodes []canonicalPlanNode
+	var cpNode string
+
+	if tu.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s {
+		allNames := SortedEndpointNames(cfg.Endpoints)
+		if len(allNames) == 0 {
+			return nil, errors.New("UpgradeK8s requires at least one configured endpoint")
+		}
+		nodes = make([]canonicalPlanNode, 0, len(allNames))
+		for _, n := range allNames {
+			ep := cfg.Endpoints[n]
+			resolved[n] = ep
+			nodes = append(nodes, canonicalPlanNode{Name: n, Endpoint: ep})
+		}
+		if len(tu.Spec.Nodes) > 0 {
+			cpNode = tu.Spec.Nodes[0]
+			if _, ok := cfg.Endpoints[cpNode]; !ok {
+				return nil, fmt.Errorf("node %q is not in grant config.endpoints", cpNode)
+			}
+		} else {
+			cpNode = allNames[0]
+		}
+	} else {
+		nodes = make([]canonicalPlanNode, 0, len(tu.Spec.Nodes))
+		for _, n := range tu.Spec.Nodes {
+			ep, ok := cfg.Endpoints[n]
+			if !ok {
+				return nil, fmt.Errorf("node %q is not in grant config.endpoints", n)
+			}
+			resolved[n] = ep
+			nodes = append(nodes, canonicalPlanNode{Name: n, Endpoint: ep})
+		}
+	}
+
+	etcdMap := cfg.EffectiveEtcdEndpoints()
+	etcdEps := make([]string, 0, len(etcdMap))
+	for _, n := range SortedEndpointNames(etcdMap) {
+		etcdEps = append(etcdEps, etcdMap[n])
+	}
+	slices.Sort(etcdEps)
+
+	canon := canonicalUpgradePlan{
+		Namespace:         tu.Namespace,
+		Name:              tu.Name,
+		UID:               string(tu.UID),
+		Operation:         string(tu.Spec.Operation),
+		Nodes:             nodes,
+		ControlPlaneNode:  cpNode,
+		EtcdEndpoints:     etcdEps,
+		RequireFullQuorum: cfg.EffectiveRequireFullQuorum(),
+		AllowPowercycle:   cfg.AllowPowercycle,
+	}
+	switch tu.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS:
+		if tu.Spec.UpgradeOS != nil {
+			canon.Image = tu.Spec.UpgradeOS.Image
+			mode := tu.Spec.UpgradeOS.RebootMode
+			if mode == "" {
+				mode = v1alpha1.TalosRebootModeDefault
+			}
+			canon.RebootMode = string(mode)
+		}
+	case v1alpha1.TalosOperationUpgradeK8s:
+		if tu.Spec.UpgradeK8s != nil {
+			if ver, err := ParseSemver(tu.Spec.UpgradeK8s.ToVersion); err == nil {
+				canon.KubernetesVersion = ver.String()
+			} else {
+				canon.KubernetesVersion = tu.Spec.UpgradeK8s.ToVersion
+			}
+			canon.DryRun = tu.Spec.UpgradeK8s.DryRun
+		}
+	case v1alpha1.TalosOperationReboot:
+		if tu.Spec.Reboot != nil {
+			mode := tu.Spec.Reboot.Mode
+			if mode == "" {
+				mode = v1alpha1.TalosRebootModeDefault
+			}
+			canon.RebootMode = string(mode)
+		}
+	}
+
+	raw, err := json.Marshal(canon)
+	if err != nil {
+		return nil, fmt.Errorf("marshal canonical TalosUpgrade plan: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return &UpgradePlan{
+		Digest:        "sha256:" + hex.EncodeToString(sum[:]),
+		Endpoints:     resolved,
+		EtcdEndpoints: etcdEps,
+	}, nil
 }
 
 // FormatControllerTarget formats the immutable "<name>@<uid>" target string

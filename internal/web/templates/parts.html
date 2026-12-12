@@ -52,7 +52,7 @@
 {{/* The confirmation form body, used in dialogs and on the no-script confirm page. */}}
 {{define "confirmform"}}{{$r := .R}}
 <form method="post" action="/requests/{{$r.Name}}/{{.Action}}" class="confirm-form">
-  {{template "formfields" .}}<input type="hidden" name="confirm" value="1">
+  {{template "formfields" .}}<input type="hidden" name="confirm" value="1">{{if and (eq .Action "approve") $r.PlanDigest}}<input type="hidden" name="planDigest" value="{{$r.PlanDigest}}">{{end}}
   {{if eq .Action "approve"}}
     <h2 class="confirm-title" id="{{.Action}}-{{$r.Name}}-title">Approve {{$r.Grant}}?</h2>
     <p class="confirm-text"><span class="mono">{{$r.Requester}}</span> gets <strong>{{$r.Grant}}</strong> {{template "scope" $r}} for <strong>{{$r.Duration}}</strong>.</p>

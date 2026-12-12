@@ -6,17 +6,22 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/cosi-project/runtime/pkg/safe"
+	cosistate "github.com/cosi-project/runtime/pkg/state"
+	gok8s "github.com/siderolabs/go-kubernetes/kubernetes"
+	"github.com/siderolabs/go-kubernetes/kubernetes/manifests"
 	k8supgrade "github.com/siderolabs/go-kubernetes/kubernetes/upgrade"
 	talosk8s "github.com/siderolabs/talos/pkg/cluster/kubernetes"
 	talosk8sclient "github.com/siderolabs/talos/pkg/kubernetes"
@@ -25,9 +30,14 @@ import (
 	"github.com/siderolabs/talos/pkg/machinery/constants"
 	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+	authzv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -66,6 +76,17 @@ type UpgradeK8sRequest struct {
 	AuthorizeMutation func(ctx context.Context) error
 }
 
+// NodeBootProof proves both node identity and boot epoch so post-operation
+// verification cannot be fooled by either an un-rebooted node or an endpoint
+// remapped to a different machine's boot ID.
+type NodeBootProof struct {
+	// BootID is "boot-id:<uuid>" on Talos >= 1.14 (COSI runtime.BootID) or
+	// "boot-time:<unix-sec>" on Talos < 1.14 (MachineService.SystemStat).
+	BootID string
+	// Identity is the node's reported hostname from Talos os:reader RPCs.
+	Identity string
+}
+
 // Client is the strictly bounded Talos API surface available to the Tier 2
 // upgrade controller. Destructive and exfiltration RPCs (Reset,
 // BlockDeviceWipe, Kubeconfig, Read, Copy, GenerateClientConfiguration,
@@ -74,7 +95,7 @@ type UpgradeK8sRequest struct {
 // interceptor.
 type Client interface {
 	NodeVersion(ctx context.Context, endpoint string) (string, error)
-	NodeBootID(ctx context.Context, endpoint string) (string, error)
+	NodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error)
 	EtcdHealth(ctx context.Context, endpoints []string) (EtcdHealth, error)
 	ServicesHealthy(ctx context.Context, endpoint string) error
 	UpgradeOS(ctx context.Context, endpoint, image string, rebootMode v1alpha1.TalosRebootMode) error
@@ -432,20 +453,90 @@ func (c *liveClient) NodeVersion(ctx context.Context, endpoint string) (string, 
 	return "", fmt.Errorf("no Talos version reported by %s", endpoint)
 }
 
-// NodeBootID reads the target node's kernel boot ID via COSI runtime.BootID
-// (readable with os:reader) so the controller can prove a reboot actually
-// happened before advancing to the next node.
-func (c *liveClient) NodeBootID(ctx context.Context, endpoint string) (string, error) {
+// NodeBootProof reads both stable node identity (hostname) and a boot-epoch
+// token using only os:reader RPCs. On Talos >= 1.14 it prefers COSI
+// runtime.BootID ("boot-id:<uuid>"); when that resource is absent or
+// unimplemented on Talos < 1.14 (for example 1.10.9–1.13.x), it falls back to
+// MachineService.SystemStat BootTime ("boot-time:<unix-sec>").
+func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error) {
 	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
+
+	var identity string
+	if hostResp, err := c.raw.MachineClient.Hostname(nodeCtx, &emptypb.Empty{}); err == nil {
+		for _, msg := range hostResp.GetMessages() {
+			if h := strings.TrimSpace(msg.GetHostname()); h != "" {
+				identity = h
+				break
+			}
+		}
+	} else {
+		code := status.Code(err)
+		if code != codes.Unimplemented && code != codes.NotFound {
+			return NodeBootProof{}, fmt.Errorf("query hostname on %s: %w", endpoint, err)
+		}
+	}
+
 	res, err := safe.StateGet[*talosruntime.BootID](nodeCtx, c.raw.COSI, talosruntime.NewBootID().Metadata())
-	if err != nil {
-		return "", fmt.Errorf("query boot ID on %s: %w", endpoint, err)
+	if err == nil {
+		bootID := strings.TrimSpace(res.TypedSpec().BootID)
+		if bootID == "" {
+			return NodeBootProof{}, fmt.Errorf("empty boot ID reported by %s", endpoint)
+		}
+		if identity == "" {
+			// Fall back to SystemStat metadata hostname if Hostname RPC was unavailable.
+			if statResp, sErr := c.raw.MachineClient.SystemStat(nodeCtx, &emptypb.Empty{}); sErr == nil {
+				for _, msg := range statResp.GetMessages() {
+					//nolint:staticcheck // Metadata.Hostname is used only as a fallback when Hostname RPC is unavailable on legacy Talos.
+					if h := strings.TrimSpace(msg.GetMetadata().GetHostname()); h != "" {
+						identity = h
+						break
+					}
+				}
+			}
+		}
+		if identity == "" {
+			return NodeBootProof{}, fmt.Errorf("empty node identity reported by %s", endpoint)
+		}
+		return NodeBootProof{
+			BootID:   "boot-id:" + bootID,
+			Identity: identity,
+		}, nil
 	}
-	bootID := strings.TrimSpace(res.TypedSpec().BootID)
-	if bootID == "" {
-		return "", fmt.Errorf("empty boot ID reported by %s", endpoint)
+
+	code := status.Code(err)
+	if !cosistate.IsNotFoundError(err) && code != codes.NotFound && code != codes.Unimplemented {
+		return NodeBootProof{}, fmt.Errorf("query boot ID on %s: %w", endpoint, err)
 	}
-	return bootID, nil
+
+	// Legacy Talos (< 1.14) fallback: MachineService.SystemStat is readable
+	// with os:reader and reports kernel boot timestamp in seconds since epoch.
+	statResp, sErr := c.raw.MachineClient.SystemStat(nodeCtx, &emptypb.Empty{})
+	if sErr != nil {
+		return NodeBootProof{}, fmt.Errorf("query legacy boot time via SystemStat on %s (COSI runtime.BootID %v): %w", endpoint, code, sErr)
+	}
+	var bootTime uint64
+	for _, msg := range statResp.GetMessages() {
+		if identity == "" {
+			//nolint:staticcheck // Metadata.Hostname is used only as a fallback when Hostname RPC is unavailable on legacy Talos.
+			if h := strings.TrimSpace(msg.GetMetadata().GetHostname()); h != "" {
+				identity = h
+			}
+		}
+		if msg.GetBootTime() > 0 {
+			bootTime = msg.GetBootTime()
+			break
+		}
+	}
+	if bootTime == 0 {
+		return NodeBootProof{}, fmt.Errorf("empty boot time reported by SystemStat on %s", endpoint)
+	}
+	if identity == "" {
+		return NodeBootProof{}, fmt.Errorf("empty node identity reported by %s", endpoint)
+	}
+	return NodeBootProof{
+		BootID:   fmt.Sprintf("boot-time:%d", bootTime),
+		Identity: identity,
+	}, nil
 }
 
 // EtcdHealth queries etcd membership across all configured etcd endpoints,
@@ -593,13 +684,213 @@ func (c *liveClient) UpgradeOS(ctx context.Context, endpoint, image string, rebo
 	return nil
 }
 
+// k8sMutationTarget identifies a specific Kubernetes API object (or collection
+// when Name is empty) allowed during live UpgradeK8s manifest sync.
+type k8sMutationTarget struct {
+	Group     string
+	Resource  string
+	Namespace string
+	Name      string
+}
+
+// k8sMutationGuard wraps the controller's Kubernetes HTTP transport for
+// UpgradeK8s so:
+//   - dry-run/read-only runs reject every non-GET/HEAD/OPTIONS request,
+//   - live runs reject forbidden resources (jita CRDs, Secrets, admission
+//     policies, token requests) and any write outside the preflight-verified
+//     Talos bootstrap manifest allowlist,
+//   - every live Kubernetes mutation invokes onMutate (re-verifying live
+//     AccessRequest authorization, approved plan digest, grant expiry, and
+//     cluster health), and
+//   - GET /api/v1/nodes verifies every returned node's SDK IP is in
+//     verifiedNodeIPs and Ready so independent SDK rediscovery cannot target an
+//     unapproved node added after preflight.
+type k8sMutationGuard struct {
+	base            http.RoundTripper
+	readOnly        bool
+	onMutate        func(context.Context) error
+	allowedTargets  map[k8sMutationTarget]struct{}
+	verifiedNodeIPs map[string]struct{}
+}
+
+func (g *k8sMutationGuard) RoundTrip(req *http.Request) (*http.Response, error) {
+	method := strings.ToUpper(req.Method)
+	isRead := method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+
+	if !isRead {
+		if g.readOnly {
+			return nil, fmt.Errorf("kubernetes %s %s is forbidden in read-only / dry-run mode", method, req.URL.Path)
+		}
+
+		group, resource, ns, name, subresource, ok := parseK8sRequestPath(req.URL.Path)
+		if !ok {
+			return nil, fmt.Errorf("kubernetes %s %s is outside the allowed UpgradeK8s API surface", method, req.URL.Path)
+		}
+		if isForbiddenK8sMutation(group, resource, subresource) {
+			return nil, fmt.Errorf("kubernetes %s %s is forbidden by controller guardrails", method, req.URL.Path)
+		}
+
+		// For collection POST (Create), inspect metadata.name/namespace from
+		// the request body without consuming it so the allowlist still binds to
+		// exact manifest object identities.
+		checkNS, checkName := ns, name
+		if method == http.MethodPost && checkName == "" && req.Body != nil {
+			bodyBytes, err := io.ReadAll(req.Body)
+			_ = req.Body.Close()
+			if err != nil {
+				return nil, fmt.Errorf("read Kubernetes %s %s request body for guardrail check: %w", method, req.URL.Path, err)
+			}
+			req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			req.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+			}
+			var metaObj struct {
+				Metadata struct {
+					Name      string `json:"name"`
+					Namespace string `json:"namespace"`
+				} `json:"metadata"`
+			}
+			if err := json.Unmarshal(bodyBytes, &metaObj); err == nil {
+				checkName = metaObj.Metadata.Name
+				if checkNS == "" {
+					checkNS = metaObj.Metadata.Namespace
+				}
+			}
+		}
+
+		if g.allowedTargets != nil {
+			target := k8sMutationTarget{
+				Group:     group,
+				Resource:  resource,
+				Namespace: checkNS,
+				Name:      checkName,
+			}
+			if _, allowed := g.allowedTargets[target]; !allowed {
+				return nil, fmt.Errorf("kubernetes %s %s (%s/%s %s/%s) is outside preflight-verified Talos bootstrap manifests",
+					method, req.URL.Path, group, resource, checkNS, checkName)
+			}
+		}
+
+		if g.onMutate != nil {
+			if err := g.onMutate(req.Context()); err != nil {
+				return nil, fmt.Errorf("kubernetes mutation-boundary check failed before %s %s: %w", method, req.URL.Path, err)
+			}
+		}
+	}
+
+	resp, err := g.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+
+	// Guard against TOCTOU cluster-node drift between preflight and the Talos
+	// SDK's own NodeIPs(ctx, ...) calls.
+	if method == http.MethodGet &&
+		req.URL.Path == "/api/v1/nodes" &&
+		req.URL.Query().Get("watch") == "" &&
+		g.verifiedNodeIPs != nil &&
+		resp.StatusCode == http.StatusOK &&
+		resp.Body != nil {
+		bodyBytes, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read Kubernetes node list for scope verification: %w", readErr)
+		}
+		var list corev1.NodeList
+		if uErr := json.Unmarshal(bodyBytes, &list); uErr != nil {
+			return nil, fmt.Errorf("decode Kubernetes node list for scope verification: %w", uErr)
+		}
+		for i := range list.Items {
+			n := &list.Items[i]
+			ip := nodeSDKAddress(n)
+			if ip == "" {
+				return nil, fmt.Errorf("SDK discovered cluster node %q with no usable IP address", n.Name)
+			}
+			if _, ok := g.verifiedNodeIPs[ip]; !ok {
+				return nil, fmt.Errorf("SDK discovered unapproved cluster node %q (ip=%s) outside verified UpgradeK8s node set", n.Name, ip)
+			}
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	}
+
+	return resp, nil
+}
+
+func parseK8sRequestPath(urlPath string) (group, resource, namespace, name, subresource string, ok bool) {
+	trimmed := strings.Trim(urlPath, "/")
+	parts := strings.Split(trimmed, "/")
+	var restParts []string
+	switch {
+	case len(parts) >= 3 && parts[0] == "api" && parts[1] == "v1":
+		group = ""
+		restParts = parts[2:]
+	case len(parts) >= 4 && parts[0] == "apis":
+		group = parts[1]
+		restParts = parts[3:]
+	default:
+		return "", "", "", "", "", false
+	}
+
+	if len(restParts) == 0 {
+		return "", "", "", "", "", false
+	}
+	if restParts[0] == "namespaces" {
+		if len(restParts) < 3 {
+			resource = "namespaces"
+			if len(restParts) >= 2 {
+				name = restParts[1]
+			}
+			return group, resource, "", name, "", true
+		}
+		namespace = restParts[1]
+		resource = restParts[2]
+		if len(restParts) >= 4 {
+			name = restParts[3]
+		}
+		if len(restParts) >= 5 {
+			subresource = restParts[4]
+		}
+		return group, resource, namespace, name, subresource, true
+	}
+
+	resource = restParts[0]
+	if len(restParts) >= 2 {
+		name = restParts[1]
+	}
+	if len(restParts) >= 3 {
+		subresource = restParts[2]
+	}
+	return group, resource, "", name, subresource, true
+}
+
+func isForbiddenK8sMutation(group, resource, subresource string) bool {
+	switch group {
+	case v1alpha1.GroupVersion.Group,
+		"admissionregistration.k8s.io",
+		"authentication.k8s.io":
+		return true
+	}
+	if group == "" && resource == "secrets" {
+		return true
+	}
+	if subresource == "token" {
+		return true
+	}
+	return false
+}
+
 // scopedK8sProvider implements talosk8s.UpgradeProvider using the controller's
-// own bound ServiceAccount *rest.Config instead of Talos's Kubeconfig RPC
-// (which would otherwise mint a 1-year system:masters credential).
+// own bound ServiceAccount *rest.Config wrapped in k8sMutationGuard instead of
+// Talos's Kubeconfig RPC (which would otherwise mint a 1-year system:masters
+// credential).
 type scopedK8sProvider struct {
-	raw          *talosclient.Client
-	allowedHosts map[string]struct{}
-	kubeConfig   *rest.Config
+	raw             *talosclient.Client
+	allowedHosts    map[string]struct{}
+	kubeConfig      *rest.Config
+	readOnly        bool
+	onMutate        func(context.Context) error
+	allowedTargets  map[k8sMutationTarget]struct{}
+	verifiedNodeIPs map[string]struct{}
 
 	mu     sync.Mutex
 	helper *talosk8sclient.Client
@@ -625,7 +916,17 @@ func (p *scopedK8sProvider) K8sRestConfig(context.Context) (*rest.Config, error)
 	if p.kubeConfig == nil {
 		return nil, errors.New("controller Kubernetes rest.Config is not configured")
 	}
-	return rest.CopyConfig(p.kubeConfig), nil
+	cfg := rest.CopyConfig(p.kubeConfig)
+	cfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return &k8sMutationGuard{
+			base:            rt,
+			readOnly:        p.readOnly,
+			onMutate:        p.onMutate,
+			allowedTargets:  p.allowedTargets,
+			verifiedNodeIPs: p.verifiedNodeIPs,
+		}
+	})
+	return cfg, nil
 }
 
 func (p *scopedK8sProvider) K8sClient(ctx context.Context) (*kubernetes.Clientset, error) {
@@ -646,10 +947,16 @@ func (p *scopedK8sProvider) K8sHelper(ctx context.Context) (*talosk8sclient.Clie
 	if err != nil {
 		return nil, err
 	}
-	h, err := talosk8sclient.NewForConfig(cfg)
+	// Use go-kubernetes/kubernetes.NewForConfig directly instead of
+	// talos/pkg/kubernetes.NewForConfig because the latter requires client TLS
+	// certs (CertData/KeyData) and rejects in-cluster projected ServiceAccount
+	// bearer tokens, while gok8s.NewForConfig uses rest.HTTPClientFor and
+	// preserves our k8sMutationGuard transport wrapper.
+	inner, err := gok8s.NewForConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
+	h := &talosk8sclient.Client{Client: inner}
 	p.helper = h
 	return h, nil
 }
@@ -665,11 +972,13 @@ func (p *scopedK8sProvider) K8sClose() error {
 	return nil
 }
 
-// UpgradeK8s validates the entire cluster's discovered Kubernetes nodes and
-// every control-plane component + kubelet version against the approved grant
-// scope and version bounds before executing either a strictly read-only dry
-// run (no ImagePull, no ApplyConfiguration) or a live Talos-managed cluster
-// Kubernetes rollout guarded at every mutating RPC boundary.
+// UpgradeK8s validates the entire cluster's discovered Kubernetes nodes (by
+// exact IP, matching taloskubernetes.Client.NodeIPs), per-node control-plane
+// pod readiness and running container images, kubelet versions, and required
+// Kubernetes RBAC via SelfSubjectAccessReview before executing either a
+// strictly read-only dry run or a live Talos-managed Kubernetes rollout guarded
+// at every Talos AND Kubernetes mutation boundary, followed by strict
+// post-rollout convergence verification.
 func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (string, string, error) {
 	targetVer, err := talos.ParseSemver(req.ToVersion)
 	if err != nil {
@@ -682,29 +991,29 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 		return "", "", errors.New("UpgradeK8s requires controller Kubernetes rest.Config (scoped ServiceAccount identity)")
 	}
 
-	provider := &scopedK8sProvider{
-		raw:          c.raw,
-		allowedHosts: c.allowedHosts,
-		kubeConfig:   c.kubeConfig,
-	}
-	defer func() { _ = provider.K8sClose() }()
-
-	k8sCS, err := provider.K8sClient(ctx)
+	// Unwrapped client used strictly for read-only inspection and
+	// SelfSubjectAccessReview preflight checks.
+	inspectCS, err := kubernetes.NewForConfig(rest.CopyConfig(c.kubeConfig))
 	if err != nil {
-		return "", "", fmt.Errorf("create scoped Kubernetes client: %w", err)
+		return "", "", fmt.Errorf("create scoped Kubernetes inspection client: %w", err)
 	}
 
-	// 1. Verify cluster-wide node scope and Ready state against approved grant
-	// endpoints so Talos's cluster-wide rollout can never touch an unapproved node.
-	cpNodeIPs, workerNodeIPs, kubeletVersions, err := inspectClusterNodesForUpgradeK8s(ctx, k8sCS, req.AllowedEndpoints)
+	// 1. Verify cluster-wide node scope (strict IP match mirroring Talos SDK
+	// NodeIPs, never name-only) and Ready state against approved endpoints.
+	cpNodeNames, cpNodeIPs, workerNodeIPs, verifiedNodeIPs, kubeletVersions, err := inspectClusterNodesForUpgradeK8s(ctx, inspectCS, req.AllowedEndpoints)
 	if err != nil {
 		return "", "", err
 	}
+	cpHost := endpointHost(req.ControlPlaneEndpoint)
+	if !slices.Contains(cpNodeIPs, cpHost) {
+		return "", "", fmt.Errorf("selected control-plane endpoint %q is not among Ready control-plane Kubernetes nodes %v", req.ControlPlaneEndpoint, cpNodeIPs)
+	}
 
-	// 2. Inspect ALL control-plane component pods in kube-system plus ALL node
-	// kubelets and validate EVERY affected version against no-downgrade,
-	// maxMinorStep, and maxVersion.
-	componentVersions, err := inspectControlPlaneVersions(ctx, k8sCS)
+	// 2. Inspect EVERY control-plane node's required Running+Ready pods
+	// (kube-apiserver, kube-controller-manager, kube-scheduler, plus kube-proxy
+	// if present) and ALL node kubelets, validating every version against
+	// no-downgrade, maxMinorStep, and maxVersion.
+	componentVersions, err := inspectControlPlaneVersions(ctx, inspectCS, cpNodeNames)
 	if err != nil {
 		return "", "", err
 	}
@@ -737,12 +1046,19 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	var logBuf bytes.Buffer
 	logWriter := &boundedBuffer{buf: &logBuf, limit: maxStatusSummaryBytes * 4}
 
-	// 3. Dry-run is strictly read-only: NEVER calls ImagePull or
-	// ApplyConfiguration; runs version/scope validation plus upstream
-	// compatibility checks with os:reader and the controller's scoped K8s token.
+	// 3. Dry-run is strictly read-only on BOTH Talos and Kubernetes transports.
 	if req.DryRun {
 		c.guard.setReadOnly(true)
 		defer c.guard.setReadOnly(c.role == talos.RoleReader)
+
+		provider := &scopedK8sProvider{
+			raw:             c.raw,
+			allowedHosts:    c.allowedHosts,
+			kubeConfig:      c.kubeConfig,
+			readOnly:        true,
+			verifiedNodeIPs: verifiedNodeIPs,
+		}
+		defer func() { _ = provider.K8sClose() }()
 
 		restCfg, err := provider.K8sRestConfig(ctx)
 		if err != nil {
@@ -761,15 +1077,33 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 			minVer, targetVer, len(cpNodeIPs), len(workerNodeIPs)), nil
 	}
 
-	// 4. Live rollout: arm ApplyConfiguration and mutation-boundary callback on
-	// the gRPC interceptor so every mutating RPC re-verifies live authorization,
-	// grant expiry, and approved node targets.
+	// 4. Preflight Kubernetes RBAC and bootstrap manifest scope BEFORE the
+	// first Talos mutation so missing watch or manifest-sync permissions fail
+	// cleanly instead of leaving a half-upgraded cluster.
+	allowedTargets, err := preflightUpgradeK8sRBAC(ctx, inspectCS, c.raw.COSI, cpHost)
+	if err != nil {
+		return minVer.String(), "", fmt.Errorf("UpgradeK8s RBAC preflight failed before any mutation: %w", err)
+	}
+
+	// 5. Live rollout: arm ApplyConfiguration and mutation-boundary callbacks
+	// on BOTH the Talos gRPC interceptor and the Kubernetes HTTP transport.
+	provider := &scopedK8sProvider{
+		raw:             c.raw,
+		allowedHosts:    c.allowedHosts,
+		kubeConfig:      c.kubeConfig,
+		readOnly:        false,
+		onMutate:        req.AuthorizeMutation,
+		allowedTargets:  allowedTargets,
+		verifiedNodeIPs: verifiedNodeIPs,
+	}
+	defer func() { _ = provider.K8sClose() }()
+
 	c.guard.setUpgradeK8sMutation(true, req.AuthorizeMutation)
 	defer c.guard.setUpgradeK8sMutation(false, nil)
 
 	opts := talosk8s.UpgradeOptions{
 		DryRun:                 false,
-		ControlPlaneEndpoint:   endpointHost(req.ControlPlaneEndpoint),
+		ControlPlaneEndpoint:   cpHost,
 		LogOutput:              logWriter,
 		PrePullImages:          true,
 		UpgradeKubelet:         true,
@@ -784,69 +1118,236 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	if err := talosk8s.Upgrade(ctx, provider, opts); err != nil {
 		return minVer.String(), "", fmt.Errorf("upgrade Kubernetes %s -> %s: %w", minVer, targetVer, err)
 	}
+
+	// 6. Post-rollout convergence verification: require every node Ready,
+	// every kubelet at targetVer, and every control-plane component pod on
+	// every control-plane node Running+Ready at targetVer.
+	if err := verifyK8sConverged(ctx, inspectCS, req.AllowedEndpoints, targetVer); err != nil {
+		return minVer.String(), "", fmt.Errorf("post-rollout Kubernetes convergence check failed: %w", err)
+	}
+
 	return minVer.String(), fmt.Sprintf("upgraded cluster-wide Kubernetes %s -> %s (%d control-plane, %d worker nodes)",
 		minVer, targetVer, len(cpNodeIPs), len(workerNodeIPs)), nil
+}
+
+func preflightUpgradeK8sRBAC(
+	ctx context.Context,
+	cs kubernetes.Interface,
+	cosiState cosistate.State,
+	controlPlaneIP string,
+) (map[k8sMutationTarget]struct{}, error) {
+	// Verify Pod watch/list/get in kube-system (required by Talos SDK static
+	// pod rollout watcher) and Node list/get before any mutation.
+	baseChecks := []authzv1.ResourceAttributes{
+		{Group: "", Resource: "nodes", Verb: "get"},
+		{Group: "", Resource: "nodes", Verb: "list"},
+		{Group: "", Namespace: "kube-system", Resource: "pods", Verb: "get"},
+		{Group: "", Namespace: "kube-system", Resource: "pods", Verb: "list"},
+		{Group: "", Namespace: "kube-system", Resource: "pods", Verb: "watch"},
+	}
+	for _, ra := range baseChecks {
+		if err := requireSSAR(ctx, cs, ra); err != nil {
+			return nil, err
+		}
+	}
+
+	// Inspect the exact Talos bootstrap manifests that PerformManifestsSync
+	// will apply and verify both guardrail safety and RBAC before mutating.
+	nodeCtx := talosclient.WithNode(ctx, controlPlaneIP)
+	objects, err := manifests.GetBootstrapManifests(nodeCtx, cosiState, nil)
+	if err != nil {
+		return nil, fmt.Errorf("read Talos bootstrap manifests from %s: %w", controlPlaneIP, err)
+	}
+
+	allowed := make(map[k8sMutationTarget]struct{}, len(objects)+1)
+	// Talos >= 1.13 SSA manifest sync manages its inventory ConfigMap in kube-system.
+	invTarget := k8sMutationTarget{
+		Group:     "",
+		Resource:  "configmaps",
+		Namespace: constants.KubernetesInventoryNamespace,
+		Name:      constants.KubernetesBootstrapManifestsInventoryName,
+	}
+	allowed[invTarget] = struct{}{}
+
+	for _, obj := range objects {
+		gvk := obj.GroupVersionKind()
+		resource, namespaced, err := resolveGVKResource(cs, gvk)
+		if err != nil {
+			return nil, fmt.Errorf("resolve bootstrap manifest %s %s/%s: %w", gvk, obj.GetNamespace(), obj.GetName(), err)
+		}
+		if isForbiddenK8sMutation(gvk.Group, resource, "") {
+			return nil, fmt.Errorf("bootstrap manifest %s %s/%s targets a forbidden Kubernetes resource", gvk, obj.GetNamespace(), obj.GetName())
+		}
+		ns := obj.GetNamespace()
+		if !namespaced {
+			ns = ""
+		} else if ns == "" {
+			ns = metav1.NamespaceDefault
+		}
+		allowed[k8sMutationTarget{
+			Group:     gvk.Group,
+			Resource:  resource,
+			Namespace: ns,
+			Name:      obj.GetName(),
+		}] = struct{}{}
+	}
+
+	// Deduplicate SSAR checks by (group, resource, namespace, name, verb).
+	type ssarKey struct {
+		group, resource, namespace, name, verb string
+	}
+	checked := make(map[ssarKey]struct{})
+	for target := range allowed {
+		for _, verb := range []string{"get", "create", "patch", "update"} {
+			k := ssarKey{target.Group, target.Resource, target.Namespace, target.Name, verb}
+			if _, done := checked[k]; done {
+				continue
+			}
+			checked[k] = struct{}{}
+			if err := requireSSAR(ctx, cs, authzv1.ResourceAttributes{
+				Group:     target.Group,
+				Resource:  target.Resource,
+				Namespace: target.Namespace,
+				Name:      target.Name,
+				Verb:      verb,
+			}); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return allowed, nil
+}
+
+func requireSSAR(ctx context.Context, cs kubernetes.Interface, attrs authzv1.ResourceAttributes) error {
+	resp, err := cs.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authzv1.SelfSubjectAccessReview{
+		Spec: authzv1.SelfSubjectAccessReviewSpec{
+			ResourceAttributes: &attrs,
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		return fmt.Errorf("SelfSubjectAccessReview for %s %s/%s (ns=%q name=%q): %w",
+			attrs.Verb, attrs.Group, attrs.Resource, attrs.Namespace, attrs.Name, err)
+	}
+	if !resp.Status.Allowed {
+		reason := resp.Status.Reason
+		if reason == "" {
+			reason = "forbidden by RBAC"
+		}
+		return fmt.Errorf("controller ServiceAccount lacks required permission %s on %s/%s (namespace=%q name=%q): %s",
+			attrs.Verb, attrs.Group, attrs.Resource, attrs.Namespace, attrs.Name, reason)
+	}
+	return nil
+}
+
+func resolveGVKResource(cs kubernetes.Interface, gvk schema.GroupVersionKind) (resource string, namespaced bool, err error) {
+	if cs != nil && cs.Discovery() != nil {
+		list, dErr := cs.Discovery().ServerResourcesForGroupVersion(gvk.GroupVersion().String())
+		if dErr == nil && list != nil {
+			for _, r := range list.APIResources {
+				if !strings.Contains(r.Name, "/") && r.Kind == gvk.Kind {
+					return r.Name, r.Namespaced, nil
+				}
+			}
+		}
+	}
+	// Fallback table for standard Kubernetes bootstrap manifest kinds.
+	switch gvk.GroupKind() {
+	case schema.GroupKind{Group: "", Kind: "ConfigMap"}:
+		return "configmaps", true, nil
+	case schema.GroupKind{Group: "", Kind: "Service"}:
+		return "services", true, nil
+	case schema.GroupKind{Group: "", Kind: "ServiceAccount"}:
+		return "serviceaccounts", true, nil
+	case schema.GroupKind{Group: "", Kind: "Secret"}:
+		return "secrets", true, nil
+	case schema.GroupKind{Group: "", Kind: "Namespace"}:
+		return "namespaces", false, nil
+	case schema.GroupKind{Group: "apps", Kind: "Deployment"}:
+		return "deployments", true, nil
+	case schema.GroupKind{Group: "apps", Kind: "DaemonSet"}:
+		return "daemonsets", true, nil
+	case schema.GroupKind{Group: "rbac.authorization.k8s.io", Kind: "ClusterRole"}:
+		return "clusterroles", false, nil
+	case schema.GroupKind{Group: "rbac.authorization.k8s.io", Kind: "ClusterRoleBinding"}:
+		return "clusterrolebindings", false, nil
+	case schema.GroupKind{Group: "rbac.authorization.k8s.io", Kind: "Role"}:
+		return "roles", true, nil
+	case schema.GroupKind{Group: "rbac.authorization.k8s.io", Kind: "RoleBinding"}:
+		return "rolebindings", true, nil
+	case schema.GroupKind{Group: "policy", Kind: "PodDisruptionBudget"}:
+		return "poddisruptionbudgets", true, nil
+	case schema.GroupKind{Group: "scheduling.k8s.io", Kind: "PriorityClass"}:
+		return "priorityclasses", false, nil
+	case schema.GroupKind{Group: "apiextensions.k8s.io", Kind: "CustomResourceDefinition"}:
+		return "customresourcedefinitions", false, nil
+	default:
+		return "", false, fmt.Errorf("unknown Kubernetes resource mapping for %s", gvk)
+	}
+}
+
+// nodeSDKAddress mirrors talos/pkg/kubernetes.Client.NodeIPs: first InternalIP,
+// falling back to first ExternalIP, or empty string if neither exists.
+func nodeSDKAddress(n *corev1.Node) string {
+	for _, addr := range n.Status.Addresses {
+		if addr.Type == corev1.NodeInternalIP && addr.Address != "" {
+			return addr.Address
+		}
+	}
+	for _, addr := range n.Status.Addresses {
+		if addr.Type == corev1.NodeExternalIP && addr.Address != "" {
+			return addr.Address
+		}
+	}
+	return ""
 }
 
 func inspectClusterNodesForUpgradeK8s(
 	ctx context.Context,
 	cs kubernetes.Interface,
 	allowedEndpoints map[string]string,
-) (cpIPs, workerIPs []string, kubeletVersions []talos.Semver, err error) {
+) (cpNames []string, cpIPs []string, workerIPs []string, verifiedIPs map[string]struct{}, kubeletVersions []talos.Semver, err error) {
 	nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("list Kubernetes nodes for UpgradeK8s scope verification: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("list Kubernetes nodes for UpgradeK8s scope verification: %w", err)
 	}
 	if len(nodes.Items) == 0 {
-		return nil, nil, nil, errors.New("no Kubernetes nodes found in cluster")
+		return nil, nil, nil, nil, nil, errors.New("no Kubernetes nodes found in cluster")
 	}
 
 	allowedHosts := make(map[string]struct{}, len(allowedEndpoints))
 	for _, ep := range allowedEndpoints {
 		allowedHosts[endpointHost(ep)] = struct{}{}
 	}
+	verifiedIPs = make(map[string]struct{}, len(nodes.Items))
 
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
 		if !isK8sNodeReady(n) {
-			return nil, nil, nil, fmt.Errorf("kubernetes node %q is not Ready", n.Name)
+			return nil, nil, nil, nil, nil, fmt.Errorf("kubernetes node %q is not Ready", n.Name)
 		}
 
-		// Match node against approved grant endpoints by InternalIP/ExternalIP
-		// or logical node name, and record the node's primary IP for checks.
-		var nodeIP string
-		var approved bool
-		if ep, ok := allowedEndpoints[n.Name]; ok {
-			approved = true
-			nodeIP = endpointHost(ep)
+		// Strict IP scope match mirroring talos/pkg/kubernetes.Client.NodeIPs:
+		// never fall back to logical node names when the node's SDK IP is absent
+		// or unapproved.
+		nodeIP := nodeSDKAddress(n)
+		if nodeIP == "" {
+			return nil, nil, nil, nil, nil, fmt.Errorf("cluster node %q has no usable InternalIP or ExternalIP", n.Name)
 		}
-		for _, addr := range n.Status.Addresses {
-			if addr.Type == corev1.NodeInternalIP && addr.Address != "" {
-				if _, ok := allowedHosts[addr.Address]; ok {
-					approved = true
-					nodeIP = addr.Address
-					break
-				}
-				if nodeIP == "" {
-					nodeIP = addr.Address
-				}
-			}
-		}
-		if !approved {
-			return nil, nil, nil, fmt.Errorf("cluster node %q (ip=%q) is outside approved UpgradeK8s grant endpoints; UpgradeK8s is cluster-wide and requires all nodes in grant config.endpoints",
+		if _, approved := allowedHosts[nodeIP]; !approved {
+			return nil, nil, nil, nil, nil, fmt.Errorf("cluster node %q (ip=%q) is outside approved UpgradeK8s grant endpoints; UpgradeK8s is cluster-wide and requires all node IPs in grant config.endpoints",
 				n.Name, nodeIP)
 		}
-		if nodeIP == "" {
-			return nil, nil, nil, fmt.Errorf("cluster node %q has no usable IP address", n.Name)
-		}
+		verifiedIPs[nodeIP] = struct{}{}
 
 		kv, vErr := talos.ParseSemver(n.Status.NodeInfo.KubeletVersion)
 		if vErr != nil {
-			return nil, nil, nil, fmt.Errorf("parse kubelet version %q on node %q: %w", n.Status.NodeInfo.KubeletVersion, n.Name, vErr)
+			return nil, nil, nil, nil, nil, fmt.Errorf("parse kubelet version %q on node %q: %w", n.Status.NodeInfo.KubeletVersion, n.Name, vErr)
 		}
 		kubeletVersions = append(kubeletVersions, kv)
 
 		if _, isCP := n.Labels["node-role.kubernetes.io/control-plane"]; isCP {
+			cpNames = append(cpNames, n.Name)
 			cpIPs = append(cpIPs, nodeIP)
 		} else {
 			workerIPs = append(workerIPs, nodeIP)
@@ -854,44 +1355,142 @@ func inspectClusterNodesForUpgradeK8s(
 	}
 
 	if len(cpIPs) == 0 {
-		return nil, nil, nil, errors.New("no control-plane Kubernetes nodes found in cluster")
+		return nil, nil, nil, nil, nil, errors.New("no control-plane Kubernetes nodes found in cluster")
 	}
+	slices.Sort(cpNames)
 	slices.Sort(cpIPs)
 	slices.Sort(workerIPs)
-	return cpIPs, workerIPs, kubeletVersions, nil
+	return cpNames, cpIPs, workerIPs, verifiedIPs, kubeletVersions, nil
 }
 
-var controlPlanePodComponents = []string{
+var requiredControlPlaneComponents = []string{
 	"kube-apiserver",
 	"kube-controller-manager",
 	"kube-scheduler",
-	"kube-proxy",
 }
 
-func inspectControlPlaneVersions(ctx context.Context, cs kubernetes.Interface) ([]talos.Semver, error) {
+func isPodReady(pod *corev1.Pod) bool {
+	if pod.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+func runningContainerVersion(pod *corev1.Pod, container corev1.Container) (talos.Semver, error) {
+	specVer, err := talos.ExtractImageVersion(container.Image)
+	if err != nil {
+		return talos.Semver{}, fmt.Errorf("parse spec image %q on kube-system pod %s container %s: %w",
+			container.Image, pod.Name, container.Name, err)
+	}
+	if !isPodReady(pod) {
+		return talos.Semver{}, fmt.Errorf("kube-system pod %s (%s) is not Running and Ready (phase=%s)",
+			pod.Name, container.Name, pod.Status.Phase)
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name != container.Name {
+			continue
+		}
+		if !cs.Ready || cs.State.Running == nil {
+			return talos.Semver{}, fmt.Errorf("kube-system pod %s container %s is not Running and Ready",
+				pod.Name, container.Name)
+		}
+		runningImg := cs.Image
+		if runningImg == "" {
+			runningImg = container.Image
+		}
+		runVer, err := talos.ExtractImageVersion(runningImg)
+		if err != nil {
+			return talos.Semver{}, fmt.Errorf("parse running container image %q on kube-system pod %s container %s: %w",
+				runningImg, pod.Name, container.Name, err)
+		}
+		if runVer.Compare(specVer) != 0 {
+			return talos.Semver{}, fmt.Errorf("kube-system pod %s container %s spec version %s differs from running version %s",
+				pod.Name, container.Name, specVer, runVer)
+		}
+		return runVer, nil
+	}
+	return talos.Semver{}, fmt.Errorf("kube-system pod %s container %s has no running ContainerStatus",
+		pod.Name, container.Name)
+}
+
+func inspectControlPlaneVersions(ctx context.Context, cs kubernetes.Interface, cpNodeNames []string) ([]talos.Semver, error) {
 	pods, err := cs.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list kube-system pods for version detection: %w", err)
 	}
+
+	// Track required control-plane components per control-plane node so a
+	// missing or unready static pod on any control-plane node fails closed.
+	seen := make(map[string]map[string]bool, len(cpNodeNames))
+	for _, n := range cpNodeNames {
+		seen[n] = make(map[string]bool, len(requiredControlPlaneComponents))
+	}
+
 	var versions []talos.Semver
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		for _, c := range pod.Spec.Containers {
-			if !slices.Contains(controlPlanePodComponents, c.Name) {
+			isRequired := slices.Contains(requiredControlPlaneComponents, c.Name)
+			isProxy := c.Name == "kube-proxy"
+			if !isRequired && !isProxy {
 				continue
 			}
-			v, vErr := talos.ExtractImageVersion(c.Image)
+			v, vErr := runningContainerVersion(pod, c)
 			if vErr != nil {
-				return nil, fmt.Errorf("parse Kubernetes version from kube-system pod %s container %s image %q: %w",
-					pod.Name, c.Name, c.Image, vErr)
+				return nil, vErr
 			}
 			versions = append(versions, v)
+			if isRequired {
+				if comps, ok := seen[pod.Spec.NodeName]; ok {
+					comps[c.Name] = true
+				}
+			}
+		}
+	}
+
+	for _, nodeName := range cpNodeNames {
+		for _, comp := range requiredControlPlaneComponents {
+			if !seen[nodeName][comp] {
+				return nil, fmt.Errorf("missing Running+Ready %s pod on control-plane node %q in kube-system", comp, nodeName)
+			}
 		}
 	}
 	if len(versions) == 0 {
 		return nil, errors.New("no Kubernetes control-plane component pods found in kube-system")
 	}
 	return versions, nil
+}
+
+func verifyK8sConverged(
+	ctx context.Context,
+	cs kubernetes.Interface,
+	allowedEndpoints map[string]string,
+	targetVer talos.Semver,
+) error {
+	cpNames, _, _, _, kubeletVersions, err := inspectClusterNodesForUpgradeK8s(ctx, cs, allowedEndpoints)
+	if err != nil {
+		return err
+	}
+	componentVersions, err := inspectControlPlaneVersions(ctx, cs, cpNames)
+	if err != nil {
+		return err
+	}
+	for _, v := range kubeletVersions {
+		if v.Compare(targetVer) != 0 {
+			return fmt.Errorf("kubelet version %s has not converged to target %s", v, targetVer)
+		}
+	}
+	for _, v := range componentVersions {
+		if v.Compare(targetVer) != 0 {
+			return fmt.Errorf("control-plane component version %s has not converged to target %s", v, targetVer)
+		}
+	}
+	return nil
 }
 
 func isK8sNodeReady(n *corev1.Node) bool {

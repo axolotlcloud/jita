@@ -204,10 +204,15 @@ type TalosUpgradeNodeStatus struct {
 	Phase       TalosUpgradeNodePhase `json:"phase"`
 	FromVersion string                `json:"fromVersion,omitempty"`
 	ToVersion   string                `json:"toVersion,omitempty"`
-	// PreBootID records the node's kernel boot ID read before dispatching a
-	// Reboot or UpgradeOS so the controller proves the node actually rebooted
-	// before advancing to the next node.
+	// PreBootID records the node's kernel boot proof (COSI runtime.BootID on
+	// Talos >= 1.14 or SystemStat boot_time on Talos < 1.14) read before
+	// dispatching a Reboot or UpgradeOS so the controller proves the node
+	// actually rebooted before advancing to the next node.
 	PreBootID string `json:"preBootID,omitempty"`
+	// NodeIdentity records the target node's stable identity (Talos machine
+	// hostname) read at the dispatched endpoint before invoking a Reboot or
+	// UpgradeOS so post-operation polls verify the same node rebooted.
+	NodeIdentity string `json:"nodeIdentity,omitempty"`
 	// DispatchedAt is persisted immediately before invoking a mutating Talos
 	// RPC (UpgradeOS, UpgradeK8s, Reboot, or EtcdSnapshot) so a controller
 	// restart or failed status write never replays the operation.
@@ -236,6 +241,25 @@ type TalosUpgradeStatus struct {
 	// Grant is the AccessCatalog grant name used to authorize this upgrade.
 	// +optional
 	Grant string `json:"grant,omitempty"`
+
+	// ApprovedPlanDigest is the canonical SHA-256 digest of the resolved
+	// execution plan (object UID, operation spec, resolved node endpoints,
+	// etcd endpoints, and version bounds) pinned when the upgrade was
+	// authorized. Any catalog endpoint remapping or plan drift causes execution
+	// to fail closed and require fresh approval.
+	// +optional
+	ApprovedPlanDigest string `json:"approvedPlanDigest,omitempty"`
+
+	// ApprovedEndpoints pins the logical node -> Talos API endpoint mapping
+	// that was authorized for this upgrade so execution never dispatches to a
+	// remapped endpoint or polls a different node.
+	// +optional
+	ApprovedEndpoints map[string]string `json:"approvedEndpoints,omitempty"`
+
+	// ApprovedEtcdEndpoints pins the sorted etcd health-check endpoints
+	// authorized for this upgrade.
+	// +optional
+	ApprovedEtcdEndpoints []string `json:"approvedEtcdEndpoints,omitempty"`
 
 	// AuthorizedAt is when the jita approval bound this upgrade.
 	// +optional

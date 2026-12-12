@@ -2103,9 +2103,68 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		t.Fatalf("pending card missing resolved TalosUpgrade summary")
 	}
 
-	// Valid UID-bound TalosUpgrade can be approved.
-	if rr := e.post("/requests/talos-req-1/approve", erin, confirmed(erin)); rr.Code != http.StatusSeeOther {
+	// Confirmation form embeds the resolved planDigest; approving without it
+	// or with a stale digest after endpoint remapping must fail closed (409).
+	planPrefix := `name="planDigest" value="`
+	idx := strings.Index(detailBody, planPrefix)
+	if idx < 0 {
+		t.Fatalf("detail page missing hidden planDigest input")
+	}
+	rest := detailBody[idx+len(planPrefix):]
+	endIdx := strings.IndexByte(rest, '"')
+	if endIdx <= 0 {
+		t.Fatalf("malformed planDigest attribute in detail page")
+	}
+	planDigest := rest[:endIdx]
+	if !strings.HasPrefix(planDigest, "sha256:") {
+		t.Fatalf("unexpected planDigest format %q", planDigest)
+	}
+
+	// Missing planDigest -> 409 Conflict, no approval recorded.
+	if rr := e.post("/requests/talos-req-1/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve without planDigest = %d, want 409", rr.Code)
+	}
+	if got := e.request(t, "talos-req-1").Status.Approvals; len(got) != 0 {
+		t.Fatalf("missing planDigest recorded approvals: %+v", got)
+	}
+
+	// Remap cp-1 endpoint in the catalog between GET and POST -> stale
+	// planDigest must be rejected with 409 Conflict.
+	var liveAC v1alpha1.AccessCatalog
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	origConfig := liveAC.Spec.Grants[len(liveAC.Spec.Grants)-1].Config.Raw
+	liveAC.Spec.Grants[len(liveAC.Spec.Grants)-1].Config = &apiextensionsv1.JSON{Raw: []byte(`{
+		"mode":"controller",
+		"operation":"UpgradeOS",
+		"endpoints":{"cp-1":"10.0.0.99:50000","cp-2":"10.0.0.2:50000"},
+		"allowedImagePattern":"^factory\\.talos\\.dev/installer/abc:v1\\.[0-9]+\\.[0-9]+$"
+	}`)}
+	if err := e.c.Update(context.Background(), &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	staleForm := confirmed(erin)
+	staleForm.Set("planDigest", planDigest)
+	if rr := e.post("/requests/talos-req-1/approve", erin, staleForm); rr.Code != http.StatusConflict {
+		t.Fatalf("approve with stale planDigest after endpoint remap = %d, want 409", rr.Code)
+	}
+	if got := e.request(t, "talos-req-1").Status.Approvals; len(got) != 0 {
+		t.Fatalf("stale planDigest recorded approvals: %+v", got)
+	}
+
+	// Restore original endpoint config and approve with matching planDigest.
+	liveAC.Spec.Grants[len(liveAC.Spec.Grants)-1].Config = &apiextensionsv1.JSON{Raw: origConfig}
+	if err := e.c.Update(context.Background(), &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	validForm := confirmed(erin)
+	validForm.Set("planDigest", planDigest)
+	if rr := e.post("/requests/talos-req-1/approve", erin, validForm); rr.Code != http.StatusSeeOther {
 		t.Fatalf("approve valid TalosUpgrade = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if got := e.request(t, "talos-req-1").Status.Approvals; len(got) != 1 || got[0].PlanDigest != planDigest {
+		t.Fatalf("recorded approval planDigest = %+v, want %q", got, planDigest)
 	}
 
 	// Replace the TalosUpgrade with a different UID for a second request targeting uid-old.

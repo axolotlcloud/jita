@@ -95,6 +95,7 @@ type requestView struct {
 	Target                 string
 	TargetLabel            string
 	TargetDetails          []detailFact
+	PlanDigest             string
 	Duration               string
 	DurationSeconds        int64
 	Reason                 string
@@ -319,6 +320,15 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		}
 		return
 	}
+	plan, err := talos.ComputeUpgradePlan(&tu, cfg)
+	if err != nil {
+		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = "Could not compute resolved TalosUpgrade plan: " + notify.Clean(err.Error(), 200)
+		}
+		return
+	}
+	rv.PlanDigest = plan.Digest
 
 	facts := []detailFact{
 		{Label: "Operation", Value: notify.Clean(string(tu.Spec.Operation), 32), Mono: true},

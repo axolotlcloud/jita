@@ -2,6 +2,8 @@ package upgrade
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,7 +41,10 @@ func applyYAMLManifests(t *testing.T, ctx context.Context, c client.Client, path
 		for {
 			var rawObj map[string]any
 			if err := dec.Decode(&rawObj); err != nil {
-				break
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				t.Fatalf("decode manifest %s: %v", p, err)
 			}
 			if len(rawObj) == 0 {
 				continue
@@ -148,6 +153,7 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 	applyYAMLManifests(t, ctx, admin,
 		filepath.Join(deployRoot, "policy", "validatingadmissionpolicy.yaml"),
 		filepath.Join(deployRoot, "providers", "talos", "validatingadmissionpolicy.yaml"),
+		filepath.Join(deployRoot, "rbac", "controller_rbac.yaml"),
 		filepath.Join(deployRoot, "rbac", "requester_rbac.yaml"),
 		filepath.Join(deployRoot, "rbac", "approver_rbac.yaml"),
 		filepath.Join(deployRoot, "providers", "talos", "rbac.yaml"),
@@ -156,6 +162,10 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 	agentSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "upgrader", Namespace: "agents"}}
 	if err := admin.Create(ctx, agentSA); err != nil {
 		t.Fatalf("create agent SA: %v", err)
+	}
+	jitaCtrlSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-controller", Namespace: "jita-system"}}
+	if err := admin.Create(ctx, jitaCtrlSA); err != nil {
+		t.Fatalf("create core jita-controller SA: %v", err)
 	}
 	ctrlSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-provider", Namespace: "jita-system"}}
 	if err := admin.Create(ctx, ctrlSA); err != nil {
@@ -242,9 +252,9 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 	if err := admin.Create(ctx, ac); err != nil {
 		t.Fatalf("create AccessCatalog: %v", err)
 	}
-	// Populate AccessCatalog.status.providers as core jita-controller does
-	// (enforced by ValidatingAdmissionPolicy jita-accesscatalog-status).
-	jitaCtrlClient := clientAs(t, cfg, scheme, "system:serviceaccount:jita-system:jita-controller", "jita-ctrl-uid", "system:masters")
+	// Populate AccessCatalog.status.providers using shipped core jita-controller
+	// RBAC (no system:masters), enforced by ValidatingAdmissionPolicy jita-accesscatalog-status.
+	jitaCtrlClient := clientAs(t, cfg, scheme, "system:serviceaccount:jita-system:jita-controller", string(jitaCtrlSA.UID), "system:serviceaccounts", "system:serviceaccounts:jita-system")
 	ac.Status.Providers = map[string]v1alpha1.AccessProviderBinding{
 		talos.ProviderName: {
 			Username:    "system:serviceaccount:jita-system:jita-talos-provider",
@@ -382,10 +392,10 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 		t.Fatalf("expected non-controller status update forbidden, got %v", err)
 	}
 
-	// Create Ready Kubernetes nodes for pre-flight health checks.
-	for _, n := range []string{"cp-1", "cp-2"} {
-		if err := admin.Create(ctx, readyNode(n)); err != nil {
-			t.Fatalf("create node %s: %v", n, err)
+	// Create Ready Kubernetes nodes with matching InternalIPs for pre-flight health checks.
+	for name, ip := range map[string]string{"cp-1": "10.0.0.1", "cp-2": "10.0.0.2"} {
+		if err := admin.Create(ctx, readyNodeWithIP(name, ip)); err != nil {
+			t.Fatalf("create node %s: %v", name, err)
 		}
 	}
 
@@ -468,9 +478,18 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 		t.Fatalf("expected zero Talos RPCs before approval, got %v", cluster.events)
 	}
 
-	// Approve the AccessRequest as alice using shipped jita-approver RBAC + jita-accessrequest VAP!
+	// Approve the AccessRequest as alice using shipped jita-approver RBAC + jita-accessrequest VAP,
+	// binding the exact resolved upgrade plan digest shown at approval time.
 	if err := approverClient.Get(ctx, client.ObjectKeyFromObject(ar), ar); err != nil {
 		t.Fatalf("approver get AccessRequest: %v", err)
+	}
+	parsedGrantCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	plan, err := talos.ComputeUpgradePlan(tu, parsedGrantCfg)
+	if err != nil {
+		t.Fatalf("ComputeUpgradePlan: %v", err)
 	}
 	ar.Status.Approvals = []v1alpha1.Approval{{
 		By:         "kubernetes:alice",
@@ -478,6 +497,7 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 		Entry:      "alice",
 		At:         metav1.Now(),
 		Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+		PlanDigest: plan.Digest,
 	}}
 	if err := approverClient.Status().Update(ctx, ar); err != nil {
 		t.Fatalf("approver update AccessRequest status (shipped RBAC + VAP): %v", err)
