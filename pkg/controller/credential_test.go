@@ -2763,10 +2763,15 @@ type faultInjectClient struct {
 	client.Client
 	failRoleGet   error
 	failRBDelete  error
+	stallRBGet    bool
 	stallRBDelete bool
 }
 
 func (c *faultInjectClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*rbacv1.RoleBinding); ok && c.stallRBGet {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	if c.failRoleGet != nil {
 		if _, ok := obj.(*rbacv1.Role); ok {
 			return c.failRoleGet
@@ -2999,6 +3004,234 @@ func TestCacheOptionsMixedProvidersOrderIndependent(t *testing.T) {
 			}
 			if len(rbCfg.Namespaces) != 0 {
 				t.Fatalf("expected cluster-wide RoleBinding cache for mixed providers, got namespaces %v", rbCfg.Namespaces)
+			}
+		})
+	}
+}
+
+// TestPublishedCredentialRevocationDeletesPayloadWhenRBACStalls verifies that
+// ordinary revocation of an already-published credential (requester release,
+// expiry, config drift, and terminal approver-revoke cleanup) runs under a
+// bounded context with reserved payload-deletion budget so a stalled
+// RoleBinding GET or DELETE cannot leave the Secret payload readable while
+// RBAC cleanup awaits retry.
+func TestPublishedCredentialRevocationDeletesPayloadWhenRBACStalls(t *testing.T) {
+	type revokeMode string
+	const (
+		modeRelease       revokeMode = "release"
+		modeExpiry        revokeMode = "expiry"
+		modeDrift         revokeMode = "drift"
+		modeApproverRevok revokeMode = "approver-revoke"
+	)
+
+	for _, tc := range []struct {
+		name      string
+		mode      revokeMode
+		stallGet  bool
+		wantPhase v1alpha1.Phase
+	}{
+		{name: "release with stalled RoleBinding delete", mode: modeRelease, stallGet: false, wantPhase: v1alpha1.PhaseReleased},
+		{name: "expiry with stalled RoleBinding get", mode: modeExpiry, stallGet: true, wantPhase: v1alpha1.PhaseExpired},
+		{name: "config drift with stalled RoleBinding delete", mode: modeDrift, stallGet: false, wantPhase: v1alpha1.PhaseRevoked},
+		{name: "approver revoke cleanup with stalled RoleBinding delete", mode: modeApproverRevok, stallGet: false, wantPhase: v1alpha1.PhaseRevoked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origRollback := publishRollbackTimeout
+			publishRollbackTimeout = 200 * time.Millisecond
+			t.Cleanup(func() { publishRollbackTimeout = origRollback })
+
+			scheme := runtime.NewScheme()
+			for _, add := range []func(*runtime.Scheme) error{
+				corev1.AddToScheme,
+				rbacv1.AddToScheme,
+				v1alpha1.AddToScheme,
+			} {
+				if err := add(scheme); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+			grantedAt := metav1.NewTime(baseTime.Add(-2 * time.Minute))
+			expires := metav1.NewTime(baseTime.Add(15 * time.Minute))
+			approvedAt := metav1.NewTime(baseTime.Add(-3 * time.Minute))
+
+			reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+			sa := &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+			}
+			oldGrant := v1alpha1.CatalogGrant{
+				Name:            "cred-grant",
+				Provider:        "cred-test",
+				Target:          v1alpha1.TargetNone,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+				Config:          &apiextensionsv1.JSON{Raw: []byte(`{"scope":"broad"}`)},
+			}
+			liveGrant := oldGrant
+			catGen := int64(1)
+			if tc.mode == modeDrift {
+				liveGrant.Config = &apiextensionsv1.JSON{Raw: []byte(`{"scope":"narrow"}`)}
+				catGen = 2
+			}
+			ac := &v1alpha1.AccessCatalog{
+				ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: catGen},
+				Spec: v1alpha1.AccessCatalogSpec{
+					Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+					Approvers: testApprovers(),
+					Grants:    []v1alpha1.CatalogGrant{liveGrant},
+				},
+			}
+			ap := &v1alpha1.AccessProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+				Spec: v1alpha1.AccessProviderSpec{
+					ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+					Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+				},
+				Status: v1alpha1.AccessProviderStatus{
+					ObservedCatalogUID:        string(ac.UID),
+					ObservedCatalogGeneration: catGen,
+					Grants: []v1alpha1.GrantValidationStatus{{
+						Name:               "cred-grant",
+						ObservedCatalogUID: string(ac.UID),
+						Conditions: []metav1.Condition{
+							{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: catGen},
+						},
+					}},
+				},
+			}
+
+			uid := types.UID("uid-pub-revoke-" + string(tc.mode))
+			secName := credential.SecretName("cred-test", uid)
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "pub-revoke-" + string(tc.mode),
+					Namespace:  "jita",
+					UID:        uid,
+					Generation: 1,
+				},
+				Spec: v1alpha1.AccessRequestSpec{
+					Grant:        "cred-grant",
+					Requester:    reqSA,
+					RequesterUID: "sa-uid-1",
+					Subject:      subjectDetailsFor("agent-sub", reqSA),
+					Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+					Reason:       "published credential revocation test",
+				},
+				Status: v1alpha1.AccessRequestStatus{
+					Phase:     v1alpha1.PhaseGranted,
+					Provider:  "cred-test",
+					GrantRef:  "secret/jita/" + secName,
+					GrantedAt: &grantedAt,
+					ExpiresAt: &expires,
+					Approvals: []v1alpha1.Approval{{
+						By:         "kubernetes:alice",
+						RecordedBy: "alice",
+						Entry:      "alice",
+						At:         approvedAt,
+						Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+					}},
+					Credential: &v1alpha1.CredentialRef{
+						SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: secName},
+						Key:       "talosconfig",
+						EnvVar:    "TALOSCONFIG",
+					},
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionTrue, Reason: "Published", ObservedGeneration: 1},
+					},
+				},
+			}
+
+			now := baseTime
+			switch tc.mode {
+			case modeRelease:
+				ar.Spec.Released = true
+			case modeExpiry:
+				now = expires.Add(time.Minute)
+			case modeApproverRevok:
+				ar.Status.Phase = v1alpha1.PhaseRevoked
+			}
+
+			rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+			seedStore := credential.SecretStore{ProviderName: "cred-test", Client: rawFC, APIReader: rawFC}
+			origCtx := provider.GrantContext{
+				Request:           ar,
+				Grant:             oldGrant,
+				Requester:         ar.Spec.Requester,
+				ExpiresAt:         expires.Time,
+				CatalogUID:        ac.UID,
+				CatalogGeneration: 1,
+			}
+			if err := seedStore.Stage(context.Background(), origCtx, map[string][]byte{"talosconfig": []byte("published-secret")}); err != nil {
+				t.Fatalf("Stage: %v", err)
+			}
+			if err := seedStore.PreparePublish(context.Background(), origCtx, "talosconfig"); err != nil {
+				t.Fatalf("PreparePublish: %v", err)
+			}
+			if err := seedStore.Publish(context.Background(), origCtx); err != nil {
+				t.Fatalf("Publish: %v", err)
+			}
+
+			fc := &faultInjectClient{
+				Client:        rawFC,
+				stallRBGet:    tc.stallGet,
+				stallRBDelete: !tc.stallGet,
+			}
+			p := &fakeCredProvider{
+				name:   "cred-test",
+				store:  credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc},
+				key:    "talosconfig",
+				envVar: "TALOSCONFIG",
+			}
+			rec := &AccessRequestReconciler{
+				Client:    fc,
+				APIReader: fc,
+				Namespace: "jita",
+				Providers: []provider.Provider{p},
+				Clock:     func() time.Time { return now },
+			}
+
+			// First reconcile uses an undated context.Background() just like
+			// controller-runtime's normal Reconcile loop. It MUST bound the
+			// stalled RoleBinding operation, delete the Secret payload before
+			// returning, and surface the RBAC cleanup error so retry runs.
+			_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)})
+			if err == nil {
+				t.Fatal("expected RBAC cleanup error to be surfaced for retry")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected DeadlineExceeded in error chain, got %v", err)
+			}
+
+			key := client.ObjectKey{Namespace: "jita", Name: secName}
+			if err := rawFC.Get(context.Background(), key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected published Secret payload deleted BEFORE retry, got %v", err)
+			}
+			if !tc.stallGet {
+				if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); err != nil {
+					t.Fatalf("expected stalled RoleBinding to remain pending retry, got %v", err)
+				}
+			}
+
+			// Lift the stall and retry: RBAC cleanup completes and the request
+			// reaches its terminal phase cleanly.
+			fc.stallRBGet = false
+			fc.stallRBDelete = false
+			if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+				t.Fatalf("retry Reconcile: %v", err)
+			}
+			if err := rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected RoleBinding deleted after retry, got %v", err)
+			}
+			if err := rawFC.Get(context.Background(), key, &rbacv1.Role{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected Role deleted after retry, got %v", err)
+			}
+			var finalAR v1alpha1.AccessRequest
+			if err := rawFC.Get(context.Background(), client.ObjectKeyFromObject(ar), &finalAR); err != nil {
+				t.Fatalf("get final AccessRequest: %v", err)
+			}
+			if finalAR.Status.Phase != tc.wantPhase {
+				t.Fatalf("expected final phase %s, got %s", tc.wantPhase, finalAR.Status.Phase)
 			}
 		})
 	}

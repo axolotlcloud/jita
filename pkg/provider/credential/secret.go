@@ -409,11 +409,17 @@ func (s *SecretStore) Delete(ctx context.Context, req *v1alpha1.AccessRequest) e
 	directNS := s.scopedDirectNamespaces(req, scopeNS, restricted)
 
 	var errs []error
+	hasSweep := !restricted || len(scopeNS) > 0
+	remainingSteps := len(directNS) * 3
+	if hasSweep {
+		remainingSteps++
+	}
 	for _, ns := range directNS {
 		key := types.NamespacedName{Namespace: ns, Name: name}
 		objs := []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.Secret{}}
-		for i, obj := range objs {
-			stepCtx, cancel := deleteStepContext(ctx, len(objs)-i)
+		for _, obj := range objs {
+			stepCtx, cancel := deleteStepContext(ctx, remainingSteps)
+			remainingSteps--
 			err := s.reader().Get(stepCtx, key, obj)
 			if err != nil {
 				cancel()
@@ -445,15 +451,18 @@ func (s *SecretStore) Delete(ctx context.Context, req *v1alpha1.AccessRequest) e
 	return errors.Join(errs...)
 }
 
-// deleteStepContext bounds one object's Get+Delete step to an equal share of
-// any remaining context deadline so a stalled RBAC deletion cannot exhaust the
-// rollback budget before Secret payload deletion runs.
+var defaultDeleteStepTimeout = 5 * time.Second
+
+// deleteStepContext bounds one object's Get+Delete step so a stalled RBAC read
+// or deletion cannot starve Secret payload deletion. When ctx carries a
+// deadline, each step receives an equal share of the remaining budget; when
+// ctx has no deadline, each step is still capped at defaultDeleteStepTimeout.
 func deleteStepContext(ctx context.Context, remainingSteps int) (context.Context, context.CancelFunc) {
-	if remainingSteps <= 1 {
-		return ctx, func() {}
-	}
 	deadline, ok := ctx.Deadline()
 	if !ok {
+		return context.WithTimeout(ctx, defaultDeleteStepTimeout)
+	}
+	if remainingSteps <= 1 {
 		return ctx, func() {}
 	}
 	rem := time.Until(deadline)
@@ -1047,7 +1056,10 @@ func (s *SecretStore) cleanupScope(
 	var objs []client.Object
 
 	var rbList rbacv1.RoleBindingList
-	if err := listReader.List(ctx, &rbList, opts); err != nil {
+	rbListCtx, rbListCancel := deleteStepContext(ctx, 4)
+	err := listReader.List(rbListCtx, &rbList, opts)
+	rbListCancel()
+	if err != nil {
 		errs = append(errs, err)
 	} else {
 		for i := range rbList.Items {
@@ -1055,7 +1067,10 @@ func (s *SecretStore) cleanupScope(
 		}
 	}
 	var roleList rbacv1.RoleList
-	if err := listReader.List(ctx, &roleList, opts); err != nil {
+	roleListCtx, roleListCancel := deleteStepContext(ctx, 3)
+	err = listReader.List(roleListCtx, &roleList, opts)
+	roleListCancel()
+	if err != nil {
 		errs = append(errs, err)
 	} else {
 		for i := range roleList.Items {
@@ -1063,7 +1078,10 @@ func (s *SecretStore) cleanupScope(
 		}
 	}
 	var secList corev1.SecretList
-	if err := listReader.List(ctx, &secList, opts); err != nil {
+	secListCtx, secListCancel := deleteStepContext(ctx, 2)
+	err = listReader.List(secListCtx, &secList, opts)
+	secListCancel()
+	if err != nil {
 		errs = append(errs, err)
 	} else {
 		for i := range secList.Items {
@@ -1071,11 +1089,18 @@ func (s *SecretStore) cleanupScope(
 		}
 	}
 
+	var toDelete []client.Object
 	for _, obj := range objs {
 		if keep != "" && obj.GetLabels()[LabelRequestUID] == string(keep) {
 			continue
 		}
-		if err := s.deleteOwned(ctx, obj); err != nil {
+		toDelete = append(toDelete, obj)
+	}
+	for i, obj := range toDelete {
+		delCtx, delCancel := deleteStepContext(ctx, len(toDelete)-i)
+		err := s.deleteOwned(delCtx, obj)
+		delCancel()
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}

@@ -336,7 +336,7 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseReleased, v1alpha1.PhaseRevoked, v1alpha1.PhaseExpired:
 		return r.reconcileTerminal(ctx, ar, p)
 	default:
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "InvalidStatus",
@@ -356,7 +356,7 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 		}
 	}
 	if phase != "" {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, phase, metav1.ConditionFalse, reason, msg)
@@ -381,7 +381,7 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 		return ctrl.Result{RequeueAfter: catalogRetryInterval}, nil
 	}
 	if ac == nil {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
 		end := v1alpha1.PhaseRevoked
@@ -686,7 +686,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	logger := log.FromContext(ctx)
 
 	if ar.Spec.Released {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseReleased, metav1.ConditionFalse, "Released", "released by requester")
@@ -706,7 +706,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	}
 	if !approvedOnTime {
 		if ar.Status.Provider != "" || ar.Status.GrantRef != "" {
-			if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+			if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -716,14 +716,14 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	if uidOK, uidMsg, err := r.checkRequesterUID(ctx, ar); err != nil {
 		return ctrl.Result{}, err
 	} else if !uidOK {
-		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonRequesterChanged, uidMsg)
 	}
 
 	if len(ar.Status.Approvals) == 0 {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approved request has no recorded approvals")
@@ -733,7 +733,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	if !found {
 		msg := fmt.Sprintf("grant %q is not in the AccessCatalog", ar.Spec.Grant)
 		logger.Info("denying approved request that failed AccessCatalog validation", "reason", msg)
-		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", msg)
@@ -743,7 +743,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		msg := fmt.Sprintf("grant %q is now fulfilled by provider %q", grant.Name, grant.Provider)
 		logger.Info("denying approved request whose grant moved to another provider",
 			"recordedProvider", p.Name(), "catalogProvider", grant.Provider)
-		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonCatalogChanged, msg)
@@ -757,7 +757,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return ctrl.Result{RequeueAfter: providerValidationRetry}, nil
 	}
 	if acceptance == grantRejected {
-		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonGrantNotAccepted, rejectMsg)
@@ -766,7 +766,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	validated, err := catalog.ValidateRequest(ar.Spec, ac, ap)
 	if err != nil {
 		logger.Info("denying approved request that failed AccessCatalog validation", "reason", err.Error())
-		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
@@ -778,13 +778,13 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	}
 	if reason != "" {
 		logger.Info("denying approved request with invalid approval", "reason", reason, "detail", msg)
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, reason, msg)
 	}
 	if !approvalsSatisfied(validCount) {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approval requirements are not satisfied")
@@ -795,7 +795,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 			return ctrl.Result{}, err
 		}
 		logger.Info("denying approved request that failed provider validation", "provider", p.Name(), "reason", err.Error())
-		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", err.Error())
@@ -814,7 +814,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 			msg := fmt.Sprintf("provider %q returned credential Secret in namespace %q, outside requester namespace %q",
 				p.Name(), wantCred.SecretRef.Namespace, ar.Spec.Requester.Namespace)
 			logger.Info("denying approved request with cross-namespace credential ref", "provider", p.Name(), "reason", msg)
-			if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+			if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 				return ctrl.Result{}, revErr
 			}
 			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", msg)
@@ -834,7 +834,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 
 	if ar.Status.Provider != validated.Grant.Provider {
 		msg := fmt.Sprintf("grant %q is now fulfilled by provider %q", validated.Grant.Name, validated.Grant.Provider)
-		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, ReasonCatalogChanged, msg)
@@ -842,7 +842,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 
 	remaining := ar.Status.ExpiresAt.Sub(r.now())
 	if remaining <= 0 {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
@@ -854,12 +854,12 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	var live v1alpha1.AccessRequest
 	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(ar), &live); err != nil {
 		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, p.Revoke(ctx, ar, ar.Status.GrantRef)
+			return ctrl.Result{}, r.rollbackRevoke(ctx, p, ar)
 		}
 		return ctrl.Result{}, err
 	}
 	if live.UID != ar.UID || !live.DeletionTimestamp.IsZero() || live.Spec.Released || live.Status.Phase != v1alpha1.PhaseApproved {
-		if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, revErr
 		}
 		return ctrl.Result{}, nil
@@ -873,7 +873,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	gctx := r.grantContext(ar, validated, ac)
 	if err := p.Grant(ctx, gctx); err != nil {
 		if errors.Is(err, provider.ErrPermanent) {
-			if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+			if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 				return ctrl.Result{}, revErr
 			}
 			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "GrantFailed", err.Error())
@@ -969,7 +969,7 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
 	}
 	if check.revokePhase != "" {
-		if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, check.revokePhase, metav1.ConditionFalse, check.revokeReason, check.revokeMsg)
@@ -1276,10 +1276,14 @@ func (r *AccessRequestReconciler) rollbackUnpublish(ctx context.Context, p provi
 	return errors.Join(unpubErr, revErr)
 }
 
-func (r *AccessRequestReconciler) rollbackRevoke(ctx context.Context, p provider.Provider, ar *v1alpha1.AccessRequest) error {
+func (r *AccessRequestReconciler) revokeWithRef(ctx context.Context, p provider.Provider, ar *v1alpha1.AccessRequest, grantRef string) error {
 	rbCtx, cancel := rollbackContext(ctx)
 	defer cancel()
-	return p.Revoke(rbCtx, ar, ar.Status.GrantRef)
+	return p.Revoke(rbCtx, ar, grantRef)
+}
+
+func (r *AccessRequestReconciler) rollbackRevoke(ctx context.Context, p provider.Provider, ar *v1alpha1.AccessRequest) error {
+	return r.revokeWithRef(ctx, p, ar, ar.Status.GrantRef)
 }
 
 func (r *AccessRequestReconciler) rollbackSetPhase(
@@ -1545,7 +1549,7 @@ func requeueBefore(until, now time.Time, capDelay time.Duration) ctrl.Result {
 
 func (r *AccessRequestReconciler) revokeCatalogChanged(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider, cause error) (ctrl.Result, error) {
 	log.FromContext(ctx).Info("revoking grant the AccessCatalog no longer allows", "reason", cause.Error())
-	if err := p.Revoke(ctx, ar, ar.Status.GrantRef); err != nil {
+	if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 		return ctrl.Result{}, err
 	}
 	return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged, cause.Error())
@@ -1618,7 +1622,7 @@ func (r *AccessRequestReconciler) reconcileTerminal(ctx context.Context, ar *v1a
 	if ar.Status.Provider == p.Name() {
 		grantRef = ar.Status.GrantRef
 	}
-	if err := p.Revoke(ctx, ar, grantRef); err != nil {
+	if err := r.revokeWithRef(ctx, p, ar, grantRef); err != nil {
 		return ctrl.Result{}, err
 	}
 	if ar.Status.Phase == v1alpha1.PhaseDenied || ar.Status.Phase == v1alpha1.PhaseRevoked {
@@ -1632,7 +1636,7 @@ func (r *AccessRequestReconciler) reconcileTerminal(ctx context.Context, ar *v1a
 // the others.
 func (r *AccessRequestReconciler) revokeAll(ctx context.Context, ar *v1alpha1.AccessRequest) error {
 	for _, p := range r.Providers {
-		if err := p.Revoke(ctx, ar, ""); err != nil {
+		if err := r.revokeWithRef(ctx, p, ar, ""); err != nil {
 			return err
 		}
 	}
