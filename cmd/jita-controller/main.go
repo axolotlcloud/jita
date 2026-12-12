@@ -182,9 +182,12 @@ func main() {
 				APIReader:        mgr.GetAPIReader(),
 				UpgradeNamespace: namespace,
 				EtcdSnapshotDir:  talosEtcdSnapshotDir,
+				GrantVerifier:    reconciler,
+				TalosProvider:    tp,
 				ClientFactory: &talosupgrade.LiveClientFactory{
-					APIReader: mgr.GetAPIReader(),
-					CASecret:  tp.CASecret,
+					APIReader:  mgr.GetAPIReader(),
+					CASecret:   tp.CASecret,
+					KubeConfig: mgr.GetConfig(),
 				},
 			}
 			tp.OnRevokeUpgrade = upgradeReconciler.Cancel

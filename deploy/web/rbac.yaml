@@ -13,6 +13,7 @@ rules:
       - jita.axolotl.cloud
     resources:
       - accessrequests
+      - talosupgrades
     verbs:
       - get
       - list

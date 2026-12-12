@@ -79,7 +79,8 @@ func TestControllerModeGrantConfigValidation(t *testing.T) {
 				Config: rawJSON(t, map[string]any{
 					"mode":            "controller",
 					"operation":       "Reboot",
-					"endpoints":       endpoints,
+					"endpoints":       map[string]string{"worker-1": "10.0.0.10:50000"},
+					"etcdEndpoints":   endpoints,
 					"allowPowercycle": true,
 				}),
 			},
@@ -210,6 +211,20 @@ func TestControllerModeGrantConfigValidation(t *testing.T) {
 			wantErr: "maxSnapshotBytes",
 		},
 		{
+			name: "invalid etcdEndpoints rejected",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "bad-etcd-ep",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":          "controller",
+					"operation":     "Reboot",
+					"endpoints":     endpoints,
+					"etcdEndpoints": map[string]string{"cp-1": "http://bad-scheme:50000"},
+				}),
+			},
+			wantErr: "config.etcdEndpoints",
+		},
+		{
 			name: "cert mode rejects controller fields",
 			grant: v1alpha1.CatalogGrant{
 				Name:   "cert-with-op",
@@ -283,7 +298,7 @@ func TestValidateUpgradeBindingAndGuardrails(t *testing.T) {
 		},
 		Spec: v1alpha1.AccessRequestSpec{
 			Grant:        "g",
-			Target:       "upg-1",
+			Target:       FormatControllerTarget("upg-1", "tu-uid-1"),
 			Requester:    reqSA,
 			RequesterUID: "sa-uid-1",
 		},
@@ -327,6 +342,23 @@ func TestValidateUpgradeBindingAndGuardrails(t *testing.T) {
 		tu.Spec.RequesterUID = "sa-uid-2"
 		if err := ValidateUpgradeBinding(tu, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "requesterUID") {
 			t.Fatalf("expected requesterUID mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("same-second replacement with different UID rejected", func(t *testing.T) {
+		tu := baseTU()
+		tu.UID = "tu-uid-replaced"
+		tu.CreationTimestamp = baseAR.CreationTimestamp
+		if err := ValidateUpgradeBinding(tu, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "UID") {
+			t.Fatalf("expected UID mismatch error on same-second replacement, got %v", err)
+		}
+	})
+
+	t.Run("bare name without @uid rejected", func(t *testing.T) {
+		arBare := baseAR.DeepCopy()
+		arBare.Spec.Target = "upg-1"
+		if err := ValidateUpgradeBinding(baseTU(), arBare, osCfg, ""); err == nil || !strings.Contains(err.Error(), "<talosupgrade-name>@<uid>") {
+			t.Fatalf("expected <talosupgrade-name>@<uid> format error, got %v", err)
 		}
 	})
 
@@ -460,7 +492,7 @@ func TestProviderControllerModeLifecycle(t *testing.T) {
 		},
 		Spec: v1alpha1.AccessRequestSpec{
 			Grant:        ctrlGrant.Name,
-			Target:       tu.Name,
+			Target:       FormatControllerTarget(tu.Name, tu.UID),
 			Requester:    reqSA,
 			RequesterUID: "sa-uid-1",
 		},
@@ -485,7 +517,7 @@ func TestProviderControllerModeLifecycle(t *testing.T) {
 		t.Fatal("expected non-nil CredentialRef for cert mode")
 	}
 	grantRef := p.NewGrantRef(ar, ctrlGrant)
-	if grantRef != "talosupgrade/jita/reboot-cp1" {
+	if grantRef != "talosupgrade/jita/reboot-cp1@tu-uid-1" {
 		t.Fatalf("unexpected controller grantRef %q", grantRef)
 	}
 
@@ -530,6 +562,7 @@ func TestProviderControllerModeLifecycle(t *testing.T) {
 		t.Fatalf("unexpected TalosUpgrade binding status: %+v", updated.Status)
 	}
 
+	gctx.GrantRef = grantRef
 	active, err := p.IsActive(context.Background(), gctx)
 	if err != nil || !active {
 		t.Fatalf("expected IsActive=true, got active=%v err=%v", active, err)
@@ -552,8 +585,15 @@ func TestProviderControllerModeLifecycle(t *testing.T) {
 
 	// Missing TalosUpgrade fails Validate with ErrRejected.
 	missingAR := ar.DeepCopy()
-	missingAR.Spec.Target = "does-not-exist"
+	missingAR.Spec.Target = FormatControllerTarget("does-not-exist", "tu-uid-999")
 	if err := p.Validate(context.Background(), missingAR, ctrlGrant); !errors.Is(err, provider.ErrRejected) {
 		t.Fatalf("expected ErrRejected for missing TalosUpgrade, got %v", err)
+	}
+
+	// Same-second replacement with mismatched UID fails Validate with ErrRejected.
+	wrongUIDAR := ar.DeepCopy()
+	wrongUIDAR.Spec.Target = FormatControllerTarget(tu.Name, "tu-uid-other")
+	if err := p.Validate(context.Background(), wrongUIDAR, ctrlGrant); !errors.Is(err, provider.ErrRejected) {
+		t.Fatalf("expected ErrRejected for UID mismatch, got %v", err)
 	}
 }

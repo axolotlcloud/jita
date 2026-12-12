@@ -140,4 +140,19 @@ func TestWriteEtcdSnapshotRejectsInvalidDirAndSizeOverflow(t *testing.T) {
 			t.Fatalf("expected zero files written outside snapshot root, got %d", len(outEntries))
 		}
 	})
+
+	t.Run("SafeSnapshotError redacts filesystem paths", func(t *testing.T) {
+		_, err := WriteEtcdSnapshot("/nonexistent/secret/host/path/snapshots", "cp-1", types.UID("uid-5"), now, 1024,
+			func(_ io.Writer) (int64, error) { return 0, nil })
+		if err == nil {
+			t.Fatal("expected error for nonexistent snapshot dir")
+		}
+		safe := SafeSnapshotError(err)
+		if strings.Contains(safe, "/nonexistent") || strings.Contains(safe, "secret/host/path") {
+			t.Fatalf("SafeSnapshotError leaked host path: %q", safe)
+		}
+		if !strings.Contains(safe, "storage failed") {
+			t.Fatalf("expected generic storage failure message, got %q", safe)
+		}
+	})
 }

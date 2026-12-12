@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/controller"
+	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
@@ -27,19 +30,31 @@ const (
 	defaultPollInterval    = 5 * time.Second
 	defaultNodeWaitTimeout = 10 * time.Minute
 	statusPersistTimeout   = 10 * time.Second
+	validationRetryDelay   = 200 * time.Millisecond
 )
 
 var (
-	errWaitingApproval  = errors.New("waiting for AccessRequest approval")
-	errRequestCancelled = errors.New("AccessRequest authorization ended")
-	errValidationFailed = errors.New("TalosUpgrade failed live authorization validation")
+	errWaitingApproval    = errors.New("waiting for AccessRequest approval")
+	errAwaitingValidation = errors.New("waiting for AccessProvider catalog validation")
+	errRequestCancelled   = errors.New("AccessRequest authorization ended")
+	errValidationFailed   = errors.New("TalosUpgrade failed live authorization validation")
+	errUpgradeReplaced    = errors.New("TalosUpgrade was deleted or replaced")
 )
 
+// LiveGrantVerifier runs the core AccessRequest live authorization check
+// (uncached AccessRequest, AccessCatalog, requester ServiceAccount UID,
+// subjects, approvers, IdentitySources, AccessProvider acceptance, provider
+// validation, and expiry).
+type LiveGrantVerifier interface {
+	VerifyLiveGrant(ctx context.Context, key client.ObjectKey, uid types.UID, p provider.Provider) (controller.LiveGrantVerification, error)
+}
+
 type authorizedContext struct {
-	request   *v1alpha1.AccessRequest
-	cfg       talos.GrantConfig
-	expiresAt time.Time
-	endpoints []string
+	request       *v1alpha1.AccessRequest
+	cfg           talos.GrantConfig
+	expiresAt     time.Time
+	endpoints     []string
+	etcdEndpoints []string
 }
 
 // Reconciler executes approved TalosUpgrade resources in-cluster using
@@ -50,6 +65,8 @@ type Reconciler struct {
 	UpgradeNamespace string
 	EtcdSnapshotDir  string
 	ClientFactory    ClientFactory
+	GrantVerifier    LiveGrantVerifier
+	TalosProvider    *talos.Provider
 	Clock            func() time.Time
 	PollInterval     time.Duration
 	NodeWaitTimeout  time.Duration
@@ -166,12 +183,12 @@ func (r *Reconciler) mapAccessRequest(_ context.Context, obj client.Object) []re
 		return nil
 	}
 	if ar.Status.Provider == talos.ProviderName {
-		if ns, name, ok := talos.ParseControllerGrantRef(ar.Status.GrantRef); ok {
+		if ns, name, _, ok := talos.ParseControllerGrantRef(ar.Status.GrantRef); ok {
 			return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}}
 		}
 	}
-	if ar.Spec.Target != "" {
-		return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ar.Namespace, Name: ar.Spec.Target}}}
+	if name, _, err := talos.ParseControllerTarget(ar.Spec.Target); err == nil {
+		return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ar.Namespace, Name: name}}}
 	}
 	return nil
 }
@@ -209,6 +226,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				}
 			}
 			return ctrl.Result{}, nil
+		case errors.Is(err, errAwaitingValidation):
+			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
 		case errors.Is(err, errRequestCancelled):
 			logger.Info("cancelling TalosUpgrade", "reason", err.Error())
 			return ctrl.Result{}, r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, err.Error())
@@ -260,6 +279,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	if execErr != nil {
+		if errors.Is(execErr, errAwaitingValidation) {
+			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
+		}
 		if errors.Is(execErr, errRequestCancelled) || r.isCancelled(u.UID) || errors.Is(execErr, context.Canceled) {
 			return ctrl.Result{}, r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, execErr.Error())
 		}
@@ -281,11 +303,62 @@ func initialNodeStatuses(nodes []string, endpoints map[string]string) []v1alpha1
 	return out
 }
 
-// verifyLiveAuthorization performs uncached live reads of both the bound
-// AccessRequest and the singleton AccessCatalog ("default"), verifying phase,
-// expiry, requester + requesterUID, 1-to-1 grantRef binding, anti-swap
-// creation order, live catalog grant config (catching any post-approval
-// narrowing or removal), and operation guardrails.
+func (r *Reconciler) talosProvider() *talos.Provider {
+	if r.TalosProvider != nil {
+		return r.TalosProvider
+	}
+	return &talos.Provider{
+		Client:           r.Client,
+		APIReader:        r.reader(),
+		UpgradeNamespace: r.UpgradeNamespace,
+		EtcdSnapshotDir:  r.EtcdSnapshotDir,
+		Clock:            r.Clock,
+	}
+}
+
+func (r *Reconciler) grantVerifier(namespace string) LiveGrantVerifier {
+	if r.GrantVerifier != nil {
+		return r.GrantVerifier
+	}
+	return &controller.AccessRequestReconciler{
+		Client:    r.Client,
+		APIReader: r.reader(),
+		Namespace: namespace,
+		Providers: []provider.Provider{r.talosProvider()},
+		Clock:     r.Clock,
+	}
+}
+
+// grantDeadlineContext caps an operation or Talos RPC context to the grant's
+// remaining lifetime so expiry aborts open RPCs instead of relying solely on
+// TLS handshake certificate validation.
+func (r *Reconciler) grantDeadlineContext(parent context.Context, expiresAt time.Time) (context.Context, context.CancelFunc, error) {
+	remaining := expiresAt.Sub(r.now())
+	if remaining <= 0 {
+		return nil, nil, fmt.Errorf("%w: AccessRequest grant expired", errRequestCancelled)
+	}
+	opCtx, cancel := context.WithTimeout(parent, remaining)
+	return opCtx, cancel, nil
+}
+
+func (r *Reconciler) classifyDeadlineErr(u *v1alpha1.TalosUpgrade, expiresAt time.Time, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID) || errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%w: %w", errRequestCancelled, err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) && !r.now().Before(expiresAt) {
+		return fmt.Errorf("%w: grant expired during Talos operation", errRequestCancelled)
+	}
+	return err
+}
+
+// verifyLiveAuthorization reuses the core AccessRequestReconciler live
+// authorization check (uncached AccessRequest, AccessCatalog, requester
+// ServiceAccount UID, subjects, approvers, IdentitySources, AccessProvider
+// acceptance, provider validation, and expiry) and verifies exact 1-to-1
+// "<name>@<uid>" binding to u.
 func (r *Reconciler) verifyLiveAuthorization(ctx context.Context, u *v1alpha1.TalosUpgrade) (*authorizedContext, error) {
 	if r.isCancelled(u.UID) {
 		return nil, fmt.Errorf("%w: cancelled on revocation", errRequestCancelled)
@@ -294,127 +367,92 @@ func (r *Reconciler) verifyLiveAuthorization(ctx context.Context, u *v1alpha1.Ta
 		return nil, errWaitingApproval
 	}
 
-	var ar v1alpha1.AccessRequest
 	arKey := types.NamespacedName{Namespace: u.Namespace, Name: u.Status.AccessRequestName}
-	if err := r.reader().Get(ctx, arKey, &ar); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("%w: AccessRequest %s not found", errRequestCancelled, arKey)
+	ver, err := r.grantVerifier(u.Namespace).VerifyLiveGrant(ctx, arKey, u.Status.AccessRequestUID, r.talosProvider())
+	if err != nil {
+		return nil, fmt.Errorf("verify live grant for AccessRequest %s: %w", arKey, err)
+	}
+
+	if ver.AwaitingValidation {
+		return nil, fmt.Errorf("%w: %s", errAwaitingValidation, ver.RevokeMessage)
+	}
+
+	if ver.Revoked {
+		// talos.Provider.Grant marks TalosUpgrade Authorized right before
+		// AccessRequestReconciler persists PhaseGranted; wait for PhaseGranted
+		// if execution hasn't started yet.
+		if ver.Request != nil && u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+			switch ver.Request.Status.Phase {
+			case "", v1alpha1.PhasePending, v1alpha1.PhaseApproved:
+				return nil, errWaitingApproval
+			}
 		}
-		return nil, fmt.Errorf("read AccessRequest %s: %w", arKey, err)
+		return nil, fmt.Errorf("%w: %s (%s)", errRequestCancelled, ver.RevokeMessage, ver.RevokeReason)
 	}
 
-	if !ar.DeletionTimestamp.IsZero() {
-		return nil, fmt.Errorf("%w: AccessRequest %s is being deleted", errRequestCancelled, arKey)
-	}
-
-	if ar.UID != u.Status.AccessRequestUID {
-		return nil, fmt.Errorf("%w: AccessRequest UID changed from %s to %s", errRequestCancelled, u.Status.AccessRequestUID, ar.UID)
-	}
-
-	switch ar.Status.Phase {
-	case "", v1alpha1.PhasePending, v1alpha1.PhaseApproved:
-		// talos.Provider.Grant authorizes the TalosUpgrade right before
-		// AccessRequestReconciler commits PhaseGranted; wait for PhaseGranted
-		// unless execution already began.
-		if u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning {
-			return nil, fmt.Errorf("%w: AccessRequest %s is no longer Granted (%s)", errRequestCancelled, arKey, ar.Status.Phase)
-		}
-		return nil, errWaitingApproval
-	case v1alpha1.PhaseGranted:
-		// continue verification
-	case v1alpha1.PhaseDenied, v1alpha1.PhaseExpired, v1alpha1.PhaseRevoked, v1alpha1.PhaseReleased:
-		return nil, fmt.Errorf("%w: AccessRequest %s is %s", errRequestCancelled, arKey, ar.Status.Phase)
-	default:
-		return nil, fmt.Errorf("%w: unexpected AccessRequest phase %q", errRequestCancelled, ar.Status.Phase)
-	}
-
-	if ar.Spec.Released {
-		return nil, fmt.Errorf("%w: AccessRequest %s was released", errRequestCancelled, arKey)
-	}
-	if ar.Status.ExpiresAt == nil || !r.now().Before(ar.Status.ExpiresAt.Time) {
-		return nil, fmt.Errorf("%w: AccessRequest %s has expired", errRequestCancelled, arKey)
-	}
+	ar := ver.Request
 	if ar.Status.Provider != talos.ProviderName {
 		return nil, fmt.Errorf("%w: AccessRequest %s provider is %q, expected %q", errValidationFailed, arKey, ar.Status.Provider, talos.ProviderName)
 	}
-	expectedRef := talos.ControllerGrantRef(u.Namespace, u.Name)
-	if ar.Status.GrantRef != expectedRef || ar.Spec.Target != u.Name {
+	expectedTarget := talos.FormatControllerTarget(u.Name, u.UID)
+	expectedRef := talos.ControllerGrantRef(u.Namespace, u.Name, u.UID)
+	if ar.Status.GrantRef != expectedRef || ar.Spec.Target != expectedTarget {
 		return nil, fmt.Errorf("%w: AccessRequest %s is not bound to TalosUpgrade %s", errValidationFailed, arKey, expectedRef)
 	}
 	if u.Status.Grant != "" && ar.Spec.Grant != u.Status.Grant {
 		return nil, fmt.Errorf("%w: AccessRequest grant %q does not match bound grant %q", errValidationFailed, ar.Spec.Grant, u.Status.Grant)
 	}
 
-	// Uncached live AccessCatalog read ensures any grant removal or narrowing
-	// takes effect immediately before the next operation step.
-	var catalog v1alpha1.AccessCatalog
-	catKey := types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}
-	if err := r.reader().Get(ctx, catKey, &catalog); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("%w: AccessCatalog %q not found", errRequestCancelled, catKey.Name)
-		}
-		return nil, fmt.Errorf("read AccessCatalog %q: %w", catKey.Name, err)
-	}
-	if !catalog.DeletionTimestamp.IsZero() {
-		return nil, fmt.Errorf("%w: AccessCatalog %q is being deleted", errRequestCancelled, catKey.Name)
-	}
-
-	var liveGrant *v1alpha1.CatalogGrant
-	for i := range catalog.Spec.Grants {
-		if catalog.Spec.Grants[i].Name == ar.Spec.Grant {
-			liveGrant = &catalog.Spec.Grants[i]
-			break
-		}
-	}
-	if liveGrant == nil {
-		return nil, fmt.Errorf("%w: grant %q removed from AccessCatalog", errRequestCancelled, ar.Spec.Grant)
-	}
-	if liveGrant.Provider != talos.ProviderName {
-		return nil, fmt.Errorf("%w: grant %q provider changed to %q", errRequestCancelled, liveGrant.Name, liveGrant.Provider)
-	}
-
-	cfg, err := talos.ParseConfig(*liveGrant)
+	cfg, err := talos.ParseConfig(ver.Grant)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid live grant config: %w", errValidationFailed, err)
 	}
 	if cfg.EffectiveMode() != talos.ModeController {
-		return nil, fmt.Errorf("%w: grant %q has mode %q, expected %q", errValidationFailed, liveGrant.Name, cfg.EffectiveMode(), talos.ModeController)
+		return nil, fmt.Errorf("%w: grant %q has mode %q, expected %q", errValidationFailed, ver.Grant.Name, cfg.EffectiveMode(), talos.ModeController)
 	}
-	if err := talos.ValidateUpgradeBinding(u, &ar, cfg, r.EtcdSnapshotDir); err != nil {
+	if err := talos.ValidateUpgradeBinding(u, ar, cfg, r.EtcdSnapshotDir); err != nil {
 		return nil, fmt.Errorf("%w: %w", errValidationFailed, err)
-	}
-
-	// Verify the requester ServiceAccount still exists with the exact same UID
-	// so a deleted-and-recreated ServiceAccount cannot inherit an approval.
-	var sa corev1.ServiceAccount
-	saKey := types.NamespacedName{Namespace: ar.Spec.Requester.Namespace, Name: ar.Spec.Requester.Name}
-	if err := r.reader().Get(ctx, saKey, &sa); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("%w: requester ServiceAccount %s not found", errRequestCancelled, saKey)
-		}
-		return nil, fmt.Errorf("read requester ServiceAccount %s: %w", saKey, err)
-	}
-	if !sa.DeletionTimestamp.IsZero() {
-		return nil, fmt.Errorf("%w: requester ServiceAccount %s is being deleted", errRequestCancelled, saKey)
-	}
-	if string(sa.UID) != ar.Spec.RequesterUID {
-		return nil, fmt.Errorf("%w: requester ServiceAccount %s UID changed", errRequestCancelled, saKey)
 	}
 
 	allEndpoints := make([]string, 0, len(cfg.Endpoints))
 	for _, name := range talos.SortedEndpointNames(cfg.Endpoints) {
 		allEndpoints = append(allEndpoints, cfg.Endpoints[name])
 	}
+	etcdMap := cfg.EffectiveEtcdEndpoints()
+	etcdEndpoints := make([]string, 0, len(etcdMap))
+	for _, name := range talos.SortedEndpointNames(etcdMap) {
+		etcdEndpoints = append(etcdEndpoints, etcdMap[name])
+	}
 
 	return &authorizedContext{
-		request:   &ar,
-		cfg:       cfg,
-		expiresAt: ar.Status.ExpiresAt.Time,
-		endpoints: allEndpoints,
+		request:       ar,
+		cfg:           cfg,
+		expiresAt:     ar.Status.ExpiresAt.Time,
+		endpoints:     allEndpoints,
+		etcdEndpoints: etcdEndpoints,
 	}, nil
 }
 
-func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
+func mergeUniqueEndpoints(groups ...[]string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, g := range groups {
+		for _, ep := range g {
+			if ep == "" {
+				continue
+			}
+			if _, ok := seen[ep]; ok {
+				continue
+			}
+			seen[ep] = struct{}{}
+			out = append(out, ep)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, _ *authorizedContext) error {
 	if u.Spec.UpgradeOS == nil {
 		return fmt.Errorf("%w: upgradeOS spec is missing", errValidationFailed)
 	}
@@ -434,12 +472,26 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			continue
 		}
 
+		// Dispatch fence: if UpgradeOS was already dispatched for this node
+		// before a controller restart or failed status write, NEVER replay the
+		// mutating RPC. Resume waiting if already in WaitingForReady, or run a
+		// single read-only verification check and fail closed if ambiguous.
+		if u.Status.Nodes[i].DispatchedAt != nil {
+			if err := r.resumeOrFailDispatchedNode(ctx, u, i, nodeName, &targetVer); err != nil {
+				return err
+			}
+			continue
+		}
+
 		// Re-verify live authorization before every node.
 		liveAuth, err := r.verifyLiveAuthorization(ctx, u)
 		if err != nil {
 			return err
 		}
-		endpoint := liveAuth.cfg.Endpoints[nodeName]
+		endpoint, ok := liveAuth.cfg.Endpoints[nodeName]
+		if !ok {
+			return fmt.Errorf("%w: node %q removed from grant config.endpoints", errValidationFailed, nodeName)
+		}
 		u.Status.CurrentNode = nodeName
 		u.Status.Nodes[i].Endpoint = endpoint
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhasePreFlight
@@ -449,6 +501,10 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 		}
 
 		if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
+			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+			if errors.Is(err, errRequestCancelled) {
+				return err
+			}
 			r.setPreFlightCondition(u, false, err.Error())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
@@ -456,9 +512,13 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			return err
 		}
 
-		// Query current version using os:reader only.
+		// Query current version and pre-reboot boot ID using os:reader only.
 		currentRaw, err := r.readNodeVersion(ctx, u, liveAuth, endpoint)
 		if err != nil {
+			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+			if errors.Is(err, errRequestCancelled) {
+				return err
+			}
 			r.setPreFlightCondition(u, false, err.Error())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
@@ -486,9 +546,9 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			_ = r.persistStatus(ctx, u)
 			return err
 		}
-		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (%s -> %s)", nodeName, currentVer, targetVer))
 
 		if currentVer.Compare(targetVer) == 0 {
+			r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (already at %s)", nodeName, targetVer))
 			done := metav1.NewTime(r.now())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSucceeded
 			u.Status.Nodes[i].CompletedAt = &done
@@ -499,7 +559,35 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			continue
 		}
 
+		preBootID, err := r.readNodeBootID(ctx, u, liveAuth, endpoint)
+		if err != nil {
+			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+			if errors.Is(err, errRequestCancelled) {
+				return err
+			}
+			r.setPreFlightCondition(u, false, err.Error())
+			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+			u.Status.Nodes[i].Message = err.Error()
+			_ = r.persistStatus(ctx, u)
+			return err
+		}
+		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (%s -> %s)", nodeName, currentVer, targetVer))
+
+		// Re-verify live authorization right before persisting the dispatch
+		// fence and minting os:admin, binding endpoint from THIS final check.
+		liveAuth, err = r.verifyLiveAuthorization(ctx, u)
+		if err != nil {
+			return err
+		}
+		endpoint, ok = liveAuth.cfg.Endpoints[nodeName]
+		if !ok {
+			return fmt.Errorf("%w: node %q removed from grant config.endpoints", errValidationFailed, nodeName)
+		}
+
 		now := metav1.NewTime(r.now())
+		u.Status.Nodes[i].Endpoint = endpoint
+		u.Status.Nodes[i].PreBootID = preBootID
+		u.Status.Nodes[i].DispatchedAt = &now
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseUpgrading
 		u.Status.Nodes[i].StartedAt = &now
 		u.Status.Nodes[i].Message = fmt.Sprintf("upgrading %s -> %s", currentVer, targetVer)
@@ -508,13 +596,11 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			return err
 		}
 
-		// Re-verify live authorization right before minting os:admin.
-		liveAuth, err = r.verifyLiveAuthorization(ctx, u)
-		if err != nil {
-			return err
-		}
-
 		if err := r.callUpgradeOS(ctx, u, liveAuth, endpoint, u.Spec.UpgradeOS.Image, rebootMode); err != nil {
+			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+			if errors.Is(err, errRequestCancelled) {
+				return err
+			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
 			_ = r.persistStatus(ctx, u)
@@ -522,12 +608,12 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 		}
 
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseWaitingForReady
-		u.Status.Nodes[i].Message = "waiting for node version, services, and cluster health"
+		u.Status.Nodes[i].Message = "waiting for reboot completion, target version, services, and cluster health"
 		if err := r.persistStatus(ctx, u); err != nil {
 			return err
 		}
 
-		if err := r.waitForNodeHealthy(ctx, u, nodeName, endpoint, &targetVer); err != nil {
+		if err := r.waitForNodeHealthy(ctx, u, nodeName, u.Status.Nodes[i].PreBootID, &targetVer); err != nil {
 			if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID) || errors.Is(err, context.Canceled) {
 				return err
 			}
@@ -551,6 +637,70 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 	return nil
 }
 
+// resumeOrFailDispatchedNode handles a node whose DispatchedAt fence is already
+// persisted (after a controller restart or failed post-dispatch status write).
+// It NEVER replays the mutating RPC.
+func (r *Reconciler) resumeOrFailDispatchedNode(
+	ctx context.Context,
+	u *v1alpha1.TalosUpgrade,
+	idx int,
+	nodeName string,
+	expectedVersion *talos.Semver,
+) error {
+	if u.Status.Nodes[idx].Phase == v1alpha1.TalosNodePhaseWaitingForReady {
+		if err := r.waitForNodeHealthy(ctx, u, nodeName, u.Status.Nodes[idx].PreBootID, expectedVersion); err != nil {
+			if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID) || errors.Is(err, context.Canceled) {
+				return err
+			}
+			u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
+			u.Status.Nodes[idx].Message = err.Error()
+			_ = r.persistStatus(ctx, u)
+			return err
+		}
+		done := metav1.NewTime(r.now())
+		u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseSucceeded
+		u.Status.Nodes[idx].CompletedAt = &done
+		if expectedVersion != nil {
+			u.Status.Nodes[idx].Message = fmt.Sprintf("upgraded to %s", *expectedVersion)
+		} else {
+			u.Status.Nodes[idx].Message = "reboot verified after resume"
+		}
+		return r.persistStatus(ctx, u)
+	}
+
+	// Ambiguous outcome (controller restarted or status write failed during
+	// Upgrading/Rebooting): perform one read-only verification check. Only
+	// advance if the new boot ID (and target version, for UpgradeOS) and
+	// cluster health are already confirmed; otherwise fail closed without
+	// replaying the mutating RPC.
+	liveAuth, err := r.verifyLiveAuthorization(ctx, u)
+	if err != nil {
+		return err
+	}
+	endpoint, ok := liveAuth.cfg.Endpoints[nodeName]
+	if !ok {
+		return fmt.Errorf("%w: node %q removed from grant config.endpoints", errValidationFailed, nodeName)
+	}
+	u.Status.Nodes[idx].Endpoint = endpoint
+
+	if u.Status.Nodes[idx].PreBootID != "" {
+		if err := r.checkNodePostOp(ctx, u, liveAuth, nodeName, endpoint, u.Status.Nodes[idx].PreBootID, expectedVersion); err == nil {
+			done := metav1.NewTime(r.now())
+			u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseSucceeded
+			u.Status.Nodes[idx].CompletedAt = &done
+			u.Status.Nodes[idx].Message = "operation outcome verified after controller restart"
+			return r.persistStatus(ctx, u)
+		}
+	}
+
+	msg := fmt.Sprintf("ambiguous dispatch outcome on node %s (dispatchedAt %s): refusing to replay operation",
+		nodeName, u.Status.Nodes[idx].DispatchedAt.UTC().Format(time.RFC3339))
+	u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
+	u.Status.Nodes[idx].Message = msg
+	_ = r.persistStatus(ctx, u)
+	return errors.New(msg)
+}
+
 func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, _ *authorizedContext) error {
 	if u.Spec.Reboot == nil {
 		return fmt.Errorf("%w: reboot spec is missing", errValidationFailed)
@@ -565,11 +715,21 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			continue
 		}
 
+		if u.Status.Nodes[i].DispatchedAt != nil {
+			if err := r.resumeOrFailDispatchedNode(ctx, u, i, nodeName, nil); err != nil {
+				return err
+			}
+			continue
+		}
+
 		liveAuth, err := r.verifyLiveAuthorization(ctx, u)
 		if err != nil {
 			return err
 		}
-		endpoint := liveAuth.cfg.Endpoints[nodeName]
+		endpoint, ok := liveAuth.cfg.Endpoints[nodeName]
+		if !ok {
+			return fmt.Errorf("%w: node %q removed from grant config.endpoints", errValidationFailed, nodeName)
+		}
 		u.Status.CurrentNode = nodeName
 		u.Status.Nodes[i].Endpoint = endpoint
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhasePreFlight
@@ -579,6 +739,23 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 		}
 
 		if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
+			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+			if errors.Is(err, errRequestCancelled) {
+				return err
+			}
+			r.setPreFlightCondition(u, false, err.Error())
+			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+			u.Status.Nodes[i].Message = err.Error()
+			_ = r.persistStatus(ctx, u)
+			return err
+		}
+
+		preBootID, err := r.readNodeBootID(ctx, u, liveAuth, endpoint)
+		if err != nil {
+			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+			if errors.Is(err, errRequestCancelled) {
+				return err
+			}
 			r.setPreFlightCondition(u, false, err.Error())
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
@@ -587,7 +764,21 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 		}
 		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy before rebooting %s", nodeName))
 
+		// Re-verify live authorization right before persisting the dispatch
+		// fence and minting os:operator, binding endpoint from THIS final check.
+		liveAuth, err = r.verifyLiveAuthorization(ctx, u)
+		if err != nil {
+			return err
+		}
+		endpoint, ok = liveAuth.cfg.Endpoints[nodeName]
+		if !ok {
+			return fmt.Errorf("%w: node %q removed from grant config.endpoints", errValidationFailed, nodeName)
+		}
+
 		now := metav1.NewTime(r.now())
+		u.Status.Nodes[i].Endpoint = endpoint
+		u.Status.Nodes[i].PreBootID = preBootID
+		u.Status.Nodes[i].DispatchedAt = &now
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseRebooting
 		u.Status.Nodes[i].StartedAt = &now
 		u.Status.Nodes[i].Message = fmt.Sprintf("rebooting (%s)", mode)
@@ -596,12 +787,11 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			return err
 		}
 
-		liveAuth, err = r.verifyLiveAuthorization(ctx, u)
-		if err != nil {
-			return err
-		}
-
 		if err := r.callReboot(ctx, u, liveAuth, endpoint, mode); err != nil {
+			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+			if errors.Is(err, errRequestCancelled) {
+				return err
+			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[i].Message = err.Error()
 			_ = r.persistStatus(ctx, u)
@@ -609,12 +799,12 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 		}
 
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseWaitingForReady
-		u.Status.Nodes[i].Message = "waiting for node services and cluster health"
+		u.Status.Nodes[i].Message = "waiting for reboot completion, services, and cluster health"
 		if err := r.persistStatus(ctx, u); err != nil {
 			return err
 		}
 
-		if err := r.waitForNodeHealthy(ctx, u, nodeName, endpoint, nil); err != nil {
+		if err := r.waitForNodeHealthy(ctx, u, nodeName, u.Status.Nodes[i].PreBootID, nil); err != nil {
 			if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID) || errors.Is(err, context.Canceled) {
 				return err
 			}
@@ -642,12 +832,25 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 	if u.Spec.UpgradeK8s == nil {
 		return fmt.Errorf("%w: upgradeK8s spec is missing", errValidationFailed)
 	}
+	if !u.Spec.UpgradeK8s.DryRun && len(u.Status.Nodes) > 0 && u.Status.Nodes[0].DispatchedAt != nil && u.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseSucceeded {
+		msg := fmt.Sprintf("ambiguous dispatch outcome for UpgradeK8s (dispatchedAt %s): refusing to replay operation",
+			u.Status.Nodes[0].DispatchedAt.UTC().Format(time.RFC3339))
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = msg
+		_ = r.persistStatus(ctx, u)
+		return errors.New(msg)
+	}
+
 	liveAuth, err := r.verifyLiveAuthorization(ctx, u)
 	if err != nil {
 		return err
 	}
 
 	if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
 		r.setPreFlightCondition(u, false, err.Error())
 		_ = r.persistStatus(ctx, u)
 		return err
@@ -660,6 +863,12 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 	}
 	u.Status.TargetVersion = targetVer.String()
 
+	// Final live recheck right before persisting the dispatch fence and
+	// calling UpgradeK8s, resolving the control-plane endpoint from THIS check.
+	liveAuth, err = r.verifyLiveAuthorization(ctx, u)
+	if err != nil {
+		return err
+	}
 	var nodeName string
 	if len(u.Spec.Nodes) > 0 {
 		nodeName = u.Spec.Nodes[0]
@@ -667,9 +876,16 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 		sorted := talos.SortedEndpointNames(liveAuth.cfg.Endpoints)
 		nodeName = sorted[0]
 	}
-	endpoint := liveAuth.cfg.Endpoints[nodeName]
+	endpoint, ok := liveAuth.cfg.Endpoints[nodeName]
+	if !ok {
+		return fmt.Errorf("%w: node %q removed from grant config.endpoints", errValidationFailed, nodeName)
+	}
+
 	u.Status.CurrentNode = nodeName
 	u.Status.Message = fmt.Sprintf("upgrading Kubernetes to %s", targetVer)
+	if u.Spec.UpgradeK8s.DryRun {
+		u.Status.Message = fmt.Sprintf("dry-run verifying Kubernetes upgrade to %s", targetVer)
+	}
 	if len(u.Status.Nodes) == 0 {
 		u.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
 			Name:     nodeName,
@@ -677,16 +893,15 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 		}}
 	}
 	now := metav1.NewTime(r.now())
+	u.Status.Nodes[0].Endpoint = endpoint
 	u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseUpgrading
 	u.Status.Nodes[0].ToVersion = targetVer.String()
 	u.Status.Nodes[0].StartedAt = &now
+	if !u.Spec.UpgradeK8s.DryRun {
+		u.Status.Nodes[0].DispatchedAt = &now
+	}
 	u.Status.Nodes[0].Message = u.Status.Message
 	if err := r.persistStatus(ctx, u); err != nil {
-		return err
-	}
-
-	liveAuth, err = r.verifyLiveAuthorization(ctx, u)
-	if err != nil {
 		return err
 	}
 
@@ -701,6 +916,10 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 		liveAuth.cfg.EffectiveMaxVersion(),
 	)
 	if err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
 		u.Status.CurrentVersion = fromVer
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].FromVersion = fromVer
@@ -715,7 +934,15 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 		if err := r.persistStatus(ctx, u); err != nil {
 			return err
 		}
-		if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
+		postAuth, err := r.verifyLiveAuthorization(ctx, u)
+		if err != nil {
+			return err
+		}
+		if err := r.checkClusterHealth(ctx, u, postAuth); err != nil {
+			err = r.classifyDeadlineErr(u, postAuth.expiresAt, err)
+			if errors.Is(err, errRequestCancelled) {
+				return err
+			}
 			u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 			u.Status.Nodes[0].Message = err.Error()
 			_ = r.persistStatus(ctx, u)
@@ -739,6 +966,14 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 	if r.EtcdSnapshotDir == "" {
 		return errors.New("etcd snapshots are disabled: --talos-etcd-snapshot-dir is not configured")
 	}
+	if len(u.Status.Nodes) > 0 && u.Status.Nodes[0].DispatchedAt != nil && u.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseSucceeded {
+		msg := fmt.Sprintf("ambiguous dispatch outcome for EtcdSnapshot on node %s (dispatchedAt %s): refusing to replay operation",
+			u.Status.Nodes[0].Name, u.Status.Nodes[0].DispatchedAt.UTC().Format(time.RFC3339))
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = msg
+		_ = r.persistStatus(ctx, u)
+		return errors.New(msg)
+	}
 
 	liveAuth, err := r.verifyLiveAuthorization(ctx, u)
 	if err != nil {
@@ -746,11 +981,15 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 	}
 
 	nodeName := u.Spec.Nodes[0]
-	endpoint := liveAuth.cfg.Endpoints[nodeName]
+	endpoint, ok := liveAuth.cfg.Endpoints[nodeName]
+	if !ok {
+		return fmt.Errorf("%w: node %q removed from grant config.endpoints", errValidationFailed, nodeName)
+	}
 
 	now := metav1.NewTime(r.now())
 	u.Status.CurrentNode = nodeName
 	u.Status.Nodes[0].Endpoint = endpoint
+	u.Status.Nodes[0].DispatchedAt = &now
 	u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSnapshotting
 	u.Status.Nodes[0].StartedAt = &now
 	u.Status.Nodes[0].Message = "taking etcd snapshot"
@@ -759,15 +998,20 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 		return err
 	}
 
-	liveAuth, err = r.verifyLiveAuthorization(ctx, u)
+	opCtx, cancel, err := r.grantDeadlineContext(ctx, liveAuth.expiresAt)
 	if err != nil {
 		return err
 	}
+	defer cancel()
 
 	maxBytes := liveAuth.cfg.EffectiveMaxSnapshotBytes()
 	cn := r.commonName(u, liveAuth.request.UID, "etcd-snapshot")
-	cli, cleanup, err := r.ClientFactory.ForRole(ctx, talos.RoleEtcdBackup, cn, liveAuth.expiresAt, []string{endpoint}, liveAuth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleEtcdBackup, cn, liveAuth.expiresAt, []string{endpoint}, liveAuth.cfg.ServerCAPEM())
 	if err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = err.Error()
 		_ = r.persistStatus(ctx, u)
@@ -776,13 +1020,19 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 	defer cleanup()
 
 	res, err := WriteEtcdSnapshot(r.EtcdSnapshotDir, nodeName, liveAuth.request.UID, r.now(), maxBytes, func(dst io.Writer) (int64, error) {
-		return cli.EtcdSnapshot(ctx, endpoint, dst, maxBytes)
+		return cli.EtcdSnapshot(opCtx, endpoint, dst, maxBytes)
 	})
 	if err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
+		log.FromContext(ctx).Error(err, "etcd snapshot failed", "node", nodeName)
+		safeMsg := SafeSnapshotError(err)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = err.Error()
+		u.Status.Nodes[0].Message = safeMsg
 		_ = r.persistStatus(ctx, u)
-		return err
+		return errors.New(safeMsg)
 	}
 
 	done := metav1.NewTime(r.now())
@@ -805,23 +1055,48 @@ func (r *Reconciler) commonName(u *v1alpha1.TalosUpgrade, reqUID types.UID, acti
 }
 
 func (r *Reconciler) readNodeVersion(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, endpoint string) (string, error) {
+	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
+	if err != nil {
+		return "", err
+	}
+	defer cancel()
 	cn := r.commonName(u, auth.request.UID, "reader")
-	cli, cleanup, err := r.ClientFactory.ForRole(ctx, talos.RoleReader, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return "", err
 	}
 	defer cleanup()
-	return cli.NodeVersion(ctx, endpoint)
+	return cli.NodeVersion(opCtx, endpoint)
+}
+
+func (r *Reconciler) readNodeBootID(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, endpoint string) (string, error) {
+	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
+	if err != nil {
+		return "", err
+	}
+	defer cancel()
+	cn := r.commonName(u, auth.request.UID, "boot-id")
+	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	return cli.NodeBootID(opCtx, endpoint)
 }
 
 func (r *Reconciler) callUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, endpoint, image string, mode v1alpha1.TalosRebootMode) error {
+	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
+	if err != nil {
+		return err
+	}
+	defer cancel()
 	cn := r.commonName(u, auth.request.UID, "upgrade-os")
-	cli, cleanup, err := r.ClientFactory.ForRole(ctx, talos.RoleAdmin, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleAdmin, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	return cli.UpgradeOS(ctx, endpoint, image, mode)
+	return cli.UpgradeOS(opCtx, endpoint, image, mode)
 }
 
 func (r *Reconciler) callUpgradeK8s(
@@ -834,65 +1109,146 @@ func (r *Reconciler) callUpgradeK8s(
 	maxMinorStep int,
 	maxVersion *talos.Semver,
 ) (string, string, error) {
-	cn := r.commonName(u, auth.request.UID, "upgrade-k8s")
-	cli, cleanup, err := r.ClientFactory.ForRole(ctx, talos.RoleAdmin, cn, auth.expiresAt, auth.endpoints, auth.cfg.ServerCAPEM())
+	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
+	if err != nil {
+		return "", "", err
+	}
+	defer cancel()
+
+	// Dry-run never mints os:admin; it runs strictly read-only with os:reader.
+	role := talos.RoleAdmin
+	action := "upgrade-k8s"
+	if dryRun {
+		role = talos.RoleReader
+		action = "upgrade-k8s-dryrun"
+	}
+	cn := r.commonName(u, auth.request.UID, action)
+	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, role, cn, auth.expiresAt, auth.endpoints, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return "", "", err
 	}
 	defer cleanup()
-	return cli.UpgradeK8s(ctx, endpoint, toVersion, dryRun, maxMinorStep, maxVersion)
+
+	var authorizeMutation func(context.Context) error
+	if !dryRun {
+		authorizeMutation = func(mutCtx context.Context) error {
+			liveAuth, vErr := r.verifyLiveAuthorization(mutCtx, u)
+			if vErr != nil {
+				return vErr
+			}
+			if !r.now().Before(liveAuth.expiresAt) {
+				return fmt.Errorf("%w: grant expired before UpgradeK8s mutation", errRequestCancelled)
+			}
+			return r.checkClusterHealth(mutCtx, u, liveAuth)
+		}
+	}
+
+	return cli.UpgradeK8s(opCtx, UpgradeK8sRequest{
+		ControlPlaneEndpoint: endpoint,
+		AllowedEndpoints:     auth.cfg.Endpoints,
+		ToVersion:            toVersion,
+		DryRun:               dryRun,
+		MaxMinorStep:         maxMinorStep,
+		MaxVersion:           maxVersion,
+		AuthorizeMutation:    authorizeMutation,
+	})
 }
 
 func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, endpoint string, mode v1alpha1.TalosRebootMode) error {
+	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
+	if err != nil {
+		return err
+	}
+	defer cancel()
 	cn := r.commonName(u, auth.request.UID, "reboot")
-	cli, cleanup, err := r.ClientFactory.ForRole(ctx, talos.RoleOperator, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleOperator, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	return cli.Reboot(ctx, endpoint, mode)
+	return cli.Reboot(opCtx, endpoint, mode)
 }
 
 func (r *Reconciler) checkClusterHealth(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
+	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+
 	cn := r.commonName(u, auth.request.UID, "health")
-	cli, cleanup, err := r.ClientFactory.ForRole(ctx, talos.RoleReader, cn, auth.expiresAt, auth.endpoints, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, auth.etcdEndpoints, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return fmt.Errorf("health check client: %w", err)
 	}
 	defer cleanup()
 
-	etcd, err := cli.EtcdHealth(ctx, auth.endpoints)
+	etcd, err := cli.EtcdHealth(opCtx, auth.etcdEndpoints)
 	if err != nil {
 		return fmt.Errorf("etcd health check failed: %w", err)
 	}
 	if etcd.Members <= 0 {
-		return errors.New("etcd health check failed: 0 members reported")
+		return errors.New("etcd health check failed: 0 voting members reported")
 	}
 	if auth.cfg.EffectiveRequireFullQuorum() {
 		if etcd.HealthyMembers < etcd.Members {
-			return fmt.Errorf("etcd quorum degraded: %d/%d members healthy", etcd.HealthyMembers, etcd.Members)
+			return fmt.Errorf("etcd quorum degraded: %d/%d voting members healthy", etcd.HealthyMembers, etcd.Members)
 		}
 	} else if etcd.HealthyMembers <= etcd.Members/2 {
-		return fmt.Errorf("etcd quorum lost: %d/%d members healthy", etcd.HealthyMembers, etcd.Members)
+		return fmt.Errorf("etcd quorum lost: %d/%d voting members healthy", etcd.HealthyMembers, etcd.Members)
 	}
 
 	if r.checkK8sNodes() {
-		if err := r.checkK8sNodesReady(ctx); err != nil {
+		expected := make(map[string]string, len(u.Spec.Nodes))
+		if u.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s && len(u.Spec.Nodes) == 0 {
+			for k, v := range auth.cfg.Endpoints {
+				expected[k] = v
+			}
+		} else {
+			for _, n := range u.Spec.Nodes {
+				if ep, ok := auth.cfg.Endpoints[n]; ok {
+					expected[n] = ep
+				}
+			}
+		}
+		if err := r.checkK8sNodesReady(opCtx, expected); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Reconciler) checkK8sNodesReady(ctx context.Context) error {
+func (r *Reconciler) checkK8sNodesReady(ctx context.Context, expectedTargets map[string]string) error {
 	var nodes corev1.NodeList
 	if err := r.reader().List(ctx, &nodes); err != nil {
 		return fmt.Errorf("list Kubernetes nodes for health check: %w", err)
 	}
+	if len(nodes.Items) == 0 {
+		return errors.New("kubernetes node readiness check failed: 0 nodes returned")
+	}
+
+	readyNames := make(map[string]struct{}, len(nodes.Items))
+	readyIPs := make(map[string]struct{}, len(nodes.Items))
 	for i := range nodes.Items {
-		if !isNodeReady(&nodes.Items[i]) {
-			return fmt.Errorf("kubernetes node %q is not Ready", nodes.Items[i].Name)
+		n := &nodes.Items[i]
+		if !isNodeReady(n) {
+			return fmt.Errorf("kubernetes node %q is not Ready", n.Name)
 		}
+		readyNames[n.Name] = struct{}{}
+		for _, addr := range n.Status.Addresses {
+			if addr.Type == corev1.NodeInternalIP && addr.Address != "" {
+				readyIPs[addr.Address] = struct{}{}
+			}
+		}
+	}
+	for targetName, targetEP := range expectedTargets {
+		if _, ok := readyNames[targetName]; ok {
+			continue
+		}
+		if _, ok := readyIPs[talos.EndpointHost(targetEP)]; ok {
+			continue
+		}
+		return fmt.Errorf("target node %q (%s) not found among Ready Kubernetes nodes", targetName, targetEP)
 	}
 	return nil
 }
@@ -910,7 +1266,7 @@ func (r *Reconciler) waitForNodeHealthy(
 	ctx context.Context,
 	u *v1alpha1.TalosUpgrade,
 	nodeName string,
-	endpoint string,
+	preBootID string,
 	expectedVersion *talos.Semver,
 ) error {
 	deadline := r.now().Add(r.nodeWaitTimeout())
@@ -924,17 +1280,33 @@ func (r *Reconciler) waitForNodeHealthy(
 		if err != nil {
 			return err
 		}
+		endpoint, ok := liveAuth.cfg.Endpoints[nodeName]
+		if !ok {
+			return fmt.Errorf("%w: node %q removed from grant config.endpoints", errValidationFailed, nodeName)
+		}
 
-		lastErr = r.checkNodePostOp(ctx, u, liveAuth, endpoint, expectedVersion)
+		lastErr = r.checkNodePostOp(ctx, u, liveAuth, nodeName, endpoint, preBootID, expectedVersion)
 		if lastErr == nil {
 			return nil
+		}
+		lastErr = r.classifyDeadlineErr(u, liveAuth.expiresAt, lastErr)
+		if errors.Is(lastErr, errRequestCancelled) {
+			return lastErr
 		}
 
 		if !r.now().Before(deadline) {
 			return fmt.Errorf("timed out waiting for node %s to become healthy: %w", nodeName, lastErr)
 		}
 
-		timer := time.NewTimer(r.pollInterval())
+		waitFor := r.pollInterval()
+		if rem := liveAuth.expiresAt.Sub(r.now()); rem < waitFor {
+			waitFor = rem
+		}
+		if waitFor <= 0 {
+			return fmt.Errorf("%w: AccessRequest grant expired while waiting for node %s", errRequestCancelled, nodeName)
+		}
+
+		timer := time.NewTimer(waitFor)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -948,18 +1320,37 @@ func (r *Reconciler) checkNodePostOp(
 	ctx context.Context,
 	u *v1alpha1.TalosUpgrade,
 	auth *authorizedContext,
+	nodeName string,
 	endpoint string,
+	preBootID string,
 	expectedVersion *talos.Semver,
 ) error {
+	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+
+	readerEndpoints := mergeUniqueEndpoints([]string{endpoint}, auth.etcdEndpoints)
 	cn := r.commonName(u, auth.request.UID, "verify")
-	cli, cleanup, err := r.ClientFactory.ForRole(ctx, talos.RoleReader, cn, auth.expiresAt, auth.endpoints, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, readerEndpoints, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
+	if preBootID != "" {
+		postBootID, err := cli.NodeBootID(opCtx, endpoint)
+		if err != nil {
+			return err
+		}
+		if postBootID == preBootID {
+			return fmt.Errorf("node %s has not completed reboot yet (still on boot ID %s)", nodeName, preBootID)
+		}
+	}
+
 	if expectedVersion != nil {
-		verRaw, err := cli.NodeVersion(ctx, endpoint)
+		verRaw, err := cli.NodeVersion(opCtx, endpoint)
 		if err != nil {
 			return err
 		}
@@ -972,27 +1363,27 @@ func (r *Reconciler) checkNodePostOp(
 		}
 	}
 
-	if err := cli.ServicesHealthy(ctx, endpoint); err != nil {
+	if err := cli.ServicesHealthy(opCtx, endpoint); err != nil {
 		return err
 	}
 
-	etcd, err := cli.EtcdHealth(ctx, auth.endpoints)
+	etcd, err := cli.EtcdHealth(opCtx, auth.etcdEndpoints)
 	if err != nil {
 		return err
 	}
 	if etcd.Members <= 0 {
-		return errors.New("etcd reported 0 members")
+		return errors.New("etcd reported 0 voting members")
 	}
 	if auth.cfg.EffectiveRequireFullQuorum() {
 		if etcd.HealthyMembers < etcd.Members {
-			return fmt.Errorf("etcd quorum %d/%d healthy", etcd.HealthyMembers, etcd.Members)
+			return fmt.Errorf("etcd quorum %d/%d voting members healthy", etcd.HealthyMembers, etcd.Members)
 		}
 	} else if etcd.HealthyMembers <= etcd.Members/2 {
-		return fmt.Errorf("etcd quorum %d/%d healthy", etcd.HealthyMembers, etcd.Members)
+		return fmt.Errorf("etcd quorum %d/%d voting members healthy", etcd.HealthyMembers, etcd.Members)
 	}
 
 	if r.checkK8sNodes() {
-		if err := r.checkK8sNodesReady(ctx); err != nil {
+		if err := r.checkK8sNodesReady(opCtx, map[string]string{nodeName: endpoint}); err != nil {
 			return err
 		}
 	}
@@ -1045,6 +1436,12 @@ func (r *Reconciler) finishTerminal(ctx context.Context, u *v1alpha1.TalosUpgrad
 	})
 
 	if err := r.persistStatus(ctx, u); err != nil {
+		if errors.Is(err, errUpgradeReplaced) || apierrors.IsNotFound(err) {
+			r.mu.Lock()
+			delete(r.cancelled, u.UID)
+			r.mu.Unlock()
+			return nil
+		}
 		return err
 	}
 	r.mu.Lock()
@@ -1058,11 +1455,15 @@ func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade
 	defer cancel()
 
 	// Re-fetch latest resourceVersion so status updates never fail on stale
-	// cache state while preserving our computed status.
+	// cache state while preserving our computed status, and verify UID identity
+	// so we never write status onto a deleted-and-recreated object.
 	desiredStatus := u.Status.DeepCopy()
 	var latest v1alpha1.TalosUpgrade
 	if err := r.reader().Get(writeCtx, client.ObjectKeyFromObject(u), &latest); err != nil {
 		return err
+	}
+	if latest.UID != u.UID || !latest.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (UID mismatch or deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
 	}
 	if latest.Status.Phase.IsTerminal() {
 		if !desiredStatus.Phase.IsTerminal() {

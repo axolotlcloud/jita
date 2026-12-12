@@ -345,6 +345,13 @@ spec:
                     completedAt:
                       format: date-time
                       type: string
+                    dispatchedAt:
+                      description: |-
+                        DispatchedAt is persisted immediately before invoking a mutating Talos
+                        RPC (UpgradeOS, UpgradeK8s, Reboot, or EtcdSnapshot) so a controller
+                        restart or failed status write never replays the operation.
+                      format: date-time
+                      type: string
                     endpoint:
                       type: string
                     fromVersion:
@@ -368,6 +375,12 @@ spec:
                       - Succeeded
                       - Failed
                       - Skipped
+                      type: string
+                    preBootID:
+                      description: |-
+                        PreBootID records the node's kernel boot ID read before dispatching a
+                        Reboot or UpgradeOS so the controller proves the node actually rebooted
+                        before advancing to the next node.
                       type: string
                     startedAt:
                       format: date-time

@@ -17,6 +17,26 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+// ErrSnapshotStorage marks internal filesystem/storage errors while persisting
+// an etcd snapshot. Callers must log the full wrapped error internally and
+// persist only SafeSnapshotError(err) in TalosUpgrade.status so host paths and
+// filesystem details are never exposed to requesters.
+var ErrSnapshotStorage = errors.New("etcd snapshot storage error")
+
+// SafeSnapshotError returns a requester-safe message for snapshot errors,
+// redacting internal filesystem paths and os.PathError details.
+func SafeSnapshotError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pathErr *os.PathError
+	var linkErr *os.LinkError
+	if errors.Is(err, ErrSnapshotStorage) || errors.As(err, &pathErr) || errors.As(err, &linkErr) {
+		return "etcd snapshot storage failed (see controller logs)"
+	}
+	return err.Error()
+}
+
 // EtcdSnapshotResult contains safe metadata for an etcd snapshot stored inside
 // the controller's configured snapshot directory. Raw snapshot bytes and full
 // filesystem paths are never exposed to requesters.
@@ -40,7 +60,7 @@ func WriteEtcdSnapshot(
 	fetch func(dst io.Writer) (int64, error),
 ) (EtcdSnapshotResult, error) {
 	if dir == "" || !filepath.IsAbs(dir) {
-		return EtcdSnapshotResult{}, fmt.Errorf("etcd snapshot directory %q must be an absolute path", dir)
+		return EtcdSnapshotResult{}, fmt.Errorf("%w: etcd snapshot directory %q must be an absolute path", ErrSnapshotStorage, dir)
 	}
 	if maxBytes <= 0 {
 		return EtcdSnapshotResult{}, errors.New("maxBytes must be positive")
@@ -57,7 +77,7 @@ func WriteEtcdSnapshot(
 
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return EtcdSnapshotResult{}, fmt.Errorf("open etcd snapshot directory %q: %w", dir, err)
+		return EtcdSnapshotResult{}, fmt.Errorf("%w: open etcd snapshot directory %q: %w", ErrSnapshotStorage, dir, err)
 	}
 	defer func() { _ = root.Close() }()
 
@@ -67,7 +87,7 @@ func WriteEtcdSnapshot(
 
 	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return EtcdSnapshotResult{}, fmt.Errorf("create temp snapshot file %q: %w", tmpName, err)
+		return EtcdSnapshotResult{}, fmt.Errorf("%w: create temp snapshot file %q: %w", ErrSnapshotStorage, tmpName, err)
 	}
 	cleanupTmp := true
 	defer func() {
@@ -94,13 +114,13 @@ func WriteEtcdSnapshot(
 		return EtcdSnapshotResult{}, errors.New("etcd snapshot stream returned 0 bytes")
 	}
 	if err := f.Sync(); err != nil {
-		return EtcdSnapshotResult{}, fmt.Errorf("sync snapshot file: %w", err)
+		return EtcdSnapshotResult{}, fmt.Errorf("%w: sync snapshot file: %w", ErrSnapshotStorage, err)
 	}
 	if err := f.Close(); err != nil {
-		return EtcdSnapshotResult{}, fmt.Errorf("close snapshot file: %w", err)
+		return EtcdSnapshotResult{}, fmt.Errorf("%w: close snapshot file: %w", ErrSnapshotStorage, err)
 	}
 	if err := root.Rename(tmpName, finalName); err != nil {
-		return EtcdSnapshotResult{}, fmt.Errorf("commit snapshot file %q: %w", finalName, err)
+		return EtcdSnapshotResult{}, fmt.Errorf("%w: commit snapshot file %q: %w", ErrSnapshotStorage, finalName, err)
 	}
 	cleanupTmp = false
 
