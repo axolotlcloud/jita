@@ -2,12 +2,15 @@ package upgrade
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -2490,12 +2493,7 @@ func TestReconcilerRound4Invariants(t *testing.T) {
 		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &after); err != nil {
 			t.Fatal(err)
 		}
-		if after.Status.Phase != expectedStatus.Phase ||
-			after.Status.Message != expectedStatus.Message ||
-			!sameMetaTime(after.Status.CompletedAt, expectedStatus.CompletedAt) ||
-			len(after.Status.Conditions) != len(expectedStatus.Conditions) ||
-			after.Status.Conditions[0].Message != expectedStatus.Conditions[0].Message ||
-			after.Status.Conditions[0].Reason != expectedStatus.Conditions[0].Reason {
+		if !reflect.DeepEqual(after.Status, expectedStatus) {
 			t.Fatalf("live Cancelled status was mutated!\nwant: %+v\ngot:  %+v", expectedStatus, after.Status)
 		}
 	})
@@ -2939,8 +2937,189 @@ func TestReconcilerRound4Invariants(t *testing.T) {
 			if final.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
 				t.Fatalf("expected eventual Succeeded after conflict exhaustion retry, got %s (%s)", final.Status.Phase, final.Status.Message)
 			}
-			if final.Status.EtcdSnapshot == nil || final.Status.EtcdSnapshot.FileName != entries[0].Name() || final.Status.EtcdSnapshot.SizeBytes != int64(len(cluster.snapshotData)) || final.Status.EtcdSnapshot.SHA256 == "" {
-				t.Fatalf("expected populated EtcdSnapshot metadata, got %+v", final.Status.EtcdSnapshot)
+			sum := sha256.Sum256(cluster.snapshotData)
+			wantSnap := v1alpha1.TalosEtcdSnapshotStatus{
+				Node:      "cp-1",
+				SizeBytes: int64(len(cluster.snapshotData)),
+				SHA256:    hex.EncodeToString(sum[:]),
+				FileName:  entries[0].Name(),
+			}
+			if final.Status.EtcdSnapshot == nil || *final.Status.EtcdSnapshot != wantSnap {
+				t.Fatalf("expected exact EtcdSnapshot metadata %+v, got %+v", wantSnap, final.Status.EtcdSnapshot)
+			}
+		})
+
+		for _, tc := range []struct {
+			name   string
+			mutate func(live *v1alpha1.TalosUpgrade)
+			verify func(t *testing.T, stored *v1alpha1.TalosUpgrade)
+		}{
+			{
+				name: "known-completion recovery rejects AccessRequestName drift on 409",
+				mutate: func(live *v1alpha1.TalosUpgrade) {
+					live.Status.AccessRequestName = "other-access-request"
+				},
+				verify: func(t *testing.T, stored *v1alpha1.TalosUpgrade) {
+					if stored.Status.AccessRequestName != "other-access-request" {
+						t.Fatalf("expected changed AccessRequestName preserved, got %q", stored.Status.AccessRequestName)
+					}
+				},
+			},
+			{
+				name: "known-completion recovery rejects Grant drift on 409",
+				mutate: func(live *v1alpha1.TalosUpgrade) {
+					live.Status.Grant = "other-grant"
+				},
+				verify: func(t *testing.T, stored *v1alpha1.TalosUpgrade) {
+					if stored.Status.Grant != "other-grant" {
+						t.Fatalf("expected changed Grant preserved, got %q", stored.Status.Grant)
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+					operation: v1alpha1.TalosOperationEtcdSnapshot,
+					nodes:     []string{"cp-1"},
+					snapshot:  &v1alpha1.TalosEtcdSnapshotSpec{},
+					grantCfg: map[string]any{
+						"mode":      "controller",
+						"operation": "EtcdSnapshot",
+						"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+					},
+				})
+				cluster.snapshotData = []byte("fake-etcd-snapshot-bytes")
+				rec.EtcdSnapshotDir = t.TempDir()
+
+				flakyCli := &failNthStatusUpdateClient{
+					Client: fc,
+					failOn: 3,
+					err:    apierrors.NewTimeoutError("transient apiserver status timeout", 1),
+				}
+				rec.Client = flakyCli
+				rec.APIReader = flakyCli
+
+				_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+				if !errors.Is(err, errStatusPersist) {
+					t.Fatalf("expected errStatusPersist on post-snapshot write #3, got %v", err)
+				}
+
+				mutated := false
+				hookCli := &beforeStatusUpdateClient{
+					Client: fc,
+					beforeUpdate: func(ctx context.Context, obj *v1alpha1.TalosUpgrade) {
+						if mutated {
+							return
+						}
+						mutated = true
+						var live v1alpha1.TalosUpgrade
+						if err := fc.Get(ctx, client.ObjectKeyFromObject(obj), &live); err != nil {
+							t.Errorf("get live TalosUpgrade in hook: %v", err)
+							return
+						}
+						tc.mutate(&live)
+						if err := fc.Status().Update(ctx, &live); err != nil {
+							t.Errorf("mutate live binding in hook: %v", err)
+						}
+					},
+				}
+				rec.Client = hookCli
+				rec.APIReader = hookCli
+
+				res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+				if err != nil {
+					t.Fatalf("Reconcile 2 with binding drift on 409: %v", err)
+				}
+				if res2.RequeueAfter == 0 {
+					t.Fatalf("expected requeue after binding drift on 409, got %+v", res2)
+				}
+				var stored v1alpha1.TalosUpgrade
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &stored); err != nil {
+					t.Fatal(err)
+				}
+				if stored.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+					t.Fatalf("expected Running preserved (never Succeeded under drifted binding), got %s (%s)", stored.Status.Phase, stored.Status.Message)
+				}
+				if stored.Status.EtcdSnapshot != nil {
+					t.Fatalf("stale snapshot metadata must not be written under drifted binding, got %+v", stored.Status.EtcdSnapshot)
+				}
+				tc.verify(t, &stored)
+			})
+		}
+
+		t.Run("known-completion recovery does not publish Succeeded on an already-deleting upgrade", func(t *testing.T) {
+			fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+				operation: v1alpha1.TalosOperationEtcdSnapshot,
+				nodes:     []string{"cp-1"},
+				snapshot:  &v1alpha1.TalosEtcdSnapshotSpec{},
+				grantCfg: map[string]any{
+					"mode":      "controller",
+					"operation": "EtcdSnapshot",
+					"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+				},
+			})
+			cluster.snapshotData = []byte("fake-etcd-snapshot-bytes")
+			rec.EtcdSnapshotDir = t.TempDir()
+
+			flakyCli := &failNthStatusUpdateClient{
+				Client: fc,
+				failOn: 3,
+				err:    apierrors.NewTimeoutError("transient apiserver status timeout", 1),
+			}
+			rec.Client = flakyCli
+			rec.APIReader = flakyCli
+
+			_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+			if !errors.Is(err, errStatusPersist) {
+				t.Fatalf("expected errStatusPersist on post-snapshot write #3, got %v", err)
+			}
+
+			// Add a finalizer and delete the object so DeletionTimestamp is set
+			// before the recovery GET runs.
+			var deleting v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &deleting); err != nil {
+				t.Fatal(err)
+			}
+			deleting.Finalizers = []string{"jita.axolotl.cloud/test-hold"}
+			if err := fc.Update(context.Background(), &deleting); err != nil {
+				t.Fatal(err)
+			}
+			if err := fc.Delete(context.Background(), &deleting); err != nil {
+				t.Fatal(err)
+			}
+
+			statusUpdates := 0
+			hookCli := &beforeStatusUpdateClient{
+				Client: fc,
+				beforeUpdate: func(_ context.Context, _ *v1alpha1.TalosUpgrade) {
+					statusUpdates++
+				},
+			}
+			rec.Client = hookCli
+			rec.APIReader = hookCli
+
+			res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+			if err != nil {
+				t.Fatalf("Reconcile 2 on already-deleting upgrade: %v", err)
+			}
+			if res2.RequeueAfter != 0 {
+				t.Fatalf("expected clean no-op without requeue on deleting upgrade, got %+v", res2)
+			}
+			if statusUpdates != 0 {
+				t.Fatalf("expected zero status PUTs on deleting upgrade, got %d", statusUpdates)
+			}
+			var stored v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+				t.Fatalf("expected status left untouched (Running), got %s", stored.Status.Phase)
+			}
+			if stored.Status.EtcdSnapshot != nil {
+				t.Fatalf("expected no snapshot metadata published on deleting upgrade, got %+v", stored.Status.EtcdSnapshot)
+			}
+			if _, ok := rec.getPendingCompletion(stored.UID, stored.Status.AccessRequestUID); ok {
+				t.Fatalf("expected pendingCompletion cleared for deleting upgrade")
 			}
 		})
 	})

@@ -54,20 +54,24 @@ type cancelKey struct {
 }
 
 type pendingCompletion struct {
-	operation          v1alpha1.TalosUpgradeOperation
-	accessRequestUID   types.UID
-	approvedPlanDigest string
-	nodeCount          int
-	dispatchedAt       metav1.Time
-	nodeName           string
-	endpoint           string
-	completedAt        metav1.Time
-	nodeMessage        string
-	statusMessage      string
-	fromVersion        string
-	toVersion          string
-	etcdSnapshot       *v1alpha1.TalosEtcdSnapshotStatus
-	recordedAt         time.Time
+	operation             v1alpha1.TalosUpgradeOperation
+	accessRequestName     string
+	accessRequestUID      types.UID
+	grant                 string
+	approvedPlanDigest    string
+	approvedEndpoints     map[string]string
+	approvedEtcdEndpoints []string
+	nodeCount             int
+	dispatchedAt          metav1.Time
+	nodeName              string
+	endpoint              string
+	completedAt           metav1.Time
+	nodeMessage           string
+	statusMessage         string
+	fromVersion           string
+	toVersion             string
+	etcdSnapshot          *v1alpha1.TalosEtcdSnapshotStatus
+	recordedAt            time.Time
 }
 
 // LiveGrantVerifier runs the core AccessRequest live authorization check
@@ -203,8 +207,12 @@ func (r *Reconciler) recordPendingCompletion(u *v1alpha1.TalosUpgrade, pc pendin
 		return
 	}
 	key := cancelKey{upgradeUID: u.UID, accessRequestUID: u.Status.AccessRequestUID}
+	pc.accessRequestName = u.Status.AccessRequestName
 	pc.accessRequestUID = u.Status.AccessRequestUID
+	pc.grant = u.Status.Grant
 	pc.approvedPlanDigest = u.Status.ApprovedPlanDigest
+	pc.approvedEndpoints = maps.Clone(u.Status.ApprovedEndpoints)
+	pc.approvedEtcdEndpoints = slices.Clone(u.Status.ApprovedEtcdEndpoints)
 	pc.nodeCount = len(u.Status.Nodes)
 	pc.recordedAt = r.now()
 	if pc.etcdSnapshot != nil {
@@ -235,6 +243,8 @@ func (r *Reconciler) getPendingCompletion(upgradeUID, accessRequestUID types.UID
 		delete(r.pendingCompletions, key)
 		return pendingCompletion{}, false
 	}
+	pc.approvedEndpoints = maps.Clone(pc.approvedEndpoints)
+	pc.approvedEtcdEndpoints = slices.Clone(pc.approvedEtcdEndpoints)
 	if pc.etcdSnapshot != nil {
 		pc.etcdSnapshot = pc.etcdSnapshot.DeepCopy()
 	}
@@ -266,10 +276,15 @@ func (r *Reconciler) prunePendingCompletionsLocked(now time.Time) {
 }
 
 func pendingCompletionMatches(u *v1alpha1.TalosUpgrade, pc pendingCompletion) bool {
-	if u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning ||
+	if !u.DeletionTimestamp.IsZero() ||
+		u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning ||
 		u.Spec.Operation != pc.operation ||
+		u.Status.AccessRequestName != pc.accessRequestName ||
 		u.Status.AccessRequestUID != pc.accessRequestUID ||
+		u.Status.Grant != pc.grant ||
 		u.Status.ApprovedPlanDigest != pc.approvedPlanDigest ||
+		!maps.Equal(u.Status.ApprovedEndpoints, pc.approvedEndpoints) ||
+		!slices.Equal(u.Status.ApprovedEtcdEndpoints, pc.approvedEtcdEndpoints) ||
 		len(u.Status.Nodes) != pc.nodeCount ||
 		len(u.Status.Nodes) == 0 {
 		return false
@@ -306,6 +321,10 @@ func (r *Reconciler) matchPendingCompletion(u *v1alpha1.TalosUpgrade) (pendingCo
 // conflict-retry exhaustion, the pending completion is retained so the next
 // reconcile can finish once contention clears.
 func (r *Reconciler) finishPendingCompletion(ctx context.Context, u *v1alpha1.TalosUpgrade, pc pendingCompletion) error {
+	if !u.DeletionTimestamp.IsZero() {
+		r.clearUpgradeState(u.UID, pc.accessRequestUID)
+		return nil
+	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
 	defer cancel()
 
@@ -521,6 +540,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
+	}
+
+	if !u.DeletionTimestamp.IsZero() {
+		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
+		return ctrl.Result{}, nil
 	}
 
 	if u.Status.Phase.IsTerminal() {
@@ -2105,6 +2129,9 @@ func upgradePhaseRank(p v1alpha1.TalosUpgradePhase) int {
 // grant binding, Running phase, and exact fence/progress status are unchanged,
 // never clobbering newer dispatch, completion, or cancellation.
 func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int, msg string) error {
+	if !u.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
+	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
 	defer cancel()
 
@@ -2262,6 +2289,9 @@ func (r *Reconciler) persistFailure(ctx context.Context, u *v1alpha1.TalosUpgrad
 }
 
 func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	if !u.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
+	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
 	defer cancel()
 
