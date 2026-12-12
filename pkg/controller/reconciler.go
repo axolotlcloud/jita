@@ -763,6 +763,30 @@ func (r *AccessRequestReconciler) reconcileApproved(
 			fmt.Sprintf("request was not approved within %s", r.pendingTimeout()))
 	}
 
+	// Enforce any tightened catalog duration limit on an already-prepared
+	// request BEFORE live dependency reads (ServiceAccount, IdentitySource,
+	// AccessProvider) and BEFORE awaitingValidation requeues, so a pre-existing
+	// binding can never outlive the shortened deadline while waiting on a
+	// lagging AccessProvider or stalled read.
+	preparedStatusDirty := false
+	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
+	if found && ar.Status.Provider == p.Name() && ar.Status.GrantedAt != nil && ar.Status.ExpiresAt != nil {
+		if tightenedLimit, ok := r.approvedCatalogDeadline(ar, grant); ok && ar.Status.ExpiresAt.After(tightenedLimit) {
+			expiresAt := metav1.NewTime(tightenedLimit)
+			ar.Status.ExpiresAt = &expiresAt
+			preparedStatusDirty = true
+			tightCtx, tightCancel, alive := r.activeGrantContext(ctx, tightenedLimit)
+			if !alive {
+				if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
+					return ctrl.Result{}, revErr
+				}
+				return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
+			}
+			defer tightCancel()
+			ctx = tightCtx
+		}
+	}
+
 	if uidOK, uidMsg, err := r.checkRequesterUID(ctx, ar); err != nil {
 		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "check requester ServiceAccount UID failed; retrying before expiry")
 	} else if !uidOK {
@@ -779,7 +803,6 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "MissingApprover", "approved request has no recorded approvals")
 	}
 
-	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
 	if !found {
 		msg := fmt.Sprintf("grant %q is not in the AccessCatalog", ar.Spec.Grant)
 		logger.Info("denying approved request that failed AccessCatalog validation", "reason", msg)
@@ -823,34 +846,6 @@ func (r *AccessRequestReconciler) reconcileApproved(
 			return ctrl.Result{}, revErr
 		}
 		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
-	}
-
-	// If step 1 previously recorded grantedAt/expiresAt and the catalog has
-	// since shortened the allowed duration, tighten expiresAt and ctx right
-	// away so subsequent validation, cleanup, and status writes cannot outlive
-	// the shortened expiry.
-	preparedStatusDirty := false
-	if ar.Status.Provider == p.Name() && ar.Status.GrantedAt != nil && ar.Status.ExpiresAt != nil {
-		now := r.now().UTC().Truncate(time.Second)
-		start := ar.Status.GrantedAt.Time
-		if start.After(now) {
-			start = now
-		}
-		limit := start.Add(validated.Duration).Truncate(time.Second)
-		if ar.Status.ExpiresAt.After(limit) {
-			expiresAt := metav1.NewTime(limit)
-			ar.Status.ExpiresAt = &expiresAt
-			preparedStatusDirty = true
-			tightCtx, tightCancel, ok := r.activeGrantContext(ctx, limit)
-			if !ok {
-				if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
-					return ctrl.Result{}, revErr
-				}
-				return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
-			}
-			defer tightCancel()
-			ctx = tightCtx
-		}
 	}
 
 	validCount, reason, msg, err := r.validateApprovals(ctx, ac, ar, true)
@@ -1209,6 +1204,32 @@ func (r *AccessRequestReconciler) evaluateLiveGrant(ctx context.Context, ar *v1a
 	return res
 }
 
+// approvedCatalogDeadline computes the tightest enforceable expiry for an
+// already-prepared Approved request directly from the current AccessCatalog
+// grant, before any live ServiceAccount, IdentitySource, or AccessProvider
+// reads run.
+func (r *AccessRequestReconciler) approvedCatalogDeadline(ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) (time.Time, bool) {
+	if ar.Status.GrantedAt == nil {
+		return time.Time{}, false
+	}
+	effective := grant.DefaultDuration.Duration
+	if ar.Spec.Duration != nil {
+		effective = ar.Spec.Duration.Duration
+	}
+	if grant.MaxDuration.Duration > 0 && (effective <= 0 || effective > grant.MaxDuration.Duration) {
+		effective = grant.MaxDuration.Duration
+	}
+	if effective <= 0 || effective > catalog.MaxDuration {
+		effective = catalog.MaxDuration
+	}
+	now := r.now().UTC().Truncate(time.Second)
+	start := ar.Status.GrantedAt.Time
+	if start.After(now) {
+		start = now
+	}
+	return start.Add(effective).Truncate(time.Second), true
+}
+
 // evaluateGrantedState validates a Granted AccessRequest against ac and live
 // uncached ServiceAccount, IdentitySource, AccessProvider, and provider rules.
 func (r *AccessRequestReconciler) evaluateGrantedState(
@@ -1217,6 +1238,53 @@ func (r *AccessRequestReconciler) evaluateGrantedState(
 	ac *v1alpha1.AccessCatalog,
 	p provider.Provider,
 ) liveGrantCheck {
+	// Enforce pure in-memory catalog duration/presence checks BEFORE any live
+	// dependency reads (ServiceAccount, IdentitySource, AccessProvider) so a
+	// tightened maxDuration or removed/moved grant revokes immediately even if
+	// a dependency read is slow or AccessProvider acceptance is lagging.
+	if ar.Status.GrantRef == "" {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseExpired,
+			revokeReason: "GrantMissing",
+			revokeMsg:    "grantRef is empty",
+		}
+	}
+	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
+	if !found {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonCatalogChanged,
+			revokeMsg:    fmt.Sprintf("grant %q is not in the AccessCatalog", ar.Spec.Grant),
+		}
+	}
+	if grant.Provider != p.Name() {
+		return liveGrantCheck{
+			revokePhase:  v1alpha1.PhaseRevoked,
+			revokeReason: ReasonCatalogChanged,
+			revokeMsg:    fmt.Sprintf("grant %q is now fulfilled by provider %q", grant.Name, grant.Provider),
+		}
+	}
+	if grant.MaxDuration.Duration > 0 {
+		effective := grant.DefaultDuration.Duration
+		if ar.Spec.Duration != nil {
+			effective = ar.Spec.Duration.Duration
+		}
+		if effective > grant.MaxDuration.Duration || effective > catalog.MaxDuration {
+			return liveGrantCheck{
+				revokePhase:  v1alpha1.PhaseRevoked,
+				revokeReason: ReasonCatalogChanged,
+				revokeMsg:    fmt.Sprintf("duration %s exceeds maxDuration %s for grant %q", effective, grant.MaxDuration.Duration, grant.Name),
+			}
+		}
+		if msg, ok := r.checkExpiry(ar, grant.MaxDuration.Duration); !ok {
+			return liveGrantCheck{
+				revokePhase:  v1alpha1.PhaseRevoked,
+				revokeReason: ReasonMaxDurationExceeded,
+				revokeMsg:    msg,
+			}
+		}
+	}
+
 	if uidOK, uidMsg, err := r.checkRequesterUID(ctx, ar); err != nil {
 		return liveGrantCheck{transientErr: err}
 	} else if !uidOK {
@@ -1265,29 +1333,6 @@ func (r *AccessRequestReconciler) evaluateGrantedState(
 		}
 	}
 
-	if ar.Status.GrantRef == "" {
-		return liveGrantCheck{
-			revokePhase:  v1alpha1.PhaseExpired,
-			revokeReason: "GrantMissing",
-			revokeMsg:    "grantRef is empty",
-		}
-	}
-
-	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
-	if !found {
-		return liveGrantCheck{
-			revokePhase:  v1alpha1.PhaseRevoked,
-			revokeReason: ReasonCatalogChanged,
-			revokeMsg:    fmt.Sprintf("grant %q is not in the AccessCatalog", ar.Spec.Grant),
-		}
-	}
-	if grant.Provider != p.Name() {
-		return liveGrantCheck{
-			revokePhase:  v1alpha1.PhaseRevoked,
-			revokeReason: ReasonCatalogChanged,
-			revokeMsg:    fmt.Sprintf("grant %q is now fulfilled by provider %q", grant.Name, grant.Provider),
-		}
-	}
 	acceptance, ap, _, rejectMsg, accErr := r.checkGrantAccepted(ctx, ac, grant)
 	if accErr != nil {
 		return liveGrantCheck{transientErr: accErr}

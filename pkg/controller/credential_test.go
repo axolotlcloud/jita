@@ -4187,10 +4187,11 @@ func TestShortenedExpiryPreparedStatusStallAfterCommitRevokesAtNewExpiry(t *test
 	}
 
 	now := time.Now().UTC()
-	// Pick a whole-second shortened expiry ~400ms..1300ms in the future so it
-	// is strictly earlier than the old 10m expiresAt and reconcileTimeout (10s).
+	// Pick a whole-second shortened expiry ~700ms..1700ms in the future so it
+	// is strictly earlier than the old 10m expiresAt and reconcileTimeout (10s)
+	// while reliably giving the worker time to reach step 1's Status().Update.
 	newExpiresAt := now.Truncate(time.Second).Add(time.Second)
-	if newExpiresAt.Sub(now) < 400*time.Millisecond {
+	if newExpiresAt.Sub(now) < 700*time.Millisecond {
 		newExpiresAt = newExpiresAt.Add(time.Second)
 	}
 	grantedAt := metav1.NewTime(newExpiresAt.Add(-10 * time.Second))
@@ -4579,4 +4580,318 @@ func TestPublishStatusRecoveryStalledGetDoesNotDelayFullCleanupAtExpiry(t *testi
 			}
 		})
 	}
+}
+
+// TestShortenedExpiryStaleAcceptanceRevokesAtNewExpiry verifies that when the
+// AccessCatalog shortens a grant's duration while AccessProvider acceptance is
+// still at the previous catalog generation:
+//   - an Approved request with a pre-existing ClusterRoleBinding revokes that
+//     binding right at the new shortened expiry without any AccessProvider
+//     update (and without allowing a new Grant before acceptance);
+//   - a Granted request whose catalog maxDuration was tightened revokes
+//     immediately before any blocking ServiceAccount/AccessProvider reads.
+func TestShortenedExpiryStaleAcceptanceRevokesAtNewExpiry(t *testing.T) {
+	origReconcile := reconcileTimeout
+	origRollback := publishRollbackTimeout
+	reconcileTimeout = 10 * time.Second
+	publishRollbackTimeout = 2 * time.Second
+	t.Cleanup(func() {
+		reconcileTimeout = origReconcile
+		publishRollbackTimeout = origRollback
+	})
+
+	newScheme := func(t *testing.T) *runtime.Scheme {
+		t.Helper()
+		s := runtime.NewScheme()
+		for _, add := range []func(*runtime.Scheme) error{
+			corev1.AddToScheme,
+			rbacv1.AddToScheme,
+			v1alpha1.AddToScheme,
+		} {
+			if err := add(s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return s
+	}
+
+	t.Run("Approved with stale acceptance and pre-existing binding revokes at new expiry", func(t *testing.T) {
+		scheme := newScheme(t)
+
+		now := time.Now().UTC()
+		newExpiresAt := now.Truncate(time.Second).Add(time.Second)
+		if newExpiresAt.Sub(now) < 400*time.Millisecond {
+			newExpiresAt = newExpiresAt.Add(time.Second)
+		}
+		grantedAt := metav1.NewTime(newExpiresAt.Add(-10 * time.Second))
+		oldExpires := metav1.NewTime(grantedAt.Add(10 * time.Minute))
+		approvedAt := metav1.NewTime(grantedAt.Add(-time.Second))
+
+		reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+		sa := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+		}
+		// Catalog is at Generation 2 with shortened 10s defaultDuration,
+		// while AccessProvider is still at ObservedCatalogGeneration 1.
+		grant := v1alpha1.CatalogGrant{
+			Name:            "cluster-reader",
+			Provider:        "kubernetes",
+			Target:          v1alpha1.TargetNone,
+			DefaultDuration: metav1.Duration{Duration: 10 * time.Second},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"view"}`)},
+		}
+		ac := &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 2},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+				Approvers: testApprovers(),
+				Grants:    []v1alpha1.CatalogGrant{grant},
+			},
+		}
+		ap := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubernetes"},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+			},
+			Status: v1alpha1.AccessProviderStatus{
+				ObservedCatalogUID:        string(ac.UID),
+				ObservedCatalogGeneration: 1, // lagging behind ac.Generation == 2
+				Grants: []v1alpha1.GrantValidationStatus{{
+					Name:               grant.Name,
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+					},
+				}},
+			},
+		}
+
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "shortened-stale-accept",
+				Namespace:         "jita",
+				UID:               types.UID("uid-shortened-stale-accept"),
+				Generation:        1,
+				CreationTimestamp: metav1.NewTime(approvedAt.Add(-time.Second)),
+			},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        grant.Name,
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Subject:      subjectDetailsFor("agent-sub", reqSA),
+				Reason:       "shortened expiry stale acceptance regression",
+			},
+			Status: v1alpha1.AccessRequestStatus{
+				Phase:      v1alpha1.PhaseApproved,
+				Provider:   "kubernetes",
+				ApprovedAt: &approvedAt,
+				GrantedAt:  &grantedAt,
+				ExpiresAt:  &oldExpires,
+				Approvals: []v1alpha1.Approval{{
+					By:         "kubernetes:alice",
+					RecordedBy: "alice",
+					Entry:      "alice",
+					At:         approvedAt,
+					Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+				}},
+			},
+		}
+
+		rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+		kp := &kubeprovider.Provider{Client: rawFC, APIReader: rawFC}
+		grantRef := kp.NewGrantRef(ar, grant)
+		ar.Status.GrantRef = grantRef
+		if err := rawFC.Status().Update(context.Background(), ar); err != nil {
+			t.Fatalf("seed AR grantRef: %v", err)
+		}
+		if err := kp.Grant(context.Background(), provider.GrantContext{
+			Request:           ar,
+			Grant:             grant,
+			Requester:         ar.Spec.Requester,
+			GrantRef:          grantRef,
+			ExpiresAt:         oldExpires.Time,
+			CatalogUID:        ac.UID,
+			CatalogGeneration: 1,
+		}); err != nil {
+			t.Fatalf("seed pre-existing ClusterRoleBinding: %v", err)
+		}
+		crbName := strings.TrimPrefix(grantRef, "clusterrolebinding/")
+
+		rec := &AccessRequestReconciler{
+			Client:    rawFC,
+			APIReader: rawFC,
+			Namespace: "jita",
+			Providers: []provider.Provider{kp},
+		}
+
+		skip := true
+		c, err := ctrlcontroller.NewUnmanaged("shortened-stale-accept", ctrlcontroller.Options{
+			Reconciler:         rec,
+			SkipNameValidation: &skip,
+		})
+		if err != nil {
+			t.Fatalf("NewUnmanaged: %v", err)
+		}
+		events := make(chan event.GenericEvent, 2)
+		if err := c.Watch(source.Channel(events, &handler.EnqueueRequestForObject{})); err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- c.Start(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("controller exited with error: %v", err)
+			}
+		})
+
+		start := time.Now()
+		events <- event.GenericEvent{Object: ar}
+
+		// Never update AccessProvider; the pre-existing ClusterRoleBinding
+		// must disappear right at newExpiresAt (never Granted before
+		// acceptance, never surviving past newExpiresAt).
+		waitUntil(t, time.Until(newExpiresAt)+1200*time.Millisecond, "pre-existing ClusterRoleBinding revoked at shortened expiry despite stale AccessProvider", func() bool {
+			if !apierrors.IsNotFound(rawFC.Get(context.Background(), client.ObjectKey{Name: crbName}, &rbacv1.ClusterRoleBinding{})) {
+				return false
+			}
+			var cur v1alpha1.AccessRequest
+			if err := rawFC.Get(context.Background(), client.ObjectKeyFromObject(ar), &cur); err != nil {
+				return false
+			}
+			return cur.Status.Phase == v1alpha1.PhaseExpired
+		})
+		if elapsed := time.Since(start); elapsed >= 3*time.Second {
+			t.Fatalf("expected revocation right at new expiry (not 10m old expiry), took %s", elapsed)
+		}
+	})
+
+	t.Run("Granted with tightened maxDuration revokes immediately before blocked ServiceAccount read", func(t *testing.T) {
+		scheme := newScheme(t)
+		now := time.Now().UTC().Truncate(time.Second)
+		grantedAt := metav1.NewTime(now.Add(-2 * time.Minute))
+		expiresAt := now.Add(10 * time.Minute)
+		expires := metav1.NewTime(expiresAt)
+		approvedAt := metav1.NewTime(grantedAt.Add(-time.Second))
+
+		reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+		sa := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+		}
+		// Tightened maxDuration (5m) is shorter than the granted 12m window.
+		grant := v1alpha1.CatalogGrant{
+			Name:            "cluster-reader",
+			Provider:        "kubernetes",
+			Target:          v1alpha1.TargetNone,
+			DefaultDuration: metav1.Duration{Duration: 5 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: 5 * time.Minute},
+			Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"view"}`)},
+		}
+		ac := &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 2},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+				Approvers: testApprovers(),
+				Grants:    []v1alpha1.CatalogGrant{grant},
+			},
+		}
+		ap := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubernetes"},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+			},
+			Status: v1alpha1.AccessProviderStatus{
+				ObservedCatalogUID:        string(ac.UID),
+				ObservedCatalogGeneration: 1,
+				Grants: []v1alpha1.GrantValidationStatus{{
+					Name:               grant.Name,
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+					},
+				}},
+			},
+		}
+
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "tightened-max-duration", Namespace: "jita", UID: "uid-tightened-max", Generation: 1},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        grant.Name,
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Subject:      subjectDetailsFor("agent-sub", reqSA),
+				Reason:       "tightened maxDuration immediate revocation regression",
+			},
+			Status: v1alpha1.AccessRequestStatus{
+				Phase:     v1alpha1.PhaseGranted,
+				Provider:  "kubernetes",
+				GrantedAt: &grantedAt,
+				ExpiresAt: &expires,
+				Approvals: []v1alpha1.Approval{{
+					By:         "kubernetes:alice",
+					RecordedBy: "alice",
+					Entry:      "alice",
+					At:         approvedAt,
+					Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+				}},
+			},
+		}
+
+		rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+		kpSeed := &kubeprovider.Provider{Client: rawFC, APIReader: rawFC}
+		grantRef := kpSeed.NewGrantRef(ar, grant)
+		ar.Status.GrantRef = grantRef
+		if err := rawFC.Status().Update(context.Background(), ar); err != nil {
+			t.Fatalf("seed grantRef: %v", err)
+		}
+		if err := kpSeed.Grant(context.Background(), provider.GrantContext{
+			Request:           ar,
+			Grant:             grant,
+			Requester:         ar.Spec.Requester,
+			GrantRef:          grantRef,
+			ExpiresAt:         expiresAt,
+			CatalogUID:        ac.UID,
+			CatalogGeneration: 1,
+		}); err != nil {
+			t.Fatalf("seed ClusterRoleBinding: %v", err)
+		}
+		crbName := strings.TrimPrefix(grantRef, "clusterrolebinding/")
+
+		// Block ServiceAccount reads completely; revocation must not touch SA.
+		fc := &blockingAuthReadClient{Client: rawFC, blockSA: true}
+		kp := &kubeprovider.Provider{Client: fc, APIReader: fc}
+		rec := &AccessRequestReconciler{
+			Client:    fc,
+			APIReader: fc,
+			Namespace: "jita",
+			Providers: []provider.Provider{kp},
+		}
+
+		start := time.Now()
+		_, err := rec.reconcileProvisioned(context.Background(), ar, kp)
+		if err != nil {
+			t.Fatalf("reconcileProvisioned: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("expected immediate revocation before blocked SA read, took %s", elapsed)
+		}
+		if fc.blocked.Load() != 0 {
+			t.Fatalf("expected revocation before ServiceAccount GET, got %d blocked SA reads", fc.blocked.Load())
+		}
+		if err := rawFC.Get(context.Background(), client.ObjectKey{Name: crbName}, &rbacv1.ClusterRoleBinding{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected ClusterRoleBinding revoked immediately, got %v", err)
+		}
+		var cur v1alpha1.AccessRequest
+		if err := rawFC.Get(context.Background(), client.ObjectKeyFromObject(ar), &cur); err != nil {
+			t.Fatalf("get AR: %v", err)
+		}
+		if cur.Status.Phase != v1alpha1.PhaseRevoked {
+			t.Fatalf("expected Phase=Revoked, got %s", cur.Status.Phase)
+		}
+	})
 }
