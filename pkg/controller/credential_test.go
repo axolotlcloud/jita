@@ -26,8 +26,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/config"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/pkg/provider"
@@ -1067,11 +1071,23 @@ func (f *failingCatalogReader) Get(ctx context.Context, key client.ObjectKey, ob
 	return f.Reader.Get(ctx, key, obj, opts...)
 }
 
+// TestReconcileProvisionedCatalogReadErrorSpanningExpiryRevokesImmediately
+// verifies that if readCatalog latency spans past status.expiresAt on a
+// Granted request, retryBeforeExpiry immediately revokes on the independent
+// rollback budget and transitions to PhaseExpired instead of scheduling
+// another retry or returning a bare error.
 func TestReconcileProvisionedCatalogReadErrorSpanningExpiryRequeuesPositive(t *testing.T) {
 	scheme := runtime.NewScheme()
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		rbacv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
 	}
+
 	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	grantedAt := metav1.NewTime(baseTime.Add(-10 * time.Minute))
 	expires := metav1.NewTime(baseTime.Add(500 * time.Millisecond))
@@ -1093,7 +1109,7 @@ func TestReconcileProvisionedCatalogReadErrorSpanningExpiryRequeuesPositive(t *t
 			},
 		},
 	}
-	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ar).Build()
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(ar).Build()
 
 	now := baseTime
 	reader := &failingCatalogReader{
@@ -1111,12 +1127,15 @@ func TestReconcileProvisionedCatalogReadErrorSpanningExpiryRequeuesPositive(t *t
 		Clock:     func() time.Time { return now },
 	}
 	p := &fakeCredProvider{name: "cred-test", store: credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc}}
-	res, err := rec.reconcileProvisioned(context.Background(), ar, p)
-	if err != nil {
+	if _, err := rec.reconcileProvisioned(context.Background(), ar, p); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if res.RequeueAfter <= 0 {
-		t.Fatalf("expected positive RequeueAfter when catalog read error spans expiry, got %v", res.RequeueAfter)
+	var got v1alpha1.AccessRequest
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &got); err != nil {
+		t.Fatalf("get AccessRequest: %v", err)
+	}
+	if got.Status.Phase != v1alpha1.PhaseExpired {
+		t.Fatalf("expected immediate PhaseExpired when catalog read error spans expiry, got %s", got.Status.Phase)
 	}
 }
 
@@ -1348,9 +1367,12 @@ func TestPendingPublicationRecoveryWithdrawsBindingOnFailedOrphanSweep(t *testin
 		Clock:     func() time.Time { return baseTime },
 	}
 
-	_, err := rec.reconcileProvisioned(context.Background(), ar, p)
-	if !errors.Is(err, orphanErr) {
-		t.Fatalf("expected orphan sweep error %v, got %v", orphanErr, err)
+	res, err := rec.reconcileProvisioned(context.Background(), ar, p)
+	if err != nil {
+		t.Fatalf("expected expiry-capped requeue (nil error) on transient orphan sweep error, got %v", err)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > ar.Status.ExpiresAt.Sub(baseTime) {
+		t.Fatalf("expected 0 < RequeueAfter <= remaining expiry, got %s", res.RequeueAfter)
 	}
 	// Even though orphan cleanup failed, the leftover unverified RoleBinding
 	// MUST already be deleted.
@@ -1520,12 +1542,15 @@ func TestPublishCancellationAfterCommitWithdrawsBinding(t *testing.T) {
 				Clock:     func() time.Time { return baseTime },
 			}
 
-			_, err := rec.reconcileProvisioned(reconcileCtx, ar, p)
+			res, err := rec.reconcileProvisioned(reconcileCtx, ar, p)
 			if !publishCalled {
 				t.Fatalf("expected publishHook to run before cancellation; err=%v", err)
 			}
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("expected context.Canceled, got %v", err)
+			if err != nil {
+				t.Fatalf("expected expiry-capped requeue (nil error) after rollback succeeded, got %v", err)
+			}
+			if res.RequeueAfter <= 0 || res.RequeueAfter > ar.Status.ExpiresAt.Sub(baseTime) {
+				t.Fatalf("expected 0 < RequeueAfter <= remaining expiry, got %s", res.RequeueAfter)
 			}
 
 			key := types.NamespacedName{Namespace: "jita", Name: credential.SecretName("cred-test", ar.UID)}
@@ -1726,12 +1751,15 @@ func TestPublishStatusUpdateCancelWithdrawsBindingBeforeStalledGet(t *testing.T)
 		Clock:     func() time.Time { return baseTime },
 	}
 
-	_, err := rec.reconcileProvisioned(reconcileCtx, ar, p)
+	res, err := rec.reconcileProvisioned(reconcileCtx, ar, p)
 	if !fc.statusUpdateFired.Load() {
 		t.Fatalf("expected CredentialPublished=True Status().Update to run; err=%v", err)
 	}
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled from status update, got %v", err)
+	if err != nil {
+		t.Fatalf("expected expiry-capped requeue (nil error) after status update rollback, got %v", err)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > ar.Status.ExpiresAt.Sub(baseTime) {
+		t.Fatalf("expected 0 < RequeueAfter <= remaining expiry, got %s", res.RequeueAfter)
 	}
 	if !bindingGoneBeforeGet.Load() {
 		t.Fatal("expected committed RoleBinding to be withdrawn BEFORE the stalled follow-up AccessRequest Get")
@@ -2377,7 +2405,7 @@ func TestPublishPostBindStallTimesOutAndWithdrawsBindingWithoutExternalCancel(t 
 		rawFC, fc, rec, p, ar, key := newFixture(t, baseTime, baseTime.Add(15*time.Minute), true, false)
 
 		start := time.Now()
-		_, err := rec.reconcileProvisioned(context.Background(), ar, p)
+		res, err := rec.reconcileProvisioned(context.Background(), ar, p)
 		elapsed := time.Since(start)
 
 		if !fc.bindingCreated.Load() || !fc.stalled.Load() {
@@ -2387,8 +2415,11 @@ func TestPublishPostBindStallTimesOutAndWithdrawsBindingWithoutExternalCancel(t 
 		if !fc.sawDeadline.Load() {
 			t.Fatal("expected post-bind AccessRequest Get to receive a bounded context deadline")
 		}
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected context.DeadlineExceeded from stalled post-bind read, got %v", err)
+		if err != nil {
+			t.Fatalf("expected expiry-capped requeue (nil error) after post-bind timeout rollback, got %v", err)
+		}
+		if res.RequeueAfter <= 0 || res.RequeueAfter > ar.Status.ExpiresAt.Sub(baseTime) {
+			t.Fatalf("expected 0 < RequeueAfter <= remaining expiry, got %s", res.RequeueAfter)
 		}
 		if elapsed > 2*time.Second {
 			t.Fatalf("expected bounded completion near publishSequenceTimeout, took %s", elapsed)
@@ -2411,7 +2442,7 @@ func TestPublishPostBindStallTimesOutAndWithdrawsBindingWithoutExternalCancel(t 
 		rawFC, fc, rec, p, ar, key := newFixture(t, baseTime, expiresAt, false, true)
 
 		start := time.Now()
-		_, err := rec.reconcileProvisioned(context.Background(), ar, p)
+		res, err := rec.reconcileProvisioned(context.Background(), ar, p)
 		elapsed := time.Since(start)
 
 		if !fc.bindingCreated.Load() || !fc.stalled.Load() {
@@ -2421,8 +2452,11 @@ func TestPublishPostBindStallTimesOutAndWithdrawsBindingWithoutExternalCancel(t 
 		if !fc.sawDeadline.Load() {
 			t.Fatal("expected publication Status().Update to receive a bounded context deadline")
 		}
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected context.DeadlineExceeded from stalled status write, got %v", err)
+		if err != nil {
+			t.Fatalf("expected expiry-capped requeue (nil error) after status-write timeout rollback, got %v", err)
+		}
+		if res.RequeueAfter <= 0 || res.RequeueAfter > expiresAt.Sub(baseTime) {
+			t.Fatalf("expected 0 < RequeueAfter <= remaining grant lifetime (80ms), got %s", res.RequeueAfter)
 		}
 		if elapsed > 2*time.Second {
 			t.Fatalf("expected deadline capped by remaining grant lifetime (80ms), took %s", elapsed)
@@ -3401,10 +3435,14 @@ func TestSteadyStateIsActiveStallDoesNotBlockReleasePayloadDeletion(t *testing.T
 	}
 
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}
-	steadyDone := make(chan error, 1)
+	type reconcileOutcome struct {
+		res ctrl.Result
+		err error
+	}
+	steadyDone := make(chan reconcileOutcome, 1)
 	go func() {
-		_, err := rec.Reconcile(context.Background(), req)
-		steadyDone <- err
+		res, err := rec.Reconcile(context.Background(), req)
+		steadyDone <- reconcileOutcome{res: res, err: err}
 	}()
 
 	// Wait until steady-state IsActive is actively stalled on RoleBinding GET,
@@ -3425,11 +3463,15 @@ func TestSteadyStateIsActiveStallDoesNotBlockReleasePayloadDeletion(t *testing.T
 	}
 
 	// Steady-state Reconcile MUST finish promptly on its bounded deadline
-	// without external cancellation.
+	// without external cancellation and return an expiry-capped requeue (not a
+	// bare error that triggers exponential backoff).
 	select {
-	case err := <-steadyDone:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected steady-state Reconcile DeadlineExceeded, got %v", err)
+	case out := <-steadyDone:
+		if out.err != nil {
+			t.Fatalf("expected steady-state Reconcile expiry-capped requeue (nil error), got %v", out.err)
+		}
+		if out.res.RequeueAfter <= 0 || out.res.RequeueAfter > ar.Status.ExpiresAt.Sub(baseTime) {
+			t.Fatalf("expected 0 < RequeueAfter <= remaining expiry, got %s", out.res.RequeueAfter)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("steady-state Reconcile remained wedged on stalled RoleBinding GET")
@@ -3466,4 +3508,389 @@ func TestSteadyStateIsActiveStallDoesNotBlockReleasePayloadDeletion(t *testing.T
 	if liveAR.Status.Phase != v1alpha1.PhaseReleased {
 		t.Fatalf("expected final phase PhaseReleased, got %s", liveAR.Status.Phase)
 	}
+}
+
+type atomicRBStallClient struct {
+	client.Client
+	stallRBGet    atomic.Bool
+	stallRBDelete atomic.Bool
+	rbGetCalls    atomic.Int64
+}
+
+func (c *atomicRBStallClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*rbacv1.RoleBinding); ok && c.stallRBGet.Load() {
+		c.rbGetCalls.Add(1)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *atomicRBStallClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*rbacv1.RoleBinding); ok && c.stallRBDelete.Load() {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+type failingOrphanGenericProvider struct {
+	name        string
+	orphanCalls atomic.Int64
+	revokeCalls atomic.Int64
+}
+
+func (p *failingOrphanGenericProvider) Name() string { return p.name }
+func (p *failingOrphanGenericProvider) Validate(context.Context, *v1alpha1.AccessRequest, v1alpha1.CatalogGrant) error {
+	return nil
+}
+func (p *failingOrphanGenericProvider) NewGrantRef(req *v1alpha1.AccessRequest, _ v1alpha1.CatalogGrant) string {
+	return "generic/" + string(req.UID)
+}
+func (p *failingOrphanGenericProvider) Grant(context.Context, provider.GrantContext) error {
+	return nil
+}
+func (p *failingOrphanGenericProvider) Revoke(context.Context, *v1alpha1.AccessRequest, string) error {
+	p.revokeCalls.Add(1)
+	return nil
+}
+func (p *failingOrphanGenericProvider) IsActive(context.Context, provider.GrantContext) (bool, error) {
+	return true, nil
+}
+func (p *failingOrphanGenericProvider) CleanupOrphans(context.Context, types.NamespacedName, types.UID) error {
+	p.orphanCalls.Add(1)
+	return errors.New("simulated transient orphan list failure")
+}
+
+// TestSteadyStateRepeatedFailuresDoNotDelayExpiryUnderDefaultPriorityQueue
+// drives AccessRequestReconciler through controller-runtime's real default
+// priority queue and rate limiter across repeated steady-state failures
+// (stalled RoleBinding GET in IsActive, and repeated CleanupOrphans errors on
+// a generic provider) with NO release and NO new watch events after expiry.
+// Transient errors MUST be retried via expiry-capped RequeueAfter rather than
+// bare errors that trigger exponential backoff past status.expiresAt.
+func TestSteadyStateRepeatedFailuresDoNotDelayExpiryUnderDefaultPriorityQueue(t *testing.T) {
+	origReconcile := reconcileTimeout
+	origVerify := steadyStateVerifyTimeout
+	origRollback := publishRollbackTimeout
+	origRetry := activeGrantRetryInterval
+	reconcileTimeout = 2 * time.Second
+	steadyStateVerifyTimeout = 30 * time.Millisecond
+	publishRollbackTimeout = 150 * time.Millisecond
+	activeGrantRetryInterval = 20 * time.Millisecond
+	t.Cleanup(func() {
+		reconcileTimeout = origReconcile
+		steadyStateVerifyTimeout = origVerify
+		publishRollbackTimeout = origRollback
+		activeGrantRetryInterval = origRetry
+	})
+
+	newScheme := func(t *testing.T) *runtime.Scheme {
+		t.Helper()
+		s := runtime.NewScheme()
+		for _, add := range []func(*runtime.Scheme) error{
+			corev1.AddToScheme,
+			rbacv1.AddToScheme,
+			v1alpha1.AddToScheme,
+		} {
+			if err := add(s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return s
+	}
+
+	t.Run("stalled RoleBinding GET in IsActive across expiry", func(t *testing.T) {
+		scheme := newScheme(t)
+		now := time.Now().UTC().Truncate(time.Second)
+		grantedAt := metav1.NewTime(now.Add(-1 * time.Minute))
+		expiresAt := now.Add(2 * time.Second)
+		expires := metav1.NewTime(expiresAt)
+		approvedAt := metav1.NewTime(now.Add(-2 * time.Minute))
+
+		reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+		sa := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+		}
+		grant := v1alpha1.CatalogGrant{
+			Name:            "cred-grant",
+			Provider:        "cred-test",
+			Target:          v1alpha1.TargetNone,
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		}
+		ac := &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+				Approvers: testApprovers(),
+				Grants:    []v1alpha1.CatalogGrant{grant},
+			},
+		}
+		ap := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "cred-test"},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "cred-test"},
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+			},
+			Status: v1alpha1.AccessProviderStatus{
+				ObservedCatalogUID:        string(ac.UID),
+				ObservedCatalogGeneration: 1,
+				Grants: []v1alpha1.GrantValidationStatus{{
+					Name:               "cred-grant",
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+					},
+				}},
+			},
+		}
+
+		uid := types.UID("uid-pq-expiry-stall")
+		secName := credential.SecretName("cred-test", uid)
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "pq-expiry-stall", Namespace: "jita", UID: uid, Generation: 1},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        "cred-grant",
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Subject:      subjectDetailsFor("agent-sub", reqSA),
+				Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+				Reason:       "priority queue expiry backoff regression",
+			},
+			Status: v1alpha1.AccessRequestStatus{
+				Phase:     v1alpha1.PhaseGranted,
+				Provider:  "cred-test",
+				GrantRef:  "secret/jita/" + secName,
+				GrantedAt: &grantedAt,
+				ExpiresAt: &expires,
+				Approvals: []v1alpha1.Approval{{
+					By:         "kubernetes:alice",
+					RecordedBy: "alice",
+					Entry:      "alice",
+					At:         approvedAt,
+					Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+				}},
+				Credential: &v1alpha1.CredentialRef{
+					SecretRef: v1alpha1.SecretReference{Namespace: "jita", Name: secName},
+					Key:       "talosconfig",
+					EnvVar:    "TALOSCONFIG",
+				},
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionTrue, Reason: "Published", ObservedGeneration: 1},
+				},
+			},
+		}
+
+		rawFC := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+		gctx := provider.GrantContext{
+			Request:           ar,
+			Grant:             grant,
+			Requester:         ar.Spec.Requester,
+			ExpiresAt:         expiresAt,
+			CatalogUID:        ac.UID,
+			CatalogGeneration: ac.Generation,
+		}
+		seedStore := credential.SecretStore{ProviderName: "cred-test", Client: rawFC, APIReader: rawFC}
+		if err := seedStore.Stage(context.Background(), gctx, map[string][]byte{"talosconfig": []byte("published-secret")}); err != nil {
+			t.Fatalf("Stage: %v", err)
+		}
+		if err := seedStore.PreparePublish(context.Background(), gctx); err != nil {
+			t.Fatalf("PreparePublish: %v", err)
+		}
+		if err := seedStore.Publish(context.Background(), gctx); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+
+		fc := &atomicRBStallClient{Client: rawFC}
+		fc.stallRBGet.Store(true)
+		fc.stallRBDelete.Store(true)
+
+		p := &fakeCredProvider{
+			name:   "cred-test",
+			store:  credential.SecretStore{ProviderName: "cred-test", Client: fc, APIReader: fc},
+			key:    "talosconfig",
+			envVar: "TALOSCONFIG",
+		}
+		rec := &AccessRequestReconciler{
+			Client:    fc,
+			APIReader: fc,
+			Namespace: "jita",
+			Providers: []provider.Provider{p},
+		}
+
+		skip := true
+		c, err := ctrlcontroller.NewUnmanaged("pq-expiry-isactive-test", ctrlcontroller.Options{
+			Reconciler:         rec,
+			SkipNameValidation: &skip,
+		})
+		if err != nil {
+			t.Fatalf("NewUnmanaged: %v", err)
+		}
+		events := make(chan event.GenericEvent, 4)
+		if err := c.Watch(source.Channel(events, &handler.EnqueueRequestForObject{})); err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- c.Start(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("controller exited with error: %v", err)
+			}
+		})
+
+		// Enqueue initial steady-state reconcile plus a second watch event to
+		// pull any pending expiry timer forward, then send NO release and NO
+		// further events across expiresAt.
+		events <- event.GenericEvent{Object: ar}
+		time.Sleep(50 * time.Millisecond)
+		events <- event.GenericEvent{Object: ar}
+
+		key := client.ObjectKey{Namespace: "jita", Name: secName}
+		deadline := time.Until(expiresAt) + 600*time.Millisecond
+		waitUntil(t, deadline, "published Secret deleted at expiry despite repeated IsActive stalls", func() bool {
+			return apierrors.IsNotFound(rawFC.Get(context.Background(), key, &corev1.Secret{}))
+		})
+		if got := fc.rbGetCalls.Load(); got < 3 {
+			t.Fatalf("expected >= 3 repeated RoleBinding GET stalls before expiry, got %d", got)
+		}
+
+		// Lift the RBAC stall with no new event: cleanup retry must remove the
+		// RoleBinding and transition the AccessRequest to PhaseExpired.
+		fc.stallRBGet.Store(false)
+		fc.stallRBDelete.Store(false)
+		waitUntil(t, 2*time.Second, "RoleBinding deleted and AccessRequest marked Expired", func() bool {
+			if !apierrors.IsNotFound(rawFC.Get(context.Background(), key, &rbacv1.RoleBinding{})) {
+				return false
+			}
+			var cur v1alpha1.AccessRequest
+			if err := rawFC.Get(context.Background(), client.ObjectKeyFromObject(ar), &cur); err != nil {
+				return false
+			}
+			return cur.Status.Phase == v1alpha1.PhaseExpired
+		})
+	})
+
+	t.Run("repeated orphan sweep errors across expiry on generic grant", func(t *testing.T) {
+		scheme := newScheme(t)
+		now := time.Now().UTC().Truncate(time.Second)
+		grantedAt := metav1.NewTime(now.Add(-1 * time.Minute))
+		expiresAt := now.Add(2 * time.Second)
+		expires := metav1.NewTime(expiresAt)
+		approvedAt := metav1.NewTime(now.Add(-2 * time.Minute))
+
+		reqSA := v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "agent"}
+		sa := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: reqSA.Name, Namespace: reqSA.Namespace, UID: "sa-uid-1"},
+		}
+		grant := v1alpha1.CatalogGrant{
+			Name:            "generic-grant",
+			Provider:        "generic-test",
+			Target:          v1alpha1.TargetNone,
+			DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+		}
+		ac := &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects:  []v1alpha1.Subject{saSubjectEntry("agent-sub", reqSA)},
+				Approvers: testApprovers(),
+				Grants:    []v1alpha1.CatalogGrant{grant},
+			},
+		}
+		ap := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "generic-test"},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "generic-test"},
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+			},
+			Status: v1alpha1.AccessProviderStatus{
+				ObservedCatalogUID:        string(ac.UID),
+				ObservedCatalogGeneration: 1,
+				Grants: []v1alpha1.GrantValidationStatus{{
+					Name:               "generic-grant",
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{
+						{Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+					},
+				}},
+			},
+		}
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "pq-expiry-orphan", Namespace: "jita", UID: "uid-pq-expiry-orphan", Generation: 1},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        "generic-grant",
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Subject:      subjectDetailsFor("agent-sub", reqSA),
+				Duration:     &metav1.Duration{Duration: 15 * time.Minute},
+				Reason:       "priority queue expiry orphan sweep regression",
+			},
+			Status: v1alpha1.AccessRequestStatus{
+				Phase:     v1alpha1.PhaseGranted,
+				Provider:  "generic-test",
+				GrantRef:  "generic/uid-pq-expiry-orphan",
+				GrantedAt: &grantedAt,
+				ExpiresAt: &expires,
+				Approvals: []v1alpha1.Approval{{
+					By:         "kubernetes:alice",
+					RecordedBy: "alice",
+					Entry:      "alice",
+					At:         approvedAt,
+					Claims:     map[string]v1alpha1.ClaimRecord{"username": matchedClaim("alice")},
+				}},
+			},
+		}
+
+		fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ar).WithObjects(sa, ac, ap, ar).Build()
+		gp := &failingOrphanGenericProvider{name: "generic-test"}
+		rec := &AccessRequestReconciler{
+			Client:    fc,
+			APIReader: fc,
+			Namespace: "jita",
+			Providers: []provider.Provider{gp},
+		}
+
+		skip := true
+		c, err := ctrlcontroller.NewUnmanaged("pq-expiry-orphan-test", ctrlcontroller.Options{
+			Reconciler:         rec,
+			SkipNameValidation: &skip,
+		})
+		if err != nil {
+			t.Fatalf("NewUnmanaged: %v", err)
+		}
+		events := make(chan event.GenericEvent, 4)
+		if err := c.Watch(source.Channel(events, &handler.EnqueueRequestForObject{})); err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- c.Start(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("controller exited with error: %v", err)
+			}
+		})
+
+		events <- event.GenericEvent{Object: ar}
+		time.Sleep(50 * time.Millisecond)
+		events <- event.GenericEvent{Object: ar}
+
+		deadline := time.Until(expiresAt) + 600*time.Millisecond
+		waitUntil(t, deadline, "generic grant revoked and marked Expired despite repeated orphan sweep errors", func() bool {
+			var cur v1alpha1.AccessRequest
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &cur); err != nil {
+				return false
+			}
+			return cur.Status.Phase == v1alpha1.PhaseExpired && gp.revokeCalls.Load() >= 1
+		})
+		if got := gp.orphanCalls.Load(); got < 3 {
+			t.Fatalf("expected >= 3 repeated orphan sweep errors before expiry, got %d", got)
+		}
+	})
 }

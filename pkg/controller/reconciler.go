@@ -245,6 +245,12 @@ const catalogRetryInterval = 10 * time.Second
 // status hasn't yet observed the current AccessCatalog generation.
 const providerValidationRetry = 200 * time.Millisecond
 
+// activeGrantRetryInterval caps how long transient errors on an active or
+// provisioned grant wait before retrying. Retries are always further capped at
+// status.expiresAt so controller-runtime's rate-limiting priority queue can
+// never back off past expiry.
+var activeGrantRetryInterval = time.Second
+
 // readCatalog reads the default AccessCatalog from the API server, so stale
 // cache entries can't authorize a removed grant, removed subject, or
 // forbidden target. It returns nil without an error when the catalog doesn't
@@ -382,10 +388,10 @@ func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *
 
 	ac, err := r.readCatalog(ctx)
 	if err != nil {
-		log.FromContext(ctx).Error(err, "read default AccessCatalog")
-		if ar.Status.ExpiresAt != nil {
-			return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
+		if ar.Status.ExpiresAt != nil || ar.Status.Phase == v1alpha1.PhaseGranted {
+			return r.retryBeforeExpiry(ctx, ar, p, err, catalogRetryInterval, "read default AccessCatalog failed; retrying before expiry")
 		}
+		log.FromContext(ctx).Error(err, "read default AccessCatalog")
 		return ctrl.Result{RequeueAfter: catalogRetryInterval}, nil
 	}
 	if ac == nil {
@@ -722,7 +728,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	}
 
 	if uidOK, uidMsg, err := r.checkRequesterUID(ctx, ar); err != nil {
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "check requester ServiceAccount UID failed; retrying before expiry")
 	} else if !uidOK {
 		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
 			return ctrl.Result{}, revErr
@@ -759,9 +765,12 @@ func (r *AccessRequestReconciler) reconcileApproved(
 
 	acceptance, ap, _, rejectMsg, err := r.checkGrantAccepted(ctx, ac, grant)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "check AccessProvider acceptance failed; retrying before expiry")
 	}
 	if acceptance == grantAwaitingValidation {
+		if ar.Status.ExpiresAt != nil {
+			return r.retryBeforeExpiry(ctx, ar, p, nil, providerValidationRetry, "")
+		}
 		return ctrl.Result{RequeueAfter: providerValidationRetry}, nil
 	}
 	if acceptance == grantRejected {
@@ -782,7 +791,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 
 	validCount, reason, msg, err := r.validateApprovals(ctx, ac, ar, true)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "validate approvals failed; retrying before expiry")
 	}
 	if reason != "" {
 		logger.Info("denying approved request with invalid approval", "reason", reason, "detail", msg)
@@ -800,7 +809,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 
 	if err := p.Validate(ctx, ar, validated.Grant); err != nil {
 		if !errors.Is(err, provider.ErrRejected) {
-			return ctrl.Result{}, err
+			return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "provider validation failed; retrying before expiry")
 		}
 		logger.Info("denying approved request that failed provider validation", "provider", p.Name(), "reason", err.Error())
 		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
@@ -812,7 +821,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	// Clean up any stale grant from a deleted request that reused this name,
 	// even if the controller never saw this request in Pending.
 	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "pre-grant orphan cleanup failed; retrying before expiry")
 	}
 
 	var wantCred *v1alpha1.CredentialRef
@@ -836,7 +845,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	// count.
 	if changed := r.prepareGrant(ar, p, validated, wantCred); changed {
 		if err := r.Status().Update(ctx, ar); err != nil {
-			return ctrl.Result{}, err
+			return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "persist prepared grant status failed; retrying before expiry")
 		}
 	}
 
@@ -864,7 +873,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, r.rollbackRevoke(ctx, p, ar)
 		}
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "recheck live AccessRequest before grant failed; retrying before expiry")
 	}
 	if live.UID != ar.UID || !live.DeletionTimestamp.IsZero() || live.Spec.Released || live.Status.Phase != v1alpha1.PhaseApproved {
 		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
@@ -873,7 +882,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return ctrl.Result{}, nil
 	}
 	if live.ResourceVersion != ar.ResourceVersion {
-		return ctrl.Result{RequeueAfter: 50 * time.Millisecond}, nil
+		return r.retryBeforeExpiry(ctx, ar, p, nil, 50*time.Millisecond, "")
 	}
 
 	// Step 2 of two-step grant: provision (or stage, for CredentialPublisher)
@@ -886,7 +895,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 			}
 			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "GrantFailed", err.Error())
 		}
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "provider grant failed; retrying before expiry")
 	}
 
 	pub, isPub := credentialPublisherFor(p, ar)
@@ -906,7 +915,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "persist Granted status failed; retrying before expiry")
 	}
 
 	// Step 3 (for two-phase credential providers): re-authorize all live
@@ -973,14 +982,13 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 
 	check := r.evaluateGrantedState(ctx, ar, ac, p)
 	if check.transientErr != nil {
-		log.FromContext(ctx).Error(check.transientErr, "recheck live grant authorization failed; retrying", "provider", p.Name())
-		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), catalogRetryInterval), nil
+		return r.retryBeforeExpiry(ctx, ar, p, check.transientErr, catalogRetryInterval, "recheck live grant authorization failed; retrying before expiry")
 	}
 	if check.revokePhase != "" {
 		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
-		return r.setPhase(ctx, ar, check.revokePhase, metav1.ConditionFalse, check.revokeReason, check.revokeMsg)
+		return r.rollbackSetPhase(ctx, ar, check.revokePhase, metav1.ConditionFalse, check.revokeReason, check.revokeMsg)
 	}
 
 	// Verify the current grant's live provider state and revoke on config drift
@@ -995,7 +1003,7 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
 	}
 	active, err := p.IsActive(verifyCtx, r.grantContext(ar, check.validated, ac))
 	verifyCancel()
@@ -1003,14 +1011,14 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		return r.revokeCatalogChanged(ctx, ar, p, err)
 	}
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "provider active check failed; retrying before expiry")
 	}
 	if !active {
 		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantRevokedExternally", "grant is no longer active")
 	}
 
 	if check.awaitingValidation {
-		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), providerValidationRetry), nil
+		return r.retryBeforeExpiry(ctx, ar, p, nil, providerValidationRetry, "")
 	}
 
 	sweepCtx, sweepCancel, ok := r.steadyStateContext(ctx, ar.Status.ExpiresAt.Time)
@@ -1018,12 +1026,12 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
 			return ctrl.Result{}, err
 		}
-		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
 	}
 	err = r.cleanupOrphansAll(sweepCtx, client.ObjectKeyFromObject(ar), ar.UID)
 	sweepCancel()
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "orphan cleanup failed; retrying before expiry")
 	}
 
 	return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), 0), nil
@@ -1350,6 +1358,41 @@ func sameGrantAuthorization(a, b liveGrantCheck) bool {
 		reflect.DeepEqual(a.validated.Grant, b.validated.Grant)
 }
 
+// retryBeforeExpiry handles a transient error while an AccessRequest has a
+// live expiry deadline (Status.ExpiresAt != nil or PhaseGranted). Instead of
+// returning a bare error — which lets controller-runtime's default priority
+// queue escalate exponential backoff past expiresAt — it immediately revokes
+// on an independent rollback budget if expiresAt has already passed, or logs
+// the error and schedules a RequeueAfter capped at expiresAt.
+func (r *AccessRequestReconciler) retryBeforeExpiry(
+	ctx context.Context,
+	ar *v1alpha1.AccessRequest,
+	p provider.Provider,
+	err error,
+	retryDelay time.Duration,
+	msg string,
+) (ctrl.Result, error) {
+	if ar.Status.ExpiresAt == nil {
+		if ar.Status.Phase == v1alpha1.PhaseGranted {
+			if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
+				return ctrl.Result{}, revErr
+			}
+			return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+		}
+		return ctrl.Result{}, err
+	}
+	if !r.now().Before(ar.Status.ExpiresAt.Time) {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
+			return ctrl.Result{}, revErr
+		}
+		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+	}
+	if err != nil {
+		log.FromContext(ctx).Error(err, msg, "provider", p.Name())
+	}
+	return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), retryDelay), nil
+}
+
 func (r *AccessRequestReconciler) withdrawUnverifiedAndRequeue(
 	ctx context.Context,
 	ar *v1alpha1.AccessRequest,
@@ -1361,10 +1404,7 @@ func (r *AccessRequestReconciler) withdrawUnverifiedAndRequeue(
 	if unpubErr := r.rollbackUnpublish(ctx, p, pub, ar); unpubErr != nil {
 		return ctrl.Result{}, errors.Join(causeErr, unpubErr)
 	}
-	if ar.Status.ExpiresAt != nil {
-		return requeueBefore(ar.Status.ExpiresAt.Time, r.now(), retryDelay), nil
-	}
-	return ctrl.Result{RequeueAfter: retryDelay}, nil
+	return r.retryBeforeExpiry(ctx, ar, p, causeErr, retryDelay, "withdrew unverified binding; retrying before expiry")
 }
 
 // publishAndVerifyCredential implements protocol invariant I1 around explicit
@@ -1408,8 +1448,17 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 
 	// Step 2: unrelated orphan cleanup runs before live authorization so it
 	// never sits between authorization and RoleBinding creation.
-	if err := r.cleanupOrphansAll(ctx, client.ObjectKeyFromObject(ar), ar.UID); err != nil {
-		return ctrl.Result{}, err
+	sweepCtx, sweepCancel, stillActive := r.steadyStateContext(ctx, ar.Status.ExpiresAt.Time)
+	if !stillActive {
+		if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
+			return ctrl.Result{}, revErr
+		}
+		return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired")
+	}
+	err := r.cleanupOrphansAll(sweepCtx, client.ObjectKeyFromObject(ar), ar.UID)
+	sweepCancel()
+	if err != nil {
+		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "pre-publish orphan cleanup failed; retrying before expiry")
 	}
 
 	// Step 3: preparatory authorization check and Secret/Role preparation.
@@ -1450,7 +1499,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 		if unpubErr := r.rollbackUnpublish(ctx, p, pub, prep.live); unpubErr != nil {
 			return ctrl.Result{}, errors.Join(err, unpubErr)
 		}
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, prep.live, p, err, activeGrantRetryInterval, "prepare credential publish failed; retrying before expiry")
 	}
 
 	// Step 4: final live uncached authorization check immediately before
@@ -1517,7 +1566,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 				return ctrl.Result{}, errors.Join(err, unpubErr)
 			}
 		}
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, pre.live, p, err, activeGrantRetryInterval, "publish credential read access failed; retrying before expiry")
 	}
 
 	// Step 6: post-publish verification immediately confirms catalog UID,
@@ -1539,7 +1588,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 			return r.rollbackSetPhase(ctx, post.live, post.revokePhase, metav1.ConditionFalse, post.revokeReason, post.revokeMsg)
 		}
 		if post.transientErr != nil {
-			return ctrl.Result{}, post.transientErr
+			return r.retryBeforeExpiry(ctx, pre.live, p, post.transientErr, activeGrantRetryInterval, "post-publish live verification failed after rollback; retrying before expiry")
 		}
 		target := pre.live
 		if post.live != nil {
@@ -1569,7 +1618,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 			}
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, err
+		return r.retryBeforeExpiry(ctx, post.live, p, err, activeGrantRetryInterval, "persist credential published status failed; retrying before expiry")
 	}
 
 	return requeueBefore(post.live.Status.ExpiresAt.Time, r.now(), 0), nil
