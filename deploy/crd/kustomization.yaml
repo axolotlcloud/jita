@@ -5,3 +5,4 @@ resources:
   - bases/jita.axolotl.cloud_accesscatalogs.yaml
   - bases/jita.axolotl.cloud_accessproviders.yaml
   - bases/jita.axolotl.cloud_identitysources.yaml
+  - bases/jita.axolotl.cloud_talosupgrades.yaml

@@ -8,6 +8,7 @@ rules:
       - jita.axolotl.cloud
     resources:
       - accessrequests
+      - talosupgrades
     verbs:
       - get
       - list
@@ -16,8 +17,10 @@ rules:
       - jita.axolotl.cloud
     resources:
       - accessrequests/status
+      - talosupgrades/status
     verbs:
       - update
+      - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -149,6 +152,14 @@ rules:
       - get
       - list
       - watch
+  # Read-only Kubernetes Node status for pre-flight and inter-node Ready gates.
+  - apiGroups:
+      - ""
+    resources:
+      - nodes
+    verbs:
+      - get
+      - list
   - apiGroups:
       - jita.axolotl.cloud
     resources:
@@ -178,3 +189,22 @@ subjects:
   - kind: ServiceAccount
     name: jita-talos-provider
     namespace: jita-system
+---
+# Optional Role for requesters allowed to create and watch TalosUpgrade
+# requests in the jita namespace. Bind this Role to each authorized requester
+# ServiceAccount alongside jita-requester.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-upgrade-requester
+  namespace: jita
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - talosupgrades
+    verbs:
+      - create
+      - get
+      - list
+      - watch

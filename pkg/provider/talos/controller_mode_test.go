@@ -1,0 +1,559 @@
+package talos
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider"
+)
+
+func rawJSON(t *testing.T, v any) *apiextensionsv1.JSON {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &apiextensionsv1.JSON{Raw: b}
+}
+
+func TestControllerModeGrantConfigValidation(t *testing.T) {
+	endpoints := map[string]string{
+		"cp-1": "10.0.0.1:50000",
+		"cp-2": "10.0.0.2:50000",
+	}
+	p := &Provider{}
+
+	validGrants := []struct {
+		name  string
+		grant v1alpha1.CatalogGrant
+	}{
+		{
+			name: "UpgradeOS",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "talos-upgrade-os",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":                "controller",
+					"operation":           "UpgradeOS",
+					"endpoints":           endpoints,
+					"allowedImagePattern": `^factory\.talos\.dev/installer/[a-f0-9]{64}:v1\.(11|12)\.[0-9]+$`,
+					"maxMinorStep":        1,
+					"maxVersion":          "v1.12.9",
+					"allowPowercycle":     true,
+				}),
+			},
+		},
+		{
+			name: "UpgradeK8s",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "talos-upgrade-k8s",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":         "controller",
+					"operation":    "UpgradeK8s",
+					"endpoints":    endpoints,
+					"maxMinorStep": 1,
+					"maxVersion":   "v1.34.9",
+				}),
+			},
+		},
+		{
+			name: "Reboot",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "talos-reboot",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":            "controller",
+					"operation":       "Reboot",
+					"endpoints":       endpoints,
+					"allowPowercycle": true,
+				}),
+			},
+		},
+		{
+			name: "EtcdSnapshot",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "talos-etcd-snapshot",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":             "controller",
+					"operation":        "EtcdSnapshot",
+					"endpoints":        endpoints,
+					"maxSnapshotBytes": 64 * 1024 * 1024,
+				}),
+			},
+		},
+	}
+
+	for _, tc := range validGrants {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			if err := p.ValidateGrantConfig(context.Background(), tc.grant); err != nil {
+				t.Fatalf("ValidateGrantConfig(%s): %v", tc.name, err)
+			}
+		})
+	}
+
+	invalidGrants := []struct {
+		name    string
+		grant   v1alpha1.CatalogGrant
+		wantErr string
+	}{
+		{
+			name: "TargetNone rejected in controller mode",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "bad-target",
+				Target: v1alpha1.TargetNone,
+				Config: rawJSON(t, map[string]any{
+					"mode":      "controller",
+					"operation": "Reboot",
+					"endpoints": endpoints,
+				}),
+			},
+			wantErr: "target: Required",
+		},
+		{
+			name: "roles rejected in controller mode",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "bad-roles",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":      "controller",
+					"operation": "Reboot",
+					"roles":     []string{"os:operator"},
+					"endpoints": endpoints,
+				}),
+			},
+			wantErr: "forbids config.roles",
+		},
+		{
+			name: "unknown operation rejected",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "bad-op",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":      "controller",
+					"operation": "Reset",
+					"endpoints": endpoints,
+				}),
+			},
+			wantErr: "requires config.operation",
+		},
+		{
+			name: "UpgradeOS requires anchored allowedImagePattern",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "unanchored-image",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":                "controller",
+					"operation":           "UpgradeOS",
+					"endpoints":           endpoints,
+					"allowedImagePattern": `factory\.talos\.dev/installer/.*`,
+				}),
+			},
+			wantErr: "anchored with ^ and $",
+		},
+		{
+			name: "UpgradeOS rejects maxMinorStep > 1",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "bad-step",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":                "controller",
+					"operation":           "UpgradeOS",
+					"endpoints":           endpoints,
+					"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+					"maxMinorStep":        2,
+				}),
+			},
+			wantErr: "maxMinorStep must be 0 or 1",
+		},
+		{
+			name: "UpgradeK8s forbids allowedImagePattern",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "k8s-custom-image",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":                "controller",
+					"operation":           "UpgradeK8s",
+					"endpoints":           endpoints,
+					"allowedImagePattern": `^evil\.example/.*$`,
+				}),
+			},
+			wantErr: "forbids config.allowedImagePattern",
+		},
+		{
+			name: "EtcdSnapshot rejects excessive maxSnapshotBytes",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "huge-snap",
+				Target: v1alpha1.TargetRequired,
+				Config: rawJSON(t, map[string]any{
+					"mode":             "controller",
+					"operation":        "EtcdSnapshot",
+					"endpoints":        endpoints,
+					"maxSnapshotBytes": MaxAllowedSnapshotBytes + 1,
+				}),
+			},
+			wantErr: "maxSnapshotBytes",
+		},
+		{
+			name: "cert mode rejects controller fields",
+			grant: v1alpha1.CatalogGrant{
+				Name:   "cert-with-op",
+				Target: v1alpha1.TargetNone,
+				Config: rawJSON(t, map[string]any{
+					"roles":     []string{"os:reader"},
+					"operation": "Reboot",
+					"endpoints": endpoints,
+				}),
+			},
+			wantErr: "forbids controller-mode fields",
+		},
+	}
+
+	for _, tc := range invalidGrants {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			err := p.ValidateGrantConfig(context.Background(), tc.grant)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestValidateUpgradeBindingAndGuardrails(t *testing.T) {
+	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	reqSA := v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"}
+	endpoints := map[string]string{
+		"cp-1": "10.0.0.1:50000",
+		"cp-2": "10.0.0.2:50000",
+	}
+
+	makeGrant := func(cfgMap map[string]any) GrantConfig {
+		t.Helper()
+		g := v1alpha1.CatalogGrant{
+			Name:   "g",
+			Target: v1alpha1.TargetRequired,
+			Config: rawJSON(t, cfgMap),
+		}
+		cfg, err := ParseConfig(g)
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		return cfg
+	}
+
+	osCfg := makeGrant(map[string]any{
+		"mode":                "controller",
+		"operation":           "UpgradeOS",
+		"endpoints":           endpoints,
+		"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.(11|12)\.[0-9]+$`,
+		"maxVersion":          "v1.12.2",
+	})
+	rebootCfg := makeGrant(map[string]any{
+		"mode":      "controller",
+		"operation": "Reboot",
+		"endpoints": endpoints,
+	})
+	snapCfg := makeGrant(map[string]any{
+		"mode":      "controller",
+		"operation": "EtcdSnapshot",
+		"endpoints": endpoints,
+	})
+
+	baseAR := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "ar-1",
+			Namespace:         "jita",
+			UID:               "ar-uid-1",
+			CreationTimestamp: metav1.NewTime(baseTime.Add(5 * time.Second)),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "g",
+			Target:       "upg-1",
+			Requester:    reqSA,
+			RequesterUID: "sa-uid-1",
+		},
+	}
+
+	baseTU := func() *v1alpha1.TalosUpgrade {
+		return &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "upg-1",
+				Namespace:         "jita",
+				UID:               "tu-uid-1",
+				CreationTimestamp: metav1.NewTime(baseTime),
+			},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"cp-1", "cp-2"},
+				UpgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+					Image:      "factory.talos.dev/installer/abc:v1.12.0",
+					RebootMode: v1alpha1.TalosRebootModeDefault,
+				},
+			},
+		}
+	}
+
+	if err := ValidateUpgradeBinding(baseTU(), baseAR, osCfg, ""); err != nil {
+		t.Fatalf("expected valid binding, got: %v", err)
+	}
+
+	t.Run("requester mismatch rejected", func(t *testing.T) {
+		tu := baseTU()
+		tu.Spec.Requester.Name = "other"
+		if err := ValidateUpgradeBinding(tu, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "belongs to requester") {
+			t.Fatalf("expected requester mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("requesterUID mismatch rejected", func(t *testing.T) {
+		tu := baseTU()
+		tu.Spec.RequesterUID = "sa-uid-2"
+		if err := ValidateUpgradeBinding(tu, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "requesterUID") {
+			t.Fatalf("expected requesterUID mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("anti-swap rejects TalosUpgrade created after AccessRequest", func(t *testing.T) {
+		tu := baseTU()
+		tu.CreationTimestamp = metav1.NewTime(baseAR.CreationTimestamp.Add(time.Second))
+		if err := ValidateUpgradeBinding(tu, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "created after AccessRequest") {
+			t.Fatalf("expected anti-swap error, got %v", err)
+		}
+	})
+
+	t.Run("already bound to another AccessRequest rejected", func(t *testing.T) {
+		tu := baseTU()
+		tu.Status.AccessRequestUID = "ar-uid-other"
+		tu.Status.AccessRequestName = "ar-other"
+		if err := ValidateUpgradeBinding(tu, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "already bound") {
+			t.Fatalf("expected already-bound error, got %v", err)
+		}
+	})
+
+	t.Run("disallowed image rejected", func(t *testing.T) {
+		tu := baseTU()
+		tu.Spec.UpgradeOS.Image = "evil.example/installer/abc:v1.12.0"
+		if err := ValidateUpgradeBinding(tu, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "allowedImagePattern") {
+			t.Fatalf("expected image pattern error, got %v", err)
+		}
+	})
+
+	t.Run("version above maxVersion rejected", func(t *testing.T) {
+		tu := baseTU()
+		tu.Spec.UpgradeOS.Image = "factory.talos.dev/installer/abc:v1.12.5"
+		if err := ValidateUpgradeBinding(tu, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "exceeds grant maxVersion") {
+			t.Fatalf("expected maxVersion error, got %v", err)
+		}
+	})
+
+	t.Run("powercycle rejected unless allowed", func(t *testing.T) {
+		tu := baseTU()
+		tu.Spec.UpgradeOS.RebootMode = v1alpha1.TalosRebootModePowercycle
+		if err := ValidateUpgradeBinding(tu, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "allowPowercycle") {
+			t.Fatalf("expected powercycle error, got %v", err)
+		}
+		rtu := baseTU()
+		rtu.Spec.Operation = v1alpha1.TalosOperationReboot
+		rtu.Spec.UpgradeOS = nil
+		rtu.Spec.Reboot = &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModePowercycle}
+		if err := ValidateUpgradeBinding(rtu, baseAR, rebootCfg, ""); err == nil || !strings.Contains(err.Error(), "allowPowercycle") {
+			t.Fatalf("expected reboot powercycle error, got %v", err)
+		}
+	})
+
+	t.Run("unknown and duplicate nodes rejected", func(t *testing.T) {
+		tu := baseTU()
+		tu.Spec.Nodes = []string{"cp-1", "cp-9"}
+		if err := ValidateUpgradeBinding(tu, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "not in grant config.endpoints") {
+			t.Fatalf("expected unknown node error, got %v", err)
+		}
+		tu2 := baseTU()
+		tu2.Spec.Nodes = []string{"cp-1", "cp-1"}
+		if err := ValidateUpgradeBinding(tu2, baseAR, osCfg, ""); err == nil || !strings.Contains(err.Error(), "duplicate node") {
+			t.Fatalf("expected duplicate node error, got %v", err)
+		}
+	})
+
+	t.Run("EtcdSnapshot requires configured snapshot dir", func(t *testing.T) {
+		stu := baseTU()
+		stu.Spec.Operation = v1alpha1.TalosOperationEtcdSnapshot
+		stu.Spec.Nodes = []string{"cp-1"}
+		stu.Spec.UpgradeOS = nil
+		stu.Spec.EtcdSnapshot = &v1alpha1.TalosEtcdSnapshotSpec{}
+		if err := ValidateUpgradeBinding(stu, baseAR, snapCfg, ""); err == nil || !strings.Contains(err.Error(), "talos-etcd-snapshot-dir") {
+			t.Fatalf("expected disabled snapshot dir error, got %v", err)
+		}
+		if err := ValidateUpgradeBinding(stu, baseAR, snapCfg, "/var/lib/jita/snapshots"); err != nil {
+			t.Fatalf("expected valid EtcdSnapshot with snapshot dir, got %v", err)
+		}
+	})
+}
+
+func TestProviderControllerModeLifecycle(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseTime := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	reqSA := v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"}
+	ctrlGrant := v1alpha1.CatalogGrant{
+		Name:     "talos-reboot",
+		Provider: ProviderName,
+		Target:   v1alpha1.TargetRequired,
+		Config: rawJSON(t, map[string]any{
+			"mode":      "controller",
+			"operation": "Reboot",
+			"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+		}),
+	}
+	certGrant := v1alpha1.CatalogGrant{
+		Name:     "talos-reader",
+		Provider: ProviderName,
+		Target:   v1alpha1.TargetNone,
+		Config: rawJSON(t, map[string]any{
+			"roles":     []string{"os:reader"},
+			"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+		}),
+	}
+
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "reboot-cp1",
+			Namespace:         "jita",
+			UID:               "tu-uid-1",
+			CreationTimestamp: metav1.NewTime(baseTime),
+		},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    reqSA,
+			RequesterUID: "sa-uid-1",
+			Operation:    v1alpha1.TalosOperationReboot,
+			Nodes:        []string{"cp-1"},
+			Reboot:       &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+		},
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "ar-reboot",
+			Namespace:         "jita",
+			UID:               "ar-uid-1",
+			CreationTimestamp: metav1.NewTime(baseTime.Add(time.Second)),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        ctrlGrant.Name,
+			Target:       tu.Name,
+			Requester:    reqSA,
+			RequesterUID: "sa-uid-1",
+		},
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tu, ar).WithObjects(tu, ar).Build()
+	var revokedUIDs []types.UID
+	p := &Provider{
+		Client:    fc,
+		APIReader: fc,
+		Clock:     func() time.Time { return baseTime },
+		OnRevokeUpgrade: func(uid types.UID) {
+			revokedUIDs = append(revokedUIDs, uid)
+		},
+	}
+
+	// Controller mode returns nil CredentialRef; cert mode returns non-nil.
+	if got := p.CredentialRef(ar, ctrlGrant); got != nil {
+		t.Fatalf("expected nil CredentialRef for controller mode, got %+v", got)
+	}
+	if got := p.CredentialRef(ar, certGrant); got == nil {
+		t.Fatal("expected non-nil CredentialRef for cert mode")
+	}
+	grantRef := p.NewGrantRef(ar, ctrlGrant)
+	if grantRef != "talosupgrade/jita/reboot-cp1" {
+		t.Fatalf("unexpected controller grantRef %q", grantRef)
+	}
+
+	if err := p.Validate(context.Background(), ar, ctrlGrant); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	gctx := provider.GrantContext{
+		Request:   ar,
+		Grant:     ctrlGrant,
+		Requester: reqSA,
+		ExpiresAt: baseTime.Add(15 * time.Minute),
+	}
+	if err := p.Grant(context.Background(), gctx); err != nil {
+		t.Fatalf("Grant: %v", err)
+	}
+
+	// Verify zero Secrets or RoleBindings were created in requester namespace.
+	var secs corev1.SecretList
+	if err := fc.List(context.Background(), &secs); err != nil {
+		t.Fatal(err)
+	}
+	if len(secs.Items) != 0 {
+		t.Fatalf("expected zero Secrets created in controller mode, got %d", len(secs.Items))
+	}
+	var rbs rbacv1.RoleBindingList
+	if err := fc.List(context.Background(), &rbs); err != nil {
+		t.Fatal(err)
+	}
+	if len(rbs.Items) != 0 {
+		t.Fatalf("expected zero RoleBindings created in controller mode, got %d", len(rbs.Items))
+	}
+
+	var updated v1alpha1.TalosUpgrade
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status.Phase != v1alpha1.TalosUpgradePhaseAuthorized {
+		t.Fatalf("expected TalosUpgrade Authorized, got %s", updated.Status.Phase)
+	}
+	if updated.Status.AccessRequestName != ar.Name || updated.Status.AccessRequestUID != ar.UID || updated.Status.Grant != ctrlGrant.Name {
+		t.Fatalf("unexpected TalosUpgrade binding status: %+v", updated.Status)
+	}
+
+	active, err := p.IsActive(context.Background(), gctx)
+	if err != nil || !active {
+		t.Fatalf("expected IsActive=true, got active=%v err=%v", active, err)
+	}
+
+	// Revoke must invoke OnRevokeUpgrade and mark TalosUpgrade Cancelled.
+	ar.Status.GrantRef = grantRef
+	if err := p.Revoke(context.Background(), ar, grantRef); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	if len(revokedUIDs) != 1 || revokedUIDs[0] != tu.UID {
+		t.Fatalf("expected OnRevokeUpgrade(%s), got %v", tu.UID, revokedUIDs)
+	}
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+		t.Fatalf("expected TalosUpgrade Cancelled after Revoke, got %s", updated.Status.Phase)
+	}
+
+	// Missing TalosUpgrade fails Validate with ErrRejected.
+	missingAR := ar.DeepCopy()
+	missingAR.Spec.Target = "does-not-exist"
+	if err := p.Validate(context.Background(), missingAR, ctrlGrant); !errors.Is(err, provider.ErrRejected) {
+		t.Fatalf("expected ErrRejected for missing TalosUpgrade, got %v", err)
+	}
+}
