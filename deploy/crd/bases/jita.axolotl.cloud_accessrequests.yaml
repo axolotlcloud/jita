@@ -377,6 +377,54 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              credential:
+                description: |-
+                  Credential describes a short-lived credential delivered to the requester
+                  for this grant (for example, a Kubernetes Secret in the requester's
+                  namespace). Only the provider controller sets it.
+                properties:
+                  envVar:
+                    description: |-
+                      EnvVar is an optional environment variable name that `jita run` sets to
+                      the path of a temporary file containing the credential payload (for
+                      example, "TALOSCONFIG").
+                    maxLength: 64
+                    minLength: 1
+                    pattern: ^[A-Z][A-Z0-9_]*$
+                    type: string
+                  key:
+                    description: |-
+                      Key is the Secret data key holding the credential payload (for example,
+                      "talosconfig").
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[-._a-zA-Z0-9]+$
+                    type: string
+                  secretRef:
+                    description: |-
+                      SecretRef identifies the Secret in the requester's namespace containing
+                      the credential data.
+                    properties:
+                      name:
+                        description: Name is the Secret's name.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                        type: string
+                      namespace:
+                        description: Namespace is the Secret's namespace.
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    type: object
+                required:
+                - key
+                - secretRef
+                type: object
               decision:
                 description: |-
                   Decision records an approver's Deny or Revoke decision. Empty when the

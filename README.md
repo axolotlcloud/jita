@@ -225,7 +225,7 @@ Build with `go build ./cmd/jita` or `nix build .#jita`, or download from [GitHub
 | `jita deny <name> [--reason "<reason>"]` | Approver | Deny a `Pending` request. |
 | `jita revoke <name> [--reason "<reason>"]` | Approver | Revoke an `Approved` or `Granted` request. |
 
-`jita run` returns the command's exit code (128 plus signal number) and sends `SIGTERM` on interruption, killing after 10 seconds before releasing. `jita approve` refuses unaccepted grants and escapes non-printable characters.
+`jita run` returns the command's exit code (128 plus signal number) and sends `SIGTERM` on interruption, killing after 10 seconds before releasing. When a grant delivers a short-lived credential `Secret` (`status.credential`), `jita request` prints its location and `jita run` writes it to a `0600` temporary file, sets `JITA_CREDENTIAL_FILE` (and the provider's configured environment variable, such as `TALOSCONFIG`), and removes the file before releasing. `jita approve` refuses unaccepted grants and escapes non-printable characters.
 
 ## Security at a glance
 

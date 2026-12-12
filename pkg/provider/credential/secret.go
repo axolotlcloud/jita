@@ -1,0 +1,628 @@
+// Package credential provides reusable Kubernetes Secret-based delivery for
+// short-lived credentials minted by jita grant providers.
+//
+// Each delivered credential consists of three objects in the requester's
+// namespace, all labeled with the owning AccessRequest's UID and provider name:
+//   - an immutable Opaque Secret holding the credential payload,
+//   - a Role granting get on that exact Secret via resourceNames, and
+//   - a RoleBinding binding that Role strictly to the requester ServiceAccount.
+package credential
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider"
+)
+
+const (
+	LabelManagedBy        = "app.kubernetes.io/managed-by"
+	ManagedByValue        = "jita"
+	LabelCredential       = "jita.axolotl.cloud/credential" //nolint:gosec // Kubernetes label key, not a secret
+	LabelProvider         = "jita.axolotl.cloud/provider"
+	LabelGrant            = "jita.axolotl.cloud/grant"
+	LabelRequest          = "jita.axolotl.cloud/request"
+	LabelRequestNamespace = "jita.axolotl.cloud/request-namespace"
+	LabelRequestUID       = "jita.axolotl.cloud/request-uid"
+
+	AnnotationReason    = "jita.axolotl.cloud/reason"
+	AnnotationExpiresAt = "jita.axolotl.cloud/expires-at"
+)
+
+// SecretName returns the deterministic DNS-1123 name for a credential Secret
+// (and its paired Role and RoleBinding) derived from providerName and the
+// request UID.
+func SecretName(providerName string, uid types.UID) string {
+	sum := sha256.Sum256([]byte(providerName + "\x00" + string(uid)))
+	shortID := hex.EncodeToString(sum[:4])
+	sanitized := strings.ReplaceAll(providerName, ".", "-")
+	sanitized = strings.Trim(sanitized, "-")
+	if len(sanitized) > 40 {
+		sanitized = strings.TrimRight(sanitized[:40], "-")
+	}
+	if sanitized == "" {
+		return "jita-cred-" + shortID
+	}
+	return fmt.Sprintf("jita-cred-%s-%s", sanitized, shortID)
+}
+
+// OwnedBy reports whether lbls identify a credential object created by
+// providerName for req.
+func OwnedBy(lbls map[string]string, req *v1alpha1.AccessRequest, providerName string) bool {
+	return lbls[LabelManagedBy] == ManagedByValue &&
+		lbls[LabelCredential] == "true" &&
+		providerName != "" && lbls[LabelProvider] == providerName &&
+		lbls[LabelRequest] == req.Name &&
+		lbls[LabelRequestNamespace] == req.Namespace &&
+		req.UID != "" && lbls[LabelRequestUID] == string(req.UID)
+}
+
+// SecretStore manages per-grant credential Secrets, single-secret Roles, and
+// RoleBindings in the requester's namespace.
+type SecretStore struct {
+	ProviderName string
+	Client       client.Client
+	APIReader    client.Reader
+
+	// Namespaces optionally limits credential delivery, watches, and orphan
+	// cleanup to an explicit allowlist of requester namespaces so the provider
+	// controller can run with namespaced RBAC instead of cluster-wide Secret
+	// permissions.
+	Namespaces []string
+}
+
+func (s *SecretStore) reader() client.Reader {
+	if s.APIReader != nil {
+		return s.APIReader
+	}
+	return s.Client
+}
+
+// ValidateNamespace checks whether ns is permitted by s.Namespaces.
+func (s *SecretStore) ValidateNamespace(ns string) error {
+	if ns == "" {
+		return errors.New("requester namespace is empty")
+	}
+	if len(s.Namespaces) > 0 && !slices.Contains(s.Namespaces, ns) {
+		return fmt.Errorf("requester namespace %q is not in allowed credential namespaces", ns)
+	}
+	return nil
+}
+
+// CredentialRef returns the deterministic CredentialRef for req.
+func (s *SecretStore) CredentialRef(req *v1alpha1.AccessRequest, key, envVar string) *v1alpha1.CredentialRef {
+	return &v1alpha1.CredentialRef{
+		SecretRef: v1alpha1.SecretReference{
+			Namespace: req.Spec.Requester.Namespace,
+			Name:      SecretName(s.ProviderName, req.UID),
+		},
+		Key:    key,
+		EnvVar: envVar,
+	}
+}
+
+// Ensure idempotently creates the immutable credential Secret, single-secret
+// Role, and RoleBinding for gctx.Requester in gctx.Requester.Namespace.
+func (s *SecretStore) Ensure(ctx context.Context, gctx provider.GrantContext, data map[string][]byte) error {
+	if s.ProviderName == "" {
+		return fmt.Errorf("%w: credential store provider name is empty", provider.ErrPermanent)
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("%w: credential data is empty", provider.ErrPermanent)
+	}
+	if gctx.Request == nil || gctx.Request.UID == "" {
+		return fmt.Errorf("%w: request UID is empty", provider.ErrPermanent)
+	}
+	if err := s.ValidateNamespace(gctx.Requester.Namespace); err != nil {
+		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+	}
+	if gctx.Requester.Name == "" {
+		return fmt.Errorf("%w: requester ServiceAccount name is empty", provider.ErrPermanent)
+	}
+
+	ns := gctx.Requester.Namespace
+	name := SecretName(s.ProviderName, gctx.Request.UID)
+
+	if err := s.ensureSecret(ctx, gctx, ns, name, data); err != nil {
+		return err
+	}
+	if err := s.ensureRole(ctx, gctx, ns, name); err != nil {
+		if errors.Is(err, provider.ErrPermanent) {
+			_ = s.Delete(ctx, gctx.Request)
+		}
+		return err
+	}
+	if err := s.ensureRoleBinding(ctx, gctx, ns, name); err != nil {
+		if errors.Is(err, provider.ErrPermanent) {
+			_ = s.Delete(ctx, gctx.Request)
+		}
+		return err
+	}
+	return nil
+}
+
+// Delete idempotently removes the RoleBinding, Role, and Secret created by this
+// store for req. It revokes RBAC before deleting the Secret and deletes only
+// objects whose ownership labels match req.UID, using UID preconditions.
+func (s *SecretStore) Delete(ctx context.Context, req *v1alpha1.AccessRequest) error {
+	if req == nil || req.UID == "" || req.Spec.Requester.Namespace == "" {
+		return nil
+	}
+	ns := req.Spec.Requester.Namespace
+	if len(s.Namespaces) > 0 && !slices.Contains(s.Namespaces, ns) {
+		return nil
+	}
+
+	name := SecretName(s.ProviderName, req.UID)
+	key := types.NamespacedName{Namespace: ns, Name: name}
+
+	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.Secret{}} {
+		if err := s.reader().Get(ctx, key, obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if OwnedBy(obj.GetLabels(), req, s.ProviderName) {
+			if err := s.deleteOwned(ctx, obj); err != nil {
+				return err
+			}
+		}
+	}
+
+	sel := requestSelector(s.ProviderName, req.Namespace, req.Name, req.UID)
+	return s.cleanupInNamespaces(ctx, s.reader(), sel, []string{ns}, "")
+}
+
+// IsActive checks uncached state to verify that the credential Secret, Role,
+// and RoleBinding all exist, belong to gctx.Request, bind only gctx.Requester,
+// and expose expectedKeys. It returns (false, nil) when all three are absent,
+// and wraps provider.ErrGrantChanged if only a subset remains or any object was
+// altered so the controller triggers Revoke to clean up cleanly.
+func (s *SecretStore) IsActive(ctx context.Context, gctx provider.GrantContext, expectedKeys ...string) (bool, error) {
+	if gctx.Request == nil || gctx.Request.UID == "" || gctx.Requester.Namespace == "" {
+		return false, nil
+	}
+	ns := gctx.Requester.Namespace
+	name := SecretName(s.ProviderName, gctx.Request.UID)
+	key := types.NamespacedName{Namespace: ns, Name: name}
+
+	var sec corev1.Secret
+	secExists, err := s.getIfOwned(ctx, key, &sec, gctx.Request)
+	if err != nil {
+		return false, err
+	}
+	var role rbacv1.Role
+	roleExists, err := s.getIfOwned(ctx, key, &role, gctx.Request)
+	if err != nil {
+		return false, err
+	}
+	var rb rbacv1.RoleBinding
+	rbExists, err := s.getIfOwned(ctx, key, &rb, gctx.Request)
+	if err != nil {
+		return false, err
+	}
+
+	if !secExists && !roleExists && !rbExists {
+		return false, nil
+	}
+	if !secExists || !roleExists || !rbExists {
+		return false, fmt.Errorf("%w: credential objects for %s/%s are incomplete", provider.ErrGrantChanged, ns, name)
+	}
+	if !matchesSecret(&sec, expectedKeys) {
+		return false, fmt.Errorf("%w: credential Secret %s/%s no longer matches expected keys", provider.ErrGrantChanged, ns, name)
+	}
+	if !matchesRole(&role, name) {
+		return false, fmt.Errorf("%w: credential Role %s/%s no longer matches single-secret get rule", provider.ErrGrantChanged, ns, name)
+	}
+	if !matchesRoleBinding(&rb, name, gctx.Requester) {
+		return false, fmt.Errorf("%w: credential RoleBinding %s/%s no longer matches requester", provider.ErrGrantChanged, ns, name)
+	}
+	return true, nil
+}
+
+// CleanupOrphans deletes credential RoleBindings, Roles, and Secrets labeled
+// for request whose request UID is not keep.
+func (s *SecretStore) CleanupOrphans(ctx context.Context, request types.NamespacedName, keep types.UID) error {
+	sel := requestSelector(s.ProviderName, request.Namespace, request.Name, "")
+	return s.cleanupInNamespaces(ctx, s.reader(), sel, s.Namespaces, keep)
+}
+
+// ConfigureCache attaches label-filtered (and optionally namespace-filtered)
+// cache selectors for Secrets, Roles, and RoleBindings so the controller cache
+// never holds non-jita Secrets.
+func (s *SecretStore) ConfigureCache(opts *cache.Options) {
+	if opts.ByObject == nil {
+		opts.ByObject = map[client.Object]cache.ByObject{}
+	}
+	managedSelector := labels.SelectorFromSet(labels.Set{
+		LabelManagedBy: ManagedByValue,
+	})
+	byObj := cache.ByObject{Label: managedSelector}
+	if len(s.Namespaces) > 0 {
+		byObj.Namespaces = make(map[string]cache.Config, len(s.Namespaces))
+		for _, ns := range s.Namespaces {
+			byObj.Namespaces[ns] = cache.Config{}
+		}
+	}
+
+	if _, exists := opts.ByObject[&corev1.Secret{}]; !exists {
+		opts.ByObject[&corev1.Secret{}] = byObj
+	}
+	if _, exists := opts.ByObject[&rbacv1.Role{}]; !exists {
+		opts.ByObject[&rbacv1.Role{}] = byObj
+	}
+	// Preserve a broader cluster-wide RoleBinding selector if another provider
+	// (such as the built-in kubernetes provider) already registered one.
+	if _, exists := opts.ByObject[&rbacv1.RoleBinding{}]; !exists {
+		opts.ByObject[&rbacv1.RoleBinding{}] = byObj
+	}
+}
+
+// SetupWatch watches credential Secrets, Roles, and RoleBindings owned by this
+// provider and enqueues their AccessRequests on change or deletion.
+func (s *SecretStore) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(request types.NamespacedName) reconcile.Request) error {
+	if s.Client == nil {
+		s.Client = mgr.GetClient()
+	}
+	if s.APIReader == nil {
+		s.APIReader = mgr.GetAPIReader()
+	}
+
+	mapFn := func(_ context.Context, obj client.Object) []reconcile.Request {
+		lbls := obj.GetLabels()
+		if !s.matchesProvider(lbls) {
+			return nil
+		}
+		reqName := lbls[LabelRequest]
+		if reqName == "" {
+			return nil
+		}
+		return []reconcile.Request{enqueue(types.NamespacedName{
+			Namespace: lbls[LabelRequestNamespace],
+			Name:      reqName,
+		})}
+	}
+	owned := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return s.matchesProvider(obj.GetLabels())
+	})
+
+	b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapFn), builder.WithPredicates(owned))
+	b.Watches(&rbacv1.Role{}, handler.EnqueueRequestsFromMapFunc(mapFn), builder.WithPredicates(owned))
+	b.Watches(&rbacv1.RoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapFn), builder.WithPredicates(owned))
+	return nil
+}
+
+func (s *SecretStore) matchesProvider(lbls map[string]string) bool {
+	return lbls[LabelManagedBy] == ManagedByValue &&
+		lbls[LabelCredential] == "true" &&
+		s.ProviderName != "" && lbls[LabelProvider] == s.ProviderName
+}
+
+func (s *SecretStore) objectMeta(gctx provider.GrantContext, ns, name string) metav1.ObjectMeta {
+	annotations := map[string]string{
+		AnnotationReason: gctx.Request.Spec.Reason,
+	}
+	if !gctx.ExpiresAt.IsZero() {
+		annotations[AnnotationExpiresAt] = gctx.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	return metav1.ObjectMeta{
+		Name:      name,
+		Namespace: ns,
+		Labels: map[string]string{
+			LabelManagedBy:        ManagedByValue,
+			LabelCredential:       "true",
+			LabelProvider:         s.ProviderName,
+			LabelGrant:            gctx.Request.Spec.Grant,
+			LabelRequest:          gctx.Request.Name,
+			LabelRequestNamespace: gctx.Request.Namespace,
+			LabelRequestUID:       string(gctx.Request.UID),
+		},
+		Annotations: annotations,
+	}
+}
+
+func (s *SecretStore) ensureSecret(ctx context.Context, gctx provider.GrantContext, ns, name string, data map[string][]byte) error {
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	expectedKeys := make([]string, 0, len(data))
+	for k := range data {
+		expectedKeys = append(expectedKeys, k)
+	}
+
+	var existing corev1.Secret
+	err := s.reader().Get(ctx, key, &existing)
+	if err == nil {
+		if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) || !matchesSecret(&existing, expectedKeys) {
+			return fmt.Errorf("existing Secret %s/%s does not match AccessRequest %s", ns, name, gctx.Request.Name)
+		}
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	sec := &corev1.Secret{
+		ObjectMeta: s.objectMeta(gctx, ns, name),
+		Immutable:  ptr.To(true),
+		Type:       corev1.SecretTypeOpaque,
+		Data:       data,
+	}
+	if err := s.Client.Create(ctx, sec); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: namespace %q does not exist", provider.ErrPermanent, ns)
+		}
+		if apierrors.IsForbidden(err) {
+			return fmt.Errorf("%w: provider may not create credential Secret in namespace %q: %w", provider.ErrPermanent, ns, err)
+		}
+		if apierrors.IsAlreadyExists(err) {
+			if getErr := s.reader().Get(ctx, key, &existing); getErr != nil {
+				return getErr
+			}
+			if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) || !matchesSecret(&existing, expectedKeys) {
+				return fmt.Errorf("existing Secret %s/%s does not match AccessRequest %s", ns, name, gctx.Request.Name)
+			}
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *SecretStore) ensureRole(ctx context.Context, gctx provider.GrantContext, ns, name string) error {
+	key := types.NamespacedName{Namespace: ns, Name: name}
+
+	var existing rbacv1.Role
+	err := s.reader().Get(ctx, key, &existing)
+	if err == nil {
+		if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) || !matchesRole(&existing, name) {
+			return fmt.Errorf("existing Role %s/%s does not match AccessRequest %s", ns, name, gctx.Request.Name)
+		}
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	role := &rbacv1.Role{
+		ObjectMeta: s.objectMeta(gctx, ns, name),
+		Rules:      secretRoleRules(name),
+	}
+	if err := s.Client.Create(ctx, role); err != nil {
+		if apierrors.IsForbidden(err) {
+			return fmt.Errorf("%w: provider may not create credential Role in namespace %q: %w", provider.ErrPermanent, ns, err)
+		}
+		if apierrors.IsAlreadyExists(err) {
+			if getErr := s.reader().Get(ctx, key, &existing); getErr != nil {
+				return getErr
+			}
+			if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) || !matchesRole(&existing, name) {
+				return fmt.Errorf("existing Role %s/%s does not match AccessRequest %s", ns, name, gctx.Request.Name)
+			}
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *SecretStore) ensureRoleBinding(ctx context.Context, gctx provider.GrantContext, ns, name string) error {
+	key := types.NamespacedName{Namespace: ns, Name: name}
+
+	var existing rbacv1.RoleBinding
+	err := s.reader().Get(ctx, key, &existing)
+	if err == nil {
+		if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) || !matchesRoleBinding(&existing, name, gctx.Requester) {
+			return fmt.Errorf("existing RoleBinding %s/%s does not match AccessRequest %s", ns, name, gctx.Request.Name)
+		}
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	rb := &rbacv1.RoleBinding{
+		ObjectMeta: s.objectMeta(gctx, ns, name),
+		RoleRef:    secretRoleRef(name),
+		Subjects:   requesterSubjects(gctx.Requester),
+	}
+	if err := s.Client.Create(ctx, rb); err != nil {
+		if apierrors.IsForbidden(err) {
+			return fmt.Errorf("%w: provider may not create credential RoleBinding in namespace %q: %w", provider.ErrPermanent, ns, err)
+		}
+		if apierrors.IsAlreadyExists(err) {
+			if getErr := s.reader().Get(ctx, key, &existing); getErr != nil {
+				return getErr
+			}
+			if !OwnedBy(existing.Labels, gctx.Request, s.ProviderName) || !matchesRoleBinding(&existing, name, gctx.Requester) {
+				return fmt.Errorf("existing RoleBinding %s/%s does not match AccessRequest %s", ns, name, gctx.Request.Name)
+			}
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func secretRoleRules(secretName string) []rbacv1.PolicyRule {
+	return []rbacv1.PolicyRule{
+		{
+			APIGroups:     []string{""},
+			Resources:     []string{"secrets"},
+			ResourceNames: []string{secretName},
+			Verbs:         []string{"get"},
+		},
+	}
+}
+
+func secretRoleRef(roleName string) rbacv1.RoleRef {
+	return rbacv1.RoleRef{
+		APIGroup: rbacv1.GroupName,
+		Kind:     "Role",
+		Name:     roleName,
+	}
+}
+
+func requesterSubjects(requester v1alpha1.ServiceAccountReference) []rbacv1.Subject {
+	return []rbacv1.Subject{
+		{
+			Kind:      rbacv1.ServiceAccountKind,
+			Name:      requester.Name,
+			Namespace: requester.Namespace,
+		},
+	}
+}
+
+func matchesSecret(sec *corev1.Secret, expectedKeys []string) bool {
+	if sec.Type != corev1.SecretTypeOpaque || sec.Immutable == nil || !*sec.Immutable {
+		return false
+	}
+	for _, k := range expectedKeys {
+		if _, ok := sec.Data[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesRole(role *rbacv1.Role, secretName string) bool {
+	want := secretRoleRules(secretName)
+	if len(role.Rules) != len(want) {
+		return false
+	}
+	r, w := role.Rules[0], want[0]
+	return slices.Equal(r.APIGroups, w.APIGroups) &&
+		slices.Equal(r.Resources, w.Resources) &&
+		slices.Equal(r.ResourceNames, w.ResourceNames) &&
+		slices.Equal(r.Verbs, w.Verbs) &&
+		len(r.NonResourceURLs) == 0
+}
+
+func matchesRoleBinding(rb *rbacv1.RoleBinding, roleName string, requester v1alpha1.ServiceAccountReference) bool {
+	if rb.RoleRef != secretRoleRef(roleName) {
+		return false
+	}
+	want := requesterSubjects(requester)
+	if len(rb.Subjects) != len(want) {
+		return false
+	}
+	return rb.Subjects[0] == want[0]
+}
+
+func requestSelector(providerName, namespace, name string, uid types.UID) labels.Selector {
+	set := labels.Set{
+		LabelManagedBy:        ManagedByValue,
+		LabelCredential:       "true",
+		LabelProvider:         providerName,
+		LabelRequest:          name,
+		LabelRequestNamespace: namespace,
+	}
+	if uid != "" {
+		set[LabelRequestUID] = string(uid)
+	}
+	return labels.SelectorFromSet(set)
+}
+
+func (s *SecretStore) getIfOwned(ctx context.Context, key types.NamespacedName, obj client.Object, req *v1alpha1.AccessRequest) (bool, error) {
+	if err := s.reader().Get(ctx, key, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return OwnedBy(obj.GetLabels(), req, s.ProviderName), nil
+}
+
+func (s *SecretStore) deleteOwned(ctx context.Context, obj client.Object) error {
+	uid := obj.GetUID()
+	err := s.Client.Delete(ctx, obj, client.Preconditions{UID: &uid})
+	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+		return nil
+	}
+	return err
+}
+
+func (s *SecretStore) cleanupInNamespaces(
+	ctx context.Context,
+	listReader client.Reader,
+	selector labels.Selector,
+	namespaces []string,
+	keep types.UID,
+) error {
+	if len(namespaces) == 0 {
+		return s.cleanupScope(ctx, listReader, selector, "", keep)
+	}
+	for _, ns := range namespaces {
+		if err := s.cleanupScope(ctx, listReader, selector, ns, keep); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SecretStore) cleanupScope(
+	ctx context.Context,
+	listReader client.Reader,
+	selector labels.Selector,
+	namespace string,
+	keep types.UID,
+) error {
+	opts := &client.ListOptions{LabelSelector: selector, Namespace: namespace}
+
+	var rbList rbacv1.RoleBindingList
+	if err := listReader.List(ctx, &rbList, opts); err != nil {
+		return err
+	}
+	var roleList rbacv1.RoleList
+	if err := listReader.List(ctx, &roleList, opts); err != nil {
+		return err
+	}
+	var secList corev1.SecretList
+	if err := listReader.List(ctx, &secList, opts); err != nil {
+		return err
+	}
+
+	objs := make([]client.Object, 0, len(rbList.Items)+len(roleList.Items)+len(secList.Items))
+	for i := range rbList.Items {
+		objs = append(objs, &rbList.Items[i])
+	}
+	for i := range roleList.Items {
+		objs = append(objs, &roleList.Items[i])
+	}
+	for i := range secList.Items {
+		objs = append(objs, &secList.Items[i])
+	}
+	for _, obj := range objs {
+		if keep != "" && obj.GetLabels()[LabelRequestUID] == string(keep) {
+			continue
+		}
+		if err := s.deleteOwned(ctx, obj); err != nil {
+			return err
+		}
+	}
+	return nil
+}

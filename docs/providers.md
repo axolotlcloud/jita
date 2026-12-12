@@ -182,10 +182,22 @@ Optionally implement these interfaces in `pkg/provider`:
 
 | Optional interface | Purpose |
 | --- | --- |
+| `provider.CredentialProvider` | Declare a `CredentialRef` (`secretRef`, `key`, optional `envVar`) persisted to `status.credential` before `Grant` so `jita request` and `jita run` can locate and expose a short-lived credential `Secret`. |
 | `provider.GrantConfigValidator` | Validate catalog grant `config` ahead of time so `GrantStatusReconciler` publishes `Accepted` conditions on `AccessProvider.status`. |
 | `provider.WatchRegistrar` | Watch external or Kubernetes resources to detect premature deletion or label changes. |
 | `provider.OrphanCleaner` | Clean up grants left behind by deleted `AccessRequest` objects or reused request names. |
 | `provider.CacheConfigurer` | Attach filtered cache selectors to the controller-runtime manager. |
+
+### Delivering short-lived credentials
+
+Providers that mint short-lived credentials (such as client certificates or config files) can implement `provider.CredentialProvider` and delegate Kubernetes storage and RBAC to `pkg/provider/credential.SecretStore`:
+
+1. Return `store.CredentialRef(req, key, envVar)` from `CredentialRef(req, grant)`. The controller verifies `secretRef.namespace == req.Spec.Requester.Namespace` and persists `status.credential` before calling `Grant`.
+2. In `Grant`, mint the credential with a lifetime no longer than `gctx.ExpiresAt` and call `store.Ensure(ctx, gctx, map[string][]byte{key: payload})`. `SecretStore` creates an immutable `Secret`, a single-secret `Role` (`resourceNames: [<secret>]`, `verbs: [get]`), and a `RoleBinding` for `gctx.Requester` in `gctx.Requester.Namespace`, all labeled with the request UID and provider name.
+3. Delegate `Revoke`, `IsActive`, `CleanupOrphans`, `ConfigureCache`, and `SetupWatch` to `store.Delete`, `store.IsActive`, `store.CleanupOrphans`, `store.ConfigureCache`, and `store.SetupWatch`.
+4. Set `SecretStore.Namespaces` to an explicit allowlist of requester namespaces whenever possible so the provider controller only needs namespaced `Secret`, `Role`, and `RoleBinding` RBAC in those namespaces rather than cluster-wide `Secret` access.
+
+When a grant delivers a credential, `jita request` prints `credential: secret/<namespace>/<name> key=<key> env=<envVar>`, and `jita run` reads the `Secret` as the requester, writes it to a `0600` temporary file inside a `0700` directory, sets `JITA_CREDENTIAL_FILE` (and `envVar` when configured) for the child command, and wipes and removes the temporary directory before releasing the request. See [Security model](security.md#credential-delivery).
 
 ### Wiring the controller
 

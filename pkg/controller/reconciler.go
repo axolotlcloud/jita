@@ -797,11 +797,26 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		return ctrl.Result{}, err
 	}
 
-	// Step 1 of two-step grant: persist grantRef, grantedAt, and expiresAt via
-	// optimistic concurrency before provisioning so a crash or concurrent
-	// release/revoke always knows which grant to revoke. The controller
-	// computes all three itself; whatever else is in status doesn't count.
-	if changed := r.prepareGrant(ar, p, validated); changed {
+	var wantCred *v1alpha1.CredentialRef
+	if cp, ok := p.(provider.CredentialProvider); ok {
+		wantCred = cp.CredentialRef(ar, validated.Grant)
+		if wantCred != nil && wantCred.SecretRef.Namespace != ar.Spec.Requester.Namespace {
+			msg := fmt.Sprintf("provider %q returned credential Secret in namespace %q, outside requester namespace %q",
+				p.Name(), wantCred.SecretRef.Namespace, ar.Spec.Requester.Namespace)
+			logger.Info("denying approved request with cross-namespace credential ref", "provider", p.Name(), "reason", msg)
+			if revErr := p.Revoke(ctx, ar, ar.Status.GrantRef); revErr != nil {
+				return ctrl.Result{}, revErr
+			}
+			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", msg)
+		}
+	}
+
+	// Step 1 of two-step grant: persist grantRef, credential, grantedAt, and
+	// expiresAt via optimistic concurrency before provisioning so a crash or
+	// concurrent release/revoke always knows which grant to revoke. The
+	// controller computes all fields itself; whatever else is in status doesn't
+	// count.
+	if changed := r.prepareGrant(ar, p, validated, wantCred); changed {
 		if err := r.Status().Update(ctx, ar); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -849,8 +864,9 @@ func (r *AccessRequestReconciler) reconcileApproved(
 
 // prepareGrant fills in the controller-owned grant fields and reports whether
 // it changed status. When step 1 already ran, it keeps grantRef and grantedAt
-// and only shortens expiresAt to what the validated duration allows.
-func (r *AccessRequestReconciler) prepareGrant(ar *v1alpha1.AccessRequest, p provider.Provider, validated *catalog.ValidatedRequest) bool {
+// and only updates credential or shortens expiresAt to what the validated
+// duration allows.
+func (r *AccessRequestReconciler) prepareGrant(ar *v1alpha1.AccessRequest, p provider.Provider, validated *catalog.ValidatedRequest, cred *v1alpha1.CredentialRef) bool {
 	now := r.now().UTC().Truncate(time.Second)
 	st := &ar.Status
 	if st.Provider != p.Name() || st.GrantedAt == nil || st.GrantRef == "" || st.ExpiresAt == nil {
@@ -858,9 +874,15 @@ func (r *AccessRequestReconciler) prepareGrant(ar *v1alpha1.AccessRequest, p pro
 		expiresAt := metav1.NewTime(now.Add(validated.Duration).Truncate(time.Second))
 		st.Provider = p.Name()
 		st.GrantRef = p.NewGrantRef(ar, validated.Grant)
+		st.Credential = cred.DeepCopy()
 		st.GrantedAt = &grantedAt
 		st.ExpiresAt = &expiresAt
 		return true
+	}
+	changed := false
+	if !credentialRefEqual(st.Credential, cred) {
+		st.Credential = cred.DeepCopy()
+		changed = true
 	}
 	start := st.GrantedAt.Time
 	if start.After(now) {
@@ -870,9 +892,16 @@ func (r *AccessRequestReconciler) prepareGrant(ar *v1alpha1.AccessRequest, p pro
 	if st.ExpiresAt.After(limit) {
 		expiresAt := metav1.NewTime(limit)
 		st.ExpiresAt = &expiresAt
-		return true
+		changed = true
 	}
-	return false
+	return changed
+}
+
+func credentialRefEqual(a, b *v1alpha1.CredentialRef) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // reconcileGranted runs after reconcileProvisioned has checked that the grant
@@ -972,6 +1001,13 @@ func (r *AccessRequestReconciler) reconcileGranted(ctx context.Context, ar *v1al
 			return ctrl.Result{}, err
 		}
 		return r.setPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonMaxDurationExceeded, msg)
+	}
+
+	if cp, ok := p.(provider.CredentialProvider); ok {
+		wantCred := cp.CredentialRef(ar, validated.Grant)
+		if !credentialRefEqual(ar.Status.Credential, wantCred) {
+			return r.revokeCatalogChanged(ctx, ar, p, errors.New("grant credential reference changed"))
+		}
 	}
 
 	active, err := p.IsActive(ctx, r.grantContext(ar, validated))

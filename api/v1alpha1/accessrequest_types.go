@@ -123,6 +123,12 @@ type AccessRequestStatus struct {
 	// +optional
 	GrantRef string `json:"grantRef,omitempty"`
 
+	// Credential describes a short-lived credential delivered to the requester
+	// for this grant (for example, a Kubernetes Secret in the requester's
+	// namespace). Only the provider controller sets it.
+	// +optional
+	Credential *CredentialRef `json:"credential,omitempty"`
+
 	// GrantedAt is when the controller started provisioning the grant. Only
 	// the controller sets it.
 	// +optional
@@ -139,6 +145,45 @@ type AccessRequestStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// SecretReference identifies a Kubernetes Secret by namespace and name.
+type SecretReference struct {
+	// Namespace is the Secret's namespace.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Namespace string `json:"namespace"`
+
+	// Name is the Secret's name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+	Name string `json:"name"`
+}
+
+// CredentialRef describes a short-lived credential delivered to the requester
+// in a Kubernetes Secret.
+type CredentialRef struct {
+	// SecretRef identifies the Secret in the requester's namespace containing
+	// the credential data.
+	SecretRef SecretReference `json:"secretRef"`
+
+	// Key is the Secret data key holding the credential payload (for example,
+	// "talosconfig").
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	Key string `json:"key"`
+
+	// EnvVar is an optional environment variable name that `jita run` sets to
+	// the path of a temporary file containing the credential payload (for
+	// example, "TALOSCONFIG").
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Z][A-Z0-9_]*$`
+	EnvVar string `json:"envVar,omitempty"`
 }
 
 // ClaimRecord records the matched value and verified-absent values for one claim.

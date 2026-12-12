@@ -98,3 +98,14 @@ type CacheConfigurer interface {
 type GrantConfigValidator interface {
 	ValidateGrantConfig(ctx context.Context, grant v1alpha1.CatalogGrant) error
 }
+
+// CredentialProvider is optionally implemented by providers that deliver a
+// short-lived credential to the requester (for example, via a Kubernetes
+// Secret in the requester's namespace).
+type CredentialProvider interface {
+	// CredentialRef returns the deterministic credential reference that Grant
+	// creates for req and grant, or nil if this grant delivers no credential.
+	// The controller persists it to status.credential before calling Grant.
+	// SecretRef.Namespace must equal req.Spec.Requester.Namespace.
+	CredentialRef(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) *v1alpha1.CredentialRef
+}

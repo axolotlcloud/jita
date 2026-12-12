@@ -1,0 +1,377 @@
+package controller
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider"
+	"github.com/axolotlcloud/jita/pkg/provider/credential"
+)
+
+type fakeCredProvider struct {
+	name           string
+	store          credential.SecretStore
+	key            string
+	envVar         string
+	overrideCredNS string
+	mu             sync.Mutex
+	grantCalls     int
+	revokeCalls    int
+}
+
+func (p *fakeCredProvider) Name() string { return p.name }
+
+func (p *fakeCredProvider) ValidateGrantConfig(v1alpha1.CatalogGrant) error { return nil }
+
+func (p *fakeCredProvider) Validate(context.Context, *v1alpha1.AccessRequest, v1alpha1.CatalogGrant) error {
+	return nil
+}
+
+func (p *fakeCredProvider) NewGrantRef(req *v1alpha1.AccessRequest, _ v1alpha1.CatalogGrant) string {
+	return "secret/" + req.Spec.Requester.Namespace + "/" + credential.SecretName(p.name, req.UID)
+}
+
+func (p *fakeCredProvider) CredentialRef(req *v1alpha1.AccessRequest, _ v1alpha1.CatalogGrant) *v1alpha1.CredentialRef {
+	ref := p.store.CredentialRef(req, p.key, p.envVar)
+	if p.overrideCredNS != "" {
+		ref.SecretRef.Namespace = p.overrideCredNS
+	}
+	return ref
+}
+
+func (p *fakeCredProvider) Grant(ctx context.Context, gctx provider.GrantContext) error {
+	p.mu.Lock()
+	p.grantCalls++
+	p.mu.Unlock()
+	return p.store.Ensure(ctx, gctx, map[string][]byte{
+		p.key: []byte("minted-for-" + string(gctx.Request.UID)),
+	})
+}
+
+func (p *fakeCredProvider) Revoke(ctx context.Context, req *v1alpha1.AccessRequest, _ string) error {
+	p.mu.Lock()
+	p.revokeCalls++
+	p.mu.Unlock()
+	return p.store.Delete(ctx, req)
+}
+
+func (p *fakeCredProvider) IsActive(ctx context.Context, gctx provider.GrantContext) (bool, error) {
+	return p.store.IsActive(ctx, gctx, p.key)
+}
+
+func (p *fakeCredProvider) CleanupOrphans(ctx context.Context, request types.NamespacedName, keep types.UID) error {
+	return p.store.CleanupOrphans(ctx, request, keep)
+}
+
+func (p *fakeCredProvider) ConfigureCache(opts *cache.Options) {
+	p.store.ConfigureCache(opts)
+}
+
+func (p *fakeCredProvider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func(request types.NamespacedName) reconcile.Request) error {
+	return p.store.SetupWatch(b, mgr, enqueue)
+}
+
+func TestCredentialDeliveryLifecycleAndPolicy(t *testing.T) {
+	cfg, adminClient, scheme := startTestEnv(t)
+	ctx := context.Background()
+
+	for _, ns := range []string{"jita", "jita-system", "other-ns"} {
+		if err := adminClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatalf("create namespace %s: %v", ns, err)
+		}
+	}
+	reqSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-requester", Namespace: "jita"}}
+	if err := adminClient.Create(ctx, reqSA); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("create requester SA: %v", err)
+	}
+	if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: "jita-requester"}, reqSA); err != nil {
+		t.Fatalf("get requester SA: %v", err)
+	}
+	ctrlSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-controller", Namespace: "jita-system"}}
+	if err := adminClient.Create(ctx, ctrlSA); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("create controller SA: %v", err)
+	}
+
+	applyPolicies(t, ctx, adminClient)
+	waitForVAPActive(t, ctx, adminClient)
+
+	credProv := &fakeCredProvider{
+		name:   "cred-test",
+		store:  credential.SecretStore{ProviderName: "cred-test"},
+		key:    "talosconfig",
+		envVar: "TALOSCONFIG",
+	}
+
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: credProv.name},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+	}
+	if err := adminClient.Create(ctx, ap); err != nil {
+		t.Fatalf("create AccessProvider: %v", err)
+	}
+
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Grants: []v1alpha1.CatalogGrant{
+				{
+					Name:            "cred-grant",
+					Provider:        credProv.name,
+					Target:          v1alpha1.TargetNone,
+					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+					MaxDuration:     metav1.Duration{Duration: time.Hour},
+				},
+			},
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("jita-requester", testRequester)},
+			Approvers: testApprovers(),
+		},
+	}
+	if err := adminClient.Create(ctx, ac); err != nil {
+		t.Fatalf("create AccessCatalog: %v", err)
+	}
+
+	ctrlCfg := rest.CopyConfig(cfg)
+	ctrlCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: testControllerUsername,
+		Groups:   []string{"system:masters"},
+	}
+	ctrlClient, err := client.New(ctrlCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create controller client: %v", err)
+	}
+	setCatalogBindings(t, ctx, ctrlClient, map[string]v1alpha1.AccessProviderBinding{
+		credProv.name: {
+			Username:    testControllerUsername,
+			TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetNone},
+		},
+	}, nil)
+
+	reqCfg := rest.CopyConfig(cfg)
+	reqCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: testRequesterUsername,
+		UID:      string(reqSA.UID),
+		Groups:   []string{"system:masters"},
+	}
+	reqClient, err := client.New(reqCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create requester client: %v", err)
+	}
+
+	aliceCfg := rest.CopyConfig(cfg)
+	aliceCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "alice",
+		Groups:   []string{"system:masters"},
+	}
+	aliceClient, err := client.New(aliceCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create alice client: %v", err)
+	}
+
+	nowMu := &sync.Mutex{}
+	fakeNow := time.Now().UTC().Truncate(time.Second)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return fakeNow
+	}
+
+	cacheOpts := CacheOptions("jita", credProv)
+	skipNameValidation := true
+	mgr, err := ctrl.NewManager(ctrlCfg, ctrl.Options{
+		Scheme:                 scheme,
+		Cache:                  cacheOpts,
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             config.Controller{SkipNameValidation: &skipNameValidation},
+	})
+	if err != nil {
+		t.Fatalf("create manager: %v", err)
+	}
+	rec := &AccessRequestReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Providers: []provider.Provider{credProv},
+		Namespace: "jita",
+		Clock:     nowFn,
+	}
+	if err := rec.SetupWithManager(mgr); err != nil {
+		t.Fatalf("setup reconciler: %v", err)
+	}
+	mgrCtx, cancelMgr := context.WithCancel(ctx)
+	mgrDone := make(chan error, 1)
+	go func() { mgrDone <- mgr.Start(mgrCtx) }()
+	t.Cleanup(func() {
+		cancelMgr()
+		if err := <-mgrDone; err != nil {
+			t.Errorf("manager exited with error: %v", err)
+		}
+	})
+	if !mgr.GetCache().WaitForCacheSync(ctx) {
+		t.Fatal("cache did not sync")
+	}
+
+	waitPhase := func(name string, want v1alpha1.Phase) *v1alpha1.AccessRequest {
+		t.Helper()
+		var got v1alpha1.AccessRequest
+		waitUntil(t, 10*time.Second, name+" phase "+string(want), func() bool {
+			if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita", Name: name}, &got); err != nil {
+				return false
+			}
+			return got.Status.Phase == want
+		})
+		return &got
+	}
+
+	createAndApprove := func(name string, dur *time.Duration) *v1alpha1.AccessRequest {
+		t.Helper()
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester:    testRequester,
+				RequesterUID: string(reqSA.UID),
+				Subject:      testRequesterSubject(),
+				Grant:        "cred-grant",
+				Reason:       "test credential delivery",
+			},
+		}
+		if dur != nil {
+			ar.Spec.Duration = &metav1.Duration{Duration: *dur}
+		}
+		if err := reqClient.Create(ctx, ar); err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		ar = waitPhase(name, v1alpha1.PhasePending)
+		ar.Status.Approvals = append(ar.Status.Approvals, aliceApproval(nowFn()))
+		if err := aliceClient.Status().Update(ctx, ar); err != nil {
+			t.Fatalf("approve %s: %v", name, err)
+		}
+		return ar
+	}
+
+	assertCredentialGone := func(ar *v1alpha1.AccessRequest) {
+		t.Helper()
+		secKey := types.NamespacedName{
+			Namespace: ar.Spec.Requester.Namespace,
+			Name:      credential.SecretName(credProv.name, ar.UID),
+		}
+		waitUntil(t, 10*time.Second, "credential objects deleted for "+ar.Name, func() bool {
+			for _, obj := range []client.Object{&corev1.Secret{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+				if err := adminClient.Get(ctx, secKey, obj); !apierrors.IsNotFound(err) {
+					return false
+				}
+			}
+			return true
+		})
+	}
+
+	t.Run("grant populates status.credential and release deletes all objects", func(t *testing.T) {
+		ar := createAndApprove("cred-release", nil)
+		granted := waitPhase(ar.Name, v1alpha1.PhaseGranted)
+		if granted.Status.Credential == nil {
+			t.Fatal("expected status.credential to be set")
+		}
+		wantName := credential.SecretName(credProv.name, granted.UID)
+		if granted.Status.Credential.SecretRef.Namespace != "jita" ||
+			granted.Status.Credential.SecretRef.Name != wantName ||
+			granted.Status.Credential.Key != "talosconfig" ||
+			granted.Status.Credential.EnvVar != "TALOSCONFIG" {
+			t.Fatalf("unexpected status.credential: %+v", granted.Status.Credential)
+		}
+
+		// Verify VAP blocks approver from tampering with status.credential.
+		tampered := granted.DeepCopy()
+		tampered.Status.Credential.Key = "other"
+		if err := aliceClient.Status().Update(ctx, tampered); err == nil {
+			t.Fatal("expected VAP to block approver modifying status.credential")
+		}
+
+		// Verify VAP blocks even controller from writing cross-namespace status.credential.
+		crossNS := granted.DeepCopy()
+		crossNS.Status.Credential.SecretRef.Namespace = "other-ns"
+		if err := ctrlClient.Status().Update(ctx, crossNS); err == nil || !strings.Contains(err.Error(), "spec.requester.namespace") {
+			t.Fatalf("expected VAP cross-namespace rejection, got %v", err)
+		}
+
+		// Release request -> objects deleted.
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
+		if err := reqClient.Patch(ctx, granted, patch); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+		waitPhase(ar.Name, v1alpha1.PhaseReleased)
+		assertCredentialGone(granted)
+	})
+
+	t.Run("revoke deletes credential objects", func(t *testing.T) {
+		ar := createAndApprove("cred-revoke", nil)
+		granted := waitPhase(ar.Name, v1alpha1.PhaseGranted)
+
+		granted.Status.Phase = v1alpha1.PhaseRevoked
+		granted.Status.Decision = &v1alpha1.Decision{
+			By:    "kubernetes:alice",
+			At:    metav1.NewTime(nowFn()),
+			Entry: "alice",
+		}
+		if err := aliceClient.Status().Update(ctx, granted); err != nil {
+			t.Fatalf("revoke: %v", err)
+		}
+		assertCredentialGone(granted)
+	})
+
+	t.Run("expiry deletes credential objects", func(t *testing.T) {
+		dur := 2 * time.Second
+		ar := createAndApprove("cred-expire", &dur)
+		granted := waitPhase(ar.Name, v1alpha1.PhaseGranted)
+
+		nowMu.Lock()
+		fakeNow = fakeNow.Add(10 * time.Second)
+		nowMu.Unlock()
+
+		waitPhase(ar.Name, v1alpha1.PhaseExpired)
+		assertCredentialGone(granted)
+	})
+
+	t.Run("provider returning cross-namespace CredentialRef is denied before Grant", func(t *testing.T) {
+		credProv.overrideCredNS = "other-ns"
+		t.Cleanup(func() { credProv.overrideCredNS = "" })
+
+		credProv.mu.Lock()
+		beforeCalls := credProv.grantCalls
+		credProv.mu.Unlock()
+
+		ar := createAndApprove("cred-cross-ns", nil)
+		denied := waitPhase(ar.Name, v1alpha1.PhaseDenied)
+		cond := meta.FindStatusCondition(denied.Status.Conditions, v1alpha1.ConditionGranted)
+		if cond == nil || cond.Reason != "ProviderValidationFailed" {
+			t.Fatalf("expected ProviderValidationFailed condition, got %+v", cond)
+		}
+
+		credProv.mu.Lock()
+		afterCalls := credProv.grantCalls
+		credProv.mu.Unlock()
+		if afterCalls != beforeCalls {
+			t.Fatalf("Grant should not have been called for cross-namespace CredentialRef (calls %d -> %d)", beforeCalls, afterCalls)
+		}
+	})
+}

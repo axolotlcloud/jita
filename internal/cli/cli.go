@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/spf13/cobra"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -31,6 +34,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/pkg/provider/credential"
 )
 
 // ExitError carries a specific process exit code without necessarily printing
@@ -132,6 +136,9 @@ func (a *App) kubeClient() (client.WithWatch, *rest.Config, error) {
 	}
 	scheme := runtime.NewScheme()
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return nil, nil, err
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
 		return nil, nil, err
 	}
 	c, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
@@ -453,6 +460,9 @@ func (a *App) newRequestCmd() *cobra.Command {
 			if decided.Status.Phase != v1alpha1.PhaseGranted {
 				return &ExitError{Code: 1}
 			}
+			if decided.Status.Credential != nil {
+				_, _ = fmt.Fprintln(a.Stdout, formatCredential(decided.Status.Credential))
+			}
 			return nil
 		},
 	}
@@ -531,7 +541,20 @@ func (a *App) newRunCmd() *cobra.Command {
 
 			_, _ = fmt.Fprintf(a.Stderr, "jita: %s %s\n", safe(ar.Name), formatResult(decided))
 
+			var extraEnv map[string]string
+			if decided.Status.Credential != nil {
+				var cleanup func()
+				extraEnv, cleanup, err = materializeCredential(cmd.Context(), c, decided)
+				if err != nil {
+					return err
+				}
+				defer cleanup()
+			}
+
 			sub := exec.CommandContext(cmd.Context(), command[0], command[1:]...)
+			if len(extraEnv) > 0 {
+				sub.Env = mergeEnv(os.Environ(), extraEnv)
+			}
 			sub.Stdin = a.Stdin
 			sub.Stdout = a.Stdout
 			sub.Stderr = a.Stderr
@@ -967,4 +990,221 @@ func formatShortDuration(d time.Duration) string {
 	default:
 		return fmt.Sprintf("%dd", int(d.Hours()/24))
 	}
+}
+
+//nolint:gosec // environment variable name, not a secret value
+const credentialFileEnvVar = "JITA_CREDENTIAL_FILE"
+
+var blockedCredentialEnvPrefixes = []string{
+	"LD_",
+	"DYLD_",
+	"BASH_FUNC_",
+}
+
+var blockedCredentialEnvVars = map[string]struct{}{
+	credentialFileEnvVar: {},
+	"PATH":               {},
+	"HOME":               {},
+	"SHELL":              {},
+	"USER":               {},
+	"LOGNAME":            {},
+	"IFS":                {},
+	"ENV":                {},
+	"BASH_ENV":           {},
+	"TMPDIR":             {},
+	"TEMP":               {},
+	"TMP":                {},
+	"PWD":                {},
+	"OLDPWD":             {},
+	"GOCACHE":            {},
+	"GOPATH":             {},
+	"GOFLAGS":            {},
+	"GOROOT":             {},
+	"PYTHONPATH":         {},
+	"PYTHONSTARTUP":      {},
+	"PERL5LIB":           {},
+	"PERL5OPT":           {},
+	"RUBYLIB":            {},
+	"RUBYOPT":            {},
+	"NODE_OPTIONS":       {},
+	"NODE_PATH":          {},
+	"JAVA_TOOL_OPTIONS":  {},
+	"CLASSPATH":          {},
+	"GIT_SSH":            {},
+	"GIT_SSH_COMMAND":    {},
+	"GIT_EXEC_PATH":      {},
+	"SSH_AUTH_SOCK":      {},
+	"HTTP_PROXY":         {},
+	"HTTPS_PROXY":        {},
+	"ALL_PROXY":          {},
+	"NO_PROXY":           {},
+	"SSL_CERT_FILE":      {},
+	"SSL_CERT_DIR":       {},
+}
+
+func formatCredential(cred *v1alpha1.CredentialRef) string {
+	out := fmt.Sprintf("credential: secret/%s/%s key=%s",
+		safe(cred.SecretRef.Namespace), safe(cred.SecretRef.Name), safe(cred.Key))
+	if cred.EnvVar != "" {
+		out += " env=" + safe(cred.EnvVar)
+	}
+	return out
+}
+
+func validateCredentialKey(key string) error {
+	if key == "" || key == "." || key == ".." {
+		return fmt.Errorf("invalid credential key %q", key)
+	}
+	for i := range len(key) {
+		c := key[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return fmt.Errorf("invalid credential key %q", key)
+	}
+	return nil
+}
+
+func validateCredentialEnvVar(name string) error {
+	if name == "" {
+		return nil
+	}
+	for i := range len(name) {
+		c := name[i]
+		isUpper := c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isUpper {
+			return fmt.Errorf("invalid credential envVar %q", name)
+		}
+		if !isUpper && !isDigit && c != '_' {
+			return fmt.Errorf("invalid credential envVar %q", name)
+		}
+	}
+	for _, prefix := range blockedCredentialEnvPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return fmt.Errorf("credential envVar %q is not allowed", name)
+		}
+	}
+	if _, blocked := blockedCredentialEnvVars[name]; blocked {
+		return fmt.Errorf("credential envVar %q is not allowed", name)
+	}
+	return nil
+}
+
+func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest) (map[string]string, func(), error) {
+	cred := ar.Status.Credential
+	if cred == nil {
+		return nil, func() {}, nil
+	}
+	if cred.SecretRef.Namespace == "" || cred.SecretRef.Name == "" {
+		return nil, nil, errors.New("status.credential.secretRef is incomplete")
+	}
+	if cred.SecretRef.Namespace != ar.Spec.Requester.Namespace {
+		return nil, nil, fmt.Errorf("credential Secret namespace %q does not match requester namespace %q",
+			cred.SecretRef.Namespace, ar.Spec.Requester.Namespace)
+	}
+	if err := validateCredentialKey(cred.Key); err != nil {
+		return nil, nil, err
+	}
+	if err := validateCredentialEnvVar(cred.EnvVar); err != nil {
+		return nil, nil, err
+	}
+
+	var sec corev1.Secret
+	if err := c.Get(ctx, types.NamespacedName{
+		Namespace: cred.SecretRef.Namespace,
+		Name:      cred.SecretRef.Name,
+	}, &sec); err != nil {
+		return nil, nil, fmt.Errorf("read credential Secret %s/%s: %w",
+			cred.SecretRef.Namespace, cred.SecretRef.Name, err)
+	}
+	if !credential.OwnedBy(sec.Labels, ar, ar.Status.Provider) {
+		return nil, nil, fmt.Errorf("credential Secret %s/%s does not match AccessRequest %s",
+			cred.SecretRef.Namespace, cred.SecretRef.Name, ar.Name)
+	}
+	payload, ok := sec.Data[cred.Key]
+	if !ok {
+		return nil, nil, fmt.Errorf("credential Secret %s/%s is missing key %q",
+			cred.SecretRef.Namespace, cred.SecretRef.Name, cred.Key)
+	}
+
+	dir, err := os.MkdirTemp("", "jita-cred-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create credential temp directory: %w", err)
+	}
+
+	if err := writeCredentialFile(dir, cred.Key, payload); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, nil, err
+	}
+
+	path := filepath.Join(dir, cred.Key)
+	env := map[string]string{
+		credentialFileEnvVar: path,
+	}
+	if cred.EnvVar != "" {
+		env[cred.EnvVar] = path
+	}
+
+	cleanup := func() {
+		wipeAndRemoveCredentialDir(dir, cred.Key)
+	}
+	return env, cleanup, nil
+}
+
+func writeCredentialFile(dir, name string, payload []byte) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open credential temp directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("create credential file: %w", err)
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write credential file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close credential file: %w", err)
+	}
+	return nil
+}
+
+func wipeAndRemoveCredentialDir(dir, name string) {
+	if root, err := os.OpenRoot(dir); err == nil {
+		if f, err := root.OpenFile(name, os.O_WRONLY, 0o600); err == nil {
+			if info, err := f.Stat(); err == nil && info.Size() > 0 {
+				zeros := make([]byte, info.Size())
+				_, _ = f.WriteAt(zeros, 0)
+			}
+			_ = f.Close()
+		}
+		_ = root.Close()
+	}
+	_ = os.RemoveAll(dir)
+}
+
+func mergeEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, replace := overrides[k]; replace {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
 }
