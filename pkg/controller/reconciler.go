@@ -765,16 +765,16 @@ func (r *AccessRequestReconciler) reconcileApproved(
 
 	// Enforce any tightened catalog duration limit on an already-prepared
 	// request BEFORE live dependency reads (ServiceAccount, IdentitySource,
-	// AccessProvider) and BEFORE awaitingValidation requeues, so a pre-existing
-	// binding can never outlive the shortened deadline while waiting on a
-	// lagging AccessProvider or stalled read.
-	preparedStatusDirty := false
+	// AccessProvider) and BEFORE awaitingValidation requeues, persisting the
+	// shorter expiresAt under its own shortened-lifetime deadline so a
+	// subsequent failed or stalled catalog read can never fall back to the
+	// older expiry. If recording the tighter deadline fails or stalls, fail
+	// closed and revoke on the independent rollback budget.
 	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
 	if found && ar.Status.Provider == p.Name() && ar.Status.GrantedAt != nil && ar.Status.ExpiresAt != nil {
 		if tightenedLimit, ok := r.approvedCatalogDeadline(ar, grant); ok && ar.Status.ExpiresAt.After(tightenedLimit) {
 			expiresAt := metav1.NewTime(tightenedLimit)
 			ar.Status.ExpiresAt = &expiresAt
-			preparedStatusDirty = true
 			tightCtx, tightCancel, alive := r.activeGrantContext(ctx, tightenedLimit)
 			if !alive {
 				if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
@@ -783,6 +783,15 @@ func (r *AccessRequestReconciler) reconcileApproved(
 				return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
 			}
 			defer tightCancel()
+			if err := r.Status().Update(tightCtx, ar); err != nil {
+				if revErr := r.rollbackRevoke(ctx, p, ar); revErr != nil {
+					return ctrl.Result{}, revErr
+				}
+				if !r.now().Before(tightenedLimit) {
+					return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "Expired", "grant expired before activation")
+				}
+				return r.rollbackSetPhase(ctx, ar, v1alpha1.PhaseRevoked, metav1.ConditionFalse, ReasonCatalogChanged, "failed to persist shortened grant expiry")
+			}
 			ctx = tightCtx
 		}
 	}
@@ -904,7 +913,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	// count. Derive the grant-lifetime workCtx BEFORE writing status so a
 	// shortened expiry caps the status write too and triggers immediate
 	// independent revocation if the response stalls past expiry.
-	changed := r.prepareGrant(ar, p, validated, wantCred) || preparedStatusDirty
+	changed := r.prepareGrant(ar, p, validated, wantCred)
 	workCtx, workCancel, ok := r.activeGrantContext(ctx, ar.Status.ExpiresAt.Time)
 	if !ok {
 		if err := r.rollbackRevoke(ctx, p, ar); err != nil {
