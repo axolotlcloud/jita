@@ -148,7 +148,12 @@ func applyDocs(t *testing.T, ctx context.Context, c client.Client, path string, 
 		if err := dec.Decode(obj); err != nil {
 			t.Fatalf("decode %s: %v", path, err)
 		}
-		if err := c.Create(ctx, obj); err != nil {
+		if err := c.Create(ctx, obj); apierrors.IsAlreadyExists(err) {
+			err = c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+			if err != nil {
+				t.Fatalf("get existing object from %s: %v", path, err)
+			}
+		} else if err != nil {
 			t.Fatalf("create from %s: %v", path, err)
 		}
 	}
@@ -172,7 +177,7 @@ func TestCLIIntegration(t *testing.T) {
 	}
 
 	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "deploy", "crd", "bases")},
 		ErrorIfCRDPathMissing: true,
 	}
 	env.ControlPlane.GetAPIServer().Configure().Set("authorization-mode", "Node,RBAC")
@@ -203,7 +208,7 @@ func TestCLIIntegration(t *testing.T) {
 	requesterUID := string(requesterSA.UID)
 
 	var accessCatalog v1alpha1.AccessCatalog
-	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &accessCatalog)
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "examples", "accesscatalog.yaml"), &accessCatalog)
 	accessCatalog.Spec.Subjects = append(accessCatalog.Spec.Subjects, v1alpha1.Subject{
 		Name:   "other-requester",
 		Source: "kubernetes",
@@ -220,23 +225,26 @@ func TestCLIIntegration(t *testing.T) {
 		t.Fatalf("add approver to AccessCatalog: %v", err)
 	}
 	var k8sAP v1alpha1.AccessProvider
-	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "controller", "accessprovider.yaml"), &k8sAP)
 
 	var vap, catalogStatusVAP admissionv1.ValidatingAdmissionPolicy
 	var vapBinding, catalogStatusBinding admissionv1.ValidatingAdmissionPolicyBinding
-	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "policy", "validatingadmissionpolicy.yaml"),
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "policy", "validatingadmissionpolicy.yaml"),
 		&vap, &vapBinding, &catalogStatusVAP, &catalogStatusBinding)
 
 	var requesterRole rbacv1.Role
 	var requesterBinding rbacv1.RoleBinding
 	var requesterClusterRole rbacv1.ClusterRole
 	var requesterClusterBinding rbacv1.ClusterRoleBinding
-	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "requester_rbac.yaml"),
-		&requesterRole, &requesterBinding, &requesterClusterRole, &requesterClusterBinding)
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "rbac", "requester_rbac.yaml"),
+		&requesterRole, &requesterClusterRole)
+	var exampleRequesterSA corev1.ServiceAccount
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "examples", "requester.yaml"),
+		&exampleRequesterSA, &requesterBinding, &requesterClusterBinding)
 
 	var approverRole rbacv1.Role
 	var approverClusterRole rbacv1.ClusterRole
-	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "config", "rbac", "approver_rbac.yaml"), &approverRole, &approverClusterRole)
+	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "rbac", "approver_rbac.yaml"), &approverRole, &approverClusterRole)
 	approverBinding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-approver-alice", Namespace: "jita"},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},

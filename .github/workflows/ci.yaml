@@ -45,13 +45,14 @@ jobs:
       - name: Check generated code
         run: |
           go tool controller-gen object paths=./api/...
-          go tool controller-gen crd paths=./api/... output:crd:dir=config/crd/bases
+          go tool controller-gen crd paths=./api/... output:crd:dir=deploy/crd/bases
           git diff --exit-code
 
       - name: Build manifests
         run: |
-          kubectl kustomize config > /dev/null
-          kubectl kustomize config/web > /dev/null
+          kubectl kustomize deploy > /dev/null
+          kubectl kustomize examples > /dev/null
+          kubectl kustomize deploy/web > /dev/null
 
       - name: Test
         run: |

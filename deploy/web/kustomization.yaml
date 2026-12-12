@@ -1,12 +1,11 @@
-# The optional web interface. It isn't part of the base in config/: add it
-# to your overlay after filling in config.yaml and creating the jita-web
-# Secret (see docs/web.md).
+# The optional web interface. It isn't part of the base in deploy/: add it
+# to your overlay with your own config.yaml, an IdentitySource per source, and
+# the jita-web Secret (see docs/web.md).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - serviceaccount.yaml
   - rbac.yaml
-  - identitysource.yaml
   - deployment.yaml
   - service.yaml
 configMapGenerator:

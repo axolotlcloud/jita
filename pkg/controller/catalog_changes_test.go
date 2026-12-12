@@ -37,14 +37,14 @@ func startCatalogEnv(t *testing.T, extraGrants ...v1alpha1.CatalogGrant) *catalo
 	cfg, c, scheme := startTestEnv(t)
 	ctx := context.Background()
 	var ac v1alpha1.AccessCatalog
-	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "accesscatalog", "accesscatalog.yaml"), &ac)
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "examples", "accesscatalog.yaml"), &ac)
 	ac.Spec.Grants = append(ac.Spec.Grants, extraGrants...)
 	ac.Spec.Approvers = append(ac.Spec.Approvers, testApprovers()...)
 	if err := c.Update(ctx, &ac); err != nil {
 		t.Fatalf("add grants and approvers to the AccessCatalog: %v", err)
 	}
 	var k8sAP v1alpha1.AccessProvider
-	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "config", "controller", "accessprovider.yaml"), &k8sAP)
+	applyManifestYAML(t, ctx, c, filepath.Join("..", "..", "deploy", "controller", "accessprovider.yaml"), &k8sAP)
 	ssoSrc := &v1alpha1.IdentitySource{
 		ObjectMeta: metav1.ObjectMeta{Name: testSource},
 		Spec: v1alpha1.IdentitySourceSpec{

@@ -9,23 +9,22 @@ jita separates its control plane from request objects across two namespaces:
 - `jita-system`: control-plane `Deployment` objects, controller `ServiceAccount` objects, leader-election `Lease` objects, and any provider credentials or secrets.
 - `jita`: `AccessRequest` objects and the requester `Role` and `RoleBinding`.
 
-The Kustomize base in `config/` contains these components:
+The Kustomize base in `deploy/` installs jita itself, without samples:
 
 | Directory | Contents |
 | --- | --- |
-| `config/namespaces/` | The `jita` and `jita-system` namespaces. |
-| `config/crd/` | `AccessRequest`, `AccessCatalog`, `AccessProvider`, and `IdentitySource` CRDs (`jita.axolotl.cloud/v1alpha1`). |
-| `config/accesscatalog/` | A sample `default` `AccessCatalog` with built-in `kubernetes` grants. |
-| `config/policy/` | The provider-agnostic `jita-accessrequest` and `jita-accesscatalog-status` `ValidatingAdmissionPolicy` objects and bindings. |
-| `config/rbac/` | Controller, requester, and approver RBAC, plus the `jita-secrets-reader`, `jita-pod-operator`, and `jita-pod-exec` `ClusterRole` objects used by the sample catalog. |
-| `config/controller/` | Hardened `jita-controller` `Deployment` in `jita-system` and the `kubernetes` `AccessProvider` registration. |
+| `deploy/namespaces/` | The `jita` and `jita-system` namespaces. |
+| `deploy/crd/` | `AccessRequest`, `AccessCatalog`, `AccessProvider`, and `IdentitySource` CRDs (`jita.axolotl.cloud/v1alpha1`). |
+| `deploy/policy/` | The provider-agnostic `jita-accessrequest` and `jita-accesscatalog-status` `ValidatingAdmissionPolicy` objects and bindings. |
+| `deploy/rbac/` | Controller RBAC, the requester and approver roles (without bindings), plus the `jita-secrets-reader`, `jita-pod-operator`, and `jita-pod-exec` `ClusterRole` objects used by the sample catalog. |
+| `deploy/controller/` | Hardened `jita-controller` `Deployment` in `jita-system` and the `kubernetes` `AccessProvider` registration. |
 
 In your cluster overlay, configure each requester `ServiceAccount` in two places:
 
-- `spec.subjects` in `config/accesscatalog/accesscatalog.yaml` (read by provider controllers and the admission policy).
-- The subjects of the requester `RoleBinding` and `ClusterRoleBinding` in `config/rbac/requester_rbac.yaml`.
+- `spec.subjects` in your `AccessCatalog` (read by provider controllers and the admission policy).
+- A `RoleBinding` to the `jita-requester` `Role` and a `ClusterRoleBinding` to the `jita-requester` `ClusterRole` for each subject `ServiceAccount`, as in `examples/requester.yaml`.
 
-The base manifests default to one subject (`ServiceAccount` `jita-requester` in namespace `jita`) and one controller replica (`replicas: 1`). Leader election is enabled by default using a per-provider `Lease` (`jita-controller-<providers>`) in `jita-system` with release-on-cancel, so rolling updates and HA deployments (`replicas > 1`) run safely without separate provider deployments colliding on the same `Lease`. Customize the `default` `AccessCatalog` and the controller's `bind` `resourceNames` list in `config/rbac/controller_rbac.yaml` to match the exact `ClusterRole` objects you want grantable.
+`examples/` adds a sample catalog and one sample subject (`ServiceAccount` `jita-requester` in namespace `jita`). The base runs one controller replica (`replicas: 1`). Leader election is enabled by default using a per-provider `Lease` (`jita-controller-<providers>`) in `jita-system` with release-on-cancel, so rolling updates and HA deployments (`replicas > 1`) run safely without separate provider deployments colliding on the same `Lease`. Customize the `default` `AccessCatalog` and the controller's `bind` `resourceNames` list in `deploy/rbac/controller_rbac.yaml` to match the exact `ClusterRole` objects you want grantable.
 
 ### Controller flags
 

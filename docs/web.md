@@ -19,7 +19,7 @@ The interface follows the system light or dark theme and works without JavaScrip
 
 ## Deploying jita-web
 
-`config/web/` is a separate Kustomize directory so the base in `config/` deploys without it. It contains the `jita-web` `ServiceAccount`, RBAC, a sample `sso` `IdentitySource`, `Deployment`, `Service` objects, and an example `config.yaml`. The `jita-web` binary ships in the same container image as the controller (`/jita-web`).
+`deploy/web/` is a separate Kustomize directory so the base in `deploy/` installs without it. It contains the `jita-web` `ServiceAccount`, RBAC, `Deployment`, and `Service` objects, and an example `config.yaml` to replace in your overlay. The `jita-web` binary ships in the same container image as the controller (`/jita-web`).
 
 1. Register an OIDC client for each sign-in source with the redirect URI `https://<your-host>/callback/<source>` (for example `https://jita.example.com/callback/sso`).
 2. Create the `jita-web` `Secret` in `jita-system` with session keys, the OIDC client secret, and any webhook URLs:
@@ -31,8 +31,8 @@ The interface follows the system light or dark theme and works without JavaScrip
      --from-file=discord-webhook-url=./discord-webhook-url
    ```
 
-3. Configure `config/web/config.yaml` in your Kustomize overlay with `baseURL` and one or more `sources[]` entries.
-4. Apply an `IdentitySource` object for each configured source name pointing `spec.serviceAccount` at `jita-web` in `jita-system` (as in `config/web/identitysource.yaml`), and add matching approver entries to the `default` `AccessCatalog`. Multiple sources in `jita-web` share the same `ServiceAccount` by each having their own `IdentitySource`.
+3. Replace `deploy/web/config.yaml` in your Kustomize overlay (for example, with a `configMapGenerator` using `behavior: replace`) with `baseURL` and one or more `sources[]` entries.
+4. Apply an `IdentitySource` object for each configured source name pointing `spec.serviceAccount` at `jita-web` in `jita-system` (as in `examples/identitysource.yaml`), and add matching approver entries to the `default` `AccessCatalog`. Multiple sources in `jita-web` share the same `ServiceAccount` by each having their own `IdentitySource`.
 5. Expose the `jita-web` `Service` through your ingress or gateway with TLS at the host in `baseURL`.
 
 Serve `jita-web` at the root of its own host because session cookies use the `__Host-` prefix. Keep the separate `jita-web-metrics` `Service` internal and do not expose it through your ingress.

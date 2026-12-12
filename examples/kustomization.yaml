@@ -1,0 +1,7 @@
+# Samples to try jita with: a catalog and a requester. Replace them with your
+# own for real use. identitysource.yaml is a sample for jita-web.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - accesscatalog.yaml
+  - requester.yaml
