@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,8 +19,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -79,6 +83,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load Kubernetes configuration: %w", err)
 	}
+	kubeClient, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		return fmt.Errorf("create Kubernetes authentication client: %w", err)
+	}
+	review, err := kubeClient.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
+	if err != nil {
+		return fmt.Errorf("determine authenticated ServiceAccount via SelfSubjectReview: %w", err)
+	}
+	writerUsername := strings.TrimSpace(review.Status.UserInfo.Username)
+	if writerUsername == "" {
+		return errors.New("SelfSubjectReview returned an empty username")
+	}
 	cl, err := cluster.New(restCfg, func(o *cluster.Options) {
 		o.Scheme = scheme
 		o.Cache = cache.Options{
@@ -95,9 +111,13 @@ func run() error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 
-	auth, err := web.NewOIDCAuthenticator(cfg)
+	oidcAuths, err := web.NewOIDCAuthenticators(cfg)
 	if err != nil {
 		return err
+	}
+	auths := make(map[string]web.Authenticator, len(oidcAuths))
+	for name, a := range oidcAuths {
+		auths[name] = a
 	}
 	notifiers, err := buildNotifiers(cfg)
 	if err != nil {
@@ -110,13 +130,14 @@ func run() error {
 		srv.NotificationResult(name, kind, err)
 	}, notifiers...)
 	srv, err = web.New(web.Options{
-		Config:        cfg,
-		Logger:        log,
-		Store:         web.Store{Cache: cl.GetClient(), API: cl.GetAPIReader(), Writer: cl.GetClient()},
-		Authenticator: auth,
-		Notifier:      dispatcher,
-		Registry:      reg,
-		SessionKeys:   keys,
+		Config:         cfg,
+		Logger:         log,
+		Store:          web.Store{Cache: cl.GetClient(), API: cl.GetAPIReader(), Writer: cl.GetClient()},
+		WriterUsername: writerUsername,
+		Authenticators: auths,
+		Notifier:       dispatcher,
+		Registry:       reg,
+		SessionKeys:    keys,
 		Ready: func() bool {
 			select {
 			case <-synced:
@@ -142,9 +163,15 @@ func run() error {
 			log.Info("cache synced")
 		}
 	}()
-	go func() {
-		_ = auth.Discover(ctx, func(err error) { log.Warn("OIDC discovery failed; retrying", "error", err.Error()) })
-	}()
+	for name, a := range oidcAuths {
+		go func(source string, auth interface {
+			Discover(context.Context, func(error)) error
+		}) {
+			_ = auth.Discover(ctx, func(err error) {
+				log.Warn("OIDC discovery failed; retrying", "source", source, "error", err.Error())
+			})
+		}(name, a)
+	}
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
@@ -261,10 +288,21 @@ func watch(ctx context.Context, cl cluster.Cluster, srv *web.Server) error {
 	if err != nil {
 		return fmt.Errorf("watch AccessCatalogs: %w", err)
 	}
-	_, err = catInformer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+	if _, err := catInformer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
 		AddFunc:    func(any) { srv.OnCatalogEvent() },
 		UpdateFunc: func(any, any) { srv.OnCatalogEvent() },
 		DeleteFunc: func(any) { srv.OnCatalogEvent() },
+	}); err != nil {
+		return err
+	}
+	provInformer, err := cl.GetCache().GetInformer(ctx, &v1alpha1.AccessProvider{})
+	if err != nil {
+		return fmt.Errorf("watch AccessProviders: %w", err)
+	}
+	_, err = provInformer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		AddFunc:    func(any) { srv.OnProviderEvent() },
+		UpdateFunc: func(any, any) { srv.OnProviderEvent() },
+		DeleteFunc: func(any) { srv.OnProviderEvent() },
 	})
 	return err
 }

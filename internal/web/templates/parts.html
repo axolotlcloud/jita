@@ -17,7 +17,7 @@
 {{define "usermenu"}}<details class="menu">
   <summary aria-label="Account: {{.Session.Name}}"><span class="avatar" aria-hidden="true">{{initials .Session.Name}}</span><span class="menu-name">{{.Session.Name}}</span></summary>
   <div class="menu-panel">
-    <p class="menu-who"><strong>{{.Session.Name}}</strong>{{if .Session.Email}}<span>{{.Session.Email}}</span>{{end}}</p>
+    <p class="menu-who"><strong>{{.Session.Name}}</strong>{{if and .Session.Email (ne .Session.Email .Session.Name)}}<span>{{.Session.Email}}</span>{{end}}</p>
     <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit" class="btn btn-secondary btn-block">Sign out</button></form>
   </div>
 </details>{{end}}
@@ -27,6 +27,8 @@
 {{define "flash"}}{{if .Flash}}<p class="flash" role="status">{{template "i-check"}}<span>{{.Flash}}</span></p>{{end}}{{end}}
 
 {{define "approver"}}{{if eq .ApprovedBy "you"}}you{{else}}<span class="mono">{{.ApprovedBy}}</span>{{if .ApproverName}} <span class="muted">({{.ApproverName}})</span>{{end}}{{end}}{{end}}
+
+{{define "approvalBy"}}{{if .IsSelf}}you{{else}}<span class="mono">{{.By}}</span>{{if .DisplayName}} <span class="muted">({{.DisplayName}})</span>{{end}}{{end}}{{end}}
 
 {{define "phase"}}<span class="pill pill-{{.PhaseClass}}">{{.PhaseLabel}}</span>{{end}}
 
@@ -54,9 +56,9 @@
   {{if eq .Action "approve"}}
     <h2 class="confirm-title" id="{{.Action}}-{{$r.Name}}-title">Approve {{$r.Grant}}?</h2>
     <p class="confirm-text"><span class="mono">{{$r.Requester}}</span> gets <strong>{{$r.Grant}}</strong> {{template "scope" $r}} for <strong>{{$r.Duration}}</strong>.</p>
-    {{if $r.HighImpact}}
-      <div class="callout callout-high">{{template "i-alert"}}<div><strong>{{if $r.ClusterWide}}This grant reaches the whole cluster.{{else}}This grant is marked high impact.{{end}}</strong>
-      {{if $r.NeedsStepUp}}<p>You'll sign in again first, since your last sign-in was more than {{.P.StepUpMinutes}} minutes ago.</p>{{end}}</div></div>
+    {{if $r.MatchedClaims}}<p class="muted">Approving via <span class="mono">{{$r.MatchedClaims}}</span>.</p>{{end}}
+    {{if $r.NoTarget}}
+      <div class="callout callout-high">{{template "i-alert"}}<div><strong>This grant has no target and reaches the whole cluster.</strong></div></div>
       <label class="ack"><input type="checkbox" name="ack" value="1" required data-ack><span>I understand this gives <span class="mono">{{$r.Requester}}</span> {{$r.Grant}} {{template "scope" $r}} for {{$r.Duration}}.</span></label>
     {{end}}
   {{else if eq .Action "deny"}}
@@ -71,7 +73,7 @@
   {{if .Error}}<p class="form-error" role="alert">{{.Error}}</p>{{end}}
   <div class="confirm-actions">
     {{if .Page}}<a class="btn btn-secondary" href="/requests/{{$r.Name}}">Cancel</a>{{else}}<button type="button" class="btn btn-secondary" data-close>Cancel</button>{{end}}
-    {{if eq .Action "approve"}}<button type="submit" class="btn {{if $r.HighImpact}}btn-danger{{else}}btn-primary{{end}}"{{if $r.HighImpact}} data-ack-submit{{end}} data-busy="Approving…">{{if and $r.HighImpact $r.NeedsStepUp}}Sign in and approve{{else}}Approve{{end}}</button>
+    {{if eq .Action "approve"}}<button type="submit" class="btn {{if $r.NoTarget}}btn-danger{{else}}btn-primary{{end}}"{{if $r.NoTarget}} data-ack-submit{{end}} data-busy="Approving…">Approve</button>
     {{else if eq .Action "deny"}}<button type="submit" class="btn btn-danger-quiet" data-busy="Denying…">Deny</button>
     {{else}}<button type="submit" class="btn btn-danger" data-busy="Revoking…">Revoke</button>{{end}}
   </div>
@@ -80,19 +82,22 @@
 {{define "dialog"}}<dialog class="sheet" id="{{.Action}}-{{.R.Name}}" aria-labelledby="{{.Action}}-{{.R.Name}}-title">{{template "confirmform" .}}</dialog>{{end}}
 
 {{/* Action buttons. Without script they post without confirm=1, and the server shows a confirmation page. */}}
-{{define "actions"}}{{$r := .R}}{{if or $r.CanApprove $r.CanRevoke}}<div class="actions">
-  {{if $r.CanApprove}}
+{{define "actions"}}{{$r := .R}}{{if or $r.CanApprove $r.CanDeny $r.CanRevoke}}<div class="actions">
+  {{if $r.CanDeny}}
     <form method="post" action="/requests/{{$r.Name}}/deny">{{template "formfields" .}}<button type="submit" class="btn btn-secondary" data-dialog="deny-{{$r.Name}}">Deny</button></form>
-    <form method="post" action="/requests/{{$r.Name}}/approve">{{template "formfields" .}}<button type="submit" class="btn {{if $r.HighImpact}}btn-danger{{else}}btn-primary{{end}}" data-dialog="approve-{{$r.Name}}">{{if $r.HighImpact}}Approve…{{else}}Approve{{end}}</button></form>
-  {{else}}
+  {{end}}
+  {{if $r.CanApprove}}
+    <form method="post" action="/requests/{{$r.Name}}/approve">{{template "formfields" .}}<button type="submit" class="btn {{if $r.NoTarget}}btn-danger{{else}}btn-primary{{end}}" data-dialog="approve-{{$r.Name}}">{{if $r.NoTarget}}Approve…{{else}}Approve{{end}}</button></form>
+  {{end}}
+  {{if $r.CanRevoke}}
     <form method="post" action="/requests/{{$r.Name}}/revoke">{{template "formfields" .}}<button type="submit" class="btn btn-danger-quiet" data-dialog="revoke-{{$r.Name}}">Revoke</button></form>
   {{end}}
 </div>
-{{if $r.CanApprove}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "deny")}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "approve")}}{{else}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "revoke")}}{{end}}
+{{if $r.CanDeny}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "deny")}}{{end}}{{if $r.CanApprove}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "approve")}}{{end}}{{if $r.CanRevoke}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "revoke")}}{{end}}
 {{else if $r.Waiting}}<p class="waiting">Waiting for the controller to accept this request.</p>{{end}}{{end}}
 
-{{define "card"}}{{$r := .R}}<article class="card{{if $r.HighImpact}} card-high{{end}}" aria-labelledby="t-{{$r.Name}}">
-  {{if $r.HighImpact}}<p class="impact">{{template "i-alert"}}<span>{{if $r.ClusterWide}}Cluster-wide grant{{else}}High-impact grant{{end}}</span></p>{{end}}
+{{define "card"}}{{$r := .R}}<article class="card{{if $r.NoTarget}} card-high{{end}}" aria-labelledby="t-{{$r.Name}}">
+  {{if $r.NoTarget}}<p class="impact">{{template "i-alert"}}<span>Grant without a target</span></p>{{end}}
   <header class="card-head">
     <div class="card-heading">
       <h2 class="card-title" id="t-{{$r.Name}}"><a href="/requests/{{$r.Name}}">{{$r.Grant}}</a></h2>
@@ -109,5 +114,8 @@
   </dl>
   {{if and (eq .Return "active") $r.ExpiresAt $r.ApprovedAt}}<progress class="remaining" max="1" value="{{progress $r.ApprovedAt $r.ExpiresAt}}" data-start="{{iso $r.ApprovedAt}}" data-end="{{iso $r.ExpiresAt}}" aria-label="Time left"></progress>{{end}}
   {{if ne .Return "active"}}{{template "reason" $r}}{{end}}
+  {{if and $r.GrantUnavailable (eq $r.PhaseClass "pending")}}<p class="callout callout-high">{{template "i-alert"}}<span>{{$r.GrantUnavailableReason}}</span></p>{{end}}
+  {{if and $r.AlreadyApproved (eq $r.Phase "Pending")}}<p class="callout callout-ok">{{template "i-check"}}<span>You approved this request. Waiting for the controller.</span></p>{{end}}
+  {{if $r.BlockedReason}}<p class="callout callout-high">{{template "i-alert"}}<span>{{$r.BlockedReason}}{{if $r.BlockedActionURL}} <a href="{{$r.BlockedActionURL}}">{{if $r.BlockedActionLabel}}{{$r.BlockedActionLabel}}{{else}}Sign in again{{end}}</a>{{end}}</span></p>{{end}}
   {{template "actions" .}}
 </article>{{end}}

@@ -22,7 +22,8 @@
       "extra-files": [
         { "type": "generic", "path": "flake.nix" },
         { "type": "generic", "path": "config/controller/kustomization.yaml" },
-        { "type": "generic", "path": "config/web/kustomization.yaml" }
+        { "type": "generic", "path": "config/web/kustomization.yaml" },
+        { "type": "generic", "path": "README.md" }
       ]
     }
   }

@@ -23,9 +23,8 @@ import (
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
 
-// buildProviders returns the providers named in spec. Built-in providers that
-// grant within namespaces refuse forbiddenNamespaces.
-func buildProviders(spec string, forbiddenNamespaces []string) ([]provider.Provider, []string, error) {
+// buildProviders returns the providers named in spec.
+func buildProviders(spec string) ([]provider.Provider, []string, error) {
 	seen := map[string]bool{}
 	var out []provider.Provider
 	var names []string
@@ -37,7 +36,7 @@ func buildProviders(spec string, forbiddenNamespaces []string) ([]provider.Provi
 		seen[name] = true
 		switch name {
 		case k8sprovider.ProviderName:
-			out = append(out, k8sprovider.New(forbiddenNamespaces...))
+			out = append(out, k8sprovider.New())
 			names = append(names, name)
 		default:
 			return nil, nil, fmt.Errorf("unknown built-in provider %q", name)
@@ -54,7 +53,6 @@ func main() {
 	var (
 		providerFlag            string
 		namespace               string
-		controllerNamespace     string
 		pendingTimeout          time.Duration
 		leaderElect             bool
 		leaderElectionID        string
@@ -64,8 +62,7 @@ func main() {
 	)
 
 	flag.StringVar(&providerFlag, "provider", k8sprovider.ProviderName, "Comma-separated list of built-in providers to enable.")
-	flag.StringVar(&namespace, "namespace", catalog.DefaultNamespace, "Namespace watched for AccessRequests. Grants into it are always refused.")
-	flag.StringVar(&controllerNamespace, "controller-namespace", "jita-system", "Namespace the controller runs in. Grants into it are always refused.")
+	flag.StringVar(&namespace, "namespace", catalog.DefaultNamespace, "Namespace watched for AccessRequests.")
 	flag.DurationVar(&pendingTimeout, "pending-timeout", catalog.DefaultPendingTimeout, "How long a Pending request waits for approval before expiring.")
 	flag.BoolVar(&leaderElect, "leader-elect", true, "Enable Lease leader election for the controller manager.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "", "Lease name for leader election (defaults to jita-controller-<providers>).")
@@ -80,8 +77,7 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
 	setupLog := ctrl.Log.WithName("setup")
 
-	forbidden := []string{namespace, controllerNamespace}
-	providers, names, err := buildProviders(providerFlag, forbidden)
+	providers, names, err := buildProviders(providerFlag)
 	if err != nil {
 		setupLog.Error(err, "configure providers")
 		os.Exit(1)
@@ -133,6 +129,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	providerSync := &controller.ProviderSyncReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+	}
+	if err := providerSync.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "register provider sync controller")
+		os.Exit(1)
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "register healthz check")
 		os.Exit(1)
@@ -145,7 +150,6 @@ func main() {
 	setupLog.Info("starting jita-controller",
 		"providers", strings.Join(names, ","),
 		"namespace", namespace,
-		"controllerNamespace", controllerNamespace,
 		"leaderElect", leaderElect,
 		"leaderElectionID", leaderElectionID,
 		"leaderElectionNamespace", leaderElectionNamespace,

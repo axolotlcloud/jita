@@ -2,6 +2,9 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -27,12 +30,12 @@ type Config struct {
 	// Namespace holds the AccessRequests. Defaults to jita.
 	Namespace string `json:"namespace,omitempty"`
 
-	OIDC    OIDCConfig    `json:"oidc"`
-	Session SessionConfig `json:"session"`
+	// Sources lists the sign-in identity sources jita-web serves. Each source
+	// name is referenced in AccessCatalog approvers and registered via an
+	// IdentitySource object pointing to jita-web's ServiceAccount.
+	Sources []SourceConfig `json:"sources"`
 
-	// StepUpMaxAge is how recently an approver must have signed in to
-	// approve a high-impact grant. Defaults to 5m.
-	StepUpMaxAge metav1.Duration `json:"stepUpMaxAge,omitempty"`
+	Session SessionConfig `json:"session"`
 
 	// ClientIPHeader names a header set by a trusted reverse proxy, such as
 	// X-Forwarded-For or X-Real-IP, used to rate-limit sign-ins per client.
@@ -49,7 +52,17 @@ type Config struct {
 	Notifications []NotifierConfig `json:"notifications,omitempty"`
 }
 
-// OIDCConfig configures sign-in.
+// SourceConfig configures one sign-in identity source served by jita-web.
+type SourceConfig struct {
+	// Name identifies this identity source in AccessCatalog approvers and status.approvals[].by.
+	Name string `json:"name"`
+	// DisplayName is shown on the sign-in button, for example Microsoft. Defaults to Name.
+	DisplayName string `json:"displayName,omitempty"`
+	// OIDC configures an OpenID Connect sign-in method for this source.
+	OIDC *OIDCConfig `json:"oidc,omitempty"`
+}
+
+// OIDCConfig configures OIDC sign-in for one identity source.
 type OIDCConfig struct {
 	// Issuer is the OpenID Connect issuer URL.
 	Issuer string `json:"issuer"`
@@ -63,26 +76,53 @@ type OIDCConfig struct {
 	// Scopes to request. Defaults to openid, profile, and email. openid is
 	// always added.
 	Scopes []string `json:"scopes,omitempty"`
-	// ProviderName is shown on the sign-in button, for example Microsoft.
-	ProviderName string `json:"providerName,omitempty"`
-	// Claims names the ID token claims to read.
-	Claims ClaimsConfig `json:"claims,omitempty"`
-	// RequireVerifiedEmail ignores the email claim unless email_verified is
-	// true. Defaults to true. email_verified only applies to the standard
-	// email claim, so with another Claims.Email, email approvers match only
-	// if this is false. Only disable it for a claim the provider guarantees
-	// the user can't choose.
+	// ACRValues lists Authentication Context Class Reference values to send
+	// as the space-separated acr_values parameter during sign-in.
+	ACRValues []string `json:"acrValues,omitempty"`
+	// DisplayNameClaim names the ID token claim to show as the approver's
+	// display name. Defaults to name, falling back to preferred_username,
+	// then email.
+	DisplayNameClaim string `json:"displayNameClaim,omitempty"`
+	// RequireVerifiedEmail ignores the standard email claim unless
+	// email_verified is true. Defaults to true. Only disable it when the
+	// provider guarantees users can't choose their own email claim.
 	RequireVerifiedEmail *bool `json:"requireVerifiedEmail,omitempty"`
 }
 
-// ClaimsConfig names ID token claims.
-type ClaimsConfig struct {
-	// Email defaults to email.
-	Email string `json:"email,omitempty"`
-	// Groups defaults to groups.
-	Groups string `json:"groups,omitempty"`
-	// Name defaults to name, falling back to preferred_username and email.
-	Name string `json:"name,omitempty"`
+// fingerprint returns a SHA-256 digest of the source's security-relevant OIDC
+// configuration, used to invalidate sessions and in-flight logins when config
+// changes.
+func (o *OIDCConfig) fingerprint() string {
+	requireVerified := true
+	if o.RequireVerifiedEmail != nil {
+		requireVerified = *o.RequireVerifiedEmail
+	}
+	displayName := o.DisplayNameClaim
+	if displayName == "" {
+		displayName = "name"
+	}
+	scopes := o.Scopes
+	if len(scopes) == 0 {
+		scopes = []string{"openid", "profile", "email"}
+	}
+	payload := struct {
+		Issuer               string   `json:"issuer"`
+		ClientID             string   `json:"clientID"`
+		DisplayNameClaim     string   `json:"displayNameClaim"`
+		RequireVerifiedEmail bool     `json:"requireVerifiedEmail"`
+		ACRValues            []string `json:"acrValues"`
+		Scopes               []string `json:"scopes"`
+	}{
+		Issuer:               o.Issuer,
+		ClientID:             o.ClientID,
+		DisplayNameClaim:     displayName,
+		RequireVerifiedEmail: requireVerified,
+		ACRValues:            o.ACRValues,
+		Scopes:               scopes,
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 // SessionConfig configures session cookies.
@@ -109,10 +149,17 @@ type NotifierConfig struct {
 	SecretFile string `json:"secretFile,omitempty"`
 }
 
-const (
-	defaultStepUpMaxAge  = 5 * time.Minute
-	defaultSessionMaxAge = time.Hour
-)
+const defaultSessionMaxAge = time.Hour
+
+// Source looks up a configured sign-in identity source by name.
+func (c *Config) Source(name string) (*SourceConfig, bool) {
+	for i := range c.Sources {
+		if c.Sources[i].Name == name {
+			return &c.Sources[i], true
+		}
+	}
+	return nil, false
+}
 
 // LoadConfig reads and validates the configuration file at path.
 func LoadConfig(path string) (*Config, error) {
@@ -124,15 +171,18 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.UnmarshalStrict(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if cfg.OIDC.ClientIDFile != "" {
-		if cfg.OIDC.ClientID != "" {
-			return nil, errors.New("set only one of oidc.clientID and oidc.clientIDFile")
+	for i := range cfg.Sources {
+		o := cfg.Sources[i].OIDC
+		if o != nil && o.ClientIDFile != "" {
+			if o.ClientID != "" {
+				return nil, fmt.Errorf("sources[%d]: set only one of oidc.clientID and oidc.clientIDFile", i)
+			}
+			id, err := readSecretFile(o.ClientIDFile)
+			if err != nil {
+				return nil, err
+			}
+			o.ClientID = string(id)
 		}
-		id, err := readSecretFile(cfg.OIDC.ClientIDFile)
-		if err != nil {
-			return nil, err
-		}
-		cfg.OIDC.ClientID = string(id)
 	}
 	if err := cfg.setDefaultsAndValidate(); err != nil {
 		return nil, err
@@ -170,37 +220,58 @@ func (c *Config) setDefaultsAndValidate() error {
 	if c.Namespace == "" {
 		c.Namespace = catalog.DefaultNamespace
 	}
-	if c.OIDC.Issuer == "" {
-		errs = append(errs, errors.New("oidc.issuer is required"))
+	if len(c.Sources) == 0 {
+		errs = append(errs, errors.New("at least one entry in sources is required"))
 	}
-	if c.OIDC.ClientID == "" {
-		errs = append(errs, errors.New("oidc.clientID or oidc.clientIDFile is required"))
-	}
-	if len(c.OIDC.Scopes) == 0 {
-		c.OIDC.Scopes = []string{"openid", "profile", "email"}
-	}
-	hasOpenID := false
-	for _, s := range c.OIDC.Scopes {
-		hasOpenID = hasOpenID || s == "openid"
-	}
-	if !hasOpenID {
-		c.OIDC.Scopes = append([]string{"openid"}, c.OIDC.Scopes...)
-	}
-	if c.OIDC.ProviderName == "" {
-		c.OIDC.ProviderName = "your identity provider"
-	}
-	if c.OIDC.Claims.Email == "" {
-		c.OIDC.Claims.Email = "email"
-	}
-	if c.OIDC.Claims.Groups == "" {
-		c.OIDC.Claims.Groups = "groups"
-	}
-	if c.OIDC.Claims.Name == "" {
-		c.OIDC.Claims.Name = "name"
-	}
-	if c.OIDC.RequireVerifiedEmail == nil {
-		t := true
-		c.OIDC.RequireVerifiedEmail = &t
+	seenSources := map[string]bool{}
+	for i := range c.Sources {
+		src := &c.Sources[i]
+		switch {
+		case !catalog.ValidSourceName(src.Name):
+			errs = append(errs, fmt.Errorf("sources[%d].name %q must match ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ and be at most 63 characters", i, src.Name))
+		case src.Name == catalog.KubernetesSource:
+			errs = append(errs, fmt.Errorf("sources[%d].name %q is reserved for direct Kubernetes approvers", i, src.Name))
+		case seenSources[src.Name]:
+			errs = append(errs, fmt.Errorf("sources[%d].name %q is duplicated", i, src.Name))
+		default:
+			seenSources[src.Name] = true
+		}
+		if src.DisplayName == "" {
+			src.DisplayName = src.Name
+		}
+		if src.OIDC == nil {
+			errs = append(errs, fmt.Errorf("sources[%d].oidc is required", i))
+			continue
+		}
+		o := src.OIDC
+		if o.Issuer == "" {
+			errs = append(errs, fmt.Errorf("sources[%d].oidc.issuer is required", i))
+		}
+		if o.ClientID == "" {
+			errs = append(errs, fmt.Errorf("sources[%d].oidc.clientID or oidc.clientIDFile is required", i))
+		}
+		if len(o.Scopes) == 0 {
+			o.Scopes = []string{"openid", "profile", "email"}
+		}
+		hasOpenID := false
+		for _, s := range o.Scopes {
+			hasOpenID = hasOpenID || s == "openid"
+		}
+		if !hasOpenID {
+			o.Scopes = append([]string{"openid"}, o.Scopes...)
+		}
+		for j, v := range o.ACRValues {
+			if v == "" || strings.ContainsAny(v, " \t\r\n") {
+				errs = append(errs, fmt.Errorf("sources[%d].oidc.acrValues[%d] must be non-empty and contain no whitespace", i, j))
+			}
+		}
+		if o.DisplayNameClaim == "" {
+			o.DisplayNameClaim = "name"
+		}
+		if o.RequireVerifiedEmail == nil {
+			t := true
+			o.RequireVerifiedEmail = &t
+		}
 	}
 	if c.Session.KeyFile == "" {
 		errs = append(errs, errors.New("session.keyFile is required"))
@@ -210,12 +281,6 @@ func (c *Config) setDefaultsAndValidate() error {
 	}
 	if c.Session.MaxAge.Duration < time.Minute || c.Session.MaxAge.Duration > 24*time.Hour {
 		errs = append(errs, errors.New("session.maxAge must be between 1m and 24h"))
-	}
-	if c.StepUpMaxAge.Duration == 0 {
-		c.StepUpMaxAge.Duration = defaultStepUpMaxAge
-	}
-	if c.StepUpMaxAge.Duration < 0 || c.StepUpMaxAge.Duration > time.Hour {
-		errs = append(errs, errors.New("stepUpMaxAge must be at most 1h"))
 	}
 	if c.ClientIPHeader != "" && len(c.TrustedProxies) == 0 {
 		errs = append(errs, errors.New("clientIPHeader needs trustedProxies, the CIDRs of the proxies allowed to set it"))

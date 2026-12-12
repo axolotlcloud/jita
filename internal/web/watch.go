@@ -36,6 +36,9 @@ func (s *Server) OnRequestEvent(old, cur *v1alpha1.AccessRequest, initialList bo
 // OnCatalogEvent wakes live pages when the catalog changes.
 func (s *Server) OnCatalogEvent() { s.hub.broadcast() }
 
+// OnProviderEvent wakes live pages when an AccessProvider changes.
+func (s *Server) OnProviderEvent() { s.hub.broadcast() }
+
 func (s *Server) event(kind notify.EventKind, ar *v1alpha1.AccessRequest) notify.Event {
 	ev := notify.Event{
 		Kind:      kind,
@@ -49,22 +52,33 @@ func (s *Server) event(kind notify.EventKind, ar *v1alpha1.AccessRequest) notify
 		Time:      s.now(),
 	}
 	var grant v1alpha1.CatalogGrant
-	if ac, err := s.catalog(context.Background()); err == nil {
-		grant, _ = catalog.FindGrant(ac, ar.Spec.Grant)
+	var ac *v1alpha1.AccessCatalog
+	var ap *v1alpha1.AccessProvider
+	if cat, err := s.catalog(context.Background()); err == nil {
+		ac = cat
+		if g, found := catalog.FindGrant(ac, ar.Spec.Grant); found {
+			grant = g
+			if g.Provider != "" {
+				ap = s.accessProviders(context.Background())[g.Provider]
+			}
+		}
 	}
 	ev.Duration = grant.DefaultDuration.Duration
 	if ar.Spec.Duration != nil {
 		ev.Duration = ar.Spec.Duration.Duration
 	}
-	_, ev.HighImpact = impact(ar, grant)
+	ev.HighImpact = noTarget(ar, grant, ap, ac)
 	switch ar.Status.Phase {
 	case v1alpha1.PhaseApproved:
-		ev.DecidedBy = ar.Status.ApprovedBy
-		if a := ar.Status.Approver; a != nil {
-			ev.DecidedByName = a.Name
+		if n := len(ar.Status.Approvals); n > 0 {
+			last := ar.Status.Approvals[n-1]
+			ev.DecidedBy = last.By
+			ev.DecidedByName = last.DisplayName
 		}
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseRevoked:
-		ev.DecidedBy = ar.Status.DecidedBy
+		if ar.Status.Decision != nil {
+			ev.DecidedBy = ar.Status.Decision.By
+		}
 		if ev.DecidedBy == "" {
 			ev.DecidedBy = "jita controller"
 		}

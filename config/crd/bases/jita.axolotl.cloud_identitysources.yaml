@@ -1,0 +1,96 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: identitysources.jita.axolotl.cloud
+spec:
+  group: jita.axolotl.cloud
+  names:
+    kind: IdentitySource
+    listKind: IdentitySourceList
+    plural: identitysources
+    shortNames:
+    - isrc
+    singular: identitysource
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.serviceAccount.name
+      name: ServiceAccount
+      type: string
+    - jsonPath: .spec.serviceAccount.namespace
+      name: Namespace
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          IdentitySource registers an external identity source (such as an OIDC
+          identity provider served by jita-web). The built-in kubernetes identity
+          source has no IdentitySource object. Only cluster administrators should
+          create IdentitySources, since registering one lets its ServiceAccount attest
+          approvals, denials, and revocations for identities recorded as
+          <source>:<identity>.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: IdentitySourceSpec registers an external identity source's
+              ServiceAccount.
+            properties:
+              serviceAccount:
+                description: |-
+                  ServiceAccount is the ServiceAccount authorized to speak for identities
+                  from this source when recording approvals, denials, and revocations.
+                properties:
+                  name:
+                    description: Name is the ServiceAccount's name.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  namespace:
+                    description: Namespace is the ServiceAccount's namespace.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
+            required:
+            - serviceAccount
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: kubernetes is a built-in identity source and cannot be registered
+            as an IdentitySource
+          rule: self.metadata.name != 'kubernetes'
+        - message: source name must be 1-63 characters matching ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
+          rule: size(self.metadata.name) <= 63 && self.metadata.name.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')
+    served: true
+    storage: true
+    subresources: {}

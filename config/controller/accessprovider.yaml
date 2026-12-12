@@ -1,0 +1,16 @@
+# Registers the built-in kubernetes grant provider. Only cluster
+# administrators should create AccessProvider objects: registering one lets
+# its ServiceAccount write controller-owned AccessRequest status.
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: AccessProvider
+metadata:
+  name: kubernetes
+spec:
+  serviceAccount:
+    namespace: jita-system
+    name: jita-controller
+  target:
+    modes:
+      - Required
+      - None
+    displayName: Namespace

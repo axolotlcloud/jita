@@ -91,3 +91,10 @@ type OrphanCleaner interface {
 type CacheConfigurer interface {
 	ConfigureCache(opts *cache.Options)
 }
+
+// GrantConfigValidator is optionally implemented by providers to validate
+// catalog grant configuration and report Accepted conditions in their
+// AccessProvider status.
+type GrantConfigValidator interface {
+	ValidateGrantConfig(ctx context.Context, grant v1alpha1.CatalogGrant) error
+}

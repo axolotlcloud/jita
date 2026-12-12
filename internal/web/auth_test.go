@@ -20,16 +20,19 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+
+	"github.com/axolotlcloud/jita/internal/catalog"
 )
 
 // testIdP is an OpenID provider with discovery, JWKS, and token endpoints.
 // The token endpoint checks the PKCE verifier and returns an ID token built
 // from the test's claims and signing choice.
 type testIdP struct {
-	srv  *httptest.Server
-	rsa  *rsa.PrivateKey
-	ec   *ecdsa.PrivateKey
-	algs []string
+	srv          *httptest.Server
+	rsa          *rsa.PrivateKey
+	ec           *ecdsa.PrivateKey
+	algs         []string
+	issSupported bool
 
 	mu        sync.Mutex
 	challenge string
@@ -51,13 +54,17 @@ func newTestIdP(t *testing.T) *testIdP {
 	idp := &testIdP{rsa: rk, ec: ek, algs: []string{"RS256"}, t: t}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		doc := map[string]any{
 			"issuer":                                idp.srv.URL,
 			"authorization_endpoint":                idp.srv.URL + "/authorize",
 			"token_endpoint":                        idp.srv.URL + "/token",
 			"jwks_uri":                              idp.srv.URL + "/jwks",
 			"id_token_signing_alg_values_supported": idp.algs,
-		})
+		}
+		if idp.issSupported {
+			doc["authorization_response_iss_parameter_supported"] = true
+		}
+		_ = json.NewEncoder(w).Encode(doc)
 	})
 	mux.HandleFunc("GET /jwks", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
@@ -111,7 +118,10 @@ func (idp *testIdP) authenticator(t *testing.T, mutate func(*Config)) *oidcAuthe
 	t.Helper()
 	cfg := &Config{
 		BaseURL: testBaseURL,
-		OIDC:    OIDCConfig{Issuer: idp.srv.URL, ClientID: "jita"},
+		Sources: []SourceConfig{{
+			Name: testSource,
+			OIDC: &OIDCConfig{Issuer: idp.srv.URL, ClientID: "jita"},
+		}},
 		Session: SessionConfig{KeyFile: "unused"},
 	}
 	if mutate != nil {
@@ -120,7 +130,7 @@ func (idp *testIdP) authenticator(t *testing.T, mutate func(*Config)) *oidcAuthe
 	if err := cfg.setDefaultsAndValidate(); err != nil {
 		t.Fatal(err)
 	}
-	a, err := NewOIDCAuthenticator(cfg)
+	a, err := NewOIDCAuthenticator(cfg.BaseURL, cfg.Sources[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,13 +186,27 @@ func TestOIDCAuthCodeURL(t *testing.T) {
 		u, _ := url.Parse(raw)
 		q := u.Query()
 		if !strings.HasPrefix(raw, idp.srv.URL+"/authorize?") || q.Get("response_type") != "code" || q.Get("client_id") != "jita" ||
-			q.Get("redirect_uri") != testBaseURL+"/callback" || q.Get("state") != "st" || q.Get("nonce") != "nn" ||
-			q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" || !strings.Contains(q.Get("scope"), "openid") {
+			q.Get("redirect_uri") != testBaseURL+"/callback/"+testSource || q.Get("state") != "st" || q.Get("nonce") != "nn" ||
+			q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" || !strings.Contains(q.Get("scope"), "openid") ||
+			q.Get("acr_values") != "" {
 			t.Fatalf("AuthCodeURL(stepUp=%v) = %s", stepUp, raw)
 		}
 		if got := q.Get("max_age") == "0" && q.Get("prompt") == "login"; got != stepUp {
 			t.Fatalf("AuthCodeURL(stepUp=%v) max_age=%q prompt=%q", stepUp, q.Get("max_age"), q.Get("prompt"))
 		}
+	}
+
+	// Configured acrValues are sent as space-separated acr_values.
+	aACR := idp.authenticator(t, func(c *Config) {
+		c.Sources[0].OIDC.ACRValues = []string{"phr", "phrh"}
+	})
+	raw, err := aACR.AuthCodeURL("st", "nn", "verifier-0123456789-0123456789-0123456789-0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(raw)
+	if got := u.Query().Get("acr_values"); got != "phr phrh" {
+		t.Fatalf("acr_values = %q, want %q", got, "phr phrh")
 	}
 }
 
@@ -191,14 +215,16 @@ func TestOIDCExchange(t *testing.T) {
 	a := idp.authenticator(t, nil)
 
 	c, err := idp.signIn(t, a, map[string]any{
-		"name": "Erin Example", "email": "erin@example.com", "email_verified": true,
-		"groups": []string{"approvers", "dev"}, "auth_time": 1700000000,
+		"name": "Erin Example", "email": "Erin@Example.COM", "email_verified": true,
+		"groups": []string{"approvers", "dev"}, "amr": []string{"pwd", "mfa"}, "auth_time": 1700000000,
 	})
 	if err != nil {
 		t.Fatalf("valid sign-in: %v", err)
 	}
 	if c.Issuer != idp.srv.URL || c.Subject != "sub-erin" || c.Nonce != "n-123" || c.Name != "Erin Example" ||
-		c.Email != "erin@example.com" || !c.EmailVerified || len(c.Groups) != 2 || c.AuthTime != 1700000000 {
+		c.Email != "Erin@Example.COM" || !c.Claims["email"].Complete || len(c.Claims["email"].Values) != 1 || c.Claims["email"].Values[0] != "erin@example.com" ||
+		!c.Claims["groups"].Complete || len(c.Claims["groups"].Values) != 2 || !c.Claims["amr"].Complete || len(c.Claims["amr"].Values) != 2 ||
+		c.AuthTime != 1700000000 || !c.Claims["auth_time"].Complete || len(c.Claims["auth_time"].Values) != 1 || c.Claims["auth_time"].Values[0] != "2023-11-14T22:13:20Z" {
 		t.Fatalf("claims = %+v", c)
 	}
 
@@ -206,18 +232,42 @@ func TestOIDCExchange(t *testing.T) {
 		claims map[string]any
 		check  func(*idClaims) bool
 	}{
-		"string auth_time":         {map[string]any{"auth_time": "1700000001"}, func(c *idClaims) bool { return c.AuthTime == 1700000001 }},
-		"missing auth_time":        {map[string]any{"auth_time": nil}, func(c *idClaims) bool { return c.AuthTime == 0 }},
-		"string email_verified":    {map[string]any{"email": "e@example.com", "email_verified": "true"}, func(c *idClaims) bool { return c.EmailVerified }},
-		"false email_verified":     {map[string]any{"email": "e@example.com", "email_verified": false}, func(c *idClaims) bool { return !c.EmailVerified }},
-		"missing email_verified":   {map[string]any{"email": "e@example.com"}, func(c *idClaims) bool { return !c.EmailVerified }},
-		"groups as a string":       {map[string]any{"groups": "approvers"}, func(c *idClaims) bool { return len(c.Groups) == 1 && c.Groups[0] == "approvers" }},
-		"preferred_username name":  {map[string]any{"preferred_username": "erin"}, func(c *idClaims) bool { return c.Name == "erin" }},
-		"several audiences, azp":   {map[string]any{"aud": []string{"jita", "other"}, "azp": "jita"}, func(c *idClaims) bool { return true }},
-		"non-string group skipped": {map[string]any{"groups": []any{"a", 7}}, func(c *idClaims) bool { return len(c.Groups) == 1 }},
-		"groups overage":           {map[string]any{"_claim_names": map[string]any{"groups": "src1"}, "_claim_sources": map[string]any{"src1": map[string]any{"endpoint": "https://graph.example.com/groups"}}}, func(c *idClaims) bool { return c.GroupsOverage && len(c.Groups) == 0 }},
-		"hasgroups":                {map[string]any{"hasgroups": true}, func(c *idClaims) bool { return c.GroupsOverage }},
-		"no overage":               {nil, func(c *idClaims) bool { return !c.GroupsOverage }},
+		"string auth_time": {map[string]any{"auth_time": "1700000001"}, func(c *idClaims) bool {
+			return c.AuthTime == 1700000001 && len(c.Claims["auth_time"].Values) == 1 && c.Claims["auth_time"].Values[0] == "2023-11-14T22:13:21Z"
+		}},
+		"missing auth_time": {map[string]any{"auth_time": nil}, func(c *idClaims) bool {
+			_, has := c.Claims["auth_time"]
+			return c.AuthTime == 0 && !has
+		}},
+		"string email_verified": {map[string]any{"email": "E@Example.com", "email_verified": "true"}, func(c *idClaims) bool {
+			return c.Claims["email"].Complete && len(c.Claims["email"].Values) == 1 && c.Claims["email"].Values[0] == "e@example.com"
+		}},
+		"false email_verified": {map[string]any{"email": "e@example.com", "email_verified": false}, func(c *idClaims) bool {
+			return !c.Claims["email"].Complete && len(c.Claims["email"].Values) == 0 && c.Claims["email"].Unknown == catalog.ClaimUnknownUnverified
+		}},
+		"missing email_verified": {map[string]any{"email": "e@example.com"}, func(c *idClaims) bool {
+			return !c.Claims["email"].Complete && len(c.Claims["email"].Values) == 0 && c.Claims["email"].Unknown == catalog.ClaimUnknownUnverified
+		}},
+		"groups as a string": {map[string]any{"groups": "approvers"}, func(c *idClaims) bool {
+			return c.Claims["groups"].Complete && len(c.Claims["groups"].Values) == 1 && c.Claims["groups"].Values[0] == "approvers"
+		}},
+		"empty groups array":      {map[string]any{"groups": []string{}}, func(c *idClaims) bool { return c.Claims["groups"].Complete && len(c.Claims["groups"].Values) == 0 }},
+		"preferred_username name": {map[string]any{"preferred_username": "erin"}, func(c *idClaims) bool { return c.Name == "erin" }},
+		"email fallback name":     {map[string]any{"email": "erin@example.com"}, func(c *idClaims) bool { return c.Name == "erin@example.com" }},
+		"several audiences, azp":  {map[string]any{"aud": []string{"jita", "other"}, "azp": "jita"}, func(c *idClaims) bool { return true }},
+		"non-string group skipped": {map[string]any{"groups": []any{"a", 7}}, func(c *idClaims) bool {
+			return !c.Claims["groups"].Complete && len(c.Claims["groups"].Values) == 1 && c.Claims["groups"].Values[0] == "a"
+		}},
+		"groups overage": {map[string]any{"_claim_names": map[string]any{"groups": "src1"}, "_claim_sources": map[string]any{"src1": map[string]any{"endpoint": "https://graph.example.com/groups"}}}, func(c *idClaims) bool {
+			return c.GroupsOverage && !c.Claims["groups"].Complete && len(c.Claims["groups"].Values) == 0 && c.Claims["groups"].Unknown == catalog.ClaimUnknownOverage
+		}},
+		"generic distributed claim overage": {map[string]any{"roles": []string{"partial"}, "_claim_names": map[string]any{"roles": "src1"}, "_claim_sources": map[string]any{"src1": map[string]any{"endpoint": "https://graph.example.com/roles"}}}, func(c *idClaims) bool {
+			return !c.GroupsOverage && !c.Claims["roles"].Complete && len(c.Claims["roles"].Values) == 0 && c.Claims["roles"].Unknown == catalog.ClaimUnknownOverage
+		}},
+		"hasgroups": {map[string]any{"hasgroups": true}, func(c *idClaims) bool {
+			return c.GroupsOverage && c.Claims["groups"].Unknown == catalog.ClaimUnknownOverage
+		}},
+		"no overage": {nil, func(c *idClaims) bool { return !c.GroupsOverage }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, err := idp.signIn(t, a, tc.claims)
@@ -273,23 +323,39 @@ func TestOIDCExchange(t *testing.T) {
 	})
 }
 
-func TestOIDCEmailVerifiedAppliesToEmailOnly(t *testing.T) {
+func TestOIDCDisplayNameAndVerifiedEmail(t *testing.T) {
 	idp := newTestIdP(t)
-	upn := func(c *Config) { c.OIDC.Claims.Email = "upn" }
-	c, err := idp.signIn(t, idp.authenticator(t, upn), map[string]any{"upn": "erin@example.com", "email_verified": true})
+	a := idp.authenticator(t, func(c *Config) { c.Sources[0].OIDC.DisplayNameClaim = "nickname" })
+
+	// displayNameClaim selects the informational display name; email_verified
+	// gates only the standard email claim while other claims (like upn) pass
+	// through with their real names and exact values.
+	c, err := idp.signIn(t, a, map[string]any{"nickname": "Erin", "upn": "Erin@Example.com", "email": "Admin@Example.com", "email_verified": true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Email != "erin@example.com" || c.EmailVerified {
-		t.Fatalf("email_verified vouched for another claim: %+v", c)
+	if c.Name != "Erin" || !c.Claims["email"].Complete || len(c.Claims["email"].Values) != 1 || c.Claims["email"].Values[0] != "admin@example.com" ||
+		!c.Claims["upn"].Complete || len(c.Claims["upn"].Values) != 1 || c.Claims["upn"].Values[0] != "Erin@Example.com" {
+		t.Fatalf("claims = %+v", c)
 	}
+
+	// Unverified standard email is marked unknown.
+	c2, err := idp.signIn(t, a, map[string]any{"email": "Admin@Example.com", "email_verified": false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c2.Claims["email"].Values) != 0 || c2.Claims["email"].Complete || c2.Claims["email"].Unknown != catalog.ClaimUnknownUnverified {
+		t.Fatalf("unverified standard email leaked: %+v", c2.Claims["email"])
+	}
+
+	// requireVerifiedEmail: false trusts and lowercases standard email.
 	optOut := func(c *Config) {
-		upn(c)
 		f := false
-		c.OIDC.RequireVerifiedEmail = &f
+		c.Sources[0].OIDC.RequireVerifiedEmail = &f
 	}
-	if c, err := idp.signIn(t, idp.authenticator(t, optOut), map[string]any{"upn": "erin@example.com"}); err != nil || !c.EmailVerified {
-		t.Fatalf("requireVerifiedEmail: false should trust the configured claim: %+v, %v", c, err)
+	c3, err := idp.signIn(t, idp.authenticator(t, optOut), map[string]any{"email": "Other@Example.com"})
+	if err != nil || !c3.Claims["email"].Complete || len(c3.Claims["email"].Values) != 1 || c3.Claims["email"].Values[0] != "other@example.com" {
+		t.Fatalf("requireVerifiedEmail: false should trust and lowercase email: %+v, %v", c3, err)
 	}
 }
 
@@ -323,12 +389,11 @@ func TestOIDCSignInEndToEnd(t *testing.T) {
 	idp := newTestIdP(t)
 	a := idp.authenticator(t, nil)
 	ac := testCatalog()
-	ac.Spec.Approvers[0].OIDC.Issuer = idp.srv.URL
-	e := newTestEnv(t, ac)
-	e.srv.auth = a
-	e.srv.cfg.OIDC.Issuer = idp.srv.URL
+	e := newTestEnv(t, ac, testAccessProvider())
+	e.srv.auths[testSource] = a
+	e.srv.cfg.Sources[0].OIDC.Issuer = idp.srv.URL
 
-	rr := e.get("/login?next=%2Factive", nil)
+	rr := e.get("/login?source="+testSource+"&next=%2Factive", nil)
 	u, _ := url.Parse(rr.Header().Get("Location"))
 	q := u.Query()
 	now := time.Now()
@@ -340,12 +405,81 @@ func TestOIDCSignInEndToEnd(t *testing.T) {
 	idp.challenge = q.Get("code_challenge")
 	idp.claims = payload
 	idp.mu.Unlock()
-	req := httptest.NewRequest(http.MethodGet, "/callback?code=good-code&state="+url.QueryEscape(q.Get("state")), nil)
+	req := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(q.Get("state"))+"&iss="+url.QueryEscape(idp.srv.URL), nil)
 	for _, c := range rr.Result().Cookies() {
 		req.AddCookie(c)
 	}
 	rr = e.do(req)
 	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/active" {
 		t.Fatalf("callback = %d %q: %s", rr.Code, rr.Header().Get("Location"), rr.Body.String())
+	}
+}
+
+func TestOIDCIssuerParameterEnforcement(t *testing.T) {
+	idp := newTestIdP(t)
+	idp.issSupported = true
+	a := idp.authenticator(t, nil)
+	if !a.IssuerParamSupported() {
+		t.Fatal("IssuerParamSupported() = false, want true when advertised in discovery")
+	}
+
+	ac := testCatalog()
+	e := newTestEnv(t, ac, testAccessProvider())
+	e.srv.auths[testSource] = a
+	e.srv.cfg.Sources[0].OIDC.Issuer = idp.srv.URL
+
+	startLogin := func() ([]*http.Cookie, string) {
+		rr := e.get("/login?source="+testSource+"&next=%2Factive", nil)
+		u, _ := url.Parse(rr.Header().Get("Location"))
+		q := u.Query()
+		now := time.Now()
+		idp.mu.Lock()
+		idp.challenge = q.Get("code_challenge")
+		idp.claims = map[string]any{
+			"iss": idp.srv.URL, "sub": "sub-erin", "aud": "jita", "exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(),
+			"nonce": q.Get("nonce"), "auth_time": now.Unix(), "name": "Erin Example",
+		}
+		idp.mu.Unlock()
+		return rr.Result().Cookies(), q.Get("state")
+	}
+
+	// Missing iss is rejected when discovery advertises support.
+	cookies, state := startLogin()
+	req := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(state), nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	if rr := e.do(req); rr.Code != http.StatusBadRequest {
+		t.Fatalf("missing iss when supported = %d, want 400", rr.Code)
+	}
+
+	// Duplicate iss parameters are rejected (including empty first value).
+	cookies, state = startLogin()
+	req = httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(state)+"&iss=&iss="+url.QueryEscape(idp.srv.URL), nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	if rr := e.do(req); rr.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate iss = %d, want 400", rr.Code)
+	}
+
+	// Two matching iss parameters are still rejected.
+	cookies, state = startLogin()
+	req = httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(state)+"&iss="+url.QueryEscape(idp.srv.URL)+"&iss="+url.QueryEscape(idp.srv.URL), nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	if rr := e.do(req); rr.Code != http.StatusBadRequest {
+		t.Fatalf("repeated matching iss = %d, want 400", rr.Code)
+	}
+
+	// Single matching iss succeeds.
+	cookies, state = startLogin()
+	req = httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(state)+"&iss="+url.QueryEscape(idp.srv.URL), nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	if rr := e.do(req); rr.Code != http.StatusSeeOther {
+		t.Fatalf("valid single iss = %d, want 303", rr.Code)
 	}
 }

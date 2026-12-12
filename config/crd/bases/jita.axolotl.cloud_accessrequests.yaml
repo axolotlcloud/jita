@@ -32,7 +32,7 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
-    - jsonPath: .status.approvedBy
+    - jsonPath: .status.approvals[0].by
       name: Approved By
       type: string
     - jsonPath: .status.expiresAt
@@ -94,8 +94,7 @@ spec:
               requester:
                 description: |-
                   Requester is the ServiceAccount that creates the request and receives the
-                  grant. It must be the identity creating the request and one of the
-                  AccessCatalog's subjects.
+                  grant. It must be the identity creating the request.
                 properties:
                   name:
                     description: Name is the ServiceAccount's name.
@@ -113,6 +112,74 @@ spec:
                 - name
                 - namespace
                 type: object
+              requesterUID:
+                description: |-
+                  RequesterUID is the UID of the creating ServiceAccount. The admission
+                  policy verifies it equals request.userInfo.uid at creation, and the
+                  controller checks the live ServiceAccount's UID before provisioning and
+                  while the grant is active so a deleted-and-recreated ServiceAccount of
+                  the same name cannot inherit a request or active grant.
+                maxLength: 64
+                minLength: 1
+                type: string
+              subject:
+                description: |-
+                  Subject records the AccessCatalog subject entry and verified claim values
+                  that authorized creating this request.
+                properties:
+                  claims:
+                    additionalProperties:
+                      description: ClaimRecord records the matched value and verified-absent
+                        values for one claim.
+                      properties:
+                        absent:
+                          description: |-
+                            Absent holds the values verified absent from the claim for notValues
+                            conditions.
+                          items:
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                          maxItems: 32
+                          type: array
+                          x-kubernetes-list-type: set
+                        matched:
+                          description: |-
+                            Matched is the claim value that satisfied the condition's values set, or
+                            the RFC 3339 UTC timestamp string that satisfied a maxAge condition.
+                          maxLength: 256
+                          minLength: 1
+                          type: string
+                      type: object
+                      x-kubernetes-validations:
+                      - message: set at least one of matched or absent
+                        rule: has(self.matched) || (has(self.absent) && self.absent.size()
+                          > 0)
+                      - message: a value can't be both matched and absent
+                        rule: '!has(self.matched) || !has(self.absent) || !(self.matched
+                          in self.absent)'
+                    description: |-
+                      Claims holds only the matched value and verified-absent values that
+                      satisfied the named AccessCatalog subject entry.
+                    maxProperties: 8
+                    minProperties: 1
+                    type: object
+                    x-kubernetes-validations:
+                    - message: subject claim names must be username, uid, groups,
+                        or extra.<key>
+                      rule: self.all(k, k in ['username', 'uid', 'groups'] || (k.startsWith('extra.')
+                        && size(k) > 6 && size(k) <= 128 && k.matches('^[A-Za-z0-9_./:-]+$')))
+                  entry:
+                    description: Entry names the AccessCatalog subject entry matched
+                      at creation.
+                    maxLength: 40
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                required:
+                - claims
+                - entry
+                type: object
               target:
                 description: |-
                   Target scopes the grant (for example, a Kubernetes namespace or
@@ -125,10 +192,13 @@ spec:
             - grant
             - reason
             - requester
+            - requesterUID
+            - subject
             type: object
             x-kubernetes-validations:
-            - message: requester is immutable
-              rule: self.requester == oldSelf.requester
+            - message: requester, requesterUID, and subject are immutable
+              rule: self.requester == oldSelf.requester && self.requesterUID == oldSelf.requesterUID
+                && self.subject == oldSelf.subject
             - message: grant, target, duration, and reason are immutable
               rule: self.grant == oldSelf.grant && self.reason == oldSelf.reason &&
                 has(self.target) == has(oldSelf.target) && (!has(self.target) || self.target
@@ -140,39 +210,113 @@ spec:
           status:
             description: |-
               AccessRequestStatus is written through the status subresource. Approvers
-              approve, deny, or revoke, and record who decided; the controller owns
-              everything else.
+              append approvals or record a deny/revoke decision; the controller owns
+              phase Approved and every other field.
             properties:
+              approvals:
+                description: |-
+                  Approvals records approvals appended by approvers while the request is
+                  Pending. jita-controller transitions the request to Approved once the
+                  recorded approvals satisfy the requirement.
+                items:
+                  description: Approval records one approver's approval of an AccessRequest.
+                  properties:
+                    at:
+                      description: At is when the request was approved.
+                      format: date-time
+                      type: string
+                    by:
+                      description: |-
+                        By identifies the approver as <source>:<identity>, such as
+                        kubernetes:<username> for CLI approvals or sso:<subject> for web
+                        approvals.
+                      maxLength: 320
+                      minLength: 3
+                      type: string
+                    claims:
+                      additionalProperties:
+                        description: ClaimRecord records the matched value and verified-absent
+                          values for one claim.
+                        properties:
+                          absent:
+                            description: |-
+                              Absent holds the values verified absent from the claim for notValues
+                              conditions.
+                            items:
+                              maxLength: 256
+                              minLength: 1
+                              type: string
+                            maxItems: 32
+                            type: array
+                            x-kubernetes-list-type: set
+                          matched:
+                            description: |-
+                              Matched is the claim value that satisfied the condition's values set, or
+                              the RFC 3339 UTC timestamp string that satisfied a maxAge condition.
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at least one of matched or absent
+                          rule: has(self.matched) || (has(self.absent) && self.absent.size()
+                            > 0)
+                        - message: a value can't be both matched and absent
+                          rule: '!has(self.matched) || !has(self.absent) || !(self.matched
+                            in self.absent)'
+                      description: |-
+                        Claims holds only the matched value and verified-absent values that
+                        satisfied the named AccessCatalog approver entry.
+                      maxProperties: 8
+                      minProperties: 1
+                      type: object
+                      x-kubernetes-validations:
+                      - message: claim names must be 1-128 characters matching ^[A-Za-z0-9_./:-]+$
+                        rule: self.all(k, size(k) >= 1 && size(k) <= 128 && k.matches('^[A-Za-z0-9_./:-]+$'))
+                    displayName:
+                      description: |-
+                        DisplayName is an optional, informational display name for the approver,
+                        set only by external identity sources. It is never used for matching or
+                        re-checks; UIs fall back to By when it is omitted.
+                      maxLength: 256
+                      type: string
+                    entry:
+                      description: |-
+                        Entry names the AccessCatalog approver entry that authorized this
+                        approval.
+                      maxLength: 40
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    recordedBy:
+                      description: |-
+                        RecordedBy is the Kubernetes username of the API client that appended
+                        this approval (for external sources, the registered IdentitySource's
+                        ServiceAccount username). Verified against request.userInfo.username by
+                        the admission policy.
+                      maxLength: 340
+                      minLength: 1
+                      type: string
+                  required:
+                  - at
+                  - by
+                  - claims
+                  - entry
+                  - recordedBy
+                  type: object
+                maxItems: 8
+                type: array
+                x-kubernetes-list-map-keys:
+                - by
+                x-kubernetes-list-type: map
               approvedAt:
-                description: ApprovedAt is when the request was approved.
+                description: |-
+                  ApprovedAt is when the controller moved the request from Pending to
+                  Approved. Only the controller sets it, and it is immutable once set.
+                  Provisioning retries rely on this controller-owned timestamp rather than
+                  writer-supplied approval times or provider retry markers.
                 format: date-time
                 type: string
-              approvedBy:
-                description: |-
-                  ApprovedBy identifies the approver: a Kubernetes username for CLI
-                  approvals, or oidc:<issuer>#<subject> for web approvals.
-                type: string
-              approver:
-                description: |-
-                  Approver describes the approver. Name is for display only; email and
-                  group record how the approver matched the AccessCatalog's approvers.
-                properties:
-                  email:
-                    description: Email is the approver's verified email, when the
-                      approver matched by email.
-                    maxLength: 320
-                    type: string
-                  group:
-                    description: |-
-                      Group is the OIDC or Kubernetes group the approver matched by, when
-                      the approver matched by group.
-                    maxLength: 256
-                    type: string
-                  name:
-                    description: Name is the approver's display name.
-                    maxLength: 256
-                    type: string
-                type: object
               conditions:
                 description: Conditions describe the latest observations of the request.
                 items:
@@ -233,20 +377,39 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              decidedAt:
-                description: DecidedAt is when the request was denied or revoked.
-                format: date-time
-                type: string
-              decidedBy:
+              decision:
                 description: |-
-                  DecidedBy is the username of whoever denied or revoked the request.
-                  It's empty when the controller ended the request.
-                type: string
-              decisionReason:
-                description: DecisionReason is the optional reason given for denying
-                  or revoking.
-                maxLength: 1024
-                type: string
+                  Decision records an approver's Deny or Revoke decision. Empty when the
+                  controller ended the request.
+                properties:
+                  at:
+                    description: At is when the request was denied or revoked.
+                    format: date-time
+                    type: string
+                  by:
+                    description: By identifies who denied or revoked the request as
+                      <source>:<identity>.
+                    maxLength: 320
+                    minLength: 3
+                    type: string
+                  entry:
+                    description: |-
+                      Entry names the AccessCatalog approver entry used to deny or revoke the
+                      request.
+                    maxLength: 40
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  reason:
+                    description: Reason is the optional reason given for denying or
+                      revoking.
+                    maxLength: 1024
+                    type: string
+                required:
+                - at
+                - by
+                - entry
+                type: object
               expiresAt:
                 description: |-
                   ExpiresAt is when the grant ends: GrantedAt plus the request's
@@ -294,6 +457,13 @@ spec:
           rule: '!has(oldSelf.status) || !has(oldSelf.status.phase) || !(oldSelf.status.phase
             in [''Denied'', ''Released'', ''Revoked'', ''Expired'']) || (has(self.status)
             && has(self.status.phase) && self.status.phase == oldSelf.status.phase)'
+        - message: status.provider is immutable once set
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.provider) || size(oldSelf.status.provider)
+            == 0 || (has(self.status) && has(self.status.provider) && self.status.provider
+            == oldSelf.status.provider)'
+        - message: status.approvedAt is immutable once set
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.approvedAt) || (has(self.status)
+            && has(self.status.approvedAt) && self.status.approvedAt == oldSelf.status.approvedAt)'
     served: true
     storage: true
     subresources:

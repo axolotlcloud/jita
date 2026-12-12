@@ -2,8 +2,8 @@
 <p class="back">{{if or (eq $r.PhaseClass "pending") (eq $r.Phase "")}}<a href="/">{{template "i-back"}}<span>Pending</span></a>{{else if or (eq $r.Phase "Granted") (eq $r.Phase "Approved")}}<a href="/active">{{template "i-back"}}<span>Active</span></a>{{else}}<a href="/history">{{template "i-back"}}<span>History</span></a>{{end}}</p>
 {{template "flash" .}}
 <div id="live" data-live>
-<article class="card detail{{if $r.HighImpact}} card-high{{end}}" aria-labelledby="detail-title">
-  {{if $r.HighImpact}}<p class="impact">{{template "i-alert"}}<span>{{if $r.ClusterWide}}Cluster-wide grant: approving it reaches every namespace{{else}}High-impact grant{{end}}</span></p>{{end}}
+<article class="card detail{{if $r.NoTarget}} card-high{{end}}" aria-labelledby="detail-title">
+  {{if $r.NoTarget}}<p class="impact">{{template "i-alert"}}<span>Grant without a target: approving it reaches the whole cluster</span></p>{{end}}
   <header class="card-head">
     <div class="card-heading">
       <h1 class="card-title" id="detail-title">{{$r.Grant}}</h1>
@@ -15,11 +15,11 @@
   {{template "reason" $r}}
   <dl class="facts facts-detail">
     <div><dt>Requester</dt><dd class="mono">{{$r.Requester}}</dd></div>
-    <div><dt>Grant</dt><dd>{{$r.Grant}}{{if $r.Provider}} <span class="muted">({{$r.Provider}})</span>{{end}}{{if $r.GrantMissing}} <span class="muted">(no longer in the catalog)</span>{{end}}</dd></div>
-    <div><dt>Target</dt><dd>{{if $r.Target}}<span class="mono">{{$r.Target}}</span>{{else}}None (cluster-wide){{end}}</dd></div>
+    <div><dt>Grant</dt><dd>{{$r.Grant}}{{if $r.Provider}} <span class="muted">({{$r.Provider}})</span>{{end}}{{if $r.GrantMissing}} <span class="muted">(no longer in the catalog)</span>{{else if $r.GrantUnavailable}} <span class="muted">(unavailable)</span>{{end}}</dd></div>
+    <div><dt>{{$r.TargetLabel}}</dt><dd>{{if $r.Target}}<span class="mono">{{$r.Target}}</span>{{else}}None (cluster-wide){{end}}</dd></div>
     <div><dt>Duration</dt><dd>{{$r.Duration}}</dd></div>
     <div><dt>Requested</dt><dd class="num"><time datetime="{{iso $r.Created}}">{{clock $r.Created}}</time> <span class="muted">(<span data-since="{{iso $r.Created}}">{{ago $r.Created}}</span>)</span></dd></div>
-    {{if $r.ApprovedAt}}<div><dt>Approved</dt><dd class="num"><time datetime="{{iso $r.ApprovedAt}}">{{clock $r.ApprovedAt}}</time> by {{template "approver" $r}}</dd></div>{{end}}
+    {{range $r.Approvals}}<div><dt>Approved</dt><dd class="num"><time datetime="{{iso .At}}">{{clock .At}}</time> by {{template "approvalBy" .}}</dd></div>{{if .Claims}}<div><dt>Matched claims</dt><dd class="mono">{{.Claims}}</dd></div>{{end}}{{end}}
     {{if $r.ExpiresAt}}<div><dt>{{if eq $r.Phase "Granted"}}Ends{{else}}Ended by{{end}}</dt><dd class="num"><time datetime="{{iso $r.ExpiresAt}}">{{clock $r.ExpiresAt}}</time>{{if eq $r.Phase "Granted"}} <span class="muted">(<span data-until="{{iso $r.ExpiresAt}}">{{left $r.ExpiresAt}}</span>)</span>{{end}}</dd></div>{{end}}
     {{if $r.DecidedAt}}<div><dt>{{$r.PhaseLabel}}</dt><dd class="num"><time datetime="{{iso $r.DecidedAt}}">{{clock $r.DecidedAt}}</time>{{if $r.DecidedBy}} by {{$r.DecidedBy}}{{end}}</dd></div>{{end}}
     {{if $r.DecisionReason}}<div><dt>Note</dt><dd>{{$r.DecisionReason}}</dd></div>{{end}}
@@ -27,6 +27,9 @@
     {{if $r.Released}}<div><dt>Released</dt><dd>The requester ended this request.</dd></div>{{end}}
     <div><dt>Name</dt><dd class="mono">{{$r.Name}}</dd></div>
   </dl>
+  {{if $r.GrantUnavailable}}<p class="callout callout-high">{{template "i-alert"}}<span>{{$r.GrantUnavailableReason}}</span></p>{{end}}
+  {{if and $r.AlreadyApproved (eq $r.Phase "Pending")}}<p class="callout callout-ok">{{template "i-check"}}<span>You approved this request. Waiting for the controller.</span></p>{{end}}
+  {{if $r.BlockedReason}}<p class="callout callout-high">{{template "i-alert"}}<span>{{$r.BlockedReason}}{{if $r.BlockedActionURL}} <a href="{{$r.BlockedActionURL}}">{{if $r.BlockedActionLabel}}{{$r.BlockedActionLabel}}{{else}}Sign in again{{end}}</a>{{end}}</span></p>{{end}}
   {{template "actions" (dict "P" $ "R" $r "Return" "detail")}}
 </article>
 </div>

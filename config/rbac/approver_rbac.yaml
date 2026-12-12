@@ -1,6 +1,8 @@
-# Lets approvers list requests and approve, deny, or revoke them. Bind it to
-# your approvers in your overlay; the admission policy requires
-# status.approvedBy and status.decidedBy to name the approver.
+# Lets approvers list requests, read the default AccessCatalog and
+# AccessProviders to record matching claims and check grant availability, and
+# approve, deny, or revoke requests. Bind both the Role and the ClusterRole to
+# your CLI approvers in your overlay; the admission policy requires approval
+# and decision records to name the approver.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -21,3 +23,24 @@ rules:
       - accessrequests/status
     verbs:
       - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-approver
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accesscatalogs
+    resourceNames:
+      - default
+    verbs:
+      - get
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessproviders
+    verbs:
+      - get
+      - list

@@ -81,6 +81,8 @@ rules:
       - jita.axolotl.cloud
     resources:
       - accesscatalogs
+      - accessproviders
+      - identitysources
     verbs:
       - get
       - list
@@ -89,10 +91,37 @@ rules:
       - ""
     resources:
       - namespaces
+      - serviceaccounts
     verbs:
       - get
       - list
       - watch
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accesscatalogs/status
+    resourceNames:
+      - default
+    verbs:
+      - update
+      - patch
+  # Each provider controller updates only its own AccessProvider status.
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - accessproviders/status
+    resourceNames:
+      - kubernetes
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - events.k8s.io
+    resources:
+      - events
+    verbs:
+      - create
+      - patch
   - apiGroups:
       - rbac.authorization.k8s.io
     resources:

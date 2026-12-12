@@ -1,6 +1,6 @@
 {{define "content"}}
 <div class="narrow">
-<article class="card{{if .Request.HighImpact}} card-high{{end}}">
+<article class="card{{if .Request.NoTarget}} card-high{{end}}">
   {{template "confirmform" (dict "P" $ "R" .Confirm.Request "Return" .Confirm.Return "Action" .Confirm.Action "Error" .Confirm.Error "Page" true)}}
 </article>
 {{template "reason" .Request}}

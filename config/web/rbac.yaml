@@ -1,7 +1,8 @@
-# jita-web reads requests and the catalog and writes request status. The
-# admission policy limits those writes to approving or denying Pending
-# requests and revoking Granted ones, on behalf of an OIDC approver in the
-# catalog. It has no access to RBAC objects or other Secrets.
+# jita-web reads requests, the catalog, and AccessProviders, and writes
+# request status. The admission policy limits those writes to appending
+# approvals or denying Pending requests and revoking Approved or Granted ones,
+# on behalf of an OIDC approver in the catalog. It has no access to RBAC
+# objects or other Secrets.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -47,6 +48,7 @@ rules:
       - jita.axolotl.cloud
     resources:
       - accesscatalogs
+      - accessproviders
     verbs:
       - get
       - list

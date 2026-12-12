@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,9 +42,11 @@ type pageData struct {
 	Error      string
 
 	Next         string
-	ProviderName string
+	ActionLabel  string
+	Sources      []SourceConfig
 	Identity     string
 	Snippet      string
+	BlockMessage string
 
 	Filter  historyFilter
 	Grants  []string
@@ -53,57 +57,76 @@ type pageData struct {
 	Confirm *confirmView
 	Reauth  bool
 
-	StepUpMinutes        int
 	NotificationsEnabled bool
+}
+
+// approvalView is one recorded approval prepared for display.
+type approvalView struct {
+	By          string
+	DisplayName string
+	At          time.Time
+	Claims      string
+	IsSelf      bool
 }
 
 // requestView is an AccessRequest prepared for display. Every string that
 // came from the requester has been cleaned of control and bidirectional
 // formatting characters and is escaped by html/template.
 type requestView struct {
-	Name            string
-	Requester       string
-	Grant           string
-	Provider        string
-	GrantMissing    bool
-	Target          string
-	Duration        string
-	DurationSeconds int64
-	Reason          string
-	ReasonTruncated bool
-	Phase           string
-	PhaseLabel      string
-	PhaseClass      string
-	ClusterWide     bool
-	HighImpact      bool
-	Created         time.Time
-	ApprovedAt      *time.Time
-	ExpiresAt       *time.Time
-	// ApprovedBy is the approver identity from status.approvedBy, or "you".
+	Name                   string
+	Requester              string
+	Grant                  string
+	Provider               string
+	GrantMissing           bool
+	GrantUnavailable       bool
+	GrantUnavailableReason string
+	Target                 string
+	TargetLabel            string
+	Duration               string
+	DurationSeconds        int64
+	Reason                 string
+	ReasonTruncated        bool
+	Phase                  string
+	PhaseLabel             string
+	PhaseClass             string
+	NoTarget               bool
+	Created                time.Time
+	ApprovedAt             *time.Time
+	ExpiresAt              *time.Time
+	// Approvals lists every recorded approval from status.approvals.
+	Approvals []approvalView
+	// ApprovedBy is the latest approver identity from status.approvals, or "you".
 	ApprovedBy string
 	// ApproverName is the display name the identity provider reported. It's
 	// only ever shown next to ApprovedBy, never instead of it.
-	ApproverName   string
-	DecidedBy      string
-	DecidedAt      *time.Time
-	DecisionReason string
-	Message        string
-	Released       bool
-	Waiting        bool
-	CanApprove     bool
-	CanRevoke      bool
-	NeedsStepUp    bool
+	ApproverName       string
+	ApprovedClaims     string
+	MatchedClaims      string
+	DecidedBy          string
+	DecidedAt          *time.Time
+	DecisionReason     string
+	Message            string
+	Released           bool
+	Waiting            bool
+	AlreadyApproved    bool
+	CanApprove         bool
+	CanDeny            bool
+	CanRevoke          bool
+	BlockedReason      string
+	BlockedActionURL   string
+	BlockedActionLabel string
 }
 
-func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, v *viewer, reasonRunes int) requestView {
+func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, providers map[string]*v1alpha1.AccessProvider, v *viewer, reasonRunes int) requestView {
 	rv := requestView{
-		Name:      ar.Name,
-		Requester: notify.Clean(ar.Spec.Requester.Namespace+"/"+ar.Spec.Requester.Name, 200),
-		Grant:     ar.Spec.Grant,
-		Target:    notify.Clean(ar.Spec.Target, 63),
-		Phase:     string(ar.Status.Phase),
-		Created:   ar.CreationTimestamp.Time,
-		Released:  ar.Spec.Released,
+		Name:        ar.Name,
+		Requester:   notify.Clean(ar.Spec.Requester.Namespace+"/"+ar.Spec.Requester.Name, 200),
+		Grant:       ar.Spec.Grant,
+		Target:      notify.Clean(ar.Spec.Target, 63),
+		TargetLabel: "Target",
+		Phase:       string(ar.Status.Phase),
+		Created:     ar.CreationTimestamp.Time,
+		Released:    ar.Spec.Released,
 	}
 	reason := notify.Clean(ar.Spec.Reason, reasonRunes)
 	rv.Reason = reason
@@ -112,13 +135,27 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
 	rv.GrantMissing = !found
 	rv.Provider = grant.Provider
+	var ap *v1alpha1.AccessProvider
+	if found && providers != nil {
+		ap = providers[grant.Provider]
+	}
+	rv.TargetLabel = notify.Clean(catalog.TargetDisplayName(ap), 64)
+	if !found {
+		rv.GrantUnavailable = true
+		rv.GrantUnavailableReason = "This grant is no longer in the AccessCatalog."
+	} else {
+		if accepted, acceptReason, acceptMsg := catalog.GrantAccepted(ap, grant, ac); !accepted {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = formatGrantUnavailableReason(grant.Provider, acceptReason, acceptMsg)
+		}
+	}
 	d := grant.DefaultDuration.Duration
 	if ar.Spec.Duration != nil {
 		d = ar.Spec.Duration.Duration
 	}
 	rv.Duration = notify.FormatDuration(d)
 	rv.DurationSeconds = int64(d / time.Second)
-	rv.ClusterWide, rv.HighImpact = impact(ar, grant)
+	rv.NoTarget = noTarget(ar, grant, ap, ac)
 
 	switch ar.Status.Phase {
 	case "":
@@ -140,55 +177,85 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 	default:
 		rv.PhaseLabel, rv.PhaseClass = notify.Clean(string(ar.Status.Phase), 20), "ended"
 	}
-	if ar.Status.ApprovedAt != nil {
-		t := ar.Status.ApprovedAt.Time
+	for _, rec := range ar.Status.Approvals {
+		isSelf := v != nil && rec.By == v.sess.approvedBy()
+		if isSelf {
+			rv.AlreadyApproved = true
+		}
+		av := approvalView{
+			By:          notify.Clean(rec.By, 300),
+			DisplayName: notify.Clean(rec.DisplayName, 128),
+			At:          rec.At.Time,
+			Claims:      notify.Clean(catalog.FormatClaims(rec.Claims), 300),
+			IsSelf:      isSelf,
+		}
+		if isSelf {
+			av.By, av.DisplayName = "you", ""
+		}
+		rv.Approvals = append(rv.Approvals, av)
+	}
+	if len(rv.Approvals) > 0 {
+		last := rv.Approvals[len(rv.Approvals)-1]
+		t := last.At
 		rv.ApprovedAt = &t
+		rv.ApprovedBy = last.By
+		rv.ApproverName = last.DisplayName
+		rv.ApprovedClaims = last.Claims
 	}
 	if ar.Status.ExpiresAt != nil {
 		t := ar.Status.ExpiresAt.Time
 		rv.ExpiresAt = &t
 	}
-	rv.ApprovedBy = notify.Clean(ar.Status.ApprovedBy, 300)
-	if a := ar.Status.Approver; a != nil {
-		rv.ApproverName = notify.Clean(a.Name, 128)
-	}
-	rv.DecidedBy = notify.Clean(ar.Status.DecidedBy, 300)
-	if v != nil && ar.Status.DecidedBy == v.sess.approvedBy() {
-		rv.DecidedBy = "you"
-	}
-	if ar.Status.DecidedAt != nil {
-		t := ar.Status.DecidedAt.Time
+	if dec := ar.Status.Decision; dec != nil {
+		rv.DecidedBy = notify.Clean(dec.By, 300)
+		if v != nil && dec.By == v.sess.approvedBy() {
+			rv.DecidedBy = "you"
+		}
+		t := dec.At.Time
 		rv.DecidedAt = &t
-	}
-	rv.DecisionReason = notify.Clean(ar.Status.DecisionReason, 300)
-	if v != nil && ar.Status.ApprovedBy == v.sess.approvedBy() {
-		rv.ApprovedBy, rv.ApproverName = "you", ""
+		rv.DecisionReason = notify.Clean(dec.Reason, 300)
 	}
 	if c := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); c != nil {
 		rv.Message = notify.Clean(c.Message, 300)
 	}
-	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && found
-	rv.CanRevoke = ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved
-	if v != nil && rv.HighImpact {
-		rv.NeedsStepUp = !v.sess.recentAuth(s.now(), s.cfg.StepUpMaxAge.Duration)
+	canAct := false
+	if v != nil {
+		if m, failure, ok := catalog.MatchSourceApprover(ac, v.sess.Source, v.sess.claimData(ac), ar.Spec.Grant, ar.Spec.Subject.Entry, s.now().UTC().Truncate(time.Second)); ok {
+			canAct = true
+			rv.MatchedClaims = notify.Clean(catalog.FormatClaims(m.Claims), 300)
+		} else if ar.Status.Phase == v1alpha1.PhasePending || ar.Status.Phase == v1alpha1.PhaseApproved || ar.Status.Phase == v1alpha1.PhaseGranted {
+			_, rv.BlockedReason, rv.BlockedActionURL, rv.BlockedActionLabel = s.explainApproverFailure(ac, v.sess.Source, ar.Spec.Grant, ar.Spec.Subject.Entry, failure, "/requests/"+url.PathEscape(ar.Name))
+		}
 	}
+	rv.CanDeny = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canAct
+	rv.CanApprove = rv.CanDeny && !rv.GrantUnavailable && !rv.AlreadyApproved
+	rv.CanRevoke = (ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved) && canAct
 	return rv
 }
 
-// impact reports whether a request is cluster-wide and whether it's high
-// impact, which needs a fresh sign-in and an explicit confirmation to
-// approve. A request without a target counts as cluster-wide even if its
-// grant left the catalog.
-func impact(ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) (clusterWide, high bool) {
-	clusterWide = grant.Target == v1alpha1.TargetNone || ar.Spec.Target == ""
-	return clusterWide, clusterWide || grant.RequireRecentAuth
+func formatGrantUnavailableReason(provider, reason, message string) string {
+	cleanMsg := notify.Clean(message, 200)
+	if cleanMsg != "" {
+		return "This grant is unavailable: " + cleanMsg
+	}
+	if reason != "" {
+		return fmt.Sprintf("This grant is unavailable (%s).", notify.Clean(reason, 64))
+	}
+	return fmt.Sprintf("This grant isn't accepted by AccessProvider %q.", notify.Clean(provider, 64))
+}
+
+// noTarget reports whether a request has no target (reaches the whole cluster).
+func noTarget(ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant, ap *v1alpha1.AccessProvider, ac *v1alpha1.AccessCatalog) bool {
+	if mode, ok := catalog.EffectiveTargetMode(grant, ap, ac); ok && mode == v1alpha1.TargetNone {
+		return true
+	}
+	return ar.Spec.Target == ""
 }
 
 func (s *Server) page(r *http.Request, v *viewer, title string) *pageData {
 	d := &pageData{
 		Title:                title,
 		Version:              s.version,
-		StepUpMinutes:        int(s.cfg.StepUpMaxAge.Duration / time.Minute),
 		NotificationsEnabled: s.notifier.Enabled(),
 	}
 	if v != nil {
@@ -232,10 +299,205 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, status int, name
 }
 
 func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int, title, msg string) {
+	s.renderErrorWithAction(w, r, status, title, msg, "", "")
+}
+
+func (s *Server) renderErrorWithAction(w http.ResponseWriter, r *http.Request, status int, title, msg, next, actionLabel string) {
 	d := s.page(r, nil, title)
 	d.ErrorTitle = title
 	d.Error = msg
+	d.Next = next
+	d.ActionLabel = actionLabel
 	s.render(w, r, status, "error", d)
+}
+
+func (s *Server) sourceDisplayName(name string) string {
+	if src, ok := s.cfg.Source(name); ok && src.DisplayName != "" {
+		return src.DisplayName
+	}
+	return name
+}
+
+func (s *Server) otherWebSourceForRequest(ac *v1alpha1.AccessCatalog, curSource, grant, subject string) *SourceConfig {
+	sources := catalog.ApproverSourcesForRequest(ac, grant, subject)
+	for i := range s.cfg.Sources {
+		src := &s.cfg.Sources[i]
+		if src.Name == curSource {
+			continue
+		}
+		if slices.Contains(sources, src.Name) {
+			return src
+		}
+	}
+	return nil
+}
+
+// explainApproverFailure formats why the current session can't act on a request
+// and, when a fresh sign-in or another identity source could satisfy a
+// covering entry, returns the login URL and button label.
+func (s *Server) explainApproverFailure(ac *v1alpha1.AccessCatalog, source, grant, subject string, failure *catalog.EntryFailure, next string) (title, msg, actionURL, actionLabel string) {
+	safe := safeNext(next)
+	if failure != nil && failure.CanFixWithFreshSignIn() {
+		onlyStale := true
+		for _, f := range failure.Failures {
+			if f.Kind != catalog.FailureClaimUnknown || f.UnknownReason != catalog.ClaimUnknownStale {
+				onlyStale = false
+				break
+			}
+		}
+		if onlyStale {
+			return "Sign in again",
+				"The access catalog changed since you signed in, so jita needs a fresh sign-in to check your claims.",
+				"/login?source=" + url.QueryEscape(source) + "&next=" + url.QueryEscape(safe),
+				"Sign in again"
+		}
+		target := safe
+		if strings.HasPrefix(target, "/requests/") && !strings.Contains(target, "reauth=1") {
+			sep := "?"
+			if strings.Contains(target, "?") {
+				sep = "&"
+			}
+			target += sep + "reauth=1"
+		}
+		stepUpParam := ""
+		if failure.NeedsStepUpParams() {
+			stepUpParam = "&stepup=1"
+		}
+		what := formatFailureReasons(failure.Failures)
+		return "Sign in again",
+			fmt.Sprintf("This grant requires a fresh sign-in: %s.", what),
+			"/login?source=" + url.QueryEscape(source) + stepUpParam + "&next=" + url.QueryEscape(target),
+			"Sign in again"
+	}
+
+	if failure != nil {
+		for _, f := range failure.Failures {
+			if f.Kind != catalog.FailureClaimUnknown && f.Kind != catalog.FailureMaxAgeMissing {
+				continue
+			}
+			switch f.UnknownReason {
+			case catalog.ClaimUnknownOverage:
+				if f.Claim == "groups" {
+					return "Can't verify your groups",
+						"Your identity provider left your groups out of the sign-in because you belong to too many, so jita can't check group conditions. Ask an administrator to emit only the groups assigned to this application, or to list you by subject.",
+						"", ""
+				}
+				return "Can't verify claim",
+					fmt.Sprintf("Your identity provider omitted the %q claim as a distributed claim (_claim_names), so jita can't check conditions on it.", notify.Clean(f.Claim, 128)),
+					"", ""
+			case catalog.ClaimUnknownUnverified:
+				return "Email address isn't verified",
+					"Your identity provider didn't verify your email address (email_verified wasn't true), so jita can't check email conditions.",
+					"", ""
+			case catalog.ClaimUnknownMissing:
+				if f.Kind == catalog.FailureClaimUnknown {
+					return "Missing claim from sign-in",
+						fmt.Sprintf("Your identity provider didn't include the %q claim in your sign-in, so jita can't verify it.", notify.Clean(f.Claim, 128)),
+						"", ""
+				}
+			}
+		}
+	}
+
+	if other := s.otherWebSourceForRequest(ac, source, grant, subject); other != nil {
+		label := "Sign in with " + other.DisplayName
+		loginURL := "/login?source=" + url.QueryEscape(other.Name) + "&next=" + url.QueryEscape(safe)
+		if failure != nil {
+			if what := formatFailureReasons(failure.Failures); what != "" {
+				return label,
+					fmt.Sprintf("Your %s sign-in doesn't satisfy an approver entry for this request (%s). Sign in with %s instead.", s.sourceDisplayName(source), what, other.DisplayName),
+					loginURL, label
+			}
+			return label,
+				fmt.Sprintf("Your %s sign-in doesn't satisfy an approver entry for this request. Sign in with %s instead.", s.sourceDisplayName(source), other.DisplayName),
+				loginURL, label
+		}
+		return label,
+			fmt.Sprintf("Approving this request requires signing in with %s.", other.DisplayName),
+			loginURL, label
+	}
+
+	if failure != nil {
+		if what := formatFailureReasons(failure.Failures); what != "" {
+			return "Not allowed",
+				fmt.Sprintf("Your sign-in doesn't satisfy an approver entry for this request: %s.", what),
+				"", ""
+		}
+		return "Not allowed", "You aren't listed as an approver for this request.", "", ""
+	}
+
+	if grant != "" && slices.Contains(catalog.ApproverSourcesForRequest(ac, grant, subject), catalog.KubernetesSource) {
+		return "Not allowed", "This request can only be approved from kubectl (source kubernetes).", "", ""
+	}
+	return "Not allowed", "You aren't listed as an approver for this request.", "", ""
+}
+
+func formatFailureReasons(failures []catalog.ConditionFailure) string {
+	var parts []string
+	for _, f := range failures {
+		claim := notify.Clean(f.Claim, 128)
+		switch f.Kind {
+		case catalog.FailureMaxAgeStale:
+			parts = append(parts, fmt.Sprintf("%s is %s old (needs within %s)", claim, formatAge(f.Age), notify.FormatDuration(f.MaxAge)))
+		case catalog.FailureMaxAgeFuture:
+			parts = append(parts, fmt.Sprintf("%s is ahead of the current time (needs within %s)", claim, notify.FormatDuration(f.MaxAge)))
+		case catalog.FailureMaxAgeMissing:
+			parts = append(parts, fmt.Sprintf("missing %s (needs within %s)", claim, notify.FormatDuration(f.MaxAge)))
+		case catalog.FailureMissingValue:
+			parts = append(parts, fmt.Sprintf("%s must include %s", claim, formatExpectedValues(f.Values)))
+		case catalog.FailureClaimUnknown:
+			if f.UnknownReason == catalog.ClaimUnknownStale {
+				parts = append(parts, fmt.Sprintf("%s wasn't checked when you signed in", claim))
+			}
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatExpectedValues(values []string) string {
+	if len(values) == 0 {
+		return "a required value"
+	}
+	clean := make([]string, 0, min(len(values), 3))
+	for _, v := range values[:min(len(values), 3)] {
+		clean = append(clean, notify.Clean(v, 64))
+	}
+	switch {
+	case len(values) == 1:
+		return clean[0]
+	case len(values) == 2:
+		return clean[0] + " or " + clean[1]
+	case len(values) == 3:
+		return clean[0] + ", " + clean[1] + ", or " + clean[2]
+	default:
+		return fmt.Sprintf("%s, %s, or %d more", clean[0], clean[1], len(values)-2)
+	}
+}
+
+func hasSourceClaimBlock(failure *catalog.EntryFailure) bool {
+	if failure == nil {
+		return false
+	}
+	for _, f := range failure.Failures {
+		if f.Kind != catalog.FailureClaimUnknown && f.Kind != catalog.FailureMaxAgeMissing {
+			continue
+		}
+		switch f.UnknownReason {
+		case catalog.ClaimUnknownOverage, catalog.ClaimUnknownUnverified, catalog.ClaimUnknownMissing:
+			return true
+		}
+	}
+	return false
+}
+
+func formatAge(d time.Duration) string {
+	if d < time.Second {
+		return "less than 1s"
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d/time.Second))
+	}
+	return notify.FormatDuration(d.Truncate(time.Minute))
 }
 
 func templateFuncs(s *Server) template.FuncMap {

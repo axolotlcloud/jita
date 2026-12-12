@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -46,10 +45,6 @@ const (
 
 	AnnotationReason = "jita.axolotl.cloud/reason"
 )
-
-// AlwaysForbiddenNamespaces are refused regardless of the AccessCatalog and
-// of Provider.ForbiddenNamespaces.
-var AlwaysForbiddenNamespaces = []string{"kube-system"}
 
 type grantConfig struct {
 	ClusterRole       string                `json:"clusterRole"`
@@ -102,21 +97,11 @@ func BindingName(grant string, uid types.UID) string {
 type Provider struct {
 	Client    client.Client
 	APIReader client.Reader
-
-	// ForbiddenNamespaces are refused in addition to AlwaysForbiddenNamespaces,
-	// regardless of the AccessCatalog: typically the controller's own
-	// namespace and the namespace holding AccessRequests.
-	ForbiddenNamespaces []string
 }
 
-// New returns a provider that refuses forbiddenNamespaces and
-// AlwaysForbiddenNamespaces as targets.
-func New(forbiddenNamespaces ...string) *Provider {
-	return &Provider{ForbiddenNamespaces: forbiddenNamespaces}
-}
-
-func (p *Provider) forbidden(namespace string) bool {
-	return slices.Contains(AlwaysForbiddenNamespaces, namespace) || slices.Contains(p.ForbiddenNamespaces, namespace)
+// New returns a kubernetes access provider.
+func New() *Provider {
+	return &Provider{}
 }
 
 func (p *Provider) Name() string {
@@ -130,11 +115,19 @@ func (p *Provider) reader() client.Reader {
 	return p.Client
 }
 
-func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) error {
-	cfg, err := parseConfig(grant)
-	if err != nil {
-		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
+// ValidateGrantConfig checks that grant's target mode and provider config are
+// valid for the kubernetes provider.
+func (p *Provider) ValidateGrantConfig(_ context.Context, grant v1alpha1.CatalogGrant) error {
+	switch grant.Target {
+	case v1alpha1.TargetRequired, v1alpha1.TargetNone:
+	default:
+		return fmt.Errorf("grant %q has unknown target mode %q", grant.Name, grant.Target)
 	}
+	_, err := parseConfig(grant)
+	return err
+}
+
+func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) error {
 	switch grant.Target {
 	case v1alpha1.TargetRequired:
 		if req.Spec.Target == "" {
@@ -148,9 +141,11 @@ func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, gr
 		return fmt.Errorf("%w: grant %q has unknown target mode %q", provider.ErrRejected, grant.Name, grant.Target)
 	}
 
-	if req.Spec.Target != "" && p.forbidden(req.Spec.Target) {
-		return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrRejected, req.Spec.Target)
+	cfg, err := parseConfig(grant)
+	if err != nil {
+		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
+
 	if rejected, err := p.checkNamespace(ctx, req.Spec.Target, cfg.namespaceSelector); err != nil {
 		if rejected {
 			return fmt.Errorf("%w: %w", provider.ErrRejected, err)
@@ -198,9 +193,6 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 	case v1alpha1.TargetRequired:
 		if target == "" {
 			return fmt.Errorf("%w: grant %q requires a target namespace", provider.ErrPermanent, gctx.Grant.Name)
-		}
-		if p.forbidden(target) {
-			return fmt.Errorf("%w: namespace %q is forbidden", provider.ErrPermanent, target)
 		}
 		if rejected, err := p.checkNamespace(ctx, target, cfg.namespaceSelector); err != nil {
 			if rejected {

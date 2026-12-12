@@ -14,36 +14,66 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
 )
 
 const maxDecisionReasonRunes = 280
 
-// listPage loads requests and fills the shared page data.
-func (s *Server) listPage(w http.ResponseWriter, r *http.Request, v *viewer, title, nav string) (*pageData, []v1alpha1.AccessRequest, bool) {
-	items, err := s.listRequests(r.Context())
+// canViewRequest reports whether v has an approver entry covering ar (either
+// satisfied now or satisfiable with a fresh sign-in for step-up/stale claims).
+func (s *Server) canViewRequest(v *viewer, ar *v1alpha1.AccessRequest, now time.Time) bool {
+	if v == nil || v.catalog == nil {
+		return false
+	}
+	_, failure, ok := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant, ar.Spec.Subject.Entry, now)
+	return ok || (failure != nil && failure.CanFixWithFreshSignIn())
+}
+
+// canViewGrant reports whether v has an approver entry covering grant (for any
+// subject), either satisfied now or satisfiable with a fresh sign-in.
+func (s *Server) canViewGrant(v *viewer, grant string, now time.Time) bool {
+	if v == nil || v.catalog == nil {
+		return false
+	}
+	_, failure, ok := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), grant, "", now)
+	return ok || (failure != nil && failure.CanFixWithFreshSignIn())
+}
+
+// listPage loads requests covered by v's approver entries and AccessProviders,
+// and fills the shared page data.
+func (s *Server) listPage(w http.ResponseWriter, r *http.Request, v *viewer, title, nav string) (*pageData, []v1alpha1.AccessRequest, map[string]*v1alpha1.AccessProvider, bool) {
+	allItems, err := s.listRequests(r.Context())
 	if err != nil {
 		s.log.Error("list AccessRequests", "error", err.Error())
 		s.renderError(w, r, http.StatusServiceUnavailable, "Requests unavailable", "jita can't read access requests right now. Try again shortly.")
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
+	now := s.now().UTC().Truncate(time.Second)
+	items := make([]v1alpha1.AccessRequest, 0, len(allItems))
+	for i := range allItems {
+		if s.canViewRequest(v, &allItems[i], now) {
+			items = append(items, allItems[i])
+		}
+	}
+	providers := s.accessProviders(r.Context())
 	d := s.page(r, v, title)
 	d.Nav = nav
 	d.Live = true
 	s.countRequests(d, items)
 	d.Flash = s.flash(r, items)
-	return d, items, true
+	return d, items, providers, true
 }
 
 func (s *Server) handlePending(w http.ResponseWriter, r *http.Request, v *viewer) {
-	d, items, ok := s.listPage(w, r, v, "Pending", "pending")
+	d, items, providers, ok := s.listPage(w, r, v, "Pending", "pending")
 	if !ok {
 		return
 	}
 	for i := range items {
 		ar := &items[i]
 		if (ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending) && !ar.Spec.Released {
-			d.Requests = append(d.Requests, s.viewRequest(ar, v.catalog, v, cardReasonRunes))
+			d.Requests = append(d.Requests, s.viewRequest(ar, v.catalog, providers, v, cardReasonRunes))
 		}
 	}
 	// Oldest first: they're closest to their approval deadline.
@@ -52,14 +82,14 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request, v *viewer
 }
 
 func (s *Server) handleActive(w http.ResponseWriter, r *http.Request, v *viewer) {
-	d, items, ok := s.listPage(w, r, v, "Active", "active")
+	d, items, providers, ok := s.listPage(w, r, v, "Active", "active")
 	if !ok {
 		return
 	}
 	for i := range items {
 		ar := &items[i]
 		if ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved {
-			d.Requests = append(d.Requests, s.viewRequest(ar, v.catalog, v, cardReasonRunes))
+			d.Requests = append(d.Requests, s.viewRequest(ar, v.catalog, providers, v, cardReasonRunes))
 		}
 	}
 	slices.SortFunc(d.Requests, func(a, b requestView) int {
@@ -81,7 +111,7 @@ type historyFilter struct {
 var historyPhases = []string{"Pending", "Approved", "Granted", "Denied", "Revoked", "Released", "Expired"}
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, v *viewer) {
-	d, items, ok := s.listPage(w, r, v, "History", "history")
+	d, items, providers, ok := s.listPage(w, r, v, "History", "history")
 	if !ok {
 		return
 	}
@@ -98,9 +128,12 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, v *viewer
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
 		f.Limit = min(n, 1000)
 	}
+	now := s.now().UTC().Truncate(time.Second)
 	grants := map[string]bool{}
 	for _, g := range v.catalog.Spec.Grants {
-		grants[g.Name] = true
+		if s.canViewGrant(v, g.Name, now) {
+			grants[g.Name] = true
+		}
 	}
 	needle := strings.ToLower(f.Query)
 	var matched []requestView
@@ -116,7 +149,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, v *viewer
 		if needle != "" && !matchesQuery(ar, needle) {
 			continue
 		}
-		matched = append(matched, s.viewRequest(ar, v.catalog, v, cardReasonRunes))
+		matched = append(matched, s.viewRequest(ar, v.catalog, providers, v, cardReasonRunes))
 	}
 	if !grants[f.Grant] {
 		f.Grant = ""
@@ -145,30 +178,37 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, v *viewer
 func matchesQuery(ar *v1alpha1.AccessRequest, needle string) bool {
 	for _, f := range []string{
 		ar.Name, ar.Spec.Requester.Namespace + "/" + ar.Spec.Requester.Name, ar.Spec.Grant, ar.Spec.Target,
-		ar.Spec.Reason, ar.Status.ApprovedBy, ar.Status.DecidedBy, string(ar.Status.Phase),
+		ar.Spec.Reason, string(ar.Status.Phase),
 	} {
 		if strings.Contains(strings.ToLower(f), needle) {
 			return true
 		}
 	}
-	if a := ar.Status.Approver; a != nil {
-		return strings.Contains(strings.ToLower(a.Name+" "+a.Email), needle)
+	for _, ap := range ar.Status.Approvals {
+		if strings.Contains(strings.ToLower(ap.By+" "+ap.DisplayName+" "+catalog.FormatClaims(ap.Claims)), needle) {
+			return true
+		}
+	}
+	if d := ar.Status.Decision; d != nil {
+		if strings.Contains(strings.ToLower(d.By+" "+d.Reason), needle) {
+			return true
+		}
 	}
 	return false
 }
 
 func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request, v *viewer) {
-	d, items, ok := s.listPage(w, r, v, "Request", "detail")
+	d, items, providers, ok := s.listPage(w, r, v, "Request", "detail")
 	if !ok {
 		return
 	}
 	name := r.PathValue("name")
 	for i := range items {
 		if items[i].Name == name {
-			rv := s.viewRequest(&items[i], v.catalog, v, detailReasonRunes)
+			rv := s.viewRequest(&items[i], v.catalog, providers, v, detailReasonRunes)
 			d.Request = &rv
 			d.Title = rv.Grant + " for " + rv.Requester
-			d.Reauth = r.URL.Query().Get("reauth") == "1" && !rv.NeedsStepUp
+			d.Reauth = r.URL.Query().Get("reauth") == "1" && rv.CanApprove
 			s.render(w, r, http.StatusOK, "detail", d)
 			return
 		}
@@ -201,7 +241,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		ret = "pending"
 	}
 
-	// Decide on fresh state, not the cache.
+	// Decide on fresh state, not the cache (v.catalog was also read from API).
 	var ar v1alpha1.AccessRequest
 	if err := s.store.API.Get(r.Context(), types.NamespacedName{Namespace: s.cfg.Namespace, Name: name}, &ar); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -212,15 +252,57 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderError(w, r, http.StatusServiceUnavailable, "Request unavailable", "jita can't read this request right now. Try again shortly.")
 		return
 	}
-	rv := s.viewRequest(&ar, v.catalog, v, detailReasonRunes)
+	nowTime := s.now().UTC().Truncate(time.Second)
+	match, failure, canAct := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant, ar.Spec.Subject.Entry, nowTime)
+	if !canAct {
+		if failure != nil && failure.CanFixWithFreshSignIn() {
+			s.metrics.decisions.WithLabelValues(action, "step_up").Inc()
+		} else {
+			s.metrics.decisions.WithLabelValues(action, "forbidden").Inc()
+		}
+		title, msg, actionURL, actionLabel := s.explainApproverFailure(v.catalog, v.sess.Source, ar.Spec.Grant, ar.Spec.Subject.Entry, failure, "/requests/"+url.PathEscape(ar.Name))
+		s.renderErrorWithAction(w, r, http.StatusForbidden, title, msg, actionURL, actionLabel)
+		return
+	}
+	var providers map[string]*v1alpha1.AccessProvider
+	if grant, found := catalog.FindGrant(v.catalog, ar.Spec.Grant); found && grant.Provider != "" {
+		ap, err := s.accessProviderAPI(r.Context(), grant.Provider)
+		if err != nil && !apierrors.IsNotFound(err) {
+			s.log.Error("read AccessProvider", "provider", grant.Provider, "error", err.Error())
+			s.renderError(w, r, http.StatusServiceUnavailable, "Provider unavailable", "jita can't read the grant's AccessProvider right now. Try again shortly.")
+			return
+		}
+		if ap != nil {
+			providers = map[string]*v1alpha1.AccessProvider{ap.Name: ap}
+		}
+	}
+	rv := s.viewRequest(&ar, v.catalog, providers, v, detailReasonRunes)
 
-	switch {
-	case action == "approve" && !rv.CanApprove, action == "deny" && !rv.CanApprove:
-		s.conflict(w, r, action, &rv, "This request isn't pending anymore.")
-		return
-	case action == "revoke" && !rv.CanRevoke:
-		s.conflict(w, r, action, &rv, "This request isn't active anymore.")
-		return
+	switch action {
+	case "approve":
+		if ar.Status.Phase != v1alpha1.PhasePending || ar.Spec.Released {
+			s.conflict(w, r, action, &rv, "This request isn't pending anymore.")
+			return
+		}
+		if rv.AlreadyApproved {
+			s.conflict(w, r, action, &rv, "You already approved this request.")
+			return
+		}
+		if rv.GrantUnavailable {
+			s.metrics.decisions.WithLabelValues(action, "unavailable").Inc()
+			s.renderError(w, r, http.StatusConflict, "Grant unavailable", rv.GrantUnavailableReason)
+			return
+		}
+	case "deny":
+		if !rv.CanDeny {
+			s.conflict(w, r, action, &rv, "This request isn't pending anymore.")
+			return
+		}
+	case "revoke":
+		if !rv.CanRevoke {
+			s.conflict(w, r, action, &rv, "This request isn't active anymore.")
+			return
+		}
 	}
 
 	confirm := &confirmView{Action: action, Return: ret, Request: rv}
@@ -228,45 +310,41 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderConfirm(w, r, v, http.StatusOK, confirm)
 		return
 	}
-	if action == "approve" && rv.HighImpact && r.PostFormValue("ack") != "1" {
+	if action == "approve" && rv.NoTarget && r.PostFormValue("ack") != "1" {
 		confirm.Error = "Check the box to confirm you understand what this grants."
 		s.renderConfirm(w, r, v, http.StatusUnprocessableEntity, confirm)
 		return
 	}
-	if action == "approve" && rv.HighImpact && !v.sess.recentAuth(s.now(), s.cfg.StepUpMaxAge.Duration) {
-		// A page with a link, not a redirect: the sign-in then starts as a
-		// normal navigation, which CSP form-action doesn't restrict, so it
-		// works with identity providers that redirect to other origins.
-		s.metrics.decisions.WithLabelValues(action, "step_up").Inc()
-		d := s.page(r, v, "Sign in again")
-		d.Request = &rv
-		d.Next = "/login?stepup=1&next=" + url.QueryEscape("/requests/"+url.PathEscape(ar.Name)+"?reauth=1")
-		s.render(w, r, http.StatusOK, "stepup", d)
-		return
-	}
 
 	note := strings.TrimSpace(notify.Clean(r.PostFormValue("note"), maxDecisionReasonRunes))
-	now := metav1.NewTime(s.now().UTC().Truncate(time.Second))
+	now := metav1.NewTime(nowTime)
 	switch action {
 	case "approve":
-		ar.Status.Phase = v1alpha1.PhaseApproved
-		ar.Status.ApprovedBy = v.sess.approvedBy()
-		ar.Status.ApprovedAt = &now
-		ar.Status.Approver = &v1alpha1.ApproverDetails{Name: v.sess.displayName(), Email: v.match.Email, Group: v.match.Group}
+		ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
+			By:          v.sess.approvedBy(),
+			RecordedBy:  s.writerUsername,
+			At:          now,
+			Entry:       match.Approver.Name,
+			DisplayName: v.sess.approverDisplayName(),
+			Claims:      match.Claims,
+		})
 	case "deny", "revoke":
 		ar.Status.Phase = v1alpha1.PhaseDenied
 		if action == "revoke" {
 			ar.Status.Phase = v1alpha1.PhaseRevoked
 		}
-		ar.Status.DecidedBy = v.sess.approvedBy()
-		ar.Status.DecidedAt = &now
-		ar.Status.DecisionReason = note
+		ar.Status.Decision = &v1alpha1.Decision{
+			By:     v.sess.approvedBy(),
+			At:     now,
+			Entry:  match.Approver.Name,
+			Reason: note,
+		}
 	}
 	logAttrs := []any{
 		"action", action, "request", ar.Name, "grant", ar.Spec.Grant, "target", ar.Spec.Target,
-		"requester", rv.Requester, "highImpact", rv.HighImpact,
-		"approvedBy", v.sess.approvedBy(), "approverName", v.sess.displayName(), "approverEmail", v.sess.Email,
-		"matchedGroup", v.match.Group,
+		"requester", rv.Requester, "noTarget", rv.NoTarget,
+		"source", v.sess.Source, "approvedBy", v.sess.approvedBy(), "approverName", v.sess.displayName(), "approverEmail", v.sess.Email,
+		"matchedClaims", catalog.FormatClaims(match.Claims),
 	}
 	if err := s.store.Writer.Status().Update(r.Context(), &ar); err != nil {
 		s.metrics.decisions.WithLabelValues(action, "error").Inc()

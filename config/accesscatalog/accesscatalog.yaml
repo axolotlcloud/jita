@@ -1,23 +1,64 @@
 # A sample catalog. Target filtering is configured per provider: for the
-# kubernetes provider, use config.namespaceSelector to exclude protected or
-# system namespaces (kube-system, the AccessRequests namespace, and the
-# controller's namespace are always refused by the provider).
+# kubernetes provider, config.namespaceSelector is the only namespace filter.
+# Keep jita's own namespaces (jita, jita-system) and system namespaces
+# (kube-system, kube-public, kube-node-lease) out of reach explicitly; nothing
+# in the provider enforces a built-in namespace floor.
 apiVersion: jita.axolotl.cloud/v1alpha1
 kind: AccessCatalog
 metadata:
   name: default
 spec:
   subjects:
-    - namespace: jita
-      name: jita-requester
-  # Replace these placeholders with your approvers. Kubernetes usernames
-  # approve with the CLI; OIDC identities approve in the web interface.
+    - name: jita-requester
+      source: kubernetes
+      grants:
+        - "*"
+      when:
+        - claim: username
+          values:
+            - system:serviceaccount:jita:jita-requester
+  # Replace these placeholders with your approvers. source: kubernetes
+  # approvers use the CLI; external sources such as sso are registered with
+  # IdentitySource objects.
   approvers:
-    - kubernetes:
-        username: jita-approver
-    # - oidc:
-    #     issuer: https://login.example.com
-    #     group: jita-approvers
+    - name: jita-approver
+      source: kubernetes
+      grants:
+        - "*"
+      subjects:
+        - "*"
+      when:
+        - claim: username
+          values:
+            - jita-approver
+    # - name: sso-approvers
+    #   source: sso
+    #   when:
+    #     - claim: groups
+    #       values:
+    #         - jita-approvers
+    #   grants:
+    #     - secrets-reader
+    #     - pod-operator
+    #     - pod-exec
+    #   subjects:
+    #     - "*"
+    # - name: sso-admin-approvers
+    #   source: sso
+    #   when:
+    #     - claim: groups
+    #       values:
+    #         - jita-approvers
+    #     - claim: amr
+    #       values:
+    #         - mfa
+    #     - claim: auth_time
+    #       maxAge: 5m
+    #   grants:
+    #     - namespace-admin
+    #     - cluster-admin
+    #   subjects:
+    #     - "*"
   grants:
     - name: secrets-reader
       provider: kubernetes
@@ -33,6 +74,9 @@ spec:
             - key: kubernetes.io/metadata.name
               operator: NotIn
               values:
+                - jita
+                - jita-system
+                - kube-system
                 - kube-public
                 - kube-node-lease
     - name: pod-operator
@@ -49,6 +93,9 @@ spec:
             - key: kubernetes.io/metadata.name
               operator: NotIn
               values:
+                - jita
+                - jita-system
+                - kube-system
                 - kube-public
                 - kube-node-lease
     - name: pod-exec
@@ -65,6 +112,9 @@ spec:
             - key: kubernetes.io/metadata.name
               operator: NotIn
               values:
+                - jita
+                - jita-system
+                - kube-system
                 - kube-public
                 - kube-node-lease
     - name: namespace-admin
@@ -81,9 +131,11 @@ spec:
             - key: kubernetes.io/metadata.name
               operator: NotIn
               values:
+                - jita
+                - jita-system
+                - kube-system
                 - kube-public
                 - kube-node-lease
-      requireRecentAuth: true
     - name: cluster-admin
       provider: kubernetes
       defaultDuration: 15m

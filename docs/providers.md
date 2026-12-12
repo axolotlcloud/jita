@@ -1,0 +1,244 @@
+# Providers and identity sources
+
+jita uses a multi-provider external-reconciler architecture. Multiple in-tree or out-of-tree provider controllers can coexist on the same cluster, each reconciling only the `AccessRequest` objects whose grant names its provider.
+
+## Cluster layout and deployment
+
+jita separates its control plane from request objects across two namespaces:
+
+- `jita-system`: control-plane `Deployment` objects, controller `ServiceAccount` objects, leader-election `Lease` objects, and any provider credentials or secrets.
+- `jita`: `AccessRequest` objects and the requester `Role` and `RoleBinding`.
+
+The Kustomize base in `config/` contains these components:
+
+| Directory | Contents |
+| --- | --- |
+| `config/namespaces/` | The `jita` and `jita-system` namespaces. |
+| `config/crd/` | `AccessRequest`, `AccessCatalog`, `AccessProvider`, and `IdentitySource` CRDs (`jita.axolotl.cloud/v1alpha1`). |
+| `config/accesscatalog/` | A sample `default` `AccessCatalog` with built-in `kubernetes` grants. |
+| `config/policy/` | The provider-agnostic `jita-accessrequest` and `jita-accesscatalog-status` `ValidatingAdmissionPolicy` objects and bindings. |
+| `config/rbac/` | Controller, requester, and approver RBAC, plus the `jita-secrets-reader`, `jita-pod-operator`, and `jita-pod-exec` `ClusterRole` objects used by the sample catalog. |
+| `config/controller/` | Hardened `jita-controller` `Deployment` in `jita-system` and the `kubernetes` `AccessProvider` registration. |
+
+In your cluster overlay, configure each requester `ServiceAccount` in two places:
+
+- `spec.subjects` in `config/accesscatalog/accesscatalog.yaml` (read by provider controllers and the admission policy).
+- The subjects of the requester `RoleBinding` and `ClusterRoleBinding` in `config/rbac/requester_rbac.yaml`.
+
+The base manifests default to one subject (`ServiceAccount` `jita-requester` in namespace `jita`) and one controller replica (`replicas: 1`). Leader election is enabled by default using a per-provider `Lease` (`jita-controller-<providers>`) in `jita-system` with release-on-cancel, so rolling updates and HA deployments (`replicas > 1`) run safely without separate provider deployments colliding on the same `Lease`. Customize the `default` `AccessCatalog` and the controller's `bind` `resourceNames` list in `config/rbac/controller_rbac.yaml` to match the exact `ClusterRole` objects you want grantable.
+
+### Controller flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--provider` | `kubernetes` | Comma-separated list of built-in providers to enable. |
+| `--namespace` | `jita` | Namespace watched for `AccessRequest` objects. |
+| `--pending-timeout` | `1h` | How long a `Pending` request waits for approval before expiring. Keep equal to `pendingTimeout` in `ValidatingAdmissionPolicy`. |
+| `--leader-elect` | `true` | Enable `Lease` leader election. |
+| `--leader-election-id` | `jita-controller-<providers>` | Leader-election `Lease` name. |
+| `--leader-election-namespace` | `jita-system` | Namespace for the leader-election `Lease`. |
+| `--health-probe-bind-address` | `:8081` | Address for `/healthz` and `/readyz`. |
+| `--metrics-bind-address` | `0` | Address for Prometheus metrics (`0` disables). |
+
+## AccessProvider registration
+
+```yaml
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: AccessProvider
+metadata:
+  name: kubernetes
+spec:
+  serviceAccount:
+    namespace: jita-system
+    name: jita-controller
+  target:
+    modes:
+      - Required
+      - None
+    displayName: Namespace
+```
+
+An `AccessProvider` is a cluster-scoped object registering a grant provider controller's `ServiceAccount` and target capabilities.
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `metadata.name` | Yes | Provider name referenced by `AccessCatalog.spec.grants[].provider` (1 to 63 characters). |
+| `spec.serviceAccount.namespace` | Yes | Namespace of the provider controller's `ServiceAccount`. |
+| `spec.serviceAccount.name` | Yes | Name of the provider controller's `ServiceAccount`. |
+| `spec.target.modes` | Yes | Supported target modes: `Required`, `None`, or both. |
+| `spec.target.displayName` | No | Label shown in the CLI and web UI instead of `Target` (for example `Namespace`, up to 40 characters). |
+
+Each provider controller validates the `config` of every grant in the `default` `AccessCatalog` that names it and writes `observedCatalogUID`, `observedCatalogGeneration`, and per-grant `observedCatalogUID` plus an `Accepted` condition to its own `AccessProvider.status`. Readers check both the catalog UID and generation (summary and per-grant) so recreating the catalog with the same generation never qualifies stale validation status.
+
+`jita-controller` watches `AccessProvider` objects and mirrors accepted bindings into `AccessCatalog.status.providers` (capped at 64 entries). If the count exceeds 64, `jita-controller` writes `status.providers` empty (failing closed), sets `ProvidersSynced=False` (`ProvidersCapExceeded`) on the `AccessCatalog`, and emits a `Warning` event while continuing to sync `IdentitySource` objects. The `jita-accessrequest` `ValidatingAdmissionPolicy` reads `AccessCatalog.status.providers` and fails closed if a provider is missing or does not support the grant's target mode.
+
+## IdentitySource registration
+
+```yaml
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: IdentitySource
+metadata:
+  name: sso
+spec:
+  serviceAccount:
+    namespace: jita-system
+    name: jita-web
+```
+
+An `IdentitySource` is a cluster-scoped object registering the `ServiceAccount` trusted to speak for external identities recorded as `<source>:<identity>`.
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `metadata.name` | Yes | Source name referenced by `AccessCatalog.spec.approvers[].source` (1 to 63 characters). Cannot be `kubernetes`. |
+| `spec.serviceAccount.namespace` | Yes | Namespace of the identity source's `ServiceAccount`. |
+| `spec.serviceAccount.name` | Yes | Name of the identity source's `ServiceAccount`. |
+
+The built-in `kubernetes` identity source needs no registration object and cannot be registered as an `IdentitySource`.
+
+`jita-controller` watches `IdentitySource` objects and mirrors accepted bindings into `AccessCatalog.status.sources` independently of providers (capped at 64 entries). If the count exceeds 64, it writes `status.sources` empty (failing closed), sets `SourcesSynced=False` (`SourcesCapExceeded`), and emits a `Warning` event while continuing to sync providers.
+
+In addition to admission checks against `AccessCatalog.status.sources`, provider controllers directly read each external approval's live, non-terminating `IdentitySource` object (uncached) when activating a grant and on every active reconcile. Removing, deleting, or rebinding an `IdentitySource` denies pending approvals and revokes active grants approved through it.
+
+Only cluster administrators should be allowed to create, update, or delete `AccessProvider` and `IdentitySource` objects. See [Security model](security.md#registration-trust).
+
+## The kubernetes provider
+
+The built-in `kubernetes` provider manages time-limited Kubernetes `RoleBinding` and `ClusterRoleBinding` grants.
+
+### Target modes
+
+The `kubernetes` provider supports both `Required` and `None` target modes and sets `displayName: Namespace`. Because it supports two modes, every `kubernetes` grant in the `AccessCatalog` must set `target` explicitly; omitting `target` marks the grant `Accepted=False` (`TargetModeRequired`).
+
+- `target: Required`: creates a `RoleBinding` in the namespace named by `spec.target`.
+- `target: None`: creates a `ClusterRoleBinding` cluster-wide; requests must omit `spec.target`.
+
+Because the binding type comes from the grant's effective `target` mode rather than whether a request includes `spec.target`, omitting a target can never widen a `Required` grant.
+
+### Grant configuration
+
+Example `Required` grant with an allowlist `namespaceSelector`:
+
+```yaml
+- name: pod-exec
+  provider: kubernetes
+  defaultDuration: 30m
+  maxDuration: 2h
+  target: Required
+  config:
+    clusterRole: jita-pod-exec
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - app
+            - staging
+```
+
+Example `None` grant:
+
+```yaml
+- name: cluster-admin
+  provider: kubernetes
+  defaultDuration: 15m
+  maxDuration: 1h
+  target: None
+  config:
+    clusterRole: cluster-admin
+```
+
+| Config field | Required | Description |
+| --- | --- | --- |
+| `clusterRole` | Yes | Name of the `ClusterRole` to bind. Must also be listed in the controller's `bind` `resourceNames`. |
+| `namespaceSelector` | No | Standard Kubernetes `LabelSelector` filtering target namespaces. Valid only on `target: Required` grants; rejected on `target: None` grants. |
+
+Grant `config` is decoded strictly and unknown fields are rejected. `namespaceSelector` is the only namespace filter: the `kubernetes` provider enforces no built-in namespace floor.
+
+Match namespaces by label or by name using the immutable `kubernetes.io/metadata.name` label. Prefer allowlists (`In` or positive label matches) over exclusions (`NotIn` combined with a protection label such as `jita.axolotl.cloud/protected` `DoesNotExist`), because an exclusion selector allows every future namespace by default.
+
+> **Security note:** Keep jita's own namespaces (by default `jita-system` and `jita`) and system namespaces such as `kube-system` out of reach of `kubernetes` grants. A grant into jita's own namespaces can undermine jita itself, for example by reading controller or `jita-web` `ServiceAccount` tokens or modifying `AccessRequest` objects. When using exclusions, also exclude every namespace that holds subjects or credentials (such as `agents`, `flux-system`, `cilium-secrets`, or the sealed-secrets controller's namespace).
+
+A missing target namespace fails `namespaceSelector` validation. Because the admission policy cannot read other namespaces' labels, a request for a non-matching namespace passes admission and is denied by the controller before approval. The controller also watches `Namespace` objects and denies pending requests or revokes active grants right away if a namespace's labels stop matching.
+
+Every created `RoleBinding` or `ClusterRoleBinding` has one subject: the request's `spec.requester`. Each binding is labeled with `jita.axolotl.cloud/request-namespace`, `jita.axolotl.cloud/request`, and `jita.axolotl.cloud/request-uid`. The provider only revokes or reports as active a binding whose labels match the request exactly, and deletes with a UID precondition so it never touches a binding it did not create for that request.
+
+## Writing an out-of-tree provider
+
+External providers run as separate `Deployment` objects in `jita-system` alongside `jita-controller` and reuse `pkg/provider` and `pkg/controller`.
+
+### Provider interface
+
+Implement `provider.Provider`:
+
+| Method | Responsibility |
+| --- | --- |
+| `Name()` | Return the provider name matching its `AccessProvider` object. |
+| `Validate(ctx, req, grant)` | Run provider checks before and during provisioning. Wrap `provider.ErrRejected` to deny or revoke; any other error is retried with backoff. |
+| `NewGrantRef(req, grant)` | Return a deterministic reference persisted to `status.grantRef` before `Grant`. |
+| `Grant(ctx, gctx)` | Provision access idempotently for `gctx.Requester` only. Wrap `provider.ErrPermanent` to deny without retrying. |
+| `Revoke(ctx, req, grantRef)` | Remove access idempotently and succeed when already absent. Match `req.UID`, not only `grantRef`. |
+| `IsActive(ctx, gctx)` | Check authoritative (uncached) state for the grant created for `gctx.Request`. Wrap `provider.ErrGrantChanged` if the grant no longer matches the catalog. |
+
+Optionally implement these interfaces in `pkg/provider`:
+
+| Optional interface | Purpose |
+| --- | --- |
+| `provider.GrantConfigValidator` | Validate catalog grant `config` ahead of time so `GrantStatusReconciler` publishes `Accepted` conditions on `AccessProvider.status`. |
+| `provider.WatchRegistrar` | Watch external or Kubernetes resources to detect premature deletion or label changes. |
+| `provider.OrphanCleaner` | Clean up grants left behind by deleted `AccessRequest` objects or reused request names. |
+| `provider.CacheConfigurer` | Attach filtered cache selectors to the controller-runtime manager. |
+
+### Wiring the controller
+
+Wire your provider into `controller.AccessRequestReconciler` in your own `main.go`:
+
+- Configure the manager cache with `controller.CacheOptions(namespace, myProvider)`.
+- Set `LeaderElectionNamespace: "jita-system"` and a distinct `LeaderElectionID` (for example `jita-controller-<provider>`).
+- Pass both `mgr.GetClient()` and uncached `mgr.GetAPIReader()` to `AccessRequestReconciler`. Calling `SetupWithManager` automatically registers `controller.GrantStatusReconciler` for each provider in `Providers`.
+
+Each controller ignores `AccessRequest` objects belonging to other providers: before granting, by the catalog grant's `provider`; after granting, by the immutable `status.provider`.
+
+### Registration and RBAC
+
+1. Ship an `AccessProvider` object named `<your-provider-name>` pointing `spec.serviceAccount` at your provider's `ServiceAccount` in `jita-system`, with its supported `spec.target.modes` and optional `spec.target.displayName`. `jita-controller` copies it into `AccessCatalog.status.providers` automatically; no admission policy edits are needed.
+2. Grant your provider's `ServiceAccount` minimal RBAC:
+   - In namespace `jita`: `get`, `list`, and `watch` on `accessrequests`, and `update` on `accessrequests/status`.
+   - Cluster-scoped: `get`, `list`, and `watch` on core `serviceaccounts`, `accesscatalogs`, `accessproviders`, and `identitysources`.
+   - Cluster-scoped: `update` and `patch` on `accessproviders/status` restricted with `resourceNames: [<your-provider-name>]`.
+   - In namespace `jita-system`: `coordination.k8s.io/leases` and `events` for leader election.
+   - Only the external credentials your provider needs.
+3. Add grants with `provider: <your-provider-name>` to the `default` `AccessCatalog`.
+
+## Writing an out-of-tree identity source
+
+Out-of-tree identity sources (such as a Slack approval bot) follow the same registration and status-writing contract as `jita-web`.
+
+### Registration and RBAC
+
+```yaml
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: IdentitySource
+metadata:
+  name: slack
+spec:
+  serviceAccount:
+    namespace: jita-system
+    name: jita-slack-bot
+```
+
+Grant the identity source's `ServiceAccount`:
+
+- In namespace `jita`: `get`, `list`, and `watch` on `accessrequests`, and `update` (or `patch`) on `accessrequests/status`.
+- Cluster-scoped: `get`, `list`, and `watch` on `accesscatalogs` and `accessproviders`.
+
+It needs no access to RBAC objects, `AccessRequest` specs, or other namespaces' secrets.
+
+### Recording approvals, denials, and revocations
+
+The `jita-accessrequest` `ValidatingAdmissionPolicy` enforces every write from a registered `IdentitySource` `ServiceAccount`:
+
+- **Approve:** While `status.phase` is `Pending`, append one entry to `status.approvals` without changing `status.phase` or any existing approvals. Set `by` to `<source>:<identity>`, `recordedBy` to the `ServiceAccount`'s Kubernetes username, `at` before the pending deadline, `entry` to the matched catalog approver entry name, `claims` to the minimal `{matched, absent}` evidence satisfying `entry.when`, and optional `displayName`.
+- **Deny:** While `status.phase` is `Pending`, set `status.phase: Denied` and `status.decision` (`by`, `at`, `entry`, and optional `reason`).
+- **Revoke:** While `status.phase` is `Approved` or `Granted`, set `status.phase: Revoked` and `status.decision` (`by`, `at`, `entry`, and optional `reason`).
+
+Identity sources never set `status.phase: Approved` and cannot modify controller-owned fields. `jita-controller` validates every recorded approval against the uncached catalog and live `IdentitySource` before activating a grant.
