@@ -179,7 +179,7 @@ func (r *Reconciler) verifyLiveAuthorizationWithWait(ctx context.Context, u *v1a
 			return nil, fmt.Errorf("%w: AccessRequest grant expired while awaiting catalog validation", errRequestCancelled)
 		}
 		if !now.Before(deadline) || time.Since(wallStart) >= maxWait {
-			return nil, fmt.Errorf("timed out waiting for AccessProvider catalog validation: %v", err)
+			return nil, fmt.Errorf("timed out waiting for AccessProvider catalog validation: %s", err.Error())
 		}
 		waitFor := validationRetryDelay
 		if p := r.pollInterval(); p > 0 && p < waitFor {
@@ -192,7 +192,7 @@ func (r *Reconciler) verifyLiveAuthorizationWithWait(ctx context.Context, u *v1a
 			waitFor = wallRem
 		}
 		if waitFor <= 0 {
-			return nil, fmt.Errorf("timed out waiting for AccessProvider catalog validation: %v", err)
+			return nil, fmt.Errorf("timed out waiting for AccessProvider catalog validation: %s", err.Error())
 		}
 		timer := time.NewTimer(waitFor)
 		select {
@@ -941,7 +941,7 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 					if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, auth.request.UID) || errors.Is(err, context.Canceled) || !r.now().Before(auth.expiresAt) {
 						return r.classifyDeadlineErr(u, auth.expiresAt, err)
 					}
-					return fmt.Errorf("%w: prior %s TalosUpgrade %s/%s dispatched node %s has not passed post-op health check: %v",
+					return fmt.Errorf("%w: prior %s TalosUpgrade %s/%s dispatched node %s has not passed post-op health check: %w",
 						errAnotherUpgradeActive, other.Status.Phase, other.Namespace, other.Name, ns.Name, err)
 				}
 				r.markDispatchedNodeVerified(other.UID, ns)
@@ -959,7 +959,7 @@ func (r *Reconciler) verifyDispatchedNodePostOp(
 	ns v1alpha1.TalosUpgradeNodeStatus,
 ) error {
 	if r.ClientFactory == nil {
-		return errors.New("Talos client factory is not configured")
+		return errors.New("talos client factory is not configured")
 	}
 	endpoint := ns.Endpoint
 	if endpoint == "" {
