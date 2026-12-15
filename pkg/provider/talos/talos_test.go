@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -302,6 +303,29 @@ func (r *secretKeyTrackingReader) Get(_ context.Context, key client.ObjectKey, o
 	sec.Data = map[string][]byte{
 		corev1.TLSCertKey:       r.certPEM,
 		corev1.TLSPrivateKeyKey: r.keyBuf,
+	}
+	return nil
+}
+
+// getSecretAfterPublish retries transient Forbidden errors while kube-apiserver's
+// RBAC authorizer cache observes a newly-created RoleBinding from Publish.
+func getSecretAfterPublish(ctx context.Context, c client.Client, key types.NamespacedName, out *corev1.Secret) error {
+	var lastErr error
+	if err := wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(pollCtx context.Context) (bool, error) {
+		err := c.Get(pollCtx, key, out)
+		if err == nil {
+			return true, nil
+		}
+		if apierrors.IsForbidden(err) {
+			lastErr = err
+			return false, nil
+		}
+		return false, err
+	}); err != nil {
+		if lastErr != nil {
+			return lastErr
+		}
+		return err
 	}
 	return nil
 }
@@ -690,7 +714,7 @@ func TestProviderEnvtest(t *testing.T) {
 
 		// agent-a reads the Secret and verifies the minted talosconfig + certificate.
 		var sec corev1.Secret
-		if err := agentAClient.Get(ctx, secKey, &sec); err != nil {
+		if err := getSecretAfterPublish(ctx, agentAClient, secKey, &sec); err != nil {
 			t.Fatalf("agent-a Get credential Secret: %v", err)
 		}
 		// agent-b in the same namespace is Forbidden.
@@ -812,7 +836,7 @@ func TestProviderEnvtest(t *testing.T) {
 
 		secKey := types.NamespacedName{Namespace: "agents", Name: credential.SecretName(ProviderName, req.UID)}
 		var sec corev1.Secret
-		if err := agentAClient.Get(ctx, secKey, &sec); err != nil {
+		if err := getSecretAfterPublish(ctx, agentAClient, secKey, &sec); err != nil {
 			t.Fatalf("agent-a Get all-nodes Secret: %v", err)
 		}
 		parsed, err := ParseTalosConfig(sec.Data[CredentialKey])
