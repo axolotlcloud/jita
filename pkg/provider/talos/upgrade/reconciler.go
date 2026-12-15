@@ -1012,7 +1012,7 @@ func (r *Reconciler) verifyDispatchedNodePostOp(
 			case ns.ToVersion != "":
 				expectedVer, err = talos.ParseSemver(ns.ToVersion)
 			case other.Spec.UpgradeOS != nil:
-				expectedVer, err = talos.ExtractImageVersion(other.Spec.UpgradeOS.Image)
+				expectedVer, err = talos.ExtractInstallerImageVersion(other.Spec.UpgradeOS.Image)
 			default:
 				return fmt.Errorf("dispatched UpgradeOS node %s has no expected version", ns.Name)
 			}
@@ -1306,7 +1306,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 	if u.Spec.UpgradeOS == nil {
 		return fmt.Errorf("%w: upgradeOS spec is missing", errValidationFailed)
 	}
-	targetVer, err := talos.ExtractImageVersion(u.Spec.UpgradeOS.Image)
+	targetVer, err := talos.ExtractInstallerImageVersion(u.Spec.UpgradeOS.Image)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errValidationFailed, err)
 	}

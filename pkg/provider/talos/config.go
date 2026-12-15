@@ -368,7 +368,7 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 		if cfg.allowedImageRe == nil || !cfg.allowedImageRe.MatchString(tu.Spec.UpgradeOS.Image) {
 			return fmt.Errorf("installer image %q does not match grant allowedImagePattern", tu.Spec.UpgradeOS.Image)
 		}
-		ver, err := ExtractImageVersion(tu.Spec.UpgradeOS.Image)
+		ver, err := ExtractInstallerImageVersion(tu.Spec.UpgradeOS.Image)
 		if err != nil {
 			return err
 		}

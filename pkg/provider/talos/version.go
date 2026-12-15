@@ -75,25 +75,54 @@ func ParseSemver(raw string) (Semver, error) {
 }
 
 // ExtractImageVersion extracts and parses the semver tag from a container
-// image reference. Digest-pinned references (@...) are rejected.
+// image reference (supporting an optional @sha256:<hex> digest, as used by
+// Kubernetes component images).
 func ExtractImageVersion(image string) (Semver, error) {
 	if image == "" || strings.TrimSpace(image) != image {
 		return Semver{}, errors.New("image reference must be non-empty without surrounding whitespace")
 	}
-	if strings.Contains(image, "@") {
-		return Semver{}, fmt.Errorf("image %q must not contain a digest reference", image)
+	ref := image
+	if before, digest, hasDigest := strings.Cut(ref, "@"); hasDigest {
+		if !isValidSHA256Digest(digest) {
+			return Semver{}, fmt.Errorf("image %q has invalid digest %q", image, digest)
+		}
+		ref = before
 	}
-	lastSlash := strings.LastIndex(image, "/")
-	lastColon := strings.LastIndex(image, ":")
-	if lastColon <= lastSlash || lastColon == len(image)-1 {
+	lastSlash := strings.LastIndex(ref, "/")
+	lastColon := strings.LastIndex(ref, ":")
+	if lastColon <= lastSlash || lastColon == len(ref)-1 {
 		return Semver{}, fmt.Errorf("image %q must include a semver tag", image)
 	}
-	tag := image[lastColon+1:]
+	tag := ref[lastColon+1:]
 	v, err := ParseSemver(tag)
 	if err != nil {
 		return Semver{}, fmt.Errorf("image %q tag %q: %w", image, tag, err)
 	}
 	return v, nil
+}
+
+// ExtractInstallerImageVersion extracts and parses the semver tag from a Talos
+// UpgradeOS installer image reference. Digest-pinned references (@...) are
+// rejected so the installer version tag cannot be decoupled from the pulled
+// image content.
+func ExtractInstallerImageVersion(image string) (Semver, error) {
+	if strings.Contains(image, "@") {
+		return Semver{}, fmt.Errorf("installer image %q must not contain a digest reference", image)
+	}
+	return ExtractImageVersion(image)
+}
+
+func isValidSHA256Digest(digest string) bool {
+	hexPart, ok := strings.CutPrefix(digest, "sha256:")
+	if !ok || len(hexPart) != 64 {
+		return false
+	}
+	for _, ch := range hexPart {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateVersionStep enforces the hardcoded upgrade version guardrails:

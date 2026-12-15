@@ -51,6 +51,8 @@ func TestExtractImageVersion(t *testing.T) {
 	}{
 		{"factory.talos.dev/installer/abcd1234:v1.11.5", "v1.11.5"},
 		{"ghcr.io/siderolabs/installer:1.12.0", "v1.12.0"},
+		{"registry.k8s.io/kube-apiserver:v1.33.1@sha256:" + strings.Repeat("a", 64), "v1.33.1"},
+		{"registry.k8s.io/kube-proxy:1.33.2@sha256:" + strings.Repeat("0", 64), "v1.33.2"},
 	}
 	for _, tc := range valid {
 		got, err := ExtractImageVersion(tc.image)
@@ -68,7 +70,6 @@ func TestExtractImageVersion(t *testing.T) {
 		"factory.talos.dev/installer/abcd",
 		"factory.talos.dev/installer/abcd:latest",
 		"factory.talos.dev/installer/abcd:v1.11.5-rc.1",
-		"factory.talos.dev/installer/abcd1234:v1.11.5@sha256:" + strings.Repeat("a", 64),
 		"factory.talos.dev/installer/abcd1234@sha256:" + strings.Repeat("a", 64),
 		"factory.talos.dev/installer/abcd:v1.11.5@sha256:nothex",
 		"factory.talos.dev/installer/abcd:v1.11.5@md5:" + strings.Repeat("a", 32),
@@ -77,6 +78,24 @@ func TestExtractImageVersion(t *testing.T) {
 	for _, img := range invalid {
 		if _, err := ExtractImageVersion(img); err == nil {
 			t.Errorf("ExtractImageVersion(%q) expected error, got nil", img)
+		}
+	}
+}
+
+func TestExtractInstallerImageVersion(t *testing.T) {
+	got, err := ExtractInstallerImageVersion("factory.talos.dev/installer/abcd1234:v1.11.5")
+	if err != nil {
+		t.Fatalf("ExtractInstallerImageVersion unexpected error: %v", err)
+	}
+	if got.String() != "v1.11.5" {
+		t.Fatalf("got %s, want v1.11.5", got)
+	}
+	for _, img := range []string{
+		"factory.talos.dev/installer/abcd1234:v1.11.5@sha256:" + strings.Repeat("a", 64),
+		"factory.talos.dev/installer/abcd1234@sha256:" + strings.Repeat("a", 64),
+	} {
+		if _, err := ExtractInstallerImageVersion(img); err == nil || !strings.Contains(err.Error(), "digest") {
+			t.Errorf("ExtractInstallerImageVersion(%q) expected digest error, got %v", img, err)
 		}
 	}
 }

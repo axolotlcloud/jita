@@ -2490,3 +2490,83 @@ func TestLiveClientServicesHealthy(t *testing.T) {
 		})
 	}
 }
+
+func TestUpgradeK8sAcceptsDigestPinnedComponentImages(t *testing.T) {
+	ctx := context.Background()
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	cpNode := k8sNodeWithIP("cp-1", "127.0.0.1", "v1.34.0", true)
+	cpPods := []corev1.Pod{
+		cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.34.0"+digest),
+		cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.34.0"+digest),
+		cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0"+digest),
+	}
+
+	// 1. Convergence check accepts digest-pinned control-plane static pods and
+	// kube-proxy DaemonSet/Pod images.
+	dsUID := types.UID("kube-proxy-ds-uid")
+	proxyDS := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "kube-proxy", Namespace: "kube-system", UID: dsUID, Generation: 1},
+		Spec: appsv1.DaemonSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-proxy"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-proxy"}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "kube-proxy", Image: "registry.k8s.io/kube-proxy:v1.34.0" + digest}},
+				},
+			},
+		},
+		Status: appsv1.DaemonSetStatus{
+			ObservedGeneration:     1,
+			DesiredNumberScheduled: 1,
+			UpdatedNumberScheduled: 1,
+			NumberReady:            1,
+		},
+	}
+	proxyPod := cpPod("kube-proxy-abc", "kube-proxy", "registry.k8s.io/kube-proxy:v1.34.0"+digest)
+	proxyPod.Labels = map[string]string{"k8s-app": "kube-proxy"}
+	isCtrl := true
+	proxyPod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1",
+		Kind:       "DaemonSet",
+		Name:       "kube-proxy",
+		UID:        dsUID,
+		Controller: &isCtrl,
+	}}
+	cs := k8sfake.NewClientset(&cpNode, &cpPods[0], &cpPods[1], &cpPods[2], proxyDS, &proxyPod)
+	targetVer, err := talos.ParseSemver("v1.34.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyK8sConverged(ctx, cs, map[string]string{"cp-1": "127.0.0.1:50000"}, nil, targetVer, pinnedAddons{expectKubeProxy: true}); err != nil {
+		t.Fatalf("verifyK8sConverged rejected digest-pinned K8s component images: %v", err)
+	}
+
+	// 2. End-to-end UpgradeK8s dry-run preflight also accepts digest-pinned
+	// control-plane static pod images.
+	pki := newTestPKI(t)
+	coreState := inmem.NewState()
+	svc := &fakeMachineServer{version: "v1.14.8"}
+	addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+	kubeCfg, _ := startFakeK8sAPIServerWithSSAR(t, []corev1.Node{cpNode}, cpPods, nil)
+
+	factory := newLiveFactory(t, pki, kubeCfg)
+	cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:k8s-digest-dryrun", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	fromVer, _, err := cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+		ControlPlaneEndpoint: addr,
+		AllowedEndpoints:     map[string]string{"cp-1": addr},
+		ToVersion:            "v1.34.0",
+		DryRun:               true,
+		MaxMinorStep:         1,
+	})
+	if err != nil {
+		t.Fatalf("expected UpgradeK8s dry-run with digest-pinned component images to succeed, got %v", err)
+	}
+	if fromVer != "v1.34.0" {
+		t.Fatalf("fromVer = %q, want v1.34.0", fromVer)
+	}
+}
