@@ -558,8 +558,94 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 	if gotTU.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
 		t.Fatalf("expected TalosUpgrade Succeeded, got %s (%s)", gotTU.Status.Phase, gotTU.Status.Message)
 	}
+	if slices.Contains(gotTU.Finalizers, TalosUpgradeFinalizer) {
+		t.Fatalf("expected %s finalizer removed on Succeeded, got %v", TalosUpgradeFinalizer, gotTU.Finalizers)
+	}
 	if !slices.Equal(cluster.events, []string{"upgrade:10.0.0.1:50000", "upgrade:10.0.0.2:50000"}) {
 		t.Fatalf("expected sequential upgrade events, got %v", cluster.events)
+	}
+
+	// Verify VAP blocks non-controller callers from stripping TalosUpgradeFinalizer on UPDATE
+	// and that deletion retains the fence until post-op health verification passes.
+	fencedTU := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-cancelled-fence", Namespace: "jita"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1"},
+			UpgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+				Image: "factory.talos.dev/installer/abc:v1.12.0",
+			},
+		},
+	}
+	if err := agentClient.Create(ctx, fencedTU); err != nil {
+		t.Fatalf("create fenced TalosUpgrade: %v", err)
+	}
+	if err := upgradeRec.ensureFinalizer(ctx, fencedTU); err != nil {
+		t.Fatalf("controller ensureFinalizer under shipped RBAC: %v", err)
+	}
+	dispatchedAt := metav1.Now()
+	fencedTU.Status = v1alpha1.TalosUpgradeStatus{
+		Phase:                 v1alpha1.TalosUpgradePhaseCancelled,
+		Grant:                 "talos-upgrade-os",
+		ApprovedEndpoints:     map[string]string{"cp-1": "10.0.0.1:50000"},
+		ApprovedEtcdEndpoints: []string{"10.0.0.1:50000", "10.0.0.2:50000"},
+		Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:         "cp-1",
+			Endpoint:     "10.0.0.1:50000",
+			Phase:        v1alpha1.TalosNodePhaseWaitingForReady,
+			FromVersion:  "v1.11.5",
+			ToVersion:    "v1.12.0",
+			PreBootID:    "boot-2-10.0.0.1:50000",
+			NodeIdentity: "node-10.0.0.1",
+			DispatchedAt: &dispatchedAt,
+		}},
+	}
+	if err := controllerClient.Status().Update(ctx, fencedTU); err != nil {
+		t.Fatalf("controller update fenced TalosUpgrade status: %v", err)
+	}
+
+	// Even a non-controller user with full RBAC (admin) must be denied stripping finalizers by VAP.
+	stripAttempt := fencedTU.DeepCopy()
+	stripAttempt.Finalizers = nil
+	if err := admin.Update(ctx, stripAttempt); !isVAPDenied(err) {
+		t.Fatalf("expected VAP to deny non-controller finalizer removal on UPDATE, got %v", err)
+	}
+
+	// Deleting fencedTU keeps it Terminating while cp-1 is still on its PreBootID.
+	if err := admin.Delete(ctx, fencedTU); err != nil {
+		t.Fatalf("delete fenced TalosUpgrade: %v", err)
+	}
+	resDel, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fencedTU)})
+	if err != nil {
+		t.Fatalf("upgradeRec.Reconcile(deleting fencedTU): %v", err)
+	}
+	if resDel.RequeueAfter == 0 {
+		t.Fatalf("expected deleting fencedTU to requeue while cp-1 still on PreBootID, got %+v", resDel)
+	}
+	var terminatingTU v1alpha1.TalosUpgrade
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(fencedTU), &terminatingTU); err != nil {
+		t.Fatalf("expected fencedTU to remain Terminating until verified, got %v", err)
+	}
+	if !slices.Contains(terminatingTU.Finalizers, TalosUpgradeFinalizer) {
+		t.Fatalf("expected %s finalizer retained while unverified, got %v", TalosUpgradeFinalizer, terminatingTU.Finalizers)
+	}
+
+	// Once cp-1 reboots with a new BootID, controller removes the finalizer and the object is deleted.
+	cluster.mu.Lock()
+	cluster.bootIDs["10.0.0.1:50000"] = "boot-3-10.0.0.1:50000"
+	cluster.versions["10.0.0.1:50000"] = "v1.12.0"
+	cluster.mu.Unlock()
+	resDel2, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fencedTU)})
+	if err != nil {
+		t.Fatalf("upgradeRec.Reconcile(deleting fencedTU after reboot): %v", err)
+	}
+	if resDel2.RequeueAfter != 0 {
+		t.Fatalf("expected no requeue once fencedTU verified, got %+v", resDel2)
+	}
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(fencedTU), &terminatingTU); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected fencedTU deleted once finalizer removed, got err=%v finalizers=%v", err, terminatingTU.Finalizers)
 	}
 }
 

@@ -16,6 +16,19 @@ rules:
   - apiGroups:
       - jita.axolotl.cloud
     resources:
+      - talosupgrades
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - talosupgrades/finalizers
+    verbs:
+      - update
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
       - accessrequests/status
       - talosupgrades/status
     verbs:

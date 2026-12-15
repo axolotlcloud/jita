@@ -4323,3 +4323,227 @@ func TestUpgradeK8sPeerFenceRequiresFullConvergence(t *testing.T) {
 		})
 	}
 }
+
+func TestFinalizerRetainsFenceAcrossDeletion(t *testing.T) {
+	endpoints := map[string]string{
+		"cp-1": "10.0.0.1:50000",
+		"cp-2": "10.0.0.2:50000",
+	}
+	grantCfg := map[string]any{
+		"mode":                "controller",
+		"operation":           "UpgradeOS",
+		"endpoints":           endpoints,
+		"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+		"maxMinorStep":        1,
+	}
+
+	t.Run("finalizer added before running and removed on Succeeded", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  grantCfg,
+		})
+		var sawFinalizerDuringRPC bool
+		cluster.upgradeOSHook = func(ctx context.Context, _, _ string, _ v1alpha1.TalosRebootMode) error {
+			var live v1alpha1.TalosUpgrade
+			if err := fc.Get(ctx, client.ObjectKeyFromObject(tu), &live); err != nil {
+				return err
+			}
+			sawFinalizerDuringRPC = slices.Contains(live.Finalizers, TalosUpgradeFinalizer)
+			return nil
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected no requeue, got %+v", res)
+		}
+		if !sawFinalizerDuringRPC {
+			t.Fatalf("expected %s finalizer to be persisted before mutating RPC dispatch", TalosUpgradeFinalizer)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if slices.Contains(got.Finalizers, TalosUpgradeFinalizer) {
+			t.Fatalf("expected %s finalizer removed on Succeeded, got %v", TalosUpgradeFinalizer, got.Finalizers)
+		}
+	})
+
+	t.Run("finalizer removed immediately when failed before any node dispatch", func(t *testing.T) {
+		fc, tu, ar, _, _, _, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  grantCfg,
+		})
+		// Revoke right after finalizer/Running when pre-RPC verifyLiveAuthorization runs by
+		// hooking client factory on RoleAdmin (which is called after authorizeRPCBoundary) or
+		// by revoking before dispatch via pre-RPC hook on NodeBootProof.
+		var revoked bool
+		rec.ClientFactory = &hookClientFactory{
+			inner: rec.ClientFactory,
+			onForRole: func(role string) {
+				if role == talos.RoleReader && !revoked {
+					revoked = true
+					var liveAR v1alpha1.AccessRequest
+					if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &liveAR); err == nil {
+						liveAR.Status.Phase = v1alpha1.PhaseRevoked
+						_ = fc.Status().Update(context.Background(), &liveAR)
+					}
+				}
+			},
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected DispatchedAt cleared when cancelled before RPC, got %v", got.Status.Nodes[0].DispatchedAt)
+		}
+		if slices.Contains(got.Finalizers, TalosUpgradeFinalizer) {
+			t.Fatalf("expected %s finalizer removed when no dispatched node remains, got %v", TalosUpgradeFinalizer, got.Finalizers)
+		}
+	})
+
+	for _, terminalPhase := range []v1alpha1.TalosUpgradePhase{
+		v1alpha1.TalosUpgradePhaseCancelled,
+		v1alpha1.TalosUpgradePhaseFailed,
+	} {
+		t.Run("deleting "+string(terminalPhase)+" upgrade retains finalizer and blocks peer until dispatched node passes post-op check", func(t *testing.T) {
+			fc, tu1, ar1, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+				operation: v1alpha1.TalosOperationUpgradeOS,
+				nodes:     []string{"cp-1"},
+				upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+				grantCfg:  grantCfg,
+			})
+			// Keep cp-1 on its pre-reboot boot ID and old version after RPC dispatch so
+			// it remains unverified when tu1 terminates.
+			cluster.skipBootRotate["10.0.0.1:50000"] = true
+			cluster.upgradeOSHook = func(ctx context.Context, ep, _ string, _ v1alpha1.TalosRebootMode) error {
+				if terminalPhase == v1alpha1.TalosUpgradePhaseCancelled {
+					var liveAR v1alpha1.AccessRequest
+					if err := fc.Get(ctx, client.ObjectKeyFromObject(ar1), &liveAR); err == nil {
+						liveAR.Status.Phase = v1alpha1.PhaseRevoked
+						_ = fc.Status().Update(ctx, &liveAR)
+					}
+					return errRequestCancelled
+				}
+				return errors.New("rpc transport timeout after dispatch")
+			}
+
+			if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu1)}); err != nil {
+				t.Fatalf("Reconcile(tu1): %v", err)
+			}
+			// Reset cp-1 version back to v1.11.5 (node is still rebooting / applying image).
+			cluster.mu.Lock()
+			cluster.versions["10.0.0.1:50000"] = "v1.11.5"
+			cluster.mu.Unlock()
+
+			var got1 v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu1), &got1); err != nil {
+				t.Fatal(err)
+			}
+			if got1.Status.Phase != terminalPhase {
+				t.Fatalf("expected tu1 %s, got %s (%s)", terminalPhase, got1.Status.Phase, got1.Status.Message)
+			}
+			if !slices.Contains(got1.Finalizers, TalosUpgradeFinalizer) {
+				t.Fatalf("expected tu1 to retain %s finalizer while dispatched node is unverified, got %v", TalosUpgradeFinalizer, got1.Finalizers)
+			}
+
+			// Attempt to delete tu1 (simulating an operator or cleanup deleting the
+			// cancelled/failed object to bypass the fence).
+			if err := fc.Delete(context.Background(), &got1); err != nil {
+				t.Fatalf("Delete(tu1): %v", err)
+			}
+
+			// Reconciling deleting tu1 while cp-1 has NOT rebooted must retain the
+			// finalizer and requeue.
+			resDel1, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu1)})
+			if err != nil {
+				t.Fatalf("Reconcile(deleting tu1) while unverified: %v", err)
+			}
+			if resDel1.RequeueAfter == 0 {
+				t.Fatalf("expected deleting tu1 to requeue while cp-1 unverified, got %+v", resDel1)
+			}
+			var stillAlive v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu1), &stillAlive); err != nil {
+				t.Fatalf("expected tu1 to remain in API server while fenced, got %v", err)
+			}
+			if stillAlive.DeletionTimestamp.IsZero() || !slices.Contains(stillAlive.Finalizers, TalosUpgradeFinalizer) {
+				t.Fatalf("expected Deleting tu1 with %s finalizer, got ts=%v finalizers=%v",
+					TalosUpgradeFinalizer, stillAlive.DeletionTimestamp, stillAlive.Finalizers)
+			}
+
+			// Add an authorized peer upgrade targeting cp-2; it MUST stay blocked because
+			// tu1's finalizer kept its fence alive!
+			tu2 := addAuthorizedPeerUpgradeOS(t, fc, ac, sa, clk, "op-peer-after-del", "tu-uid-peer-del", "ar-uid-peer-del", "cp-2")
+			cluster.upgradeOSHook = nil
+			cluster.mu.Lock()
+			eventsBefore := len(cluster.events)
+			cluster.mu.Unlock()
+
+			resPeer1, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu2)})
+			if err != nil {
+				t.Fatalf("Reconcile(tu2) while tu1 deleting & fenced: %v", err)
+			}
+			if resPeer1.RequeueAfter == 0 {
+				t.Fatalf("expected tu2 to requeue while deleting tu1 fence is unresolved, got %+v", resPeer1)
+			}
+			cluster.mu.Lock()
+			eventsAfterBlocked := len(cluster.events)
+			cluster.mu.Unlock()
+			if eventsAfterBlocked != eventsBefore {
+				t.Fatalf("expected zero mutating RPCs for tu2 while deleting tu1 is fenced, got %v", cluster.events[eventsBefore:])
+			}
+
+			// Now cp-1 finishes rebooting with a new BootID and target version v1.12.0.
+			cluster.mu.Lock()
+			cluster.bootIDs["10.0.0.1:50000"] = "boot-2-cp1"
+			cluster.versions["10.0.0.1:50000"] = "v1.12.0"
+			cluster.mu.Unlock()
+
+			// Reconciling deleting tu1 now verifies cp-1, removes TalosUpgradeFinalizer,
+			// and lets Kubernetes delete tu1.
+			resDel2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu1)})
+			if err != nil {
+				t.Fatalf("Reconcile(deleting tu1) after cp-1 healthy: %v", err)
+			}
+			if resDel2.RequeueAfter != 0 {
+				t.Fatalf("expected deleting tu1 to finish without requeue once verified, got %+v", resDel2)
+			}
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu1), &stillAlive); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected tu1 to be deleted after finalizer removal, got err=%v finalizers=%v", err, stillAlive.Finalizers)
+			}
+
+			// Now peer tu2 proceeds and succeeds.
+			resPeer2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu2)})
+			if err != nil {
+				t.Fatalf("Reconcile(tu2) after tu1 deleted: %v", err)
+			}
+			if resPeer2.RequeueAfter != 0 {
+				t.Fatalf("expected tu2 to complete without requeue, got %+v", resPeer2)
+			}
+			var got2 v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu2), &got2); err != nil {
+				t.Fatal(err)
+			}
+			if got2.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+				t.Fatalf("expected tu2 Succeeded, got %s (%s)", got2.Status.Phase, got2.Status.Message)
+			}
+		})
+	}
+}
