@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	cosiapi "github.com/cosi-project/runtime/api/v1alpha1"
 	"github.com/cosi-project/runtime/pkg/safe"
 	cosistate "github.com/cosi-project/runtime/pkg/state"
 	gok8s "github.com/siderolabs/go-kubernetes/kubernetes"
@@ -31,7 +32,10 @@ import (
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	"github.com/siderolabs/talos/pkg/machinery/config/encoder"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
+	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
+	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
 	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
+	talosv1alpha1 "github.com/siderolabs/talos/pkg/machinery/resources/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -528,6 +532,92 @@ var mutatingAllowedMethods = map[string]struct{}{
 	"/machine.MachineService/ApplyConfiguration": {},
 }
 
+type cosiResourceKey struct {
+	namespace    string
+	resourceType string
+}
+
+// allowedCOSIResources scopes COSI Get/List/Watch calls per operation to the
+// exact resource (namespace, type) pairs read by liveClient and the pinned
+// talos@v1.14.8 / go-kubernetes@v0.2.46 UpgradeK8s call graph.
+var allowedCOSIResources = map[rpcOperation]map[string]map[cosiResourceKey]struct{}{
+	rpcOpRead: {
+		"/cosi.resource.State/Get": {
+			{talosruntime.NamespaceName, talosruntime.BootIDType}: {},
+		},
+	},
+	rpcOpUpgradeK8sDryRun: {
+		"/cosi.resource.State/Get": {
+			{talosk8sres.NamespaceName, talosk8sres.KubeletSpecType}: {},
+			{talosk8sres.NamespaceName, talosk8sres.StaticPodType}:   {},
+		},
+		"/cosi.resource.State/List": {
+			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.ManifestType}: {},
+		},
+	},
+	rpcOpUpgradeK8s: {
+		"/cosi.resource.State/Get": {
+			{taloscfg.NamespaceName, taloscfg.MachineConfigType}:     {},
+			{talosk8sres.NamespaceName, talosk8sres.KubeletSpecType}: {},
+			{talosk8sres.NamespaceName, talosk8sres.StaticPodType}:   {},
+		},
+		"/cosi.resource.State/List": {
+			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.ManifestType}: {},
+		},
+		"/cosi.resource.State/Watch": {
+			{talosv1alpha1.NamespaceName, talosv1alpha1.ServiceType}:                         {},
+			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.APIServerConfigType}:         {},
+			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.ControllerManagerConfigType}: {},
+			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.SchedulerConfigType}:         {},
+		},
+	},
+}
+
+func checkRPCPayload(op rpcOperation, method string, req any) error {
+	switch method {
+	case "/machine.MachineService/ApplyConfiguration":
+		applyReq, ok := req.(*machineapi.ApplyConfigurationRequest)
+		if !ok || applyReq == nil {
+			return fmt.Errorf("talos RPC %s requires *machine.ApplyConfigurationRequest", method)
+		}
+		if applyReq.GetMode() != machineapi.ApplyConfigurationRequest_NO_REBOOT {
+			return fmt.Errorf("talos RPC %s mode %s is forbidden by controller guardrails (only NO_REBOOT is allowed)",
+				method, applyReq.GetMode().String())
+		}
+	case "/cosi.resource.State/Get":
+		getReq, ok := req.(*cosiapi.GetRequest)
+		if !ok || getReq == nil {
+			return fmt.Errorf("talos RPC %s requires *cosi.GetRequest", method)
+		}
+		key := cosiResourceKey{namespace: getReq.GetNamespace(), resourceType: getReq.GetType()}
+		if _, allowed := allowedCOSIResources[op][method][key]; !allowed {
+			return fmt.Errorf("talos RPC %s resource %s/%s is forbidden by controller guardrails (not in allowlist for operation %s)",
+				method, key.namespace, key.resourceType, op)
+		}
+	case "/cosi.resource.State/List":
+		listReq, ok := req.(*cosiapi.ListRequest)
+		if !ok || listReq == nil {
+			return fmt.Errorf("talos RPC %s requires *cosi.ListRequest", method)
+		}
+		key := cosiResourceKey{namespace: listReq.GetNamespace(), resourceType: listReq.GetType()}
+		if _, allowed := allowedCOSIResources[op][method][key]; !allowed {
+			return fmt.Errorf("talos RPC %s resource %s/%s is forbidden by controller guardrails (not in allowlist for operation %s)",
+				method, key.namespace, key.resourceType, op)
+		}
+	case "/cosi.resource.State/Watch":
+		watchReq, ok := req.(*cosiapi.WatchRequest)
+		if !ok || watchReq == nil {
+			return fmt.Errorf("talos RPC %s requires *cosi.WatchRequest", method)
+		}
+		key := cosiResourceKey{namespace: watchReq.GetNamespace(), resourceType: watchReq.GetType()}
+		if _, allowed := allowedCOSIResources[op][method][key]; !allowed {
+			return fmt.Errorf("talos RPC %s resource %s/%s is forbidden by controller guardrails (not in allowlist for operation %s)",
+				method, key.namespace, key.resourceType, op)
+		}
+	}
+	return nil
+}
+
 func defaultOperationForRole(role string) rpcOperation {
 	switch role {
 	case talos.RoleReader:
@@ -618,6 +708,11 @@ func isMutatingTalosMethod(method string) bool {
 }
 
 func (g *rpcGuard) check(ctx context.Context, method string) error {
+	_, err := g.checkAccess(ctx, method, nil, false)
+	return err
+}
+
+func (g *rpcGuard) checkAccess(ctx context.Context, method string, req any, verifyPayload bool) (rpcOperation, error) {
 	if md, ok := metadata.FromOutgoingContext(ctx); ok {
 		for _, key := range []string{"nodes", "node"} {
 			for _, raw := range md.Get(key) {
@@ -628,7 +723,7 @@ func (g *rpcGuard) check(ctx context.Context, method string) error {
 					}
 					host := talos.EndpointHost(target)
 					if _, allowed := g.allowedHosts[host]; !allowed {
-						return fmt.Errorf("talos RPC %s targets unapproved node %q (outside grant endpoints)", method, target)
+						return rpcOpNone, fmt.Errorf("talos RPC %s targets unapproved node %q (outside grant endpoints)", method, target)
 					}
 				}
 			}
@@ -643,23 +738,29 @@ func (g *rpcGuard) check(ctx context.Context, method string) error {
 
 	mutating := isMutatingTalosMethod(method)
 	if mutating && readOnly {
-		return fmt.Errorf("talos RPC %s is forbidden in read-only / dry-run mode", method)
+		return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden in read-only / dry-run mode", method)
 	}
 
 	if !roleAllowsOperation(g.role, op) {
-		return fmt.Errorf("talos RPC %s is forbidden by controller guardrails (role %s cannot run operation %s)", method, g.role, op)
+		return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden by controller guardrails (role %s cannot run operation %s)", method, g.role, op)
 	}
 	allowed := allowedMethodsByOperation[op]
 	if _, ok := allowed[method]; !ok {
-		return fmt.Errorf("talos RPC %s is forbidden by controller guardrails (not in allowlist for operation %s)", method, op)
+		return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden by controller guardrails (not in allowlist for operation %s)", method, op)
+	}
+
+	if verifyPayload {
+		if err := checkRPCPayload(op, method, req); err != nil {
+			return rpcOpNone, err
+		}
 	}
 
 	if mutating && onMutate != nil {
 		if err := onMutate(ctx); err != nil {
-			return fmt.Errorf("mutation-boundary check failed before %s: %w", method, err)
+			return rpcOpNone, fmt.Errorf("mutation-boundary check failed before %s: %w", method, err)
 		}
 	}
-	return nil
+	return op, nil
 }
 
 func (g *rpcGuard) unaryInterceptor(
@@ -670,7 +771,7 @@ func (g *rpcGuard) unaryInterceptor(
 	invoker grpc.UnaryInvoker,
 	opts ...grpc.CallOption,
 ) error {
-	if err := g.check(ctx, method); err != nil {
+	if _, err := g.checkAccess(ctx, method, req, true); err != nil {
 		return err
 	}
 	return invoker(ctx, method, req, reply, cc, opts...)
@@ -684,10 +785,52 @@ func (g *rpcGuard) streamInterceptor(
 	streamer grpc.Streamer,
 	opts ...grpc.CallOption,
 ) (grpc.ClientStream, error) {
-	if err := g.check(ctx, method); err != nil {
+	op, err := g.checkAccess(ctx, method, nil, false)
+	if err != nil {
 		return nil, err
 	}
+	if method == "/cosi.resource.State/List" || method == "/cosi.resource.State/Watch" {
+		streamCtx, cancel := context.WithCancel(ctx)
+		cs, err := streamer(streamCtx, desc, cc, method, opts...)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		return &guardedClientStream{
+			ClientStream: cs,
+			op:           op,
+			method:       method,
+			cancel:       cancel,
+		}, nil
+	}
 	return streamer(ctx, desc, cc, method, opts...)
+}
+
+type guardedClientStream struct {
+	grpc.ClientStream
+	op     rpcOperation
+	method string
+	cancel context.CancelFunc
+}
+
+func (s *guardedClientStream) SendMsg(m any) error {
+	if err := checkRPCPayload(s.op, s.method, m); err != nil {
+		s.cancel()
+		return err
+	}
+	if err := s.ClientStream.SendMsg(m); err != nil {
+		s.cancel()
+		return err
+	}
+	return nil
+}
+
+func (s *guardedClientStream) RecvMsg(m any) error {
+	err := s.ClientStream.RecvMsg(m)
+	if err != nil {
+		s.cancel()
+	}
+	return err
 }
 
 type liveClient struct {

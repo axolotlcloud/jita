@@ -31,8 +31,10 @@ import (
 	"github.com/siderolabs/talos/pkg/machinery/api/machine"
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
+	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
 	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
 	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
+	talosv1alpha1 "github.com/siderolabs/talos/pkg/machinery/resources/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -651,7 +653,9 @@ func TestLiveClientUpgradeK8sScopeVersionsAndMutationGuard(t *testing.T) {
 			hookCalled = true
 			return errors.New("revoked before mutation")
 		})
-		if _, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{}); err == nil || !strings.Contains(err.Error(), "revoked before mutation") {
+		if _, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{
+			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+		}); err == nil || !strings.Contains(err.Error(), "revoked before mutation") {
 			t.Fatalf("expected AuthorizeMutation denial, got %v", err)
 		}
 		if !hookCalled {
@@ -2674,6 +2678,197 @@ func TestEphemeralCertSourceRechecksAfterCALoad(t *testing.T) {
 		}
 		if _, err := src.GetClientCertificate(nil); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled after CA load, got %v", err)
+		}
+	})
+}
+
+func TestRPCGuardApplyConfigurationNoRebootAndCOSIAllowlist(t *testing.T) {
+	pki := newTestPKI(t)
+	srv := &fakeMachineServer{
+		version: "v1.11.0",
+	}
+	addr := startFakeTalosServerWithCOSI(t, pki, srv, cosipbserver.NewState(inmem.NewState()))
+	ctx := context.Background()
+
+	factory := newLiveFactory(t, pki, nil)
+	cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:rr5-admin", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	lc := cli.(*liveClient)
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(addr))
+
+	t.Run("ApplyConfiguration enforces NO_REBOOT mode", func(t *testing.T) {
+		var mutateCalls int
+		lc.guard.setUpgradeK8sMutation(true, func(context.Context) error {
+			mutateCalls++
+			return nil
+		})
+		defer lc.guard.setUpgradeK8sMutation(false, nil)
+
+		disallowedModes := []machine.ApplyConfigurationRequest_Mode{
+			machine.ApplyConfigurationRequest_REBOOT,
+			machine.ApplyConfigurationRequest_AUTO,
+			machine.ApplyConfigurationRequest_STAGED,
+			machine.ApplyConfigurationRequest_TRY,
+		}
+		for _, mode := range disallowedModes {
+			_, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{Mode: mode})
+			if err == nil || !strings.Contains(err.Error(), "NO_REBOOT") {
+				t.Fatalf("expected mode %s to be rejected, got %v", mode, err)
+			}
+		}
+		if mutateCalls != 0 {
+			t.Fatalf("expected onMutate not to run for forbidden ApplyConfiguration modes, got %d calls", mutateCalls)
+		}
+
+		// NO_REBOOT passes the guard (the fake server returns Unimplemented, not a guard error).
+		_, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{
+			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+		})
+		if err != nil && strings.Contains(err.Error(), "guardrails") {
+			t.Fatalf("expected NO_REBOOT to pass rpcGuard, got %v", err)
+		}
+		if mutateCalls != 1 {
+			t.Fatalf("expected onMutate to run once for NO_REBOOT, got %d calls", mutateCalls)
+		}
+	})
+
+	t.Run("admin UpgradeK8s COSI Get/List/Watch allowlist rejects unapproved resources", func(t *testing.T) {
+		lc.guard.setUpgradeK8sMutation(true, func(context.Context) error { return nil })
+		defer lc.guard.setUpgradeK8sMutation(false, nil)
+
+		cosiClient := cosiapi.NewStateClient(lc.raw.Conn())
+
+		// Forbidden COSI Get resources (secrets, cluster members) must be blocked before reaching the server.
+		for _, tc := range []cosiResourceKey{
+			{"secrets", "OSRoot.secrets.talos.dev"},
+			{"secrets", "KubernetesRoot.secrets.talos.dev"},
+			{"cluster", "Members.cluster.talos.dev"},
+			{talosruntime.NamespaceName, talosruntime.BootIDType},
+		} {
+			_, err := cosiClient.Get(nodeCtx, &cosiapi.GetRequest{
+				Namespace: tc.namespace,
+				Type:      tc.resourceType,
+				Id:        "id",
+			})
+			if err == nil || !strings.Contains(err.Error(), "guardrails") {
+				t.Fatalf("expected COSI Get %s/%s to be rejected by guardrails, got %v", tc.namespace, tc.resourceType, err)
+			}
+		}
+
+		// Allowed COSI Get resources pass the guard (returning NotFound from the empty fake COSI server).
+		for _, tc := range []cosiResourceKey{
+			{taloscfg.NamespaceName, taloscfg.MachineConfigType},
+			{talosk8sres.NamespaceName, talosk8sres.KubeletSpecType},
+			{talosk8sres.NamespaceName, talosk8sres.StaticPodType},
+		} {
+			_, err := cosiClient.Get(nodeCtx, &cosiapi.GetRequest{
+				Namespace: tc.namespace,
+				Type:      tc.resourceType,
+				Id:        "v1alpha1",
+			})
+			if err != nil && strings.Contains(err.Error(), "guardrails") {
+				t.Fatalf("expected COSI Get %s/%s to pass guardrails, got %v", tc.namespace, tc.resourceType, err)
+			}
+		}
+
+		// Forbidden COSI List resources must be rejected by guardedClientStream.SendMsg.
+		for _, tc := range []cosiResourceKey{
+			{"secrets", "OSRoot.secrets.talos.dev"},
+			{taloscfg.NamespaceName, taloscfg.MachineConfigType},
+		} {
+			_, err := cosiClient.List(nodeCtx, &cosiapi.ListRequest{
+				Namespace: tc.namespace,
+				Type:      tc.resourceType,
+			})
+			if err == nil || !strings.Contains(err.Error(), "guardrails") {
+				t.Fatalf("expected COSI List %s/%s to be rejected by guardrails, got %v", tc.namespace, tc.resourceType, err)
+			}
+		}
+
+		// Allowed COSI List resource passes the guard.
+		listStream, err := cosiClient.List(nodeCtx, &cosiapi.ListRequest{
+			Namespace: talosk8sres.ControlPlaneNamespaceName,
+			Type:      talosk8sres.ManifestType,
+		})
+		if err != nil {
+			t.Fatalf("expected COSI List Manifests to pass guardrails, got %v", err)
+		}
+		_, _ = listStream.Recv()
+
+		// Forbidden COSI Watch resources must be rejected by guardedClientStream.SendMsg.
+		watchID := "id"
+		for _, tc := range []cosiResourceKey{
+			{"secrets", "OSRoot.secrets.talos.dev"},
+			{taloscfg.NamespaceName, taloscfg.MachineConfigType},
+		} {
+			_, err := cosiClient.Watch(nodeCtx, &cosiapi.WatchRequest{
+				Namespace: tc.namespace,
+				Type:      tc.resourceType,
+				Id:        &watchID,
+			})
+			if err == nil || !strings.Contains(err.Error(), "guardrails") {
+				t.Fatalf("expected COSI Watch %s/%s to be rejected by guardrails, got %v", tc.namespace, tc.resourceType, err)
+			}
+		}
+
+		// Allowed COSI Watch resources pass the guard.
+		for _, tc := range []cosiResourceKey{
+			{talosv1alpha1.NamespaceName, talosv1alpha1.ServiceType},
+			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.APIServerConfigType},
+			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.ControllerManagerConfigType},
+			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.SchedulerConfigType},
+		} {
+			watchCtx, watchCancel := context.WithCancel(nodeCtx)
+			_, err := cosiClient.Watch(watchCtx, &cosiapi.WatchRequest{
+				Namespace: tc.namespace,
+				Type:      tc.resourceType,
+				Id:        &watchID,
+			})
+			watchCancel()
+			if err != nil && strings.Contains(err.Error(), "guardrails") {
+				t.Fatalf("expected COSI Watch %s/%s to pass guardrails, got %v", tc.namespace, tc.resourceType, err)
+			}
+		}
+	})
+
+	t.Run("dry-run UpgradeK8s and reader COSI allowlists are narrower than live admin", func(t *testing.T) {
+		lc.guard.setReadOnly(true)
+		defer lc.guard.setReadOnly(false)
+		cosiClient := cosiapi.NewStateClient(lc.raw.Conn())
+
+		// Dry-run cannot read MachineConfig.
+		if _, err := cosiClient.Get(nodeCtx, &cosiapi.GetRequest{
+			Namespace: taloscfg.NamespaceName,
+			Type:      taloscfg.MachineConfigType,
+			Id:        "v1alpha1",
+		}); err == nil || !strings.Contains(err.Error(), "guardrails") {
+			t.Fatalf("expected dry-run COSI Get MachineConfig to be rejected, got %v", err)
+		}
+
+		// Reader cannot read MachineConfig or StaticPods, only BootID.
+		readerCli, readerCleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:rr5-reader", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer readerCleanup()
+		readerCOSI := cosiapi.NewStateClient(readerCli.(*liveClient).raw.Conn())
+
+		if _, err := readerCOSI.Get(nodeCtx, &cosiapi.GetRequest{
+			Namespace: taloscfg.NamespaceName,
+			Type:      taloscfg.MachineConfigType,
+			Id:        "v1alpha1",
+		}); err == nil || !strings.Contains(err.Error(), "guardrails") {
+			t.Fatalf("expected reader COSI Get MachineConfig to be rejected, got %v", err)
+		}
+		if _, err := readerCOSI.Get(nodeCtx, &cosiapi.GetRequest{
+			Namespace: talosruntime.NamespaceName,
+			Type:      talosruntime.BootIDType,
+			Id:        talosruntime.NewBootID().Metadata().ID(),
+		}); err != nil && strings.Contains(err.Error(), "guardrails") {
+			t.Fatalf("expected reader COSI Get BootID to pass guardrails, got %v", err)
 		}
 	})
 }
