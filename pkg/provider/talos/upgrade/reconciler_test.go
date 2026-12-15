@@ -3462,6 +3462,220 @@ func (r *countingListReader) List(ctx context.Context, list client.ObjectList, o
 	return r.Reader.List(ctx, list, opts...)
 }
 
+func TestAwaitingValidationBoundedWait(t *testing.T) {
+	t.Run("executeUpgradeK8s waits through transient errAwaitingValidation during AuthorizeMutation and AuthorizeCertRefresh", func(t *testing.T) {
+		fc, tu, _, ac, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation:  v1alpha1.TalosOperationUpgradeK8s,
+			nodes:      []string{"cp-1"},
+			upgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+			grantCfg: map[string]any{
+				"mode":         "controller",
+				"operation":    "UpgradeK8s",
+				"endpoints":    map[string]string{"cp-1": "10.0.0.1:50000"},
+				"maxMinorStep": 1,
+			},
+		})
+		rec.ValidationWaitTimeout = 2 * time.Second
+		rec.PollInterval = 5 * time.Millisecond
+
+		cluster.k8sHook = func(ctx context.Context, req UpgradeK8sRequest) (string, string, error) {
+			if req.AuthorizeMutation == nil || req.AuthorizeCertRefresh == nil {
+				return "", "", errors.New("expected both AuthorizeMutation and AuthorizeCertRefresh callbacks")
+			}
+			// Simulate an unrelated AccessCatalog generation bump leaving
+			// AccessProvider transiently awaiting validation.
+			var curAC v1alpha1.AccessCatalog
+			if err := fc.Get(ctx, client.ObjectKeyFromObject(ac), &curAC); err != nil {
+				return "", "", err
+			}
+			curAC.Generation++
+			if err := fc.Update(ctx, &curAC); err != nil {
+				return "", "", err
+			}
+
+			// Mark AccessProvider validated after 25ms in the background.
+			errCh := make(chan error, 1)
+			go func() {
+				time.Sleep(25 * time.Millisecond)
+				var ap v1alpha1.AccessProvider
+				if err := fc.Get(context.Background(), types.NamespacedName{Name: talos.ProviderName}, &ap); err != nil {
+					errCh <- err
+					return
+				}
+				ap.Status.ObservedCatalogGeneration = curAC.Generation
+				ap.Status.Grants[0].Conditions[0].ObservedGeneration = curAC.Generation
+				errCh <- fc.Status().Update(context.Background(), &ap)
+			}()
+
+			if err := req.AuthorizeCertRefresh(ctx); err != nil {
+				return "", "", fmt.Errorf("AuthorizeCertRefresh failed: %w", err)
+			}
+			if err := <-errCh; err != nil {
+				return "", "", err
+			}
+			if err := req.AuthorizeMutation(ctx); err != nil {
+				return "", "", fmt.Errorf("AuthorizeMutation failed: %w", err)
+			}
+			return "v1.33.1", "upgraded to v1.34.0", nil
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected completion without requeue, got %+v", res)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded after transient errAwaitingValidation, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+	})
+
+	t.Run("executeUpgradeK8s fails cleanly when errAwaitingValidation exceeds bounded wait", func(t *testing.T) {
+		fc, tu, _, ac, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation:  v1alpha1.TalosOperationUpgradeK8s,
+			nodes:      []string{"cp-1"},
+			upgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+			grantCfg: map[string]any{
+				"mode":         "controller",
+				"operation":    "UpgradeK8s",
+				"endpoints":    map[string]string{"cp-1": "10.0.0.1:50000"},
+				"maxMinorStep": 1,
+			},
+		})
+		rec.ValidationWaitTimeout = 40 * time.Millisecond
+		rec.PollInterval = 5 * time.Millisecond
+
+		cluster.k8sHook = func(ctx context.Context, req UpgradeK8sRequest) (string, string, error) {
+			var curAC v1alpha1.AccessCatalog
+			if err := fc.Get(ctx, client.ObjectKeyFromObject(ac), &curAC); err != nil {
+				return "", "", err
+			}
+			curAC.Generation++
+			if err := fc.Update(ctx, &curAC); err != nil {
+				return "", "", err
+			}
+			if err := req.AuthorizeMutation(ctx); err != nil {
+				return "v1.33.1", "", err
+			}
+			return "v1.33.1", "unexpected success", nil
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected terminal failure after bounded wait timeout, got %+v", res)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed after bounded wait timeout, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if !strings.Contains(got.Status.Message, "timed out waiting for AccessProvider catalog validation") {
+			t.Fatalf("expected bounded validation timeout message, got %q", got.Status.Message)
+		}
+	})
+
+	t.Run("resumeOrFailDispatchedNode requeues on errAwaitingValidation instead of failing terminally", func(t *testing.T) {
+		fc, tu, _, ac, _, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg: map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+				"maxMinorStep":        1,
+			},
+		})
+		// Place tu in Running with cp-1 already dispatched and WaitingForReady,
+		// and simulate an AccessCatalog generation bump awaiting validation.
+		dispatched := metav1.NewTime(clk.Add(-5 * time.Second))
+		tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		tu.Status.CurrentNode = "cp-1"
+		tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:         "cp-1",
+			Endpoint:     "10.0.0.1:50000",
+			Phase:        v1alpha1.TalosNodePhaseWaitingForReady,
+			FromVersion:  "v1.11.5",
+			ToVersion:    "v1.12.0",
+			PreBootID:    "boot-1-cp1",
+			NodeIdentity: "node-10.0.0.1",
+			DispatchedAt: &dispatched,
+		}}
+		if err := fc.Status().Update(context.Background(), tu); err != nil {
+			t.Fatal(err)
+		}
+		cluster.mu.Lock()
+		cluster.bootIDs["10.0.0.1:50000"] = "boot-2-cp1"
+		cluster.versions["10.0.0.1:50000"] = "v1.12.0"
+		cluster.mu.Unlock()
+
+		var curAC v1alpha1.AccessCatalog
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ac), &curAC); err != nil {
+			t.Fatal(err)
+		}
+		curAC.Generation++
+		if err := fc.Update(context.Background(), &curAC); err != nil {
+			t.Fatal(err)
+		}
+
+		res1, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("first Reconcile: %v", err)
+		}
+		if res1.RequeueAfter != validationRetryDelay {
+			t.Fatalf("expected validationRetryDelay requeue (%v), got %+v", validationRetryDelay, res1)
+		}
+		var mid v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &mid); err != nil {
+			t.Fatal(err)
+		}
+		if mid.Status.Phase != v1alpha1.TalosUpgradePhaseRunning || mid.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseWaitingForReady {
+			t.Fatalf("expected Running/WaitingForReady during errAwaitingValidation, got %s/%s", mid.Status.Phase, mid.Status.Nodes[0].Phase)
+		}
+
+		// Once AccessProvider catches up, the next reconcile resumes and succeeds
+		// without replaying UpgradeOS.
+		var ap v1alpha1.AccessProvider
+		if err := fc.Get(context.Background(), types.NamespacedName{Name: talos.ProviderName}, &ap); err != nil {
+			t.Fatal(err)
+		}
+		ap.Status.ObservedCatalogGeneration = curAC.Generation
+		ap.Status.Grants[0].Conditions[0].ObservedGeneration = curAC.Generation
+		if err := fc.Status().Update(context.Background(), &ap); err != nil {
+			t.Fatal(err)
+		}
+
+		res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("second Reconcile: %v", err)
+		}
+		if res2.RequeueAfter != 0 {
+			t.Fatalf("expected completion without requeue, got %+v", res2)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded after resume, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero replayed mutating RPCs on resume, got %v", cluster.events)
+		}
+	})
+}
+
 type beforeStatusUpdateClient struct {
 	client.Client
 	beforeUpdate func(ctx context.Context, obj *v1alpha1.TalosUpgrade)

@@ -29,12 +29,13 @@ import (
 )
 
 const (
-	defaultPollInterval    = 5 * time.Second
-	defaultNodeWaitTimeout = 10 * time.Minute
-	statusPersistTimeout   = 10 * time.Second
-	validationRetryDelay   = 200 * time.Millisecond
-	cancelledTombstoneTTL  = 10 * time.Minute
-	maxCancelledEntries    = 1024
+	defaultPollInterval          = 5 * time.Second
+	defaultNodeWaitTimeout       = 10 * time.Minute
+	defaultValidationWaitTimeout = 15 * time.Second
+	statusPersistTimeout         = 10 * time.Second
+	validationRetryDelay         = 200 * time.Millisecond
+	cancelledTombstoneTTL        = 10 * time.Minute
+	maxCancelledEntries          = 1024
 )
 
 var (
@@ -103,15 +104,16 @@ type authorizedContext struct {
 // short-lived, least-privilege ephemeral certificates and hardcoded guardrails.
 type Reconciler struct {
 	client.Client
-	APIReader        client.Reader
-	UpgradeNamespace string
-	EtcdSnapshotDir  string
-	ClientFactory    ClientFactory
-	GrantVerifier    LiveGrantVerifier
-	TalosProvider    *talos.Provider
-	Clock            func() time.Time
-	PollInterval     time.Duration
-	NodeWaitTimeout  time.Duration
+	APIReader             client.Reader
+	UpgradeNamespace      string
+	EtcdSnapshotDir       string
+	ClientFactory         ClientFactory
+	GrantVerifier         LiveGrantVerifier
+	TalosProvider         *talos.Provider
+	Clock                 func() time.Time
+	PollInterval          time.Duration
+	NodeWaitTimeout       time.Duration
+	ValidationWaitTimeout time.Duration
 	// CheckK8sNodes controls whether Kubernetes Node Ready checks run during
 	// pre-flight and post-node health gates. Defaults to true when nil.
 	CheckK8sNodes *bool
@@ -142,6 +144,64 @@ func (r *Reconciler) nodeWaitTimeout() time.Duration {
 		return r.NodeWaitTimeout
 	}
 	return defaultNodeWaitTimeout
+}
+
+func (r *Reconciler) validationWaitTimeout() time.Duration {
+	if r.ValidationWaitTimeout > 0 {
+		return r.ValidationWaitTimeout
+	}
+	return defaultValidationWaitTimeout
+}
+
+// verifyLiveAuthorizationWithWait retries transient errAwaitingValidation for
+// up to validationWaitTimeout (bounded by ctx and grantExpiresAt) so an
+// unrelated AccessCatalog update during an in-flight rollout does not abort it.
+func (r *Reconciler) verifyLiveAuthorizationWithWait(ctx context.Context, u *v1alpha1.TalosUpgrade, grantExpiresAt time.Time) (*authorizedContext, error) {
+	maxWait := r.validationWaitTimeout()
+	deadline := r.now().Add(maxWait)
+	if !grantExpiresAt.IsZero() && grantExpiresAt.Before(deadline) {
+		deadline = grantExpiresAt
+	}
+	wallStart := time.Now()
+	for {
+		auth, err := r.verifyLiveAuthorization(ctx, u)
+		if err == nil {
+			return auth, nil
+		}
+		if !errors.Is(err, errAwaitingValidation) {
+			return nil, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, r.classifyDeadlineErr(u, grantExpiresAt, ctxErr)
+		}
+		now := r.now()
+		if !grantExpiresAt.IsZero() && !now.Before(grantExpiresAt) {
+			return nil, fmt.Errorf("%w: AccessRequest grant expired while awaiting catalog validation", errRequestCancelled)
+		}
+		if !now.Before(deadline) || time.Since(wallStart) >= maxWait {
+			return nil, fmt.Errorf("timed out waiting for AccessProvider catalog validation: %v", err)
+		}
+		waitFor := validationRetryDelay
+		if p := r.pollInterval(); p > 0 && p < waitFor {
+			waitFor = p
+		}
+		if rem := deadline.Sub(now); rem < waitFor {
+			waitFor = rem
+		}
+		if wallRem := maxWait - time.Since(wallStart); wallRem < waitFor {
+			waitFor = wallRem
+		}
+		if waitFor <= 0 {
+			return nil, fmt.Errorf("timed out waiting for AccessProvider catalog validation: %v", err)
+		}
+		timer := time.NewTimer(waitFor)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, r.classifyDeadlineErr(u, grantExpiresAt, ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 func (r *Reconciler) checkK8sNodes() bool {
@@ -1447,7 +1507,7 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 ) error {
 	if u.Status.Nodes[idx].Phase == v1alpha1.TalosNodePhaseWaitingForReady {
 		if err := r.waitForNodeHealthy(ctx, u, idx, nodeName, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, expectedVersion); err != nil {
-			if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
+			if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
 				return err
 			}
 			u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
@@ -1730,6 +1790,9 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 		if errors.Is(err, errRequestCancelled) {
 			return err
 		}
+		if u.Spec.UpgradeK8s.DryRun && errors.Is(err, errAwaitingValidation) {
+			return err
+		}
 		u.Status.CurrentVersion = fromVer
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].FromVersion = fromVer
@@ -1746,9 +1809,15 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 			}
 			log.FromContext(ctx).Error(err, "transient error persisting UpgradeK8s health-check phase; continuing post-upgrade verification")
 		}
-		postAuth, err := r.verifyLiveAuthorization(ctx, u)
+		postAuth, err := r.verifyLiveAuthorizationWithWait(ctx, u, liveAuth.expiresAt)
 		if err != nil {
-			return err
+			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+			if errors.Is(err, errRequestCancelled) {
+				return err
+			}
+			u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+			u.Status.Nodes[0].Message = err.Error()
+			return r.persistFailure(ctx, u, err)
 		}
 		if err := r.checkClusterHealth(ctx, u, postAuth); err != nil {
 			err = r.classifyDeadlineErr(u, postAuth.expiresAt, err)
@@ -2020,10 +2089,21 @@ func (r *Reconciler) callUpgradeK8s(
 	}
 	defer cleanup()
 
+	authorizeCertRefresh := func(refreshCtx context.Context) error {
+		liveAuth, vErr := r.verifyLiveAuthorizationWithWait(refreshCtx, u, auth.expiresAt)
+		if vErr != nil {
+			return vErr
+		}
+		if !r.now().Before(liveAuth.expiresAt) {
+			return fmt.Errorf("%w: grant expired before UpgradeK8s certificate refresh", errRequestCancelled)
+		}
+		return nil
+	}
+
 	var authorizeMutation func(context.Context) error
 	if !dryRun {
 		authorizeMutation = func(mutCtx context.Context) error {
-			liveAuth, vErr := r.verifyLiveAuthorization(mutCtx, u)
+			liveAuth, vErr := r.verifyLiveAuthorizationWithWait(mutCtx, u, auth.expiresAt)
 			if vErr != nil {
 				return vErr
 			}
@@ -2042,6 +2122,7 @@ func (r *Reconciler) callUpgradeK8s(
 		MaxMinorStep:         maxMinorStep,
 		MaxVersion:           maxVersion,
 		AuthorizeMutation:    authorizeMutation,
+		AuthorizeCertRefresh: authorizeCertRefresh,
 	})
 }
 

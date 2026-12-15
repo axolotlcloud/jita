@@ -2045,3 +2045,179 @@ func (n *nodeCaptureCOSIServer) List(req *cosiapi.ListRequest, stream cosiapi.St
 func (n *nodeCaptureCOSIServer) Watch(req *cosiapi.WatchRequest, stream cosiapi.State_WatchServer) error {
 	return n.inner.Watch(req, stream)
 }
+
+func TestEphemeralCertSourceRefreshOnReconnect(t *testing.T) {
+	pki := newTestPKI(t)
+	scheme := k8sruntime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	caSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-ca", Namespace: "jita-system"},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       pki.caCertPEM,
+			corev1.TLSPrivateKeyKey: pki.caKeyPEM,
+		},
+	}
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(caSecret).Build()
+
+	var mu sync.Mutex
+	curTime := time.Now().UTC().Truncate(time.Second)
+	grantExpires := curTime.Add(20 * time.Minute)
+	var authErr error
+	var authCalls int
+
+	factory := &LiveClientFactory{
+		APIReader: reader,
+		CASecret:  types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-ca"},
+		Clock: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return curTime
+		},
+	}
+
+	src := &ephemeralCertSource{
+		parentCtx:   context.Background(),
+		factory:     factory,
+		role:        talos.RoleAdmin,
+		commonName:  "jita-controller:upgrade-k8s:op:uid",
+		expiresAt:   grantExpires,
+		serverCAPEM: pki.caCertPEM,
+		authorize: func(context.Context) error {
+			mu.Lock()
+			defer mu.Unlock()
+			authCalls++
+			return authErr
+		},
+	}
+
+	tlsCfg, err := src.tlsConfig()
+	if err != nil {
+		t.Fatalf("tlsConfig: %v", err)
+	}
+
+	// Start a real TLS 1.3 mTLS listener whose clock tracks curTime so
+	// handshakes after +6m genuinely reject expired certs and verify re-minted
+	// certs on reconnect.
+	srvTLS := pki.srvTLS.Clone()
+	srvTLS.Time = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curTime
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", srvTLS)
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	peerCertCh := make(chan *x509.Certificate, 4)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				tc := c.(*tls.Conn)
+				if err := tc.Handshake(); err == nil && len(tc.ConnectionState().PeerCertificates) > 0 {
+					peerCertCh <- tc.ConnectionState().PeerCertificates[0]
+				}
+			}(conn)
+		}
+	}()
+
+	dialOnce := func() (*x509.Certificate, error) {
+		cliTLS := tlsCfg.Clone()
+		cliTLS.ServerName = "127.0.0.1"
+		cliTLS.Time = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return curTime
+		}
+		conn, err := tls.Dial("tcp", ln.Addr().String(), cliTLS)
+		if err != nil {
+			return nil, err
+		}
+		_ = conn.Close()
+		return <-peerCertCh, nil
+	}
+
+	// 1. Initial handshake at t0: NotAfter == t0 + 5m.
+	cert1, err := dialOnce()
+	if err != nil {
+		t.Fatalf("initial handshake at t0 failed: %v", err)
+	}
+	if !cert1.NotAfter.Equal(curTime.Add(MaxEphemeralCertLifetime)) {
+		t.Fatalf("cert1 NotAfter = %v, want %v", cert1.NotAfter, curTime.Add(MaxEphemeralCertLifetime))
+	}
+	if !slices.Equal(cert1.Subject.Organization, []string{talos.RoleAdmin}) {
+		t.Fatalf("cert1 orgs = %v, want [%s]", cert1.Subject.Organization, talos.RoleAdmin)
+	}
+
+	// 2. Reconnect at t0 + 6m (past initial 5m cert expiry): must re-mint a
+	// fresh os:admin cert valid through t0 + 11m and complete mTLS handshake.
+	mu.Lock()
+	curTime = curTime.Add(6 * time.Minute)
+	wantNotAfter2 := curTime.Add(MaxEphemeralCertLifetime)
+	mu.Unlock()
+
+	cert2, err := dialOnce()
+	if err != nil {
+		t.Fatalf("reconnect handshake at +6m failed: %v", err)
+	}
+	if cert2.SerialNumber.Cmp(cert1.SerialNumber) == 0 {
+		t.Fatalf("expected fresh cert serial on reconnect, got identical %v", cert2.SerialNumber)
+	}
+	if !cert2.NotAfter.Equal(wantNotAfter2) {
+		t.Fatalf("cert2 NotAfter = %v, want %v", cert2.NotAfter, wantNotAfter2)
+	}
+
+	// 3. Reconnect at t0 + 18m (2m before grant expiry): NotAfter must clamp to grantExpires.
+	mu.Lock()
+	curTime = curTime.Add(12 * time.Minute)
+	mu.Unlock()
+	cert3, err := dialOnce()
+	if err != nil {
+		t.Fatalf("reconnect handshake at +18m failed: %v", err)
+	}
+	if !cert3.NotAfter.Equal(grantExpires) {
+		t.Fatalf("cert3 NotAfter = %v, want clamped grant expiry %v", cert3.NotAfter, grantExpires)
+	}
+
+	// 4. Live authorization failure denies reconnect cert minting.
+	mu.Lock()
+	authErr = errors.New("AccessRequest revoked")
+	mu.Unlock()
+	if _, err := dialOnce(); err == nil {
+		t.Fatalf("expected handshake to fail when live authorization fails")
+	}
+
+	// 5. Grant expiry denies reconnect cert minting even if authorize would pass.
+	mu.Lock()
+	authErr = nil
+	curTime = grantExpires
+	mu.Unlock()
+	if _, err := dialOnce(); err == nil {
+		t.Fatalf("expected handshake to fail once grant has expired")
+	}
+
+	// 6. Close() zeroes all minted private keys.
+	src.mu.Lock()
+	keysSnapshot := append([]ed25519.PrivateKey(nil), src.mintedKeys...)
+	src.mu.Unlock()
+	if len(keysSnapshot) != 3 {
+		t.Fatalf("expected 3 minted keys tracked, got %d", len(keysSnapshot))
+	}
+	src.Close()
+	for i, k := range keysSnapshot {
+		for j, b := range k {
+			if b != 0 {
+				t.Fatalf("minted key %d byte %d was not zeroed after Close()", i, j)
+			}
+		}
+	}
+}

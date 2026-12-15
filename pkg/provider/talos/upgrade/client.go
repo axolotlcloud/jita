@@ -86,6 +86,11 @@ type UpgradeK8sRequest struct {
 	// live UpgradeK8s to re-verify live authorization, grant deadline, and
 	// cluster health before sending the mutation.
 	AuthorizeMutation func(ctx context.Context) error
+	// AuthorizeCertRefresh is invoked by tls.Config.GetClientCertificate before
+	// minting or re-minting an ephemeral client certificate on TLS handshakes
+	// and reconnects during UpgradeK8s. When nil during a live UpgradeK8s,
+	// AuthorizeMutation is used so certificate refresh is always gated.
+	AuthorizeCertRefresh func(ctx context.Context) error
 }
 
 // NodeBootProof proves both node identity and boot epoch so post-operation
@@ -236,7 +241,11 @@ func (f *LiveClientFactory) ForRole(
 		raw:                     rawClient,
 		tlsCfg:                  tlsCfg,
 		privKey:                 privKey,
+		factory:                 f,
 		role:                    role,
+		commonName:              commonName,
+		expiresAt:               expiresAt,
+		serverCAPEM:             append([]byte(nil), caBundle...),
 		allowedHosts:            allowedHosts,
 		guard:                   guard,
 		dialOpts:                dialOpts,
@@ -253,27 +262,39 @@ func (f *LiveClientFactory) ForRole(
 	return lc, cleanup, nil
 }
 
-func buildEphemeralTLSConfig(certPEM, keyPEM, serverCAPEM []byte) (*tls.Config, ed25519.PrivateKey, error) {
+func parseEphemeralClientCert(certPEM, keyPEM []byte) (tls.Certificate, ed25519.PrivateKey, error) {
 	certBlock, _ := pem.Decode(certPEM)
 	if certBlock == nil || certBlock.Type != "CERTIFICATE" {
-		return nil, nil, errors.New("invalid leaf certificate PEM")
+		return tls.Certificate{}, nil, errors.New("invalid leaf certificate PEM")
 	}
 	leaf, err := x509.ParseCertificate(certBlock.Bytes)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse leaf certificate: %w", err)
+		return tls.Certificate{}, nil, fmt.Errorf("parse leaf certificate: %w", err)
 	}
 	keyBlock, _ := pem.Decode(keyPEM)
 	if keyBlock == nil {
-		return nil, nil, errors.New("invalid private key PEM")
+		return tls.Certificate{}, nil, errors.New("invalid private key PEM")
 	}
 	defer clear(keyBlock.Bytes)
 	parsedKey, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse PKCS#8 private key: %w", err)
+		return tls.Certificate{}, nil, fmt.Errorf("parse PKCS#8 private key: %w", err)
 	}
 	privKey, ok := parsedKey.(ed25519.PrivateKey)
 	if !ok {
-		return nil, nil, fmt.Errorf("expected ed25519 private key, got %T", parsedKey)
+		return tls.Certificate{}, nil, fmt.Errorf("expected ed25519 private key, got %T", parsedKey)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{certBlock.Bytes},
+		PrivateKey:  privKey,
+		Leaf:        leaf,
+	}, privKey, nil
+}
+
+func buildEphemeralTLSConfig(certPEM, keyPEM, serverCAPEM []byte) (*tls.Config, ed25519.PrivateKey, error) {
+	tlsCert, privKey, err := parseEphemeralClientCert(certPEM, keyPEM)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	rootPool := x509.NewCertPool()
@@ -282,15 +303,128 @@ func buildEphemeralTLSConfig(certPEM, keyPEM, serverCAPEM []byte) (*tls.Config, 
 		return nil, nil, errors.New("invalid server CA PEM bundle")
 	}
 	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		RootCAs:    rootPool,
-		Certificates: []tls.Certificate{{
-			Certificate: [][]byte{certBlock.Bytes},
-			PrivateKey:  privKey,
-			Leaf:        leaf,
-		}},
+		MinVersion:   tls.VersionTLS13,
+		RootCAs:      rootPool,
+		Certificates: []tls.Certificate{tlsCert},
 	}
 	return tlsCfg, privKey, nil
+}
+
+// ephemeralCertSource dynamically mints <= MaxEphemeralCertLifetime client
+// certificates on TLS handshakes/reconnects via tls.Config.GetClientCertificate,
+// gated by live authorization and the grant's expiry, and zeroes every minted
+// private key when Close is called after the connection shuts down.
+type ephemeralCertSource struct {
+	parentCtx   context.Context
+	factory     *LiveClientFactory
+	role        string
+	commonName  string
+	expiresAt   time.Time
+	serverCAPEM []byte
+	authorize   func(context.Context) error
+
+	mu         sync.Mutex
+	closed     bool
+	mintedKeys []ed25519.PrivateKey
+}
+
+func (s *ephemeralCertSource) tlsConfig() (*tls.Config, error) {
+	if s.factory == nil {
+		return nil, errors.New("ephemeral certificate source requires LiveClientFactory")
+	}
+	if s.authorize == nil {
+		return nil, errors.New("ephemeral certificate refresh requires live authorization callback")
+	}
+	rootPool := x509.NewCertPool()
+	if !rootPool.AppendCertsFromPEM(s.serverCAPEM) {
+		return nil, errors.New("invalid server CA PEM bundle")
+	}
+	return &tls.Config{
+		MinVersion:           tls.VersionTLS13,
+		RootCAs:              rootPool,
+		GetClientCertificate: s.GetClientCertificate,
+	}, nil
+}
+
+func (s *ephemeralCertSource) GetClientCertificate(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	if err := s.parentCtx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return nil, errors.New("ephemeral TLS certificate source closed")
+	}
+	now := s.factory.now()
+	if !s.expiresAt.IsZero() && !now.Before(s.expiresAt) {
+		return nil, fmt.Errorf("grant expired at %s; refusing to mint %s client certificate",
+			s.expiresAt.UTC().Format(time.RFC3339), s.role)
+	}
+	if s.authorize == nil {
+		return nil, errors.New("ephemeral certificate refresh requires live authorization callback")
+	}
+
+	authCtx, cancel := context.WithCancel(s.parentCtx)
+	defer cancel()
+	if cri != nil && cri.Context() != nil {
+		stop := context.AfterFunc(cri.Context(), cancel)
+		defer stop()
+	}
+	if err := s.authorize(authCtx); err != nil {
+		return nil, fmt.Errorf("client certificate refresh denied: %w", err)
+	}
+
+	now = s.factory.now()
+	if !s.expiresAt.IsZero() && !now.Before(s.expiresAt) {
+		return nil, fmt.Errorf("grant expired at %s; refusing to mint %s client certificate",
+			s.expiresAt.UTC().Format(time.RFC3339), s.role)
+	}
+	notAfter := now.Add(MaxEphemeralCertLifetime)
+	if !s.expiresAt.IsZero() && s.expiresAt.Before(notAfter) {
+		notAfter = s.expiresAt
+	}
+
+	ca, err := talos.LoadCASigner(authCtx, s.factory.APIReader, s.factory.CASecret)
+	if err != nil {
+		return nil, err
+	}
+	cert, err := ca.MintClientCert(talos.MintOptions{
+		Roles:      []string{s.role},
+		CommonName: s.commonName,
+		NotBefore:  now.Add(-time.Minute),
+		NotAfter:   notAfter,
+		Now:        now,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mint ephemeral %s certificate: %w", s.role, err)
+	}
+	defer clear(cert.KeyPEM)
+
+	tlsCert, privKey, err := parseEphemeralClientCert(cert.CertPEM, cert.KeyPEM)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		clear(privKey)
+		return nil, errors.New("ephemeral TLS certificate source closed")
+	}
+	s.mintedKeys = append(s.mintedKeys, privKey)
+	s.mu.Unlock()
+	return &tlsCert, nil
+}
+
+func (s *ephemeralCertSource) Close() {
+	s.mu.Lock()
+	s.closed = true
+	keys := s.mintedKeys
+	s.mintedKeys = nil
+	s.mu.Unlock()
+	for _, k := range keys {
+		clear(k)
+	}
 }
 
 // rpcGuard enforces non-destructive RPC boundaries, approved target node hosts,
@@ -441,7 +575,11 @@ type liveClient struct {
 	raw                     *talosclient.Client
 	tlsCfg                  *tls.Config
 	privKey                 ed25519.PrivateKey
+	factory                 *LiveClientFactory
 	role                    string
+	commonName              string
+	expiresAt               time.Time
+	serverCAPEM             []byte
 	allowedHosts            map[string]struct{}
 	guard                   *rpcGuard
 	dialOpts                []grpc.DialOption
@@ -1218,9 +1356,42 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	// Dial ONLY the pinned control-plane Talos API endpoint for UpgradeK8s so
 	// worker nodes are reached exclusively via apid node-routing metadata while
 	// c.guard continues enforcing c.allowedHosts on every outgoing RPC.
+	// Use a dynamic GetClientCertificate source when backed by LiveClientFactory
+	// so long-running multi-node UpgradeK8s rollouts survive TLS reconnects
+	// past MaxEphemeralCertLifetime (5m) while gating every re-mint on live
+	// authorization and grant expiry.
+	cpTLSCfg := c.tlsCfg
+	if c.factory != nil {
+		refreshAuth := req.AuthorizeCertRefresh
+		if refreshAuth == nil {
+			refreshAuth = req.AuthorizeMutation
+		}
+		// Only attach dynamic GetClientCertificate re-minting when a live
+		// authorization callback is supplied; otherwise keep the initial
+		// <= 5m static certificate so refresh is never ungated.
+		if refreshAuth != nil {
+			certSource := &ephemeralCertSource{
+				parentCtx:   ctx,
+				factory:     c.factory,
+				role:        c.role,
+				commonName:  c.commonName,
+				expiresAt:   c.expiresAt,
+				serverCAPEM: c.serverCAPEM,
+				authorize:   refreshAuth,
+			}
+			var tErr error
+			cpTLSCfg, tErr = certSource.tlsConfig()
+			if tErr != nil {
+				return "", "", fmt.Errorf("configure refreshing TLS credentials for UpgradeK8s: %w", tErr)
+			}
+			// Registered before cpRaw.Close so cpRaw closes first (LIFO) before
+			// minted private keys are zeroed.
+			defer certSource.Close()
+		}
+	}
 	cpRaw, err := talosclient.New(
 		ctx,
-		talosclient.WithTLSConfig(c.tlsCfg),
+		talosclient.WithTLSConfig(cpTLSCfg),
 		talosclient.WithEndpoints(req.ControlPlaneEndpoint),
 		talosclient.WithGRPCDialOptions(c.dialOpts...),
 	)
