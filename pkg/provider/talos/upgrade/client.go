@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -1136,6 +1137,9 @@ func (g *k8sMutationGuard) RoundTrip(req *http.Request) (*http.Response, error) 
 		if !ok {
 			return nil, fmt.Errorf("kubernetes %s %s is outside the allowed UpgradeK8s API surface", method, req.URL.Path)
 		}
+		if subresource != "" {
+			return nil, fmt.Errorf("kubernetes %s %s subresource %q is forbidden by controller guardrails", method, req.URL.Path, subresource)
+		}
 		if isForbiddenK8sMutation(group, resource, subresource) {
 			return nil, fmt.Errorf("kubernetes %s %s is forbidden by controller guardrails", method, req.URL.Path)
 		}
@@ -1192,9 +1196,11 @@ func (g *k8sMutationGuard) RoundTrip(req *http.Request) (*http.Response, error) 
 	// Guard against TOCTOU cluster-node drift between preflight and the Talos
 	// SDK's own NodeIPs(ctx, ...) calls, supporting both stock client-go
 	// protobuf and JSON responses.
+	watchParam := strings.ToLower(req.URL.Query().Get("watch"))
+	isNonWatchNodeList := path.Clean(req.URL.Path) == "/api/v1/nodes" &&
+		(watchParam == "" || watchParam == "false" || watchParam == "0")
 	if method == http.MethodGet &&
-		req.URL.Path == "/api/v1/nodes" &&
-		req.URL.Query().Get("watch") == "" &&
+		isNonWatchNodeList &&
 		g.pinnedNodes != nil &&
 		resp.StatusCode == http.StatusOK &&
 		resp.Body != nil {

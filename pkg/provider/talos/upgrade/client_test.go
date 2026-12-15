@@ -1093,7 +1093,7 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			upstreamHits = append(upstreamHits, r.Method+" "+r.URL.Path)
 			w.Header().Set("Content-Type", "application/json")
-			if r.URL.Path == "/api/v1/nodes" {
+			if strings.TrimSuffix(r.URL.Path, "/") == "/api/v1/nodes" {
 				_ = json.NewEncoder(w).Encode(corev1.NodeList{
 					Items: []corev1.Node{
 						k8sNodeWithIP("cp-1", "10.0.0.1", "v1.33.1", true),
@@ -1147,7 +1147,8 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		liveGuard := &k8sMutationGuard{
 			base: http.DefaultTransport,
 			allowedTargets: map[k8sMutationTarget]struct{}{
-				{Group: "", Resource: "configmaps", Namespace: "kube-system", Name: "coredns"}: {},
+				{Group: "", Resource: "configmaps", Namespace: "kube-system", Name: "coredns"}:      {},
+				{Group: "apps", Resource: "deployments", Namespace: "kube-system", Name: "coredns"}: {},
 			},
 			pinnedNodes: pinned,
 			onMutate: func(context.Context) error {
@@ -1195,6 +1196,12 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		reqUnapproved, _ := http.NewRequestWithContext(ctx, http.MethodPatch, upstream.URL+"/api/v1/namespaces/kube-system/configmaps/other-cm", strings.NewReader(`{}`))
 		assertBlocked(liveGuard, reqUnapproved, "outside preflight-verified")
 
+		// Subresource mutations on an otherwise-allowed target are blocked.
+		reqScaleSub, _ := http.NewRequestWithContext(ctx, http.MethodPut, upstream.URL+"/apis/apps/v1/namespaces/kube-system/deployments/coredns/scale", strings.NewReader(`{}`))
+		assertBlocked(liveGuard, reqScaleSub, `subresource "scale" is forbidden`)
+		reqStatusSub, _ := http.NewRequestWithContext(ctx, http.MethodPatch, upstream.URL+"/apis/apps/v1/namespaces/kube-system/deployments/coredns/status", strings.NewReader(`{}`))
+		assertBlocked(liveGuard, reqStatusSub, `subresource "status" is forbidden`)
+
 		// Forbidden kind (Secret) is blocked by hardcoded guardrails even via POST.
 		reqForbidden, _ := http.NewRequestWithContext(ctx, http.MethodPost, upstream.URL+"/api/v1/namespaces/kube-system/secrets", bytes.NewReader([]byte(`{"metadata":{"name":"x"}}`)))
 		assertBlocked(liveGuard, reqForbidden, "forbidden")
@@ -1212,9 +1219,18 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 			t.Fatalf("aborted K8s mutation still hit upstream: %v", upstreamHits)
 		}
 
-		// TOCTOU GET /api/v1/nodes rejects unapproved newly-discovered node IP.
-		reqNodes, _ := http.NewRequestWithContext(ctx, http.MethodGet, upstream.URL+"/api/v1/nodes", nil)
-		assertBlocked(liveGuard, reqNodes, "outside verified UpgradeK8s node set")
+		// TOCTOU GET /api/v1/nodes rejects unapproved newly-discovered node IP,
+		// including with ?watch=false, ?watch=0, and trailing slash.
+		for _, nodeListPath := range []string{
+			"/api/v1/nodes",
+			"/api/v1/nodes/",
+			"/api/v1/nodes?watch=false",
+			"/api/v1/nodes?watch=0",
+			"/api/v1/nodes/?watch=FALSE",
+		} {
+			reqNodes, _ := http.NewRequestWithContext(ctx, http.MethodGet, upstream.URL+nodeListPath, nil)
+			assertBlocked(liveGuard, reqNodes, "outside verified UpgradeK8s node set")
+		}
 
 		// Protobuf GET /api/v1/nodes decodes stock client-go protobuf and
 		// enforces exact node set (Ready, no missing/duplicate nodes, role match,
