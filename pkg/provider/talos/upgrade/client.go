@@ -932,13 +932,26 @@ func (c *liveClient) ServicesHealthy(ctx context.Context, endpoint string) error
 	if err != nil {
 		return fmt.Errorf("list services on %s: %w", endpoint, err)
 	}
+	if len(resp.GetMessages()) == 0 {
+		return fmt.Errorf("empty service list from %s", endpoint)
+	}
+	totalServices := 0
 	var unhealthy []string
 	for _, msg := range resp.GetMessages() {
 		for _, svc := range msg.GetServices() {
+			totalServices++
+			state := svc.GetState()
+			if state != "Running" && state != "Finished" {
+				unhealthy = append(unhealthy, fmt.Sprintf("%s (%s)", svc.GetId(), state))
+				continue
+			}
 			if svc.GetHealth() != nil && !svc.GetHealth().GetHealthy() {
-				unhealthy = append(unhealthy, fmt.Sprintf("%s (%s)", svc.GetId(), svc.GetState()))
+				unhealthy = append(unhealthy, fmt.Sprintf("%s (%s)", svc.GetId(), state))
 			}
 		}
+	}
+	if totalServices == 0 {
+		return fmt.Errorf("no services reported by %s", endpoint)
 	}
 	if len(unhealthy) > 0 {
 		return fmt.Errorf("unhealthy services on %s: %s", endpoint, strings.Join(unhealthy, ", "))

@@ -137,20 +137,21 @@ type fakeNodeEtcd struct {
 type fakeMachineServer struct {
 	machine.UnimplementedMachineServiceServer
 
-	mu            sync.Mutex
-	version       string
-	hostname      string
-	hostnameErr   error
-	bootTime      uint64
-	statHostname  string
-	perNode       map[string]fakeNodeEtcd
-	members       []*machine.EtcdMember
-	statusMember  uint64
-	statusLeader  uint64
-	statusLearner bool
-	calledMethods []string
-	lastClientOrg []string
-	onApplyConfig func(context.Context, *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error)
+	mu              sync.Mutex
+	version         string
+	hostname        string
+	hostnameErr     error
+	bootTime        uint64
+	statHostname    string
+	perNode         map[string]fakeNodeEtcd
+	members         []*machine.EtcdMember
+	statusMember    uint64
+	statusLeader    uint64
+	statusLearner   bool
+	serviceListResp *machine.ServiceListResponse
+	calledMethods   []string
+	lastClientOrg   []string
+	onApplyConfig   func(context.Context, *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error)
 }
 
 func (s *fakeMachineServer) etcdFor(ctx context.Context) fakeNodeEtcd {
@@ -189,6 +190,17 @@ func (s *fakeMachineServer) Version(ctx context.Context, _ *emptypb.Empty) (*mac
 			Version: &machine.VersionInfo{Tag: s.version},
 		}},
 	}, nil
+}
+
+func (s *fakeMachineServer) ServiceList(ctx context.Context, _ *emptypb.Empty) (*machine.ServiceListResponse, error) {
+	s.record(ctx, "ServiceList")
+	s.mu.Lock()
+	resp := s.serviceListResp
+	s.mu.Unlock()
+	if resp == nil {
+		return &machine.ServiceListResponse{}, nil
+	}
+	return resp, nil
 }
 
 func (s *fakeMachineServer) EtcdMemberList(ctx context.Context, _ *machine.EtcdMemberListRequest) (*machine.EtcdMemberListResponse, error) {
@@ -2345,4 +2357,104 @@ func TestRPCGuardPerOperationAllowlist(t *testing.T) {
 			t.Fatalf("expected RoleOperator to reject rpcOpUpgradeOS")
 		}
 	})
+}
+
+func TestLiveClientServicesHealthy(t *testing.T) {
+	pki := newTestPKI(t)
+	srv := &fakeMachineServer{version: "v1.14.8"}
+	ep := startFakeTalosServer(t, pki, srv)
+
+	factory := newLiveFactory(t, pki, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita-controller:test", time.Now().Add(20*time.Minute), []string{ep}, pki.caCertPEM)
+	if err != nil {
+		t.Fatalf("ForRole: %v", err)
+	}
+	defer cleanup()
+
+	cases := []struct {
+		name    string
+		resp    *machine.ServiceListResponse
+		wantErr string
+	}{
+		{
+			name:    "empty messages fails closed",
+			resp:    &machine.ServiceListResponse{},
+			wantErr: "empty service list",
+		},
+		{
+			name: "zero services fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{Services: nil}},
+			},
+			wantErr: "no services reported",
+		},
+		{
+			name: "non-Running service with nil health fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "apid", State: "Running", Health: &machine.ServiceHealth{Healthy: true}},
+						{Id: "kubelet", State: "Starting", Health: nil},
+					},
+				}},
+			},
+			wantErr: "kubelet (Starting)",
+		},
+		{
+			name: "Failed service with nil health fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "machined", State: "Failed"},
+					},
+				}},
+			},
+			wantErr: "machined (Failed)",
+		},
+		{
+			name: "Running service with unknown/unhealthy health fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "etcd", State: "Running", Health: &machine.ServiceHealth{Unknown: true, Healthy: false}},
+					},
+				}},
+			},
+			wantErr: "etcd (Running)",
+		},
+		{
+			name: "Running healthy and Finished services pass",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "apid", State: "Running", Health: &machine.ServiceHealth{Healthy: true}},
+						{Id: "udevd", State: "Running", Health: nil},
+						{Id: "bootstrap", State: "Finished", Health: nil},
+					},
+				}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv.mu.Lock()
+			srv.serviceListResp = tc.resp
+			srv.mu.Unlock()
+
+			err := cli.ServicesHealthy(ctx, ep)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
 }
