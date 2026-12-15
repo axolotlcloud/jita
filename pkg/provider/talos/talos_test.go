@@ -287,6 +287,76 @@ func TestParseCASecretAndMintClientCert(t *testing.T) {
 	})
 }
 
+type secretKeyTrackingReader struct {
+	client.Reader
+	certPEM    []byte
+	keyBuf     []byte
+	secretType corev1.SecretType
+}
+
+func (r *secretKeyTrackingReader) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	sec := obj.(*corev1.Secret)
+	sec.Namespace = key.Namespace
+	sec.Name = key.Name
+	sec.Type = r.secretType
+	sec.Data = map[string][]byte{
+		corev1.TLSCertKey:       r.certPEM,
+		corev1.TLSPrivateKeyKey: r.keyBuf,
+	}
+	return nil
+}
+
+func TestLoadCASignerClearsSecretKeyBytes(t *testing.T) {
+	now := time.Now().UTC()
+	caCertPEM, caKeyPEM, _ := generateTestCA(t, "talos-root", now.Add(-time.Hour), now.Add(24*time.Hour), false)
+
+	assertZeroed := func(t *testing.T, buf []byte) {
+		t.Helper()
+		for i, b := range buf {
+			if b != 0 {
+				t.Fatalf("Secret tls.key byte %d was not cleared: got 0x%02x", i, b)
+			}
+		}
+	}
+
+	t.Run("valid secret clears tls.key bytes after parsing", func(t *testing.T) {
+		keyBuf := append([]byte(nil), caKeyPEM...)
+		reader := &secretKeyTrackingReader{
+			certPEM:    caCertPEM,
+			keyBuf:     keyBuf,
+			secretType: corev1.SecretTypeTLS,
+		}
+		signer, err := LoadCASigner(context.Background(), reader, types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-ca"})
+		if err != nil {
+			t.Fatalf("LoadCASigner: %v", err)
+		}
+		assertZeroed(t, keyBuf)
+
+		// Signer remains usable after the Secret's PEM buffer is cleared.
+		if _, err := signer.MintClientCert(MintOptions{
+			Roles:      []string{RoleReader},
+			CommonName: "test",
+			Now:        now,
+			NotAfter:   now.Add(10 * time.Minute),
+		}); err != nil {
+			t.Fatalf("MintClientCert: %v", err)
+		}
+	})
+
+	t.Run("invalid secret still clears tls.key bytes", func(t *testing.T) {
+		keyBuf := []byte("sensitive-unparseable-key-bytes")
+		reader := &secretKeyTrackingReader{
+			certPEM:    caCertPEM,
+			keyBuf:     keyBuf,
+			secretType: corev1.SecretTypeTLS,
+		}
+		if _, err := LoadCASigner(context.Background(), reader, types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-ca"}); err == nil {
+			t.Fatal("expected parse error for invalid tls.key")
+		}
+		assertZeroed(t, keyBuf)
+	})
+}
+
 func TestValidateGrantConfig(t *testing.T) {
 	p := New(Options{})
 	now := time.Now().UTC()

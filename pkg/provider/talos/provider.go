@@ -480,6 +480,7 @@ func LoadCASigner(ctx context.Context, r client.Reader, caKey types.NamespacedNa
 		}
 		return nil, fmt.Errorf("get Talos CA secret %s/%s: %w", caKey.Namespace, caKey.Name, err)
 	}
+	defer clear(sec.Data[corev1.TLSPrivateKeyKey])
 	return ParseCASecret(&sec)
 }
 
