@@ -2221,3 +2221,128 @@ func TestEphemeralCertSourceRefreshOnReconnect(t *testing.T) {
 		}
 	}
 }
+
+func TestRPCGuardPerOperationAllowlist(t *testing.T) {
+	ctx := talosclient.WithNode(context.Background(), "10.0.0.1")
+	allowedHosts := map[string]struct{}{"10.0.0.1": {}}
+
+	unlistedMethods := []string{
+		"/machine.DebugService/ContainerRun",
+		"/machine.LifecycleService/Install",
+		"/machine.LifecycleService/Upgrade",
+		"/machine.LVMService/LogicalVolumeRemove",
+		"/machine.MDService/Destroy",
+		"/machine.MachineService/Rollback",
+		"/machine.MachineService/ServiceStop",
+		"/machine.MachineService/EtcdRecover",
+		"/machine.ImageService/Remove",
+		"/cosi.resource.State/Create",
+		"/cosi.resource.State/Update",
+		"/cosi.resource.State/Destroy",
+		"/cosi.resource.State/Teardown",
+		"/machine.MachineService/Reset",
+		"/machine.MachineService/Kubeconfig",
+		"/custom.UnknownService/Arbitrary",
+	}
+
+	t.Run("unlisted methods are refused across all operations", func(t *testing.T) {
+		ops := []struct {
+			role string
+			op   rpcOperation
+		}{
+			{talos.RoleAdmin, rpcOpNone},
+			{talos.RoleReader, rpcOpRead},
+			{talos.RoleReader, rpcOpUpgradeK8sDryRun},
+			{talos.RoleOperator, rpcOpReboot},
+			{talos.RoleEtcdBackup, rpcOpEtcdSnapshot},
+			{talos.RoleAdmin, rpcOpUpgradeOS},
+			{talos.RoleAdmin, rpcOpUpgradeK8s},
+		}
+		for _, tc := range ops {
+			g := newRPCGuard(tc.role, allowedHosts)
+			g.withOperation(tc.op, nil)
+			for _, method := range unlistedMethods {
+				if err := g.check(ctx, method); err == nil || !strings.Contains(err.Error(), "forbidden") {
+					t.Fatalf("role=%s op=%s: expected unlisted method %s to be refused, got %v", tc.role, tc.op, method, err)
+				}
+			}
+		}
+	})
+
+	t.Run("default RoleAdmin guard fails closed until an operation is scoped", func(t *testing.T) {
+		g := newRPCGuard(talos.RoleAdmin, allowedHosts)
+		for _, m := range []string{
+			"/machine.MachineService/Version",
+			"/machine.MachineService/Upgrade",
+			"/machine.MachineService/ApplyConfiguration",
+			"/cosi.resource.State/Get",
+		} {
+			if err := g.check(ctx, m); err == nil || !strings.Contains(err.Error(), "forbidden") {
+				t.Fatalf("expected default RoleAdmin guard to refuse %s, got %v", m, err)
+			}
+		}
+	})
+
+	t.Run("cross-operation methods are refused", func(t *testing.T) {
+		g := newRPCGuard(talos.RoleAdmin, allowedHosts)
+		restore := g.withOperation(rpcOpUpgradeOS, nil)
+		if err := g.check(ctx, "/machine.MachineService/Upgrade"); err != nil {
+			t.Fatalf("UpgradeOS should allow MachineService/Upgrade: %v", err)
+		}
+		for _, disallowed := range []string{
+			"/machine.MachineService/ApplyConfiguration",
+			"/machine.MachineService/ImagePull",
+			"/machine.MachineService/Reboot",
+			"/cosi.resource.State/Watch",
+		} {
+			if err := g.check(ctx, disallowed); err == nil {
+				t.Fatalf("UpgradeOS must refuse %s", disallowed)
+			}
+		}
+		restore()
+
+		var mutated []string
+		restore = g.withOperation(rpcOpUpgradeK8s, func(context.Context) error {
+			mutated = append(mutated, "checked")
+			return nil
+		})
+		for _, allowed := range []string{
+			"/machine.MachineService/Version",
+			"/machine.MachineService/ImagePull",
+			"/machine.MachineService/ApplyConfiguration",
+			"/cosi.resource.State/Get",
+			"/cosi.resource.State/List",
+			"/cosi.resource.State/Watch",
+		} {
+			if err := g.check(ctx, allowed); err != nil {
+				t.Fatalf("UpgradeK8s should allow %s: %v", allowed, err)
+			}
+		}
+		if len(mutated) != 2 {
+			t.Fatalf("expected onMutate called for ImagePull and ApplyConfiguration only (2 times), got %d", len(mutated))
+		}
+		for _, disallowed := range []string{
+			"/machine.MachineService/Upgrade",
+			"/machine.MachineService/Reboot",
+			"/machine.MachineService/EtcdSnapshot",
+		} {
+			if err := g.check(ctx, disallowed); err == nil {
+				t.Fatalf("UpgradeK8s must refuse %s", disallowed)
+			}
+		}
+		restore()
+	})
+
+	t.Run("role least-privilege rejects elevated operations", func(t *testing.T) {
+		reader := newRPCGuard(talos.RoleReader, allowedHosts)
+		reader.withOperation(rpcOpUpgradeK8s, nil)
+		if err := reader.check(ctx, "/machine.MachineService/Version"); err == nil {
+			t.Fatalf("expected RoleReader to reject rpcOpUpgradeK8s")
+		}
+		op := newRPCGuard(talos.RoleOperator, allowedHosts)
+		op.withOperation(rpcOpUpgradeOS, nil)
+		if err := op.check(ctx, "/machine.MachineService/Upgrade"); err == nil {
+			t.Fatalf("expected RoleOperator to reject rpcOpUpgradeOS")
+		}
+	})
+}

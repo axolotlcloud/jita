@@ -427,32 +427,148 @@ func (s *ephemeralCertSource) Close() {
 	}
 }
 
-// rpcGuard enforces non-destructive RPC boundaries, approved target node hosts,
-// read-only mode, and mutation-boundary authorization callbacks on every gRPC
-// call made by liveClient.
+type rpcOperation string
+
+const (
+	rpcOpNone             rpcOperation = "none"
+	rpcOpRead             rpcOperation = "read"
+	rpcOpUpgradeOS        rpcOperation = "UpgradeOS"
+	rpcOpReboot           rpcOperation = "Reboot"
+	rpcOpEtcdSnapshot     rpcOperation = "EtcdSnapshot"
+	rpcOpUpgradeK8sDryRun rpcOperation = "UpgradeK8s(dry-run)"
+	rpcOpUpgradeK8s       rpcOperation = "UpgradeK8s"
+)
+
+// allowedMethodsByOperation defines the exact per-operation gRPC method
+// allowlist enforced by rpcGuard. Any method not explicitly listed for the
+// active operation is refused fail-closed.
+//
+// The UpgradeK8s set is the exact set invoked by liveClient.UpgradeK8s and
+// github.com/siderolabs/talos@v1.14.8/pkg/cluster/kubernetes.Upgrade:
+//   - /machine.MachineService/Version (VerifyVersionCompatibility)
+//   - /machine.MachineService/ImagePull (prePullImages)
+//   - /machine.MachineService/ApplyConfiguration (patchNodeConfig)
+//   - /cosi.resource.State/Get (checks, KubeletSpec, MachineConfig)
+//   - /cosi.resource.State/List (GetBootstrapManifests)
+//   - /cosi.resource.State/Watch (control-plane config & kubelet service watch)
+var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
+	rpcOpRead: {
+		"/machine.MachineService/Version":        {},
+		"/machine.MachineService/Hostname":       {},
+		"/machine.MachineService/SystemStat":     {},
+		"/machine.MachineService/EtcdMemberList": {},
+		"/machine.MachineService/EtcdStatus":     {},
+		"/machine.MachineService/ServiceList":    {},
+		"/cosi.resource.State/Get":               {},
+	},
+	rpcOpUpgradeOS: {
+		"/machine.MachineService/Upgrade": {},
+	},
+	rpcOpReboot: {
+		"/machine.MachineService/Reboot": {},
+	},
+	rpcOpEtcdSnapshot: {
+		"/machine.MachineService/EtcdSnapshot": {},
+	},
+	rpcOpUpgradeK8sDryRun: {
+		"/machine.MachineService/Version": {},
+		"/cosi.resource.State/Get":        {},
+		"/cosi.resource.State/List":       {},
+	},
+	rpcOpUpgradeK8s: {
+		"/machine.MachineService/Version":            {},
+		"/machine.MachineService/ImagePull":          {},
+		"/machine.MachineService/ApplyConfiguration": {},
+		"/cosi.resource.State/Get":                   {},
+		"/cosi.resource.State/List":                  {},
+		"/cosi.resource.State/Watch":                 {},
+	},
+}
+
+var mutatingAllowedMethods = map[string]struct{}{
+	"/machine.MachineService/Upgrade":            {},
+	"/machine.MachineService/Reboot":             {},
+	"/machine.MachineService/EtcdSnapshot":       {},
+	"/machine.MachineService/ImagePull":          {},
+	"/machine.MachineService/ApplyConfiguration": {},
+}
+
+func defaultOperationForRole(role string) rpcOperation {
+	switch role {
+	case talos.RoleReader:
+		return rpcOpRead
+	case talos.RoleOperator:
+		return rpcOpReboot
+	case talos.RoleEtcdBackup:
+		return rpcOpEtcdSnapshot
+	default:
+		// RoleAdmin starts closed (rpcOpNone) and must scope each call explicitly.
+		return rpcOpNone
+	}
+}
+
+func roleAllowsOperation(role string, op rpcOperation) bool {
+	switch role {
+	case talos.RoleReader:
+		return op == rpcOpRead || op == rpcOpUpgradeK8sDryRun
+	case talos.RoleOperator:
+		return op == rpcOpRead || op == rpcOpReboot
+	case talos.RoleEtcdBackup:
+		return op == rpcOpRead || op == rpcOpEtcdSnapshot
+	case talos.RoleAdmin:
+		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s
+	default:
+		return false
+	}
+}
+
+// rpcGuard enforces per-operation gRPC method allowlists, approved target node
+// hosts, read-only mode, and mutation-boundary authorization callbacks on every
+// gRPC call made by liveClient.
 type rpcGuard struct {
 	role         string
 	allowedHosts map[string]struct{}
 
-	mu               sync.Mutex
-	allowApplyConfig bool
-	readOnly         bool
-	onMutate         func(context.Context) error
+	mu       sync.Mutex
+	op       rpcOperation
+	readOnly bool
+	onMutate func(context.Context) error
 }
 
 func newRPCGuard(role string, allowedHosts map[string]struct{}) *rpcGuard {
 	return &rpcGuard{
 		role:         role,
 		allowedHosts: allowedHosts,
+		op:           defaultOperationForRole(role),
 		readOnly:     role == talos.RoleReader,
+	}
+}
+
+func (g *rpcGuard) withOperation(op rpcOperation, onMutate func(context.Context) error) func() {
+	g.mu.Lock()
+	prevOp := g.op
+	prevOnMutate := g.onMutate
+	g.op = op
+	g.onMutate = onMutate
+	g.mu.Unlock()
+	return func() {
+		g.mu.Lock()
+		g.op = prevOp
+		g.onMutate = prevOnMutate
+		g.mu.Unlock()
 	}
 }
 
 func (g *rpcGuard) setUpgradeK8sMutation(allowApply bool, onMutate func(context.Context) error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.allowApplyConfig = allowApply
-	g.onMutate = onMutate
+	if allowApply {
+		g.op = rpcOpUpgradeK8s
+		g.onMutate = onMutate
+	} else {
+		g.op = defaultOperationForRole(g.role)
+		g.onMutate = nil
+	}
 }
 
 func (g *rpcGuard) setReadOnly(ro bool) {
@@ -461,63 +577,12 @@ func (g *rpcGuard) setReadOnly(ro bool) {
 	g.readOnly = ro || g.role == talos.RoleReader
 }
 
-var alwaysBlockedMethods = map[string]struct{}{
-	"/machine.MachineService/Reset":                       {},
-	"/machine.MachineService/Kubeconfig":                  {},
-	"/machine.MachineService/Read":                        {},
-	"/machine.MachineService/Copy":                        {},
-	"/machine.MachineService/GenerateClientConfiguration": {},
-	"/machine.MachineService/EtcdRemoveMemberByID":        {},
-	"/machine.MachineService/EtcdLeaveCluster":            {},
-	"/machine.MachineService/EtcdForfeitLeadership":       {},
-	"/machine.MachineService/Bootstrap":                   {},
-	"/machine.MachineService/Shutdown":                    {},
-	"/machine.MachineService/WipeDisk":                    {},
-	"/machine.MachineService/MetaWrite":                   {},
-	"/machine.MachineService/MetaDelete":                  {},
-	"/storage.StorageService/BlockDeviceWipe":             {},
-}
-
 func isMutatingTalosMethod(method string) bool {
-	switch method {
-	case "/machine.MachineService/Upgrade",
-		"/machine.MachineService/Reboot",
-		"/machine.MachineService/ApplyConfiguration",
-		"/machine.MachineService/ImagePull",
-		"/machine.MachineService/EtcdSnapshot",
-		"/cosi.resource.State/Create",
-		"/cosi.resource.State/Update",
-		"/cosi.resource.State/Destroy",
-		"/cosi.resource.State/Teardown":
-		return true
-	default:
-		return strings.Contains(method, "/Apply") ||
-			strings.Contains(method, "/Upgrade") ||
-			strings.Contains(method, "/Reboot") ||
-			strings.Contains(method, "/Pull")
-	}
+	_, ok := mutatingAllowedMethods[method]
+	return ok
 }
 
 func (g *rpcGuard) check(ctx context.Context, method string) error {
-	if _, blocked := alwaysBlockedMethods[method]; blocked {
-		return fmt.Errorf("talos RPC %s is forbidden by controller guardrails", method)
-	}
-
-	g.mu.Lock()
-	allowApply := g.allowApplyConfig
-	readOnly := g.readOnly
-	onMutate := g.onMutate
-	g.mu.Unlock()
-
-	if method == "/machine.MachineService/ApplyConfiguration" && !allowApply {
-		return fmt.Errorf("talos RPC %s is forbidden outside live UpgradeK8s", method)
-	}
-
-	mutating := isMutatingTalosMethod(method)
-	if mutating && readOnly {
-		return fmt.Errorf("talos RPC %s is forbidden in read-only / dry-run mode", method)
-	}
-
 	if md, ok := metadata.FromOutgoingContext(ctx); ok {
 		for _, key := range []string{"nodes", "node"} {
 			for _, raw := range md.Get(key) {
@@ -533,6 +598,25 @@ func (g *rpcGuard) check(ctx context.Context, method string) error {
 				}
 			}
 		}
+	}
+
+	g.mu.Lock()
+	op := g.op
+	readOnly := g.readOnly
+	onMutate := g.onMutate
+	g.mu.Unlock()
+
+	mutating := isMutatingTalosMethod(method)
+	if mutating && readOnly {
+		return fmt.Errorf("talos RPC %s is forbidden in read-only / dry-run mode", method)
+	}
+
+	if !roleAllowsOperation(g.role, op) {
+		return fmt.Errorf("talos RPC %s is forbidden by controller guardrails (role %s cannot run operation %s)", method, g.role, op)
+	}
+	allowed := allowedMethodsByOperation[op]
+	if _, ok := allowed[method]; !ok {
+		return fmt.Errorf("talos RPC %s is forbidden by controller guardrails (not in allowlist for operation %s)", method, op)
 	}
 
 	if mutating && onMutate != nil {
@@ -595,6 +679,9 @@ func (c *liveClient) Close() error {
 }
 
 func (c *liveClient) NodeVersion(ctx context.Context, endpoint string) (string, error) {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpRead, nil)()
+	}
 	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
 	resp, err := c.raw.Version(nodeCtx)
 	if err != nil {
@@ -614,6 +701,9 @@ func (c *liveClient) NodeVersion(ctx context.Context, endpoint string) (string, 
 // unimplemented on Talos < 1.14 (for example 1.10.9–1.13.x), it falls back to
 // MachineService.SystemStat BootTime ("boot-time:<unix-sec>").
 func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error) {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpRead, nil)()
+	}
 	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
 
 	var identity string
@@ -733,6 +823,9 @@ func isUnsupportedCOSIResourceError(err error) bool {
 // healthy voting member IDs so aliased endpoints cannot mask an unhealthy
 // member.
 func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHealth, error) {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpRead, nil)()
+	}
 	if len(endpoints) == 0 {
 		return EtcdHealth{}, errors.New("no endpoints configured for etcd health check")
 	}
@@ -831,6 +924,9 @@ func uint64SetsEqual(a, b map[uint64]struct{}) bool {
 }
 
 func (c *liveClient) ServicesHealthy(ctx context.Context, endpoint string) error {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpRead, nil)()
+	}
 	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
 	resp, err := c.raw.ServiceList(nodeCtx)
 	if err != nil {
@@ -853,6 +949,9 @@ func (c *liveClient) ServicesHealthy(ctx context.Context, endpoint string) error
 // UpgradeOS invokes Talos MachineClient.Upgrade on a single node with hardcoded
 // Preserve=true, Stage=false, Force=false.
 func (c *liveClient) UpgradeOS(ctx context.Context, endpoint, image string, rebootMode v1alpha1.TalosRebootMode) error {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpUpgradeOS, nil)()
+	}
 	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
 	mode := machineapi.UpgradeRequest_DEFAULT
 	if rebootMode == v1alpha1.TalosRebootModePowercycle {
@@ -1399,6 +1498,12 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 		return "", "", fmt.Errorf("connect to pinned control-plane Talos endpoint %s: %w", req.ControlPlaneEndpoint, err)
 	}
 	defer func() { _ = cpRaw.Close() }()
+	// Scope rpcGuard to read-only UpgradeK8s inspection/preflight before
+	// reading bootstrap manifests; live rollout explicitly widens to
+	// rpcOpUpgradeK8s only after RBAC preflight passes.
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpUpgradeK8sDryRun, nil)()
+	}
 	// 2. Inspect EVERY control-plane node's required Running+Ready pods
 	// (kube-apiserver, kube-controller-manager, kube-scheduler), authoritative
 	// kube-proxy DaemonSet + per-node pods, authoritative coredns Deployment +
@@ -1521,8 +1626,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	}
 	defer func() { _ = provider.K8sClose() }()
 
-	c.guard.setUpgradeK8sMutation(true, req.AuthorizeMutation)
-	defer c.guard.setUpgradeK8sMutation(false, nil)
+	defer c.guard.withOperation(rpcOpUpgradeK8s, req.AuthorizeMutation)()
 
 	opts := talosk8s.UpgradeOptions{
 		DryRun:                 false,
@@ -2284,6 +2388,9 @@ func isK8sNodeReady(n *corev1.Node) bool {
 
 // Reboot triggers a bounded single-node reboot in default or powercycle mode.
 func (c *liveClient) Reboot(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpReboot, nil)()
+	}
 	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
 	var opts []talosclient.RebootMode
 	if mode == v1alpha1.TalosRebootModePowercycle {
@@ -2300,6 +2407,9 @@ func (c *liveClient) Reboot(ctx context.Context, endpoint string, mode v1alpha1.
 // EtcdSnapshot streams an etcd snapshot from a single node into dst, enforcing
 // maxBytes on the stream reader.
 func (c *liveClient) EtcdSnapshot(ctx context.Context, endpoint string, dst io.Writer, maxBytes int64) (int64, error) {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpEtcdSnapshot, nil)()
+	}
 	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
 	stream, err := c.raw.EtcdSnapshot(nodeCtx, &machineapi.EtcdSnapshotRequest{})
 	if err != nil {
