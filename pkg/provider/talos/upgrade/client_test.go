@@ -351,7 +351,7 @@ func TestLiveClientFactoryKeyZeroingAndRPCGuard(t *testing.T) {
 
 	// Hardcoded rpcGuard MUST block Reset, ApplyConfiguration (outside UpgradeK8s),
 	// Kubeconfig, and unapproved target nodes BEFORE reaching the server.
-	nodeCtx := talosclient.WithNode(ctx, endpointHost(addr))
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(addr))
 	if err := lc.raw.Reset(nodeCtx, true, false); err == nil || !strings.Contains(err.Error(), "forbidden") {
 		t.Fatalf("expected Reset blocked by rpcGuard, got %v", err)
 	}
@@ -631,7 +631,7 @@ func TestLiveClientUpgradeK8sScopeVersionsAndMutationGuard(t *testing.T) {
 		}
 		defer cleanup()
 		lc := cli.(*liveClient)
-		nodeCtx := talosclient.WithNode(ctx, endpointHost(addr))
+		nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(addr))
 
 		// Enable read-only / dryRun guard -> ImagePull and ApplyConfiguration MUST be blocked.
 		lc.guard.setReadOnly(true)
@@ -2371,6 +2371,22 @@ func TestRPCGuardPerOperationAllowlist(t *testing.T) {
 		op.withOperation(rpcOpUpgradeOS, nil)
 		if err := op.check(ctx, "/machine.MachineService/Upgrade"); err == nil {
 			t.Fatalf("expected RoleOperator to reject rpcOpUpgradeOS")
+		}
+	})
+
+	t.Run("bracketed IPv6 targets normalize identically to talos.EndpointHost", func(t *testing.T) {
+		v6Guard := newRPCGuard(talos.RoleReader, map[string]struct{}{
+			talos.EndpointHost("[fd00::1]:50000"): {},
+		})
+		for _, target := range []string{"fd00::1", "[fd00::1]", "[fd00::1]:50000"} {
+			v6Ctx := talosclient.WithNode(context.Background(), target)
+			if err := v6Guard.check(v6Ctx, "/machine.MachineService/Version"); err != nil {
+				t.Fatalf("expected bracketed/bare IPv6 target %q to match allowed host, got %v", target, err)
+			}
+		}
+		badCtx := talosclient.WithNode(context.Background(), "[fd00::2]")
+		if err := v6Guard.check(badCtx, "/machine.MachineService/Version"); err == nil || !strings.Contains(err.Error(), "unapproved node") {
+			t.Fatalf("expected unapproved IPv6 target [fd00::2] to be refused, got %v", err)
 		}
 	})
 }

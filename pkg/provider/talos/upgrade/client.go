@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"net"
 	"net/http"
 	"path"
 	"slices"
@@ -215,7 +214,7 @@ func (f *LiveClientFactory) ForRole(
 
 	allowedHosts := make(map[string]struct{}, len(endpoints))
 	for _, ep := range endpoints {
-		allowedHosts[endpointHost(ep)] = struct{}{}
+		allowedHosts[talos.EndpointHost(ep)] = struct{}{}
 	}
 	guard := newRPCGuard(role, allowedHosts)
 
@@ -592,7 +591,7 @@ func (g *rpcGuard) check(ctx context.Context, method string) error {
 					if target == "" {
 						continue
 					}
-					host := endpointHost(target)
+					host := talos.EndpointHost(target)
 					if _, allowed := g.allowedHosts[host]; !allowed {
 						return fmt.Errorf("talos RPC %s targets unapproved node %q (outside grant endpoints)", method, target)
 					}
@@ -683,7 +682,7 @@ func (c *liveClient) NodeVersion(ctx context.Context, endpoint string) (string, 
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpRead, nil)()
 	}
-	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
 	resp, err := c.raw.Version(nodeCtx)
 	if err != nil {
 		return "", fmt.Errorf("query Talos version on %s: %w", endpoint, err)
@@ -705,7 +704,7 @@ func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBo
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpRead, nil)()
 	}
-	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
 
 	var identity string
 	if hostResp, err := c.raw.MachineClient.Hostname(nodeCtx, &emptypb.Empty{}); err == nil {
@@ -834,7 +833,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 	var expectedVoters map[uint64]struct{}
 	var memberErrs []string
 	for _, ep := range endpoints {
-		nodeCtx := talosclient.WithNode(ctx, endpointHost(ep))
+		nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(ep))
 		membersResp, err := c.raw.EtcdMemberList(nodeCtx, &machineapi.EtcdMemberListRequest{QueryLocal: true})
 		if err != nil {
 			memberErrs = append(memberErrs, fmt.Sprintf("%s: %v", ep, err))
@@ -870,7 +869,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 	var agreedLeader uint64
 
 	for _, ep := range endpoints {
-		nodeCtx := talosclient.WithNode(ctx, endpointHost(ep))
+		nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(ep))
 		statusResp, sErr := c.raw.EtcdStatus(nodeCtx)
 		if sErr != nil {
 			health.Errors = append(health.Errors, fmt.Sprintf("%s: %v", ep, sErr))
@@ -928,7 +927,7 @@ func (c *liveClient) ServicesHealthy(ctx context.Context, endpoint string) error
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpRead, nil)()
 	}
-	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
 	resp, err := c.raw.ServiceList(nodeCtx)
 	if err != nil {
 		return fmt.Errorf("list services on %s: %w", endpoint, err)
@@ -966,7 +965,7 @@ func (c *liveClient) UpgradeOS(ctx context.Context, endpoint, image string, rebo
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpUpgradeOS, nil)()
 	}
-	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
 	mode := machineapi.UpgradeRequest_DEFAULT
 	if rebootMode == v1alpha1.TalosRebootModePowercycle {
 		mode = machineapi.UpgradeRequest_POWERCYCLE
@@ -1357,7 +1356,7 @@ type scopedK8sProvider struct {
 
 func (p *scopedK8sProvider) Client(endpoints ...string) (*talosclient.Client, error) {
 	for _, ep := range endpoints {
-		host := endpointHost(ep)
+		host := talos.EndpointHost(ep)
 		if _, ok := p.allowedHosts[host]; !ok {
 			return nil, fmt.Errorf("refusing Talos client for unapproved endpoint %q", ep)
 		}
@@ -1464,7 +1463,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	if err != nil {
 		return "", "", err
 	}
-	cpHost := endpointHost(req.ControlPlaneEndpoint)
+	cpHost := talos.EndpointHost(req.ControlPlaneEndpoint)
 	if _, ok := c.allowedHosts[cpHost]; !ok {
 		return "", "", fmt.Errorf("selected control-plane endpoint %q is outside approved grant endpoints", req.ControlPlaneEndpoint)
 	}
@@ -1872,7 +1871,7 @@ func inspectClusterNodesForUpgradeK8s(
 
 	allowedHosts := make(map[string]struct{}, len(allowedEndpoints))
 	for _, ep := range allowedEndpoints {
-		allowedHosts[endpointHost(ep)] = struct{}{}
+		allowedHosts[talos.EndpointHost(ep)] = struct{}{}
 	}
 	pinned = &pinnedClusterNodes{
 		byName:      make(map[string]pinnedNode, len(nodes.Items)),
@@ -2410,7 +2409,7 @@ func (c *liveClient) Reboot(ctx context.Context, endpoint string, mode v1alpha1.
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpReboot, nil)()
 	}
-	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
 	var opts []talosclient.RebootMode
 	if mode == v1alpha1.TalosRebootModePowercycle {
 		opts = append(opts, talosclient.WithPowerCycle)
@@ -2429,7 +2428,7 @@ func (c *liveClient) EtcdSnapshot(ctx context.Context, endpoint string, dst io.W
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpEtcdSnapshot, nil)()
 	}
-	nodeCtx := talosclient.WithNode(ctx, endpointHost(endpoint))
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
 	stream, err := c.raw.EtcdSnapshot(nodeCtx, &machineapi.EtcdSnapshotRequest{})
 	if err != nil {
 		return 0, fmt.Errorf("start etcd snapshot on %s: %w", endpoint, err)
@@ -2461,11 +2460,4 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
-}
-
-func endpointHost(ep string) string {
-	if h, _, err := net.SplitHostPort(ep); err == nil {
-		return h
-	}
-	return ep
 }

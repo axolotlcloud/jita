@@ -129,7 +129,7 @@ func (c *fakeTalosClient) NodeBootProof(ctx context.Context, endpoint string) (N
 	identity := c.cluster.identities[endpoint]
 	c.cluster.mu.Unlock()
 	if identity == "" {
-		identity = "node-" + endpointHost(endpoint)
+		identity = "node-" + talos.EndpointHost(endpoint)
 	}
 	return NodeBootProof{BootID: bootID, Identity: identity}, nil
 }
