@@ -279,7 +279,8 @@ Controller-mode grants must use `target: Required` (pinning `<talosupgrade-name>
       cp-1: 10.0.0.11:50000
       cp-2: 10.0.0.12:50000
       cp-3: 10.0.0.13:50000
-    allowedImagePattern: '^factory\.talos\.dev/installer/[0-9a-f]{64}:v1\.[0-9]+\.[0-9]+$'
+    # Pin the exact 64-hex Image Factory schematic ID rather than wildcarding it.
+    allowedImagePattern: '^factory\.talos\.dev/installer/<pinned-64-hex-schematic-id>:v1\.[0-9]+\.[0-9]+$'
     maxMinorStep: 1
     maxVersion: v1.12.9
 
@@ -338,7 +339,7 @@ Controller-mode grants must use `target: Required` (pinning `<talosupgrade-name>
 | `operation` | Yes | One of `UpgradeOS`, `UpgradeK8s`, `Reboot`, `EtcdSnapshot`. Must match `TalosUpgrade.spec.operation`. |
 | `endpoints` | Yes | Map of allowed node names to Talos `apid` addresses. Every node in `TalosUpgrade.spec.nodes` must exist in `endpoints`. For `UpgradeK8s` (which is cluster-wide), `endpoints` must cover every Kubernetes node in the cluster. |
 | `etcdEndpoints` | No | Optional map of control-plane etcd endpoints used for quorum health probes (defaults to `endpoints`). Set this when targeting worker nodes or when `endpoints` contains non-etcd nodes. |
-| `allowedImagePattern` | `UpgradeOS` | Anchored (`^...$`) RE2 regex every `UpgradeOS` installer image must match (required for `UpgradeOS`). |
+| `allowedImagePattern` | `UpgradeOS` | Anchored (`^...$`) RE2 regex every `UpgradeOS` installer image must match (required for `UpgradeOS`). Always pin the exact Image Factory schematic ID rather than wildcarding it (for example `[0-9a-f]{64}`), because a schematic ID encodes kernel arguments and system extensions that a wildcard would allow requesters to change. |
 | `maxMinorStep` | No | Maximum allowed minor version jump (`0` or `1`; `1` by default; `UpgradeOS` and `UpgradeK8s` only). Downgrades and major jumps are always rejected. |
 | `maxVersion` | No | Optional upper semver bound (`vX.Y.Z` or `X.Y.Z`) for `UpgradeOS` and `UpgradeK8s`. |
 | `allowPowercycle` | No | Required (`true`) before `UpgradeOS` or `Reboot` accepts `powercycle` reboot mode (default `false`). |
