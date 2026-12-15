@@ -980,6 +980,21 @@ func (r *Reconciler) verifyDispatchedNodePostOp(
 	defer cancel()
 
 	readerEndpoints := mergeUniqueEndpoints([]string{endpoint}, etcdEndpoints)
+	var k8sExpected map[string]string
+	var k8sServiceEndpoints []string
+	if other.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s {
+		k8sExpected = other.Status.ApprovedEndpoints
+		if len(k8sExpected) == 0 {
+			k8sExpected = map[string]string{ns.Name: endpoint}
+		}
+		k8sServiceEndpoints = make([]string, 0, len(k8sExpected))
+		for _, ep := range k8sExpected {
+			k8sServiceEndpoints = append(k8sServiceEndpoints, ep)
+		}
+		slices.Sort(k8sServiceEndpoints)
+		k8sServiceEndpoints = mergeUniqueEndpoints(k8sServiceEndpoints, nil)
+		readerEndpoints = mergeUniqueEndpoints(readerEndpoints, k8sServiceEndpoints)
+	}
 	cn := r.commonName(u, auth.request.UID, "verify")
 	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, readerEndpoints, auth.cfg.ServerCAPEM())
 	if err != nil {
@@ -1056,8 +1071,26 @@ func (r *Reconciler) verifyDispatchedNodePostOp(
 		return nil
 
 	case v1alpha1.TalosOperationUpgradeK8s:
-		if err := cli.ServicesHealthy(opCtx, endpoint); err != nil {
-			return err
+		var targetVerRaw string
+		switch {
+		case other.Status.TargetVersion != "":
+			targetVerRaw = other.Status.TargetVersion
+		case ns.ToVersion != "":
+			targetVerRaw = ns.ToVersion
+		case other.Spec.UpgradeK8s != nil:
+			targetVerRaw = other.Spec.UpgradeK8s.ToVersion
+		}
+		if targetVerRaw == "" {
+			return fmt.Errorf("dispatched UpgradeK8s %s/%s has no recorded target version", other.Namespace, other.Name)
+		}
+		targetVer, err := talos.ParseSemver(targetVerRaw)
+		if err != nil {
+			return fmt.Errorf("parse expected UpgradeK8s target version %q: %w", targetVerRaw, err)
+		}
+		for _, ep := range k8sServiceEndpoints {
+			if err := cli.ServicesHealthy(opCtx, ep); err != nil {
+				return fmt.Errorf("endpoint %s services unhealthy: %w", ep, err)
+			}
 		}
 		etcd, err := cli.EtcdHealth(opCtx, etcdEndpoints)
 		if err != nil {
@@ -1073,14 +1106,11 @@ func (r *Reconciler) verifyDispatchedNodePostOp(
 		} else if etcd.HealthyMembers <= etcd.Members/2 {
 			return fmt.Errorf("etcd quorum %d/%d voting members healthy", etcd.HealthyMembers, etcd.Members)
 		}
-		if r.checkK8sNodes() {
-			expected := other.Status.ApprovedEndpoints
-			if len(expected) == 0 {
-				expected = map[string]string{ns.Name: endpoint}
-			}
-			if err := r.checkK8sNodesReady(opCtx, expected); err != nil {
-				return err
-			}
+		if err := r.checkK8sNodesReady(opCtx, k8sExpected); err != nil {
+			return err
+		}
+		if err := verifyK8sConvergedWithReader(opCtx, controllerReaderConvergenceAdapter{reader: r.reader()}, k8sExpected, nil, targetVer, pinnedAddons{}); err != nil {
+			return fmt.Errorf("UpgradeK8s convergence check failed: %w", err)
 		}
 		return nil
 

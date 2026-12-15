@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -235,7 +236,7 @@ func makeRawJSON(t *testing.T, v any) *apiextensionsv1.JSON {
 func newTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, v1alpha1.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, v1alpha1.AddToScheme} {
 		if err := add(s); err != nil {
 			t.Fatal(err)
 		}
@@ -4056,4 +4057,269 @@ func TestDispatchFenceClearedOnlyWhenNotDispatched(t *testing.T) {
 			t.Fatalf("expected peer upgrade to requeue while ambiguous post-RPC fence is unresolved, got %+v", res2)
 		}
 	})
+}
+
+func TestUpgradeK8sPeerFenceRequiresFullConvergence(t *testing.T) {
+	endpoints := map[string]string{
+		"cp-1": "10.0.0.1:50000",
+		"cp-2": "10.0.0.2:50000",
+	}
+	grantCfg := map[string]any{
+		"mode":                "controller",
+		"operation":           "UpgradeOS",
+		"endpoints":           endpoints,
+		"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+		"maxMinorStep":        1,
+	}
+
+	makeStaticPod := func(comp, node, ver string) *corev1.Pod {
+		img := fmt.Sprintf("registry.k8s.io/%s:%s", comp, ver)
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      comp + "-" + node,
+				Namespace: "kube-system",
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   node,
+				Containers: []corev1.Container{{Name: comp, Image: img}},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  comp,
+					Image: img,
+					Ready: true,
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}},
+			},
+		}
+	}
+
+	for _, terminalPhase := range []v1alpha1.TalosUpgradePhase{
+		v1alpha1.TalosUpgradePhaseCancelled,
+		v1alpha1.TalosUpgradePhaseFailed,
+	} {
+		t.Run("prior "+string(terminalPhase)+" UpgradeK8s fence stays closed until all nodes and components converge", func(t *testing.T) {
+			fc, tuPeer, _, _, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+				operation: v1alpha1.TalosOperationUpgradeOS,
+				nodes:     []string{"cp-1"},
+				upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+				grantCfg:  grantCfg,
+			})
+
+			// Mark both cp-1 and cp-2 as Ready control-plane nodes; start with cp-1 at v1.34.0
+			// and cp-2 still at v1.33.5.
+			updateNode := func(name, kubeletVer string) {
+				var n corev1.Node
+				if err := fc.Get(context.Background(), types.NamespacedName{Name: name}, &n); err != nil {
+					t.Fatal(err)
+				}
+				if n.Labels == nil {
+					n.Labels = map[string]string{}
+				}
+				n.Labels["node-role.kubernetes.io/control-plane"] = ""
+				if err := fc.Update(context.Background(), &n); err != nil {
+					t.Fatal(err)
+				}
+				n.Status.NodeInfo.KubeletVersion = kubeletVer
+				if err := fc.Status().Update(context.Background(), &n); err != nil {
+					t.Fatal(err)
+				}
+			}
+			updateNode("cp-1", "v1.34.0")
+			updateNode("cp-2", "v1.33.5")
+
+			// Seed all 3 CP static pods on cp-1 at v1.34.0 and on cp-2 with kube-apiserver still at v1.33.5.
+			for _, comp := range []string{"kube-apiserver", "kube-controller-manager", "kube-scheduler"} {
+				if err := fc.Create(context.Background(), makeStaticPod(comp, "cp-1", "v1.34.0")); err != nil {
+					t.Fatal(err)
+				}
+				ver := "v1.34.0"
+				if comp == "kube-apiserver" {
+					ver = "v1.33.5"
+				}
+				if err := fc.Create(context.Background(), makeStaticPod(comp, "cp-2", ver)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Seed kube-proxy DaemonSet + owned pods, with cp-2 pod still at v1.33.5.
+			ds := &appsv1.DaemonSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "kube-proxy",
+					Namespace:  "kube-system",
+					UID:        "proxy-ds-uid",
+					Generation: 2,
+				},
+				Spec: appsv1.DaemonSetSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-proxy"}},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-proxy"}},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "kube-proxy", Image: "registry.k8s.io/kube-proxy:v1.34.0"}}},
+					},
+				},
+				Status: appsv1.DaemonSetStatus{
+					ObservedGeneration:     2,
+					DesiredNumberScheduled: 2,
+					NumberReady:            2,
+					UpdatedNumberScheduled: 2,
+				},
+			}
+			if err := fc.Create(context.Background(), ds); err != nil {
+				t.Fatal(err)
+			}
+			isController := true
+			makeProxyPod := func(name, node, ver string) *corev1.Pod {
+				img := "registry.k8s.io/kube-proxy:" + ver
+				return &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name,
+						Namespace: "kube-system",
+						Labels:    map[string]string{"k8s-app": "kube-proxy"},
+						OwnerReferences: []metav1.OwnerReference{{
+							APIVersion: "apps/v1",
+							Kind:       "DaemonSet",
+							Name:       ds.Name,
+							UID:        ds.UID,
+							Controller: &isController,
+						}},
+					},
+					Spec: corev1.PodSpec{
+						NodeName:   node,
+						Containers: []corev1.Container{{Name: "kube-proxy", Image: img}},
+					},
+					Status: corev1.PodStatus{
+						Phase:      corev1.PodRunning,
+						Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+						ContainerStatuses: []corev1.ContainerStatus{{
+							Name:  "kube-proxy",
+							Image: img,
+							Ready: true,
+							State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+						}},
+					},
+				}
+			}
+			if err := fc.Create(context.Background(), makeProxyPod("kube-proxy-cp1", "cp-1", "v1.34.0")); err != nil {
+				t.Fatal(err)
+			}
+			if err := fc.Create(context.Background(), makeProxyPod("kube-proxy-cp2", "cp-2", "v1.33.5")); err != nil {
+				t.Fatal(err)
+			}
+
+			// Create prior terminal UpgradeK8s object with DispatchedAt set on cp-1.
+			dispatchedAt := metav1.NewTime(clk.Add(-30 * time.Second))
+			prior := &v1alpha1.TalosUpgrade{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "prior-k8s-upgrade",
+					Namespace:         "jita",
+					UID:               "prior-k8s-uid",
+					CreationTimestamp: metav1.NewTime(clk.Add(-1 * time.Minute)),
+				},
+				Spec: v1alpha1.TalosUpgradeSpec{
+					Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+					RequesterUID: string(sa.UID),
+					Operation:    v1alpha1.TalosOperationUpgradeK8s,
+					UpgradeK8s:   &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+				},
+			}
+			if err := fc.Create(context.Background(), prior); err != nil {
+				t.Fatal(err)
+			}
+			prior.Status = v1alpha1.TalosUpgradeStatus{
+				Phase:                 terminalPhase,
+				TargetVersion:         "v1.34.0",
+				ApprovedEndpoints:     endpoints,
+				ApprovedEtcdEndpoints: []string{"10.0.0.1:50000", "10.0.0.2:50000"},
+				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+					Name:         "cp-1",
+					Endpoint:     "10.0.0.1:50000",
+					Phase:        v1alpha1.TalosNodePhaseUpgrading,
+					ToVersion:    "v1.34.0",
+					DispatchedAt: &dispatchedAt,
+				}},
+			}
+			if err := fc.Status().Update(context.Background(), prior); err != nil {
+				t.Fatal(err)
+			}
+
+			assertPeerBlocked := func(step string) {
+				t.Helper()
+				res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuPeer)})
+				if err != nil {
+					t.Fatalf("%s: Reconcile: %v", step, err)
+				}
+				if res.RequeueAfter == 0 {
+					t.Fatalf("%s: expected peer upgrade to requeue, got %+v", step, res)
+				}
+				if len(cluster.events) != 0 {
+					t.Fatalf("%s: expected zero mutating RPCs while blocked, got %v", step, cluster.events)
+				}
+			}
+
+			// 1. Blocked while cp-2 Talos services are unhealthy (even though cp-1 is healthy).
+			cluster.mu.Lock()
+			if cluster.serviceErr == nil {
+				cluster.serviceErr = map[string]error{}
+			}
+			cluster.serviceErr["10.0.0.2:50000"] = errors.New("kubelet restarting")
+			cluster.mu.Unlock()
+			assertPeerBlocked("cp-2 Talos services unhealthy")
+
+			// 2. Clear cp-2 Talos service error; still blocked because cp-2 kubelet is v1.33.5.
+			cluster.mu.Lock()
+			delete(cluster.serviceErr, "10.0.0.2:50000")
+			cluster.mu.Unlock()
+			assertPeerBlocked("cp-2 kubelet still v1.33.5")
+
+			// 3. Upgrade cp-2 kubelet to v1.34.0; still blocked because cp-2 kube-apiserver pod is v1.33.5.
+			updateNode("cp-2", "v1.34.0")
+			assertPeerBlocked("cp-2 kube-apiserver static pod still v1.33.5")
+
+			// 4. Upgrade cp-2 kube-apiserver pod to v1.34.0; still blocked because cp-2 kube-proxy pod is v1.33.5.
+			var apiPod corev1.Pod
+			if err := fc.Get(context.Background(), types.NamespacedName{Namespace: "kube-system", Name: "kube-apiserver-cp-2"}, &apiPod); err != nil {
+				t.Fatal(err)
+			}
+			apiPod.Spec.Containers[0].Image = "registry.k8s.io/kube-apiserver:v1.34.0"
+			if err := fc.Update(context.Background(), &apiPod); err != nil {
+				t.Fatal(err)
+			}
+			apiPod.Status.ContainerStatuses[0].Image = "registry.k8s.io/kube-apiserver:v1.34.0"
+			if err := fc.Status().Update(context.Background(), &apiPod); err != nil {
+				t.Fatal(err)
+			}
+			assertPeerBlocked("cp-2 kube-proxy pod still v1.33.5")
+
+			// 5. Converge cp-2 kube-proxy pod to v1.34.0; now all nodes/components match v1.34.0 -> peer succeeds!
+			var proxyPod corev1.Pod
+			if err := fc.Get(context.Background(), types.NamespacedName{Namespace: "kube-system", Name: "kube-proxy-cp2"}, &proxyPod); err != nil {
+				t.Fatal(err)
+			}
+			proxyPod.Spec.Containers[0].Image = "registry.k8s.io/kube-proxy:v1.34.0"
+			if err := fc.Update(context.Background(), &proxyPod); err != nil {
+				t.Fatal(err)
+			}
+			proxyPod.Status.ContainerStatuses[0].Image = "registry.k8s.io/kube-proxy:v1.34.0"
+			if err := fc.Status().Update(context.Background(), &proxyPod); err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuPeer)})
+			if err != nil {
+				t.Fatalf("after full convergence: Reconcile: %v", err)
+			}
+			var gotPeer v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tuPeer), &gotPeer); err != nil {
+				t.Fatal(err)
+			}
+			if res.RequeueAfter != 0 {
+				t.Fatalf("after full convergence: expected peer to complete without requeue, got %+v (phase=%s msg=%q)", res, gotPeer.Status.Phase, gotPeer.Status.Message)
+			}
+			if gotPeer.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+				t.Fatalf("expected peer upgrade Succeeded after full convergence, got %s (%s)", gotPeer.Status.Phase, gotPeer.Status.Message)
+			}
+		})
+	}
 }

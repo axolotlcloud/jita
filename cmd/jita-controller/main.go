@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -135,6 +136,10 @@ func main() {
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		setupLog.Error(err, "add corev1 to scheme")
+		os.Exit(1)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		setupLog.Error(err, "add appsv1 to scheme")
 		os.Exit(1)
 	}
 	if err := rbacv1.AddToScheme(scheme); err != nil {

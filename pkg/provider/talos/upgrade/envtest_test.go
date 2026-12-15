@@ -128,6 +128,7 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{
 		corev1.AddToScheme,
+		appsv1.AddToScheme,
 		rbacv1.AddToScheme,
 		admissionv1.AddToScheme,
 		v1alpha1.AddToScheme,
