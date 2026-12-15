@@ -50,6 +50,7 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
@@ -2569,4 +2570,110 @@ func TestUpgradeK8sAcceptsDigestPinnedComponentImages(t *testing.T) {
 	if fromVer != "v1.34.0" {
 		t.Fatalf("fromVer = %q, want v1.34.0", fromVer)
 	}
+}
+
+type hookReader struct {
+	client.Reader
+	onGet func()
+}
+
+func (h *hookReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := h.Reader.Get(ctx, key, obj, opts...)
+	if err == nil && h.onGet != nil {
+		h.onGet()
+	}
+	return err
+}
+
+func TestEphemeralCertSourceRechecksAfterCALoad(t *testing.T) {
+	pki := newTestPKI(t)
+	scheme := k8sruntime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	caSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-ca", Namespace: "jita-system"},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       pki.caCertPEM,
+			corev1.TLSPrivateKeyKey: pki.caKeyPEM,
+		},
+	}
+
+	t.Run("revocation during CA load refuses signing", func(t *testing.T) {
+		baseReader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(caSecret.DeepCopy()).Build()
+		now := time.Now().UTC().Truncate(time.Second)
+		var authErr error
+		var authCalls int
+		reader := &hookReader{
+			Reader: baseReader,
+			onGet: func() {
+				authErr = errors.New("grant released during CA load")
+			},
+		}
+		src := &ephemeralCertSource{
+			parentCtx:   context.Background(),
+			factory:     &LiveClientFactory{APIReader: reader, CASecret: types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-ca"}, Clock: func() time.Time { return now }},
+			role:        talos.RoleAdmin,
+			commonName:  "jita-controller:test",
+			expiresAt:   now.Add(10 * time.Minute),
+			serverCAPEM: pki.caCertPEM,
+			authorize: func(context.Context) error {
+				authCalls++
+				return authErr
+			},
+		}
+		if _, err := src.GetClientCertificate(nil); err == nil || !strings.Contains(err.Error(), "grant released during CA load") {
+			t.Fatalf("expected post-CA-load auth denial, got %v", err)
+		}
+		if authCalls != 2 {
+			t.Fatalf("expected authorize called before and after CA load (2 times), got %d", authCalls)
+		}
+	})
+
+	t.Run("expiry during CA load refuses signing", func(t *testing.T) {
+		baseReader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(caSecret.DeepCopy()).Build()
+		cur := time.Now().UTC().Truncate(time.Second)
+		expires := cur.Add(10 * time.Minute)
+		reader := &hookReader{
+			Reader: baseReader,
+			onGet: func() {
+				cur = expires
+			},
+		}
+		src := &ephemeralCertSource{
+			parentCtx:   context.Background(),
+			factory:     &LiveClientFactory{APIReader: reader, CASecret: types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-ca"}, Clock: func() time.Time { return cur }},
+			role:        talos.RoleAdmin,
+			commonName:  "jita-controller:test",
+			expiresAt:   expires,
+			serverCAPEM: pki.caCertPEM,
+			authorize:   func(context.Context) error { return nil },
+		}
+		if _, err := src.GetClientCertificate(nil); err == nil || !strings.Contains(err.Error(), "grant expired") {
+			t.Fatalf("expected post-CA-load expiry denial, got %v", err)
+		}
+	})
+
+	t.Run("context cancellation during CA load refuses signing", func(t *testing.T) {
+		baseReader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(caSecret.DeepCopy()).Build()
+		now := time.Now().UTC().Truncate(time.Second)
+		parentCtx, cancel := context.WithCancel(context.Background())
+		reader := &hookReader{
+			Reader: baseReader,
+			onGet:  cancel,
+		}
+		src := &ephemeralCertSource{
+			parentCtx:   parentCtx,
+			factory:     &LiveClientFactory{APIReader: reader, CASecret: types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-ca"}, Clock: func() time.Time { return now }},
+			role:        talos.RoleAdmin,
+			commonName:  "jita-controller:test",
+			expiresAt:   now.Add(10 * time.Minute),
+			serverCAPEM: pki.caCertPEM,
+			authorize:   func(context.Context) error { return nil },
+		}
+		if _, err := src.GetClientCertificate(nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled after CA load, got %v", err)
+		}
+	})
 }

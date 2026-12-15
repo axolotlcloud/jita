@@ -380,15 +380,50 @@ func (s *ephemeralCertSource) GetClientCertificate(cri *tls.CertificateRequestIn
 		return nil, fmt.Errorf("grant expired at %s; refusing to mint %s client certificate",
 			s.expiresAt.UTC().Format(time.RFC3339), s.role)
 	}
-	notAfter := now.Add(MaxEphemeralCertLifetime)
-	if !s.expiresAt.IsZero() && s.expiresAt.Before(notAfter) {
-		notAfter = s.expiresAt
-	}
 
 	ca, err := talos.LoadCASigner(authCtx, s.factory.APIReader, s.factory.CASecret)
 	if err != nil {
 		return nil, err
 	}
+
+	// Recheck context, closed state, expiry, and live authorization after
+	// CA I/O completes, as close to signing as possible.
+	if err := authCtx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	closed = s.closed
+	s.mu.Unlock()
+	if closed {
+		return nil, errors.New("ephemeral TLS certificate source closed")
+	}
+	now = s.factory.now()
+	if !s.expiresAt.IsZero() && !now.Before(s.expiresAt) {
+		return nil, fmt.Errorf("grant expired at %s; refusing to mint %s client certificate",
+			s.expiresAt.UTC().Format(time.RFC3339), s.role)
+	}
+	if err := s.authorize(authCtx); err != nil {
+		return nil, fmt.Errorf("client certificate refresh denied: %w", err)
+	}
+	if err := authCtx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	closed = s.closed
+	s.mu.Unlock()
+	if closed {
+		return nil, errors.New("ephemeral TLS certificate source closed")
+	}
+	now = s.factory.now()
+	if !s.expiresAt.IsZero() && !now.Before(s.expiresAt) {
+		return nil, fmt.Errorf("grant expired at %s; refusing to mint %s client certificate",
+			s.expiresAt.UTC().Format(time.RFC3339), s.role)
+	}
+	notAfter := now.Add(MaxEphemeralCertLifetime)
+	if !s.expiresAt.IsZero() && s.expiresAt.Before(notAfter) {
+		notAfter = s.expiresAt
+	}
+
 	cert, err := ca.MintClientCert(talos.MintOptions{
 		Roles:      []string{s.role},
 		CommonName: s.commonName,
