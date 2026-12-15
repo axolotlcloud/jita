@@ -362,6 +362,9 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 		if tu.Spec.UpgradeOS == nil || len(tu.Spec.Nodes) == 0 {
 			return errors.New("UpgradeOS requires spec.upgradeOS and at least one node")
 		}
+		if strings.Contains(tu.Spec.UpgradeOS.Image, "@") {
+			return fmt.Errorf("installer image %q must not contain a digest reference", tu.Spec.UpgradeOS.Image)
+		}
 		if cfg.allowedImageRe == nil || !cfg.allowedImageRe.MatchString(tu.Spec.UpgradeOS.Image) {
 			return fmt.Errorf("installer image %q does not match grant allowedImagePattern", tu.Spec.UpgradeOS.Image)
 		}

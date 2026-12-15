@@ -147,9 +147,11 @@ type TalosUpgradeSpec struct {
 // TalosUpgradeOSSpec configures an UpgradeOS operation.
 type TalosUpgradeOSSpec struct {
 	// Image is the Talos installer image reference (for example a pinned Image
-	// Factory SecureBoot schematic image with a semver tag).
+	// Factory SecureBoot schematic image with a semver tag). Digest-pinned
+	// references (@...) are rejected.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^[^@\s]+$`
 	Image string `json:"image"`
 
 	// RebootMode optionally selects "default" or "powercycle". Defaults to

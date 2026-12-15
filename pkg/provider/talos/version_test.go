@@ -50,7 +50,6 @@ func TestExtractImageVersion(t *testing.T) {
 		want  string
 	}{
 		{"factory.talos.dev/installer/abcd1234:v1.11.5", "v1.11.5"},
-		{"factory.talos.dev/installer/abcd1234:v1.11.5@sha256:" + strings.Repeat("a", 64), "v1.11.5"},
 		{"ghcr.io/siderolabs/installer:1.12.0", "v1.12.0"},
 	}
 	for _, tc := range valid {
@@ -69,6 +68,8 @@ func TestExtractImageVersion(t *testing.T) {
 		"factory.talos.dev/installer/abcd",
 		"factory.talos.dev/installer/abcd:latest",
 		"factory.talos.dev/installer/abcd:v1.11.5-rc.1",
+		"factory.talos.dev/installer/abcd1234:v1.11.5@sha256:" + strings.Repeat("a", 64),
+		"factory.talos.dev/installer/abcd1234@sha256:" + strings.Repeat("a", 64),
 		"factory.talos.dev/installer/abcd:v1.11.5@sha256:nothex",
 		"factory.talos.dev/installer/abcd:v1.11.5@md5:" + strings.Repeat("a", 32),
 		"factory.talos.dev:5000/installer/abcd",

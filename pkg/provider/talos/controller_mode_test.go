@@ -387,6 +387,21 @@ func TestValidateUpgradeBindingAndGuardrails(t *testing.T) {
 		}
 	})
 
+	t.Run("digest-pinned image rejected even when allowedImagePattern permits digests", func(t *testing.T) {
+		digestCfg := makeGrant(map[string]any{
+			"mode":                "controller",
+			"operation":           "UpgradeOS",
+			"endpoints":           endpoints,
+			"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.(11|12)\.[0-9]+(@sha256:[0-9a-f]{64})?$`,
+			"maxVersion":          "v1.12.4",
+		})
+		tu := baseTU()
+		tu.Spec.UpgradeOS.Image = "factory.talos.dev/installer/abc:v1.12.0@sha256:" + strings.Repeat("a", 64)
+		if err := ValidateUpgradeAgainstConfig(tu, digestCfg, ""); err == nil || !strings.Contains(err.Error(), "digest") {
+			t.Fatalf("expected digest rejection, got %v", err)
+		}
+	})
+
 	t.Run("version above maxVersion rejected", func(t *testing.T) {
 		tu := baseTU()
 		tu.Spec.UpgradeOS.Image = "factory.talos.dev/installer/abc:v1.12.5"

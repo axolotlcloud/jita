@@ -166,9 +166,11 @@ spec:
                   image:
                     description: |-
                       Image is the Talos installer image reference (for example a pinned Image
-                      Factory SecureBoot schematic image with a semver tag).
+                      Factory SecureBoot schematic image with a semver tag). Digest-pinned
+                      references (@...) are rejected.
                     maxLength: 512
                     minLength: 1
+                    pattern: ^[^@\s]+$
                     type: string
                   rebootMode:
                     description: |-

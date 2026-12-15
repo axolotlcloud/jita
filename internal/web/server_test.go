@@ -2279,4 +2279,63 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 	if !strings.Contains(longDetail, longHost) {
 		t.Fatalf("expected untruncated long hostname %q in confirmation page", longHost)
 	}
+
+	// Long UpgradeOS image references (>200 chars) are shown untruncated.
+	longImg := "registry.internal.example.com/" + strings.Repeat("segment/", 25) + "installer/" + strings.Repeat("a", 64) + ":v1.12.3"
+	if len(longImg) <= 200 {
+		t.Fatalf("test image length %d must exceed 200", len(longImg))
+	}
+	curAC.Spec.Grants = append(curAC.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-upgrade-os-long",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"UpgradeOS",
+			"endpoints":{"cp-1":"10.0.0.1:50000"},
+			"allowedImagePattern":"^registry\\.internal\\.example\\.com/(segment/){25}installer/[a-f0-9]{64}:v1\\.[0-9]+\\.[0-9]+$"
+		}`)},
+	})
+	if err := e.c.Update(context.Background(), &curAC); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: "talos"}, &curAP); err != nil {
+		t.Fatal(err)
+	}
+	curAP.Status.Grants = append(curAP.Status.Grants, v1alpha1.GrantValidationStatus{
+		Name:               "talos-upgrade-os-long",
+		ObservedCatalogUID: string(curAC.UID),
+		Conditions: []metav1.Condition{{
+			Type:               v1alpha1.ConditionAccepted,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: curAC.Generation,
+		}},
+	})
+	if err := e.c.Status().Update(context.Background(), &curAP); err != nil {
+		t.Fatal(err)
+	}
+	tuLong := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-long-img", Namespace: "jita", UID: types.UID("uid-tu-long")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1"},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: longImg},
+		},
+	}
+	if err := e.c.Create(context.Background(), tuLong); err != nil {
+		t.Fatal(err)
+	}
+	arLong := testRequest("talos-req-long-img", "talos-upgrade-os-long", "upgrade-long-img@uid-tu-long", v1alpha1.PhasePending, "upgrade long image")
+	arLong.Spec.RequesterUID = "uid-agent-1"
+	if err := e.c.Create(context.Background(), arLong); err != nil {
+		t.Fatal(err)
+	}
+	longImgDetail := e.get("/requests/talos-req-long-img", erin).Body.String()
+	if !strings.Contains(longImgDetail, longImg) {
+		t.Fatalf("expected untruncated long image %q in confirmation page", longImg)
+	}
 }

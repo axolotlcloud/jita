@@ -340,7 +340,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
 		}
 		if tu.Spec.UpgradeOS != nil {
-			facts = append(facts, detailFact{Label: "Image", Value: notify.Clean(tu.Spec.UpgradeOS.Image, 200), Mono: true})
+			facts = append(facts, detailFact{Label: "Image", Value: notify.Clean(tu.Spec.UpgradeOS.Image, len(tu.Spec.UpgradeOS.Image)), Mono: true})
 			mode := tu.Spec.UpgradeOS.RebootMode
 			if mode == "" {
 				mode = v1alpha1.TalosRebootModeDefault
