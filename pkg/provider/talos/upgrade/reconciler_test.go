@@ -3749,3 +3749,311 @@ func (h *hookClientFactory) ForRole(ctx context.Context, role, cn string, expire
 	}
 	return h.inner.ForRole(ctx, role, cn, expiresAt, endpoints, trustedCA)
 }
+
+func addAuthorizedPeerUpgradeOS(
+	t *testing.T,
+	fc client.Client,
+	ac *v1alpha1.AccessCatalog,
+	sa *corev1.ServiceAccount,
+	clk time.Time,
+	name string,
+	uid, arUID types.UID,
+	node string,
+) *v1alpha1.TalosUpgrade {
+	t.Helper()
+	parsedCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         "jita",
+			UID:               uid,
+			CreationTimestamp: metav1.NewTime(clk),
+		},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+			RequesterUID: string(sa.UID),
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{node},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+		},
+	}
+	plan, err := talos.ComputeUpgradePlan(tu, parsedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.Create(context.Background(), tu); err != nil {
+		t.Fatal(err)
+	}
+	granted := metav1.NewTime(clk)
+	expires := metav1.NewTime(clk.Add(30 * time.Minute))
+	tu.Status = v1alpha1.TalosUpgradeStatus{
+		Phase:                 v1alpha1.TalosUpgradePhaseAuthorized,
+		AccessRequestName:     "ar-" + name,
+		AccessRequestUID:      arUID,
+		Grant:                 ac.Spec.Grants[0].Name,
+		ApprovedPlanDigest:    plan.Digest,
+		ApprovedEndpoints:     plan.Endpoints,
+		ApprovedEtcdEndpoints: plan.EtcdEndpoints,
+		AuthorizedAt:          &granted,
+		ExpiresAt:             &expires,
+	}
+	if err := fc.Status().Update(context.Background(), tu); err != nil {
+		t.Fatal(err)
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "ar-" + name,
+			Namespace:         "jita",
+			UID:               arUID,
+			CreationTimestamp: metav1.NewTime(clk),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        ac.Spec.Grants[0].Name,
+			Target:       talos.FormatControllerTarget(tu.Name, tu.UID),
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+			RequesterUID: string(sa.UID),
+			Subject: v1alpha1.SubjectDetails{
+				Entry: "upgrader-sub",
+				Claims: map[string]v1alpha1.ClaimRecord{
+					"username": {Matched: "system:serviceaccount:agents:upgrader"},
+				},
+			},
+		},
+	}
+	if err := fc.Create(context.Background(), ar); err != nil {
+		t.Fatal(err)
+	}
+	ar.Status = v1alpha1.AccessRequestStatus{
+		Phase:     v1alpha1.PhaseGranted,
+		Provider:  talos.ProviderName,
+		GrantRef:  talos.ControllerGrantRef(tu.Namespace, tu.Name, tu.UID),
+		GrantedAt: &granted,
+		ExpiresAt: &expires,
+		Approvals: []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         metav1.NewTime(clk),
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: plan.Digest,
+		}},
+	}
+	if err := fc.Status().Update(context.Background(), ar); err != nil {
+		t.Fatal(err)
+	}
+	return tu
+}
+
+func TestDispatchFenceClearedOnlyWhenNotDispatched(t *testing.T) {
+	t.Run("UpgradeOS released after fence write and before RPC clears fence and unblocks peer", func(t *testing.T) {
+		fc, tu, ar, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg: map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+				"maxMinorStep":        1,
+			},
+		})
+		rec.ClientFactory = &hookClientFactory{
+			inner: cluster,
+			onForRole: func(role string) {
+				if role != talos.RoleAdmin {
+					return
+				}
+				// Release the grant right after DispatchedAt was written and before
+				// authorizeRPCBoundary / cli.UpgradeOS runs.
+				var curAR v1alpha1.AccessRequest
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &curAR); err == nil {
+					curAR.Status.Phase = v1alpha1.PhaseRevoked
+					_ = fc.Status().Update(context.Background(), &curAR)
+				}
+			},
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected terminal Cancelled without requeue, got %+v", res)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero mutating RPCs, got %v", cluster.events)
+		}
+
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected DispatchedAt cleared when RPC was not dispatched, got %v", got.Status.Nodes[0].DispatchedAt)
+		}
+
+		// Peer TalosUpgrade on the still-unrebooted node must NOT be blocked.
+		rec.ClientFactory = cluster
+		tu2 := addAuthorizedPeerUpgradeOS(t, fc, ac, sa, clk, "upgrade-peer", "tu-peer-uid", "ar-peer-uid", "cp-1")
+		res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu2)})
+		if err != nil {
+			t.Fatalf("peer Reconcile: %v", err)
+		}
+		if res2.RequeueAfter != 0 {
+			t.Fatalf("expected peer upgrade to succeed without mutual-exclusion requeue, got %+v", res2)
+		}
+		var got2 v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu2), &got2); err != nil {
+			t.Fatal(err)
+		}
+		if got2.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected peer upgrade Succeeded, got %s (%s)", got2.Status.Phase, got2.Status.Message)
+		}
+	})
+
+	t.Run("Reboot expired after fence write and before RPC clears fence", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			grantCfg: map[string]any{
+				"mode":      "controller",
+				"operation": "Reboot",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			},
+		})
+		now := clk
+		rec.Clock = func() time.Time { return now }
+		rec.ClientFactory = &hookClientFactory{
+			inner: cluster,
+			onForRole: func(role string) {
+				if role == talos.RoleOperator {
+					// Advance clock past grant expiry right before authorizeRPCBoundary.
+					now = clk.Add(30 * time.Minute)
+				}
+			},
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected Cancelled without requeue, got %+v", res)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero Reboot RPCs, got %v", cluster.events)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected DispatchedAt cleared on pre-RPC expiry, got %v", got.Status.Nodes[0].DispatchedAt)
+		}
+	})
+
+	t.Run("UpgradeK8s revoked after fence write and before RPC clears fence", func(t *testing.T) {
+		fc, tu, ar, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation:  v1alpha1.TalosOperationUpgradeK8s,
+			upgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+			grantCfg: map[string]any{
+				"mode":         "controller",
+				"operation":    "UpgradeK8s",
+				"endpoints":    map[string]string{"cp-1": "10.0.0.1:50000"},
+				"maxMinorStep": 1,
+			},
+		})
+		rec.ClientFactory = &hookClientFactory{
+			inner: cluster,
+			onForRole: func(role string) {
+				if role != talos.RoleAdmin {
+					return
+				}
+				var curAR v1alpha1.AccessRequest
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &curAR); err == nil {
+					curAR.Status.Phase = v1alpha1.PhaseRevoked
+					_ = fc.Status().Update(context.Background(), &curAR)
+				}
+			},
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected Cancelled without requeue, got %+v", res)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero UpgradeK8s RPCs, got %v", cluster.events)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected DispatchedAt cleared when UpgradeK8s RPC was not sent, got %v", got.Status.Nodes[0].DispatchedAt)
+		}
+	})
+
+	t.Run("ambiguous post-RPC UpgradeOS failure keeps fence intact and blocks peer", func(t *testing.T) {
+		fc, tu, _, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg: map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+				"maxMinorStep":        1,
+			},
+		})
+		cluster.upgradeOSHook = func(_ context.Context, _, _ string, _ v1alpha1.TalosRebootMode) error {
+			return errors.New("connection reset after write")
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected terminal Failed, got %+v", res)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed, got %s", got.Status.Phase)
+		}
+		if got.Status.Nodes[0].DispatchedAt == nil {
+			t.Fatal("expected DispatchedAt preserved after ambiguous post-RPC failure")
+		}
+
+		// Peer upgrade must remain blocked because the node has not shown a new boot epoch.
+		cluster.upgradeOSHook = nil
+		tu2 := addAuthorizedPeerUpgradeOS(t, fc, ac, sa, clk, "upgrade-peer-blocked", "tu-peer-blocked-uid", "ar-peer-blocked-uid", "cp-1")
+		res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu2)})
+		if err != nil {
+			t.Fatalf("peer Reconcile: %v", err)
+		}
+		if res2.RequeueAfter == 0 {
+			t.Fatalf("expected peer upgrade to requeue while ambiguous post-RPC fence is unresolved, got %+v", res2)
+		}
+	})
+}
