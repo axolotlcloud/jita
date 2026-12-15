@@ -3125,6 +3125,343 @@ func TestReconcilerRound4Invariants(t *testing.T) {
 	})
 }
 
+func TestMutualExclusionAcrossTalosUpgrades(t *testing.T) {
+	endpoints := map[string]string{
+		"cp-1": "10.0.0.1:50000",
+		"cp-2": "10.0.0.2:50000",
+	}
+	grantCfg := map[string]any{
+		"mode":                "controller",
+		"operation":           "UpgradeOS",
+		"endpoints":           endpoints,
+		"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+		"maxMinorStep":        1,
+	}
+
+	addSecondUpgrade := func(t *testing.T, fc client.Client, ac *v1alpha1.AccessCatalog, sa *corev1.ServiceAccount, clk time.Time, name string, uid, arUID types.UID, node string, phase v1alpha1.TalosUpgradePhase, authorizedAt *metav1.Time) *v1alpha1.TalosUpgrade {
+		t.Helper()
+		parsedCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		tu := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              name,
+				Namespace:         "jita",
+				UID:               uid,
+				CreationTimestamp: metav1.NewTime(clk.Add(-3 * time.Second)),
+			},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{node},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			},
+		}
+		plan, err := talos.ComputeUpgradePlan(tu, parsedCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(context.Background(), tu); err != nil {
+			t.Fatal(err)
+		}
+		tu.Status = v1alpha1.TalosUpgradeStatus{
+			Phase:                 phase,
+			AccessRequestName:     "ar-" + name,
+			AccessRequestUID:      arUID,
+			Grant:                 ac.Spec.Grants[0].Name,
+			ApprovedPlanDigest:    plan.Digest,
+			ApprovedEndpoints:     plan.Endpoints,
+			ApprovedEtcdEndpoints: plan.EtcdEndpoints,
+			AuthorizedAt:          authorizedAt,
+		}
+		if err := fc.Status().Update(context.Background(), tu); err != nil {
+			t.Fatal(err)
+		}
+
+		granted := metav1.NewTime(clk)
+		expires := metav1.NewTime(clk.Add(30 * time.Minute))
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "ar-" + name,
+				Namespace:         "jita",
+				UID:               arUID,
+				CreationTimestamp: metav1.NewTime(clk.Add(-2 * time.Second)),
+			},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        ac.Spec.Grants[0].Name,
+				Target:       talos.FormatControllerTarget(tu.Name, tu.UID),
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+				RequesterUID: string(sa.UID),
+				Subject: v1alpha1.SubjectDetails{
+					Entry: "upgrader-sub",
+					Claims: map[string]v1alpha1.ClaimRecord{
+						"username": {Matched: "system:serviceaccount:agents:upgrader"},
+					},
+				},
+			},
+		}
+		if err := fc.Create(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		ar.Status = v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseGranted,
+			Provider:  talos.ProviderName,
+			GrantRef:  talos.ControllerGrantRef(tu.Namespace, tu.Name, tu.UID),
+			GrantedAt: &granted,
+			ExpiresAt: &expires,
+			Approvals: []v1alpha1.Approval{{
+				By:         "kubernetes:alice",
+				RecordedBy: "alice",
+				Entry:      "alice",
+				At:         metav1.NewTime(clk.Add(-time.Second)),
+				Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+				PlanDigest: plan.Digest,
+			}},
+		}
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		return tu
+	}
+
+	t.Run("requeues when another TalosUpgrade is Running using uncached APIReader", func(t *testing.T) {
+		fc, tuB, _, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  grantCfg,
+		})
+		t1 := metav1.NewTime(clk.Add(-10 * time.Second))
+		addSecondUpgrade(t, fc, ac, sa, clk, "op-running", "tu-uid-running", "ar-uid-running", "cp-1", v1alpha1.TalosUpgradePhaseRunning, &t1)
+
+		// Fail if mutual exclusion lists TalosUpgrades via the cached Client
+		// instead of the uncached APIReader.
+		var apiReaderLists int
+		rec.Client = &noTalosUpgradeListClient{Client: fc, t: t}
+		rec.APIReader = &countingListReader{Reader: fc, onTalosUpgradeList: func() { apiReaderLists++ }}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuB)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if apiReaderLists == 0 {
+			t.Fatalf("expected mutual exclusion to list TalosUpgrades through APIReader")
+		}
+		if res.RequeueAfter == 0 {
+			t.Fatalf("expected requeue while another TalosUpgrade is Running, got %+v", res)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero Talos RPCs while blocked, got %v", cluster.events)
+		}
+		var gotB v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tuB), &gotB); err != nil {
+			t.Fatal(err)
+		}
+		if gotB.Status.Phase != v1alpha1.TalosUpgradePhaseAuthorized {
+			t.Fatalf("blocked upgrade must remain Authorized, got %s", gotB.Status.Phase)
+		}
+	})
+
+	t.Run("serializes two concurrently Authorized upgrades deterministically", func(t *testing.T) {
+		fc, tuB, _, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  grantCfg,
+		})
+		tEarlier := metav1.NewTime(clk.Add(-5 * time.Second))
+		tLater := metav1.NewTime(clk)
+		tuB.Status.AuthorizedAt = &tLater
+		if err := fc.Status().Update(context.Background(), tuB); err != nil {
+			t.Fatal(err)
+		}
+		tuA := addSecondUpgrade(t, fc, ac, sa, clk, "op-a", "tu-uid-a", "ar-uid-a", "cp-1", v1alpha1.TalosUpgradePhaseAuthorized, &tEarlier)
+
+		// Later-authorized tuB must requeue while tuA is Authorized ahead of it.
+		resB, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuB)})
+		if err != nil {
+			t.Fatalf("Reconcile(tuB): %v", err)
+		}
+		if resB.RequeueAfter == 0 {
+			t.Fatalf("expected tuB to requeue while earlier Authorized tuA exists, got %+v", resB)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero RPCs from blocked tuB, got %v", cluster.events)
+		}
+
+		// Earlier-authorized tuA proceeds and succeeds.
+		resA, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuA)})
+		if err != nil {
+			t.Fatalf("Reconcile(tuA): %v", err)
+		}
+		if resA.RequeueAfter != 0 {
+			t.Fatalf("expected tuA to finish without requeue, got %+v", resA)
+		}
+		var gotA v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tuA), &gotA); err != nil {
+			t.Fatal(err)
+		}
+		if gotA.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected tuA Succeeded, got %s (%s)", gotA.Status.Phase, gotA.Status.Message)
+		}
+
+		// Now tuB proceeds and succeeds.
+		resB2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuB)})
+		if err != nil {
+			t.Fatalf("second Reconcile(tuB): %v", err)
+		}
+		if resB2.RequeueAfter != 0 {
+			t.Fatalf("expected tuB to finish once tuA succeeded, got %+v", resB2)
+		}
+		var gotB v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tuB), &gotB); err != nil {
+			t.Fatal(err)
+		}
+		if gotB.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected tuB Succeeded, got %s (%s)", gotB.Status.Phase, gotB.Status.Message)
+		}
+	})
+
+	for _, terminalPhase := range []v1alpha1.TalosUpgradePhase{
+		v1alpha1.TalosUpgradePhaseCancelled,
+		v1alpha1.TalosUpgradePhaseFailed,
+	} {
+		t.Run("blocks after "+string(terminalPhase)+" dispatched node until node passes post-op health check", func(t *testing.T) {
+			fc, tuB, _, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+				operation: v1alpha1.TalosOperationUpgradeOS,
+				nodes:     []string{"cp-2"},
+				upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+				grantCfg:  grantCfg,
+			})
+			dispatchedAt := metav1.NewTime(clk.Add(-15 * time.Second))
+			tuA := addSecondUpgrade(t, fc, ac, sa, clk, "op-prior", "tu-uid-prior", "ar-uid-prior", "cp-1", terminalPhase, &dispatchedAt)
+			tuA.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+				Name:         "cp-1",
+				Endpoint:     "10.0.0.1:50000",
+				Phase:        v1alpha1.TalosNodePhaseWaitingForReady,
+				FromVersion:  "v1.11.5",
+				ToVersion:    "v1.12.0",
+				PreBootID:    "boot-1-10.0.0.1:50000",
+				NodeIdentity: "node-10.0.0.1",
+				DispatchedAt: &dispatchedAt,
+			}}
+			if err := fc.Status().Update(context.Background(), tuA); err != nil {
+				t.Fatal(err)
+			}
+
+			// Step 1: cp-1 is still on its pre-reboot BootID and old version
+			// (e.g. downloading image or shutting down). tuB MUST requeue.
+			res1, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuB)})
+			if err != nil {
+				t.Fatalf("Reconcile(tuB) while cp-1 not rebooted: %v", err)
+			}
+			if res1.RequeueAfter == 0 {
+				t.Fatalf("expected tuB to requeue while cp-1 still on PreBootID, got %+v", res1)
+			}
+			if len(cluster.events) != 0 {
+				t.Fatalf("expected zero mutating RPCs while cp-1 unverified, got %v", cluster.events)
+			}
+
+			// Step 2: cp-1 reboots with new BootID and target version, but services
+			// are not yet healthy. tuB MUST still requeue.
+			cluster.mu.Lock()
+			cluster.bootIDs["10.0.0.1:50000"] = "boot-2-10.0.0.1:50000"
+			cluster.versions["10.0.0.1:50000"] = "v1.12.0"
+			cluster.serviceErr["10.0.0.1:50000"] = errors.New("etcd service starting")
+			cluster.mu.Unlock()
+
+			res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuB)})
+			if err != nil {
+				t.Fatalf("Reconcile(tuB) while cp-1 services unhealthy: %v", err)
+			}
+			if res2.RequeueAfter == 0 {
+				t.Fatalf("expected tuB to requeue while cp-1 services unhealthy, got %+v", res2)
+			}
+			if len(cluster.events) != 0 {
+				t.Fatalf("expected zero mutating RPCs while cp-1 services unhealthy, got %v", cluster.events)
+			}
+
+			// Step 3: cp-1 passes post-op health check -> tuB unblocks and succeeds.
+			cluster.mu.Lock()
+			delete(cluster.serviceErr, "10.0.0.1:50000")
+			cluster.mu.Unlock()
+
+			res3, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuB)})
+			if err != nil {
+				t.Fatalf("Reconcile(tuB) after cp-1 healthy: %v", err)
+			}
+			if res3.RequeueAfter != 0 {
+				t.Fatalf("expected tuB to complete once cp-1 passed post-op health check, got %+v", res3)
+			}
+			var gotB v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tuB), &gotB); err != nil {
+				t.Fatal(err)
+			}
+			if gotB.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+				t.Fatalf("expected tuB Succeeded after cp-1 passed post-op health check, got %s (%s)", gotB.Status.Phase, gotB.Status.Message)
+			}
+			if len(cluster.events) != 1 || cluster.events[0] != "upgrade:10.0.0.2:50000" {
+				t.Fatalf("expected single upgrade on cp-2, got %v", cluster.events)
+			}
+		})
+	}
+
+	t.Run("cancelled upgrade with no dispatched nodes does not block next upgrade", func(t *testing.T) {
+		fc, tuB, _, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  grantCfg,
+		})
+		t1 := metav1.NewTime(clk.Add(-10 * time.Second))
+		tuA := addSecondUpgrade(t, fc, ac, sa, clk, "op-cancelled-clean", "tu-uid-clean", "ar-uid-clean", "cp-1", v1alpha1.TalosUpgradePhaseCancelled, &t1)
+		tuA.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:  "cp-1",
+			Phase: v1alpha1.TalosNodePhaseSkipped,
+		}}
+		if err := fc.Status().Update(context.Background(), tuA); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tuB)})
+		if err != nil {
+			t.Fatalf("Reconcile(tuB): %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected tuB to run without requeue when cancelled upgrade had no dispatched nodes, got %+v", res)
+		}
+		if len(cluster.events) != 1 || cluster.events[0] != "upgrade:10.0.0.2:50000" {
+			t.Fatalf("expected cp-2 upgrade to execute, got %v", cluster.events)
+		}
+	})
+}
+
+type noTalosUpgradeListClient struct {
+	client.Client
+	t *testing.T
+}
+
+func (c *noTalosUpgradeListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*v1alpha1.TalosUpgradeList); ok {
+		c.t.Fatalf("unexpected TalosUpgradeList via cached Client; must use APIReader")
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+type countingListReader struct {
+	client.Reader
+	onTalosUpgradeList func()
+}
+
+func (r *countingListReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*v1alpha1.TalosUpgradeList); ok && r.onTalosUpgradeList != nil {
+		r.onTalosUpgradeList()
+	}
+	return r.Reader.List(ctx, list, opts...)
+}
+
 type beforeStatusUpdateClient struct {
 	client.Client
 	beforeUpdate func(ctx context.Context, obj *v1alpha1.TalosUpgrade)
