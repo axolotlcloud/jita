@@ -182,10 +182,23 @@ Optionally implement these interfaces in `pkg/provider`:
 
 | Optional interface | Purpose |
 | --- | --- |
+| `provider.CredentialProvider` | Declare a `CredentialRef` (`secretRef`, `key`, optional `envVar`) persisted to `status.credential` before `Grant` so `jita request` and `jita run` can locate and expose a short-lived credential `Secret`. |
+| `provider.CredentialPublisher` | Separate staging (`Grant` -> `SecretStore.Stage`), preparatory I/O (`PreparePublish` -> `SecretStore.PreparePublish`), final read-binding creation (`Publish` -> `SecretStore.Publish`), and unverified-binding withdrawal (`Unpublish` -> `SecretStore.Unpublish`), so `RoleBinding` creation immediately follows a live uncached authorization check and unverified access is withdrawn on ambiguous errors or interrupted verification. |
 | `provider.GrantConfigValidator` | Validate catalog grant `config` ahead of time so `GrantStatusReconciler` publishes `Accepted` conditions on `AccessProvider.status`. |
 | `provider.WatchRegistrar` | Watch external or Kubernetes resources to detect premature deletion or label changes. |
 | `provider.OrphanCleaner` | Clean up grants left behind by deleted `AccessRequest` objects or reused request names. |
 | `provider.CacheConfigurer` | Attach filtered cache selectors to the controller-runtime manager. |
+
+### Delivering short-lived credentials
+
+Providers that mint short-lived credentials (such as client certificates or config files) can implement `provider.CredentialProvider` and `provider.CredentialPublisher`, delegating Kubernetes storage and RBAC to `pkg/provider/credential.SecretStore`:
+
+1. Return `store.CredentialRef(req, key, envVar)` from `CredentialRef(req, grant)`. The controller verifies `secretRef.namespace == req.Spec.Requester.Namespace` and persists `status.credential` before calling `Grant`.
+2. In `Grant`, mint the credential with a lifetime no longer than `gctx.ExpiresAt` and call `store.Stage(ctx, gctx, map[string][]byte{key: payload})` to create only the immutable `Secret` (no read RBAC yet, annotated with `catalog-uid`, `catalog-generation`, `request-generation`, `requester-uid`, `expires-at`, and `grant-hash`). Implement `PreparePublish` (`store.PreparePublish(ctx, gctx, key)` to verify the staged `Secret` and ensure the single-secret `Role`), `Publish` (`store.Publish(ctx, gctx)` to create only the `RoleBinding` immediately after the controller's final live authorization check), and `Unpublish` (`store.Unpublish(ctx, req)` to withdraw an unverified `RoleBinding` if an ambiguous write error or crash/restart occurs before `ConditionCredentialPublished=True`). Immediately after `Publish`, the controller re-verifies live authorization (including catalog UID, catalog generation, and effective grant) and revokes fail-closed on any drift before setting `ConditionCredentialPublished=True`. All three objects carry ownership labels with the request UID and provider name.
+3. Delegate `Revoke`, `IsActive`, `CleanupOrphans`, `ConfigureCache`, and `SetupWatch` to `store.Delete`, `store.IsActive`, `store.CleanupOrphans`, `store.ConfigureCache`, and `store.SetupWatch`.
+4. Set `SecretStore.Namespaces` to an explicit allowlist of requester namespaces whenever possible so the provider controller only needs namespaced `Secret`, `Role`, and `RoleBinding` RBAC in those namespaces rather than cluster-wide `Secret` access. When retiring a namespace (including the last allowed namespace) from `SecretStore.Namespaces`, move it to `SecretStore.CleanupNamespaces` (or set `RestrictNamespaces: true` to deny all deliveries) with its provider RBAC intact so the store stays in cleanup-only mode (never falling back to cluster-wide lists) until `SecretStore.VerifyDrained` confirms zero remaining delivery objects.
+
+When a grant delivers a credential, `jita request` prints `credential: secret/<namespace>/<name> key=<key> env=<envVar>`, and `jita run` reads the `Secret` as the requester, writes it to a `0600` temporary file inside a `0700` directory, sets `JITA_CREDENTIAL_FILE` for the child command, and wipes and removes the temporary directory before releasing the request. Provider-advertised `envVar` names (such as `TALOSCONFIG`) are not exported by default so a provider cannot steer arbitrary local application configuration variables; pass `--allow-credential-env=TALOSCONFIG` to opt in locally. See [Security model](security.md#credential-delivery).
 
 ### Wiring the controller
 

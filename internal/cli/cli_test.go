@@ -231,6 +231,7 @@ func TestCLIIntegration(t *testing.T) {
 	var vapBinding, catalogStatusBinding admissionv1.ValidatingAdmissionPolicyBinding
 	applyDocs(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "policy", "validatingadmissionpolicy.yaml"),
 		&vap, &vapBinding, &catalogStatusVAP, &catalogStatusBinding)
+	waitForValidatingAdmissionPolicy(t, ctx, adminClient)
 
 	var requesterRole rbacv1.Role
 	var requesterBinding rbacv1.RoleBinding
@@ -907,4 +908,37 @@ func TestCLIIntegration(t *testing.T) {
 			t.Fatalf("expected request %s to be released even after non-zero exit", reqName2)
 		}
 	})
+}
+
+func waitForValidatingAdmissionPolicy(t *testing.T, ctx context.Context, c client.Client) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		probe := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "vap-probe-", Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "jita", Name: "jita-requester"},
+				RequesterUID: "00000000-0000-0000-0000-000000000000",
+				Subject: v1alpha1.SubjectDetails{
+					Entry: "jita-requester",
+					Claims: map[string]v1alpha1.ClaimRecord{
+						"username": {Matched: "system:serviceaccount:jita:jita-requester"},
+					},
+				},
+				Grant:  "not-a-real-grant",
+				Target: "app",
+				Reason: "probe",
+			},
+		}
+		err := c.Create(ctx, probe)
+		if err != nil {
+			if strings.Contains(err.Error(), "ValidatingAdmissionPolicy") {
+				return
+			}
+			t.Fatalf("unexpected error probing VAP: %v", err)
+		}
+		_ = c.Delete(ctx, probe)
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for ValidatingAdmissionPolicy to become active")
 }

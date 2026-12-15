@@ -197,6 +197,7 @@ spec:
         object.?status.?approvedAt != oldObject.?status.?approvedAt ||
         object.?status.?provider != oldObject.?status.?provider ||
         object.?status.?grantRef != oldObject.?status.?grantRef ||
+        object.?status.?credential != oldObject.?status.?credential ||
         object.?status.?grantedAt != oldObject.?status.?grantedAt ||
         object.?status.?expiresAt != oldObject.?status.?expiresAt ||
         object.?status.?conditions != oldObject.?status.?conditions
@@ -232,6 +233,7 @@ spec:
         variables.newPhase in ['Denied', 'Released', 'Expired'] &&
         object.?status.?approvedAt == oldObject.?status.?approvedAt &&
         object.?status.?grantRef == oldObject.?status.?grantRef &&
+        object.?status.?credential == oldObject.?status.?credential &&
         object.?status.?grantedAt == oldObject.?status.?grantedAt &&
         object.?status.?expiresAt == oldObject.?status.?expiresAt &&
         !variables.approvalsChanged &&
@@ -556,7 +558,13 @@ spec:
       message: "status.provider is immutable once set and may only be set to the catalog grant's provider by that provider's controller"
     - expression: >-
         !variables.isStatus || variables.isController || variables.isOwnerlessEnd || !variables.controllerFieldsChanged
-      message: "only a registered AccessProvider controller for this request can set status.approvedAt, status.provider, status.grantRef, status.grantedAt, status.expiresAt, and status.conditions"
+      message: "only a registered AccessProvider controller for this request can set status.approvedAt, status.provider, status.grantRef, status.credential, status.grantedAt, status.expiresAt, and status.conditions"
+    - expression: >-
+        !variables.isStatus ||
+        !has(object.status) ||
+        !has(object.status.credential) ||
+        object.status.credential.secretRef.namespace == variables.storedSpec.requester.namespace
+      message: "status.credential.secretRef.namespace must match spec.requester.namespace"
     - expression: >-
         !variables.isStatus || variables.isController || variables.isOwnerlessEnd ||
         variables.oldPhase == variables.newPhase ||

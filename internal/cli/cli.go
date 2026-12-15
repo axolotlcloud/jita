@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +21,8 @@ import (
 
 	"github.com/spf13/cobra"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -31,6 +35,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/pkg/provider/credential"
 )
 
 // ExitError carries a specific process exit code without necessarily printing
@@ -132,6 +137,9 @@ func (a *App) kubeClient() (client.WithWatch, *rest.Config, error) {
 	}
 	scheme := runtime.NewScheme()
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return nil, nil, err
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
 		return nil, nil, err
 	}
 	c, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
@@ -323,6 +331,19 @@ func (a *App) createRequest(ctx context.Context, c client.Client, cfg *rest.Conf
 	return ar, nil
 }
 
+func isReadyDecision(ar *v1alpha1.AccessRequest) bool {
+	if ar.Status.Phase.IsTerminal() {
+		return true
+	}
+	if ar.Status.Phase != v1alpha1.PhaseGranted {
+		return false
+	}
+	if cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionCredentialPublished); cond != nil && cond.Status != metav1.ConditionTrue {
+		return false
+	}
+	return true
+}
+
 func waitForDecision(ctx context.Context, c client.WithWatch, namespace, name string) (*v1alpha1.AccessRequest, error) {
 	key := types.NamespacedName{Namespace: namespace, Name: name}
 
@@ -331,7 +352,7 @@ func waitForDecision(ctx context.Context, c client.WithWatch, namespace, name st
 		if err := c.Get(ctx, key, &current); err != nil {
 			return nil, err
 		}
-		if current.Status.Phase == v1alpha1.PhaseGranted || current.Status.Phase.IsTerminal() {
+		if isReadyDecision(&current) {
 			return &current, nil
 		}
 
@@ -380,7 +401,7 @@ func consumeWatch(ctx context.Context, watcher watch.Interface, name string) (*v
 				if !ok {
 					continue
 				}
-				if ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase.IsTerminal() {
+				if isReadyDecision(ar) {
 					return ar, false, nil
 				}
 			}
@@ -453,6 +474,9 @@ func (a *App) newRequestCmd() *cobra.Command {
 			if decided.Status.Phase != v1alpha1.PhaseGranted {
 				return &ExitError{Code: 1}
 			}
+			if decided.Status.Credential != nil {
+				_, _ = fmt.Fprintln(a.Stdout, formatCredential(decided.Status.Credential))
+			}
 			return nil
 		},
 	}
@@ -483,13 +507,18 @@ func (a *App) newReleaseCmd() *cobra.Command {
 }
 
 func (a *App) newRunCmd() *cobra.Command {
-	return &cobra.Command{
+	var allowCredEnv []string
+	cmd := &cobra.Command{
 		Use:   "run <grant> [target] <duration> <reason> -- <command...>",
 		Short: "Request access, run a command once granted, and always release afterwards",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dash := cmd.ArgsLenAtDash()
 			if dash < 0 || dash >= len(args) {
 				return errors.New("usage: jita run <grant> [target] <duration> <reason> -- <command...>")
+			}
+			allowedEnvSet, err := parseAllowedCredentialEnvVars(allowCredEnv)
+			if err != nil {
+				return err
 			}
 			params, err := parseRequestArgs(args[:dash])
 			if err != nil {
@@ -531,7 +560,20 @@ func (a *App) newRunCmd() *cobra.Command {
 
 			_, _ = fmt.Fprintf(a.Stderr, "jita: %s %s\n", safe(ar.Name), formatResult(decided))
 
+			var extraEnv map[string]string
+			if decided.Status.Credential != nil {
+				var cleanup func()
+				extraEnv, cleanup, err = materializeCredential(cmd.Context(), c, decided, allowedEnvSet)
+				if err != nil {
+					return err
+				}
+				defer cleanup()
+			}
+
 			sub := exec.CommandContext(cmd.Context(), command[0], command[1:]...)
+			if len(extraEnv) > 0 {
+				sub.Env = mergeEnv(os.Environ(), extraEnv)
+			}
 			sub.Stdin = a.Stdin
 			sub.Stdout = a.Stdout
 			sub.Stderr = a.Stderr
@@ -550,6 +592,9 @@ func (a *App) newRunCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringSliceVar(&allowCredEnv, "allow-credential-env", nil,
+		"Explicitly allow the provider's advertised credential environment variable (for example TALOSCONFIG); by default only JITA_CREDENTIAL_FILE is set")
+	return cmd
 }
 
 // childWaitDelay is how long jita run waits for the command to exit after
@@ -967,4 +1012,386 @@ func formatShortDuration(d time.Duration) string {
 	default:
 		return fmt.Sprintf("%dd", int(d.Hours()/24))
 	}
+}
+
+//nolint:gosec // environment variable name, not a secret value
+const credentialFileEnvVar = "JITA_CREDENTIAL_FILE"
+
+var blockedCredentialEnvPrefixes = []string{
+	"LD_",
+	"DYLD_",
+	"BASH_FUNC_",
+}
+
+var blockedCredentialEnvVars = map[string]struct{}{
+	credentialFileEnvVar: {},
+	"PATH":               {},
+	"HOME":               {},
+	"SHELL":              {},
+	"USER":               {},
+	"LOGNAME":            {},
+	"IFS":                {},
+	"ENV":                {},
+	"BASH_ENV":           {},
+	"TMPDIR":             {},
+	"TEMP":               {},
+	"TMP":                {},
+	"PWD":                {},
+	"OLDPWD":             {},
+	"GOCACHE":            {},
+	"GOPATH":             {},
+	"GOFLAGS":            {},
+	"GOROOT":             {},
+	"PYTHONPATH":         {},
+	"PYTHONSTARTUP":      {},
+	"PERL5LIB":           {},
+	"PERL5OPT":           {},
+	"RUBYLIB":            {},
+	"RUBYOPT":            {},
+	"NODE_OPTIONS":       {},
+	"NODE_PATH":          {},
+	"JAVA_TOOL_OPTIONS":  {},
+	"CLASSPATH":          {},
+	"GIT_SSH":            {},
+	"GIT_SSH_COMMAND":    {},
+	"GIT_EXEC_PATH":      {},
+	"SSH_AUTH_SOCK":      {},
+	"HTTP_PROXY":         {},
+	"HTTPS_PROXY":        {},
+	"ALL_PROXY":          {},
+	"NO_PROXY":           {},
+	"SSL_CERT_FILE":      {},
+	"SSL_CERT_DIR":       {},
+}
+
+func formatCredential(cred *v1alpha1.CredentialRef) string {
+	out := fmt.Sprintf("credential: secret/%s/%s key=%s",
+		safe(cred.SecretRef.Namespace), safe(cred.SecretRef.Name), safe(cred.Key))
+	if cred.EnvVar != "" {
+		out += " env=" + safe(cred.EnvVar)
+	}
+	return out
+}
+
+func validateCredentialKey(key string) error {
+	if key == "" || key == "." || key == ".." {
+		return fmt.Errorf("invalid credential key %q", key)
+	}
+	for i := range len(key) {
+		c := key[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return fmt.Errorf("invalid credential key %q", key)
+	}
+	return nil
+}
+
+func validateCredentialEnvVar(name string) error {
+	if name == "" {
+		return nil
+	}
+	for i := range len(name) {
+		c := name[i]
+		isUpper := c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isUpper {
+			return fmt.Errorf("invalid credential envVar %q", name)
+		}
+		if !isUpper && !isDigit && c != '_' {
+			return fmt.Errorf("invalid credential envVar %q", name)
+		}
+	}
+	for _, prefix := range blockedCredentialEnvPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return fmt.Errorf("credential envVar %q is not allowed", name)
+		}
+	}
+	if _, blocked := blockedCredentialEnvVars[name]; blocked {
+		return fmt.Errorf("credential envVar %q is not allowed", name)
+	}
+	return nil
+}
+
+func parseAllowedCredentialEnvVars(names []string) (map[string]struct{}, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]struct{}, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if err := validateCredentialEnvVar(name); err != nil {
+			return nil, fmt.Errorf("--allow-credential-env: %w", err)
+		}
+		out[name] = struct{}{}
+	}
+	return out, nil
+}
+
+func materializeCredential(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest, allowedEnvVars map[string]struct{}) (map[string]string, func(), error) {
+	cred := ar.Status.Credential
+	if cred == nil {
+		return nil, func() {}, nil
+	}
+	if cred.SecretRef.Namespace == "" || cred.SecretRef.Name == "" {
+		return nil, nil, errors.New("status.credential.secretRef is incomplete")
+	}
+	if cred.SecretRef.Namespace != ar.Spec.Requester.Namespace {
+		return nil, nil, fmt.Errorf("credential Secret namespace %q does not match requester namespace %q",
+			cred.SecretRef.Namespace, ar.Spec.Requester.Namespace)
+	}
+	if err := validateCredentialKey(cred.Key); err != nil {
+		return nil, nil, err
+	}
+	if err := validateCredentialEnvVar(cred.EnvVar); err != nil {
+		return nil, nil, err
+	}
+
+	if ar.Spec.Released {
+		return nil, nil, fmt.Errorf("AccessRequest %s has been released", ar.Name)
+	}
+	if ar.Status.ExpiresAt != nil && !time.Now().Before(ar.Status.ExpiresAt.Time) {
+		return nil, nil, fmt.Errorf("AccessRequest %s has expired", ar.Name)
+	}
+
+	verifiedAR := ar
+	twoPhase := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionCredentialPublished) != nil
+	if twoPhase {
+		var err error
+		verifiedAR, err = waitForPublishedRequest(ctx, c, ar)
+		if err != nil {
+			return nil, nil, err
+		}
+		cred = verifiedAR.Status.Credential
+	}
+
+	var sec corev1.Secret
+	secKey := types.NamespacedName{
+		Namespace: cred.SecretRef.Namespace,
+		Name:      cred.SecretRef.Name,
+	}
+	if err := fetchCredentialSecret(ctx, c, verifiedAR, secKey, &sec); err != nil {
+		return nil, nil, fmt.Errorf("read credential Secret %s/%s: %w",
+			cred.SecretRef.Namespace, cred.SecretRef.Name, err)
+	}
+	if err := credential.MatchesRequestMetadata(&sec, verifiedAR, verifiedAR.Status.Provider); err != nil {
+		return nil, nil, fmt.Errorf("credential Secret %s/%s failed verification for AccessRequest %s: %w",
+			cred.SecretRef.Namespace, cred.SecretRef.Name, verifiedAR.Name, err)
+	}
+	if twoPhase {
+		if _, err := verifyPublishedRequestOnce(ctx, c, verifiedAR); err != nil {
+			return nil, nil, err
+		}
+	}
+	payload, ok := sec.Data[cred.Key]
+	if !ok {
+		return nil, nil, fmt.Errorf("credential Secret %s/%s is missing key %q",
+			cred.SecretRef.Namespace, cred.SecretRef.Name, cred.Key)
+	}
+
+	dir, err := os.MkdirTemp("", "jita-cred-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create credential temp directory: %w", err)
+	}
+
+	credFile, err := writeCredentialFile(dir, cred.Key, payload)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, nil, err
+	}
+
+	path := filepath.Join(dir, cred.Key)
+	env := map[string]string{
+		credentialFileEnvVar: path,
+	}
+	if cred.EnvVar != "" {
+		if _, allowed := allowedEnvVars[cred.EnvVar]; allowed {
+			env[cred.EnvVar] = path
+		}
+	}
+
+	payloadLen := len(payload)
+	cleanup := func() {
+		wipeAndRemoveCredentialDir(dir, credFile, payloadLen)
+	}
+	return env, cleanup, nil
+}
+
+func checkLivePublishedRequest(expected, live *v1alpha1.AccessRequest) (ready bool, err error) {
+	if live.UID != expected.UID || !live.DeletionTimestamp.IsZero() {
+		return false, fmt.Errorf("AccessRequest %s was deleted or replaced", expected.Name)
+	}
+	if live.Spec.Released {
+		return false, fmt.Errorf("AccessRequest %s has been released", expected.Name)
+	}
+	if live.Status.Phase != v1alpha1.PhaseGranted {
+		return false, fmt.Errorf("AccessRequest %s is no longer granted (phase %s)", expected.Name, live.Status.Phase)
+	}
+	if live.Status.ExpiresAt == nil || !time.Now().Before(live.Status.ExpiresAt.Time) {
+		return false, fmt.Errorf("AccessRequest %s has expired", expected.Name)
+	}
+	if live.Status.Credential == nil || expected.Status.Credential == nil || *live.Status.Credential != *expected.Status.Credential {
+		return false, fmt.Errorf("AccessRequest %s credential reference changed", expected.Name)
+	}
+	cond := meta.FindStatusCondition(live.Status.Conditions, v1alpha1.ConditionCredentialPublished)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		return false, nil
+	}
+	if cond.ObservedGeneration != 0 && cond.ObservedGeneration != live.Generation {
+		return false, nil
+	}
+	return true, nil
+}
+
+func verifyPublishedRequestOnce(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest) (*v1alpha1.AccessRequest, error) {
+	if ar.Namespace == "" || ar.Name == "" {
+		return nil, errors.New("AccessRequest namespace and name are required for live publication verification")
+	}
+	var live v1alpha1.AccessRequest
+	if err := c.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: ar.Name}, &live); err != nil {
+		return nil, fmt.Errorf("verify live AccessRequest %s: %w", ar.Name, err)
+	}
+	ready, err := checkLivePublishedRequest(ar, &live)
+	if err != nil {
+		return nil, err
+	}
+	if !ready {
+		return nil, fmt.Errorf("credential for AccessRequest %s is not published and verified", ar.Name)
+	}
+	return &live, nil
+}
+
+// waitForPublishedRequest waits until a two-phase AccessRequest reports live
+// CredentialPublished=True on the same unreleased, unexpired Granted request
+// before allowing the CLI to read or materialize the Secret.
+func waitForPublishedRequest(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest) (*v1alpha1.AccessRequest, error) {
+	if ar.Namespace == "" || ar.Name == "" {
+		return nil, errors.New("AccessRequest namespace and name are required for live publication verification")
+	}
+	const (
+		maxWait = 5 * time.Second
+		poll    = 50 * time.Millisecond
+	)
+	key := types.NamespacedName{Namespace: ar.Namespace, Name: ar.Name}
+	deadline := time.Now().Add(maxWait)
+	for {
+		var live v1alpha1.AccessRequest
+		if err := c.Get(ctx, key, &live); err != nil {
+			return nil, fmt.Errorf("verify live AccessRequest %s: %w", ar.Name, err)
+		}
+		ready, err := checkLivePublishedRequest(ar, &live)
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			return &live, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("credential for AccessRequest %s was not published and verified before deadline", ar.Name)
+		}
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// fetchCredentialSecret reads the delivered Secret, briefly retrying Forbidden
+// responses while RBAC propagation completes on an already verified grant.
+func fetchCredentialSecret(ctx context.Context, c client.Client, ar *v1alpha1.AccessRequest, secKey types.NamespacedName, out *corev1.Secret) error {
+	const (
+		maxWait = 5 * time.Second
+		poll    = 50 * time.Millisecond
+	)
+	twoPhase := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionCredentialPublished) != nil
+	deadline := time.Now().Add(maxWait)
+	for {
+		err := c.Get(ctx, secKey, out)
+		if err == nil || !apierrors.IsForbidden(err) {
+			return err
+		}
+		if ar.Namespace != "" && ar.Name != "" {
+			var cur v1alpha1.AccessRequest
+			if getErr := c.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: ar.Name}, &cur); getErr == nil {
+				if twoPhase {
+					if _, checkErr := checkLivePublishedRequest(ar, &cur); checkErr != nil {
+						return checkErr
+					}
+				} else if cur.Status.Phase != v1alpha1.PhaseGranted {
+					return err
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func writeCredentialFile(dir, name string, payload []byte) (*os.File, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open credential temp directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// Keep the original O_EXCL file handle open (O_CLOEXEC by default in Go so
+	// child processes never inherit it) so cleanup wipes the original inode
+	// without ever reopening a child-controlled path.
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create credential file: %w", err)
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("write credential file: %w", err)
+	}
+	return f, nil
+}
+
+func wipeAndRemoveCredentialDir(dir string, f *os.File, payloadLen int) {
+	if f != nil {
+		if payloadLen > 0 {
+			zeros := make([]byte, payloadLen)
+			_, _ = f.WriteAt(zeros, 0)
+		}
+		_ = f.Truncate(0)
+		_ = f.Close()
+	}
+	_ = os.RemoveAll(dir)
+}
+
+func mergeEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, replace := overrides[k]; replace {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
 }

@@ -1319,10 +1319,16 @@ func TestPendingApprovalRecordsApprovedAtAndRetriesPastDeadline(t *testing.T) {
 		t.Fatalf("after Pending->Approved: phase=%q approvedAt=%v, want Approved and %v", got.Status.Phase, got.Status.ApprovedAt, now)
 	}
 
-	// Advance clock past the 1h pending deadline; first Grant attempt fails transiently.
+	// Advance clock past the 1h pending deadline; first Grant attempt fails
+	// transiently after prepareGrant set status.expiresAt, so it schedules an
+	// expiry-capped requeue instead of returning a bare error.
 	now = created.Add(65 * time.Minute)
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err == nil {
-		t.Fatal("expected transient Grant error on first attempt")
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)})
+	if err != nil {
+		t.Fatalf("expected expiry-capped requeue (nil error) on transient Grant failure, got %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("expected positive RequeueAfter on transient Grant failure, got %s", res.RequeueAfter)
 	}
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &got); err != nil {
 		t.Fatalf("get request after failed grant: %v", err)
