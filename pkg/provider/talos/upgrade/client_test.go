@@ -2708,7 +2708,7 @@ func TestRPCGuardApplyConfigurationNoRebootAndCOSIAllowlist(t *testing.T) {
 		defer lc.guard.setUpgradeK8sMutation(false, nil)
 
 		disallowedModes := []machine.ApplyConfigurationRequest_Mode{
-			machine.ApplyConfigurationRequest_REBOOT,
+			machine.ApplyConfigurationRequest_REBOOT, //nolint:staticcheck // explicitly verify deprecated REBOOT mode is rejected
 			machine.ApplyConfigurationRequest_AUTO,
 			machine.ApplyConfigurationRequest_STAGED,
 			machine.ApplyConfigurationRequest_TRY,

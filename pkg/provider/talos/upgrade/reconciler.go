@@ -979,7 +979,7 @@ func (r *Reconciler) ensureFinalizer(ctx context.Context, u *v1alpha1.TalosUpgra
 	candidate := u.DeepCopy()
 	base := candidate.DeepCopy()
 	controllerutil.AddFinalizer(candidate, TalosUpgradeFinalizer)
-	err := r.Client.Patch(writeCtx, candidate, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	err := r.Patch(writeCtx, candidate, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	if err == nil {
 		u.Finalizers = slices.Clone(candidate.Finalizers)
 		u.ResourceVersion = candidate.ResourceVersion
@@ -1024,7 +1024,7 @@ func (r *Reconciler) removeFinalizer(ctx context.Context, u *v1alpha1.TalosUpgra
 		}
 		base := candidate.DeepCopy()
 		controllerutil.RemoveFinalizer(candidate, TalosUpgradeFinalizer)
-		err := r.Client.Patch(writeCtx, candidate, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+		err := r.Patch(writeCtx, candidate, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 		if err == nil {
 			u.Finalizers = slices.Clone(candidate.Finalizers)
 			u.ResourceVersion = candidate.ResourceVersion
