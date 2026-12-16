@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	cosiapi "github.com/cosi-project/runtime/api/v1alpha1"
 	cosires "github.com/cosi-project/runtime/pkg/resource"
 	"github.com/cosi-project/runtime/pkg/state/impl/inmem"
 	cosipbserver "github.com/cosi-project/runtime/pkg/state/protobuf/server"
@@ -1573,9 +1574,14 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 	cp2Srv.peers = peers
 	cp3Srv.peers = peers
 
-	cp1Addr := startFakeTalosServerOnAddr(t, "127.0.0.1:0", pki, cp1Srv, nil)
-	cp2Addr := startFakeTalosServerOnAddr(t, "127.0.0.2:0", pki, cp2Srv, nil)
-	cp3Addr := startFakeTalosServerOnAddr(t, "127.0.0.3:0", pki, cp3Srv, nil)
+	cosiPeers := map[string]cosiapi.StateServer{
+		"127.0.0.1": cosipbserver.NewState(seedSystemInfoState(t, ctx, "uuid-cp-1")),
+		"127.0.0.2": cosipbserver.NewState(seedSystemInfoState(t, ctx, "uuid-cp-2")),
+		"127.0.0.3": cosipbserver.NewState(seedSystemInfoState(t, ctx, "uuid-cp-3")),
+	}
+	cp1Addr := startFakeTalosServerOnAddr(t, "127.0.0.1:0", pki, cp1Srv, &routingCOSIStateServer{local: cosiPeers["127.0.0.1"], peers: cosiPeers})
+	cp2Addr := startFakeTalosServerOnAddr(t, "127.0.0.2:0", pki, cp2Srv, &routingCOSIStateServer{local: cosiPeers["127.0.0.2"], peers: cosiPeers})
+	cp3Addr := startFakeTalosServerOnAddr(t, "127.0.0.3:0", pki, cp3Srv, &routingCOSIStateServer{local: cosiPeers["127.0.0.3"], peers: cosiPeers})
 
 	// Seed Kubernetes Nodes: cp-1 is NotReady; cp-2 and cp-3 are Ready.
 	seedNode := func(name, ip string, ready bool) {
@@ -1779,6 +1785,7 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 			FromVersion:  "v1.10.9",
 			ToVersion:    "v1.11.0",
 			NodeIdentity: "cp-1",
+			HardwareUUID: "uuid-cp-1",
 			DispatchedAt: &disp,
 		}},
 	}
@@ -1787,7 +1794,8 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 	}
 
 	// Verify shipped RBAC on the controller-owned boot lineage ConfigMap:
-	// - controllerClient can create, get, and update jita-system/jita-talos-boot-lineage;
+	// - controllerClient can create, get, and update jita-system/jita-talos-boot-lineage,
+	//   but cannot patch it (unused verb dropped);
 	// - jita-web can only get it (update is Forbidden);
 	// - requester (agentClient) gets Forbidden on get/create/update/delete.
 	webSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-web", Namespace: "jita-system"}}
@@ -1804,6 +1812,7 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		},
 	}
 	if err := talos.SetBootLineageEntry(lineageCM, talos.BootLineageEntry{
+		HardwareUUID:    "uuid-cp-1",
 		NodeIdentity:    "cp-1",
 		TalosUpgradeUID: origUpg.UID,
 		Operation:       v1alpha1.TalosOperationUpgradeOS,
@@ -1818,6 +1827,17 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		t.Fatalf("expected controllerClient Create on boot lineage ConfigMap allowed under shipped RBAC: %v", err)
 	}
 	var gotCM corev1.ConfigMap
+	if err := controllerClient.Get(ctx, talos.BootLineageKey(), &gotCM); err != nil {
+		t.Fatalf("expected controllerClient Get on boot lineage ConfigMap allowed under shipped RBAC: %v", err)
+	}
+	patchedCM := gotCM.DeepCopy()
+	if patchedCM.Annotations == nil {
+		patchedCM.Annotations = map[string]string{}
+	}
+	patchedCM.Annotations["test"] = "patch-forbidden"
+	if err := controllerClient.Patch(ctx, patchedCM, client.MergeFrom(&gotCM)); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected controllerClient Patch on boot lineage ConfigMap Forbidden (unused verb dropped), got %v", err)
+	}
 	if err := agentClient.Get(ctx, talos.BootLineageKey(), &gotCM); !apierrors.IsForbidden(err) {
 		t.Fatalf("expected requester Get on boot lineage ConfigMap Forbidden, got %v", err)
 	}
@@ -1913,7 +1933,7 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 	}
 	if rbWithEv.Status.Rollback == nil || rbWithEv.Status.Rollback.TargetUpgradeUID != origUpg.UID ||
 		rbWithEv.Status.Rollback.CurrentVersion != "v1.11.0" || rbWithEv.Status.Rollback.RollbackVersion != "v1.10.9" ||
-		rbWithEv.Status.Rollback.NodeIdentity != "cp-1" {
+		rbWithEv.Status.Rollback.NodeIdentity != "cp-1" || rbWithEv.Status.Rollback.HardwareUUID != "uuid-cp-1" {
 		t.Fatalf("expected Rollback read-only evidence populated via API server, got %+v (msg=%q)", rbWithEv.Status.Rollback, rbWithEv.Status.Message)
 	}
 
@@ -2036,8 +2056,8 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 	if err := controllerClient.Get(ctx, talos.BootLineageKey(), &finalCM); err != nil {
 		t.Fatalf("read final boot lineage ConfigMap: %v", err)
 	}
-	finalEntry, ok, err := talos.GetBootLineageEntry(&finalCM, "cp-1")
-	if err != nil || !ok || finalEntry.TalosUpgradeUID != rbDone.UID || finalEntry.Operation != v1alpha1.TalosOperationRollback {
+	finalEntry, ok, err := talos.GetBootLineageEntry(&finalCM, "uuid-cp-1")
+	if err != nil || !ok || finalEntry.TalosUpgradeUID != rbDone.UID || finalEntry.Operation != v1alpha1.TalosOperationRollback || finalEntry.NodeIdentity != "cp-1" {
 		t.Fatalf("expected boot lineage updated to Rollback %s, got entry=%+v ok=%v err=%v", rbDone.UID, finalEntry, ok, err)
 	}
 	if err := admin.Delete(ctx, &rbDone); err != nil {

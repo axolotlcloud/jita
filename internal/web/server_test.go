@@ -2563,6 +2563,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		},
 	}
 	if err := talos.SetBootLineageEntry(lineageCM, talos.BootLineageEntry{
+		HardwareUUID:    "uuid-cp-1",
 		NodeIdentity:    "cp-1",
 		TalosUpgradeUID: upgDone.UID,
 		Operation:       v1alpha1.TalosOperationUpgradeOS,
@@ -2582,6 +2583,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 			FromVersion:  "v1.10.9",
 			ToVersion:    "v1.11.0",
 			NodeIdentity: "cp-1",
+			HardwareUUID: "uuid-cp-1",
 			DispatchedAt: &upgDoneDispatchedAt,
 		}},
 	}
@@ -2636,6 +2638,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		RollbackVersion:  "v1.10.9",
 		BootID:           "boot-time:1700000001",
 		NodeIdentity:     "cp-1",
+		HardwareUUID:     "uuid-cp-1",
 		ServiceHealth:    "unhealthy: kubelet failed",
 		KubeNodeName:     "cp-1",
 		KubeNodeReady:    "False",
@@ -2655,6 +2658,8 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		"Rollback",
 		"cp-1 (10.0.0.1:50000)",
 		"Node identity",
+		"Hardware UUID",
+		"uuid-cp-1",
 		"does not cordon or drain",
 		"v1.11.0 -&gt; v1.10.9",
 		"upgrade-os-done",
@@ -2753,6 +2758,7 @@ func TestTalosRollbackApprovalIdentityAndLineageGuards(t *testing.T) {
 				FromVersion:  "v1.10.9",
 				ToVersion:    "v1.11.0",
 				NodeIdentity: "cp-1",
+				HardwareUUID: "uuid-cp-1",
 				DispatchedAt: &disp1,
 			}},
 		},
@@ -2781,6 +2787,7 @@ func TestTalosRollbackApprovalIdentityAndLineageGuards(t *testing.T) {
 				RollbackVersion:  "v1.10.9",
 				BootID:           "boot-time:1700000001",
 				NodeIdentity:     "wk-1", // mismatched against upgDone's "cp-1"
+				HardwareUUID:     "uuid-cp-1",
 				ServiceHealth:    "healthy",
 			},
 		},
@@ -2822,6 +2829,7 @@ func TestTalosRollbackApprovalIdentityAndLineageGuards(t *testing.T) {
 		},
 	}
 	if err := talos.SetBootLineageEntry(lineageCM, talos.BootLineageEntry{
+		HardwareUUID:    "uuid-cp-1",
 		NodeIdentity:    "cp-1",
 		TalosUpgradeUID: "uid-tu-os-b-deleted",
 		Operation:       v1alpha1.TalosOperationUpgradeOS,

@@ -566,15 +566,23 @@ spec:
                       type: string
                     fromVersion:
                       type: string
+                    hardwareUUID:
+                      description: |-
+                        HardwareUUID records the target node's stable SMBIOS system UUID (COSI
+                        hardware.SystemInformation) read at the dispatched endpoint before
+                        invoking a Reboot, UpgradeOS, or Rollback so boot lineage and
+                        post-operation polls stay bound to the same physical/virtual machine
+                        across hostname changes.
+                      type: string
                     message:
                       type: string
                     name:
                       type: string
                     nodeIdentity:
                       description: |-
-                        NodeIdentity records the target node's stable identity (Talos machine
-                        hostname) read at the dispatched endpoint before invoking a Reboot or
-                        UpgradeOS so post-operation polls verify the same node rebooted.
+                        NodeIdentity records the target node's reported Talos machine hostname
+                        read at the dispatched endpoint before invoking a Reboot, UpgradeOS, or
+                        Rollback for display and post-operation verification.
                       type: string
                     phase:
                       description: |-
@@ -637,6 +645,8 @@ spec:
                     type: string
                   gatheredAt:
                     format: date-time
+                    type: string
+                  hardwareUUID:
                     type: string
                   kubeNodeName:
                     type: string

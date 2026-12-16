@@ -460,13 +460,14 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 }
 
 // RollbackTargetVersions holds the verified version transition, dispatch time,
-// node identity, and endpoint extracted from the target UpgradeOS TalosUpgrade
-// for a single-node Rollback.
+// node identity (hostname and hardware UUID), and endpoint extracted from the
+// target UpgradeOS TalosUpgrade for a single-node Rollback.
 type RollbackTargetVersions struct {
 	FromVersion   Semver    // recorded pre-upgrade version (rollback destination)
 	TargetVersion Semver    // recorded upgrade target version (expected current version)
 	NodeEndpoint  string    // resolved apid endpoint for the single target node
 	NodeIdentity  string    // recorded machine hostname identity from the target UpgradeOS
+	HardwareUUID  string    // recorded stable SMBIOS hardware UUID from the target UpgradeOS
 	DispatchedAt  time.Time // recorded UpgradeOS dispatch timestamp for the target node
 }
 
@@ -545,6 +546,10 @@ func ValidateRollbackTarget(tu, target *v1alpha1.TalosUpgrade, cfg GrantConfig) 
 		return RollbackTargetVersions{}, fmt.Errorf("UpgradeOS %s/%s has no recorded nodeIdentity for node %q",
 			target.Namespace, target.Name, nodeName)
 	}
+	if nodeStatus.HardwareUUID == "" {
+		return RollbackTargetVersions{}, fmt.Errorf("UpgradeOS %s/%s has no recorded hardwareUUID for node %q",
+			target.Namespace, target.Name, nodeName)
+	}
 	if nodeStatus.FromVersion == "" {
 		return RollbackTargetVersions{}, fmt.Errorf("UpgradeOS %s/%s has no recorded fromVersion for node %q",
 			target.Namespace, target.Name, nodeName)
@@ -617,6 +622,13 @@ func ValidateRollbackTarget(tu, target *v1alpha1.TalosUpgrade, cfg GrantConfig) 
 			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence nodeIdentity %q does not match UpgradeOS %s/%s recorded nodeIdentity %q for node %q",
 				ev.NodeIdentity, target.Namespace, target.Name, nodeStatus.NodeIdentity, nodeName)
 		}
+		if ev.HardwareUUID == "" {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence is missing hardwareUUID for node %q", nodeName)
+		}
+		if ev.HardwareUUID != nodeStatus.HardwareUUID {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence hardwareUUID %q does not match UpgradeOS %s/%s recorded hardwareUUID %q for node %q",
+				ev.HardwareUUID, target.Namespace, target.Name, nodeStatus.HardwareUUID, nodeName)
+		}
 	}
 
 	return RollbackTargetVersions{
@@ -624,6 +636,7 @@ func ValidateRollbackTarget(tu, target *v1alpha1.TalosUpgrade, cfg GrantConfig) 
 		TargetVersion: upgradeTargetVer,
 		NodeEndpoint:  endpoint,
 		NodeIdentity:  nodeStatus.NodeIdentity,
+		HardwareUUID:  nodeStatus.HardwareUUID,
 		DispatchedAt:  nodeStatus.DispatchedAt.Time,
 	}, nil
 }
@@ -772,6 +785,7 @@ type canonicalRollbackPlan struct {
 	GatheredAt        string                  `json:"gatheredAt"`
 	BootID            string                  `json:"bootID,omitempty"`
 	NodeIdentity      string                  `json:"nodeIdentity,omitempty"`
+	HardwareUUID      string                  `json:"hardwareUUID,omitempty"`
 	ServiceHealth     string                  `json:"serviceHealth,omitempty"`
 	KubeNodeName      string                  `json:"kubeNodeName,omitempty"`
 	KubeNodeReady     string                  `json:"kubeNodeReady,omitempty"`
@@ -1010,6 +1024,9 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 		if ev.NodeIdentity == "" {
 			return nil, fmt.Errorf("rollback evidence is missing nodeIdentity for node %q", targetNode)
 		}
+		if ev.HardwareUUID == "" {
+			return nil, fmt.Errorf("rollback evidence is missing hardwareUUID for node %q", targetNode)
+		}
 		peerEndpoints := make([]canonicalPlanNode, 0, len(cfg.Endpoints))
 		for _, n := range SortedEndpointNames(cfg.Endpoints) {
 			if n == targetNode {
@@ -1046,6 +1063,7 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 			GatheredAt:        ev.GatheredAt.UTC().Truncate(time.Second).Format(time.RFC3339),
 			BootID:            ev.BootID,
 			NodeIdentity:      ev.NodeIdentity,
+			HardwareUUID:      ev.HardwareUUID,
 			ServiceHealth:     ev.ServiceHealth,
 			KubeNodeName:      ev.KubeNodeName,
 			KubeNodeReady:     ev.KubeNodeReady,

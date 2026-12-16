@@ -257,6 +257,7 @@ type TalosRollbackEvidence struct {
 	GatheredAt       metav1.Time                 `json:"gatheredAt"`
 	BootID           string                      `json:"bootID,omitempty"`
 	NodeIdentity     string                      `json:"nodeIdentity,omitempty"`
+	HardwareUUID     string                      `json:"hardwareUUID,omitempty"`
 	ServiceHealth    string                      `json:"serviceHealth,omitempty"`
 	KubeNodeName     string                      `json:"kubeNodeName,omitempty"`
 	KubeNodeReady    string                      `json:"kubeNodeReady,omitempty"`
@@ -344,10 +345,16 @@ type TalosUpgradeNodeStatus struct {
 	// dispatching a Reboot or UpgradeOS so the controller proves the node
 	// actually rebooted before advancing to the next node.
 	PreBootID string `json:"preBootID,omitempty"`
-	// NodeIdentity records the target node's stable identity (Talos machine
-	// hostname) read at the dispatched endpoint before invoking a Reboot or
-	// UpgradeOS so post-operation polls verify the same node rebooted.
+	// NodeIdentity records the target node's reported Talos machine hostname
+	// read at the dispatched endpoint before invoking a Reboot, UpgradeOS, or
+	// Rollback for display and post-operation verification.
 	NodeIdentity string `json:"nodeIdentity,omitempty"`
+	// HardwareUUID records the target node's stable SMBIOS system UUID (COSI
+	// hardware.SystemInformation) read at the dispatched endpoint before
+	// invoking a Reboot, UpgradeOS, or Rollback so boot lineage and
+	// post-operation polls stay bound to the same physical/virtual machine
+	// across hostname changes.
+	HardwareUUID string `json:"hardwareUUID,omitempty"`
 	// DispatchedAt is persisted immediately before invoking a mutating Talos
 	// RPC (UpgradeOS, UpgradeK8s, Reboot, or EtcdSnapshot) so a controller
 	// restart or failed status write never replays the operation.

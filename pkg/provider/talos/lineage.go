@@ -46,27 +46,28 @@ func BootLineageLabels() map[string]string {
 }
 
 // BootLineageEntry records the most recent boot-entry-changing dispatch
-// (UpgradeOS or Rollback) for a single machine identified by its verified Talos
-// hostname identity.
+// (UpgradeOS or Rollback) for a single machine identified by its stable SMBIOS
+// hardware UUID (with the Talos hostname recorded alongside for display).
 type BootLineageEntry struct {
-	NodeIdentity    string                         `json:"nodeIdentity"`
+	HardwareUUID    string                         `json:"hardwareUUID"`
+	NodeIdentity    string                         `json:"nodeIdentity,omitempty"`
 	TalosUpgradeUID types.UID                      `json:"talosUpgradeUID"`
 	Operation       v1alpha1.TalosUpgradeOperation `json:"operation"`
 	DispatchedAt    time.Time                      `json:"dispatchedAt"`
 }
 
 // BootLineageDataKey returns the deterministic, Kubernetes-safe ConfigMap data
-// key for nodeIdentity.
-func BootLineageDataKey(nodeIdentity string) string {
-	sum := sha256.Sum256([]byte(nodeIdentity))
+// key for hardwareUUID.
+func BootLineageDataKey(hardwareUUID string) string {
+	sum := sha256.Sum256([]byte(hardwareUUID))
 	return "sha256." + hex.EncodeToString(sum[:])
 }
 
 // ValidateBootLineageEntry checks that entry has all required fields for a
 // boot-entry-changing dispatch.
 func ValidateBootLineageEntry(entry BootLineageEntry) error {
-	if entry.NodeIdentity == "" {
-		return errors.New("boot lineage entry is missing nodeIdentity")
+	if entry.HardwareUUID == "" {
+		return errors.New("boot lineage entry is missing hardwareUUID")
 	}
 	if entry.TalosUpgradeUID == "" {
 		return errors.New("boot lineage entry is missing talosUpgradeUID")
@@ -80,7 +81,7 @@ func ValidateBootLineageEntry(entry BootLineageEntry) error {
 	return nil
 }
 
-// SetBootLineageEntry writes entry into cm keyed strictly by entry.NodeIdentity.
+// SetBootLineageEntry writes entry into cm keyed strictly by entry.HardwareUUID.
 func SetBootLineageEntry(cm *corev1.ConfigMap, entry BootLineageEntry) error {
 	if cm == nil {
 		return errors.New("boot lineage ConfigMap is nil")
@@ -96,48 +97,52 @@ func SetBootLineageEntry(cm *corev1.ConfigMap, entry BootLineageEntry) error {
 	if cm.Data == nil {
 		cm.Data = make(map[string]string)
 	}
-	cm.Data[BootLineageDataKey(entry.NodeIdentity)] = string(raw)
+	cm.Data[BootLineageDataKey(entry.HardwareUUID)] = string(raw)
 	return nil
 }
 
 // GetBootLineageEntry decodes and validates the boot lineage entry for
-// nodeIdentity from cm. It returns (zero, false, nil) when cm is nil or no
-// entry exists for nodeIdentity.
-func GetBootLineageEntry(cm *corev1.ConfigMap, nodeIdentity string) (BootLineageEntry, bool, error) {
-	if nodeIdentity == "" {
-		return BootLineageEntry{}, false, errors.New("nodeIdentity is empty")
+// hardwareUUID from cm. It returns (zero, false, nil) when cm is nil or no
+// entry exists for hardwareUUID.
+func GetBootLineageEntry(cm *corev1.ConfigMap, hardwareUUID string) (BootLineageEntry, bool, error) {
+	if hardwareUUID == "" {
+		return BootLineageEntry{}, false, errors.New("hardwareUUID is empty")
 	}
 	if cm == nil || len(cm.Data) == 0 {
 		return BootLineageEntry{}, false, nil
 	}
-	raw, ok := cm.Data[BootLineageDataKey(nodeIdentity)]
+	raw, ok := cm.Data[BootLineageDataKey(hardwareUUID)]
 	if !ok {
 		return BootLineageEntry{}, false, nil
 	}
 	var entry BootLineageEntry
 	if err := json.Unmarshal([]byte(raw), &entry); err != nil {
-		return BootLineageEntry{}, true, fmt.Errorf("parse boot lineage entry for node identity %q: %w", nodeIdentity, err)
+		return BootLineageEntry{}, true, fmt.Errorf("parse boot lineage entry for hardware UUID %q: %w", hardwareUUID, err)
 	}
 	if err := ValidateBootLineageEntry(entry); err != nil {
-		return BootLineageEntry{}, true, fmt.Errorf("invalid boot lineage entry for node identity %q: %w", nodeIdentity, err)
+		return BootLineageEntry{}, true, fmt.Errorf("invalid boot lineage entry for hardware UUID %q: %w", hardwareUUID, err)
 	}
-	if entry.NodeIdentity != nodeIdentity {
-		return BootLineageEntry{}, true, fmt.Errorf("boot lineage entry nodeIdentity %q does not match key identity %q",
-			entry.NodeIdentity, nodeIdentity)
+	if entry.HardwareUUID != hardwareUUID {
+		return BootLineageEntry{}, true, fmt.Errorf("boot lineage entry hardwareUUID %q does not match key hardware UUID %q",
+			entry.HardwareUUID, hardwareUUID)
 	}
 	return entry, true, nil
 }
 
 // ValidateRollbackBootLineage checks the controller-owned per-node boot lineage
 // ConfigMap for tu against target, keyed strictly by the target machine's
-// verified Talos identity (never by grant-local endpoint name or address).
+// verified hardware UUID (never by hostname, grant-local endpoint name, or
+// address).
 //
 // Before tu has recorded its own dispatch fence, the lineage entry for the
-// verified identity must exist and match target.UID (with operation UpgradeOS).
-// Missing lineage objects or missing entries fail closed (UpgradeOS runs from
-// before boot lineage tracking cannot be rolled back through jita). Once tu
-// itself has recorded its dispatch fence, live authorization checks while tu is
-// in flight require the lineage entry to equal tu.UID (operation Rollback).
+// verified hardware UUID must exist and match either target.UID (with
+// operation UpgradeOS) or tu.UID (with operation Rollback, so live
+// authorization does not revoke tu while its own lineage write is in flight
+// before status.nodes[0].dispatchedAt is persisted). Any other Rollback UID or
+// later UpgradeOS UID is rejected, and missing lineage objects or missing
+// entries fail closed. Once tu itself has recorded its dispatch fence, live
+// authorization checks while tu is in flight require the lineage entry to
+// equal tu.UID (operation Rollback).
 func ValidateRollbackBootLineage(tu, target *v1alpha1.TalosUpgrade, cm *corev1.ConfigMap) error {
 	if tu == nil || tu.Spec.Operation != v1alpha1.TalosOperationRollback || tu.Spec.Rollback == nil {
 		return errors.New("TalosUpgrade is not a Rollback operation")
@@ -163,27 +168,32 @@ func ValidateRollbackBootLineage(tu, target *v1alpha1.TalosUpgrade, cm *corev1.C
 	if targetNodeStatus == nil || targetNodeStatus.DispatchedAt == nil || targetNodeStatus.DispatchedAt.IsZero() {
 		return fmt.Errorf("UpgradeOS %s/%s never dispatched an OS upgrade to node %q", target.Namespace, target.Name, nodeName)
 	}
-	targetIdentity := targetNodeStatus.NodeIdentity
-	if targetIdentity == "" {
-		return fmt.Errorf("UpgradeOS %s/%s has no recorded nodeIdentity for node %q", target.Namespace, target.Name, nodeName)
+	targetHardwareUUID := targetNodeStatus.HardwareUUID
+	if targetHardwareUUID == "" {
+		return fmt.Errorf("UpgradeOS %s/%s has no recorded hardwareUUID for node %q", target.Namespace, target.Name, nodeName)
 	}
-	if tu.Status.Rollback != nil && tu.Status.Rollback.NodeIdentity != "" && tu.Status.Rollback.NodeIdentity != targetIdentity {
+	if tu.Status.Rollback != nil && tu.Status.Rollback.HardwareUUID != "" && tu.Status.Rollback.HardwareUUID != targetHardwareUUID {
+		return fmt.Errorf("rollback evidence hardwareUUID %q does not match UpgradeOS %s/%s recorded hardwareUUID %q",
+			tu.Status.Rollback.HardwareUUID, target.Namespace, target.Name, targetHardwareUUID)
+	}
+	targetIdentity := targetNodeStatus.NodeIdentity
+	if targetIdentity != "" && tu.Status.Rollback != nil && tu.Status.Rollback.NodeIdentity != "" && tu.Status.Rollback.NodeIdentity != targetIdentity {
 		return fmt.Errorf("rollback evidence nodeIdentity %q does not match UpgradeOS %s/%s recorded nodeIdentity %q",
 			tu.Status.Rollback.NodeIdentity, target.Namespace, target.Name, targetIdentity)
 	}
 
 	key := BootLineageKey()
 	if cm == nil {
-		return fmt.Errorf("boot lineage record %s/%s not found for node identity %q; UpgradeOS runs before boot lineage tracking cannot be rolled back through jita",
-			key.Namespace, key.Name, targetIdentity)
+		return fmt.Errorf("boot lineage record %s/%s not found for hardware UUID %q; UpgradeOS runs before boot lineage tracking cannot be rolled back through jita",
+			key.Namespace, key.Name, targetHardwareUUID)
 	}
-	entry, ok, err := GetBootLineageEntry(cm, targetIdentity)
+	entry, ok, err := GetBootLineageEntry(cm, targetHardwareUUID)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("no boot lineage entry recorded in %s/%s for node identity %q; UpgradeOS runs before boot lineage tracking cannot be rolled back through jita",
-			key.Namespace, key.Name, targetIdentity)
+		return fmt.Errorf("no boot lineage entry recorded in %s/%s for hardware UUID %q; UpgradeOS runs before boot lineage tracking cannot be rolled back through jita",
+			key.Namespace, key.Name, targetHardwareUUID)
 	}
 
 	tuDispatched := len(tu.Status.Nodes) > 0 && tu.Status.Nodes[0].DispatchedAt != nil && !tu.Status.Nodes[0].DispatchedAt.IsZero()
@@ -192,16 +202,19 @@ func ValidateRollbackBootLineage(tu, target *v1alpha1.TalosUpgrade, cm *corev1.C
 			return errors.New("dispatched Rollback TalosUpgrade has empty UID")
 		}
 		if entry.TalosUpgradeUID != tu.UID || entry.Operation != v1alpha1.TalosOperationRollback {
-			return fmt.Errorf("node identity %q boot lineage points to %s UID %q (dispatched %s), expected in-flight Rollback UID %q",
-				targetIdentity, entry.Operation, entry.TalosUpgradeUID, entry.DispatchedAt.UTC().Format(time.RFC3339), tu.UID)
+			return fmt.Errorf("hardware UUID %q boot lineage points to %s UID %q (dispatched %s), expected in-flight Rollback UID %q",
+				targetHardwareUUID, entry.Operation, entry.TalosUpgradeUID, entry.DispatchedAt.UTC().Format(time.RFC3339), tu.UID)
 		}
 		return nil
 	}
 
-	if entry.TalosUpgradeUID != target.UID || entry.Operation != v1alpha1.TalosOperationUpgradeOS {
-		return fmt.Errorf("node identity %q latest boot-entry dispatch is %s UID %q (dispatched %s), not target UpgradeOS %s/%s UID %q; bootloader alternate UKI may no longer match %s",
-			targetIdentity, entry.Operation, entry.TalosUpgradeUID, entry.DispatchedAt.UTC().Format(time.RFC3339),
-			target.Namespace, target.Name, target.UID, targetNodeStatus.FromVersion)
+	if entry.TalosUpgradeUID == target.UID && entry.Operation == v1alpha1.TalosOperationUpgradeOS {
+		return nil
 	}
-	return nil
+	if tu.UID != "" && entry.TalosUpgradeUID == tu.UID && entry.Operation == v1alpha1.TalosOperationRollback {
+		return nil
+	}
+	return fmt.Errorf("hardware UUID %q latest boot-entry dispatch is %s UID %q (dispatched %s), not target UpgradeOS %s/%s UID %q; bootloader alternate UKI may no longer match %s",
+		targetHardwareUUID, entry.Operation, entry.TalosUpgradeUID, entry.DispatchedAt.UTC().Format(time.RFC3339),
+		target.Namespace, target.Name, target.UID, targetNodeStatus.FromVersion)
 }

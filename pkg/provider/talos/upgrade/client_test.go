@@ -32,6 +32,7 @@ import (
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
 	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
+	taloshw "github.com/siderolabs/talos/pkg/machinery/resources/hardware"
 	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
 	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	talosv1alpha1 "github.com/siderolabs/talos/pkg/machinery/resources/v1alpha1"
@@ -893,13 +894,25 @@ func TestLiveClientUpgradeK8sScopeVersionsAndMutationGuard(t *testing.T) {
 	})
 }
 
+func seedSystemInfoState(t *testing.T, ctx context.Context, uuid string) *inmem.State {
+	t.Helper()
+	coreState := inmem.NewState()
+	st := cosistate.WrapCore(coreState)
+	sysInfo := taloshw.NewSystemInformation(taloshw.SystemInformationID)
+	sysInfo.TypedSpec().UUID = uuid
+	if err := st.Create(ctx, sysInfo); err != nil {
+		t.Fatalf("seed COSI SystemInformation: %v", err)
+	}
+	return coreState
+}
+
 func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 	pki := newTestPKI(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	t.Run("Talos >= 1.14 uses COSI runtime.BootID and Hostname identity", func(t *testing.T) {
-		coreState := inmem.NewState()
+	t.Run("Talos >= 1.14 uses COSI SystemInformation UUID, runtime.BootID, and Hostname identity", func(t *testing.T) {
+		coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655440001")
 		st := cosistate.WrapCore(coreState)
 		bootRes := talosruntime.NewBootID()
 		bootRes.TypedSpec().BootID = "8f9b7c6d-1111-2222-3333-444455556666"
@@ -929,18 +942,25 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 		if proof.Identity != "cp-1.internal" {
 			t.Fatalf("expected Hostname identity cp-1.internal, got %+v", proof)
 		}
+		if proof.HardwareUUID != "550e8400-e29b-41d4-a716-446655440001" {
+			t.Fatalf("expected SMBIOS hardware UUID, got %+v", proof)
+		}
 	})
 
 	t.Run("Talos 1.10-1.13 COSI access-filter PermissionDenied unsupported-type falls back to SystemStat", func(t *testing.T) {
+		coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655441109")
 		svc := &fakeMachineServer{
 			version:  "v1.10.9",
 			hostname: "cp-1109",
 			bootTime: 1712345699,
 		}
 		// Reproduce the exact gRPC error returned by Talos 1.10.9-1.13.9
-		// internal/app/resources/access.go for an unregistered COSI type.
+		// internal/app/resources/access.go for an unregistered COSI BootID type
+		// while still serving hardware.SystemInformation.
 		cosiSrv := &errCOSIStateServer{
-			getErr: status.Error(codes.PermissionDenied, `resource type "BootIDs.runtime.talos.dev" is not supported`),
+			onlyType: talosruntime.BootIDType,
+			getErr:   status.Error(codes.PermissionDenied, `resource type "BootIDs.runtime.talos.dev" is not supported`),
+			fallback: cosipbserver.NewState(coreState),
 		}
 		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiSrv)
 		factory := newLiveFactory(t, pki, nil)
@@ -954,7 +974,7 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NodeBootProof legacy PermissionDenied unsupported-type fallback: %v", err)
 		}
-		if proof.BootID != "boot-time:1712345699" || proof.Identity != "cp-1109" {
+		if proof.BootID != "boot-time:1712345699" || proof.Identity != "cp-1109" || proof.HardwareUUID != "550e8400-e29b-41d4-a716-446655441109" {
 			t.Fatalf("unexpected legacy boot proof: %+v", proof)
 		}
 	})
@@ -988,13 +1008,16 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 			`Resource Type "BootIDs.runtime.talos.dev" is not supported`,
 		}
 		for _, msg := range nearMatches {
+			coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655441110")
 			svc := &fakeMachineServer{
 				version:  "v1.14.8",
 				hostname: "cp-near-match",
 				bootTime: 1712345701,
 			}
 			cosiSrv := &errCOSIStateServer{
-				getErr: status.Error(codes.PermissionDenied, msg),
+				onlyType: talosruntime.BootIDType,
+				getErr:   status.Error(codes.PermissionDenied, msg),
+				fallback: cosipbserver.NewState(coreState),
 			}
 			addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiSrv)
 			factory := newLiveFactory(t, pki, nil)
@@ -1011,8 +1034,8 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 	})
 
 	t.Run("Talos 1.10-1.13 legacy fallback when COSI runtime.BootID is NotFound", func(t *testing.T) {
-		// Empty COSI state returns NotFound for runtime.BootID.
-		coreState := inmem.NewState()
+		// COSI state has SystemInformation but no runtime.BootID -> NotFound fallback to SystemStat.
+		coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655441111")
 		svc := &fakeMachineServer{
 			version:  "v1.10.9",
 			hostname: "cp-legacy-1",
@@ -1030,19 +1053,24 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NodeBootProof legacy NotFound fallback: %v", err)
 		}
-		if proof.BootID != "boot-time:1712345678" || proof.Identity != "cp-legacy-1" {
+		if proof.BootID != "boot-time:1712345678" || proof.Identity != "cp-legacy-1" || proof.HardwareUUID != "550e8400-e29b-41d4-a716-446655441111" {
 			t.Fatalf("unexpected legacy boot proof: %+v", proof)
 		}
 	})
 
-	t.Run("legacy fallback when COSI StateService is Unimplemented", func(t *testing.T) {
+	t.Run("legacy fallback when COSI runtime.BootID is Unimplemented", func(t *testing.T) {
+		coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655441112")
 		svc := &fakeMachineServer{
 			version:      "v1.10.9",
 			statHostname: "cp-legacy-unimpl",
 			bootTime:     1712349999,
 		}
-		// Register only MachineService (no COSI StateService -> codes.Unimplemented).
-		addr := startFakeTalosServer(t, pki, svc)
+		cosiSrv := &errCOSIStateServer{
+			onlyType: talosruntime.BootIDType,
+			getErr:   status.Error(codes.Unimplemented, "BootID not implemented"),
+			fallback: cosipbserver.NewState(coreState),
+		}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiSrv)
 		factory := newLiveFactory(t, pki, nil)
 		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-legacy-unimpl", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
 		if err != nil {
@@ -1054,17 +1082,68 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NodeBootProof legacy Unimplemented fallback: %v", err)
 		}
-		if proof.BootID != "boot-time:1712349999" || proof.Identity != "cp-legacy-unimpl" {
+		if proof.BootID != "boot-time:1712349999" || proof.Identity != "cp-legacy-unimpl" || proof.HardwareUUID != "550e8400-e29b-41d4-a716-446655441112" {
 			t.Fatalf("unexpected legacy unimpl boot proof: %+v", proof)
 		}
 	})
 
+	t.Run("unreadable or missing hardware SystemInformation fails closed", func(t *testing.T) {
+		// No COSI StateService registered -> Unimplemented must fail closed.
+		svc := &fakeMachineServer{
+			version:  "v1.10.9",
+			hostname: "cp-no-cosi",
+			bootTime: 1712345001,
+		}
+		addr := startFakeTalosServer(t, pki, svc)
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-no-cosi", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		if _, err := cli.NodeBootProof(ctx, addr); err == nil || !strings.Contains(err.Error(), "hardware system UUID") {
+			t.Fatalf("expected missing COSI SystemInformation to fail closed, got %v", err)
+		}
+
+		// Empty COSI state -> NotFound on SystemInformation must fail closed.
+		addrEmpty := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(inmem.NewState()))
+		cli2, cleanup2, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-missing-sysinfo", time.Now().Add(time.Minute), []string{addrEmpty}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup2()
+		if _, err := cli2.NodeBootProof(ctx, addrEmpty); err == nil || !strings.Contains(err.Error(), "hardware system UUID") {
+			t.Fatalf("expected NotFound SystemInformation to fail closed, got %v", err)
+		}
+	})
+
+	t.Run("empty hardware UUID in SystemInformation fails closed", func(t *testing.T) {
+		coreState := seedSystemInfoState(t, ctx, "   ")
+		svc := &fakeMachineServer{
+			version:  "v1.14.8",
+			hostname: "cp-empty-uuid",
+			bootTime: 1712345002,
+		}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-empty-uuid", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		if _, err := cli.NodeBootProof(ctx, addr); err == nil || !strings.Contains(err.Error(), "empty hardware system UUID") {
+			t.Fatalf("expected empty hardware system UUID error, got %v", err)
+		}
+	})
+
 	t.Run("missing node identity fails closed", func(t *testing.T) {
+		coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655441113")
 		svc := &fakeMachineServer{
 			version:  "v1.10.9",
 			bootTime: 1712345000,
 		}
-		addr := startFakeTalosServer(t, pki, svc)
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
 		factory := newLiveFactory(t, pki, nil)
 		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-no-id", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
 		if err != nil {
@@ -1090,12 +1169,36 @@ func writeK8sNotFound(w http.ResponseWriter, name string) {
 	})
 }
 
-type errCOSIStateServer struct {
+type routingCOSIStateServer struct {
 	cosiapi.UnimplementedStateServer
-	getErr error
+	local cosiapi.StateServer
+	peers map[string]cosiapi.StateServer
 }
 
-func (e *errCOSIStateServer) Get(context.Context, *cosiapi.GetRequest) (*cosiapi.GetResponse, error) {
+func (r *routingCOSIStateServer) Get(ctx context.Context, req *cosiapi.GetRequest) (*cosiapi.GetResponse, error) {
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		for _, key := range []string{"nodes", "node"} {
+			for _, raw := range md.Get(key) {
+				if peer, exists := r.peers[talos.EndpointHost(strings.TrimSpace(raw))]; exists {
+					return peer.Get(ctx, req)
+				}
+			}
+		}
+	}
+	return r.local.Get(ctx, req)
+}
+
+type errCOSIStateServer struct {
+	cosiapi.UnimplementedStateServer
+	onlyType string
+	getErr   error
+	fallback cosiapi.StateServer
+}
+
+func (e *errCOSIStateServer) Get(ctx context.Context, req *cosiapi.GetRequest) (*cosiapi.GetResponse, error) {
+	if e.onlyType != "" && req.GetType() != e.onlyType && e.fallback != nil {
+		return e.fallback.Get(ctx, req)
+	}
 	return nil, e.getErr
 }
 

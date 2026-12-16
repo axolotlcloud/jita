@@ -33,6 +33,7 @@ import (
 	"github.com/siderolabs/talos/pkg/machinery/config/encoder"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
 	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
+	taloshw "github.com/siderolabs/talos/pkg/machinery/resources/hardware"
 	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
 	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	talosv1alpha1 "github.com/siderolabs/talos/pkg/machinery/resources/v1alpha1"
@@ -101,15 +102,19 @@ type UpgradeK8sRequest struct {
 	AuthorizeCertRefresh func(ctx context.Context) error
 }
 
-// NodeBootProof proves both node identity and boot epoch so post-operation
-// verification cannot be fooled by either an un-rebooted node or an endpoint
-// remapped to a different machine's boot ID.
+// NodeBootProof proves both node identity (hardware UUID and hostname) and
+// boot epoch so post-operation verification and boot lineage cannot be fooled
+// by an un-rebooted node, a hostname change, or an endpoint remapped to a
+// different machine.
 type NodeBootProof struct {
 	// BootID is "boot-id:<uuid>" on Talos >= 1.14 (COSI runtime.BootID) or
 	// "boot-time:<unix-sec>" on Talos < 1.14 (MachineService.SystemStat).
 	BootID string
 	// Identity is the node's reported hostname from Talos os:reader RPCs.
 	Identity string
+	// HardwareUUID is the node's stable SMBIOS system UUID read from COSI
+	// hardware.SystemInformation via os:reader.
+	HardwareUUID string
 }
 
 // Client is the strictly bounded Talos API surface available to the Tier 2
@@ -553,7 +558,8 @@ type cosiResourceKey struct {
 var allowedCOSIResources = map[rpcOperation]map[string]map[cosiResourceKey]struct{}{
 	rpcOpRead: {
 		"/cosi.resource.State/Get": {
-			{talosruntime.NamespaceName, talosruntime.BootIDType}: {},
+			{talosruntime.NamespaceName, talosruntime.BootIDType}:  {},
+			{taloshw.NamespaceName, taloshw.SystemInformationType}: {},
 		},
 	},
 	rpcOpUpgradeK8sDryRun: {
@@ -883,10 +889,12 @@ func (c *liveClient) NodeVersion(ctx context.Context, endpoint string) (string, 
 	return "", fmt.Errorf("no Talos version reported by %s", endpoint)
 }
 
-// NodeBootProof reads both stable node identity (hostname) and a boot-epoch
-// token using only os:reader RPCs. On Talos >= 1.14 it prefers COSI
-// runtime.BootID ("boot-id:<uuid>"); when that resource is absent or
-// unimplemented on Talos < 1.14 (for example 1.10.9–1.13.x), it falls back to
+// NodeBootProof reads stable hardware identity (SMBIOS system UUID from COSI
+// hardware.SystemInformation), hostname (for display), and a boot-epoch token
+// using only os:reader RPCs. It fails closed if the hardware UUID cannot be
+// read or is empty. On Talos >= 1.14 it prefers COSI runtime.BootID
+// ("boot-id:<uuid>"); when that resource is absent or unimplemented on Talos
+// < 1.14 (for example 1.10.9–1.13.x), it falls back to
 // MachineService.SystemStat BootTime ("boot-time:<unix-sec>").
 func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error) {
 	if c.guard != nil {
@@ -907,6 +915,19 @@ func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBo
 		if code != codes.Unimplemented && code != codes.NotFound {
 			return NodeBootProof{}, fmt.Errorf("query hostname on %s: %w", endpoint, err)
 		}
+	}
+
+	sysInfo, err := safe.StateGet[*taloshw.SystemInformation](
+		nodeCtx,
+		c.raw.COSI,
+		taloshw.NewSystemInformation(taloshw.SystemInformationID).Metadata(),
+	)
+	if err != nil {
+		return NodeBootProof{}, fmt.Errorf("query hardware system UUID on %s: %w", endpoint, err)
+	}
+	hwUUID := strings.TrimSpace(sysInfo.TypedSpec().UUID)
+	if hwUUID == "" {
+		return NodeBootProof{}, fmt.Errorf("empty hardware system UUID reported by %s", endpoint)
 	}
 
 	res, err := safe.StateGet[*talosruntime.BootID](nodeCtx, c.raw.COSI, talosruntime.NewBootID().Metadata())
@@ -940,8 +961,9 @@ func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBo
 			proof = fmt.Sprintf("boot-id:%s;boot-time:%d", bootID, bootTime)
 		}
 		return NodeBootProof{
-			BootID:   proof,
-			Identity: identity,
+			BootID:       proof,
+			Identity:     identity,
+			HardwareUUID: hwUUID,
 		}, nil
 	}
 
@@ -975,8 +997,9 @@ func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBo
 		return NodeBootProof{}, fmt.Errorf("empty node identity reported by %s", endpoint)
 	}
 	return NodeBootProof{
-		BootID:   fmt.Sprintf("boot-time:%d", bootTime),
-		Identity: identity,
+		BootID:       fmt.Sprintf("boot-time:%d", bootTime),
+		Identity:     identity,
+		HardwareUUID: hwUUID,
 	}, nil
 }
 

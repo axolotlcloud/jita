@@ -594,6 +594,7 @@ func formatRollbackFacts(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) []d
 	facts := []detailFact{
 		{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true},
 		{Label: "Node identity", Value: cleanOrUnknown(ev.NodeIdentity), Mono: true},
+		{Label: "Hardware UUID", Value: cleanOrUnknown(ev.HardwareUUID), Mono: true},
 		{Label: "Version", Value: versionTransition, Mono: true},
 		{Label: "Target upgrade", Value: targetSummary, Mono: true},
 		{Label: "Node drain", Value: "Rollback does not cordon or drain the node (like Reboot); drain workloads first."},

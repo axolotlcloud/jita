@@ -1409,6 +1409,13 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			u.Status.Nodes[i].Message = err.Error()
 			return r.persistFailure(ctx, u, err)
 		}
+		if preProof.HardwareUUID == "" {
+			err := fmt.Errorf("empty hardware UUID reported by %s (%s)", nodeName, endpoint)
+			r.setPreFlightCondition(u, false, err.Error())
+			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+			u.Status.Nodes[i].Message = err.Error()
+			return r.persistFailure(ctx, u, err)
+		}
 		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (%s -> %s)", nodeName, currentVer, targetVer))
 
 		// Re-verify live authorization right before persisting the dispatch
@@ -1432,6 +1439,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 
 		now := metav1.NewTime(r.now())
 		if err := r.recordUpgradeOSBootLineage(ctx, talos.BootLineageEntry{
+			HardwareUUID:    preProof.HardwareUUID,
 			NodeIdentity:    preProof.Identity,
 			TalosUpgradeUID: u.UID,
 			Operation:       v1alpha1.TalosOperationUpgradeOS,
@@ -1442,6 +1450,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 		u.Status.Nodes[i].Endpoint = endpoint
 		u.Status.Nodes[i].PreBootID = preProof.BootID
 		u.Status.Nodes[i].NodeIdentity = preProof.Identity
+		u.Status.Nodes[i].HardwareUUID = preProof.HardwareUUID
 		u.Status.Nodes[i].DispatchedAt = &now
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseUpgrading
 		u.Status.Nodes[i].StartedAt = &now
@@ -1480,7 +1489,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			return err
 		}
 
-		if err := r.waitForNodeHealthy(ctx, u, i, nodeName, u.Status.Nodes[i].PreBootID, u.Status.Nodes[i].NodeIdentity, &targetVer); err != nil {
+		if err := r.waitForNodeHealthy(ctx, u, i, nodeName, u.Status.Nodes[i].PreBootID, u.Status.Nodes[i].NodeIdentity, u.Status.Nodes[i].HardwareUUID, &targetVer); err != nil {
 			if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
 				return err
 			}
@@ -1514,7 +1523,7 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 	expectedVersion *talos.Semver,
 ) error {
 	if u.Status.Nodes[idx].Phase == v1alpha1.TalosNodePhaseWaitingForReady {
-		if err := r.waitForNodeHealthy(ctx, u, idx, nodeName, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, expectedVersion); err != nil {
+		if err := r.waitForNodeHealthy(ctx, u, idx, nodeName, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, u.Status.Nodes[idx].HardwareUUID, expectedVersion); err != nil {
 			if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
 				return err
 			}
@@ -1552,7 +1561,7 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 	}
 
 	if u.Status.Nodes[idx].PreBootID != "" {
-		if err := r.checkNodePostOp(ctx, u, liveAuth, nodeName, endpoint, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, expectedVersion); err == nil {
+		if err := r.checkNodePostOp(ctx, u, liveAuth, nodeName, endpoint, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, u.Status.Nodes[idx].HardwareUUID, expectedVersion); err == nil {
 			done := metav1.NewTime(r.now())
 			u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseSucceeded
 			u.Status.Nodes[idx].CompletedAt = &done
@@ -1627,6 +1636,13 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			u.Status.Nodes[i].Message = err.Error()
 			return r.persistFailure(ctx, u, err)
 		}
+		if preProof.HardwareUUID == "" {
+			err := fmt.Errorf("empty hardware UUID reported by %s (%s)", nodeName, endpoint)
+			r.setPreFlightCondition(u, false, err.Error())
+			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+			u.Status.Nodes[i].Message = err.Error()
+			return r.persistFailure(ctx, u, err)
+		}
 		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy before rebooting %s", nodeName))
 
 		// Re-verify live authorization right before persisting the dispatch
@@ -1652,6 +1668,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 		u.Status.Nodes[i].Endpoint = endpoint
 		u.Status.Nodes[i].PreBootID = preProof.BootID
 		u.Status.Nodes[i].NodeIdentity = preProof.Identity
+		u.Status.Nodes[i].HardwareUUID = preProof.HardwareUUID
 		u.Status.Nodes[i].DispatchedAt = &now
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseRebooting
 		u.Status.Nodes[i].StartedAt = &now
@@ -1690,7 +1707,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			return err
 		}
 
-		if err := r.waitForNodeHealthy(ctx, u, i, nodeName, u.Status.Nodes[i].PreBootID, u.Status.Nodes[i].NodeIdentity, nil); err != nil {
+		if err := r.waitForNodeHealthy(ctx, u, i, nodeName, u.Status.Nodes[i].PreBootID, u.Status.Nodes[i].NodeIdentity, u.Status.Nodes[i].HardwareUUID, nil); err != nil {
 			if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
 				return err
 			}
@@ -2179,6 +2196,7 @@ type fencedTargetNode struct {
 	dispatchedAt *metav1.Time
 	preBootID    string
 	nodeIdentity string
+	hardwareUUID string
 }
 
 func (r *Reconciler) gatherClearFenceEvidence(
@@ -2306,12 +2324,16 @@ func (r *Reconciler) gatherClearFenceEvidence(
 			} else {
 				ne.PostBootID = proof.BootID
 				identityMismatch := fn.nodeIdentity != "" && proof.Identity != "" && proof.Identity != fn.nodeIdentity
-				if identityMismatch {
+				uuidMismatch := fn.hardwareUUID != "" && proof.HardwareUUID != "" && proof.HardwareUUID != fn.hardwareUUID
+				if uuidMismatch {
+					ne.PostBootID = truncateMessage(fmt.Sprintf("%s (hardware UUID mismatch: got %q, expected %q)",
+						proof.BootID, proof.HardwareUUID, fn.hardwareUUID))
+				} else if identityMismatch {
 					ne.PostBootID = truncateMessage(fmt.Sprintf("%s (identity mismatch: got %q, expected %q)",
 						proof.BootID, proof.Identity, fn.nodeIdentity))
 				}
 				if fn.preBootID != "" {
-					if identityMismatch {
+					if identityMismatch || uuidMismatch {
 						f := false
 						ne.Rebooted = &f
 					} else if rb, rbErr := bootProofIndicatesReboot(fn.preBootID, proof.BootID); rbErr == nil {
@@ -2397,6 +2419,7 @@ func collectFencedNodes(target *v1alpha1.TalosUpgrade, cfg talos.GrantConfig) []
 			dispatchedAt: ns.DispatchedAt,
 			preBootID:    ns.PreBootID,
 			nodeIdentity: ns.NodeIdentity,
+			hardwareUUID: ns.HardwareUUID,
 		})
 	}
 	return out
@@ -2784,11 +2807,34 @@ func (r *Reconciler) recordUpgradeOSBootLineage(ctx context.Context, entry talos
 	return fmt.Errorf("conflict updating boot lineage ConfigMap %s after %d attempts", key, maxAttempts)
 }
 
+func targetUpgradeLineageEntry(target *v1alpha1.TalosUpgrade, nodeName, hardwareUUID string) (talos.BootLineageEntry, error) {
+	for i := range target.Status.Nodes {
+		ns := target.Status.Nodes[i]
+		if ns.Name != nodeName {
+			continue
+		}
+		if ns.DispatchedAt == nil || ns.DispatchedAt.IsZero() {
+			return talos.BootLineageEntry{}, fmt.Errorf("target UpgradeOS %s/%s has no dispatchedAt for node %q", target.Namespace, target.Name, nodeName)
+		}
+		if ns.HardwareUUID != hardwareUUID {
+			return talos.BootLineageEntry{}, fmt.Errorf("target UpgradeOS %s/%s hardwareUUID %q does not match %q", target.Namespace, target.Name, ns.HardwareUUID, hardwareUUID)
+		}
+		return talos.BootLineageEntry{
+			HardwareUUID:    ns.HardwareUUID,
+			NodeIdentity:    ns.NodeIdentity,
+			TalosUpgradeUID: target.UID,
+			Operation:       v1alpha1.TalosOperationUpgradeOS,
+			DispatchedAt:    ns.DispatchedAt.UTC(),
+		}, nil
+	}
+	return talos.BootLineageEntry{}, fmt.Errorf("target UpgradeOS %s/%s has no status entry for node %q", target.Namespace, target.Name, nodeName)
+}
+
 func (r *Reconciler) recordRollbackBootLineage(
 	ctx context.Context,
 	u, target *v1alpha1.TalosUpgrade,
 	entry talos.BootLineageEntry,
-) (lineageErr error, apiErr error) {
+) (prev talos.BootLineageEntry, lineageErr error, apiErr error) {
 	writeCtx, cancel := context.WithTimeout(ctx, statusPersistTimeout)
 	defer cancel()
 
@@ -2798,22 +2844,30 @@ func (r *Reconciler) recordRollbackBootLineage(
 		var cm corev1.ConfigMap
 		err := r.reader().Get(writeCtx, key, &cm)
 		if apierrors.IsNotFound(err) {
-			return talos.ValidateRollbackBootLineage(u, target, nil), nil
+			return talos.BootLineageEntry{}, talos.ValidateRollbackBootLineage(u, target, nil), nil
 		}
 		if err != nil {
-			return nil, err
+			return talos.BootLineageEntry{}, nil, err
 		}
 		if lErr := talos.ValidateRollbackBootLineage(u, target, &cm); lErr != nil {
-			return lErr, nil
+			return talos.BootLineageEntry{}, lErr, nil
 		}
-		cur, ok, lErr := talos.GetBootLineageEntry(&cm, entry.NodeIdentity)
+		cur, ok, lErr := talos.GetBootLineageEntry(&cm, entry.HardwareUUID)
 		if lErr != nil {
-			return lErr, nil
+			return talos.BootLineageEntry{}, lErr, nil
+		}
+		if ok && cur.TalosUpgradeUID == u.UID && cur.Operation == v1alpha1.TalosOperationRollback {
+			targetEntry, tErr := targetUpgradeLineageEntry(target, u.Spec.Nodes[0], entry.HardwareUUID)
+			if tErr != nil {
+				return talos.BootLineageEntry{}, tErr, nil
+			}
+			return targetEntry, nil, nil
 		}
 		if !ok || cur.TalosUpgradeUID != target.UID || cur.Operation != v1alpha1.TalosOperationUpgradeOS {
-			return fmt.Errorf("node identity %q boot lineage does not match target UpgradeOS %s/%s UID %q",
-				entry.NodeIdentity, target.Namespace, target.Name, target.UID), nil
+			return talos.BootLineageEntry{}, fmt.Errorf("hardware UUID %q boot lineage does not match target UpgradeOS %s/%s UID %q",
+				entry.HardwareUUID, target.Namespace, target.Name, target.UID), nil
 		}
+		prev = cur
 		if cm.Labels == nil {
 			cm.Labels = talos.BootLineageLabels()
 		} else {
@@ -2822,17 +2876,79 @@ func (r *Reconciler) recordRollbackBootLineage(
 			}
 		}
 		if err := talos.SetBootLineageEntry(&cm, entry); err != nil {
-			return nil, err
+			return talos.BootLineageEntry{}, nil, err
 		}
 		if err := r.Update(writeCtx, &cm); err != nil {
 			if apierrors.IsConflict(err) {
 				continue
 			}
-			return nil, err
+			return talos.BootLineageEntry{}, nil, err
 		}
-		return nil, nil
+		return prev, nil, nil
 	}
-	return nil, fmt.Errorf("conflict updating boot lineage ConfigMap %s after %d attempts", key, maxAttempts)
+	return talos.BootLineageEntry{}, nil, fmt.Errorf("conflict updating boot lineage ConfigMap %s after %d attempts", key, maxAttempts)
+}
+
+// restoreRollbackBootLineage compare-and-swaps the boot lineage entry for
+// prev.HardwareUUID back from rollbackUID to prev (the target UpgradeOS entry)
+// after a Rollback ends with its RPC known not sent and its fence released.
+// If the entry no longer belongs to rollbackUID or the update fails, it leaves
+// the ConfigMap untouched (fail closed) and returns the error.
+func (r *Reconciler) restoreRollbackBootLineage(
+	ctx context.Context,
+	rollbackUID types.UID,
+	prev talos.BootLineageEntry,
+) error {
+	if rollbackUID == "" {
+		return errors.New("cannot restore boot lineage without rollback UID")
+	}
+	if err := talos.ValidateBootLineageEntry(prev); err != nil {
+		return fmt.Errorf("invalid target boot lineage entry: %w", err)
+	}
+
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	defer cancel()
+
+	key := talos.BootLineageKey()
+	const maxAttempts = 5
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var cm corev1.ConfigMap
+		if err := r.reader().Get(writeCtx, key, &cm); err != nil {
+			return fmt.Errorf("read boot lineage ConfigMap %s: %w", key, err)
+		}
+		cur, ok, err := talos.GetBootLineageEntry(&cm, prev.HardwareUUID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("boot lineage entry for hardware UUID %q is missing", prev.HardwareUUID)
+		}
+		if cur.TalosUpgradeUID == prev.TalosUpgradeUID && cur.Operation == prev.Operation {
+			return nil
+		}
+		if cur.TalosUpgradeUID != rollbackUID || cur.Operation != v1alpha1.TalosOperationRollback {
+			return fmt.Errorf("boot lineage entry for hardware UUID %q changed concurrently to %s UID %q (expected Rollback UID %q)",
+				prev.HardwareUUID, cur.Operation, cur.TalosUpgradeUID, rollbackUID)
+		}
+		if cm.Labels == nil {
+			cm.Labels = talos.BootLineageLabels()
+		} else {
+			for k, v := range talos.BootLineageLabels() {
+				cm.Labels[k] = v
+			}
+		}
+		if err := talos.SetBootLineageEntry(&cm, prev); err != nil {
+			return err
+		}
+		if err := r.Update(writeCtx, &cm); err != nil {
+			if apierrors.IsConflict(err) {
+				continue
+			}
+			return fmt.Errorf("update boot lineage ConfigMap %s: %w", key, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("conflict restoring boot lineage ConfigMap %s after %d attempts", key, maxAttempts)
 }
 
 func rollbackPeerAndEtcdTargets(
@@ -3129,8 +3245,8 @@ func (r *Reconciler) gatherRollbackEvidence(
 			targetNode, liveVer, target.Name, versions.TargetVersion), nil
 	}
 
-	// 2. Capture target node boot proof and verify node identity matches the
-	// machine that target UpgradeOS upgraded.
+	// 2. Capture target node boot proof and verify both hostname and stable
+	// hardware UUID match the machine that target UpgradeOS upgraded.
 	bootProof, err := cli.NodeBootProof(opCtx, targetEndpoint)
 	if err != nil {
 		return nil, fmt.Errorf("read boot proof on %s (%s): %w", targetNode, targetEndpoint, err), nil
@@ -3141,6 +3257,13 @@ func (r *Reconciler) gatherRollbackEvidence(
 	if bootProof.Identity != versions.NodeIdentity {
 		return nil, fmt.Errorf("node %s (%s) identifies as %q, expected UpgradeOS %s recorded nodeIdentity %q",
 			targetNode, targetEndpoint, bootProof.Identity, target.Name, versions.NodeIdentity), nil
+	}
+	if bootProof.HardwareUUID == "" {
+		return nil, fmt.Errorf("empty hardware UUID reported by %s (%s)", targetNode, targetEndpoint), nil
+	}
+	if bootProof.HardwareUUID != versions.HardwareUUID {
+		return nil, fmt.Errorf("node %s (%s) reports hardware UUID %q, expected UpgradeOS %s recorded hardwareUUID %q",
+			targetNode, targetEndpoint, bootProof.HardwareUUID, target.Name, versions.HardwareUUID), nil
 	}
 
 	// 3. Probe target node's own services for read-only evidence (may be unhealthy).
@@ -3224,6 +3347,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 		GatheredAt:       metav1.NewTime(now),
 		BootID:           bootProof.BootID,
 		NodeIdentity:     bootProof.Identity,
+		HardwareUUID:     bootProof.HardwareUUID,
 		ServiceHealth:    targetServiceHealth,
 		EtcdMembership:   etcdMembership,
 		EtcdHealth:       etcdHealthSummary,
@@ -3405,8 +3529,8 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	u.Status.Nodes[0].FromVersion = currentVer.String()
 	u.Status.Nodes[0].ToVersion = versions.FromVersion.String()
 
-	// 3. Read pre-rollback boot proof and verify node identity matches both
-	// the target UpgradeOS's recorded NodeIdentity and the rollback evidence.
+	// 3. Read pre-rollback boot proof and verify node identity and hardware
+	// UUID match both the target UpgradeOS and the rollback evidence.
 	preProof, err := r.readNodeBootProof(ctx, u, liveAuth, endpoint)
 	if err != nil {
 		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
@@ -3429,6 +3553,22 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	if preProof.Identity != u.Status.Rollback.NodeIdentity {
 		msg := fmt.Sprintf("node %s identity changed between evidence (%q) and dispatch (%q)",
 			nodeName, u.Status.Rollback.NodeIdentity, preProof.Identity)
+		r.setPreFlightCondition(u, false, msg)
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = msg
+		return r.persistFailure(ctx, u, errors.New(msg))
+	}
+	if preProof.HardwareUUID == "" || preProof.HardwareUUID != versions.HardwareUUID {
+		msg := fmt.Sprintf("node %s (%s) reports hardware UUID %q at dispatch, expected UpgradeOS %s recorded hardwareUUID %q",
+			nodeName, endpoint, preProof.HardwareUUID, target.Name, versions.HardwareUUID)
+		r.setPreFlightCondition(u, false, msg)
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = msg
+		return r.persistFailure(ctx, u, errors.New(msg))
+	}
+	if preProof.HardwareUUID != u.Status.Rollback.HardwareUUID {
+		msg := fmt.Sprintf("node %s hardware UUID changed between evidence (%q) and dispatch (%q)",
+			nodeName, u.Status.Rollback.HardwareUUID, preProof.HardwareUUID)
 		r.setPreFlightCondition(u, false, msg)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = msg
@@ -3463,6 +3603,14 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		u.Status.Nodes[0].Message = msg
 		return r.persistFailure(ctx, u, errors.New(msg))
 	}
+	if preProof.HardwareUUID != latestVersions.HardwareUUID {
+		msg := fmt.Sprintf("node %s (%s) hardware UUID %q does not match latest UpgradeOS %s recorded hardwareUUID %q",
+			nodeName, endpoint, preProof.HardwareUUID, latestTarget.Name, latestVersions.HardwareUUID)
+		r.setPreFlightCondition(u, false, msg)
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = msg
+		return r.persistFailure(ctx, u, errors.New(msg))
+	}
 	finalEndpoint, err := resolvePinnedNodeEndpoint(u, 0, liveAuth, nodeName)
 	if err != nil {
 		return err
@@ -3476,14 +3624,17 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	}
 
 	now := metav1.NewTime(r.now())
-	if lineageErr, apiErr := r.recordRollbackBootLineage(ctx, u, &latestTarget, talos.BootLineageEntry{
+	prevLineage, lineageErr, apiErr := r.recordRollbackBootLineage(ctx, u, &latestTarget, talos.BootLineageEntry{
+		HardwareUUID:    preProof.HardwareUUID,
 		NodeIdentity:    preProof.Identity,
 		TalosUpgradeUID: u.UID,
 		Operation:       v1alpha1.TalosOperationRollback,
 		DispatchedAt:    now.UTC(),
-	}); apiErr != nil {
+	})
+	if apiErr != nil {
 		return fmt.Errorf("%w: record rollback boot lineage: %w", errStatusPersist, apiErr)
-	} else if lineageErr != nil {
+	}
+	if lineageErr != nil {
 		r.setPreFlightCondition(u, false, lineageErr.Error())
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = lineageErr.Error()
@@ -3493,12 +3644,23 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	u.Status.Nodes[0].Endpoint = endpoint
 	u.Status.Nodes[0].PreBootID = preProof.BootID
 	u.Status.Nodes[0].NodeIdentity = preProof.Identity
+	u.Status.Nodes[0].HardwareUUID = preProof.HardwareUUID
 	u.Status.Nodes[0].DispatchedAt = &now
 	u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseRollingBack
 	u.Status.Nodes[0].StartedAt = &now
 	u.Status.Nodes[0].Message = fmt.Sprintf("rolling back %s -> %s", currentVer, versions.FromVersion)
 	u.Status.Message = fmt.Sprintf("rolling back node %s (%s -> %s)", nodeName, currentVer, versions.FromVersion)
 	if err := r.persistStatus(ctx, u); err != nil {
+		if (errors.Is(err, errAlreadyTerminal) && !talos.HasActiveFence(u)) || errors.Is(err, errRequestCancelled) {
+			if rErr := r.restoreRollbackBootLineage(ctx, u.UID, prevLineage); rErr != nil {
+				restoreNote := fmt.Sprintf("boot lineage restore failed (kept fail-closed): %v", rErr)
+				if errors.Is(err, errAlreadyTerminal) {
+					r.appendTerminalStatusNote(ctx, u, 0, restoreNote)
+				} else {
+					err = fmt.Errorf("%w; %s", err, restoreNote)
+				}
+			}
+		}
 		return err
 	}
 
@@ -3512,7 +3674,29 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 			if errors.Is(err, errAwaitingValidation) {
 				clearMsg = "awaiting catalog validation before Rollback dispatch"
 			}
-			if pErr := r.clearNotDispatchedFence(ctx, u, 0, clearMsg); pErr != nil {
+			pErr := r.clearNotDispatchedFence(ctx, u, 0, clearMsg)
+			if pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
+				return pErr
+			}
+			// Fence was released with the RPC known not sent: CAS-restore the
+			// boot lineage entry back to the target UpgradeOS UID. If restore
+			// fails, leave lineage fail-closed and record the failure in status.
+			if !talos.HasActiveFence(u) {
+				if rErr := r.restoreRollbackBootLineage(ctx, u.UID, prevLineage); rErr != nil {
+					restoreNote := fmt.Sprintf("boot lineage restore failed (kept fail-closed): %v", rErr)
+					if errors.Is(pErr, errAlreadyTerminal) {
+						r.appendTerminalStatusNote(ctx, u, 0, restoreNote)
+						return pErr
+					}
+					if errors.Is(err, errAwaitingValidation) {
+						u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+						u.Status.Nodes[0].Message = truncateMessage(restoreNote)
+						return r.persistFailure(ctx, u, errors.New(restoreNote))
+					}
+					err = fmt.Errorf("%w; %s", err, restoreNote)
+				}
+			}
+			if errors.Is(pErr, errAlreadyTerminal) {
 				return pErr
 			}
 			if errors.Is(err, errAwaitingValidation) {
@@ -3523,7 +3707,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 			return err
 		}
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = err.Error()
+		u.Status.Nodes[0].Message = truncateMessage(err.Error())
 		return r.persistFailure(ctx, u, err)
 	}
 
@@ -3533,9 +3717,10 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		return err
 	}
 
-	// 6. Post-op proof: new boot ID on same identity, from-version running,
-	// services healthy, etcd quorum healthy, and Kubernetes node Ready.
-	if err := r.waitForNodeHealthy(ctx, u, 0, nodeName, u.Status.Nodes[0].PreBootID, u.Status.Nodes[0].NodeIdentity, &versions.FromVersion); err != nil {
+	// 6. Post-op proof: new boot ID on same identity and hardware UUID,
+	// from-version running, services healthy, etcd quorum healthy, and
+	// Kubernetes node Ready.
+	if err := r.waitForNodeHealthy(ctx, u, 0, nodeName, u.Status.Nodes[0].PreBootID, u.Status.Nodes[0].NodeIdentity, u.Status.Nodes[0].HardwareUUID, &versions.FromVersion); err != nil {
 		if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
 			return err
 		}
@@ -3855,6 +4040,7 @@ func (r *Reconciler) waitForNodeHealthy(
 	nodeName string,
 	preBootID string,
 	preIdentity string,
+	preHardwareUUID string,
 	expectedVersion *talos.Semver,
 ) error {
 	deadline := r.now().Add(r.nodeWaitTimeout())
@@ -3873,7 +4059,7 @@ func (r *Reconciler) waitForNodeHealthy(
 			return err
 		}
 
-		lastErr = r.checkNodePostOp(ctx, u, liveAuth, nodeName, endpoint, preBootID, preIdentity, expectedVersion)
+		lastErr = r.checkNodePostOp(ctx, u, liveAuth, nodeName, endpoint, preBootID, preIdentity, preHardwareUUID, expectedVersion)
 		if lastErr == nil {
 			return nil
 		}
@@ -3912,6 +4098,7 @@ func (r *Reconciler) checkNodePostOp(
 	endpoint string,
 	preBootID string,
 	preIdentity string,
+	preHardwareUUID string,
 	expectedVersion *talos.Semver,
 ) error {
 	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
@@ -3936,6 +4123,10 @@ func (r *Reconciler) checkNodePostOp(
 		if preIdentity != "" && postProof.Identity != preIdentity {
 			return fmt.Errorf("%w: endpoint %s for node %s now identifies as %q (expected %q)",
 				errRequestCancelled, endpoint, nodeName, postProof.Identity, preIdentity)
+		}
+		if preHardwareUUID != "" && postProof.HardwareUUID != preHardwareUUID {
+			return fmt.Errorf("%w: endpoint %s for node %s now reports hardware UUID %q (expected %q)",
+				errRequestCancelled, endpoint, nodeName, postProof.HardwareUUID, preHardwareUUID)
 		}
 		rebooted, err := bootProofIndicatesReboot(preBootID, postProof.BootID)
 		if err != nil {
@@ -4135,6 +4326,7 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 		desiredStatus.Nodes[idx].StartedAt = nil
 		desiredStatus.Nodes[idx].PreBootID = ""
 		desiredStatus.Nodes[idx].NodeIdentity = ""
+		desiredStatus.Nodes[idx].HardwareUUID = ""
 		desiredStatus.Nodes[idx].Phase = v1alpha1.TalosNodePhasePending
 		desiredStatus.Nodes[idx].Message = msg
 	}
@@ -4247,6 +4439,7 @@ func clearTerminalNodeFence(status *v1alpha1.TalosUpgradeStatus, idx int, msg st
 	status.Nodes[idx].StartedAt = nil
 	status.Nodes[idx].PreBootID = ""
 	status.Nodes[idx].NodeIdentity = ""
+	status.Nodes[idx].HardwareUUID = ""
 	if status.Phase == v1alpha1.TalosUpgradePhaseCancelled {
 		status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseSkipped
 	} else {
@@ -4297,6 +4490,7 @@ func sameFenceStatus(latest, expected *v1alpha1.TalosUpgradeStatus) bool {
 			a.ToVersion != b.ToVersion ||
 			a.PreBootID != b.PreBootID ||
 			a.NodeIdentity != b.NodeIdentity ||
+			a.HardwareUUID != b.HardwareUUID ||
 			a.Message != b.Message ||
 			!sameMetaTime(a.DispatchedAt, b.DispatchedAt) ||
 			!sameMetaTime(a.StartedAt, b.StartedAt) ||
@@ -4333,6 +4527,63 @@ func sameSnapshotStatus(a, b *v1alpha1.TalosEtcdSnapshotStatus) bool {
 		return a == nil && b == nil
 	}
 	return *a == *b
+}
+
+// appendTerminalStatusNote appends a diagnostic note (such as a failed boot
+// lineage restore after an unsent rollback) to an already-terminal
+// TalosUpgrade using conditional optimistic concurrency without altering its
+// terminal phase or fence state.
+func (r *Reconciler) appendTerminalStatusNote(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int, note string) {
+	if note == "" {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	defer cancel()
+
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var latest v1alpha1.TalosUpgrade
+		if err := r.reader().Get(writeCtx, client.ObjectKeyFromObject(u), &latest); err != nil {
+			return
+		}
+		if latest.UID != u.UID || !latest.Status.Phase.IsTerminal() {
+			return
+		}
+		if !strings.Contains(latest.Status.Message, note) {
+			if latest.Status.Message != "" {
+				latest.Status.Message = truncateMessage(latest.Status.Message + "; " + note)
+			} else {
+				latest.Status.Message = truncateMessage(note)
+			}
+		}
+		if idx >= 0 && idx < len(latest.Status.Nodes) && !strings.Contains(latest.Status.Nodes[idx].Message, note) {
+			if latest.Status.Nodes[idx].Message != "" {
+				latest.Status.Nodes[idx].Message = truncateMessage(latest.Status.Nodes[idx].Message + "; " + note)
+			} else {
+				latest.Status.Nodes[idx].Message = truncateMessage(note)
+			}
+		}
+		condStatus := metav1.ConditionFalse
+		if latest.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded {
+			condStatus = metav1.ConditionTrue
+		}
+		meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{
+			Type:               v1alpha1.ConditionTalosUpgradeComplete,
+			Status:             condStatus,
+			ObservedGeneration: latest.Generation,
+			Reason:             string(latest.Status.Phase),
+			Message:            latest.Status.Message,
+		})
+		if err := r.Status().Update(writeCtx, &latest); err != nil {
+			if apierrors.IsConflict(err) {
+				continue
+			}
+			return
+		}
+		u.Status = latest.Status
+		u.ResourceVersion = latest.ResourceVersion
+		return
+	}
 }
 
 // persistFailure persists a node/pre-flight failure status before returning
