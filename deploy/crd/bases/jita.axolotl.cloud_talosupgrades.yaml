@@ -63,6 +63,23 @@ spec:
               operation, target nodes, image, or version after requesting or receiving
               jita approval.
             properties:
+              clearFence:
+                description: |-
+                  ClearFence requests clearing a dispatch fence on a terminal or deleting
+                  TalosUpgrade in the same namespace after human review of read-only
+                  evidence. ClearFence never calls any mutating Talos RPC.
+                properties:
+                  targetUpgrade:
+                    description: |-
+                      TargetUpgrade is the name of the fenced TalosUpgrade in the same
+                      namespace whose dispatch fence should be cleared.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                required:
+                - targetUpgrade
+                type: object
               etcdSnapshot:
                 description: |-
                   EtcdSnapshot requests a single-node etcd snapshot stored exclusively in
@@ -75,7 +92,7 @@ spec:
                   Nodes lists the logical node names (matching keys in the grant's
                   config.endpoints) to operate on sequentially, one node at a time.
                   Required for UpgradeOS and Reboot; must contain exactly one node for
-                  EtcdSnapshot; optional for UpgradeK8s.
+                  EtcdSnapshot; optional for UpgradeK8s; forbidden for ClearFence.
                 items:
                   maxLength: 63
                   minLength: 1
@@ -86,12 +103,13 @@ spec:
               operation:
                 description: |-
                   Operation selects the bounded Talos action to run: UpgradeOS,
-                  UpgradeK8s, Reboot, or EtcdSnapshot.
+                  UpgradeK8s, Reboot, EtcdSnapshot, or ClearFence.
                 enum:
                 - UpgradeOS
                 - UpgradeK8s
                 - Reboot
                 - EtcdSnapshot
+                - ClearFence
                 type: string
               reboot:
                 description: Reboot configures a rolling node reboot (default or powercycle).
@@ -194,22 +212,28 @@ spec:
             - message: UpgradeOS requires upgradeOS and at least one node, and forbids
                 other operation blocks
               rule: self.operation != 'UpgradeOS' || (has(self.upgradeOS) && !has(self.upgradeK8s)
-                && !has(self.reboot) && !has(self.etcdSnapshot) && has(self.nodes)
-                && size(self.nodes) > 0)
+                && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence)
+                && has(self.nodes) && size(self.nodes) > 0)
             - message: UpgradeK8s requires upgradeK8s and forbids other operation
                 blocks
               rule: self.operation != 'UpgradeK8s' || (has(self.upgradeK8s) && !has(self.upgradeOS)
-                && !has(self.reboot) && !has(self.etcdSnapshot))
+                && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence))
             - message: Reboot requires reboot and at least one node, and forbids other
                 operation blocks
               rule: self.operation != 'Reboot' || (has(self.reboot) && !has(self.upgradeOS)
-                && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && has(self.nodes)
-                && size(self.nodes) > 0)
+                && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && !has(self.clearFence)
+                && has(self.nodes) && size(self.nodes) > 0)
             - message: EtcdSnapshot requires etcdSnapshot and exactly one node, and
                 forbids other operation blocks
               rule: self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) &&
                 !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot)
-                && has(self.nodes) && size(self.nodes) == 1)
+                && !has(self.clearFence) && has(self.nodes) && size(self.nodes) ==
+                1)
+            - message: ClearFence requires clearFence, forbids nodes, and forbids
+                other operation blocks
+              rule: self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS)
+                && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
+                && (!has(self.nodes) || size(self.nodes) == 0))
           status:
             description: |-
               TalosUpgradeStatus records authorization binding, per-node progress, and
@@ -250,6 +274,92 @@ spec:
                 description: AuthorizedAt is when the jita approval bound this upgrade.
                 format: date-time
                 type: string
+              clearFence:
+                description: |-
+                  ClearFence records the read-only cluster and per-node evidence gathered
+                  for a ClearFence operation before human approval.
+                properties:
+                  etcdHealth:
+                    type: string
+                  etcdMembership:
+                    type: string
+                  gatheredAt:
+                    format: date-time
+                    type: string
+                  nodes:
+                    items:
+                      description: |-
+                        TalosFenceNodeEvidence records read-only evidence gathered for one fenced
+                        node of a ClearFence target upgrade.
+                      properties:
+                        dispatchedAt:
+                          format: date-time
+                          type: string
+                        endpoint:
+                          type: string
+                        etcdHealth:
+                          type: string
+                        etcdMembership:
+                          type: string
+                        kubeNodeName:
+                          type: string
+                        kubeNodeReady:
+                          type: string
+                        kubeletVersion:
+                          type: string
+                        name:
+                          type: string
+                        postBootID:
+                          type: string
+                        preBootID:
+                          type: string
+                        rebooted:
+                          type: boolean
+                        serviceHealth:
+                          type: string
+                        talosVersion:
+                          type: string
+                      required:
+                      - endpoint
+                      - name
+                      type: object
+                    type: array
+                  targetOperation:
+                    description: |-
+                      TalosUpgradeOperation identifies which bounded action a TalosUpgrade
+                      requests from the in-cluster Talos controller.
+                    enum:
+                    - UpgradeOS
+                    - UpgradeK8s
+                    - Reboot
+                    - EtcdSnapshot
+                    - ClearFence
+                    type: string
+                  targetPhase:
+                    description: TalosUpgradePhase is the lifecycle state of a TalosUpgrade.
+                    enum:
+                    - WaitingForApproval
+                    - Authorized
+                    - Running
+                    - Succeeded
+                    - Failed
+                    - Cancelled
+                    type: string
+                  targetUpgrade:
+                    type: string
+                  targetUpgradeUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                required:
+                - gatheredAt
+                - targetOperation
+                - targetPhase
+                - targetUpgrade
+                - targetUpgradeUID
+                type: object
               completedAt:
                 description: CompletedAt is when execution finished (Succeeded, Failed,
                   or Cancelled).
@@ -350,6 +460,37 @@ spec:
                 description: ExpiresAt is the expiry of the authorizing AccessRequest.
                 format: date-time
                 type: string
+              fenceCleared:
+                description: |-
+                  FenceCleared is set on a fenced TalosUpgrade when a human-approved
+                  ClearFence operation releases its dispatch fence.
+                properties:
+                  accessRequestName:
+                    type: string
+                  accessRequestUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                  clearedAt:
+                    format: date-time
+                    type: string
+                  clearedBy:
+                    type: string
+                  clearedByUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                required:
+                - accessRequestName
+                - accessRequestUID
+                - clearedAt
+                - clearedBy
+                - clearedByUID
+                type: object
               grant:
                 description: Grant is the AccessCatalog grant name used to authorize
                   this upgrade.

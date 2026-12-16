@@ -30,9 +30,9 @@ import (
 )
 
 // TalosUpgradeFinalizer retains a TalosUpgrade until the operation reaches
-// Succeeded or every dispatched node has passed post-operation health
-// verification, so deleting a cancelled or failed upgrade cannot drop its
-// mutual-exclusion fence.
+// Succeeded, has no active dispatch fence (e.g. unsent RPC), or its fence is
+// explicitly cleared by a human-approved ClearFence operation, so deleting a
+// cancelled or failed upgrade cannot drop its mutual-exclusion fence.
 const TalosUpgradeFinalizer = "jita.axolotl.cloud/talos-upgrade-fence"
 
 const (
@@ -40,7 +40,7 @@ const (
 	defaultNodeWaitTimeout       = 10 * time.Minute
 	defaultValidationWaitTimeout = 15 * time.Second
 	statusPersistTimeout         = 10 * time.Second
-	deletionVerifyTimeout        = 30 * time.Second
+	clearFenceEvidenceTimeout    = 30 * time.Second
 	validationRetryDelay         = 200 * time.Millisecond
 	cancelledTombstoneTTL        = 10 * time.Minute
 	maxCancelledEntries          = 1024
@@ -49,7 +49,7 @@ const (
 var (
 	errWaitingApproval      = errors.New("waiting for AccessRequest approval")
 	errAwaitingValidation   = errors.New("waiting for AccessProvider catalog validation")
-	errAnotherUpgradeActive = errors.New("another TalosUpgrade is active or has an unverified dispatched node")
+	errAnotherUpgradeActive = errors.New("another TalosUpgrade is active or holds an uncleared dispatch fence")
 	errRequestCancelled     = errors.New("AccessRequest authorization ended")
 	errValidationFailed     = errors.New("TalosUpgrade failed live authorization validation")
 	errUpgradeReplaced      = errors.New("TalosUpgrade was deleted or replaced")
@@ -61,12 +61,6 @@ var (
 type cancelKey struct {
 	upgradeUID       types.UID
 	accessRequestUID types.UID
-}
-
-type dispatchedNodeKey struct {
-	upgradeUID   types.UID
-	nodeName     string
-	dispatchedAt int64
 }
 
 type pendingCompletion struct {
@@ -130,7 +124,6 @@ type Reconciler struct {
 	active             map[cancelKey]context.CancelFunc
 	cancelled          map[cancelKey]time.Time
 	pendingCompletions map[cancelKey]pendingCompletion
-	verifiedDispatched map[dispatchedNodeKey]time.Time
 }
 
 func (r *Reconciler) now() time.Time {
@@ -624,8 +617,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if u.Status.Phase.IsTerminal() {
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
-		if controllerutil.ContainsFinalizer(&u, TalosUpgradeFinalizer) &&
-			(u.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded || len(r.unverifiedDispatchedNodes(&u)) == 0) {
+		if controllerutil.ContainsFinalizer(&u, TalosUpgradeFinalizer) && !talos.HasActiveFence(&u) {
 			if err := r.removeFinalizer(ctx, &u); err != nil {
 				if errors.Is(err, errStaleStatusWrite) {
 					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
@@ -676,6 +668,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		switch {
 		case errors.Is(err, errWaitingApproval):
+			if u.Spec.Operation == v1alpha1.TalosOperationClearFence && u.Status.ClearFence == nil {
+				return r.reconcileClearFenceEvidence(ctx, &u)
+			}
 			if u.Status.Phase == "" {
 				u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 				u.Status.Message = err.Error()
@@ -718,36 +713,33 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// Enforce cluster-wide mutual exclusion across TalosUpgrade objects before
 	// starting or resuming execution so concurrent approvals, requeues, or
-	// cancelled/failed upgrades with still-rebooting nodes cannot overlap.
-	if err := r.checkMutualExclusion(ctx, &u, auth); err != nil {
-		if errors.Is(err, errAnotherUpgradeActive) {
-			logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", err.Error())
-			return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
-		}
-		if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, auth.request.UID) || errors.Is(err, context.Canceled) {
-			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, err.Error()); fErr != nil {
-				if errors.Is(fErr, errStaleStatusWrite) {
-					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-				}
-				return ctrl.Result{}, fErr
+	// cancelled/failed upgrades holding an uncleared dispatch fence cannot
+	// overlap. ClearFence is exempt because it never calls mutating Talos RPCs
+	// and exists specifically to clear a held fence after human approval.
+	if u.Spec.Operation != v1alpha1.TalosOperationClearFence {
+		if err := r.checkMutualExclusion(ctx, &u); err != nil {
+			if errors.Is(err, errAnotherUpgradeActive) {
+				logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", err.Error())
+				return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
 			}
-			return ctrl.Result{}, nil
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
 	}
 
 	// Attach the controller fence finalizer before transitioning to Running or
 	// dispatching any mutating RPC so deleting a cancelled or failed upgrade
-	// cannot remove its mutual-exclusion fence while a node is still recovering.
-	if err := r.ensureFinalizer(ctx, &u); err != nil {
-		if errors.Is(err, errAlreadyTerminal) || errors.Is(err, errUpgradeReplaced) {
-			r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
-			return ctrl.Result{}, nil
+	// cannot remove its mutual-exclusion fence before human-approved clearance.
+	if talos.OperationRequiresFence(u.Spec.Operation) {
+		if err := r.ensureFinalizer(ctx, &u); err != nil {
+			if errors.Is(err, errAlreadyTerminal) || errors.Is(err, errUpgradeReplaced) {
+				r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
+				return ctrl.Result{}, nil
+			}
+			if errors.Is(err, errStaleStatusWrite) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
+			return ctrl.Result{}, err
 		}
-		if errors.Is(err, errStaleStatusWrite) {
-			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-		}
-		return ctrl.Result{}, err
 	}
 
 	// Transition Authorized -> Running and persist initial node plan before
@@ -805,6 +797,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		execErr = r.executeReboot(opCtx, &u, auth)
 	case v1alpha1.TalosOperationEtcdSnapshot:
 		execErr = r.executeEtcdSnapshot(opCtx, &u, auth)
+	case v1alpha1.TalosOperationClearFence:
+		execErr = r.executeClearFence(opCtx, &u, auth)
 	default:
 		execErr = fmt.Errorf("%w: unsupported operation %q", errValidationFailed, u.Spec.Operation)
 	}
@@ -866,52 +860,6 @@ func initialNodeStatuses(nodes []string, endpoints map[string]string) []v1alpha1
 	return out
 }
 
-func (r *Reconciler) isDispatchedNodeVerified(upgradeUID types.UID, ns v1alpha1.TalosUpgradeNodeStatus) bool {
-	if upgradeUID == "" || ns.DispatchedAt == nil {
-		return false
-	}
-	key := dispatchedNodeKey{
-		upgradeUID:   upgradeUID,
-		nodeName:     ns.Name,
-		dispatchedAt: ns.DispatchedAt.UnixNano(),
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	_, ok := r.verifiedDispatched[key]
-	return ok
-}
-
-func (r *Reconciler) markDispatchedNodeVerified(upgradeUID types.UID, ns v1alpha1.TalosUpgradeNodeStatus) {
-	if upgradeUID == "" || ns.DispatchedAt == nil {
-		return
-	}
-	key := dispatchedNodeKey{
-		upgradeUID:   upgradeUID,
-		nodeName:     ns.Name,
-		dispatchedAt: ns.DispatchedAt.UnixNano(),
-	}
-	now := r.now()
-	r.mu.Lock()
-	if r.verifiedDispatched == nil {
-		r.verifiedDispatched = make(map[dispatchedNodeKey]time.Time)
-	}
-	for len(r.verifiedDispatched) >= maxCancelledEntries {
-		var oldestKey dispatchedNodeKey
-		var oldestTime time.Time
-		first := true
-		for k, ts := range r.verifiedDispatched {
-			if first || ts.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = ts
-				first = false
-			}
-		}
-		delete(r.verifiedDispatched, oldestKey)
-	}
-	r.verifiedDispatched[key] = now
-	r.mu.Unlock()
-}
-
 func upgradePrecedes(a, b *v1alpha1.TalosUpgrade) bool {
 	aAuth := a.Status.AuthorizedAt
 	bAuth := b.Status.AuthorizedAt
@@ -929,41 +877,6 @@ func upgradePrecedes(a, b *v1alpha1.TalosUpgrade) bool {
 		return a.CreationTimestamp.Time.Before(b.CreationTimestamp.Time)
 	}
 	return string(a.UID) < string(b.UID)
-}
-
-type postOpVerifyOpts struct {
-	expiresAt         time.Time
-	commonName        string
-	serverCAPEM       []byte
-	requireFullQuorum bool
-	fallbackEtcdEPs   []string
-}
-
-func operationRequiresFence(u *v1alpha1.TalosUpgrade) bool {
-	if u.Spec.Operation == v1alpha1.TalosOperationEtcdSnapshot {
-		return false
-	}
-	if u.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s && u.Spec.UpgradeK8s != nil && u.Spec.UpgradeK8s.DryRun {
-		return false
-	}
-	return true
-}
-
-func (r *Reconciler) unverifiedDispatchedNodes(u *v1alpha1.TalosUpgrade) []v1alpha1.TalosUpgradeNodeStatus {
-	if u.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded || !operationRequiresFence(u) {
-		return nil
-	}
-	var out []v1alpha1.TalosUpgradeNodeStatus
-	for _, ns := range u.Status.Nodes {
-		if ns.DispatchedAt == nil || ns.Phase == v1alpha1.TalosNodePhaseSucceeded {
-			continue
-		}
-		if r.isDispatchedNodeVerified(u.UID, ns) {
-			continue
-		}
-		out = append(out, ns)
-	}
-	return out
 }
 
 func (r *Reconciler) ensureFinalizer(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
@@ -1052,48 +965,6 @@ func (r *Reconciler) removeFinalizer(ctx context.Context, u *v1alpha1.TalosUpgra
 	return fmt.Errorf("%w: conflict exhaustion removing finalizer from TalosUpgrade %s/%s", errStaleStatusWrite, u.Namespace, u.Name)
 }
 
-func (r *Reconciler) deletionVerifyOpts(ctx context.Context, u *v1alpha1.TalosUpgrade) (postOpVerifyOpts, error) {
-	opts := postOpVerifyOpts{
-		expiresAt:         r.now().Add(deletionVerifyTimeout),
-		commonName:        r.commonName(u, u.Status.AccessRequestUID, "verify"),
-		requireFullQuorum: true,
-	}
-	if u.Status.Grant == "" {
-		return opts, nil
-	}
-	var ac v1alpha1.AccessCatalog
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
-		if apierrors.IsNotFound(err) {
-			return opts, nil
-		}
-		return opts, fmt.Errorf("read AccessCatalog for deletion post-op verification: %w", err)
-	}
-	for _, g := range ac.Spec.Grants {
-		if g.Name != u.Status.Grant || g.Provider != talos.ProviderName {
-			continue
-		}
-		cfg, err := talos.ParseConfig(g)
-		if err != nil {
-			return opts, fmt.Errorf("parse catalog grant %q for deletion post-op verification: %w", g.Name, err)
-		}
-		opts.serverCAPEM = cfg.ServerCAPEM()
-		opts.requireFullQuorum = cfg.EffectiveRequireFullQuorum()
-		etcdMap := cfg.EtcdEndpoints
-		if len(etcdMap) == 0 {
-			etcdMap = cfg.Endpoints
-		}
-		if len(etcdMap) > 0 {
-			fallback := make([]string, 0, len(etcdMap))
-			for _, name := range talos.SortedEndpointNames(etcdMap) {
-				fallback = append(fallback, etcdMap[name])
-			}
-			opts.fallbackEtcdEPs = fallback
-		}
-		break
-	}
-	return opts, nil
-}
-
 func (r *Reconciler) reconcileDeleting(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	r.CancelActiveOnly(u.UID, u.Status.AccessRequestUID)
@@ -1102,31 +973,18 @@ func (r *Reconciler) reconcileDeleting(ctx context.Context, u *v1alpha1.TalosUpg
 	if !controllerutil.ContainsFinalizer(u, TalosUpgradeFinalizer) {
 		return ctrl.Result{}, nil
 	}
-	if u.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded {
-		if err := r.removeFinalizer(ctx, u); err != nil {
-			if errors.Is(err, errStaleStatusWrite) {
-				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+	if talos.HasActiveFence(u) {
+		if !u.Status.Phase.IsTerminal() {
+			if err := r.markDeletingFencedCancelled(ctx, u); err != nil {
+				if errors.Is(err, errStaleStatusWrite) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				return ctrl.Result{}, err
 			}
-			return ctrl.Result{}, err
 		}
+		logger.Info("retaining TalosUpgrade finalizer until dispatch fence is cleared by an approved ClearFence operation",
+			"name", u.Name, "namespace", u.Namespace)
 		return ctrl.Result{}, nil
-	}
-
-	unverified := r.unverifiedDispatchedNodes(u)
-	if len(unverified) > 0 {
-		opts, err := r.deletionVerifyOpts(ctx, u)
-		if err != nil {
-			logger.Info("retaining TalosUpgrade finalizer while verification configuration is unavailable", "reason", err.Error())
-			return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
-		}
-		for _, ns := range unverified {
-			if err := r.verifyDispatchedNodePostOp(ctx, u, ns, opts); err != nil {
-				logger.Info("retaining TalosUpgrade finalizer until dispatched node passes post-op health check",
-					"node", ns.Name, "reason", err.Error())
-				return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
-			}
-			r.markDispatchedNodeVerified(u.UID, ns)
-		}
 	}
 
 	if err := r.removeFinalizer(ctx, u); err != nil {
@@ -1138,7 +996,44 @@ func (r *Reconciler) reconcileDeleting(ctx context.Context, u *v1alpha1.TalosUpg
 	return ctrl.Result{}, nil
 }
 
-func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
+func (r *Reconciler) markDeletingFencedCancelled(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	defer cancel()
+
+	now := metav1.NewTime(r.now())
+	candidate := u.DeepCopy()
+	candidate.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
+	candidate.Status.CurrentNode = ""
+	candidate.Status.CompletedAt = &now
+	candidate.Status.Message = "TalosUpgrade deleted while holding an active dispatch fence; clear the fence with an approved ClearFence operation"
+	for i := range candidate.Status.Nodes {
+		if candidate.Status.Nodes[i].Phase == v1alpha1.TalosNodePhasePending {
+			candidate.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
+			candidate.Status.Nodes[i].Message = "skipped: TalosUpgrade deleted"
+		}
+	}
+	meta.SetStatusCondition(&candidate.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionTalosUpgradeComplete,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: candidate.Generation,
+		Reason:             string(v1alpha1.TalosUpgradePhaseCancelled),
+		Message:            candidate.Status.Message,
+	})
+	if err := r.Status().Update(writeCtx, candidate); err != nil {
+		if apierrors.IsConflict(err) {
+			return errStaleStatusWrite
+		}
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("%w: %w", errStatusPersist, err)
+	}
+	u.Status = candidate.Status
+	u.ResourceVersion = candidate.ResourceVersion
+	return nil
+}
+
+func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
 	var list v1alpha1.TalosUpgradeList
 	var listOpts []client.ListOption
 	if r.UpgradeNamespace != "" {
@@ -1148,17 +1043,9 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 		return fmt.Errorf("list TalosUpgrades for mutual exclusion: %w", err)
 	}
 
-	peerOpts := postOpVerifyOpts{
-		expiresAt:         auth.expiresAt,
-		commonName:        r.commonName(u, auth.request.UID, "verify"),
-		serverCAPEM:       auth.cfg.ServerCAPEM(),
-		requireFullQuorum: auth.cfg.EffectiveRequireFullQuorum(),
-		fallbackEtcdEPs:   auth.etcdEndpoints,
-	}
-
 	for i := range list.Items {
 		other := &list.Items[i]
-		if other.UID == u.UID {
+		if other.UID == u.UID || other.Spec.Operation == v1alpha1.TalosOperationClearFence {
 			continue
 		}
 		switch other.Status.Phase {
@@ -1169,194 +1056,18 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 				return fmt.Errorf("%w: TalosUpgrade %s/%s is Authorized ahead of this upgrade", errAnotherUpgradeActive, other.Namespace, other.Name)
 			}
 		case v1alpha1.TalosUpgradePhaseCancelled, v1alpha1.TalosUpgradePhaseFailed:
-			if !operationRequiresFence(other) {
-				continue
+			if talos.HasActiveFence(other) {
+				return fmt.Errorf("%w: prior %s TalosUpgrade %s/%s holds an uncleared dispatch fence; approve a ClearFence operation to release it",
+					errAnotherUpgradeActive, other.Status.Phase, other.Namespace, other.Name)
 			}
-			for _, ns := range other.Status.Nodes {
-				if ns.DispatchedAt == nil || ns.Phase == v1alpha1.TalosNodePhaseSucceeded {
-					continue
-				}
-				if r.isDispatchedNodeVerified(other.UID, ns) {
-					continue
-				}
-				if err := r.verifyDispatchedNodePostOp(ctx, other, ns, peerOpts); err != nil {
-					if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, auth.request.UID) || errors.Is(err, context.Canceled) || !r.now().Before(auth.expiresAt) {
-						return r.classifyDeadlineErr(u, auth.expiresAt, err)
-					}
-					return fmt.Errorf("%w: prior %s TalosUpgrade %s/%s dispatched node %s has not passed post-op health check: %w",
-						errAnotherUpgradeActive, other.Status.Phase, other.Namespace, other.Name, ns.Name, err)
-				}
-				r.markDispatchedNodeVerified(other.UID, ns)
+		default:
+			if talos.HasActiveFence(other) {
+				return fmt.Errorf("%w: prior TalosUpgrade %s/%s holds an uncleared dispatch fence; approve a ClearFence operation to release it",
+					errAnotherUpgradeActive, other.Namespace, other.Name)
 			}
 		}
 	}
 	return nil
-}
-
-func (r *Reconciler) verifyDispatchedNodePostOp(
-	ctx context.Context,
-	other *v1alpha1.TalosUpgrade,
-	ns v1alpha1.TalosUpgradeNodeStatus,
-	opts postOpVerifyOpts,
-) error {
-	if r.ClientFactory == nil {
-		return errors.New("talos client factory is not configured")
-	}
-	endpoint := ns.Endpoint
-	if endpoint == "" {
-		endpoint = other.Status.ApprovedEndpoints[ns.Name]
-	}
-	if endpoint == "" {
-		return fmt.Errorf("dispatched node %s has no recorded endpoint", ns.Name)
-	}
-	etcdEndpoints := other.Status.ApprovedEtcdEndpoints
-	if len(etcdEndpoints) == 0 {
-		etcdEndpoints = opts.fallbackEtcdEPs
-	}
-
-	opCtx, cancel, err := r.grantDeadlineContext(ctx, opts.expiresAt)
-	if err != nil {
-		return err
-	}
-	defer cancel()
-
-	readerEndpoints := mergeUniqueEndpoints([]string{endpoint}, etcdEndpoints)
-	var k8sExpected map[string]string
-	var k8sServiceEndpoints []string
-	if other.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s {
-		k8sExpected = other.Status.ApprovedEndpoints
-		if len(k8sExpected) == 0 {
-			k8sExpected = map[string]string{ns.Name: endpoint}
-		}
-		k8sServiceEndpoints = make([]string, 0, len(k8sExpected))
-		for _, ep := range k8sExpected {
-			k8sServiceEndpoints = append(k8sServiceEndpoints, ep)
-		}
-		slices.Sort(k8sServiceEndpoints)
-		k8sServiceEndpoints = mergeUniqueEndpoints(k8sServiceEndpoints, nil)
-		readerEndpoints = mergeUniqueEndpoints(readerEndpoints, k8sServiceEndpoints)
-	}
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, opts.commonName, opts.expiresAt, readerEndpoints, opts.serverCAPEM)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-
-	switch other.Spec.Operation {
-	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot:
-		if ns.PreBootID != "" {
-			postProof, err := cli.NodeBootProof(opCtx, endpoint)
-			if err != nil {
-				return err
-			}
-			if ns.NodeIdentity != "" && postProof.Identity != ns.NodeIdentity {
-				return fmt.Errorf("endpoint %s for node %s identifies as %q (expected %q)",
-					endpoint, ns.Name, postProof.Identity, ns.NodeIdentity)
-			}
-			rebooted, err := bootProofIndicatesReboot(ns.PreBootID, postProof.BootID)
-			if err != nil {
-				return fmt.Errorf("node %s reboot proof check failed: %w", ns.Name, err)
-			}
-			if !rebooted {
-				return fmt.Errorf("node %s has not completed reboot yet (still on boot proof %s)", ns.Name, ns.PreBootID)
-			}
-		}
-		if other.Spec.Operation == v1alpha1.TalosOperationUpgradeOS {
-			var expectedVer talos.Semver
-			switch {
-			case ns.ToVersion != "":
-				expectedVer, err = talos.ParseSemver(ns.ToVersion)
-			case other.Spec.UpgradeOS != nil:
-				expectedVer, err = talos.ExtractInstallerImageVersion(other.Spec.UpgradeOS.Image)
-			default:
-				return fmt.Errorf("dispatched UpgradeOS node %s has no expected version", ns.Name)
-			}
-			if err != nil {
-				return fmt.Errorf("parse expected version for node %s: %w", ns.Name, err)
-			}
-			verRaw, err := cli.NodeVersion(opCtx, endpoint)
-			if err != nil {
-				return err
-			}
-			ver, err := talos.ParseSemver(verRaw)
-			if err != nil {
-				return err
-			}
-			if ver.Compare(expectedVer) < 0 {
-				return fmt.Errorf("node %s version is %s, waiting for %s", ns.Name, ver, expectedVer)
-			}
-		}
-		if err := cli.ServicesHealthy(opCtx, endpoint); err != nil {
-			return err
-		}
-		etcd, err := cli.EtcdHealth(opCtx, etcdEndpoints)
-		if err != nil {
-			return err
-		}
-		if etcd.Members <= 0 {
-			return errors.New("etcd reported 0 voting members")
-		}
-		if opts.requireFullQuorum {
-			if etcd.HealthyMembers < etcd.Members {
-				return fmt.Errorf("etcd quorum %d/%d voting members healthy", etcd.HealthyMembers, etcd.Members)
-			}
-		} else if etcd.HealthyMembers <= etcd.Members/2 {
-			return fmt.Errorf("etcd quorum %d/%d voting members healthy", etcd.HealthyMembers, etcd.Members)
-		}
-		if r.checkK8sNodes() {
-			if err := r.checkK8sNodesReady(opCtx, map[string]string{ns.Name: endpoint}); err != nil {
-				return err
-			}
-		}
-		return nil
-
-	case v1alpha1.TalosOperationUpgradeK8s:
-		var targetVerRaw string
-		switch {
-		case other.Status.TargetVersion != "":
-			targetVerRaw = other.Status.TargetVersion
-		case ns.ToVersion != "":
-			targetVerRaw = ns.ToVersion
-		case other.Spec.UpgradeK8s != nil:
-			targetVerRaw = other.Spec.UpgradeK8s.ToVersion
-		}
-		if targetVerRaw == "" {
-			return fmt.Errorf("dispatched UpgradeK8s %s/%s has no recorded target version", other.Namespace, other.Name)
-		}
-		targetVer, err := talos.ParseSemver(targetVerRaw)
-		if err != nil {
-			return fmt.Errorf("parse expected UpgradeK8s target version %q: %w", targetVerRaw, err)
-		}
-		for _, ep := range k8sServiceEndpoints {
-			if err := cli.ServicesHealthy(opCtx, ep); err != nil {
-				return fmt.Errorf("endpoint %s services unhealthy: %w", ep, err)
-			}
-		}
-		etcd, err := cli.EtcdHealth(opCtx, etcdEndpoints)
-		if err != nil {
-			return err
-		}
-		if etcd.Members <= 0 {
-			return errors.New("etcd reported 0 voting members")
-		}
-		if opts.requireFullQuorum {
-			if etcd.HealthyMembers < etcd.Members {
-				return fmt.Errorf("etcd quorum %d/%d voting members healthy", etcd.HealthyMembers, etcd.Members)
-			}
-		} else if etcd.HealthyMembers <= etcd.Members/2 {
-			return fmt.Errorf("etcd quorum %d/%d voting members healthy", etcd.HealthyMembers, etcd.Members)
-		}
-		if err := r.checkK8sNodesReady(opCtx, k8sExpected); err != nil {
-			return err
-		}
-		if err := verifyK8sConvergedWithReader(opCtx, controllerReaderConvergenceAdapter{reader: r.reader()}, k8sExpected, nil, targetVer, pinnedAddons{}); err != nil {
-			return fmt.Errorf("UpgradeK8s convergence check failed: %w", err)
-		}
-		return nil
-
-	default:
-		return nil
-	}
 }
 
 func (r *Reconciler) talosProvider() *talos.Provider {
@@ -1703,7 +1414,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			return fmt.Errorf("%w: endpoint for node %q changed between pre-flight (%s) and dispatch (%s)",
 				errRequestCancelled, nodeName, endpoint, finalEndpoint)
 		}
-		if err := r.checkMutualExclusion(ctx, u, liveAuth); err != nil {
+		if err := r.checkMutualExclusion(ctx, u); err != nil {
 			return err
 		}
 
@@ -1909,7 +1620,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			return fmt.Errorf("%w: endpoint for node %q changed between pre-flight (%s) and dispatch (%s)",
 				errRequestCancelled, nodeName, endpoint, finalEndpoint)
 		}
-		if err := r.checkMutualExclusion(ctx, u, liveAuth); err != nil {
+		if err := r.checkMutualExclusion(ctx, u); err != nil {
 			return err
 		}
 
@@ -2031,7 +1742,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 	if err != nil {
 		return err
 	}
-	if err := r.checkMutualExclusion(ctx, u, liveAuth); err != nil {
+	if err := r.checkMutualExclusion(ctx, u); err != nil {
 		return err
 	}
 
@@ -2179,7 +1890,7 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 	if err != nil {
 		return err
 	}
-	if err := r.checkMutualExclusion(ctx, u, liveAuth); err != nil {
+	if err := r.checkMutualExclusion(ctx, u); err != nil {
 		return err
 	}
 
@@ -2308,6 +2019,452 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 		})
 	}
 	return r.persistStatus(ctx, u)
+}
+
+func (r *Reconciler) reconcileClearFenceEvidence(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
+	ar, cfg, err := r.findPendingClearFenceGrant(ctx, u)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if ar == nil {
+		if u.Status.Phase == "" {
+			u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
+			u.Status.Message = "waiting for pending ClearFence AccessRequest to gather read-only evidence"
+			if pErr := r.persistStatus(ctx, u); pErr != nil {
+				if errors.Is(pErr, errAlreadyTerminal) {
+					return ctrl.Result{}, nil
+				}
+				if errors.Is(pErr, errStaleStatusWrite) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				return ctrl.Result{}, pErr
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+
+	if u.Spec.ClearFence == nil || u.Spec.ClearFence.TargetUpgrade == "" {
+		return ctrl.Result{}, nil
+	}
+	var target v1alpha1.TalosUpgrade
+	targetKey := types.NamespacedName{Namespace: u.Namespace, Name: u.Spec.ClearFence.TargetUpgrade}
+	if err := r.reader().Get(ctx, targetKey, &target); err != nil {
+		if apierrors.IsNotFound(err) {
+			u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
+			u.Status.Message = fmt.Sprintf("target TalosUpgrade %s/%s not found", targetKey.Namespace, targetKey.Name)
+			if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
+				if errors.Is(pErr, errStaleStatusWrite) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				return ctrl.Result{}, pErr
+			}
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if !talos.IsFenceTargetEligible(&target) {
+		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
+		u.Status.Message = fmt.Sprintf("target TalosUpgrade %s/%s is not eligible for ClearFence (phase=%q, fenced=%v)",
+			target.Namespace, target.Name, target.Status.Phase, talos.HasActiveFence(&target))
+		if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
+			if errors.Is(pErr, errStaleStatusWrite) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
+			return ctrl.Result{}, pErr
+		}
+		return ctrl.Result{}, nil
+	}
+
+	ev, err := r.gatherClearFenceEvidence(ctx, u, ar, cfg, &target)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
+	u.Status.ClearFence = ev
+	u.Status.Message = fmt.Sprintf("read-only evidence gathered for %s/%s; waiting for AccessRequest approval",
+		target.Namespace, target.Name)
+	if pErr := r.persistStatus(ctx, u); pErr != nil {
+		if errors.Is(pErr, errAlreadyTerminal) {
+			return ctrl.Result{}, nil
+		}
+		if errors.Is(pErr, errStaleStatusWrite) {
+			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		}
+		return ctrl.Result{}, pErr
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *Reconciler) findPendingClearFenceGrant(ctx context.Context, u *v1alpha1.TalosUpgrade) (*v1alpha1.AccessRequest, talos.GrantConfig, error) {
+	var arList v1alpha1.AccessRequestList
+	if err := r.reader().List(ctx, &arList, client.InNamespace(u.Namespace)); err != nil {
+		return nil, talos.GrantConfig{}, fmt.Errorf("list AccessRequests for ClearFence evidence: %w", err)
+	}
+	wantTarget := talos.FormatControllerTarget(u.Name, u.UID)
+	var matched *v1alpha1.AccessRequest
+	for i := range arList.Items {
+		ar := &arList.Items[i]
+		if !ar.DeletionTimestamp.IsZero() || ar.Status.Phase != v1alpha1.PhasePending {
+			continue
+		}
+		if ar.Spec.Target != wantTarget {
+			continue
+		}
+		if ar.Spec.Requester != u.Spec.Requester || u.Spec.RequesterUID == "" || ar.Spec.RequesterUID != u.Spec.RequesterUID {
+			continue
+		}
+		if matched == nil || ar.CreationTimestamp.Before(&matched.CreationTimestamp) ||
+			(ar.CreationTimestamp.Equal(&matched.CreationTimestamp) && ar.UID < matched.UID) {
+			matched = ar
+		}
+	}
+	if matched == nil {
+		return nil, talos.GrantConfig{}, nil
+	}
+
+	var ac v1alpha1.AccessCatalog
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, talos.GrantConfig{}, nil
+		}
+		return nil, talos.GrantConfig{}, fmt.Errorf("read AccessCatalog for ClearFence evidence: %w", err)
+	}
+	for _, g := range ac.Spec.Grants {
+		if g.Name != matched.Spec.Grant || g.Provider != talos.ProviderName {
+			continue
+		}
+		cfg, err := talos.ParseConfig(g)
+		if err != nil {
+			return nil, talos.GrantConfig{}, nil
+		}
+		if cfg.EffectiveMode() != talos.ModeController || cfg.Operation != v1alpha1.TalosOperationClearFence {
+			return nil, talos.GrantConfig{}, nil
+		}
+		if err := talos.ValidateUpgradeAgainstConfig(u, cfg, r.EtcdSnapshotDir); err != nil {
+			return nil, talos.GrantConfig{}, nil
+		}
+		return matched, cfg, nil
+	}
+	return nil, talos.GrantConfig{}, nil
+}
+
+type fencedTargetNode struct {
+	name         string
+	endpoint     string
+	dispatchedAt *metav1.Time
+	preBootID    string
+	nodeIdentity string
+}
+
+func (r *Reconciler) gatherClearFenceEvidence(
+	ctx context.Context,
+	u *v1alpha1.TalosUpgrade,
+	ar *v1alpha1.AccessRequest,
+	cfg talos.GrantConfig,
+	target *v1alpha1.TalosUpgrade,
+) (*v1alpha1.TalosClearFenceEvidence, error) {
+	if r.ClientFactory == nil {
+		return nil, errors.New("talos client factory is not configured")
+	}
+
+	fenced := collectFencedNodes(target, cfg)
+
+	etcdMap := cfg.EffectiveEtcdEndpoints()
+	etcdEndpoints := make([]string, 0, len(etcdMap))
+	etcdEndpointSet := make(map[string]struct{}, len(etcdMap))
+	for _, n := range talos.SortedEndpointNames(etcdMap) {
+		ep := etcdMap[n]
+		etcdEndpoints = append(etcdEndpoints, ep)
+		etcdEndpointSet[ep] = struct{}{}
+	}
+	slices.Sort(etcdEndpoints)
+
+	var readerEndpoints []string
+	allowedByName := cfg.Endpoints
+	for _, fn := range fenced {
+		if allowedEP, ok := allowedByName[fn.name]; ok && (fn.endpoint == "" || fn.endpoint == allowedEP) {
+			readerEndpoints = append(readerEndpoints, allowedEP)
+		}
+	}
+	readerEndpoints = mergeUniqueEndpoints(readerEndpoints, etcdEndpoints)
+
+	now := r.now().UTC().Truncate(time.Second)
+	expiresAt := now.Add(clearFenceEvidenceTimeout)
+	opCtx, cancel := context.WithTimeout(ctx, clearFenceEvidenceTimeout)
+	defer cancel()
+
+	// Strictly read-only os:reader certificate scoped only to grant endpoints.
+	cn := r.commonName(u, ar.UID, "clear-fence-evidence")
+	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, expiresAt, readerEndpoints, cfg.ServerCAPEM())
+	if err != nil {
+		return nil, fmt.Errorf("create os:reader client for ClearFence evidence: %w", err)
+	}
+	defer cleanup()
+
+	ev := &v1alpha1.TalosClearFenceEvidence{
+		TargetUpgrade:    target.Name,
+		TargetUpgradeUID: target.UID,
+		TargetOperation:  target.Spec.Operation,
+		TargetPhase:      target.Status.Phase,
+		GatheredAt:       metav1.NewTime(now),
+	}
+
+	var etcdHealth EtcdHealth
+	var etcdErr error
+	if len(etcdEndpoints) > 0 {
+		etcdHealth, etcdErr = cli.EtcdHealth(opCtx, etcdEndpoints)
+		if etcdErr != nil {
+			errStr := "error: " + truncateMessage(etcdErr.Error())
+			ev.EtcdMembership = errStr
+			ev.EtcdHealth = errStr
+		} else {
+			if len(etcdHealth.MemberDetails) > 0 {
+				ev.EtcdMembership = truncateMessage(fmt.Sprintf("%d voting members: %s",
+					etcdHealth.Members, strings.Join(etcdHealth.MemberDetails, ", ")))
+			} else {
+				ev.EtcdMembership = fmt.Sprintf("%d voting members", etcdHealth.Members)
+			}
+			healthSummary := fmt.Sprintf("%d/%d healthy", etcdHealth.HealthyMembers, etcdHealth.Members)
+			if len(etcdHealth.Errors) > 0 {
+				healthSummary += "; errors: " + strings.Join(etcdHealth.Errors, "; ")
+			}
+			ev.EtcdHealth = truncateMessage(healthSummary)
+		}
+	}
+
+	var kubeNodesByIP map[string]*corev1.Node
+	var kubeListErr error
+	var nodeList corev1.NodeList
+	if err := r.reader().List(opCtx, &nodeList); err != nil {
+		kubeListErr = err
+	} else {
+		kubeNodesByIP = make(map[string]*corev1.Node, len(nodeList.Items))
+		for i := range nodeList.Items {
+			n := &nodeList.Items[i]
+			if ip := nodeSDKAddress(n); ip != "" {
+				kubeNodesByIP[ip] = n
+			}
+		}
+	}
+
+	ev.Nodes = make([]v1alpha1.TalosFenceNodeEvidence, 0, len(fenced))
+	for _, fn := range fenced {
+		ne := v1alpha1.TalosFenceNodeEvidence{
+			Name:      fn.name,
+			Endpoint:  fn.endpoint,
+			PreBootID: fn.preBootID,
+		}
+		if fn.dispatchedAt != nil && !fn.dispatchedAt.IsZero() {
+			t := metav1.NewTime(fn.dispatchedAt.UTC().Truncate(time.Second))
+			ne.DispatchedAt = &t
+		}
+
+		allowedEP, allowed := allowedByName[fn.name]
+		if !allowed {
+			ne.TalosVersion = "error: node not in ClearFence grant config.endpoints"
+			ne.PostBootID = "error: node not in ClearFence grant config.endpoints"
+			ne.ServiceHealth = "error: node not in ClearFence grant config.endpoints"
+		} else if fn.endpoint != "" && fn.endpoint != allowedEP {
+			ne.TalosVersion = fmt.Sprintf("error: fenced endpoint %s does not match ClearFence grant endpoint %s", fn.endpoint, allowedEP)
+			ne.PostBootID = ne.TalosVersion
+			ne.ServiceHealth = ne.TalosVersion
+		} else {
+			ep := allowedEP
+			ne.Endpoint = ep
+			if ver, vErr := cli.NodeVersion(opCtx, ep); vErr != nil {
+				ne.TalosVersion = "error: " + truncateMessage(vErr.Error())
+			} else {
+				ne.TalosVersion = ver
+			}
+			if proof, pErr := cli.NodeBootProof(opCtx, ep); pErr != nil {
+				ne.PostBootID = "error: " + truncateMessage(pErr.Error())
+			} else {
+				ne.PostBootID = proof.BootID
+				identityMismatch := fn.nodeIdentity != "" && proof.Identity != "" && proof.Identity != fn.nodeIdentity
+				if identityMismatch {
+					ne.PostBootID = truncateMessage(fmt.Sprintf("%s (identity mismatch: got %q, expected %q)",
+						proof.BootID, proof.Identity, fn.nodeIdentity))
+				}
+				if fn.preBootID != "" {
+					if identityMismatch {
+						f := false
+						ne.Rebooted = &f
+					} else if rb, rbErr := bootProofIndicatesReboot(fn.preBootID, proof.BootID); rbErr == nil {
+						ne.Rebooted = &rb
+					}
+				}
+			}
+			if sErr := cli.ServicesHealthy(opCtx, ep); sErr != nil {
+				ne.ServiceHealth = "unhealthy: " + truncateMessage(sErr.Error())
+			} else {
+				ne.ServiceHealth = "healthy"
+			}
+		}
+
+		if _, isEtcd := etcdEndpointSet[ne.Endpoint]; isEtcd {
+			ne.EtcdMembership = ev.EtcdMembership
+			if etcdErr != nil {
+				ne.EtcdHealth = ev.EtcdHealth
+			} else if epStatus, ok := etcdHealth.EndpointStatus[ne.Endpoint]; ok && epStatus != "" {
+				ne.EtcdHealth = truncateMessage(epStatus)
+			} else {
+				ne.EtcdHealth = ev.EtcdHealth
+			}
+		} else {
+			ne.EtcdMembership = truncateMessage("not an etcd endpoint; cluster: " + ev.EtcdMembership)
+			ne.EtcdHealth = truncateMessage("not an etcd endpoint; cluster: " + ev.EtcdHealth)
+		}
+
+		if kubeListErr != nil {
+			ne.KubeNodeReady = "error: " + truncateMessage(kubeListErr.Error())
+		} else if kn, ok := kubeNodesByIP[talos.EndpointHost(ne.Endpoint)]; ok {
+			ne.KubeNodeName = kn.Name
+			ne.KubeNodeReady = string(nodeReadyConditionStatus(kn))
+			ne.KubeletVersion = kn.Status.NodeInfo.KubeletVersion
+		} else {
+			ne.KubeNodeReady = "not found"
+		}
+
+		ev.Nodes = append(ev.Nodes, ne)
+	}
+
+	return ev, nil
+}
+
+func collectFencedNodes(target *v1alpha1.TalosUpgrade, cfg talos.GrantConfig) []fencedTargetNode {
+	if target.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s {
+		var dispatchedAt *metav1.Time
+		for i := range target.Status.Nodes {
+			if target.Status.Nodes[i].DispatchedAt != nil && target.Status.Nodes[i].Phase != v1alpha1.TalosNodePhaseSucceeded {
+				dispatchedAt = target.Status.Nodes[i].DispatchedAt
+				break
+			}
+		}
+		epMap := target.Status.ApprovedEndpoints
+		if len(epMap) == 0 {
+			epMap = cfg.Endpoints
+		}
+		names := talos.SortedEndpointNames(epMap)
+		out := make([]fencedTargetNode, 0, len(names))
+		for _, n := range names {
+			out = append(out, fencedTargetNode{
+				name:         n,
+				endpoint:     epMap[n],
+				dispatchedAt: dispatchedAt,
+			})
+		}
+		return out
+	}
+
+	var out []fencedTargetNode
+	for i := range target.Status.Nodes {
+		ns := target.Status.Nodes[i]
+		if ns.DispatchedAt == nil || ns.Phase == v1alpha1.TalosNodePhaseSucceeded {
+			continue
+		}
+		ep := ns.Endpoint
+		if ep == "" {
+			ep = target.Status.ApprovedEndpoints[ns.Name]
+		}
+		out = append(out, fencedTargetNode{
+			name:         ns.Name,
+			endpoint:     ep,
+			dispatchedAt: ns.DispatchedAt,
+			preBootID:    ns.PreBootID,
+			nodeIdentity: ns.NodeIdentity,
+		})
+	}
+	return out
+}
+
+func nodeReadyConditionStatus(node *corev1.Node) corev1.ConditionStatus {
+	for _, cond := range node.Status.Conditions {
+		if cond.Type == corev1.NodeReady {
+			return cond.Status
+		}
+	}
+	return corev1.ConditionUnknown
+}
+
+// executeClearFence marks the named fenced TalosUpgrade as FenceCleared and
+// releases its controller finalizer after live authorization verification. It
+// never creates a Talos client or calls any mutating Talos RPC.
+func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
+	if u.Spec.ClearFence == nil || u.Spec.ClearFence.TargetUpgrade == "" {
+		return r.persistFailure(ctx, u, errors.New("ClearFence requires spec.clearFence.targetUpgrade"))
+	}
+	if u.Status.ClearFence == nil || u.Status.ClearFence.TargetUpgradeUID == "" {
+		return r.persistFailure(ctx, u, errors.New("ClearFence cannot execute without gathered read-only evidence"))
+	}
+
+	liveAuth, err := r.verifyLiveAuthorizationWithWait(ctx, u, auth.expiresAt)
+	if err != nil {
+		err = r.classifyDeadlineErr(u, auth.expiresAt, err)
+		if errors.Is(err, errRequestCancelled) || errors.Is(err, errAwaitingValidation) {
+			return err
+		}
+		return r.persistFailure(ctx, u, err)
+	}
+
+	targetKey := types.NamespacedName{Namespace: u.Namespace, Name: u.Spec.ClearFence.TargetUpgrade}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	defer cancel()
+
+	var clearedTarget *v1alpha1.TalosUpgrade
+	const maxAttempts = 4
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var target v1alpha1.TalosUpgrade
+		if err := r.reader().Get(writeCtx, targetKey, &target); err != nil {
+			if apierrors.IsNotFound(err) {
+				return r.persistFailure(ctx, u, fmt.Errorf("target TalosUpgrade %s/%s not found", targetKey.Namespace, targetKey.Name))
+			}
+			return fmt.Errorf("%w: %w", errStatusPersist, err)
+		}
+		if target.UID != u.Status.ClearFence.TargetUpgradeUID {
+			return r.persistFailure(ctx, u, fmt.Errorf("target TalosUpgrade %s/%s UID %q does not match approved evidence UID %q",
+				target.Namespace, target.Name, target.UID, u.Status.ClearFence.TargetUpgradeUID))
+		}
+		if target.Status.FenceCleared != nil {
+			if target.Status.FenceCleared.ClearedByUID != u.UID {
+				return r.persistFailure(ctx, u, fmt.Errorf("target TalosUpgrade %s/%s fence was already cleared by %s",
+					target.Namespace, target.Name, target.Status.FenceCleared.ClearedBy))
+			}
+			clearedTarget = &target
+			break
+		}
+		if !talos.IsFenceTargetEligible(&target) {
+			return r.persistFailure(ctx, u, fmt.Errorf("target TalosUpgrade %s/%s is not eligible to clear fence (phase=%q, fenced=%v)",
+				target.Namespace, target.Name, target.Status.Phase, talos.HasActiveFence(&target)))
+		}
+
+		clearedAt := metav1.NewTime(r.now().UTC().Truncate(time.Second))
+		target.Status.FenceCleared = &v1alpha1.TalosFenceClearedStatus{
+			ClearedBy:         u.Name,
+			ClearedByUID:      u.UID,
+			AccessRequestName: liveAuth.request.Name,
+			AccessRequestUID:  liveAuth.request.UID,
+			ClearedAt:         clearedAt,
+		}
+		if err := r.Status().Update(writeCtx, &target); err != nil {
+			if apierrors.IsConflict(err) {
+				if attempt == maxAttempts-1 {
+					return errStaleStatusWrite
+				}
+				continue
+			}
+			return fmt.Errorf("%w: clear fence on target TalosUpgrade %s/%s: %w", errStatusPersist, target.Namespace, target.Name, err)
+		}
+		clearedTarget = &target
+		break
+	}
+
+	if err := r.removeFinalizer(ctx, clearedTarget); err != nil {
+		return err
+	}
+
+	u.Status.Message = fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s", targetKey.Namespace, targetKey.Name)
+	return nil
 }
 
 func (r *Reconciler) commonName(u *v1alpha1.TalosUpgrade, reqUID types.UID, action string) string {
@@ -2732,7 +2889,7 @@ func (r *Reconciler) setPreFlightCondition(u *v1alpha1.TalosUpgrade, ok bool, ms
 func (r *Reconciler) finishTerminal(ctx context.Context, u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string) error {
 	if u.Status.Phase.IsTerminal() {
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
-		if u.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded || len(r.unverifiedDispatchedNodes(u)) == 0 {
+		if !talos.HasActiveFence(u) {
 			return r.removeFinalizer(ctx, u)
 		}
 		return nil
@@ -2776,7 +2933,7 @@ func (r *Reconciler) finishTerminal(ctx context.Context, u *v1alpha1.TalosUpgrad
 		return err
 	}
 	r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
-	if phase == v1alpha1.TalosUpgradePhaseSucceeded || len(r.unverifiedDispatchedNodes(u)) == 0 {
+	if !talos.HasActiveFence(u) {
 		return r.removeFinalizer(ctx, u)
 	}
 	return nil
@@ -2879,7 +3036,7 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 				u.ResourceVersion = candidate.ResourceVersion
 				u.Finalizers = slices.Clone(candidate.Finalizers)
 				if clearingTerminal {
-					if !hasAnyPendingDispatchedNode(candidate) {
+					if !talos.HasActiveFence(candidate) {
 						if fErr := r.removeFinalizer(ctx, candidate); fErr != nil {
 							return fErr
 						}
@@ -2906,11 +3063,16 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 			return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (UID mismatch or deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
 		}
 		if latest.Status.Phase.IsTerminal() {
-			if matchesUnsentTerminalFence(&latest.Status, expectedStatus, idx) {
+			if talos.HasActiveFence(&latest) && matchesUnsentTerminalFence(&latest.Status, expectedStatus, idx) {
 				clearTerminalNodeFence(&latest.Status, idx, msg)
 				candidate = &latest
 				clearingTerminal = true
 				continue
+			}
+			if !talos.HasActiveFence(&latest) && controllerutil.ContainsFinalizer(&latest, TalosUpgradeFinalizer) {
+				if fErr := r.removeFinalizer(ctx, &latest); fErr != nil {
+					return fErr
+				}
 			}
 			u.Status = latest.Status
 			u.ResourceVersion = latest.ResourceVersion
@@ -2974,18 +3136,6 @@ func clearTerminalNodeFence(status *v1alpha1.TalosUpgradeStatus, idx int, msg st
 		status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 	}
 	status.Nodes[idx].Message = msg
-}
-
-func hasAnyPendingDispatchedNode(u *v1alpha1.TalosUpgrade) bool {
-	if u.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded {
-		return false
-	}
-	for i := range u.Status.Nodes {
-		if u.Status.Nodes[i].DispatchedAt != nil && u.Status.Nodes[i].Phase != v1alpha1.TalosNodePhaseSucceeded {
-			return true
-		}
-	}
-	return false
 }
 
 func sameFenceStatus(latest, expected *v1alpha1.TalosUpgradeStatus) bool {

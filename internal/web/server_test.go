@@ -200,7 +200,7 @@ func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
 			testRequest("pod-exec-c3", "pod-exec", "web", v1alpha1.PhaseGranted, "rotate a secret"),
 		}
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}, &v1alpha1.TalosUpgrade{}).Build()
 	cfg := &Config{
 		BaseURL: testBaseURL,
 		Sources: []SourceConfig{{
@@ -2337,5 +2337,167 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 	longImgDetail := e.get("/requests/talos-req-long-img", erin).Body.String()
 	if !strings.Contains(longImgDetail, longImg) {
 		t.Fatalf("expected untruncated long image %q in confirmation page", longImg)
+	}
+
+	// ClearFence blocks approval while status.clearFence is pending, displays full
+	// read-only per-node & cluster evidence once populated, and binds planDigest.
+	curAC.Spec.Grants = append(curAC.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-clear-fence",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: 30 * time.Minute},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"ClearFence",
+			"endpoints":{"cp-1":"10.0.0.1:50000"}
+		}`)},
+	})
+	if err := e.c.Update(context.Background(), &curAC); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: "talos"}, &curAP); err != nil {
+		t.Fatal(err)
+	}
+	curAP.Status.ObservedCatalogGeneration = curAC.Generation
+	curAP.Status.Grants = append(curAP.Status.Grants, v1alpha1.GrantValidationStatus{
+		Name:               "talos-clear-fence",
+		ObservedCatalogUID: string(curAC.UID),
+		Conditions: []metav1.Condition{{
+			Type:               v1alpha1.ConditionAccepted,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: curAC.Generation,
+		}},
+	})
+	if err := e.c.Status().Update(context.Background(), &curAP); err != nil {
+		t.Fatal(err)
+	}
+
+	dispatchedAt := metav1.NewTime(time.Date(2026, 12, 15, 11, 55, 0, 0, time.UTC))
+	fencedTU := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-fenced", Namespace: "jita", UID: types.UID("uid-tu-fenced")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1"},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+		},
+	}
+	if err := e.c.Create(context.Background(), fencedTU); err != nil {
+		t.Fatal(err)
+	}
+	fencedTU.Status = v1alpha1.TalosUpgradeStatus{
+		Phase: v1alpha1.TalosUpgradePhaseFailed,
+		Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:         "cp-1",
+			Endpoint:     "10.0.0.1:50000",
+			Phase:        v1alpha1.TalosNodePhaseFailed,
+			PreBootID:    "boot-before-1",
+			DispatchedAt: &dispatchedAt,
+		}},
+	}
+	if err := e.c.Status().Update(context.Background(), fencedTU); err != nil {
+		t.Fatal(err)
+	}
+
+	tuCF := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "clear-fenced-1", Namespace: "jita", UID: types.UID("uid-tu-cf")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationClearFence,
+			ClearFence:   &v1alpha1.TalosClearFenceSpec{TargetUpgrade: fencedTU.Name},
+		},
+	}
+	if err := e.c.Create(context.Background(), tuCF); err != nil {
+		t.Fatal(err)
+	}
+	arCF := testRequest("talos-req-cf", "talos-clear-fence", "clear-fenced-1@uid-tu-cf", v1alpha1.PhasePending, "clear fence after verification")
+	arCF.Spec.RequesterUID = "uid-agent-1"
+	if err := e.c.Create(context.Background(), arCF); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before evidence is gathered, detail page shows pending message and POST /approve returns 409.
+	cfPendingDetail := e.get("/requests/talos-req-cf", erin).Body.String()
+	if !strings.Contains(cfPendingDetail, "gather read-only ClearFence evidence") {
+		t.Fatalf("expected pending ClearFence evidence warning on detail page, got:\n%s", cfPendingDetail)
+	}
+	if rr := e.post("/requests/talos-req-cf/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve ClearFence before evidence gathered = %d, want 409", rr.Code)
+	}
+
+	// Populate read-only evidence on tuCF.Status.ClearFence and verify approval page + planDigest binding.
+	rbYes := true
+	tuCF.Status.ClearFence = &v1alpha1.TalosClearFenceEvidence{
+		TargetUpgrade:    fencedTU.Name,
+		TargetUpgradeUID: fencedTU.UID,
+		TargetOperation:  v1alpha1.TalosOperationUpgradeOS,
+		TargetPhase:      v1alpha1.TalosUpgradePhaseFailed,
+		GatheredAt:       metav1.NewTime(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)),
+		EtcdMembership:   "3 voting members: cp-1, cp-2, cp-3",
+		EtcdHealth:       "3/3 healthy",
+		Nodes: []v1alpha1.TalosFenceNodeEvidence{{
+			Name:           "cp-1",
+			Endpoint:       "10.0.0.1:50000",
+			DispatchedAt:   &dispatchedAt,
+			TalosVersion:   "v1.12.0",
+			PreBootID:      "boot-before-1",
+			PostBootID:     "boot-after-2",
+			Rebooted:       &rbYes,
+			ServiceHealth:  "healthy",
+			EtcdMembership: "3 voting members: cp-1, cp-2, cp-3",
+			EtcdHealth:     "healthy",
+			KubeNodeName:   "cp-1",
+			KubeNodeReady:  "True",
+			KubeletVersion: "v1.33.5",
+		}},
+	}
+	if err := e.c.Status().Update(context.Background(), tuCF); err != nil {
+		t.Fatal(err)
+	}
+
+	cfDetail := e.get("/requests/talos-req-cf", erin).Body.String()
+	for _, want := range []string{
+		"ClearFence",
+		"upgrade-fenced",
+		"uid-tu-fenced",
+		"3 voting members: cp-1, cp-2, cp-3",
+		"3/3 healthy",
+		"Talos=v1.12.0",
+		"boot-before-1",
+		"boot-after-2",
+		"rebooted=yes",
+		"Services=healthy",
+		"Ready=True",
+		"kubelet=v1.33.5",
+		"Plan digest",
+	} {
+		if !strings.Contains(cfDetail, want) {
+			t.Fatalf("ClearFence detail page missing %q:\n%s", want, cfDetail)
+		}
+	}
+
+	cfIdx := strings.Index(cfDetail, planPrefix)
+	if cfIdx < 0 {
+		t.Fatalf("ClearFence detail page missing hidden planDigest input")
+	}
+	cfRest := cfDetail[cfIdx+len(planPrefix):]
+	cfEnd := strings.IndexByte(cfRest, '"')
+	cfPlanDigest := cfRest[:cfEnd]
+
+	// Missing planDigest -> 409.
+	if rr := e.post("/requests/talos-req-cf/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve ClearFence without planDigest = %d, want 409", rr.Code)
+	}
+	// Matching planDigest -> 303 and records PlanDigest.
+	cfForm := confirmed(erin)
+	cfForm.Set("planDigest", cfPlanDigest)
+	if rr := e.post("/requests/talos-req-cf/approve", erin, cfForm); rr.Code != http.StatusSeeOther {
+		t.Fatalf("approve ClearFence with planDigest = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if got := e.request(t, "talos-req-cf").Status.Approvals; len(got) != 1 || got[0].PlanDigest != cfPlanDigest {
+		t.Fatalf("ClearFence recorded approval planDigest = %+v, want %q", got, cfPlanDigest)
 	}
 }

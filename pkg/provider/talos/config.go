@@ -16,12 +16,18 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
+
+// ErrClearFenceEvidencePending indicates that a ClearFence TalosUpgrade is
+// waiting for the in-cluster upgrade controller to gather read-only evidence
+// before a plan digest can be computed and approved.
+var ErrClearFenceEvidencePending = errors.New("ClearFence read-only evidence has not been gathered yet")
 
 const (
 	ProviderName = "talos"
@@ -310,8 +316,13 @@ func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig)
 		if cfg.MaxSnapshotBytes < 0 || cfg.MaxSnapshotBytes > MaxAllowedSnapshotBytes {
 			return fmt.Errorf("grant %q config.maxSnapshotBytes must be between 1 and %d", grant.Name, MaxAllowedSnapshotBytes)
 		}
+	case v1alpha1.TalosOperationClearFence:
+		if cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil || cfg.MaxVersion != "" ||
+			cfg.AllowPowercycle || cfg.RequireFullQuorum != nil || cfg.MaxSnapshotBytes != 0 {
+			return fmt.Errorf("grant %q with operation %s forbids upgrade/reboot/snapshot config fields", grant.Name, cfg.Operation)
+		}
 	default:
-		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot}, got %q",
+		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot, ClearFence}, got %q",
 			grant.Name, ModeController, cfg.Operation)
 	}
 	return nil
@@ -403,10 +414,69 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 		if strings.TrimSpace(etcdSnapshotDir) == "" {
 			return errors.New("EtcdSnapshot is disabled: controller --talos-etcd-snapshot-dir is not configured")
 		}
+	case v1alpha1.TalosOperationClearFence:
+		if tu.Spec.ClearFence == nil || tu.Spec.ClearFence.TargetUpgrade == "" {
+			return errors.New("ClearFence requires spec.clearFence.targetUpgrade")
+		}
+		if len(tu.Spec.Nodes) != 0 {
+			return errors.New("ClearFence forbids spec.nodes")
+		}
+		if errs := validation.IsDNS1123Subdomain(tu.Spec.ClearFence.TargetUpgrade); len(errs) > 0 {
+			return fmt.Errorf("invalid ClearFence targetUpgrade %q: %s", tu.Spec.ClearFence.TargetUpgrade, strings.Join(errs, "; "))
+		}
+		if tu.Spec.ClearFence.TargetUpgrade == tu.Name {
+			return errors.New("ClearFence cannot target itself")
+		}
 	default:
 		return fmt.Errorf("unsupported TalosUpgrade operation %q", tu.Spec.Operation)
 	}
 	return nil
+}
+
+// OperationRequiresFence reports whether op mutates node/cluster state and
+// therefore holds a dispatch fence until normal-path completion or a
+// human-approved ClearFence operation.
+func OperationRequiresFence(op v1alpha1.TalosUpgradeOperation) bool {
+	switch op {
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationUpgradeK8s, v1alpha1.TalosOperationReboot:
+		return true
+	default:
+		return false
+	}
+}
+
+// HasActiveFence reports whether tu holds an uncleared dispatch fence on one
+// or more nodes. Succeeded upgrades, non-fencing operations (EtcdSnapshot,
+// ClearFence), and upgrades cleared by a human-approved ClearFence do not hold
+// an active fence.
+func HasActiveFence(tu *v1alpha1.TalosUpgrade) bool {
+	if tu == nil || !OperationRequiresFence(tu.Spec.Operation) {
+		return false
+	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s && tu.Spec.UpgradeK8s != nil && tu.Spec.UpgradeK8s.DryRun {
+		return false
+	}
+	if tu.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded || tu.Status.FenceCleared != nil {
+		return false
+	}
+	for i := range tu.Status.Nodes {
+		if tu.Status.Nodes[i].DispatchedAt != nil && tu.Status.Nodes[i].Phase != v1alpha1.TalosNodePhaseSucceeded {
+			return true
+		}
+	}
+	return false
+}
+
+// IsFenceTargetEligible reports whether target can be cleared by a ClearFence
+// operation: it must hold an active dispatch fence and already be terminal
+// (Failed or Cancelled) or marked for deletion.
+func IsFenceTargetEligible(target *v1alpha1.TalosUpgrade) bool {
+	if target == nil || !HasActiveFence(target) {
+		return false
+	}
+	return target.Status.Phase == v1alpha1.TalosUpgradePhaseFailed ||
+		target.Status.Phase == v1alpha1.TalosUpgradePhaseCancelled ||
+		!target.DeletionTimestamp.IsZero()
 }
 
 // UpgradePlan captures the exact resolved Talos API endpoints, selected
@@ -457,24 +527,52 @@ type canonicalPlanNode struct {
 	Endpoint string `json:"endpoint"`
 }
 
+type canonicalClearFenceNode struct {
+	Name           string `json:"name"`
+	Endpoint       string `json:"endpoint"`
+	DispatchedAt   string `json:"dispatchedAt,omitempty"`
+	TalosVersion   string `json:"talosVersion,omitempty"`
+	PreBootID      string `json:"preBootID,omitempty"`
+	PostBootID     string `json:"postBootID,omitempty"`
+	Rebooted       *bool  `json:"rebooted,omitempty"`
+	ServiceHealth  string `json:"serviceHealth,omitempty"`
+	EtcdMembership string `json:"etcdMembership,omitempty"`
+	EtcdHealth     string `json:"etcdHealth,omitempty"`
+	KubeNodeName   string `json:"kubeNodeName,omitempty"`
+	KubeNodeReady  string `json:"kubeNodeReady,omitempty"`
+	KubeletVersion string `json:"kubeletVersion,omitempty"`
+}
+
+type canonicalClearFencePlan struct {
+	TargetUpgrade    string                    `json:"targetUpgrade"`
+	TargetUpgradeUID string                    `json:"targetUpgradeUID"`
+	TargetOperation  string                    `json:"targetOperation"`
+	TargetPhase      string                    `json:"targetPhase"`
+	GatheredAt       string                    `json:"gatheredAt"`
+	EtcdMembership   string                    `json:"etcdMembership,omitempty"`
+	EtcdHealth       string                    `json:"etcdHealth,omitempty"`
+	Nodes            []canonicalClearFenceNode `json:"nodes,omitempty"`
+}
+
 type canonicalUpgradePlan struct {
-	Namespace           string              `json:"namespace"`
-	Name                string              `json:"name"`
-	UID                 string              `json:"uid"`
-	Operation           string              `json:"operation"`
-	Nodes               []canonicalPlanNode `json:"nodes"`
-	ControlPlaneNode    string              `json:"controlPlaneNode,omitempty"`
-	EtcdEndpoints       []string            `json:"etcdEndpoints"`
-	Image               string              `json:"image,omitempty"`
-	KubernetesVersion   string              `json:"kubernetesVersion,omitempty"`
-	RebootMode          string              `json:"rebootMode,omitempty"`
-	DryRun              bool                `json:"dryRun,omitempty"`
-	RequireFullQuorum   bool                `json:"requireFullQuorum"`
-	AllowPowercycle     bool                `json:"allowPowercycle"`
-	AllowedImagePattern string              `json:"allowedImagePattern,omitempty"`
-	MaxMinorStep        *int                `json:"maxMinorStep,omitempty"`
-	MaxVersion          string              `json:"maxVersion,omitempty"`
-	MaxSnapshotBytes    int64               `json:"maxSnapshotBytes,omitempty"`
+	Namespace           string                   `json:"namespace"`
+	Name                string                   `json:"name"`
+	UID                 string                   `json:"uid"`
+	Operation           string                   `json:"operation"`
+	Nodes               []canonicalPlanNode      `json:"nodes"`
+	ControlPlaneNode    string                   `json:"controlPlaneNode,omitempty"`
+	EtcdEndpoints       []string                 `json:"etcdEndpoints"`
+	Image               string                   `json:"image,omitempty"`
+	KubernetesVersion   string                   `json:"kubernetesVersion,omitempty"`
+	RebootMode          string                   `json:"rebootMode,omitempty"`
+	DryRun              bool                     `json:"dryRun,omitempty"`
+	RequireFullQuorum   bool                     `json:"requireFullQuorum"`
+	AllowPowercycle     bool                     `json:"allowPowercycle"`
+	AllowedImagePattern string                   `json:"allowedImagePattern,omitempty"`
+	MaxMinorStep        *int                     `json:"maxMinorStep,omitempty"`
+	MaxVersion          string                   `json:"maxVersion,omitempty"`
+	MaxSnapshotBytes    int64                    `json:"maxSnapshotBytes,omitempty"`
+	ClearFence          *canonicalClearFencePlan `json:"clearFence,omitempty"`
 }
 
 // ComputeUpgradePlan resolves the exact target and etcd endpoints for tu under
@@ -492,7 +590,8 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 	var nodes []canonicalPlanNode
 	var cpNode string
 
-	if tu.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s {
+	switch tu.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeK8s:
 		allNames := SortedEndpointNames(cfg.Endpoints)
 		if len(allNames) == 0 {
 			return nil, errors.New("UpgradeK8s requires at least one configured endpoint")
@@ -511,7 +610,18 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 		} else {
 			cpNode = allNames[0]
 		}
-	} else {
+	case v1alpha1.TalosOperationClearFence:
+		allNames := SortedEndpointNames(cfg.Endpoints)
+		if len(allNames) == 0 {
+			return nil, errors.New("ClearFence requires at least one configured endpoint")
+		}
+		nodes = make([]canonicalPlanNode, 0, len(allNames))
+		for _, n := range allNames {
+			ep := cfg.Endpoints[n]
+			resolved[n] = ep
+			nodes = append(nodes, canonicalPlanNode{Name: n, Endpoint: ep})
+		}
+	default:
 		nodes = make([]canonicalPlanNode, 0, len(tu.Spec.Nodes))
 		for _, n := range tu.Spec.Nodes {
 			ep, ok := cfg.Endpoints[n]
@@ -581,6 +691,55 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 		}
 	case v1alpha1.TalosOperationEtcdSnapshot:
 		canon.MaxSnapshotBytes = cfg.EffectiveMaxSnapshotBytes()
+	case v1alpha1.TalosOperationClearFence:
+		if tu.Spec.ClearFence == nil || tu.Spec.ClearFence.TargetUpgrade == "" {
+			return nil, errors.New("ClearFence requires spec.clearFence.targetUpgrade")
+		}
+		ev := tu.Status.ClearFence
+		if ev == nil || ev.TargetUpgrade == "" || ev.TargetUpgradeUID == "" {
+			return nil, ErrClearFenceEvidencePending
+		}
+		if ev.TargetUpgrade != tu.Spec.ClearFence.TargetUpgrade {
+			return nil, fmt.Errorf("ClearFence evidence target %q does not match spec.clearFence.targetUpgrade %q",
+				ev.TargetUpgrade, tu.Spec.ClearFence.TargetUpgrade)
+		}
+		evNodes := make([]canonicalClearFenceNode, 0, len(ev.Nodes))
+		for _, n := range ev.Nodes {
+			var dispatched string
+			if n.DispatchedAt != nil && !n.DispatchedAt.IsZero() {
+				dispatched = n.DispatchedAt.UTC().Truncate(time.Second).Format(time.RFC3339)
+			}
+			var rebooted *bool
+			if n.Rebooted != nil {
+				b := *n.Rebooted
+				rebooted = &b
+			}
+			evNodes = append(evNodes, canonicalClearFenceNode{
+				Name:           n.Name,
+				Endpoint:       n.Endpoint,
+				DispatchedAt:   dispatched,
+				TalosVersion:   n.TalosVersion,
+				PreBootID:      n.PreBootID,
+				PostBootID:     n.PostBootID,
+				Rebooted:       rebooted,
+				ServiceHealth:  n.ServiceHealth,
+				EtcdMembership: n.EtcdMembership,
+				EtcdHealth:     n.EtcdHealth,
+				KubeNodeName:   n.KubeNodeName,
+				KubeNodeReady:  n.KubeNodeReady,
+				KubeletVersion: n.KubeletVersion,
+			})
+		}
+		canon.ClearFence = &canonicalClearFencePlan{
+			TargetUpgrade:    ev.TargetUpgrade,
+			TargetUpgradeUID: string(ev.TargetUpgradeUID),
+			TargetOperation:  string(ev.TargetOperation),
+			TargetPhase:      string(ev.TargetPhase),
+			GatheredAt:       ev.GatheredAt.UTC().Truncate(time.Second).Format(time.RFC3339),
+			EtcdMembership:   ev.EtcdMembership,
+			EtcdHealth:       ev.EtcdHealth,
+			Nodes:            evNodes,
+		}
 	}
 
 	raw, err := json.Marshal(canon)

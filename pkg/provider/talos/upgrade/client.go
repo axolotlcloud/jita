@@ -75,6 +75,8 @@ const (
 type EtcdHealth struct {
 	Members        int
 	HealthyMembers int
+	MemberDetails  []string
+	EndpointStatus map[string]string
 	Errors         []string
 }
 
@@ -1009,6 +1011,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 	}
 
 	var expectedVoters map[uint64]struct{}
+	var memberDetails []string
 	var memberErrs []string
 	for _, ep := range endpoints {
 		nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(ep))
@@ -1018,10 +1021,16 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 			continue
 		}
 		voters := make(map[uint64]struct{})
+		var details []string
 		for _, msg := range membersResp.GetMessages() {
 			for _, m := range msg.GetMembers() {
 				if m.GetId() != 0 && !m.GetIsLearner() {
 					voters[m.GetId()] = struct{}{}
+					label := fmt.Sprintf("id=%x", m.GetId())
+					if h := strings.TrimSpace(m.GetHostname()); h != "" {
+						label = fmt.Sprintf("%s(id=%x)", h, m.GetId())
+					}
+					details = append(details, label)
 				}
 			}
 		}
@@ -1031,6 +1040,8 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 		}
 		if expectedVoters == nil {
 			expectedVoters = voters
+			slices.Sort(details)
+			memberDetails = details
 		} else if !uint64SetsEqual(expectedVoters, voters) {
 			return EtcdHealth{}, fmt.Errorf("etcd voting membership disagreement detected at %s", ep)
 		}
@@ -1040,8 +1051,10 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 	}
 
 	health := EtcdHealth{
-		Members: len(expectedVoters),
-		Errors:  memberErrs,
+		Members:        len(expectedVoters),
+		MemberDetails:  memberDetails,
+		EndpointStatus: make(map[string]string, len(endpoints)),
+		Errors:         memberErrs,
 	}
 	healthyVoterIDs := make(map[uint64]struct{}, len(expectedVoters))
 	var agreedLeader uint64
@@ -1050,6 +1063,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 		nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(ep))
 		statusResp, sErr := c.raw.EtcdStatus(nodeCtx)
 		if sErr != nil {
+			health.EndpointStatus[ep] = fmt.Sprintf("unhealthy: %v", sErr)
 			health.Errors = append(health.Errors, fmt.Sprintf("%s: %v", ep, sErr))
 			continue
 		}
@@ -1060,16 +1074,22 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 				continue
 			}
 			if len(ms.GetErrors()) > 0 {
-				health.Errors = append(health.Errors, fmt.Sprintf("%s: %s", ep, strings.Join(ms.GetErrors(), "; ")))
+				errText := strings.Join(ms.GetErrors(), "; ")
+				health.EndpointStatus[ep] = fmt.Sprintf("unhealthy: %s", errText)
+				health.Errors = append(health.Errors, fmt.Sprintf("%s: %s", ep, errText))
 				continue
 			}
 			if ms.GetMemberId() == 0 || ms.GetLeader() == 0 || ms.GetIsLearner() {
-				health.Errors = append(health.Errors, fmt.Sprintf("%s: non-voting or leaderless etcd member (id=%d leader=%d learner=%v)",
-					ep, ms.GetMemberId(), ms.GetLeader(), ms.GetIsLearner()))
+				errText := fmt.Sprintf("non-voting or leaderless etcd member (id=%d leader=%d learner=%v)",
+					ms.GetMemberId(), ms.GetLeader(), ms.GetIsLearner())
+				health.EndpointStatus[ep] = "unhealthy: " + errText
+				health.Errors = append(health.Errors, fmt.Sprintf("%s: %s", ep, errText))
 				continue
 			}
 			if _, known := expectedVoters[ms.GetMemberId()]; !known {
-				health.Errors = append(health.Errors, fmt.Sprintf("%s: unexpected etcd member ID %d not in cluster member list", ep, ms.GetMemberId()))
+				errText := fmt.Sprintf("unexpected etcd member ID %d not in cluster member list", ms.GetMemberId())
+				health.EndpointStatus[ep] = "unhealthy: " + errText
+				health.Errors = append(health.Errors, fmt.Sprintf("%s: %s", ep, errText))
 				continue
 			}
 			if agreedLeader == 0 {
@@ -1078,9 +1098,15 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 				return EtcdHealth{}, fmt.Errorf("etcd leader disagreement: %d vs %d at %s", agreedLeader, ms.GetLeader(), ep)
 			}
 			healthyVoterIDs[ms.GetMemberId()] = struct{}{}
+			role := "follower"
+			if ms.GetMemberId() == ms.GetLeader() {
+				role = "leader"
+			}
+			health.EndpointStatus[ep] = fmt.Sprintf("healthy (%s, id=%x)", role, ms.GetMemberId())
 			matched = true
 		}
 		if !matched && len(statusResp.GetMessages()) == 0 {
+			health.EndpointStatus[ep] = "unhealthy: empty EtcdStatus response"
 			health.Errors = append(health.Errors, fmt.Sprintf("%s: empty EtcdStatus response", ep))
 		}
 	}
@@ -2055,96 +2081,12 @@ func nodeSDKAddress(n *corev1.Node) string {
 	return ""
 }
 
-type k8sConvergenceReader interface {
-	ListNodes(ctx context.Context) (*corev1.NodeList, error)
-	GetDaemonSet(ctx context.Context, namespace, name string) (*appsv1.DaemonSet, error)
-	GetDeployment(ctx context.Context, namespace, name string) (*appsv1.Deployment, error)
-	ListReplicaSets(ctx context.Context, namespace string, selector labels.Selector) (*appsv1.ReplicaSetList, error)
-	ListPods(ctx context.Context, namespace string) (*corev1.PodList, error)
-}
-
-type clientsetConvergenceReader struct {
-	cs kubernetes.Interface
-}
-
-func (r clientsetConvergenceReader) ListNodes(ctx context.Context) (*corev1.NodeList, error) {
-	return r.cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-}
-
-func (r clientsetConvergenceReader) GetDaemonSet(ctx context.Context, namespace, name string) (*appsv1.DaemonSet, error) {
-	return r.cs.AppsV1().DaemonSets(namespace).Get(ctx, name, metav1.GetOptions{})
-}
-
-func (r clientsetConvergenceReader) GetDeployment(ctx context.Context, namespace, name string) (*appsv1.Deployment, error) {
-	return r.cs.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-}
-
-func (r clientsetConvergenceReader) ListReplicaSets(ctx context.Context, namespace string, selector labels.Selector) (*appsv1.ReplicaSetList, error) {
-	return r.cs.AppsV1().ReplicaSets(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
-}
-
-func (r clientsetConvergenceReader) ListPods(ctx context.Context, namespace string) (*corev1.PodList, error) {
-	return r.cs.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
-}
-
-type controllerReaderConvergenceAdapter struct {
-	reader k8sclient.Reader
-}
-
-func (r controllerReaderConvergenceAdapter) ListNodes(ctx context.Context) (*corev1.NodeList, error) {
-	var list corev1.NodeList
-	if err := r.reader.List(ctx, &list); err != nil {
-		return nil, err
-	}
-	return &list, nil
-}
-
-func (r controllerReaderConvergenceAdapter) GetDaemonSet(ctx context.Context, namespace, name string) (*appsv1.DaemonSet, error) {
-	var ds appsv1.DaemonSet
-	if err := r.reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &ds); err != nil {
-		return nil, err
-	}
-	return &ds, nil
-}
-
-func (r controllerReaderConvergenceAdapter) GetDeployment(ctx context.Context, namespace, name string) (*appsv1.Deployment, error) {
-	var deploy appsv1.Deployment
-	if err := r.reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &deploy); err != nil {
-		return nil, err
-	}
-	return &deploy, nil
-}
-
-func (r controllerReaderConvergenceAdapter) ListReplicaSets(ctx context.Context, namespace string, selector labels.Selector) (*appsv1.ReplicaSetList, error) {
-	var list appsv1.ReplicaSetList
-	if err := r.reader.List(ctx, &list, k8sclient.InNamespace(namespace), k8sclient.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return nil, err
-	}
-	return &list, nil
-}
-
-func (r controllerReaderConvergenceAdapter) ListPods(ctx context.Context, namespace string) (*corev1.PodList, error) {
-	var list corev1.PodList
-	if err := r.reader.List(ctx, &list, k8sclient.InNamespace(namespace)); err != nil {
-		return nil, err
-	}
-	return &list, nil
-}
-
 func inspectClusterNodesForUpgradeK8s(
 	ctx context.Context,
 	cs kubernetes.Interface,
 	allowedEndpoints map[string]string,
 ) (pinned *pinnedClusterNodes, kubeletVersions []talos.Semver, err error) {
-	return inspectClusterNodesWithReader(ctx, clientsetConvergenceReader{cs: cs}, allowedEndpoints)
-}
-
-func inspectClusterNodesWithReader(
-	ctx context.Context,
-	reader k8sConvergenceReader,
-	allowedEndpoints map[string]string,
-) (pinned *pinnedClusterNodes, kubeletVersions []talos.Semver, err error) {
-	nodes, err := reader.ListNodes(ctx)
+	nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, nil, fmt.Errorf("list Kubernetes nodes for UpgradeK8s scope verification: %w", err)
 	}
@@ -2381,23 +2323,13 @@ func inspectEnabledComponents(
 	expected pinnedAddons,
 	requireConverged bool,
 ) ([]talos.Semver, pinnedAddons, bool, error) {
-	return inspectEnabledComponentsWithReader(ctx, clientsetConvergenceReader{cs: cs}, pinned, expected, requireConverged)
-}
-
-func inspectEnabledComponentsWithReader(
-	ctx context.Context,
-	reader k8sConvergenceReader,
-	pinned *pinnedClusterNodes,
-	expected pinnedAddons,
-	requireConverged bool,
-) ([]talos.Semver, pinnedAddons, bool, error) {
 	observed := expected
 
 	var (
 		proxyDS  *appsv1.DaemonSet
 		proxySel labels.Selector
 	)
-	ds, err := reader.GetDaemonSet(ctx, "kube-system", "kube-proxy")
+	ds, err := cs.AppsV1().DaemonSets("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			return nil, observed, false, fmt.Errorf("inspect kube-system/kube-proxy DaemonSet: %w", err)
@@ -2425,7 +2357,7 @@ func inspectEnabledComponentsWithReader(
 		coreDNSSel         labels.Selector
 		ownedCoreDNSRSUIDs map[types.UID]struct{}
 	)
-	deploy, err := reader.GetDeployment(ctx, "kube-system", "coredns")
+	deploy, err := cs.AppsV1().Deployments("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			return nil, observed, false, fmt.Errorf("inspect kube-system/coredns Deployment: %w", err)
@@ -2446,7 +2378,7 @@ func inspectEnabledComponentsWithReader(
 			return nil, observed, false, fmt.Errorf("parse kube-system/coredns Deployment selector: %w", err)
 		}
 		coreDNSDeploy = deploy
-		rsList, rsErr := reader.ListReplicaSets(ctx, "kube-system", coreDNSSel)
+		rsList, rsErr := cs.AppsV1().ReplicaSets("kube-system").List(ctx, metav1.ListOptions{LabelSelector: coreDNSSel.String()})
 		if rsErr != nil {
 			return nil, observed, false, fmt.Errorf("list kube-system ReplicaSets for coredns ownership: %w", rsErr)
 		}
@@ -2463,7 +2395,7 @@ func inspectEnabledComponentsWithReader(
 		}
 	}
 
-	pods, err := reader.ListPods(ctx, "kube-system")
+	pods, err := cs.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, observed, false, fmt.Errorf("list kube-system pods for component inspection: %w", err)
 	}
@@ -2683,18 +2615,7 @@ func verifyK8sConverged(
 	targetVer talos.Semver,
 	expected pinnedAddons,
 ) error {
-	return verifyK8sConvergedWithReader(ctx, clientsetConvergenceReader{cs: cs}, allowedEndpoints, pinned, targetVer, expected)
-}
-
-func verifyK8sConvergedWithReader(
-	ctx context.Context,
-	reader k8sConvergenceReader,
-	allowedEndpoints map[string]string,
-	pinned *pinnedClusterNodes,
-	targetVer talos.Semver,
-	expected pinnedAddons,
-) error {
-	postPinned, kubeletVersions, err := inspectClusterNodesWithReader(ctx, reader, allowedEndpoints)
+	postPinned, kubeletVersions, err := inspectClusterNodesForUpgradeK8s(ctx, cs, allowedEndpoints)
 	if err != nil {
 		return err
 	}
@@ -2703,7 +2624,7 @@ func verifyK8sConvergedWithReader(
 			return err
 		}
 	}
-	componentVersions, _, _, err := inspectEnabledComponentsWithReader(ctx, reader, postPinned, expected, true)
+	componentVersions, _, _, err := inspectEnabledComponents(ctx, cs, postPinned, expected, true)
 	if err != nil {
 		return err
 	}

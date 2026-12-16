@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -322,11 +323,51 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 	}
 	plan, err := talos.ComputeUpgradePlan(&tu, cfg)
 	if err != nil {
+		if errors.Is(err, talos.ErrClearFenceEvidencePending) {
+			facts := []detailFact{
+				{Label: "Operation", Value: notify.Clean(string(tu.Spec.Operation), 32), Mono: true},
+			}
+			if tu.Spec.ClearFence != nil && tu.Spec.ClearFence.TargetUpgrade != "" {
+				facts = append(facts, detailFact{
+					Label: "Target upgrade",
+					Value: notify.Clean(tu.Spec.ClearFence.TargetUpgrade, 253),
+					Mono:  true,
+				})
+			}
+			facts = append(facts, detailFact{
+				Label: "Object UID",
+				Value: notify.Clean(string(tu.UID), 64),
+				Mono:  true,
+			})
+			rv.TargetDetails = facts
+			if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+				rv.GrantUnavailable = true
+				rv.GrantUnavailableReason = "Waiting for the Talos controller to gather read-only ClearFence evidence before approval."
+			}
+			return
+		}
 		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = "Could not compute resolved TalosUpgrade plan: " + notify.Clean(err.Error(), 200)
 		}
 		return
+	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationClearFence && (ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending) {
+		var targetTU v1alpha1.TalosUpgrade
+		if err := s.store.API.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: tu.Spec.ClearFence.TargetUpgrade}, &targetTU); err != nil {
+			rv.GrantUnavailable = true
+			if apierrors.IsNotFound(err) {
+				rv.GrantUnavailableReason = fmt.Sprintf("Target fenced TalosUpgrade %q no longer exists.", notify.Clean(tu.Spec.ClearFence.TargetUpgrade, 64))
+			} else {
+				rv.GrantUnavailableReason = "Could not load the target fenced TalosUpgrade from the cluster."
+			}
+		} else if targetTU.UID != tu.Status.ClearFence.TargetUpgradeUID {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = fmt.Sprintf("Target TalosUpgrade %q UID does not match the gathered evidence UID.", notify.Clean(tu.Spec.ClearFence.TargetUpgrade, 64))
+		} else if !talos.IsFenceTargetEligible(&targetTU) {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = fmt.Sprintf("Target TalosUpgrade %q no longer holds an active dispatch fence eligible to clear.", notify.Clean(tu.Spec.ClearFence.TargetUpgrade, 64))
+		}
 	}
 	rv.PlanDigest = plan.Digest
 
@@ -386,12 +427,88 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		}
 	case v1alpha1.TalosOperationEtcdSnapshot:
 		facts = append(facts, detailFact{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
+	case v1alpha1.TalosOperationClearFence:
+		facts = append(facts, formatClearFenceFacts(tu.Status.ClearFence)...)
 	}
 	facts = append(facts,
 		detailFact{Label: "Object UID", Value: notify.Clean(string(tu.UID), 64), Mono: true},
 		detailFact{Label: "Plan digest", Value: notify.Clean(plan.Digest, 80), Mono: true},
 	)
 	rv.TargetDetails = facts
+}
+
+func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {
+	if ev == nil {
+		return nil
+	}
+	targetSummary := fmt.Sprintf("%s (UID %s, %s, phase %s)",
+		notify.Clean(ev.TargetUpgrade, 253),
+		notify.Clean(string(ev.TargetUpgradeUID), 64),
+		notify.Clean(string(ev.TargetOperation), 32),
+		notify.Clean(string(ev.TargetPhase), 32),
+	)
+	facts := []detailFact{
+		{Label: "Target upgrade", Value: targetSummary, Mono: true},
+		{Label: "Evidence gathered", Value: ev.GatheredAt.UTC().Truncate(time.Second).Format(time.RFC3339), Mono: true},
+	}
+	if ev.EtcdMembership != "" {
+		facts = append(facts, detailFact{Label: "Cluster etcd membership", Value: notify.Clean(ev.EtcdMembership, len(ev.EtcdMembership)), Mono: true})
+	}
+	if ev.EtcdHealth != "" {
+		facts = append(facts, detailFact{Label: "Cluster etcd health", Value: notify.Clean(ev.EtcdHealth, len(ev.EtcdHealth)), Mono: true})
+	}
+	for _, n := range ev.Nodes {
+		label := "Fenced node " + notify.Clean(n.Name, 253)
+		if n.Endpoint != "" {
+			label += " (" + notify.Clean(n.Endpoint, 253) + ")"
+		}
+		parts := []string{
+			"Talos=" + cleanOrUnknown(n.TalosVersion),
+			"BootID=" + formatBootIDChange(n.PreBootID, n.PostBootID, n.Rebooted),
+			"Services=" + cleanOrUnknown(n.ServiceHealth),
+		}
+		if n.EtcdMembership != "" {
+			parts = append(parts, "EtcdMembership="+notify.Clean(n.EtcdMembership, len(n.EtcdMembership)))
+		}
+		if n.EtcdHealth != "" {
+			parts = append(parts, "EtcdHealth="+notify.Clean(n.EtcdHealth, len(n.EtcdHealth)))
+		}
+		k8sSummary := "Ready=" + cleanOrUnknown(n.KubeNodeReady)
+		if n.KubeNodeName != "" {
+			k8sSummary = notify.Clean(n.KubeNodeName, 253) + " " + k8sSummary
+		}
+		if n.KubeletVersion != "" {
+			k8sSummary += " kubelet=" + notify.Clean(n.KubeletVersion, 128)
+		}
+		parts = append(parts, "K8s="+k8sSummary)
+		facts = append(facts, detailFact{
+			Label: label,
+			Value: strings.Join(parts, "; "),
+			Mono:  true,
+		})
+	}
+	return facts
+}
+
+func cleanOrUnknown(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return notify.Clean(s, len(s))
+}
+
+func formatBootIDChange(pre, post string, rebooted *bool) string {
+	preStr := cleanOrUnknown(pre)
+	postStr := cleanOrUnknown(post)
+	rbStr := "unknown"
+	if rebooted != nil {
+		if *rebooted {
+			rbStr = "yes"
+		} else {
+			rbStr = "no"
+		}
+	}
+	return fmt.Sprintf("%s -> %s (rebooted=%s)", preStr, postStr, rbStr)
 }
 
 func formatEndpointList(endpoints []string) string {

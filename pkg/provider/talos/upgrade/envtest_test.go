@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -25,6 +26,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -634,23 +636,23 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 		t.Fatalf("expected VAP to allow removing foregroundDeletion while keeping jita fence finalizer, got %v", err)
 	}
 
-	// Deleting fencedTU keeps it Terminating while cp-1 is still on its PreBootID.
+	// Deleting fencedTU retains TalosUpgradeFinalizer without requeue or automatic release,
+	// even after cp-1 reboots healthy with a new BootID.
 	resDel, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fencedTU)})
 	if err != nil {
 		t.Fatalf("upgradeRec.Reconcile(deleting fencedTU): %v", err)
 	}
-	if resDel.RequeueAfter == 0 {
-		t.Fatalf("expected deleting fencedTU to requeue while cp-1 still on PreBootID, got %+v", resDel)
+	if resDel.RequeueAfter != 0 {
+		t.Fatalf("expected deleting fencedTU to wait for ClearFence without requeue, got %+v", resDel)
 	}
 	var terminatingTU v1alpha1.TalosUpgrade
 	if err := admin.Get(ctx, client.ObjectKeyFromObject(fencedTU), &terminatingTU); err != nil {
-		t.Fatalf("expected fencedTU to remain Terminating until verified, got %v", err)
+		t.Fatalf("expected fencedTU to remain Terminating until ClearFence, got %v", err)
 	}
 	if !slices.Contains(terminatingTU.Finalizers, TalosUpgradeFinalizer) {
-		t.Fatalf("expected %s finalizer retained while unverified, got %v", TalosUpgradeFinalizer, terminatingTU.Finalizers)
+		t.Fatalf("expected %s finalizer retained while fenced, got %v", TalosUpgradeFinalizer, terminatingTU.Finalizers)
 	}
 
-	// Once cp-1 reboots with a new BootID, controller removes the finalizer and the object is deleted.
 	cluster.mu.Lock()
 	cluster.bootIDs["10.0.0.1:50000"] = "boot-3-10.0.0.1:50000"
 	cluster.versions["10.0.0.1:50000"] = "v1.12.0"
@@ -660,10 +662,173 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 		t.Fatalf("upgradeRec.Reconcile(deleting fencedTU after reboot): %v", err)
 	}
 	if resDel2.RequeueAfter != 0 {
-		t.Fatalf("expected no requeue once fencedTU verified, got %+v", resDel2)
+		t.Fatalf("expected deleting fencedTU to wait for ClearFence without requeue, got %+v", resDel2)
+	}
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(fencedTU), &terminatingTU); err != nil {
+		t.Fatalf("expected fencedTU to remain Terminating until ClearFence runs, got %v", err)
+	}
+
+	// CRD CEL must reject invalid ClearFence specs (e.g. non-empty nodes or missing clearFence block).
+	badCF := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "clear-fence-bad", Namespace: "jita"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Operation:    v1alpha1.TalosOperationClearFence,
+			Nodes:        []string{"cp-1"},
+			ClearFence:   &v1alpha1.TalosClearFenceSpec{TargetUpgrade: fencedTU.Name},
+		},
+	}
+	if err := agentClient.Create(ctx, badCF); !apierrors.IsInvalid(err) {
+		t.Fatalf("expected CRD CEL to reject ClearFence with spec.nodes, got %v", err)
+	}
+
+	// Add a ClearFence grant to AccessCatalog and accept it in AccessProvider.
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(ac), ac); err != nil {
+		t.Fatal(err)
+	}
+	cfCfgJSON, err := json.Marshal(map[string]any{
+		"mode":      "controller",
+		"operation": "ClearFence",
+		"endpoints": map[string]string{
+			"cp-1": "10.0.0.1:50000",
+			"cp-2": "10.0.0.2:50000",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-clear-fence",
+		Provider:        talos.ProviderName,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: 30 * time.Minute},
+		Target:          v1alpha1.TargetRequired,
+		Config:          &apiextensionsv1.JSON{Raw: cfCfgJSON},
+	})
+	if !slices.Contains(ac.Spec.Subjects[0].Grants, "*") {
+		ac.Spec.Subjects[0].Grants = append(ac.Spec.Subjects[0].Grants, "talos-clear-fence")
+	}
+	if !slices.Contains(ac.Spec.Approvers[0].Grants, "*") {
+		ac.Spec.Approvers[0].Grants = append(ac.Spec.Approvers[0].Grants, "talos-clear-fence")
+	}
+	if err := admin.Update(ctx, ac); err != nil {
+		t.Fatalf("add ClearFence grant to AccessCatalog: %v", err)
+	}
+	var liveAP v1alpha1.AccessProvider
+	if err := admin.Get(ctx, types.NamespacedName{Name: talos.ProviderName}, &liveAP); err != nil {
+		t.Fatal(err)
+	}
+	liveAP.Status.ObservedCatalogUID = string(ac.UID)
+	liveAP.Status.ObservedCatalogGeneration = ac.Generation
+	liveAP.Status.Grants = append(liveAP.Status.Grants, v1alpha1.GrantValidationStatus{
+		Name:               "talos-clear-fence",
+		ObservedCatalogUID: string(ac.UID),
+		Conditions: []metav1.Condition{{
+			Type:               v1alpha1.ConditionAccepted,
+			Status:             metav1.ConditionTrue,
+			Reason:             "Accepted",
+			ObservedGeneration: ac.Generation,
+			LastTransitionTime: metav1.Now(),
+		}},
+	})
+	if err := admin.Status().Update(ctx, &liveAP); err != nil {
+		t.Fatalf("accept ClearFence grant on AccessProvider: %v", err)
+	}
+
+	// Agent creates ClearFence TalosUpgrade and matching AccessRequest.
+	cfTU := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "clear-cancelled-fence", Namespace: "jita"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Operation:    v1alpha1.TalosOperationClearFence,
+			ClearFence:   &v1alpha1.TalosClearFenceSpec{TargetUpgrade: fencedTU.Name},
+		},
+	}
+	if err := agentClient.Create(ctx, cfTU); err != nil {
+		t.Fatalf("agent create ClearFence TalosUpgrade: %v", err)
+	}
+	cfAR := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "req-clear-cancelled-fence", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "talos-clear-fence",
+			Target:       talos.FormatControllerTarget(cfTU.Name, cfTU.UID),
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Subject: v1alpha1.SubjectDetails{
+				Entry: "upgrader-sub",
+				Claims: map[string]v1alpha1.ClaimRecord{
+					"username": {Matched: "system:serviceaccount:agents:upgrader"},
+				},
+			},
+			Duration: &metav1.Duration{Duration: 15 * time.Minute},
+			Reason:   "clear verified cancelled fence",
+		},
+	}
+	if err := agentClient.Create(ctx, cfAR); err != nil {
+		t.Fatalf("agent create ClearFence AccessRequest: %v", err)
+	}
+
+	// Reconcile AccessRequest "" -> Pending, then reconcile ClearFence to gather read-only evidence.
+	if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfAR)}); err != nil {
+		t.Fatalf("arRec.Reconcile(ClearFence New): %v", err)
+	}
+	if _, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfTU)}); err != nil {
+		t.Fatalf("upgradeRec.Reconcile(ClearFence evidence): %v", err)
+	}
+	var cfWithEv v1alpha1.TalosUpgrade
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(cfTU), &cfWithEv); err != nil {
+		t.Fatal(err)
+	}
+	if cfWithEv.Status.ClearFence == nil || len(cfWithEv.Status.ClearFence.Nodes) != 1 || cfWithEv.Status.ClearFence.Nodes[0].PostBootID != "boot-3-10.0.0.1:50000" {
+		t.Fatalf("expected ClearFence read-only evidence populated via API server, got %+v", cfWithEv.Status.ClearFence)
+	}
+
+	// Approve ClearFence with evidence-bound planDigest, grant via arRec, and execute.
+	cfGrantCfg, err := talos.ParseConfig(ac.Spec.Grants[len(ac.Spec.Grants)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfPlan, err := talos.ComputeUpgradePlan(&cfWithEv, cfGrantCfg)
+	if err != nil {
+		t.Fatalf("ComputeUpgradePlan(ClearFence after API round-trip): %v", err)
+	}
+	if err := approverClient.Get(ctx, client.ObjectKeyFromObject(cfAR), cfAR); err != nil {
+		t.Fatal(err)
+	}
+	cfAR.Status.Approvals = []v1alpha1.Approval{{
+		By:         "kubernetes:alice",
+		RecordedBy: "alice",
+		Entry:      "alice",
+		At:         metav1.Now(),
+		Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+		PlanDigest: cfPlan.Digest,
+	}}
+	if err := approverClient.Status().Update(ctx, cfAR); err != nil {
+		t.Fatalf("approver approve ClearFence AccessRequest: %v", err)
+	}
+	if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfAR)}); err != nil {
+		t.Fatalf("arRec.Reconcile(ClearFence Approved): %v", err)
+	}
+	if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfAR)}); err != nil {
+		t.Fatalf("arRec.Reconcile(ClearFence Grant): %v", err)
+	}
+	eventsBeforeCF := len(cluster.events)
+	if _, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfTU)}); err != nil {
+		t.Fatalf("upgradeRec.Reconcile(ClearFence execute): %v", err)
+	}
+	if len(cluster.events) != eventsBeforeCF {
+		t.Fatalf("expected zero mutating Talos RPCs during ClearFence, got %v", cluster.events[eventsBeforeCF:])
+	}
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(cfTU), &cfWithEv); err != nil {
+		t.Fatal(err)
+	}
+	if cfWithEv.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("expected ClearFence Succeeded, got %s (%s)", cfWithEv.Status.Phase, cfWithEv.Status.Message)
 	}
 	if err := admin.Get(ctx, client.ObjectKeyFromObject(fencedTU), &terminatingTU); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected fencedTU deleted once finalizer removed, got err=%v finalizers=%v", err, terminatingTU.Finalizers)
+		t.Fatalf("expected fencedTU deleted once ClearFence removed finalizer, got err=%v finalizers=%v", err, terminatingTU.Finalizers)
 	}
 }
 

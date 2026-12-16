@@ -833,3 +833,196 @@ func TestRevokeControllerMonotonicDurableSuccessAndTerminalSkip(t *testing.T) {
 		}
 	})
 }
+
+func TestClearFenceValidationAndPlanDigest(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	cfGrant := v1alpha1.CatalogGrant{
+		Name:            "talos-clear-fence",
+		Provider:        ProviderName,
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: 30 * time.Minute},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"ClearFence",
+			"endpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000"}
+		}`)},
+	}
+	cfg, err := ParseConfig(cfGrant)
+	if err != nil {
+		t.Fatalf("ParseConfig(ClearFence): %v", err)
+	}
+	if cfg.Operation != v1alpha1.TalosOperationClearFence {
+		t.Fatalf("expected ClearFence operation, got %q", cfg.Operation)
+	}
+
+	// Reject forbidden fields on ClearFence grant config (e.g. allowedImagePattern).
+	badGrant := cfGrant
+	badGrant.Config = &apiextensionsv1.JSON{Raw: []byte(`{
+		"mode":"controller",
+		"operation":"ClearFence",
+		"endpoints":{"cp-1":"10.0.0.1:50000"},
+		"allowedImagePattern":"^foo$"
+	}`)}
+	if _, err := ParseConfig(badGrant); err == nil {
+		t.Fatalf("expected ClearFence config with allowedImagePattern rejected")
+	}
+
+	now := time.Date(2026, 12, 15, 12, 0, 0, 500_000_000, time.UTC)
+	dispatched := metav1.NewTime(now)
+	fencedTarget := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "fenced-op", Namespace: "jita", UID: "tu-uid-fenced"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: "sa-uid-1",
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1"},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+		},
+		Status: v1alpha1.TalosUpgradeStatus{
+			Phase: v1alpha1.TalosUpgradePhaseFailed,
+			Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+				Name:         "cp-1",
+				Endpoint:     "10.0.0.1:50000",
+				Phase:        v1alpha1.TalosNodePhaseFailed,
+				PreBootID:    "boot-1",
+				DispatchedAt: &dispatched,
+			}},
+		},
+	}
+	if !HasActiveFence(fencedTarget) || !IsFenceTargetEligible(fencedTarget) {
+		t.Fatalf("expected Failed upgrade with DispatchedAt to be fenced and eligible")
+	}
+
+	runningTarget := fencedTarget.DeepCopy()
+	runningTarget.Name = "running-op"
+	runningTarget.UID = "tu-uid-running"
+	runningTarget.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+	if !HasActiveFence(runningTarget) || IsFenceTargetEligible(runningTarget) {
+		t.Fatalf("expected Running upgrade to be fenced but NOT eligible for ClearFence")
+	}
+
+	cfTU := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "clear-1", Namespace: "jita", UID: "tu-uid-cf-1"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: "sa-uid-1",
+			Operation:    v1alpha1.TalosOperationClearFence,
+			ClearFence:   &v1alpha1.TalosClearFenceSpec{TargetUpgrade: fencedTarget.Name},
+		},
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ar-cf-1", Namespace: "jita", UID: "ar-uid-cf-1"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: "sa-uid-1",
+			Grant:        cfGrant.Name,
+			Target:       FormatControllerTarget(cfTU.Name, cfTU.UID),
+		},
+	}
+
+	// Before evidence is gathered: ComputeUpgradePlan returns ErrClearFenceEvidencePending,
+	// Pending Validate succeeds, but any approval fails closed.
+	if _, err := ComputeUpgradePlan(cfTU, cfg); !errors.Is(err, ErrClearFenceEvidencePending) {
+		t.Fatalf("expected ErrClearFenceEvidencePending before evidence gathered, got %v", err)
+	}
+	fc := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.TalosUpgrade{}).
+		WithObjects(fencedTarget, runningTarget, cfTU).Build()
+	p := New(Options{UpgradeNamespace: "jita"})
+	p.Client = fc
+	p.APIReader = fc
+
+	if err := p.Validate(context.Background(), ar, cfGrant); err != nil {
+		t.Fatalf("expected unapproved Pending ClearFence to pass initial Validate before evidence gathered, got %v", err)
+	}
+	arPrematureApproval := ar.DeepCopy()
+	arPrematureApproval.Status.Approvals = []v1alpha1.Approval{{By: "alice", PlanDigest: "sha256:deadbeef"}}
+	if err := p.Validate(context.Background(), arPrematureApproval, cfGrant); !errors.Is(err, provider.ErrRejected) {
+		t.Fatalf("expected approval before ClearFence evidence rejected, got %v", err)
+	}
+
+	// Targeting a Running upgrade must fail Validate.
+	cfRunning := cfTU.DeepCopy()
+	cfRunning.Name = "clear-running"
+	cfRunning.UID = "tu-uid-cf-run"
+	cfRunning.ResourceVersion = ""
+	cfRunning.Spec.ClearFence.TargetUpgrade = runningTarget.Name
+	if err := fc.Create(context.Background(), cfRunning); err != nil {
+		t.Fatal(err)
+	}
+	arRunning := ar.DeepCopy()
+	arRunning.Spec.Target = FormatControllerTarget(cfRunning.Name, cfRunning.UID)
+	if err := p.Validate(context.Background(), arRunning, cfGrant); !errors.Is(err, provider.ErrRejected) {
+		t.Fatalf("expected ClearFence targeting Running upgrade rejected, got %v", err)
+	}
+
+	// Once evidence is gathered: planDigest is deterministic across sub-second truncation
+	// and changes if any evidence field changes.
+	rbTrue := true
+	cfTU.Status.ClearFence = &v1alpha1.TalosClearFenceEvidence{
+		TargetUpgrade:    fencedTarget.Name,
+		TargetUpgradeUID: fencedTarget.UID,
+		TargetOperation:  v1alpha1.TalosOperationUpgradeOS,
+		TargetPhase:      v1alpha1.TalosUpgradePhaseFailed,
+		GatheredAt:       metav1.NewTime(now), // includes 500ms sub-second precision
+		EtcdMembership:   "3 voting members",
+		EtcdHealth:       "3/3 healthy",
+		Nodes: []v1alpha1.TalosFenceNodeEvidence{{
+			Name:           "cp-1",
+			Endpoint:       "10.0.0.1:50000",
+			DispatchedAt:   &dispatched,
+			TalosVersion:   "v1.12.0",
+			PreBootID:      "boot-1",
+			PostBootID:     "boot-2",
+			Rebooted:       &rbTrue,
+			ServiceHealth:  "healthy",
+			EtcdMembership: "3 voting members",
+			EtcdHealth:     "healthy",
+			KubeNodeName:   "cp-1",
+			KubeNodeReady:  "True",
+			KubeletVersion: "v1.33.5",
+		}},
+	}
+	plan1, err := ComputeUpgradePlan(cfTU, cfg)
+	if err != nil {
+		t.Fatalf("ComputeUpgradePlan(with evidence): %v", err)
+	}
+	cfTrunc := cfTU.DeepCopy()
+	truncT := metav1.NewTime(now.UTC().Truncate(time.Second))
+	cfTrunc.Status.ClearFence.GatheredAt = truncT
+	cfTrunc.Status.ClearFence.Nodes[0].DispatchedAt = &truncT
+	planTrunc, err := ComputeUpgradePlan(cfTrunc, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan1.Digest != planTrunc.Digest {
+		t.Fatalf("planDigest must be invariant to sub-second RFC3339 truncation: %s != %s", plan1.Digest, planTrunc.Digest)
+	}
+
+	cfMutated := cfTrunc.DeepCopy()
+	cfMutated.Status.ClearFence.Nodes[0].ServiceHealth = "unhealthy"
+	planMutated, err := ComputeUpgradePlan(cfMutated, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if planMutated.Digest == plan1.Digest {
+		t.Fatalf("expected planDigest to change when ClearFence evidence changes")
+	}
+
+	if err := fc.Status().Update(context.Background(), cfTrunc); err != nil {
+		t.Fatal(err)
+	}
+	arApproved := ar.DeepCopy()
+	arApproved.Status.Approvals = []v1alpha1.Approval{{By: "alice", PlanDigest: plan1.Digest}}
+	if err := p.Validate(context.Background(), arApproved, cfGrant); err != nil {
+		t.Fatalf("expected ClearFence with matching evidence-bound planDigest to pass Validate, got %v", err)
+	}
+}

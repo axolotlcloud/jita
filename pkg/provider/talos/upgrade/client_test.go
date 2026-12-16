@@ -2966,4 +2966,3 @@ func TestUpgradeK8sReadOnlyPreflightMarkedNotDispatched(t *testing.T) {
 		t.Fatalf("expected RBAC preflight failure to match errNotDispatched, got %v", err)
 	}
 }
-

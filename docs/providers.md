@@ -331,13 +331,30 @@ Controller-mode grants must use `target: Required` (pinning `<talosupgrade-name>
     endpoints:
       cp-1: 10.0.0.11:50000
     maxSnapshotBytes: 2147483648
+
+- name: talos-clear-fence
+  provider: talos
+  defaultDuration: 15m
+  maxDuration: 30m
+  target: Required
+  config:
+    mode: controller
+    operation: ClearFence
+    endpoints:
+      cp-1: 10.0.0.11:50000
+      cp-2: 10.0.0.12:50000
+      cp-3: 10.0.0.13:50000
+    etcdEndpoints:
+      cp-1: 10.0.0.11:50000
+      cp-2: 10.0.0.12:50000
+      cp-3: 10.0.0.13:50000
 ```
 
 | Config field (`mode: controller`) | Required | Description |
 | --- | --- | --- |
 | `mode` | Yes | Must be `"controller"` (default `"cert"` issues Tier 1 `os:reader` `talosconfig` Secrets). |
-| `operation` | Yes | One of `UpgradeOS`, `UpgradeK8s`, `Reboot`, `EtcdSnapshot`. Must match `TalosUpgrade.spec.operation`. |
-| `endpoints` | Yes | Map of allowed node names to Talos `apid` addresses. Every node in `TalosUpgrade.spec.nodes` must exist in `endpoints`. For `UpgradeK8s` (which is cluster-wide), `endpoints` must cover every Kubernetes node in the cluster. |
+| `operation` | Yes | One of `UpgradeOS`, `UpgradeK8s`, `Reboot`, `EtcdSnapshot`, `ClearFence`. Must match `TalosUpgrade.spec.operation`. |
+| `endpoints` | Yes | Map of allowed node names to Talos `apid` addresses. Every node in `TalosUpgrade.spec.nodes` must exist in `endpoints`. For `UpgradeK8s` (which is cluster-wide), `endpoints` must cover every Kubernetes node in the cluster. For `ClearFence`, `endpoints` defines the read-only `os:reader` nodes the controller is allowed to probe when gathering evidence. |
 | `etcdEndpoints` | No | Optional map of control-plane etcd endpoints used for quorum health probes (defaults to `endpoints`). Set this when targeting worker nodes or when `endpoints` contains non-etcd nodes. |
 | `allowedImagePattern` | `UpgradeOS` | Anchored (`^...$`) RE2 regex every `UpgradeOS` installer image must match (required for `UpgradeOS`). Always pin the exact Image Factory schematic ID rather than wildcarding it (for example `[0-9a-f]{64}`), because a schematic ID encodes kernel arguments and system extensions that a wildcard would allow requesters to change. |
 | `maxMinorStep` | No | Maximum allowed minor version jump (`0` or `1`; `1` by default; `UpgradeOS` and `UpgradeK8s` only). Downgrades and major jumps are always rejected. |
@@ -353,9 +370,30 @@ Controller flags for Tier 2:
 
 **Single controller per Talos cluster:** Exactly one Talos upgrade controller — watching one upgrade namespace and holding one leader-election `Lease` — must manage each Talos cluster. Cluster-wide mutual exclusion and post-operation dispatch fences are coordinated across `TalosUpgrade` objects in that controller's namespace under a single leader-election `Lease`; running multiple independent controllers or separate namespaces against the same Talos cluster bypasses mutual exclusion.
 
+#### Dispatch fences and clearing a fence (`ClearFence`)
+
+Before sending any mutating RPC for `UpgradeOS`, `Reboot`, or live `UpgradeK8s` (and before streaming `EtcdSnapshot`), the controller attaches the `jita.axolotl.cloud/talos-upgrade-fence` finalizer and records a dispatch fence (`status.nodes[].dispatchedAt`, plus `preBootID` and `nodeIdentity` for per-node operations). While a fence is active, cluster-wide mutual exclusion blocks any subsequent `UpgradeOS`, `UpgradeK8s`, `Reboot`, or `EtcdSnapshot` from starting or dispatching.
+
+The controller releases a dispatch fence automatically **only** in two cases:
+
+- the operation completes normally and reaches `Succeeded` after passing all post-operation checks; or
+- the mutating RPC is **known not to have been sent** (for example, live authorization failed or a read-only `UpgradeK8s` preflight failed before any mutating call was dispatched), in which case the controller clears that unsent node's `dispatchedAt` and removes the finalizer even if the `TalosUpgrade` was concurrently marked `Failed` or `Cancelled`.
+
+Every other fence — including a `Failed`, `Cancelled`, expired, revoked, or deleted `TalosUpgrade` with an ambiguous or in-flight dispatched RPC — stays held indefinitely, and the `jita.axolotl.cloud/talos-upgrade-fence` finalizer prevents garbage collection from dropping the fence. The `jita-talosupgrade` `ValidatingAdmissionPolicy` guards only `jita.axolotl.cloud/talos-upgrade-fence` (allowing Kubernetes garbage collection to manage unrelated finalizers such as `foregroundDeletion`).
+
+To clear a held fence after inspecting the cluster, run a human-approved `ClearFence` operation:
+
+1. Create a `TalosUpgrade` in the same namespace with `spec.operation: ClearFence` and `spec.clearFence.targetUpgrade: <fenced-upgrade-name>` (and empty `spec.nodes`).
+2. Create an `AccessRequest` for a `mode: controller` grant with `operation: ClearFence` targeting `<clear-fence-name>@<uid>`.
+3. While the `AccessRequest` is `Pending`, `jita-talos-provider` gathers read-only evidence using an ephemeral `os:reader` certificate scoped to `config.endpoints` / `config.etcdEndpoints` and the Kubernetes Node API, and writes it to `status.clearFence`:
+   - per fenced node: Talos version, boot ID before and after (and whether it changed on the same node identity), Talos service health, etcd membership and health, and Kubernetes `Node` `Ready` status and kubelet version;
+   - cluster-wide etcd membership and health summary plus the timestamp when evidence was gathered.
+4. `jita-web` blocks approval until `status.clearFence` is populated, renders the gathered evidence on the approval and confirmation pages, and binds the approval `planDigest` to the target UID and the exact gathered evidence snapshot.
+5. Once approved and `Granted`, `jita-talos-provider` re-verifies live authorization, records `status.fenceCleared` on the named target `TalosUpgrade`, removes `jita.axolotl.cloud/talos-upgrade-fence` from the target, and marks the `ClearFence` `TalosUpgrade` `Succeeded`. `ClearFence` never calls any mutating Talos RPC.
+
 #### `TalosUpgrade` lifecycle and hardcoded guardrails
 
-1. An agent creates a `TalosUpgrade` in `jita` specifying `operation`, `nodes` (unique logical names), and the matching spec block (`upgradeOS`, `upgradeK8s`, `reboot`, or `etcdSnapshot`). The `jita-talosupgrade` `ValidatingAdmissionPolicy` (`deploy/providers/talos/validatingadmissionpolicy.yaml`) requires `spec.requester` and `spec.requesterUID` to match the creating `ServiceAccount`, forbids `metadata.ownerReferences` on create (preventing indirect garbage-collection deletion), makes `spec` immutable after creation, and restricts `status` and `finalizers` updates (including finalizer removal) strictly to `jita-talos-provider`. Before starting an operation, the controller attaches the `jita.axolotl.cloud/talos-upgrade-fence` finalizer and only removes it once the `TalosUpgrade` reaches `Succeeded` or has no dispatched node left unverified, so deleting a cancelled or failed upgrade cannot drop its mutual-exclusion fence while a node may still be rebooting or converging.
+1. An agent creates a `TalosUpgrade` in `jita` specifying `operation`, `nodes` (unique logical names; omitted for `UpgradeK8s` and `ClearFence`), and the matching spec block (`upgradeOS`, `upgradeK8s`, `reboot`, `etcdSnapshot`, or `clearFence`). The `jita-talosupgrade` `ValidatingAdmissionPolicy` (`deploy/providers/talos/validatingadmissionpolicy.yaml`) requires `spec.requester` and `spec.requesterUID` to match the creating `ServiceAccount`, forbids `metadata.ownerReferences` on create (preventing indirect garbage-collection deletion), makes `spec` immutable after creation, and restricts `status` updates and adding/removing `jita.axolotl.cloud/talos-upgrade-fence` strictly to `jita-talos-provider`. Before starting a fenced operation, the controller attaches `jita.axolotl.cloud/talos-upgrade-fence` and removes it only when the operation reaches `Succeeded`, has no dispatched RPC, or is explicitly cleared by an approved `ClearFence` operation.
 2. The agent requests the corresponding `mode: controller` grant via `jita request` with `--target <talosupgrade-name>@<uid>`. Both `jita-web` and the controller reject bare names, missing objects, or UID mismatches.
 3. Before every cluster check, right at the RPC dispatch boundary for `UpgradeOS`, `Reboot`, and `EtcdSnapshot`, and at every mutating Talos RPC and Kubernetes API write boundary in live `UpgradeK8s`, the `TalosUpgrade` controller reuses core `AccessRequestReconciler.VerifyLiveGrant` to perform a full uncached live authorization check verifying:
    - the `AccessRequest` is `PhaseGranted`, unreleased, unexpired, and owned by `talos`;

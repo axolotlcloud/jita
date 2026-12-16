@@ -8,7 +8,7 @@ import (
 // TalosUpgradeOperation identifies which bounded action a TalosUpgrade
 // requests from the in-cluster Talos controller.
 //
-// +kubebuilder:validation:Enum=UpgradeOS;UpgradeK8s;Reboot;EtcdSnapshot
+// +kubebuilder:validation:Enum=UpgradeOS;UpgradeK8s;Reboot;EtcdSnapshot;ClearFence
 type TalosUpgradeOperation string
 
 const (
@@ -16,6 +16,7 @@ const (
 	TalosOperationUpgradeK8s   TalosUpgradeOperation = "UpgradeK8s"
 	TalosOperationReboot       TalosUpgradeOperation = "Reboot"
 	TalosOperationEtcdSnapshot TalosUpgradeOperation = "EtcdSnapshot"
+	TalosOperationClearFence   TalosUpgradeOperation = "ClearFence"
 )
 
 // TalosRebootMode selects the reboot behavior for UpgradeOS and Reboot.
@@ -88,10 +89,11 @@ const (
 // jita approval.
 //
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeOS' || (has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && has(self.nodes) && size(self.nodes) > 0)",message="UpgradeOS requires upgradeOS and at least one node, and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeK8s' || (has(self.upgradeK8s) && !has(self.upgradeOS) && !has(self.reboot) && !has(self.etcdSnapshot))",message="UpgradeK8s requires upgradeK8s and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'Reboot' || (has(self.reboot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && has(self.nodes) && size(self.nodes) > 0)",message="Reboot requires reboot and at least one node, and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && has(self.nodes) && size(self.nodes) == 1)",message="EtcdSnapshot requires etcdSnapshot and exactly one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeOS' || (has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) > 0)",message="UpgradeOS requires upgradeOS and at least one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeK8s' || (has(self.upgradeK8s) && !has(self.upgradeOS) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence))",message="UpgradeK8s requires upgradeK8s and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'Reboot' || (has(self.reboot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) > 0)",message="Reboot requires reboot and at least one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) == 1)",message="EtcdSnapshot requires etcdSnapshot and exactly one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && (!has(self.nodes) || size(self.nodes) == 0))",message="ClearFence requires clearFence, forbids nodes, and forbids other operation blocks"
 type TalosUpgradeSpec struct {
 	// Requester is the ServiceAccount creating this TalosUpgrade. Admission
 	// enforces that it matches the calling ServiceAccount, and the Talos
@@ -107,13 +109,13 @@ type TalosUpgradeSpec struct {
 	RequesterUID string `json:"requesterUID"`
 
 	// Operation selects the bounded Talos action to run: UpgradeOS,
-	// UpgradeK8s, Reboot, or EtcdSnapshot.
+	// UpgradeK8s, Reboot, EtcdSnapshot, or ClearFence.
 	Operation TalosUpgradeOperation `json:"operation"`
 
 	// Nodes lists the logical node names (matching keys in the grant's
 	// config.endpoints) to operate on sequentially, one node at a time.
 	// Required for UpgradeOS and Reboot; must contain exactly one node for
-	// EtcdSnapshot; optional for UpgradeK8s.
+	// EtcdSnapshot; optional for UpgradeK8s; forbidden for ClearFence.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MinLength=1
@@ -142,6 +144,12 @@ type TalosUpgradeSpec struct {
 	// including the Talos signing CA.
 	// +optional
 	EtcdSnapshot *TalosEtcdSnapshotSpec `json:"etcdSnapshot,omitempty"`
+
+	// ClearFence requests clearing a dispatch fence on a terminal or deleting
+	// TalosUpgrade in the same namespace after human review of read-only
+	// evidence. ClearFence never calls any mutating Talos RPC.
+	// +optional
+	ClearFence *TalosClearFenceSpec `json:"clearFence,omitempty"`
 }
 
 // TalosUpgradeOSSpec configures an UpgradeOS operation.
@@ -187,6 +195,62 @@ type TalosRebootSpec struct {
 // user-configurable destination fields so requesters cannot direct snapshot
 // writes or exfiltrate etcd contents.
 type TalosEtcdSnapshotSpec struct{}
+
+// TalosClearFenceSpec configures a human-approved ClearFence operation that
+// releases a dispatch fence on a terminal or deleting TalosUpgrade in the same
+// namespace after read-only evidence review.
+type TalosClearFenceSpec struct {
+	// TargetUpgrade is the name of the fenced TalosUpgrade in the same
+	// namespace whose dispatch fence should be cleared.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	TargetUpgrade string `json:"targetUpgrade"`
+}
+
+// TalosFenceClearedStatus records the human-approved ClearFence operation that
+// released this upgrade's dispatch fence. Per-node DispatchedAt timestamps
+// remain preserved as an audit record.
+type TalosFenceClearedStatus struct {
+	ClearedBy         string      `json:"clearedBy"`
+	ClearedByUID      types.UID   `json:"clearedByUID"`
+	AccessRequestName string      `json:"accessRequestName"`
+	AccessRequestUID  types.UID   `json:"accessRequestUID"`
+	ClearedAt         metav1.Time `json:"clearedAt"`
+}
+
+// TalosClearFenceEvidence records the read-only cluster and per-node evidence
+// gathered with os:reader and Kubernetes Node reads for human review before
+// approving a ClearFence operation. Every field here is included in the
+// approved plan digest.
+type TalosClearFenceEvidence struct {
+	TargetUpgrade    string                   `json:"targetUpgrade"`
+	TargetUpgradeUID types.UID                `json:"targetUpgradeUID"`
+	TargetOperation  TalosUpgradeOperation    `json:"targetOperation"`
+	TargetPhase      TalosUpgradePhase        `json:"targetPhase"`
+	GatheredAt       metav1.Time              `json:"gatheredAt"`
+	EtcdMembership   string                   `json:"etcdMembership,omitempty"`
+	EtcdHealth       string                   `json:"etcdHealth,omitempty"`
+	Nodes            []TalosFenceNodeEvidence `json:"nodes,omitempty"`
+}
+
+// TalosFenceNodeEvidence records read-only evidence gathered for one fenced
+// node of a ClearFence target upgrade.
+type TalosFenceNodeEvidence struct {
+	Name           string       `json:"name"`
+	Endpoint       string       `json:"endpoint"`
+	DispatchedAt   *metav1.Time `json:"dispatchedAt,omitempty"`
+	TalosVersion   string       `json:"talosVersion,omitempty"`
+	PreBootID      string       `json:"preBootID,omitempty"`
+	PostBootID     string       `json:"postBootID,omitempty"`
+	Rebooted       *bool        `json:"rebooted,omitempty"`
+	ServiceHealth  string       `json:"serviceHealth,omitempty"`
+	EtcdMembership string       `json:"etcdMembership,omitempty"`
+	EtcdHealth     string       `json:"etcdHealth,omitempty"`
+	KubeNodeName   string       `json:"kubeNodeName,omitempty"`
+	KubeNodeReady  string       `json:"kubeNodeReady,omitempty"`
+	KubeletVersion string       `json:"kubeletVersion,omitempty"`
+}
 
 // TalosEtcdSnapshotStatus records safe metadata for a completed etcd snapshot
 // stored inside the controller's configured snapshot directory. Raw snapshot
@@ -301,6 +365,16 @@ type TalosUpgradeStatus struct {
 	// directory. Raw snapshot bytes are never stored here.
 	// +optional
 	EtcdSnapshot *TalosEtcdSnapshotStatus `json:"etcdSnapshot,omitempty"`
+
+	// ClearFence records the read-only cluster and per-node evidence gathered
+	// for a ClearFence operation before human approval.
+	// +optional
+	ClearFence *TalosClearFenceEvidence `json:"clearFence,omitempty"`
+
+	// FenceCleared is set on a fenced TalosUpgrade when a human-approved
+	// ClearFence operation releases its dispatch fence.
+	// +optional
+	FenceCleared *TalosFenceClearedStatus `json:"fenceCleared,omitempty"`
 
 	// Message holds a bounded human-readable summary or error message. It never
 	// contains private keys, certificates, kubeconfigs, or machine configs.
