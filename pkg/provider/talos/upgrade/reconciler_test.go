@@ -56,9 +56,12 @@ type fakeTalosCluster struct {
 	nodeVersionHook func(ctx context.Context, endpoint string) (string, error)
 	bootIDHook      func(ctx context.Context, endpoint string) (string, error)
 	bootProofHook   func(ctx context.Context, endpoint string) (NodeBootProof, error)
+	etcdHealthHook  func(ctx context.Context, endpoints []string) (EtcdHealth, error)
 	upgradeOSHook   func(ctx context.Context, endpoint, image string, mode v1alpha1.TalosRebootMode) error
+	rollbackHook    func(ctx context.Context, endpoint string) error
 	rebootHook      func(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
 	k8sHook         func(ctx context.Context, req UpgradeK8sRequest) (string, string, error)
+	rollbackVersion map[string]string
 	snapshotData    []byte
 }
 
@@ -136,11 +139,16 @@ func (c *fakeTalosClient) NodeBootProof(ctx context.Context, endpoint string) (N
 	return NodeBootProof{BootID: bootID, Identity: identity}, nil
 }
 
-func (c *fakeTalosClient) EtcdHealth(_ context.Context, endpoints []string) (EtcdHealth, error) {
+func (c *fakeTalosClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHealth, error) {
 	c.cluster.mu.Lock()
-	defer c.cluster.mu.Unlock()
 	c.cluster.etcdEndpoints = append(c.cluster.etcdEndpoints, slices.Clone(endpoints))
-	return c.cluster.etcdHealth, nil
+	hook := c.cluster.etcdHealthHook
+	health := c.cluster.etcdHealth
+	c.cluster.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, endpoints)
+	}
+	return health, nil
 }
 
 func (c *fakeTalosClient) ServicesHealthy(_ context.Context, endpoint string) error {
@@ -208,6 +216,31 @@ func (c *fakeTalosClient) Reboot(ctx context.Context, endpoint string, mode v1al
 		}
 		c.cluster.bootIDs[endpoint] = "boot-2-" + endpoint
 	}
+	c.cluster.mu.Unlock()
+	return nil
+}
+
+func (c *fakeTalosClient) Rollback(ctx context.Context, endpoint string) error {
+	if c.role != talos.RoleAdmin {
+		return errors.New("Rollback called without os:admin")
+	}
+	c.cluster.recordEvent("rollback:" + endpoint)
+	if c.cluster.rollbackHook != nil {
+		if err := c.cluster.rollbackHook(ctx, endpoint); err != nil {
+			return err
+		}
+	}
+	c.cluster.mu.Lock()
+	if ver, ok := c.cluster.rollbackVersion[endpoint]; ok {
+		c.cluster.versions[endpoint] = ver
+	}
+	if !c.cluster.skipBootRotate[endpoint] {
+		if c.cluster.bootIDs == nil {
+			c.cluster.bootIDs = map[string]string{}
+		}
+		c.cluster.bootIDs[endpoint] = "boot-rb-" + endpoint
+	}
+	delete(c.cluster.serviceErr, endpoint)
 	c.cluster.mu.Unlock()
 	return nil
 }
@@ -3958,6 +3991,575 @@ func addAuthorizedPeerUpgradeOS(
 		t.Fatal(err)
 	}
 	return tu
+}
+
+func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
+	clk := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrader", Namespace: "agents", UID: "sa-uid-1"},
+	}
+	grantCfg := map[string]any{
+		"mode":      "controller",
+		"operation": "Rollback",
+		"endpoints": map[string]string{
+			"cp-1": "10.0.0.1:50000",
+			"cp-2": "10.0.0.2:50000",
+			"cp-3": "10.0.0.3:50000",
+		},
+		"etcdEndpoints": map[string]string{
+			"cp-1": "10.0.0.1:50000",
+			"cp-2": "10.0.0.2:50000",
+			"cp-3": "10.0.0.3:50000",
+		},
+	}
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Grants: []v1alpha1.CatalogGrant{{
+				Name:            "talos-rollback",
+				Provider:        talos.ProviderName,
+				DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+				Target:          v1alpha1.TargetRequired,
+				Config:          makeRawJSON(t, grantCfg),
+			}},
+			Subjects: []v1alpha1.Subject{{
+				Name:   "upgrader-sub",
+				Source: "kubernetes",
+				When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:upgrader"}}},
+				Grants: []string{"*"},
+			}},
+			Approvers: []v1alpha1.Approver{{
+				Name:     "alice",
+				Source:   "kubernetes",
+				When:     []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}},
+				Grants:   []string{"*"},
+				Subjects: []string{"*"},
+			}},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: talos.ProviderName},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "talos-rollback",
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: ac.Generation,
+				}},
+			}},
+		},
+	}
+
+	dispatched := metav1.NewTime(clk.Add(-10 * time.Minute))
+	targetUpg := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upg-os-1", Namespace: "jita", UID: "tu-uid-upg-1"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(sa.UID),
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1"},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+		},
+		Status: v1alpha1.TalosUpgradeStatus{
+			Phase: v1alpha1.TalosUpgradePhaseSucceeded,
+			Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+				Name:         "cp-1",
+				Endpoint:     "10.0.0.1:50000",
+				Phase:        v1alpha1.TalosNodePhaseSucceeded,
+				FromVersion:  "v1.10.9",
+				ToVersion:    "v1.11.0",
+				DispatchedAt: &dispatched,
+			}},
+		},
+	}
+
+	newRollbackEnv := func(t *testing.T, target *v1alpha1.TalosUpgrade, cp1Ready bool) (client.Client, *v1alpha1.TalosUpgrade, *v1alpha1.AccessRequest, *fakeTalosCluster, *Reconciler) {
+		t.Helper()
+		rbTU := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-cp-1", Namespace: "jita", UID: "tu-uid-rb-1"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationRollback,
+				Nodes:        []string{"cp-1"},
+				Rollback: &v1alpha1.TalosRollbackSpec{
+					TargetUpgrade: target.Name,
+					ToVersion:     "v1.10.9",
+					Reason:        "regression after v1.11.0",
+				},
+			},
+		}
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ar-rb-1", Namespace: "jita", UID: "ar-uid-rb-1"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        "talos-rollback",
+				Target:       talos.FormatControllerTarget(rbTU.Name, rbTU.UID),
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Subject: v1alpha1.SubjectDetails{
+					Entry:  "upgrader-sub",
+					Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+				},
+			},
+			Status: v1alpha1.AccessRequestStatus{
+				Phase:    v1alpha1.PhasePending,
+				Provider: talos.ProviderName,
+			},
+		}
+		cp1Node := readyNodeWithIP("cp-1", "10.0.0.1")
+		if !cp1Ready {
+			cp1Node.Status.Conditions[0].Status = corev1.ConditionFalse
+		}
+		fc := fake.NewClientBuilder().WithScheme(newTestScheme(t)).
+			WithStatusSubresource(&v1alpha1.TalosUpgrade{}, &v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+			WithObjects(
+				sa.DeepCopy(),
+				ac.DeepCopy(),
+				ap.DeepCopy(),
+				target.DeepCopy(),
+				rbTU,
+				ar,
+				cp1Node,
+				readyNodeWithIP("cp-2", "10.0.0.2"),
+				readyNodeWithIP("cp-3", "10.0.0.3"),
+			).Build()
+
+		cluster := &fakeTalosCluster{
+			versions: map[string]string{
+				"10.0.0.1:50000": "v1.11.0",
+				"10.0.0.2:50000": "v1.10.9",
+				"10.0.0.3:50000": "v1.10.9",
+			},
+			bootIDs: map[string]string{
+				"10.0.0.1:50000": "boot-1-cp1",
+				"10.0.0.2:50000": "boot-1-cp2",
+				"10.0.0.3:50000": "boot-1-cp3",
+			},
+			serviceErr: map[string]error{
+				// Target node may itself be unhealthy prior to rollback.
+				"10.0.0.1:50000": errors.New("service kubelet unhealthy"),
+			},
+			rollbackVersion: map[string]string{
+				"10.0.0.1:50000": "v1.10.9",
+			},
+			etcdHealthHook: func(_ context.Context, endpoints []string) (EtcdHealth, error) {
+				if len(endpoints) == 2 {
+					return EtcdHealth{
+						Members:        3,
+						HealthyMembers: 2,
+						MemberDetails:  []string{"cp-1", "cp-2", "cp-3"},
+						EndpointStatus: map[string]string{"10.0.0.2:50000": "healthy", "10.0.0.3:50000": "healthy"},
+					}, nil
+				}
+				return EtcdHealth{
+					Members:        3,
+					HealthyMembers: 3,
+					MemberDetails:  []string{"cp-1", "cp-2", "cp-3"},
+					EndpointStatus: map[string]string{"10.0.0.1:50000": "healthy", "10.0.0.2:50000": "healthy", "10.0.0.3:50000": "healthy"},
+				}, nil
+			},
+		}
+		checkNodes := true
+		startReal := time.Now()
+		rec := &Reconciler{
+			Client:           fc,
+			APIReader:        fc,
+			ClientFactory:    cluster,
+			UpgradeNamespace: "jita",
+			CheckK8sNodes:    &checkNodes,
+			PollInterval:     time.Millisecond,
+			NodeWaitTimeout:  200 * time.Millisecond,
+			Clock:            func() time.Time { return clk.Add(time.Since(startReal)) },
+		}
+		return fc, rbTU, ar, cluster, rec
+	}
+
+	t.Run("evidence gathering succeeds with unhealthy target node and executes Rollback to Succeeded", func(t *testing.T) {
+		fc, rbTU, ar, cluster, rec := newRollbackEnv(t, targetUpg, false)
+		cluster.rollbackHook = func(ctx context.Context, _ string) error {
+			var n corev1.Node
+			if err := fc.Get(ctx, types.NamespacedName{Name: "cp-1"}, &n); err != nil {
+				return err
+			}
+			n.Status.Conditions[0].Status = corev1.ConditionTrue
+			return fc.Status().Update(ctx, &n)
+		}
+
+		// Step 1: Pending AccessRequest -> gathers read-only Rollback evidence using os:reader only.
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(evidence): %v", err)
+		}
+		for _, r := range cluster.rolesUsed() {
+			if r != talos.RoleReader {
+				t.Fatalf("expected only os:reader during evidence gathering, got %v", cluster.rolesUsed())
+			}
+		}
+		var withEv v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &withEv); err != nil {
+			t.Fatal(err)
+		}
+		if withEv.Status.Rollback == nil {
+			t.Fatalf("expected status.rollback populated, got nil (msg=%q)", withEv.Status.Message)
+		}
+		ev := withEv.Status.Rollback
+		if ev.TargetUpgradeUID != targetUpg.UID || ev.CurrentVersion != "v1.11.0" || ev.RollbackVersion != "v1.10.9" ||
+			ev.KubeNodeReady != "False" || !strings.Contains(ev.ServiceHealth, "unhealthy") || len(ev.OtherNodes) != 2 {
+			t.Fatalf("unexpected gathered rollback evidence: %+v", ev)
+		}
+
+		// Step 2: Approve with evidence-bound planDigest and mark Authorized/Granted.
+		parsedCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := talos.ComputeUpgradePlan(&withEv, parsedCfg)
+		if err != nil {
+			t.Fatalf("ComputeUpgradePlan: %v", err)
+		}
+		granted := metav1.NewTime(clk)
+		expires := metav1.NewTime(clk.Add(30 * time.Minute))
+		ar.Status.Phase = v1alpha1.PhaseGranted
+		ar.Status.GrantRef = talos.ControllerGrantRef("jita", rbTU.Name, rbTU.UID)
+		ar.Status.GrantedAt = &granted
+		ar.Status.ExpiresAt = &expires
+		ar.Status.Approvals = []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         granted,
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: plan.Digest,
+		}}
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		withEv.Status.Phase = v1alpha1.TalosUpgradePhaseAuthorized
+		withEv.Status.AccessRequestName = ar.Name
+		withEv.Status.AccessRequestUID = ar.UID
+		withEv.Status.Grant = "talos-rollback"
+		withEv.Status.ApprovedPlanDigest = plan.Digest
+		withEv.Status.ApprovedEndpoints = plan.Endpoints
+		withEv.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+		withEv.Status.AuthorizedAt = &granted
+		withEv.Status.ExpiresAt = &expires
+		if err := fc.Status().Update(context.Background(), &withEv); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 3: Reconcile executes Rollback and verifies post-op proof.
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(execute): %v", err)
+		}
+		var done v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &done); err != nil {
+			t.Fatal(err)
+		}
+		if done.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Rollback Succeeded, got %s (%s)", done.Status.Phase, done.Status.Message)
+		}
+		if slices.Contains(done.Finalizers, TalosUpgradeFinalizer) {
+			t.Fatalf("expected finalizer removed on Succeeded, got %v", done.Finalizers)
+		}
+		if !slices.Equal(cluster.events, []string{"rollback:10.0.0.1:50000"}) {
+			t.Fatalf("expected single rollback RPC event, got %v", cluster.events)
+		}
+		if len(done.Status.Nodes) != 1 || done.Status.Nodes[0].FromVersion != "v1.11.0" || done.Status.Nodes[0].ToVersion != "v1.10.9" ||
+			done.Status.Nodes[0].PreBootID != "boot-1-cp1" || done.Status.Nodes[0].DispatchedAt == nil {
+			t.Fatalf("unexpected node status: %+v", done.Status.Nodes)
+		}
+		if gotBoot := cluster.bootIDs["10.0.0.1:50000"]; gotBoot != "boot-rb-10.0.0.1:50000" {
+			t.Fatalf("expected post-rollback boot ID updated, got %q", gotBoot)
+		}
+		var adminMints []mintRecord
+		cluster.mu.Lock()
+		for _, m := range cluster.mints {
+			if m.role == talos.RoleAdmin {
+				adminMints = append(adminMints, m)
+			}
+		}
+		cluster.mu.Unlock()
+		if len(adminMints) != 1 || !slices.Equal(adminMints[0].endpoints, []string{"10.0.0.1:50000"}) {
+			t.Fatalf("expected exactly one os:admin mint scoped to [10.0.0.1:50000], got %+v", adminMints)
+		}
+	})
+
+	t.Run("precondition fails when target node does not run upgrade target version", func(t *testing.T) {
+		fc, rbTU, _, cluster, rec := newRollbackEnv(t, targetUpg, false)
+		cluster.versions["10.0.0.1:50000"] = "v1.10.9"
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Rollback != nil {
+			t.Fatalf("expected status.rollback to remain nil when version precondition fails, got %+v", got.Status.Rollback)
+		}
+		if !strings.Contains(got.Status.Message, "target version v1.11.0") {
+			t.Fatalf("expected version precondition message, got %q", got.Status.Message)
+		}
+	})
+
+	t.Run("precondition fails when peer node is unhealthy or etcd lacks quorum without target", func(t *testing.T) {
+		fc, rbTU, _, cluster, rec := newRollbackEnv(t, targetUpg, false)
+		cluster.serviceErr["10.0.0.2:50000"] = errors.New("apid degraded")
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(peer unhealthy): %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Rollback != nil || !strings.Contains(got.Status.Message, "other node cp-2") {
+			t.Fatalf("expected peer service precondition failure, got ev=%+v msg=%q", got.Status.Rollback, got.Status.Message)
+		}
+
+		delete(cluster.serviceErr, "10.0.0.2:50000")
+		cluster.etcdHealthHook = func(_ context.Context, _ []string) (EtcdHealth, error) {
+			return EtcdHealth{
+				Members:        3,
+				HealthyMembers: 1,
+				MemberDetails:  []string{"cp-1", "cp-2", "cp-3"},
+				EndpointStatus: map[string]string{"10.0.0.2:50000": "healthy", "10.0.0.3:50000": "unhealthy: unreachable"},
+				Errors:         []string{"10.0.0.3:50000: unreachable"},
+			}, nil
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(no quorum): %v", err)
+		}
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Rollback != nil || !strings.Contains(got.Status.Message, "other etcd members unhealthy") {
+			t.Fatalf("expected unhealthy peer etcd precondition failure, got ev=%+v msg=%q", got.Status.Rollback, got.Status.Message)
+		}
+
+		// Even when all configured peers respond healthy, if total voting members
+		// exceed what the remaining peers can cover (e.g. 2/5), quorum fails closed.
+		cluster.etcdHealthHook = func(_ context.Context, _ []string) (EtcdHealth, error) {
+			return EtcdHealth{
+				Members:        5,
+				HealthyMembers: 2,
+				MemberDetails:  []string{"cp-1", "cp-2", "cp-3", "cp-4", "cp-5"},
+				EndpointStatus: map[string]string{"10.0.0.2:50000": "healthy", "10.0.0.3:50000": "healthy"},
+			}, nil
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(quorum loss): %v", err)
+		}
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Rollback != nil || !strings.Contains(got.Status.Message, "would lose quorum") {
+			t.Fatalf("expected etcd quorum loss precondition failure, got ev=%+v msg=%q", got.Status.Rollback, got.Status.Message)
+		}
+	})
+
+	t.Run("dispatched Rollback does not replay RPC on restart and retains fence until ClearFence", func(t *testing.T) {
+		fc, rbTU, ar, cluster, rec := newRollbackEnv(t, targetUpg, true)
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatal(err)
+		}
+		var withEv v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &withEv); err != nil {
+			t.Fatal(err)
+		}
+		parsedCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := talos.ComputeUpgradePlan(&withEv, parsedCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		granted := metav1.NewTime(clk)
+		expires := metav1.NewTime(clk.Add(30 * time.Minute))
+		ar.Status.Phase = v1alpha1.PhaseGranted
+		ar.Status.GrantRef = talos.ControllerGrantRef("jita", rbTU.Name, rbTU.UID)
+		ar.Status.GrantedAt = &granted
+		ar.Status.ExpiresAt = &expires
+		ar.Status.Approvals = []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         granted,
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: plan.Digest,
+		}}
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+
+		withEv.Finalizers = []string{TalosUpgradeFinalizer}
+		if err := fc.Update(context.Background(), &withEv); err != nil {
+			t.Fatal(err)
+		}
+		disp := metav1.NewTime(clk.Add(-30 * time.Second))
+		withEv.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		withEv.Status.AccessRequestName = ar.Name
+		withEv.Status.AccessRequestUID = ar.UID
+		withEv.Status.Grant = "talos-rollback"
+		withEv.Status.ApprovedPlanDigest = plan.Digest
+		withEv.Status.ApprovedEndpoints = plan.Endpoints
+		withEv.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+		withEv.Status.AuthorizedAt = &granted
+		withEv.Status.ExpiresAt = &expires
+		withEv.Status.CurrentNode = "cp-1"
+		withEv.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:         "cp-1",
+			Endpoint:     "10.0.0.1:50000",
+			Phase:        v1alpha1.TalosNodePhaseRollingBack,
+			FromVersion:  "v1.11.0",
+			ToVersion:    "v1.10.9",
+			PreBootID:    "boot-1-cp1",
+			NodeIdentity: "node-10.0.0.1",
+			DispatchedAt: &disp,
+		}}
+		if err := fc.Status().Update(context.Background(), &withEv); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(resume dispatched Rollback): %v", err)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected ZERO replayed Rollback RPCs on restart, got %v", cluster.events)
+		}
+		var failed v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &failed); err != nil {
+			t.Fatal(err)
+		}
+		if failed.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed after interrupted RollingBack, got %s (%s)", failed.Status.Phase, failed.Status.Message)
+		}
+		if !slices.Contains(failed.Finalizers, TalosUpgradeFinalizer) {
+			t.Fatalf("expected fence finalizer retained on failed Rollback, got %v", failed.Finalizers)
+		}
+		if !talos.HasActiveFence(&failed) || !talos.IsFenceTargetEligible(&failed) {
+			t.Fatalf("expected failed Rollback to hold an active fence eligible for ClearFence")
+		}
+	})
+
+	t.Run("Failed UpgradeOS with active fence blocks Rollback until fenceCleared", func(t *testing.T) {
+		failedTarget := targetUpg.DeepCopy()
+		failedTarget.Name = "upg-os-failed"
+		failedTarget.UID = "tu-uid-upg-failed"
+		failedTarget.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
+		failedTarget.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+
+		fc, rbTU, ar, cluster, rec := newRollbackEnv(t, failedTarget, false)
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatal(err)
+		}
+		var withEv v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &withEv); err != nil {
+			t.Fatal(err)
+		}
+		parsedCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := talos.ComputeUpgradePlan(&withEv, parsedCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		granted := metav1.NewTime(clk)
+		expires := metav1.NewTime(clk.Add(30 * time.Minute))
+		ar.Status.Phase = v1alpha1.PhaseGranted
+		ar.Status.GrantRef = talos.ControllerGrantRef("jita", rbTU.Name, rbTU.UID)
+		ar.Status.GrantedAt = &granted
+		ar.Status.ExpiresAt = &expires
+		ar.Status.Approvals = []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         granted,
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: plan.Digest,
+		}}
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		withEv.Status.Phase = v1alpha1.TalosUpgradePhaseAuthorized
+		withEv.Status.AccessRequestName = ar.Name
+		withEv.Status.AccessRequestUID = ar.UID
+		withEv.Status.Grant = "talos-rollback"
+		withEv.Status.ApprovedPlanDigest = plan.Digest
+		withEv.Status.ApprovedEndpoints = plan.Endpoints
+		withEv.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+		withEv.Status.AuthorizedAt = &granted
+		withEv.Status.ExpiresAt = &expires
+		if err := fc.Status().Update(context.Background(), &withEv); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)})
+		if err != nil {
+			t.Fatalf("Reconcile(blocked by fence): %v", err)
+		}
+		if res.RequeueAfter == 0 {
+			t.Fatalf("expected requeue while target UpgradeOS fence is active")
+		}
+		var blocked v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked.Status.Phase != v1alpha1.TalosUpgradePhaseAuthorized {
+			t.Fatalf("expected Authorized waiting on fence, got %s (%s)", blocked.Status.Phase, blocked.Status.Message)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero mutating RPCs while target UpgradeOS fence is active, got %v", cluster.events)
+		}
+		if slices.Contains(cluster.rolesUsed(), talos.RoleAdmin) {
+			t.Fatalf("expected zero os:admin mints while blocked by fence, got %v", cluster.rolesUsed())
+		}
+
+		// Once ClearFence clears the Failed UpgradeOS fence, Rollback proceeds and succeeds.
+		var ft v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(failedTarget), &ft); err != nil {
+			t.Fatal(err)
+		}
+		ft.Status.FenceCleared = &v1alpha1.TalosFenceClearedStatus{
+			ClearedBy:         "cf-1",
+			ClearedByUID:      "cf-uid-1",
+			AccessRequestName: "ar-cf-1",
+			AccessRequestUID:  "ar-cf-uid-1",
+			ClearedAt:         granted,
+		}
+		if err := fc.Status().Update(context.Background(), &ft); err != nil {
+			t.Fatal(err)
+		}
+		cluster.rollbackHook = func(ctx context.Context, _ string) error {
+			var n corev1.Node
+			if err := fc.Get(ctx, types.NamespacedName{Name: "cp-1"}, &n); err != nil {
+				return err
+			}
+			n.Status.Conditions[0].Status = corev1.ConditionTrue
+			return fc.Status().Update(ctx, &n)
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(after fence cleared): %v", err)
+		}
+		var unblocked v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &unblocked); err != nil {
+			t.Fatal(err)
+		}
+		if unblocked.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Rollback Succeeded after fence cleared, got %s (%s)", unblocked.Status.Phase, unblocked.Status.Message)
+		}
+	})
 }
 
 func TestDispatchFenceClearedOnlyWhenNotDispatched(t *testing.T) {

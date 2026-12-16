@@ -103,7 +103,7 @@ func newTestPKI(t *testing.T) testPKI {
 	srvTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("127.0.0.2"), net.ParseIP("127.0.0.3")},
 		DNSNames:     []string{"localhost"},
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.Add(24 * time.Hour),
@@ -147,6 +147,7 @@ type fakeMachineServer struct {
 	bootTime        uint64
 	statHostname    string
 	perNode         map[string]fakeNodeEtcd
+	peers           map[string]*fakeMachineServer
 	members         []*machine.EtcdMember
 	statusMember    uint64
 	statusLeader    uint64
@@ -155,6 +156,7 @@ type fakeMachineServer struct {
 	calledMethods   []string
 	lastClientOrg   []string
 	onApplyConfig   func(context.Context, *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error)
+	onRollback      func(context.Context) error
 }
 
 func (s *fakeMachineServer) etcdFor(ctx context.Context) fakeNodeEtcd {
@@ -186,16 +188,41 @@ func (s *fakeMachineServer) record(ctx context.Context, method string) {
 	}
 }
 
-func (s *fakeMachineServer) Version(ctx context.Context, _ *emptypb.Empty) (*machine.VersionResponse, error) {
+func (s *fakeMachineServer) route(ctx context.Context) *fakeMachineServer {
+	if len(s.peers) == 0 {
+		return s
+	}
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		for _, key := range []string{"node", "nodes"} {
+			if nodes := md.Get(key); len(nodes) > 0 {
+				if target, found := s.peers[nodes[0]]; found && target != nil {
+					return target
+				}
+			}
+		}
+	}
+	return s
+}
+
+func (s *fakeMachineServer) Version(ctx context.Context, req *emptypb.Empty) (*machine.VersionResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.Version(ctx, req)
+	}
 	s.record(ctx, "Version")
+	s.mu.Lock()
+	ver := s.version
+	s.mu.Unlock()
 	return &machine.VersionResponse{
 		Messages: []*machine.Version{{
-			Version: &machine.VersionInfo{Tag: s.version},
+			Version: &machine.VersionInfo{Tag: ver},
 		}},
 	}, nil
 }
 
-func (s *fakeMachineServer) ServiceList(ctx context.Context, _ *emptypb.Empty) (*machine.ServiceListResponse, error) {
+func (s *fakeMachineServer) ServiceList(ctx context.Context, req *emptypb.Empty) (*machine.ServiceListResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.ServiceList(ctx, req)
+	}
 	s.record(ctx, "ServiceList")
 	s.mu.Lock()
 	resp := s.serviceListResp
@@ -206,7 +233,10 @@ func (s *fakeMachineServer) ServiceList(ctx context.Context, _ *emptypb.Empty) (
 	return resp, nil
 }
 
-func (s *fakeMachineServer) EtcdMemberList(ctx context.Context, _ *machine.EtcdMemberListRequest) (*machine.EtcdMemberListResponse, error) {
+func (s *fakeMachineServer) EtcdMemberList(ctx context.Context, req *machine.EtcdMemberListRequest) (*machine.EtcdMemberListResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.EtcdMemberList(ctx, req)
+	}
 	s.record(ctx, "EtcdMemberList")
 	cfg := s.etcdFor(ctx)
 	return &machine.EtcdMemberListResponse{
@@ -214,7 +244,10 @@ func (s *fakeMachineServer) EtcdMemberList(ctx context.Context, _ *machine.EtcdM
 	}, nil
 }
 
-func (s *fakeMachineServer) EtcdStatus(ctx context.Context, _ *emptypb.Empty) (*machine.EtcdStatusResponse, error) {
+func (s *fakeMachineServer) EtcdStatus(ctx context.Context, req *emptypb.Empty) (*machine.EtcdStatusResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.EtcdStatus(ctx, req)
+	}
 	s.record(ctx, "EtcdStatus")
 	cfg := s.etcdFor(ctx)
 	return &machine.EtcdStatusResponse{
@@ -233,6 +266,54 @@ func (s *fakeMachineServer) Reset(ctx context.Context, _ *machine.ResetRequest) 
 	return &machine.ResetResponse{}, nil
 }
 
+func (s *fakeMachineServer) Rollback(ctx context.Context, req *machine.RollbackRequest) (*machine.RollbackResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.Rollback(ctx, req)
+	}
+	s.record(ctx, "Rollback")
+	if s.onRollback != nil {
+		if err := s.onRollback(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return &machine.RollbackResponse{}, nil
+}
+
+func (s *fakeMachineServer) Upgrade(ctx context.Context, _ *machine.UpgradeRequest) (*machine.UpgradeResponse, error) {
+	s.record(ctx, "Upgrade")
+	return &machine.UpgradeResponse{}, nil
+}
+
+func (s *fakeMachineServer) Reboot(ctx context.Context, _ *machine.RebootRequest) (*machine.RebootResponse, error) {
+	s.record(ctx, "Reboot")
+	return &machine.RebootResponse{}, nil
+}
+
+func (s *fakeMachineServer) Shutdown(ctx context.Context, _ *machine.ShutdownRequest) (*machine.ShutdownResponse, error) {
+	s.record(ctx, "Shutdown")
+	return &machine.ShutdownResponse{}, nil
+}
+
+func (s *fakeMachineServer) Bootstrap(ctx context.Context, _ *machine.BootstrapRequest) (*machine.BootstrapResponse, error) {
+	s.record(ctx, "Bootstrap")
+	return &machine.BootstrapResponse{}, nil
+}
+
+func (s *fakeMachineServer) EtcdLeaveCluster(ctx context.Context, _ *machine.EtcdLeaveClusterRequest) (*machine.EtcdLeaveClusterResponse, error) {
+	s.record(ctx, "EtcdLeaveCluster")
+	return &machine.EtcdLeaveClusterResponse{}, nil
+}
+
+func (s *fakeMachineServer) EtcdForfeitLeadership(ctx context.Context, _ *machine.EtcdForfeitLeadershipRequest) (*machine.EtcdForfeitLeadershipResponse, error) {
+	s.record(ctx, "EtcdForfeitLeadership")
+	return &machine.EtcdForfeitLeadershipResponse{}, nil
+}
+
+func (s *fakeMachineServer) EtcdRemoveMemberByID(ctx context.Context, _ *machine.EtcdRemoveMemberByIDRequest) (*machine.EtcdRemoveMemberByIDResponse, error) {
+	s.record(ctx, "EtcdRemoveMemberByID")
+	return &machine.EtcdRemoveMemberByIDResponse{}, nil
+}
+
 func (s *fakeMachineServer) ApplyConfiguration(ctx context.Context, req *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error) {
 	s.record(ctx, "ApplyConfiguration")
 	if s.onApplyConfig != nil {
@@ -246,7 +327,10 @@ func (s *fakeMachineServer) ImagePull(ctx context.Context, _ *machine.ImagePullR
 	return &machine.ImagePullResponse{}, nil
 }
 
-func (s *fakeMachineServer) Hostname(ctx context.Context, _ *emptypb.Empty) (*machine.HostnameResponse, error) {
+func (s *fakeMachineServer) Hostname(ctx context.Context, req *emptypb.Empty) (*machine.HostnameResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.Hostname(ctx, req)
+	}
 	s.record(ctx, "Hostname")
 	if s.hostnameErr != nil {
 		return nil, s.hostnameErr
@@ -258,18 +342,25 @@ func (s *fakeMachineServer) Hostname(ctx context.Context, _ *emptypb.Empty) (*ma
 	}, nil
 }
 
-func (s *fakeMachineServer) SystemStat(ctx context.Context, _ *emptypb.Empty) (*machine.SystemStatResponse, error) {
+func (s *fakeMachineServer) SystemStat(ctx context.Context, req *emptypb.Empty) (*machine.SystemStatResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.SystemStat(ctx, req)
+	}
 	s.record(ctx, "SystemStat")
+	s.mu.Lock()
+	bootTime := s.bootTime
+	statHostname := s.statHostname
+	s.mu.Unlock()
 	//nolint:staticcheck // Tests legacy Talos Metadata.Hostname fallback.
 	var md *common.Metadata
-	if s.statHostname != "" {
+	if statHostname != "" {
 		//nolint:staticcheck // Tests legacy Talos Metadata.Hostname fallback.
-		md = &common.Metadata{Hostname: s.statHostname}
+		md = &common.Metadata{Hostname: statHostname}
 	}
 	return &machine.SystemStatResponse{
 		Messages: []*machine.SystemStat{{
 			Metadata: md,
-			BootTime: s.bootTime,
+			BootTime: bootTime,
 		}},
 	}, nil
 }
@@ -286,8 +377,12 @@ func startFakeTalosServer(t *testing.T, pki testPKI, svc *fakeMachineServer) str
 }
 
 func startFakeTalosServerWithCOSI(t *testing.T, pki testPKI, svc *fakeMachineServer, cosi cosiapi.StateServer) string {
+	return startFakeTalosServerOnAddr(t, "127.0.0.1:0", pki, svc, cosi)
+}
+
+func startFakeTalosServerOnAddr(t *testing.T, listenAddr string, pki testPKI, svc *fakeMachineServer, cosi cosiapi.StateServer) string {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	lis, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,6 +477,124 @@ func TestLiveClientFactoryKeyZeroingAndRPCGuard(t *testing.T) {
 	if len(keySlice) == 0 {
 		t.Fatal("expected non-empty owned privKey before cleanup")
 	}
+	cleanup()
+	for i, b := range keySlice {
+		if b != 0 {
+			t.Fatalf("privKey byte %d was not zeroed after cleanup: %#x", i, b)
+		}
+	}
+}
+
+func TestLiveClientRollbackRPCAllowlist(t *testing.T) {
+	pki := newTestPKI(t)
+	svc := &fakeMachineServer{version: "v1.11.0"}
+	addr := startFakeTalosServer(t, pki, svc)
+
+	factory := newLiveFactory(t, pki, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Non-admin roles MUST NOT be permitted to invoke Rollback.
+	for _, badRole := range []string{talos.RoleReader, talos.RoleOperator, talos.RoleEtcdBackup} {
+		badCli, badCleanup, err := factory.ForRole(ctx, badRole, "jita-controller:rb-bad", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatalf("ForRole(%s): %v", badRole, err)
+		}
+		err = badCli.Rollback(ctx, addr)
+		badCleanup()
+		if err == nil || !strings.Contains(err.Error(), "forbidden") {
+			t.Fatalf("expected role %s rejected for Rollback, got %v", badRole, err)
+		}
+	}
+
+	cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita-controller:rb-test", time.Now().Add(5*time.Minute), []string{addr}, pki.caCertPEM)
+	if err != nil {
+		t.Fatalf("ForRole(RoleAdmin): %v", err)
+	}
+	lc := cli.(*liveClient)
+
+	// MachineService/Rollback is allowed on the approved endpoint and uses os:admin.
+	if err := lc.Rollback(ctx, addr); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	svc.mu.Lock()
+	gotOrg := append([]string(nil), svc.lastClientOrg...)
+	svc.mu.Unlock()
+	if len(gotOrg) != 1 || gotOrg[0] != talos.RoleAdmin {
+		t.Fatalf("expected client cert Organization [%s], got %v", talos.RoleAdmin, gotOrg)
+	}
+
+	// Targeting any unapproved node MUST fail closed before reaching the server.
+	if err := lc.Rollback(ctx, "10.99.99.99:50000"); err == nil || !strings.Contains(err.Error(), "targets unapproved node") {
+		t.Fatalf("expected Rollback to unapproved node blocked, got %v", err)
+	}
+
+	// While scoped to rpcOpRollback, EVERY other mutating RPC (and even
+	// read-only RPCs on this admin client) MUST be rejected by rpcGuard before
+	// reaching the server.
+	endOp := lc.guard.withOperation(rpcOpRollback, nil)
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(addr))
+	blocked := []struct {
+		name string
+		call func() error
+	}{
+		{"Upgrade", func() error {
+			//nolint:staticcheck // Deliberately invokes MachineService/Upgrade to assert rpcGuard blocks it under rpcOpRollback.
+			_, err := lc.raw.MachineClient.Upgrade(nodeCtx, &machine.UpgradeRequest{
+				Image: "factory.talos.dev/installer/abc:v1.12.0",
+			})
+			return err
+		}},
+		{"Reboot", func() error { return lc.raw.Reboot(nodeCtx) }},
+		{"Reset", func() error { return lc.raw.Reset(nodeCtx, true, false) }},
+		{"ApplyConfiguration", func() error {
+			_, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{})
+			return err
+		}},
+		{"Shutdown", func() error { return lc.raw.Shutdown(nodeCtx) }},
+		{"Bootstrap", func() error { return lc.raw.Bootstrap(nodeCtx, &machine.BootstrapRequest{}) }},
+		{"EtcdSnapshot", func() error {
+			rc, err := lc.raw.EtcdSnapshot(nodeCtx, &machine.EtcdSnapshotRequest{})
+			if err != nil {
+				return err
+			}
+			_ = rc.Close()
+			return nil
+		}},
+		{"Kubeconfig", func() error {
+			_, err := lc.raw.Kubeconfig(nodeCtx)
+			return err
+		}},
+		{"EtcdLeaveCluster", func() error { return lc.raw.EtcdLeaveCluster(nodeCtx, &machine.EtcdLeaveClusterRequest{}) }},
+		{"EtcdForfeitLeadership", func() error {
+			_, err := lc.raw.EtcdForfeitLeadership(nodeCtx, &machine.EtcdForfeitLeadershipRequest{})
+			return err
+		}},
+		{"EtcdRemoveMemberByID", func() error { return lc.raw.EtcdRemoveMemberByID(nodeCtx, &machine.EtcdRemoveMemberByIDRequest{}) }},
+		{"Version", func() error {
+			_, err := lc.raw.Version(nodeCtx)
+			return err
+		}},
+		{"ServiceList", func() error {
+			_, err := lc.raw.ServiceList(nodeCtx)
+			return err
+		}},
+	}
+	for _, tc := range blocked {
+		if err := tc.call(); err == nil || !strings.Contains(err.Error(), "forbidden") {
+			t.Fatalf("expected %s blocked on rpcOpRollback client, got %v", tc.name, err)
+		}
+	}
+	endOp()
+
+	svc.mu.Lock()
+	called := append([]string(nil), svc.calledMethods...)
+	svc.mu.Unlock()
+	if !slices.Equal(called, []string{"Rollback"}) {
+		t.Fatalf("expected ONLY Rollback to reach server, got %v", called)
+	}
+
+	keySlice := lc.privKey
 	cleanup()
 	for i, b := range keySlice {
 		if b != 0 {

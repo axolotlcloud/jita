@@ -346,6 +346,55 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			}
 			return
 		}
+		if errors.Is(err, talos.ErrRollbackEvidencePending) {
+			facts := []detailFact{
+				{Label: "Operation", Value: notify.Clean(string(tu.Spec.Operation), 32), Mono: true},
+			}
+			if len(tu.Spec.Nodes) > 0 {
+				facts = append(facts, detailFact{
+					Label: "Node",
+					Value: formatResolvedNodes(tu.Spec.Nodes, cfg.Endpoints),
+					Mono:  true,
+				})
+			}
+			if tu.Spec.Rollback != nil {
+				if tu.Spec.Rollback.TargetUpgrade != "" {
+					facts = append(facts, detailFact{
+						Label: "Target upgrade",
+						Value: notify.Clean(tu.Spec.Rollback.TargetUpgrade, 253),
+						Mono:  true,
+					})
+				}
+				if tu.Spec.Rollback.ToVersion != "" {
+					facts = append(facts, detailFact{
+						Label: "Rollback version",
+						Value: notify.Clean(tu.Spec.Rollback.ToVersion, 64),
+						Mono:  true,
+					})
+				}
+				if tu.Spec.Rollback.Reason != "" {
+					facts = append(facts, detailFact{
+						Label: "Rollback reason",
+						Value: notify.Clean(tu.Spec.Rollback.Reason, len(tu.Spec.Rollback.Reason)),
+					})
+				}
+			}
+			facts = append(facts, detailFact{
+				Label: "Object UID",
+				Value: notify.Clean(string(tu.UID), 64),
+				Mono:  true,
+			})
+			rv.TargetDetails = facts
+			if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+				rv.GrantUnavailable = true
+				if strings.HasPrefix(tu.Status.Message, "rollback precondition not met:") {
+					rv.GrantUnavailableReason = "Waiting for Rollback preconditions: " + notify.Clean(tu.Status.Message, 256)
+				} else {
+					rv.GrantUnavailableReason = "Waiting for the Talos controller to gather read-only Rollback evidence before approval."
+				}
+			}
+			return
+		}
 		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = "Could not compute resolved TalosUpgrade plan: " + notify.Clean(err.Error(), 200)
@@ -367,6 +416,20 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		} else if !talos.IsFenceTargetEligible(&targetTU) {
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = fmt.Sprintf("Target TalosUpgrade %q no longer holds an active dispatch fence eligible to clear.", notify.Clean(tu.Spec.ClearFence.TargetUpgrade, 64))
+		}
+	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationRollback && (ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending) {
+		var targetTU v1alpha1.TalosUpgrade
+		if err := s.store.API.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: tu.Spec.Rollback.TargetUpgrade}, &targetTU); err != nil {
+			rv.GrantUnavailable = true
+			if apierrors.IsNotFound(err) {
+				rv.GrantUnavailableReason = fmt.Sprintf("Target UpgradeOS %q no longer exists.", notify.Clean(tu.Spec.Rollback.TargetUpgrade, 64))
+			} else {
+				rv.GrantUnavailableReason = "Could not load the target UpgradeOS from the cluster."
+			}
+		} else if _, vErr := talos.ValidateRollbackTarget(&tu, &targetTU, cfg); vErr != nil {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = "Rollback target validation failed: " + notify.Clean(vErr.Error(), 200)
 		}
 	}
 	rv.PlanDigest = plan.Digest
@@ -429,6 +492,8 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		facts = append(facts, detailFact{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
 	case v1alpha1.TalosOperationClearFence:
 		facts = append(facts, formatClearFenceFacts(tu.Status.ClearFence)...)
+	case v1alpha1.TalosOperationRollback:
+		facts = append(facts, formatRollbackFacts(&tu, plan)...)
 	}
 	facts = append(facts,
 		detailFact{Label: "Object UID", Value: notify.Clean(string(tu.UID), 64), Mono: true},
@@ -481,6 +546,86 @@ func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {
 			k8sSummary += " kubelet=" + notify.Clean(n.KubeletVersion, 128)
 		}
 		parts = append(parts, "K8s="+k8sSummary)
+		facts = append(facts, detailFact{
+			Label: label,
+			Value: strings.Join(parts, "; "),
+			Mono:  true,
+		})
+	}
+	return facts
+}
+
+func formatRollbackFacts(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) []detailFact {
+	ev := tu.Status.Rollback
+	if ev == nil {
+		return nil
+	}
+	targetSummary := fmt.Sprintf("%s (UID %s, UpgradeOS, phase %s)",
+		notify.Clean(ev.TargetUpgrade, 253),
+		notify.Clean(string(ev.TargetUpgradeUID), 64),
+		notify.Clean(string(ev.TargetPhase), 32),
+	)
+	versionTransition := fmt.Sprintf("%s -> %s",
+		cleanOrUnknown(ev.CurrentVersion),
+		cleanOrUnknown(ev.RollbackVersion),
+	)
+	facts := []detailFact{
+		{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true},
+		{Label: "Version", Value: versionTransition, Mono: true},
+		{Label: "Target upgrade", Value: targetSummary, Mono: true},
+	}
+	if tu.Spec.Rollback != nil && tu.Spec.Rollback.Reason != "" {
+		facts = append(facts, detailFact{
+			Label: "Rollback reason",
+			Value: notify.Clean(tu.Spec.Rollback.Reason, len(tu.Spec.Rollback.Reason)),
+		})
+	}
+	facts = append(facts, detailFact{
+		Label: "Evidence gathered",
+		Value: ev.GatheredAt.UTC().Truncate(time.Second).Format(time.RFC3339),
+		Mono:  true,
+	})
+	targetParts := []string{
+		"Talos=" + cleanOrUnknown(ev.CurrentVersion),
+		"BootID=" + cleanOrUnknown(ev.BootID),
+		"Services=" + cleanOrUnknown(ev.ServiceHealth),
+	}
+	k8sSummary := "Ready=" + cleanOrUnknown(ev.KubeNodeReady)
+	if ev.KubeNodeName != "" {
+		k8sSummary = notify.Clean(ev.KubeNodeName, 253) + " " + k8sSummary
+	}
+	targetParts = append(targetParts, "K8s="+k8sSummary)
+	facts = append(facts, detailFact{
+		Label: "Target node state",
+		Value: strings.Join(targetParts, "; "),
+		Mono:  true,
+	})
+	if ev.EtcdMembership != "" {
+		facts = append(facts, detailFact{Label: "Cluster etcd membership", Value: notify.Clean(ev.EtcdMembership, len(ev.EtcdMembership)), Mono: true})
+	}
+	if ev.EtcdHealth != "" {
+		facts = append(facts, detailFact{Label: "Cluster etcd health", Value: notify.Clean(ev.EtcdHealth, len(ev.EtcdHealth)), Mono: true})
+	}
+	for _, peer := range ev.OtherNodes {
+		label := "Other node " + notify.Clean(peer.Name, 253)
+		if peer.Endpoint != "" {
+			label += " (" + notify.Clean(peer.Endpoint, 253) + ")"
+		}
+		var parts []string
+		if peer.TalosVersion != "" {
+			parts = append(parts, "Talos="+notify.Clean(peer.TalosVersion, 128))
+		}
+		parts = append(parts, "Services="+cleanOrUnknown(peer.ServiceHealth))
+		if peer.EtcdHealth != "" {
+			parts = append(parts, "Etcd="+notify.Clean(peer.EtcdHealth, len(peer.EtcdHealth)))
+		}
+		if peer.KubeNodeReady != "" {
+			ks := "Ready=" + notify.Clean(peer.KubeNodeReady, 64)
+			if peer.KubeNodeName != "" {
+				ks = notify.Clean(peer.KubeNodeName, 253) + " " + ks
+			}
+			parts = append(parts, "K8s="+ks)
+		}
 		facts = append(facts, detailFact{
 			Label: label,
 			Value: strings.Join(parts, "; "),

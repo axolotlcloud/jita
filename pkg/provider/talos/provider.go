@@ -255,6 +255,32 @@ func (p *Provider) validateControllerRequest(ctx context.Context, req *v1alpha1.
 			return err
 		}
 	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationRollback {
+		if err := p.validateRollbackTarget(ctx, &tu, cfg, provider.ErrRejected); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Provider) validateRollbackTarget(ctx context.Context, tu *v1alpha1.TalosUpgrade, cfg GrantConfig, sentinel error) error {
+	if tu.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded {
+		return nil
+	}
+	if tu.Spec.Rollback == nil || tu.Spec.Rollback.TargetUpgrade == "" {
+		return fmt.Errorf("%w: Rollback requires spec.rollback.targetUpgrade", sentinel)
+	}
+	var target v1alpha1.TalosUpgrade
+	targetKey := types.NamespacedName{Namespace: tu.Namespace, Name: tu.Spec.Rollback.TargetUpgrade}
+	if err := p.reader().Get(ctx, targetKey, &target); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: Rollback target TalosUpgrade %s/%s not found", sentinel, targetKey.Namespace, targetKey.Name)
+		}
+		return err
+	}
+	if _, err := ValidateRollbackTarget(tu, &target, cfg); err != nil {
+		return fmt.Errorf("%w: %w", sentinel, err)
+	}
 	return nil
 }
 
@@ -332,13 +358,19 @@ func ValidateUpgradeBinding(tu *v1alpha1.TalosUpgrade, req *v1alpha1.AccessReque
 	if err := ValidateUpgradeAgainstConfig(tu, cfg, etcdSnapshotDir); err != nil {
 		return err
 	}
-	// A newly requested ClearFence enters Pending before the upgrade controller
-	// has gathered read-only evidence into status.clearFence. Allow initial
-	// pre-approval validation without a plan digest, while still requiring full
-	// evidence and planDigest binding as soon as any approval or authorization
-	// exists.
+	// A newly requested ClearFence or Rollback enters Pending before the
+	// upgrade controller has gathered read-only evidence into status. Allow
+	// initial pre-approval validation without a plan digest, while still
+	// requiring full evidence and planDigest binding as soon as any approval
+	// or authorization exists.
 	if tu.Spec.Operation == v1alpha1.TalosOperationClearFence &&
 		tu.Status.ClearFence == nil &&
+		len(req.Status.Approvals) == 0 &&
+		tu.Status.AccessRequestUID == "" {
+		return nil
+	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationRollback &&
+		tu.Status.Rollback == nil &&
 		len(req.Status.Approvals) == 0 &&
 		tu.Status.AccessRequestUID == "" {
 		return nil
@@ -565,6 +597,11 @@ func (p *Provider) grantController(ctx context.Context, gctx provider.GrantConte
 			return err
 		}
 	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationRollback {
+		if err := p.validateRollbackTarget(ctx, &tu, cfg, provider.ErrPermanent); err != nil {
+			return err
+		}
+	}
 	plan, err := ComputeUpgradePlan(&tu, cfg)
 	if err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
@@ -720,6 +757,11 @@ func (p *Provider) isActiveController(ctx context.Context, gctx provider.GrantCo
 	}
 	if err := ValidateUpgradeBinding(&tu, gctx.Request, cfg, p.EtcdSnapshotDir); err != nil {
 		return false, fmt.Errorf("%w: %w", provider.ErrGrantChanged, err)
+	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationRollback {
+		if err := p.validateRollbackTarget(ctx, &tu, cfg, provider.ErrGrantChanged); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }

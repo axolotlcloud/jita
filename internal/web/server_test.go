@@ -2500,4 +2500,168 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 	if got := e.request(t, "talos-req-cf").Status.Approvals; len(got) != 1 || got[0].PlanDigest != cfPlanDigest {
 		t.Fatalf("ClearFence recorded approval planDigest = %+v, want %q", got, cfPlanDigest)
 	}
+
+	// Rollback blocks approval while status.rollback is pending, displays node,
+	// current -> rollback version, reason, and read-only evidence once populated,
+	// and binds planDigest (blocking if target UpgradeOS UID drifts).
+	curAC.Spec.Grants = append(curAC.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-rollback",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"Rollback",
+			"endpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.3:50000"},
+			"etcdEndpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.3:50000"}
+		}`)},
+	})
+	if err := e.c.Update(context.Background(), &curAC); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: "talos"}, &curAP); err != nil {
+		t.Fatal(err)
+	}
+	curAP.Status.ObservedCatalogGeneration = curAC.Generation
+	curAP.Status.Grants = append(curAP.Status.Grants, v1alpha1.GrantValidationStatus{
+		Name:               "talos-rollback",
+		ObservedCatalogUID: string(curAC.UID),
+		Conditions: []metav1.Condition{{
+			Type:               v1alpha1.ConditionAccepted,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: curAC.Generation,
+		}},
+	})
+	if err := e.c.Status().Update(context.Background(), &curAP); err != nil {
+		t.Fatal(err)
+	}
+
+	upgDone := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-os-done", Namespace: "jita", UID: types.UID("uid-tu-os-done")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1"},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+		},
+	}
+	if err := e.c.Create(context.Background(), upgDone); err != nil {
+		t.Fatal(err)
+	}
+	upgDone.Status = v1alpha1.TalosUpgradeStatus{
+		Phase: v1alpha1.TalosUpgradePhaseSucceeded,
+		Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:         "cp-1",
+			Endpoint:     "10.0.0.1:50000",
+			Phase:        v1alpha1.TalosNodePhaseSucceeded,
+			FromVersion:  "v1.10.9",
+			ToVersion:    "v1.11.0",
+			DispatchedAt: &dispatchedAt,
+		}},
+	}
+	if err := e.c.Status().Update(context.Background(), upgDone); err != nil {
+		t.Fatal(err)
+	}
+
+	tuRB := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "rollback-cp-1", Namespace: "jita", UID: types.UID("uid-tu-rb")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationRollback,
+			Nodes:        []string{"cp-1"},
+			Rollback: &v1alpha1.TalosRollbackSpec{
+				TargetUpgrade: upgDone.Name,
+				ToVersion:     "v1.10.9",
+				Reason:        "kubelet crashloop after v1.11.0",
+			},
+		},
+	}
+	if err := e.c.Create(context.Background(), tuRB); err != nil {
+		t.Fatal(err)
+	}
+	arRB := testRequest("talos-req-rb", "talos-rollback", "rollback-cp-1@uid-tu-rb", v1alpha1.PhasePending, "rollback cp-1 after regression")
+	arRB.Spec.RequesterUID = "uid-agent-1"
+	if err := e.c.Create(context.Background(), arRB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before evidence is gathered: detail page blocks approval and POST /approve returns 409.
+	rbPendingDetail := e.get("/requests/talos-req-rb", erin).Body.String()
+	if !strings.Contains(rbPendingDetail, "gather read-only Rollback evidence") {
+		t.Fatalf("expected pending Rollback evidence warning on detail page, got:\n%s", rbPendingDetail)
+	}
+	if rr := e.post("/requests/talos-req-rb/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve Rollback before evidence gathered = %d, want 409", rr.Code)
+	}
+
+	// Populate read-only evidence on tuRB.Status.Rollback and verify approval page + planDigest binding.
+	tuRB.Status.Rollback = &v1alpha1.TalosRollbackEvidence{
+		TargetUpgrade:    upgDone.Name,
+		TargetUpgradeUID: upgDone.UID,
+		TargetPhase:      v1alpha1.TalosUpgradePhaseSucceeded,
+		GatheredAt:       metav1.NewTime(time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)),
+		Node:             "cp-1",
+		Endpoint:         "10.0.0.1:50000",
+		CurrentVersion:   "v1.11.0",
+		RollbackVersion:  "v1.10.9",
+		BootID:           "boot-time:1700000001",
+		ServiceHealth:    "unhealthy: kubelet failed",
+		KubeNodeName:     "cp-1",
+		KubeNodeReady:    "False",
+		EtcdMembership:   "3 voting members: cp-1, cp-2, cp-3",
+		EtcdHealth:       "2/3 voting members healthy without cp-1 (leader=2)",
+		OtherNodes: []v1alpha1.TalosRollbackPeerEvidence{
+			{Name: "cp-2", Endpoint: "10.0.0.2:50000", TalosVersion: "v1.10.9", ServiceHealth: "healthy", EtcdHealth: "healthy", KubeNodeName: "cp-2", KubeNodeReady: "True"},
+			{Name: "cp-3", Endpoint: "10.0.0.3:50000", TalosVersion: "v1.10.9", ServiceHealth: "healthy", EtcdHealth: "healthy", KubeNodeName: "cp-3", KubeNodeReady: "True"},
+		},
+	}
+	if err := e.c.Status().Update(context.Background(), tuRB); err != nil {
+		t.Fatal(err)
+	}
+
+	rbDetail := e.get("/requests/talos-req-rb", erin).Body.String()
+	for _, want := range []string{
+		"Rollback",
+		"cp-1 (10.0.0.1:50000)",
+		"v1.11.0 -&gt; v1.10.9",
+		"upgrade-os-done",
+		"uid-tu-os-done",
+		"kubelet crashloop after v1.11.0",
+		"rollback cp-1 after regression",
+		"unhealthy: kubelet failed",
+		"Ready=False",
+		"2/3 voting members healthy without cp-1",
+		"Other node cp-2 (10.0.0.2:50000)",
+		"Other node cp-3 (10.0.0.3:50000)",
+		"Plan digest",
+	} {
+		if !strings.Contains(rbDetail, want) {
+			t.Fatalf("Rollback detail page missing %q:\n%s", want, rbDetail)
+		}
+	}
+
+	rbIdx := strings.Index(rbDetail, planPrefix)
+	if rbIdx < 0 {
+		t.Fatalf("Rollback detail page missing hidden planDigest input")
+	}
+	rbRest := rbDetail[rbIdx+len(planPrefix):]
+	rbEnd := strings.IndexByte(rbRest, '"')
+	rbPlanDigest := rbRest[:rbEnd]
+
+	// Missing planDigest -> 409.
+	if rr := e.post("/requests/talos-req-rb/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve Rollback without planDigest = %d, want 409", rr.Code)
+	}
+	// Matching planDigest -> 303 and records PlanDigest.
+	rbForm := confirmed(erin)
+	rbForm.Set("planDigest", rbPlanDigest)
+	if rr := e.post("/requests/talos-req-rb/approve", erin, rbForm); rr.Code != http.StatusSeeOther {
+		t.Fatalf("approve Rollback with planDigest = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if got := e.request(t, "talos-req-rb").Status.Approvals; len(got) != 1 || got[0].PlanDigest != rbPlanDigest {
+		t.Fatalf("Rollback recorded approval planDigest = %+v, want %q", got, rbPlanDigest)
+	}
 }

@@ -122,6 +122,7 @@ type Client interface {
 	EtcdHealth(ctx context.Context, endpoints []string) (EtcdHealth, error)
 	ServicesHealthy(ctx context.Context, endpoint string) error
 	UpgradeOS(ctx context.Context, endpoint, image string, rebootMode v1alpha1.TalosRebootMode) error
+	Rollback(ctx context.Context, endpoint string) error
 	UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (fromVersion string, summary string, err error)
 	Reboot(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
 	EtcdSnapshot(ctx context.Context, endpoint string, dst io.Writer, maxBytes int64) (int64, error)
@@ -474,6 +475,7 @@ const (
 	rpcOpNone             rpcOperation = "none"
 	rpcOpRead             rpcOperation = "read"
 	rpcOpUpgradeOS        rpcOperation = "UpgradeOS"
+	rpcOpRollback         rpcOperation = "Rollback"
 	rpcOpReboot           rpcOperation = "Reboot"
 	rpcOpEtcdSnapshot     rpcOperation = "EtcdSnapshot"
 	rpcOpUpgradeK8sDryRun rpcOperation = "UpgradeK8s(dry-run)"
@@ -505,6 +507,9 @@ var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
 	rpcOpUpgradeOS: {
 		"/machine.MachineService/Upgrade": {},
 	},
+	rpcOpRollback: {
+		"/machine.MachineService/Rollback": {},
+	},
 	rpcOpReboot: {
 		"/machine.MachineService/Reboot": {},
 	},
@@ -528,6 +533,7 @@ var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
 
 var mutatingAllowedMethods = map[string]struct{}{
 	"/machine.MachineService/Upgrade":            {},
+	"/machine.MachineService/Rollback":           {},
 	"/machine.MachineService/Reboot":             {},
 	"/machine.MachineService/EtcdSnapshot":       {},
 	"/machine.MachineService/ImagePull":          {},
@@ -643,7 +649,7 @@ func roleAllowsOperation(role string, op rpcOperation) bool {
 	case talos.RoleEtcdBackup:
 		return op == rpcOpRead || op == rpcOpEtcdSnapshot
 	case talos.RoleAdmin:
-		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s
+		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpRollback || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s
 	default:
 		return false
 	}
@@ -1185,6 +1191,22 @@ func (c *liveClient) UpgradeOS(ctx context.Context, endpoint, image string, rebo
 	_, err = talosclient.FilterMessages(resp, err)
 	if err != nil {
 		return fmt.Errorf("upgrade Talos OS on %s: %w", endpoint, err)
+	}
+	return nil
+}
+
+// Rollback invokes Talos MachineClient.Rollback on a single node, reverting
+// the bootloader default to the previous Talos OS UKI/entry and triggering a
+// node reboot.
+func (c *liveClient) Rollback(ctx context.Context, endpoint string) error {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpRollback, nil)()
+	}
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
+	resp, err := c.raw.MachineClient.Rollback(nodeCtx, &machineapi.RollbackRequest{})
+	_, err = talosclient.FilterMessages(resp, err)
+	if err != nil {
+		return fmt.Errorf("rollback Talos OS on %s: %w", endpoint, err)
 	}
 	return nil
 }
