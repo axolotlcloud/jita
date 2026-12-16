@@ -5303,4 +5303,477 @@ func TestClearFenceOperation(t *testing.T) {
 			t.Fatalf("expected fence cleared after human approval despite degraded evidence, got %+v", gotTarget.Status.FenceCleared)
 		}
 	})
+
+	t.Run("rechecks live authorization after target read and refuses fence write when revoked", func(t *testing.T) {
+		fc, tu1, _, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  grantCfg,
+		})
+		cluster.upgradeOSHook = func(_ context.Context, _, _ string, _ v1alpha1.TalosRebootMode) error {
+			return errors.New("rpc dropped mid-flight")
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu1)}); err != nil {
+			t.Fatalf("Reconcile(tu1): %v", err)
+		}
+		cluster.upgradeOSHook = nil
+
+		grantName, cfg := ensureClearFenceCatalogGrant(t, fc, ac, endpoints)
+		cf := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "cf-revoke-after-read",
+				Namespace:         "jita",
+				UID:               "tu-uid-cf-r3-1a",
+				CreationTimestamp: metav1.NewTime(clk),
+			},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationClearFence,
+				ClearFence:   &v1alpha1.TalosClearFenceSpec{TargetUpgrade: tu1.Name},
+			},
+		}
+		if err := fc.Create(context.Background(), cf); err != nil {
+			t.Fatal(err)
+		}
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ar-cf-revoke-after-read",
+				Namespace: "jita",
+				UID:       "ar-uid-cf-r3-1a",
+			},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+				RequesterUID: string(sa.UID),
+				Grant:        grantName,
+				Target:       talos.FormatControllerTarget(cf.Name, cf.UID),
+				Subject: v1alpha1.SubjectDetails{
+					Entry:  "upgrader-sub",
+					Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+				},
+				Reason: "test live auth recheck after target read",
+			},
+		}
+		if err := fc.Create(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		ar.Status.Phase = v1alpha1.PhasePending
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+
+		// Gather evidence while Pending.
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cf)}); err != nil {
+			t.Fatalf("Reconcile(evidence): %v", err)
+		}
+		var cfWithEv v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(cf), &cfWithEv); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := talos.ComputeUpgradePlan(&cfWithEv, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Authorize ClearFence.
+		authAt := metav1.NewTime(clk)
+		exp := metav1.NewTime(clk.Add(15 * time.Minute))
+		ar.Status.Phase = v1alpha1.PhaseGranted
+		ar.Status.Provider = talos.ProviderName
+		ar.Status.GrantRef = talos.ControllerGrantRef("jita", cf.Name, cf.UID)
+		ar.Status.GrantedAt = &authAt
+		ar.Status.ExpiresAt = &exp
+		ar.Status.Approvals = []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         authAt,
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: plan.Digest,
+		}}
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		cfWithEv.Status.Phase = v1alpha1.TalosUpgradePhaseAuthorized
+		cfWithEv.Status.AccessRequestName = ar.Name
+		cfWithEv.Status.AccessRequestUID = ar.UID
+		cfWithEv.Status.Grant = grantName
+		cfWithEv.Status.ApprovedPlanDigest = plan.Digest
+		cfWithEv.Status.ApprovedEndpoints = plan.Endpoints
+		cfWithEv.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+		cfWithEv.Status.AuthorizedAt = &authAt
+		cfWithEv.Status.ExpiresAt = &exp
+		if err := fc.Status().Update(context.Background(), &cfWithEv); err != nil {
+			t.Fatal(err)
+		}
+
+		// Revoke the AccessRequest right when executeClearFence reads tu1.
+		var targetStatusWrites int
+		var revokedOnTargetRead bool
+		ic := &clearFenceInterceptClient{
+			Client: fc,
+			onGet: func(ctx context.Context, key client.ObjectKey, obj client.Object) error {
+				if err := fc.Get(ctx, key, obj); err != nil {
+					return err
+				}
+				if _, ok := obj.(*v1alpha1.TalosUpgrade); ok && key.Name == tu1.Name && !revokedOnTargetRead {
+					revokedOnTargetRead = true
+					var liveAR v1alpha1.AccessRequest
+					if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &liveAR); err != nil {
+						t.Fatalf("get live AR: %v", err)
+					}
+					liveAR.Status.Phase = v1alpha1.PhaseRevoked
+					if err := fc.Status().Update(context.Background(), &liveAR); err != nil {
+						t.Fatalf("revoke live AR: %v", err)
+					}
+				}
+				return nil
+			},
+			onStatusUpdate: func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if tu, ok := obj.(*v1alpha1.TalosUpgrade); ok && tu.Name == tu1.Name {
+					targetStatusWrites++
+				}
+				return fc.Status().Update(ctx, obj, opts...)
+			},
+		}
+		rec.Client = ic
+		rec.APIReader = ic
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cf)}); err != nil {
+			t.Fatalf("Reconcile(execute ClearFence): %v", err)
+		}
+		if !revokedOnTargetRead {
+			t.Fatalf("expected interceptor to observe target read during executeClearFence")
+		}
+		if targetStatusWrites != 0 {
+			t.Fatalf("expected zero target status writes after revocation during target read, got %d", targetStatusWrites)
+		}
+		var gotCF, gotTarget v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(cf), &gotCF); err != nil {
+			t.Fatal(err)
+		}
+		if gotCF.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected ClearFence Cancelled after revocation, got %s (%s)", gotCF.Status.Phase, gotCF.Status.Message)
+		}
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu1), &gotTarget); err != nil {
+			t.Fatal(err)
+		}
+		if gotTarget.Status.FenceCleared != nil || !talos.HasActiveFence(&gotTarget) {
+			t.Fatalf("expected target fence to remain intact after revoked ClearFence, got FenceCleared=%+v", gotTarget.Status.FenceCleared)
+		}
+		if !slices.Contains(gotTarget.Finalizers, TalosUpgradeFinalizer) {
+			t.Fatalf("expected target finalizer retained after revoked ClearFence, got %v", gotTarget.Finalizers)
+		}
+	})
+
+	t.Run("rechecks live authorization on conflict retry and bounds write context by grant expiry", func(t *testing.T) {
+		fc, tu1, _, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  grantCfg,
+		})
+		cluster.upgradeOSHook = func(_ context.Context, _, _ string, _ v1alpha1.TalosRebootMode) error {
+			return errors.New("rpc dropped mid-flight")
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu1)}); err != nil {
+			t.Fatalf("Reconcile(tu1): %v", err)
+		}
+		cluster.upgradeOSHook = nil
+
+		grantName, cfg := ensureClearFenceCatalogGrant(t, fc, ac, endpoints)
+		cf := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "cf-conflict-expire",
+				Namespace:         "jita",
+				UID:               "tu-uid-cf-r3-1b",
+				CreationTimestamp: metav1.NewTime(clk),
+			},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationClearFence,
+				ClearFence:   &v1alpha1.TalosClearFenceSpec{TargetUpgrade: tu1.Name},
+			},
+		}
+		if err := fc.Create(context.Background(), cf); err != nil {
+			t.Fatal(err)
+		}
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ar-cf-conflict-expire",
+				Namespace: "jita",
+				UID:       "ar-uid-cf-r3-1b",
+			},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+				RequesterUID: string(sa.UID),
+				Grant:        grantName,
+				Target:       talos.FormatControllerTarget(cf.Name, cf.UID),
+				Subject: v1alpha1.SubjectDetails{
+					Entry:  "upgrader-sub",
+					Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+				},
+				Reason: "test conflict retry auth recheck and expiry-bounded write ctx",
+			},
+		}
+		if err := fc.Create(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		ar.Status.Phase = v1alpha1.PhasePending
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cf)}); err != nil {
+			t.Fatalf("Reconcile(evidence): %v", err)
+		}
+		var cfWithEv v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(cf), &cfWithEv); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := talos.ComputeUpgradePlan(&cfWithEv, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Use a mutable clock with only 2s remaining (< statusPersistTimeout=10s)
+		// so we can assert the writeCtx deadline is bounded by the grant's expiry,
+		// and advance past expiry on the first conflict before retry.
+		now := clk
+		rec.Clock = func() time.Time { return now }
+		authAt := metav1.NewTime(now)
+		exp := metav1.NewTime(now.Add(2 * time.Second))
+		ar.Status.Phase = v1alpha1.PhaseGranted
+		ar.Status.Provider = talos.ProviderName
+		ar.Status.GrantRef = talos.ControllerGrantRef("jita", cf.Name, cf.UID)
+		ar.Status.GrantedAt = &authAt
+		ar.Status.ExpiresAt = &exp
+		ar.Status.Approvals = []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         authAt,
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: plan.Digest,
+		}}
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		cfWithEv.Status.Phase = v1alpha1.TalosUpgradePhaseAuthorized
+		cfWithEv.Status.AccessRequestName = ar.Name
+		cfWithEv.Status.AccessRequestUID = ar.UID
+		cfWithEv.Status.Grant = grantName
+		cfWithEv.Status.ApprovedPlanDigest = plan.Digest
+		cfWithEv.Status.ApprovedEndpoints = plan.Endpoints
+		cfWithEv.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+		cfWithEv.Status.AuthorizedAt = &authAt
+		cfWithEv.Status.ExpiresAt = &exp
+		if err := fc.Status().Update(context.Background(), &cfWithEv); err != nil {
+			t.Fatal(err)
+		}
+
+		var targetReadsAfterConflict, targetWriteAttempts int
+		ic := &clearFenceInterceptClient{
+			Client: fc,
+			onGet: func(ctx context.Context, key client.ObjectKey, obj client.Object) error {
+				if _, ok := obj.(*v1alpha1.TalosUpgrade); ok && key.Name == tu1.Name && targetWriteAttempts > 0 {
+					targetReadsAfterConflict++
+				}
+				return fc.Get(ctx, key, obj)
+			},
+			onStatusUpdate: func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if tu, ok := obj.(*v1alpha1.TalosUpgrade); ok && tu.Name == tu1.Name {
+					targetWriteAttempts++
+					deadline, ok := ctx.Deadline()
+					if !ok {
+						t.Fatalf("expected ClearFence target status update context to have a deadline")
+					}
+					if rem := time.Until(deadline); rem > 3*time.Second {
+						t.Fatalf("expected ClearFence write context bounded by grant expiry (2s), got remaining=%v", rem)
+					}
+					// Simulate 409 Conflict and revoke the AccessRequest before the retry so
+					// attempt 1 re-reads target and rechecks live authorization before writing.
+					var liveAR v1alpha1.AccessRequest
+					if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &liveAR); err != nil {
+						t.Fatalf("get live AR: %v", err)
+					}
+					liveAR.Status.Phase = v1alpha1.PhaseRevoked
+					if err := fc.Status().Update(context.Background(), &liveAR); err != nil {
+						t.Fatalf("revoke live AR: %v", err)
+					}
+					return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("talosupgrades").GroupResource(), tu.Name, errors.New("stale resourceVersion"))
+				}
+				return fc.Status().Update(ctx, obj, opts...)
+			},
+		}
+		rec.Client = ic
+		rec.APIReader = ic
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cf)}); err != nil {
+			t.Fatalf("Reconcile(execute ClearFence): %v", err)
+		}
+		if targetReadsAfterConflict < 1 {
+			t.Fatalf("expected conflict retry to re-read target before rechecking auth, got %d", targetReadsAfterConflict)
+		}
+		if targetWriteAttempts != 1 {
+			t.Fatalf("expected exactly 1 target status write attempt before conflict+revocation stopped retry, got %d", targetWriteAttempts)
+		}
+		var gotCF, gotTarget v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(cf), &gotCF); err != nil {
+			t.Fatal(err)
+		}
+		if gotCF.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected ClearFence Cancelled after expiry on conflict retry, got %s (%s)", gotCF.Status.Phase, gotCF.Status.Message)
+		}
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu1), &gotTarget); err != nil {
+			t.Fatal(err)
+		}
+		if gotTarget.Status.FenceCleared != nil || !talos.HasActiveFence(&gotTarget) {
+			t.Fatalf("expected target fence intact after conflict+expiry, got FenceCleared=%+v", gotTarget.Status.FenceCleared)
+		}
+	})
+
+	t.Run("marks deleting Running target Cancelled in the same status update so peers unblock", func(t *testing.T) {
+		fc, tu2, _, ac, sa, _, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-2"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  grantCfg,
+		})
+
+		// Create a deleting Running target holding both jita's fence finalizer and an
+		// unrelated third-party finalizer (simulating foregroundDeletion or another
+		// controller keeping the object present after jita removes its finalizer).
+		const otherFinalizer = "example.com/hold-deletion"
+		dispatchedAt := metav1.NewTime(clk.Add(-30 * time.Second))
+		tu1 := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "deleting-running-target",
+				Namespace:         "jita",
+				UID:               "tu-uid-del-running",
+				CreationTimestamp: metav1.NewTime(clk.Add(-time.Minute)),
+				Finalizers:        []string{TalosUpgradeFinalizer, otherFinalizer},
+			},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"cp-1", "cp-2"},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			},
+		}
+		if err := fc.Create(context.Background(), tu1); err != nil {
+			t.Fatal(err)
+		}
+		tu1.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		tu1.Status.CurrentNode = "cp-1"
+		tu1.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{
+			{
+				Name:         "cp-1",
+				Endpoint:     "10.0.0.1:50000",
+				Phase:        v1alpha1.TalosNodePhaseWaitingForReady,
+				PreBootID:    "boot-1-cp1",
+				NodeIdentity: "node-10.0.0.1",
+				DispatchedAt: &dispatchedAt,
+			},
+			{
+				Name:     "cp-2",
+				Endpoint: "10.0.0.2:50000",
+				Phase:    v1alpha1.TalosNodePhasePending,
+			},
+		}
+		if err := fc.Status().Update(context.Background(), tu1); err != nil {
+			t.Fatal(err)
+		}
+		// Mark tu1 for deletion WITHOUT reconciling tu1 first (so its phase is still Running).
+		if err := fc.Delete(context.Background(), tu1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Peer tu2 is blocked while tu1 is Running and fenced.
+		resBlocked, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu2)})
+		if err != nil {
+			t.Fatalf("Reconcile(tu2 while blocked): %v", err)
+		}
+		if resBlocked.RequeueAfter == 0 {
+			t.Fatalf("expected peer tu2 blocked by deleting Running tu1")
+		}
+
+		// Approve and execute ClearFence targeting tu1.
+		doneCF := runApprovedClearFence(t, fc, ac, sa, rec, clk, "clear-deleting-running", "tu-uid-cf-del-run", "ar-uid-cf-del-run", tu1.Name, endpoints)
+		if doneCF.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected ClearFence Succeeded, got %s", doneCF.Status.Phase)
+		}
+
+		// Verify tu1 is still in the API (held by otherFinalizer), marked Cancelled with
+		// a message naming the ClearFence, has FenceCleared set, pending node Skipped,
+		// and jita's finalizer removed.
+		var gotTarget v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu1), &gotTarget); err != nil {
+			t.Fatalf("expected deleting target still present due to unrelated finalizer: %v", err)
+		}
+		if gotTarget.Status.FenceCleared == nil || gotTarget.Status.FenceCleared.ClearedBy != doneCF.Name {
+			t.Fatalf("expected FenceCleared set by %s, got %+v", doneCF.Name, gotTarget.Status.FenceCleared)
+		}
+		if gotTarget.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected deleting Running target terminalized to Cancelled, got %s", gotTarget.Status.Phase)
+		}
+		if gotTarget.Status.CompletedAt == nil || !strings.Contains(gotTarget.Status.Message, doneCF.Name) {
+			t.Fatalf("expected CompletedAt set and message naming ClearFence %q, got CompletedAt=%v Message=%q",
+				doneCF.Name, gotTarget.Status.CompletedAt, gotTarget.Status.Message)
+		}
+		if gotTarget.Status.Nodes[1].Phase != v1alpha1.TalosNodePhaseSkipped {
+			t.Fatalf("expected pending node skipped when ClearFence terminalizes target, got %+v", gotTarget.Status.Nodes[1])
+		}
+		if slices.Contains(gotTarget.Finalizers, TalosUpgradeFinalizer) || !slices.Contains(gotTarget.Finalizers, otherFinalizer) {
+			t.Fatalf("expected only jita finalizer removed, got %v", gotTarget.Finalizers)
+		}
+
+		// Peer tu2 is now unblocked even though tu1 still remains in the API!
+		resUnblocked, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu2)})
+		if err != nil {
+			t.Fatalf("Reconcile(tu2 after ClearFence): %v", err)
+		}
+		if resUnblocked.RequeueAfter != 0 {
+			t.Fatalf("expected peer tu2 unblocked immediately after ClearFence, got %+v", resUnblocked)
+		}
+		var gotPeer v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu2), &gotPeer); err != nil {
+			t.Fatal(err)
+		}
+		if gotPeer.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected peer tu2 Succeeded, got %s (%s)", gotPeer.Status.Phase, gotPeer.Status.Message)
+		}
+	})
+}
+
+type clearFenceInterceptClient struct {
+	client.Client
+	onGet          func(ctx context.Context, key client.ObjectKey, obj client.Object) error
+	onStatusUpdate func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error
+}
+
+func (c *clearFenceInterceptClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if c.onGet != nil {
+		return c.onGet(ctx, key, obj)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *clearFenceInterceptClient) Status() client.SubResourceWriter {
+	if c.onStatusUpdate == nil {
+		return c.Client.Status()
+	}
+	return &clearFenceInterceptStatusWriter{SubResourceWriter: c.Client.Status(), onUpdate: c.onStatusUpdate}
+}
+
+type clearFenceInterceptStatusWriter struct {
+	client.SubResourceWriter
+	onUpdate func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error
+}
+
+func (w *clearFenceInterceptStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	return w.onUpdate(ctx, obj, opts...)
 }

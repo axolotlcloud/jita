@@ -377,7 +377,7 @@ Before sending any mutating RPC for `UpgradeOS`, `Reboot`, or live `UpgradeK8s` 
 The controller releases a dispatch fence automatically **only** in two cases:
 
 - the operation completes normally and reaches `Succeeded` after passing all post-operation checks; or
-- the mutating RPC is **known not to have been sent** (for example, live authorization failed or a read-only `UpgradeK8s` preflight failed before any mutating call was dispatched), in which case the controller clears that unsent node's `dispatchedAt` and removes the finalizer even if the `TalosUpgrade` was concurrently marked `Failed` or `Cancelled`.
+- the mutating RPC is **known not to have been sent** (for example, live authorization failed or a read-only `UpgradeK8s` preflight failed before any mutating call was dispatched), in which case the controller clears that unsent node's `dispatchedAt` and removes the finalizer even if the `TalosUpgrade` was concurrently marked `Failed` or `Cancelled`. Read-only preflight errors inside the upstream Talos SDK during live `UpgradeK8s` (such as node discovery or version-compatibility reads) fail closed and retain the fence until cleared with `ClearFence`.
 
 Every other fence — including a `Failed`, `Cancelled`, expired, revoked, or deleted `TalosUpgrade` with an ambiguous or in-flight dispatched RPC — stays held indefinitely, and the `jita.axolotl.cloud/talos-upgrade-fence` finalizer prevents garbage collection from dropping the fence. The `jita-talosupgrade` `ValidatingAdmissionPolicy` guards only `jita.axolotl.cloud/talos-upgrade-fence` (allowing Kubernetes garbage collection to manage unrelated finalizers such as `foregroundDeletion`).
 
@@ -388,8 +388,9 @@ To clear a held fence after inspecting the cluster, run a human-approved `ClearF
 3. While the `AccessRequest` is `Pending`, `jita-talos-provider` gathers read-only evidence using an ephemeral `os:reader` certificate scoped to `config.endpoints` / `config.etcdEndpoints` and the Kubernetes Node API, and writes it to `status.clearFence`:
    - per fenced node: Talos version, boot ID before and after (and whether it changed on the same node identity), Talos service health, etcd membership and health, and Kubernetes `Node` `Ready` status and kubelet version;
    - cluster-wide etcd membership and health summary plus the timestamp when evidence was gathered.
+   Evidence gathering fails closed if the Talos client-signing CA `Secret` is unavailable, so restore the signing `Secret` before approving a `ClearFence` (unreachable Talos endpoints after client setup still record probe errors in `status.clearFence` for human review).
 4. `jita-web` blocks approval until `status.clearFence` is populated, renders the gathered evidence on the approval and confirmation pages, and binds the approval `planDigest` to the target UID and the exact gathered evidence snapshot.
-5. Once approved and `Granted`, `jita-talos-provider` re-verifies live authorization, records `status.fenceCleared` on the named target `TalosUpgrade`, removes `jita.axolotl.cloud/talos-upgrade-fence` from the target, and marks the `ClearFence` `TalosUpgrade` `Succeeded`. `ClearFence` never calls any mutating Talos RPC.
+5. Once approved and `Granted`, `jita-talos-provider` re-verifies live authorization immediately before writing (including on conflict retries), records `status.fenceCleared` on the named target `TalosUpgrade` (also transitioning a still-non-terminal deleting target to `Cancelled` in the same conditional status update), removes `jita.axolotl.cloud/talos-upgrade-fence` from the target, and marks the `ClearFence` `TalosUpgrade` `Succeeded`. `ClearFence` never calls any mutating Talos RPC.
 
 #### `TalosUpgrade` lifecycle and hardcoded guardrails
 

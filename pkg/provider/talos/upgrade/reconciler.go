@@ -2398,28 +2398,27 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 		return r.persistFailure(ctx, u, errors.New("ClearFence cannot execute without gathered read-only evidence"))
 	}
 
-	liveAuth, err := r.verifyLiveAuthorizationWithWait(ctx, u, auth.expiresAt)
-	if err != nil {
-		err = r.classifyDeadlineErr(u, auth.expiresAt, err)
-		if errors.Is(err, errRequestCancelled) || errors.Is(err, errAwaitingValidation) {
-			return err
-		}
-		return r.persistFailure(ctx, u, err)
-	}
-
 	targetKey := types.NamespacedName{Namespace: u.Namespace, Name: u.Spec.ClearFence.TargetUpgrade}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
-	defer cancel()
 
 	var clearedTarget *v1alpha1.TalosUpgrade
 	const maxAttempts = 4
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		readCtx, cancelRead, err := r.boundedClearFenceContext(ctx, auth.expiresAt)
+		if err != nil {
+			return err
+		}
 		var target v1alpha1.TalosUpgrade
-		if err := r.reader().Get(writeCtx, targetKey, &target); err != nil {
-			if apierrors.IsNotFound(err) {
+		getErr := r.reader().Get(readCtx, targetKey, &target)
+		cancelRead()
+		if getErr != nil {
+			if apierrors.IsNotFound(getErr) {
 				return r.persistFailure(ctx, u, fmt.Errorf("target TalosUpgrade %s/%s not found", targetKey.Namespace, targetKey.Name))
 			}
-			return fmt.Errorf("%w: %w", errStatusPersist, err)
+			getErr = r.classifyDeadlineErr(u, auth.expiresAt, getErr)
+			if errors.Is(getErr, errRequestCancelled) {
+				return getErr
+			}
+			return fmt.Errorf("%w: %w", errStatusPersist, getErr)
 		}
 		if target.UID != u.Status.ClearFence.TargetUpgradeUID {
 			return r.persistFailure(ctx, u, fmt.Errorf("target TalosUpgrade %s/%s UID %q does not match approved evidence UID %q",
@@ -2430,41 +2429,102 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 				return r.persistFailure(ctx, u, fmt.Errorf("target TalosUpgrade %s/%s fence was already cleared by %s",
 					target.Namespace, target.Name, target.Status.FenceCleared.ClearedBy))
 			}
-			clearedTarget = &target
-			break
-		}
-		if !talos.IsFenceTargetEligible(&target) {
+			if target.Status.Phase.IsTerminal() {
+				clearedTarget = &target
+				break
+			}
+		} else if !talos.IsFenceTargetEligible(&target) {
 			return r.persistFailure(ctx, u, fmt.Errorf("target TalosUpgrade %s/%s is not eligible to clear fence (phase=%q, fenced=%v)",
 				target.Namespace, target.Name, target.Status.Phase, talos.HasActiveFence(&target)))
 		}
 
-		clearedAt := metav1.NewTime(r.now().UTC().Truncate(time.Second))
-		target.Status.FenceCleared = &v1alpha1.TalosFenceClearedStatus{
-			ClearedBy:         u.Name,
-			ClearedByUID:      u.UID,
-			AccessRequestName: liveAuth.request.Name,
-			AccessRequestUID:  liveAuth.request.UID,
-			ClearedAt:         clearedAt,
+		// Recheck live authorization (release, revocation, expiry, plan) after
+		// reading the target and on every conflict retry, immediately before
+		// the fence status write.
+		liveAuth, err := r.verifyLiveAuthorizationWithWait(ctx, u, auth.expiresAt)
+		if err != nil {
+			err = r.classifyDeadlineErr(u, auth.expiresAt, err)
+			if errors.Is(err, errRequestCancelled) || errors.Is(err, errAwaitingValidation) {
+				return err
+			}
+			return r.persistFailure(ctx, u, err)
 		}
-		if err := r.Status().Update(writeCtx, &target); err != nil {
-			if apierrors.IsConflict(err) {
+
+		clearedAt := metav1.NewTime(r.now().UTC().Truncate(time.Second))
+		if target.Status.FenceCleared == nil {
+			target.Status.FenceCleared = &v1alpha1.TalosFenceClearedStatus{
+				ClearedBy:         u.Name,
+				ClearedByUID:      u.UID,
+				AccessRequestName: liveAuth.request.Name,
+				AccessRequestUID:  liveAuth.request.UID,
+				ClearedAt:         clearedAt,
+			}
+		}
+		if !target.Status.Phase.IsTerminal() {
+			msg := fmt.Sprintf("dispatch fence cleared by ClearFence %s/%s", u.Namespace, u.Name)
+			target.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
+			target.Status.CurrentNode = ""
+			target.Status.CompletedAt = &clearedAt
+			target.Status.Message = truncateMessage(msg)
+			for i := range target.Status.Nodes {
+				if target.Status.Nodes[i].Phase == v1alpha1.TalosNodePhasePending {
+					target.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
+					target.Status.Nodes[i].Message = "skipped: dispatch fence cleared"
+				}
+			}
+			meta.SetStatusCondition(&target.Status.Conditions, metav1.Condition{
+				Type:               v1alpha1.ConditionTalosUpgradeComplete,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: target.Generation,
+				Reason:             string(v1alpha1.TalosUpgradePhaseCancelled),
+				Message:            target.Status.Message,
+			})
+		}
+
+		writeCtx, cancelWrite, err := r.boundedClearFenceContext(ctx, liveAuth.expiresAt)
+		if err != nil {
+			return err
+		}
+		updateErr := r.Status().Update(writeCtx, &target)
+		cancelWrite()
+		if updateErr != nil {
+			if apierrors.IsConflict(updateErr) {
 				if attempt == maxAttempts-1 {
 					return errStaleStatusWrite
 				}
 				continue
 			}
-			return fmt.Errorf("%w: clear fence on target TalosUpgrade %s/%s: %w", errStatusPersist, target.Namespace, target.Name, err)
+			updateErr = r.classifyDeadlineErr(u, liveAuth.expiresAt, updateErr)
+			if errors.Is(updateErr, errRequestCancelled) {
+				return updateErr
+			}
+			return fmt.Errorf("%w: clear fence on target TalosUpgrade %s/%s: %w", errStatusPersist, target.Namespace, target.Name, updateErr)
 		}
 		clearedTarget = &target
 		break
 	}
 
+	r.CancelActiveOnly(clearedTarget.UID, clearedTarget.Status.AccessRequestUID)
+	r.clearUpgradeState(clearedTarget.UID, clearedTarget.Status.AccessRequestUID)
 	if err := r.removeFinalizer(ctx, clearedTarget); err != nil {
 		return err
 	}
 
 	u.Status.Message = fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s", targetKey.Namespace, targetKey.Name)
 	return nil
+}
+
+func (r *Reconciler) boundedClearFenceContext(parent context.Context, expiresAt time.Time) (context.Context, context.CancelFunc, error) {
+	if err := parent.Err(); err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", errRequestCancelled, err)
+	}
+	remaining := expiresAt.Sub(r.now())
+	if remaining <= 0 {
+		return nil, nil, fmt.Errorf("%w: AccessRequest grant expired", errRequestCancelled)
+	}
+	timeout := min(remaining, statusPersistTimeout)
+	opCtx, cancel := context.WithTimeout(parent, timeout)
+	return opCtx, cancel, nil
 }
 
 func (r *Reconciler) commonName(u *v1alpha1.TalosUpgrade, reqUID types.UID, action string) string {
