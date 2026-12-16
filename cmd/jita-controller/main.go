@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -21,10 +22,29 @@ import (
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
+	talosprovider "github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
+type providerOptions struct {
+	talos talosprovider.Options
+}
+
+func parseCSV(raw string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
+}
+
 // buildProviders returns the providers named in spec.
-func buildProviders(spec string) ([]provider.Provider, []string, error) {
+func buildProviders(spec string, opts providerOptions) ([]provider.Provider, []string, error) {
 	seen := map[string]bool{}
 	var out []provider.Provider
 	var names []string
@@ -37,6 +57,12 @@ func buildProviders(spec string) ([]provider.Provider, []string, error) {
 		switch name {
 		case k8sprovider.ProviderName:
 			out = append(out, k8sprovider.New())
+			names = append(names, name)
+		case talosprovider.ProviderName:
+			if err := talosprovider.ValidateOptions(opts.talos); err != nil {
+				return nil, nil, err
+			}
+			out = append(out, talosprovider.New(opts.talos))
 			names = append(names, name)
 		default:
 			return nil, nil, fmt.Errorf("unknown built-in provider %q", name)
@@ -51,19 +77,25 @@ func buildProviders(spec string) ([]provider.Provider, []string, error) {
 
 func main() {
 	var (
-		providerFlag            string
-		namespace               string
-		pendingTimeout          time.Duration
-		leaderElect             bool
-		leaderElectionID        string
-		leaderElectionNamespace string
-		probeAddr               string
-		metricsAddr             string
+		providerFlag               string
+		namespace                  string
+		pendingTimeout             time.Duration
+		syncCatalogStatus          bool
+		talosCredNamespaces        string
+		talosCredCleanupNamespaces string
+		leaderElect                bool
+		leaderElectionID           string
+		leaderElectionNamespace    string
+		probeAddr                  string
+		metricsAddr                string
 	)
 
-	flag.StringVar(&providerFlag, "provider", k8sprovider.ProviderName, "Comma-separated list of built-in providers to enable.")
+	flag.StringVar(&providerFlag, "provider", k8sprovider.ProviderName, "Comma-separated list of built-in providers to enable (kubernetes, talos).")
 	flag.StringVar(&namespace, "namespace", catalog.DefaultNamespace, "Namespace watched for AccessRequests.")
 	flag.DurationVar(&pendingTimeout, "pending-timeout", catalog.DefaultPendingTimeout, "How long a Pending request waits for approval before expiring.")
+	flag.BoolVar(&syncCatalogStatus, "sync-catalog-status", true, "Sync AccessProvider and IdentitySource registrations into AccessCatalog.status. Set false on dedicated secondary provider deployments.")
+	flag.StringVar(&talosCredNamespaces, "talos-credential-namespaces", "", "Optional comma-separated allowlist of requester namespaces where the talos provider may deliver credential Secrets (jita-system is forbidden).")
+	flag.StringVar(&talosCredCleanupNamespaces, "talos-credential-cleanup-namespaces", "", "Optional comma-separated list of retired requester namespaces kept in watch and orphan-cleanup scope until drained (jita-system is forbidden).")
 	flag.BoolVar(&leaderElect, "leader-elect", true, "Enable Lease leader election for the controller manager.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "", "Lease name for leader election (defaults to jita-controller-<providers>).")
 	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", "jita-system", "Namespace for the leader-election Lease.")
@@ -77,7 +109,16 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
 	setupLog := ctrl.Log.WithName("setup")
 
-	providers, names, err := buildProviders(providerFlag)
+	providers, names, err := buildProviders(providerFlag, providerOptions{
+		talos: talosprovider.Options{
+			CASecret: types.NamespacedName{
+				Namespace: talosprovider.DefaultCASecretNamespace,
+				Name:      talosprovider.DefaultCASecretName,
+			},
+			CredentialNamespaces:        parseCSV(talosCredNamespaces),
+			CredentialCleanupNamespaces: parseCSV(talosCredCleanupNamespaces),
+		},
+	})
 	if err != nil {
 		setupLog.Error(err, "configure providers")
 		os.Exit(1)
@@ -129,13 +170,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	providerSync := &controller.ProviderSyncReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-	}
-	if err := providerSync.SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "register provider sync controller")
-		os.Exit(1)
+	if syncCatalogStatus {
+		providerSync := &controller.ProviderSyncReconciler{
+			Client:    mgr.GetClient(),
+			APIReader: mgr.GetAPIReader(),
+		}
+		if err := providerSync.SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "register provider sync controller")
+			os.Exit(1)
+		}
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

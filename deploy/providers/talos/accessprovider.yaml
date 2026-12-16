@@ -1,0 +1,17 @@
+# Registers the built-in talos grant provider under a dedicated ServiceAccount
+# so the Talos signing CA stays isolated from jita-controller and jita-web.
+# Note: target=Required only sets default endpoints/nodes in talosconfig; Talos
+# apid forwards RPCs across nodes, so the minted certificate is cluster-wide.
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: AccessProvider
+metadata:
+  name: talos
+spec:
+  serviceAccount:
+    namespace: jita-system
+    name: jita-talos-provider
+  target:
+    modes:
+      - Required
+      - None
+    displayName: Default node (cluster-wide)
