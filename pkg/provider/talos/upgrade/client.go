@@ -1608,6 +1608,27 @@ func (p *scopedK8sProvider) K8sClose() error {
 	return nil
 }
 
+// errNotDispatched marks an error returned by UpgradeK8s before any mutating
+// Talos or Kubernetes RPC was attempted (strictly during read-only preflight).
+var errNotDispatched = errors.New("operation not dispatched")
+
+type notDispatchedError struct {
+	err error
+}
+
+func (e notDispatchedError) Error() string { return e.err.Error() }
+func (e notDispatchedError) Unwrap() error { return e.err }
+func (e notDispatchedError) Is(target error) bool {
+	return target == errNotDispatched
+}
+
+func markNotDispatched(err error) error {
+	if err == nil {
+		return nil
+	}
+	return notDispatchedError{err: err}
+}
+
 // UpgradeK8s validates the entire cluster's discovered Kubernetes nodes (by
 // exact IP, matching taloskubernetes.Client.NodeIPs), per-node control-plane
 // pod readiness and running container images, kubelet versions, and required
@@ -1618,20 +1639,20 @@ func (p *scopedK8sProvider) K8sClose() error {
 func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (string, string, error) {
 	targetVer, err := talos.ParseSemver(req.ToVersion)
 	if err != nil {
-		return "", "", err
+		return "", "", markNotDispatched(err)
 	}
 	if len(req.AllowedEndpoints) == 0 {
-		return "", "", errors.New("UpgradeK8s requires approved grant endpoints")
+		return "", "", markNotDispatched(errors.New("UpgradeK8s requires approved grant endpoints"))
 	}
 	if c.kubeConfig == nil {
-		return "", "", errors.New("UpgradeK8s requires controller Kubernetes rest.Config (scoped ServiceAccount identity)")
+		return "", "", markNotDispatched(errors.New("UpgradeK8s requires controller Kubernetes rest.Config (scoped ServiceAccount identity)"))
 	}
 
 	// Unwrapped client used strictly for read-only inspection and
 	// SelfSubjectAccessReview preflight checks.
 	inspectCS, err := kubernetes.NewForConfig(rest.CopyConfig(c.kubeConfig))
 	if err != nil {
-		return "", "", fmt.Errorf("create scoped Kubernetes inspection client: %w", err)
+		return "", "", markNotDispatched(fmt.Errorf("create scoped Kubernetes inspection client: %w", err))
 	}
 
 	// 1. Verify cluster-wide node scope (strict IP match mirroring Talos SDK
@@ -1639,14 +1660,14 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	// pinning the exact cluster node set and control-plane discovery order.
 	pinned, kubeletVersions, err := inspectClusterNodesForUpgradeK8s(ctx, inspectCS, req.AllowedEndpoints)
 	if err != nil {
-		return "", "", err
+		return "", "", markNotDispatched(err)
 	}
 	cpHost := talos.EndpointHost(req.ControlPlaneEndpoint)
 	if _, ok := c.allowedHosts[cpHost]; !ok {
-		return "", "", fmt.Errorf("selected control-plane endpoint %q is outside approved grant endpoints", req.ControlPlaneEndpoint)
+		return "", "", markNotDispatched(fmt.Errorf("selected control-plane endpoint %q is outside approved grant endpoints", req.ControlPlaneEndpoint))
 	}
 	if !slices.Contains(pinned.cpIPs, cpHost) {
-		return "", "", fmt.Errorf("selected control-plane endpoint %q is not among Ready control-plane Kubernetes nodes %v", req.ControlPlaneEndpoint, pinned.cpIPs)
+		return "", "", markNotDispatched(fmt.Errorf("selected control-plane endpoint %q is not among Ready control-plane Kubernetes nodes %v", req.ControlPlaneEndpoint, pinned.cpIPs))
 	}
 	// Dial ONLY the pinned control-plane Talos API endpoint for UpgradeK8s so
 	// worker nodes are reached exclusively via apid node-routing metadata while
@@ -1677,7 +1698,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 			var tErr error
 			cpTLSCfg, tErr = certSource.tlsConfig()
 			if tErr != nil {
-				return "", "", fmt.Errorf("configure refreshing TLS credentials for UpgradeK8s: %w", tErr)
+				return "", "", markNotDispatched(fmt.Errorf("configure refreshing TLS credentials for UpgradeK8s: %w", tErr))
 			}
 			// Registered before cpRaw.Close so cpRaw closes first (LIFO) before
 			// minted private keys are zeroed.
@@ -1691,7 +1712,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 		talosclient.WithGRPCDialOptions(c.dialOpts...),
 	)
 	if err != nil {
-		return "", "", fmt.Errorf("connect to pinned control-plane Talos endpoint %s: %w", req.ControlPlaneEndpoint, err)
+		return "", "", markNotDispatched(fmt.Errorf("connect to pinned control-plane Talos endpoint %s: %w", req.ControlPlaneEndpoint, err))
 	}
 	defer func() { _ = cpRaw.Close() }()
 	// Scope rpcGuard to read-only UpgradeK8s inspection/preflight before
@@ -1707,7 +1728,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	// no-downgrade, maxMinorStep, and maxVersion before making any Talos RPC.
 	componentVersions, observedAddons, componentsConverged, err := inspectEnabledComponents(ctx, inspectCS, pinned, pinnedAddons{}, false)
 	if err != nil {
-		return "", "", err
+		return "", "", markNotDispatched(err)
 	}
 	allVersions := make([]talos.Semver, 0, len(componentVersions)+len(kubeletVersions))
 	allVersions = append(allVersions, componentVersions...)
@@ -1717,7 +1738,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	allVersionsAtTarget := true
 	for _, v := range allVersions {
 		if err := talos.ValidateVersionStep(v, targetVer, req.MaxMinorStep, req.MaxVersion); err != nil {
-			return minVer.String(), "", fmt.Errorf("cluster component/kubelet at %s cannot upgrade to %s: %w", v, targetVer, err)
+			return minVer.String(), "", markNotDispatched(fmt.Errorf("cluster component/kubelet at %s cannot upgrade to %s: %w", v, targetVer, err))
 		}
 		if v.Compare(minVer) < 0 {
 			minVer = v
@@ -1738,7 +1759,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	if !req.DryRun {
 		bootstrapObjects, err = manifests.GetBootstrapManifests(talosclient.WithNode(ctx, manifestSourceIP), cpRaw.COSI, nil)
 		if err != nil {
-			return minVer.String(), "", fmt.Errorf("read Talos bootstrap manifests from %s: %w", manifestSourceIP, err)
+			return minVer.String(), "", markNotDispatched(fmt.Errorf("read Talos bootstrap manifests from %s: %w", manifestSourceIP, err))
 		}
 		addons.merge(extractAddonsFromManifests(bootstrapObjects))
 	} else if objs, bErr := manifests.GetBootstrapManifests(talosclient.WithNode(ctx, manifestSourceIP), cpRaw.COSI, nil); bErr == nil {
@@ -1749,7 +1770,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 		addonsConverged := true
 		if addons.expectKubeProxy || addons.expectCoreDNS || addons.expectedCoreDNSImage != "" {
 			if _, _, converged, cErr := inspectEnabledComponents(ctx, inspectCS, pinned, addons, false); cErr != nil {
-				return minVer.String(), "", cErr
+				return minVer.String(), "", markNotDispatched(cErr)
 			} else {
 				addonsConverged = converged
 			}
@@ -1761,7 +1782,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 
 	path, err := k8supgrade.NewPath(strings.TrimPrefix(minVer.String(), "v"), strings.TrimPrefix(targetVer.String(), "v"))
 	if err != nil {
-		return minVer.String(), "", fmt.Errorf("construct Kubernetes upgrade path %s -> %s: %w", minVer, targetVer, err)
+		return minVer.String(), "", markNotDispatched(fmt.Errorf("construct Kubernetes upgrade path %s -> %s: %w", minVer, targetVer, err))
 	}
 
 	var logBuf bytes.Buffer
@@ -1783,16 +1804,16 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 
 		restCfg, err := provider.K8sRestConfig(ctx)
 		if err != nil {
-			return minVer.String(), "", err
+			return minVer.String(), "", markNotDispatched(err)
 		}
 		checks, err := k8supgrade.NewChecks(path, cpRaw.COSI, restCfg, pinned.cpIPs, pinned.workerIPs, func(format string, args ...any) {
 			_, _ = fmt.Fprintf(logWriter, format+"\n", args...)
 		})
 		if err != nil {
-			return minVer.String(), "", fmt.Errorf("initialize Kubernetes upgrade compatibility checks: %w", err)
+			return minVer.String(), "", markNotDispatched(fmt.Errorf("initialize Kubernetes upgrade compatibility checks: %w", err))
 		}
 		if err := checks.Run(ctx); err != nil {
-			return minVer.String(), "", fmt.Errorf("dry-run Kubernetes compatibility checks %s -> %s failed: %w", minVer, targetVer, err)
+			return minVer.String(), "", markNotDispatched(fmt.Errorf("dry-run Kubernetes compatibility checks %s -> %s failed: %w", minVer, targetVer, err))
 		}
 		return minVer.String(), fmt.Sprintf("dry-run verified cluster-wide Kubernetes %s -> %s (%d control-plane, %d worker nodes)",
 			minVer, targetVer, len(pinned.cpIPs), len(pinned.workerIPs)), nil
@@ -1804,7 +1825,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	// half-upgraded cluster.
 	allowedTargets, err := preflightUpgradeK8sRBAC(ctx, inspectCS, bootstrapObjects)
 	if err != nil {
-		return minVer.String(), "", fmt.Errorf("UpgradeK8s RBAC preflight failed before any mutation: %w", err)
+		return minVer.String(), "", markNotDispatched(fmt.Errorf("UpgradeK8s RBAC preflight failed before any mutation: %w", err))
 	}
 
 	// 5. Live rollout: arm ApplyConfiguration and mutation-boundary callbacks

@@ -3751,6 +3751,101 @@ func (h *hookClientFactory) ForRole(ctx context.Context, role, cn string, expire
 	return h.inner.ForRole(ctx, role, cn, expiresAt, endpoints, trustedCA)
 }
 
+func addAuthorizedPeerUpgradeK8s(
+	t *testing.T,
+	fc client.Client,
+	ac *v1alpha1.AccessCatalog,
+	sa *corev1.ServiceAccount,
+	clk time.Time,
+	name string,
+	uid, arUID types.UID,
+) *v1alpha1.TalosUpgrade {
+	t.Helper()
+	parsedCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         "jita",
+			UID:               uid,
+			CreationTimestamp: metav1.NewTime(clk),
+		},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+			RequesterUID: string(sa.UID),
+			Operation:    v1alpha1.TalosOperationUpgradeK8s,
+			UpgradeK8s:   &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+		},
+	}
+	plan, err := talos.ComputeUpgradePlan(tu, parsedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.Create(context.Background(), tu); err != nil {
+		t.Fatal(err)
+	}
+	granted := metav1.NewTime(clk)
+	expires := metav1.NewTime(clk.Add(30 * time.Minute))
+	tu.Status = v1alpha1.TalosUpgradeStatus{
+		Phase:                 v1alpha1.TalosUpgradePhaseAuthorized,
+		AccessRequestName:     "ar-" + name,
+		AccessRequestUID:      arUID,
+		Grant:                 ac.Spec.Grants[0].Name,
+		ApprovedPlanDigest:    plan.Digest,
+		ApprovedEndpoints:     plan.Endpoints,
+		ApprovedEtcdEndpoints: plan.EtcdEndpoints,
+		AuthorizedAt:          &granted,
+		ExpiresAt:             &expires,
+	}
+	if err := fc.Status().Update(context.Background(), tu); err != nil {
+		t.Fatal(err)
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "ar-" + name,
+			Namespace:         "jita",
+			UID:               arUID,
+			CreationTimestamp: metav1.NewTime(clk),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        ac.Spec.Grants[0].Name,
+			Target:       talos.FormatControllerTarget(tu.Name, tu.UID),
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+			RequesterUID: string(sa.UID),
+			Subject: v1alpha1.SubjectDetails{
+				Entry: "upgrader-sub",
+				Claims: map[string]v1alpha1.ClaimRecord{
+					"username": {Matched: "system:serviceaccount:agents:upgrader"},
+				},
+			},
+		},
+	}
+	if err := fc.Create(context.Background(), ar); err != nil {
+		t.Fatal(err)
+	}
+	ar.Status = v1alpha1.AccessRequestStatus{
+		Phase:     v1alpha1.PhaseGranted,
+		Provider:  talos.ProviderName,
+		GrantRef:  talos.ControllerGrantRef(tu.Namespace, tu.Name, tu.UID),
+		GrantedAt: &granted,
+		ExpiresAt: &expires,
+		Approvals: []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         metav1.NewTime(clk),
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: plan.Digest,
+		}},
+	}
+	if err := fc.Status().Update(context.Background(), ar); err != nil {
+		t.Fatal(err)
+	}
+	return tu
+}
+
 func addAuthorizedPeerUpgradeOS(
 	t *testing.T,
 	fc client.Client,
@@ -4008,6 +4103,61 @@ func TestDispatchFenceClearedOnlyWhenNotDispatched(t *testing.T) {
 		}
 		if got.Status.Nodes[0].DispatchedAt != nil {
 			t.Fatalf("expected DispatchedAt cleared when UpgradeK8s RPC was not sent, got %v", got.Status.Nodes[0].DispatchedAt)
+		}
+	})
+
+	t.Run("UpgradeK8s read-only preflight failure clears fence, removes finalizer, and unblocks peer", func(t *testing.T) {
+		fc, tu, _, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation:  v1alpha1.TalosOperationUpgradeK8s,
+			upgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+			grantCfg: map[string]any{
+				"mode":         "controller",
+				"operation":    "UpgradeK8s",
+				"endpoints":    map[string]string{"cp-1": "10.0.0.1:50000"},
+				"maxMinorStep": 1,
+			},
+		})
+		cluster.k8sHook = func(context.Context, UpgradeK8sRequest) (string, string, error) {
+			return "v1.33.1", "", markNotDispatched(errors.New("UpgradeK8s RBAC preflight failed before any mutation"))
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected Failed without requeue, got %+v", res)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected DispatchedAt cleared on read-only preflight failure, got %v", got.Status.Nodes[0].DispatchedAt)
+		}
+		if slices.Contains(got.Finalizers, TalosUpgradeFinalizer) {
+			t.Fatalf("expected %s finalizer removed when preflight failed before dispatch", TalosUpgradeFinalizer)
+		}
+
+		// A subsequent UpgradeK8s must not be blocked by the failed read-only preflight.
+		cluster.k8sHook = nil
+		tu2 := addAuthorizedPeerUpgradeK8s(t, fc, ac, sa, clk, "upgrade-k8s-peer", "tu-k8s-peer-uid", "ar-k8s-peer-uid")
+		res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu2)})
+		if err != nil {
+			t.Fatalf("peer Reconcile: %v", err)
+		}
+		if res2.RequeueAfter != 0 {
+			t.Fatalf("expected peer UpgradeK8s to succeed without mutual-exclusion requeue, got %+v", res2)
+		}
+		var got2 v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu2), &got2); err != nil {
+			t.Fatal(err)
+		}
+		if got2.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected peer UpgradeK8s Succeeded, got %s (%s)", got2.Status.Phase, got2.Status.Message)
 		}
 	})
 

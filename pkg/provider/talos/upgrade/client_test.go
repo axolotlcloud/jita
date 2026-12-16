@@ -2915,3 +2915,55 @@ func TestRPCGuardApplyConfigurationNoRebootAndCOSIAllowlist(t *testing.T) {
 		}
 	})
 }
+
+func TestUpgradeK8sReadOnlyPreflightMarkedNotDispatched(t *testing.T) {
+	ctx := context.Background()
+	pki := newTestPKI(t)
+	coreState := inmem.NewState()
+	svc := &fakeMachineServer{version: "v1.14.8"}
+	addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+
+	cpNode := k8sNodeWithIP("cp-1", "127.0.0.1", "v1.33.1", true)
+	cpPods := []corev1.Pod{
+		cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.33.1"),
+		cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.33.1"),
+		cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.33.1"),
+	}
+
+	// Deny every SelfSubjectAccessReview so RBAC preflight fails before talosk8s.Upgrade.
+	kubeCfg, _ := startFakeK8sAPIServerWithSSAR(t, []corev1.Node{cpNode}, cpPods, func(*authzv1.ResourceAttributes) (bool, string) {
+		return false, "denied in test"
+	})
+
+	factory := newLiveFactory(t, pki, kubeCfg)
+	cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:r2-4-preflight", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	// 1. Version-step preflight failure (downgrade / >1 minor) must carry errNotDispatched.
+	_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+		ControlPlaneEndpoint: addr,
+		AllowedEndpoints:     map[string]string{"cp-1": addr},
+		ToVersion:            "v1.35.0",
+		DryRun:               false,
+		MaxMinorStep:         1,
+	})
+	if err == nil || !errors.Is(err, errNotDispatched) {
+		t.Fatalf("expected version-step preflight failure to match errNotDispatched, got %v", err)
+	}
+
+	// 2. RBAC preflight failure must also carry errNotDispatched.
+	_, _, err = cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+		ControlPlaneEndpoint: addr,
+		AllowedEndpoints:     map[string]string{"cp-1": addr},
+		ToVersion:            "v1.34.0",
+		DryRun:               false,
+		MaxMinorStep:         1,
+	})
+	if err == nil || !errors.Is(err, errNotDispatched) {
+		t.Fatalf("expected RBAC preflight failure to match errNotDispatched, got %v", err)
+	}
+}
+

@@ -2451,6 +2451,9 @@ func (r *Reconciler) callUpgradeK8s(
 		AuthorizeMutation:    authorizeMutation,
 		AuthorizeCertRefresh: authorizeCertRefresh,
 	})
+	if err != nil && errors.Is(err, errNotDispatched) {
+		return false, fromVer, summary, err
+	}
 	return true, fromVer, summary, err
 }
 
