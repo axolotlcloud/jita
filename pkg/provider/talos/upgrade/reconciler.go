@@ -2837,12 +2837,15 @@ func upgradePhaseRank(p v1alpha1.TalosUpgradePhase) int {
 }
 
 // clearNotDispatchedFence resets a node's dispatch fence using conditional
-// optimistic concurrency when live authorization failed BEFORE any
-// mutating/snapshot RPC was invoked (for example errAwaitingValidation at the
-// RPC boundary). On a metadata-only 409 conflict (such as an annotation
-// update), it retries against the fresh ResourceVersion ONLY if the live UID,
-// grant binding, Running phase, and exact fence/progress status are unchanged,
-// never clobbering newer dispatch, completion, or cancellation.
+// optimistic concurrency when authorization or read-only preflight failed BEFORE
+// any mutating/snapshot RPC was invoked. On a 409 conflict, it retries against
+// the fresh ResourceVersion if either:
+//   - the upgrade is still Running with identical fence/progress status, or
+//   - the upgrade was concurrently marked Cancelled or Failed while still
+//     holding this exact unsent DispatchedAt on Nodes[idx], in which case it
+//     clears only that unsent node fence while preserving the terminal phase
+//     and metadata, removes the finalizer if no active fences remain, and
+//     returns errAlreadyTerminal.
 func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int, msg string) error {
 	if !u.DeletionTimestamp.IsZero() && len(u.Finalizers) == 0 {
 		return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
@@ -2865,18 +2868,34 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 
 	candidate := u.DeepCopy()
 	candidate.Status = *desiredStatus
+	clearingTerminal := false
 
-	for attempt := 0; attempt < 3; attempt++ {
+	const maxAttempts = 5
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if candidate.ResourceVersion != "" {
 			err := r.Status().Update(writeCtx, candidate)
 			if err == nil {
 				u.Status = candidate.Status
 				u.ResourceVersion = candidate.ResourceVersion
+				u.Finalizers = slices.Clone(candidate.Finalizers)
+				if clearingTerminal {
+					if !hasAnyPendingDispatchedNode(candidate) {
+						if fErr := r.removeFinalizer(ctx, candidate); fErr != nil {
+							return fErr
+						}
+						u.Finalizers = slices.Clone(candidate.Finalizers)
+						u.ResourceVersion = candidate.ResourceVersion
+					}
+					return errAlreadyTerminal
+				}
 				return nil
 			}
 			if !apierrors.IsConflict(err) {
 				return fmt.Errorf("%w: %w", errStatusPersist, err)
 			}
+		}
+		if attempt == maxAttempts-1 {
+			return errStaleStatusWrite
 		}
 
 		var latest v1alpha1.TalosUpgrade
@@ -2887,8 +2906,15 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 			return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (UID mismatch or deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
 		}
 		if latest.Status.Phase.IsTerminal() {
+			if matchesUnsentTerminalFence(&latest.Status, expectedStatus, idx) {
+				clearTerminalNodeFence(&latest.Status, idx, msg)
+				candidate = &latest
+				clearingTerminal = true
+				continue
+			}
 			u.Status = latest.Status
 			u.ResourceVersion = latest.ResourceVersion
+			u.Finalizers = slices.Clone(latest.Finalizers)
 			return errAlreadyTerminal
 		}
 		if !sameFenceStatus(&latest.Status, expectedStatus) {
@@ -2899,16 +2925,67 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 
 		latest.Status = *desiredStatus
 		candidate = &latest
+		clearingTerminal = false
 	}
-	if err := r.Status().Update(writeCtx, candidate); err != nil {
-		if apierrors.IsConflict(err) {
-			return errStaleStatusWrite
+	return errStaleStatusWrite
+}
+
+func matchesUnsentTerminalFence(latest, expected *v1alpha1.TalosUpgradeStatus, idx int) bool {
+	if latest == nil || expected == nil {
+		return false
+	}
+	if latest.Phase != v1alpha1.TalosUpgradePhaseCancelled && latest.Phase != v1alpha1.TalosUpgradePhaseFailed {
+		return false
+	}
+	if latest.AccessRequestName != expected.AccessRequestName ||
+		latest.AccessRequestUID != expected.AccessRequestUID ||
+		latest.Grant != expected.Grant ||
+		latest.ApprovedPlanDigest != expected.ApprovedPlanDigest {
+		return false
+	}
+	if idx < 0 || idx >= len(expected.Nodes) || idx >= len(latest.Nodes) {
+		return false
+	}
+	expNode := expected.Nodes[idx]
+	latNode := latest.Nodes[idx]
+	if expNode.DispatchedAt == nil || latNode.DispatchedAt == nil {
+		return false
+	}
+	if latNode.Name != expNode.Name || latNode.Endpoint != expNode.Endpoint {
+		return false
+	}
+	if latNode.Phase == v1alpha1.TalosNodePhaseSucceeded {
+		return false
+	}
+	return latNode.DispatchedAt.Equal(expNode.DispatchedAt)
+}
+
+func clearTerminalNodeFence(status *v1alpha1.TalosUpgradeStatus, idx int, msg string) {
+	if status.CurrentNode == status.Nodes[idx].Name {
+		status.CurrentNode = ""
+	}
+	status.Nodes[idx].DispatchedAt = nil
+	status.Nodes[idx].StartedAt = nil
+	status.Nodes[idx].PreBootID = ""
+	status.Nodes[idx].NodeIdentity = ""
+	if status.Phase == v1alpha1.TalosUpgradePhaseCancelled {
+		status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseSkipped
+	} else {
+		status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
+	}
+	status.Nodes[idx].Message = msg
+}
+
+func hasAnyPendingDispatchedNode(u *v1alpha1.TalosUpgrade) bool {
+	if u.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded {
+		return false
+	}
+	for i := range u.Status.Nodes {
+		if u.Status.Nodes[i].DispatchedAt != nil && u.Status.Nodes[i].Phase != v1alpha1.TalosNodePhaseSucceeded {
+			return true
 		}
-		return fmt.Errorf("%w: %w", errStatusPersist, err)
 	}
-	u.Status = candidate.Status
-	u.ResourceVersion = candidate.ResourceVersion
-	return nil
+	return false
 }
 
 func sameFenceStatus(latest, expected *v1alpha1.TalosUpgradeStatus) bool {

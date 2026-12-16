@@ -4207,6 +4207,99 @@ func TestDispatchFenceClearedOnlyWhenNotDispatched(t *testing.T) {
 			t.Fatalf("expected peer upgrade to requeue while ambiguous post-RPC fence is unresolved, got %+v", res2)
 		}
 	})
+
+	t.Run("concurrently Cancelled upgrade still clears unsent dispatch fence and releases finalizer", func(t *testing.T) {
+		fc, tu, ar, ac, sa, cluster, rec, clk := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg: map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+				"maxMinorStep":        1,
+			},
+		})
+		cancelTime := metav1.NewTime(clk.Add(5 * time.Second))
+		const cancelMsg = "authorization from AccessRequest jita/ar-1 ended"
+		// Simulate revokeController concurrently revoking the AccessRequest AND
+		// transitioning TalosUpgrade to Cancelled between fence persistence and
+		// authorizeRPCBoundary.
+		rec.ClientFactory = &hookClientFactory{
+			inner: cluster,
+			onForRole: func(role string) {
+				if role != talos.RoleAdmin {
+					return
+				}
+				var curAR v1alpha1.AccessRequest
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &curAR); err == nil {
+					curAR.Status.Phase = v1alpha1.PhaseRevoked
+					_ = fc.Status().Update(context.Background(), &curAR)
+				}
+				var curTU v1alpha1.TalosUpgrade
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &curTU); err == nil {
+					curTU.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
+					curTU.Status.CompletedAt = &cancelTime
+					curTU.Status.CurrentNode = ""
+					curTU.Status.Message = cancelMsg
+					_ = fc.Status().Update(context.Background(), &curTU)
+				}
+			},
+		}
+
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("expected clean return on already-terminal Cancelled upgrade, got %+v", res)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero mutating RPCs, got %v", cluster.events)
+		}
+
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled phase preserved, got %s", got.Status.Phase)
+		}
+		if got.Status.Message != cancelMsg {
+			t.Fatalf("expected terminal message %q preserved, got %q", cancelMsg, got.Status.Message)
+		}
+		if got.Status.CompletedAt == nil || !got.Status.CompletedAt.Equal(&cancelTime) {
+			t.Fatalf("expected CompletedAt %v preserved, got %v", cancelTime, got.Status.CompletedAt)
+		}
+		if got.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected unsent DispatchedAt cleared even though upgrade was already Cancelled, got %v", got.Status.Nodes[0].DispatchedAt)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseSkipped {
+			t.Fatalf("expected unsent node phase Skipped on Cancelled upgrade, got %s", got.Status.Nodes[0].Phase)
+		}
+		if slices.Contains(got.Finalizers, TalosUpgradeFinalizer) {
+			t.Fatalf("expected %s finalizer removed after clearing unsent fence", TalosUpgradeFinalizer)
+		}
+
+		// Peer TalosUpgrade must proceed immediately without being blocked.
+		rec.ClientFactory = cluster
+		tu2 := addAuthorizedPeerUpgradeOS(t, fc, ac, sa, clk, "upgrade-peer-after-r2-3", "tu-peer-r2-3-uid", "ar-peer-r2-3-uid", "cp-1")
+		res2, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu2)})
+		if err != nil {
+			t.Fatalf("peer Reconcile: %v", err)
+		}
+		if res2.RequeueAfter != 0 {
+			t.Fatalf("expected peer upgrade to succeed without mutual-exclusion requeue, got %+v", res2)
+		}
+		var got2 v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu2), &got2); err != nil {
+			t.Fatal(err)
+		}
+		if got2.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected peer upgrade Succeeded, got %s (%s)", got2.Status.Phase, got2.Status.Message)
+		}
+	})
 }
 
 func TestUpgradeK8sPeerFenceRequiresFullConvergence(t *testing.T) {
