@@ -25,7 +25,7 @@
             version = "0.3.0"; # x-release-please-version
             src = ./.;
             subPackages = [ "cmd/jita" ];
-            vendorHash = "sha256-D+mZFZxpNglc3O+ZDWuoWoCUf8WXgtRtx+zGW3mSDjU=";
+            vendorHash = "sha256-ukLKHAAoh5IuLoTcovJb8BS3FjJmD9h43FrU58/fXeM=";
             env.CGO_ENABLED = 0;
             ldflags = [
               "-s"
