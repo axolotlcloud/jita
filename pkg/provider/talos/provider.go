@@ -281,11 +281,14 @@ func (p *Provider) validateRollbackTarget(ctx context.Context, tu *v1alpha1.Talo
 	if _, err := ValidateRollbackTarget(tu, &target, cfg); err != nil {
 		return fmt.Errorf("%w: %w", sentinel, err)
 	}
-	var allUpgrades v1alpha1.TalosUpgradeList
-	if err := p.reader().List(ctx, &allUpgrades, client.InNamespace(tu.Namespace)); err != nil {
+	var lineageCM corev1.ConfigMap
+	var lineagePtr *corev1.ConfigMap
+	if err := p.reader().Get(ctx, BootLineageKey(), &lineageCM); err == nil {
+		lineagePtr = &lineageCM
+	} else if !apierrors.IsNotFound(err) {
 		return err
 	}
-	if err := ValidateRollbackLineage(tu, &target, allUpgrades.Items); err != nil {
+	if err := ValidateRollbackBootLineage(tu, &target, lineagePtr); err != nil {
 		return fmt.Errorf("%w: %w", sentinel, err)
 	}
 	return nil

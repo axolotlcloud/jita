@@ -1402,6 +1402,13 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			u.Status.Nodes[i].Message = err.Error()
 			return r.persistFailure(ctx, u, err)
 		}
+		if preProof.Identity == "" {
+			err := fmt.Errorf("empty node identity reported by %s (%s)", nodeName, endpoint)
+			r.setPreFlightCondition(u, false, err.Error())
+			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+			u.Status.Nodes[i].Message = err.Error()
+			return r.persistFailure(ctx, u, err)
+		}
 		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (%s -> %s)", nodeName, currentVer, targetVer))
 
 		// Re-verify live authorization right before persisting the dispatch
@@ -1424,6 +1431,14 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 		}
 
 		now := metav1.NewTime(r.now())
+		if err := r.recordUpgradeOSBootLineage(ctx, talos.BootLineageEntry{
+			NodeIdentity:    preProof.Identity,
+			TalosUpgradeUID: u.UID,
+			Operation:       v1alpha1.TalosOperationUpgradeOS,
+			DispatchedAt:    now.UTC(),
+		}); err != nil {
+			return fmt.Errorf("%w: record boot lineage: %w", errStatusPersist, err)
+		}
 		u.Status.Nodes[i].Endpoint = endpoint
 		u.Status.Nodes[i].PreBootID = preProof.BootID
 		u.Status.Nodes[i].NodeIdentity = preProof.Identity
@@ -2704,14 +2719,120 @@ func (r *Reconciler) findPendingRollbackGrant(ctx context.Context, u *v1alpha1.T
 }
 
 func (r *Reconciler) checkRollbackLineage(ctx context.Context, u, target *v1alpha1.TalosUpgrade) (lineageErr error, apiErr error) {
-	var list v1alpha1.TalosUpgradeList
-	if err := r.reader().List(ctx, &list, client.InNamespace(u.Namespace)); err != nil {
-		return nil, fmt.Errorf("list TalosUpgrades for rollback lineage: %w", err)
+	var cm corev1.ConfigMap
+	var cmPtr *corev1.ConfigMap
+	if err := r.reader().Get(ctx, talos.BootLineageKey(), &cm); err == nil {
+		cmPtr = &cm
+	} else if !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("read boot lineage ConfigMap %s: %w", talos.BootLineageKey(), err)
 	}
-	if err := talos.ValidateRollbackLineage(u, target, list.Items); err != nil {
+	if err := talos.ValidateRollbackBootLineage(u, target, cmPtr); err != nil {
 		return err, nil
 	}
 	return nil, nil
+}
+
+func (r *Reconciler) recordUpgradeOSBootLineage(ctx context.Context, entry talos.BootLineageEntry) error {
+	writeCtx, cancel := context.WithTimeout(ctx, statusPersistTimeout)
+	defer cancel()
+
+	key := talos.BootLineageKey()
+	const maxAttempts = 5
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var cm corev1.ConfigMap
+		err := r.reader().Get(writeCtx, key, &cm)
+		if apierrors.IsNotFound(err) {
+			fresh := corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: key.Namespace,
+					Name:      key.Name,
+					Labels:    talos.BootLineageLabels(),
+				},
+			}
+			if err := talos.SetBootLineageEntry(&fresh, entry); err != nil {
+				return err
+			}
+			if err := r.Create(writeCtx, &fresh); err != nil {
+				if apierrors.IsAlreadyExists(err) {
+					continue
+				}
+				return err
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if cm.Labels == nil {
+			cm.Labels = talos.BootLineageLabels()
+		} else {
+			for k, v := range talos.BootLineageLabels() {
+				cm.Labels[k] = v
+			}
+		}
+		if err := talos.SetBootLineageEntry(&cm, entry); err != nil {
+			return err
+		}
+		if err := r.Update(writeCtx, &cm); err != nil {
+			if apierrors.IsConflict(err) {
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("conflict updating boot lineage ConfigMap %s after %d attempts", key, maxAttempts)
+}
+
+func (r *Reconciler) recordRollbackBootLineage(
+	ctx context.Context,
+	u, target *v1alpha1.TalosUpgrade,
+	entry talos.BootLineageEntry,
+) (lineageErr error, apiErr error) {
+	writeCtx, cancel := context.WithTimeout(ctx, statusPersistTimeout)
+	defer cancel()
+
+	key := talos.BootLineageKey()
+	const maxAttempts = 5
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var cm corev1.ConfigMap
+		err := r.reader().Get(writeCtx, key, &cm)
+		if apierrors.IsNotFound(err) {
+			return talos.ValidateRollbackBootLineage(u, target, nil), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if lErr := talos.ValidateRollbackBootLineage(u, target, &cm); lErr != nil {
+			return lErr, nil
+		}
+		cur, ok, lErr := talos.GetBootLineageEntry(&cm, entry.NodeIdentity)
+		if lErr != nil {
+			return lErr, nil
+		}
+		if !ok || cur.TalosUpgradeUID != target.UID || cur.Operation != v1alpha1.TalosOperationUpgradeOS {
+			return fmt.Errorf("node identity %q boot lineage does not match target UpgradeOS %s/%s UID %q",
+				entry.NodeIdentity, target.Namespace, target.Name, target.UID), nil
+		}
+		if cm.Labels == nil {
+			cm.Labels = talos.BootLineageLabels()
+		} else {
+			for k, v := range talos.BootLineageLabels() {
+				cm.Labels[k] = v
+			}
+		}
+		if err := talos.SetBootLineageEntry(&cm, entry); err != nil {
+			return nil, err
+		}
+		if err := r.Update(writeCtx, &cm); err != nil {
+			if apierrors.IsConflict(err) {
+				continue
+			}
+			return nil, err
+		}
+		return nil, nil
+	}
+	return nil, fmt.Errorf("conflict updating boot lineage ConfigMap %s after %d attempts", key, maxAttempts)
 }
 
 func rollbackPeerAndEtcdTargets(
@@ -2841,28 +2962,83 @@ func validateOtherEtcdQuorum(
 	return nil
 }
 
+func nodeHostnameAddress(n *corev1.Node) string {
+	for _, addr := range n.Status.Addresses {
+		if addr.Type == corev1.NodeHostName && addr.Address != "" {
+			return addr.Address
+		}
+	}
+	return ""
+}
+
+// matchRollbackTargetKubeNode identifies at most one Kubernetes Node
+// corresponding to the verified rollback target: first by canonical IP
+// (matching UpgradeOS's checkK8sNodesReady), falling back to the verified
+// Talos hostname identity only when no node matches by IP. It never matches by
+// grant-local endpoint key.
+func matchRollbackTargetKubeNode(
+	nodes []corev1.Node,
+	targetIdentity string,
+	targetEndpoint string,
+	targetEtcdEndpoint string,
+) *corev1.Node {
+	targetHosts := map[string]struct{}{}
+	if h := talos.CanonicalEndpointHost(targetEndpoint); h != "" {
+		targetHosts[h] = struct{}{}
+	}
+	if targetEtcdEndpoint != "" {
+		if h := talos.CanonicalEndpointHost(targetEtcdEndpoint); h != "" {
+			targetHosts[h] = struct{}{}
+		}
+	}
+
+	var ipMatch *corev1.Node
+	for i := range nodes {
+		n := &nodes[i]
+		ip := nodeSDKAddress(n)
+		if ip == "" {
+			continue
+		}
+		if _, ok := targetHosts[talos.CanonicalEndpointHost(ip)]; ok {
+			if targetIdentity != "" && (n.Name == targetIdentity || nodeHostnameAddress(n) == targetIdentity) {
+				return n
+			}
+			if ipMatch == nil {
+				ipMatch = n
+			}
+		}
+	}
+	if ipMatch != nil {
+		return ipMatch
+	}
+	if targetIdentity == "" {
+		return nil
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Name == targetIdentity || nodeHostnameAddress(n) == targetIdentity {
+			return n
+		}
+	}
+	return nil
+}
+
 func (r *Reconciler) checkRollbackK8sNodesReady(
 	ctx context.Context,
-	targetNode string,
 	targetIdentity string,
 	targetEndpoint string,
 	targetEtcdEndpoint string,
 	otherExpectedTargets map[string]string,
-) (map[string]*corev1.Node, error) {
+) (map[string]*corev1.Node, *corev1.Node, error) {
 	var nodes corev1.NodeList
 	if err := r.reader().List(ctx, &nodes); err != nil {
-		return nil, fmt.Errorf("list Kubernetes nodes for rollback health check: %w", err)
+		return nil, nil, fmt.Errorf("list Kubernetes nodes for rollback health check: %w", err)
 	}
 	if len(nodes.Items) == 0 {
-		return nil, errors.New("kubernetes node readiness check failed: 0 nodes returned")
+		return nil, nil, errors.New("kubernetes node readiness check failed: 0 nodes returned")
 	}
 
-	targetHosts := map[string]struct{}{
-		talos.CanonicalEndpointHost(targetEndpoint): {},
-	}
-	if targetEtcdEndpoint != "" {
-		targetHosts[talos.CanonicalEndpointHost(targetEtcdEndpoint)] = struct{}{}
-	}
+	targetKubeNode := matchRollbackTargetKubeNode(nodes.Items, targetIdentity, targetEndpoint, targetEtcdEndpoint)
 	byIP := make(map[string]*corev1.Node, len(nodes.Items))
 	readyOtherIPs := make(map[string]struct{}, len(nodes.Items))
 	for i := range nodes.Items {
@@ -2873,25 +3049,24 @@ func (r *Reconciler) checkRollbackK8sNodesReady(
 			canonIP = talos.CanonicalEndpointHost(ip)
 			byIP[canonIP] = n
 		}
-		_, isTargetHost := targetHosts[canonIP]
-		if isTargetHost || n.Name == targetNode || (targetIdentity != "" && n.Name == targetIdentity) {
-			// Target node itself may be unhealthy pre-rollback.
+		if targetKubeNode != nil && n == targetKubeNode {
+			// Only the verified rollback target node itself may be unhealthy pre-rollback.
 			continue
 		}
 		if !isNodeReady(n) {
-			return byIP, fmt.Errorf("other kubernetes node %q is not Ready", n.Name)
+			return byIP, targetKubeNode, fmt.Errorf("other kubernetes node %q is not Ready", n.Name)
 		}
 		if canonIP == "" {
-			return byIP, fmt.Errorf("other kubernetes node %q has no usable InternalIP or ExternalIP", n.Name)
+			return byIP, targetKubeNode, fmt.Errorf("other kubernetes node %q has no usable InternalIP or ExternalIP", n.Name)
 		}
 		readyOtherIPs[canonIP] = struct{}{}
 	}
 	for peerName, peerEP := range otherExpectedTargets {
 		if _, ok := readyOtherIPs[talos.CanonicalEndpointHost(peerEP)]; !ok {
-			return byIP, fmt.Errorf("other node %q (%s) not found by IP among Ready Kubernetes nodes", peerName, peerEP)
+			return byIP, targetKubeNode, fmt.Errorf("other node %q (%s) not found by IP among Ready Kubernetes nodes", peerName, peerEP)
 		}
 	}
-	return byIP, nil
+	return byIP, targetKubeNode, nil
 }
 
 func (r *Reconciler) gatherRollbackEvidence(
@@ -2995,9 +3170,10 @@ func (r *Reconciler) gatherRollbackEvidence(
 
 	// 5. Verify other Kubernetes nodes are Ready (target node itself may be unhealthy).
 	var kubeNodesByIP map[string]*corev1.Node
+	var targetKubeNode *corev1.Node
 	if r.checkK8sNodes() {
 		var kErr error
-		kubeNodesByIP, kErr = r.checkRollbackK8sNodesReady(opCtx, targetNode, bootProof.Identity, targetEndpoint, targetEtcdEndpoint, otherNodes)
+		kubeNodesByIP, targetKubeNode, kErr = r.checkRollbackK8sNodesReady(opCtx, bootProof.Identity, targetEndpoint, targetEtcdEndpoint, otherNodes)
 		if kErr != nil {
 			return nil, kErr, nil
 		}
@@ -3053,31 +3229,14 @@ func (r *Reconciler) gatherRollbackEvidence(
 		EtcdHealth:       etcdHealthSummary,
 		OtherNodes:       peerEvidence,
 	}
-	if kn := findRollbackTargetKubeNode(kubeNodesByIP, targetNode, bootProof.Identity, targetEndpoint, targetEtcdEndpoint); kn != nil {
-		ev.KubeNodeName = kn.Name
-		ev.KubeNodeReady = string(nodeReadyConditionStatus(kn))
+	if targetKubeNode != nil {
+		ev.KubeNodeName = targetKubeNode.Name
+		ev.KubeNodeReady = string(nodeReadyConditionStatus(targetKubeNode))
 	} else if r.checkK8sNodes() {
 		ev.KubeNodeReady = "not found"
 	}
 
 	return ev, nil, nil
-}
-
-func findRollbackTargetKubeNode(byIP map[string]*corev1.Node, targetNode, targetIdentity, targetEndpoint, targetEtcdEndpoint string) *corev1.Node {
-	if kn, ok := byIP[talos.CanonicalEndpointHost(targetEndpoint)]; ok {
-		return kn
-	}
-	if targetEtcdEndpoint != "" {
-		if kn, ok := byIP[talos.CanonicalEndpointHost(targetEtcdEndpoint)]; ok {
-			return kn
-		}
-	}
-	for _, kn := range byIP {
-		if kn.Name == targetNode || (targetIdentity != "" && kn.Name == targetIdentity) {
-			return kn
-		}
-	}
-	return nil
 }
 
 func (r *Reconciler) checkRollbackClusterHealth(
@@ -3130,7 +3289,7 @@ func (r *Reconciler) checkRollbackClusterHealth(
 	}
 
 	if r.checkK8sNodes() {
-		if _, err := r.checkRollbackK8sNodesReady(opCtx, targetNode, targetIdentity, targetEndpoint, targetEtcdEndpoint, otherNodes); err != nil {
+		if _, _, err := r.checkRollbackK8sNodesReady(opCtx, targetIdentity, targetEndpoint, targetEtcdEndpoint, otherNodes); err != nil {
 			return err
 		}
 	}
@@ -3304,14 +3463,6 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		u.Status.Nodes[0].Message = msg
 		return r.persistFailure(ctx, u, errors.New(msg))
 	}
-	if lineageErr, apiErr := r.checkRollbackLineage(ctx, u, &latestTarget); apiErr != nil {
-		return fmt.Errorf("%w: %w", errStatusPersist, apiErr)
-	} else if lineageErr != nil {
-		r.setPreFlightCondition(u, false, lineageErr.Error())
-		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = lineageErr.Error()
-		return r.persistFailure(ctx, u, lineageErr)
-	}
 	finalEndpoint, err := resolvePinnedNodeEndpoint(u, 0, liveAuth, nodeName)
 	if err != nil {
 		return err
@@ -3325,6 +3476,20 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	}
 
 	now := metav1.NewTime(r.now())
+	if lineageErr, apiErr := r.recordRollbackBootLineage(ctx, u, &latestTarget, talos.BootLineageEntry{
+		NodeIdentity:    preProof.Identity,
+		TalosUpgradeUID: u.UID,
+		Operation:       v1alpha1.TalosOperationRollback,
+		DispatchedAt:    now.UTC(),
+	}); apiErr != nil {
+		return fmt.Errorf("%w: record rollback boot lineage: %w", errStatusPersist, apiErr)
+	} else if lineageErr != nil {
+		r.setPreFlightCondition(u, false, lineageErr.Error())
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = lineageErr.Error()
+		return r.persistFailure(ctx, u, lineageErr)
+	}
+
 	u.Status.Nodes[0].Endpoint = endpoint
 	u.Status.Nodes[0].PreBootID = preProof.BootID
 	u.Status.Nodes[0].NodeIdentity = preProof.Identity

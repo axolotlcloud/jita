@@ -132,3 +132,4 @@ Only cluster administrators should be allowed to create, update, or delete `Acce
 - **Custom namespace label trust:** Label-based selectors rely on RBAC preventing unauthorized edits to `Namespace` labels.
 - **Identity source attestation trust:** Controllers trust registered `IdentitySource` `ServiceAccount` tokens rather than verifying OIDC ID tokens directly.
 - **Per-replica web sign-out:** Signing out of `jita-web` revokes the session in that replica's memory only and does not survive restarts. Rotate `session.keyFile` and restart `jita-web` to revoke all active sessions immediately.
+- **Talos rollback endpoint trust window:** The `Rollback` RPC opens a separate `os:admin` connection after the read-only pre-flight check and trusts the approved endpoint address between the identity check and the call.

@@ -127,6 +127,23 @@ rules:
       - jita-talos-ca
     verbs:
       - get
+  # Create and maintain the controller-owned per-node boot lineage ConfigMap.
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    verbs:
+      - create
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - jita-talos-boot-lineage
+    verbs:
+      - get
+      - update
+      - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -140,6 +157,37 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: jita-talos-provider
+    namespace: jita-system
+---
+# Read-only access for jita-web to verify the controller-owned Talos boot
+# lineage ConfigMap before allowing Rollback approvals.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-web-talos-boot-lineage
+  namespace: jita-system
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - jita-talos-boot-lineage
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-web-talos-boot-lineage
+  namespace: jita-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-web-talos-boot-lineage
+subjects:
+  - kind: ServiceAccount
+    name: jita-web
     namespace: jita-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1

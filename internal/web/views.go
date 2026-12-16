@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
@@ -438,13 +438,19 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = "Rollback target validation failed: " + notify.Clean(vErr.Error(), 200)
 		} else {
-			var allUpgrades v1alpha1.TalosUpgradeList
-			if lErr := s.store.API.List(ctx, &allUpgrades, client.InNamespace(ar.Namespace)); lErr != nil {
+			var lineageCM corev1.ConfigMap
+			var lineagePtr *corev1.ConfigMap
+			if cErr := s.store.API.Get(ctx, talos.BootLineageKey(), &lineageCM); cErr == nil {
+				lineagePtr = &lineageCM
+			} else if !apierrors.IsNotFound(cErr) {
 				rv.GrantUnavailable = true
-				rv.GrantUnavailableReason = "Could not verify Rollback lineage from cluster TalosUpgrades."
-			} else if linErr := talos.ValidateRollbackLineage(&tu, &targetTU, allUpgrades.Items); linErr != nil {
-				rv.GrantUnavailable = true
-				rv.GrantUnavailableReason = "Rollback lineage check failed: " + notify.Clean(linErr.Error(), 200)
+				rv.GrantUnavailableReason = "Could not verify Rollback boot lineage from cluster state."
+			}
+			if !rv.GrantUnavailable {
+				if linErr := talos.ValidateRollbackBootLineage(&tu, &targetTU, lineagePtr); linErr != nil {
+					rv.GrantUnavailable = true
+					rv.GrantUnavailableReason = "Rollback lineage check failed: " + notify.Clean(linErr.Error(), 200)
+				}
 			}
 		}
 	}

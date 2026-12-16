@@ -1786,6 +1786,51 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Verify shipped RBAC on the controller-owned boot lineage ConfigMap:
+	// - controllerClient can create, get, and update jita-system/jita-talos-boot-lineage;
+	// - jita-web can only get it (update is Forbidden);
+	// - requester (agentClient) gets Forbidden on get/create/update/delete.
+	webSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-web", Namespace: "jita-system"}}
+	if err := admin.Create(ctx, webSA); err != nil {
+		t.Fatal(err)
+	}
+	webClient := clientAs(t, cfg, scheme, "system:serviceaccount:jita-system:jita-web", string(webSA.UID), "system:serviceaccounts", "system:serviceaccounts:jita-system")
+
+	lineageCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: talos.BootLineageKey().Namespace,
+			Name:      talos.BootLineageKey().Name,
+			Labels:    talos.BootLineageLabels(),
+		},
+	}
+	if err := talos.SetBootLineageEntry(lineageCM, talos.BootLineageEntry{
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: origUpg.UID,
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    disp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := agentClient.Create(ctx, lineageCM.DeepCopy()); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected requester Create on boot lineage ConfigMap Forbidden, got %v", err)
+	}
+	if err := controllerClient.Create(ctx, lineageCM); err != nil {
+		t.Fatalf("expected controllerClient Create on boot lineage ConfigMap allowed under shipped RBAC: %v", err)
+	}
+	var gotCM corev1.ConfigMap
+	if err := agentClient.Get(ctx, talos.BootLineageKey(), &gotCM); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected requester Get on boot lineage ConfigMap Forbidden, got %v", err)
+	}
+	if err := webClient.Get(ctx, talos.BootLineageKey(), &gotCM); err != nil {
+		t.Fatalf("expected jita-web Get on boot lineage ConfigMap allowed under shipped RBAC: %v", err)
+	}
+	if err := webClient.Update(ctx, &gotCM); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected jita-web Update on boot lineage ConfigMap Forbidden, got %v", err)
+	}
+	if err := agentClient.Delete(ctx, &gotCM); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected requester Delete on boot lineage ConfigMap Forbidden, got %v", err)
+	}
+
 	// Agent creates Rollback TalosUpgrade and AccessRequest.
 	rbTU := &v1alpha1.TalosUpgrade{
 		ObjectMeta: metav1.ObjectMeta{Name: "rollback-cp1", Namespace: "jita"},
@@ -1982,5 +2027,57 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 			}
 		}
 		srv.mu.Unlock()
+	}
+
+	// Confirm the controller-owned boot lineage ConfigMap was durably updated
+	// to the Rollback UID so a second Rollback against origUpg is refused even
+	// after rbDone is deleted.
+	var finalCM corev1.ConfigMap
+	if err := controllerClient.Get(ctx, talos.BootLineageKey(), &finalCM); err != nil {
+		t.Fatalf("read final boot lineage ConfigMap: %v", err)
+	}
+	finalEntry, ok, err := talos.GetBootLineageEntry(&finalCM, "cp-1")
+	if err != nil || !ok || finalEntry.TalosUpgradeUID != rbDone.UID || finalEntry.Operation != v1alpha1.TalosOperationRollback {
+		t.Fatalf("expected boot lineage updated to Rollback %s, got entry=%+v ok=%v err=%v", rbDone.UID, finalEntry, ok, err)
+	}
+	if err := admin.Delete(ctx, &rbDone); err != nil {
+		t.Fatal(err)
+	}
+	rb2 := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "rollback-cp1-second", Namespace: "jita"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Operation:    v1alpha1.TalosOperationRollback,
+			Nodes:        []string{"cp-1"},
+			Rollback: &v1alpha1.TalosRollbackSpec{
+				TargetUpgrade: origUpg.Name,
+				ToVersion:     "v1.10.9",
+			},
+		},
+	}
+	if err := agentClient.Create(ctx, rb2); err != nil {
+		t.Fatal(err)
+	}
+	rb2AR := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "req-rollback-cp1-second", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "talos-rollback",
+			Target:       talos.FormatControllerTarget(rb2.Name, rb2.UID),
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Subject: v1alpha1.SubjectDetails{
+				Entry:  "upgrader-sub",
+				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+			},
+			Duration: &metav1.Duration{Duration: 30 * time.Minute},
+			Reason:   "second rollback should be refused",
+		},
+	}
+	if err := agentClient.Create(ctx, rb2AR); err != nil {
+		t.Fatal(err)
+	}
+	if err := prov.Validate(ctx, rb2AR, ac.Spec.Grants[0]); !errors.Is(err, provider.ErrRejected) {
+		t.Fatalf("expected second rollback of origUpg rejected by controller-owned boot lineage, got %v", err)
 	}
 }

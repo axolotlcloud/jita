@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -27,6 +28,7 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
 const (
@@ -188,6 +190,9 @@ func testRequest(name, grant, target string, phase v1alpha1.Phase, reason string
 func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
 	t.Helper()
 	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -2551,6 +2556,23 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	upgDoneDispatchedAt := metav1.NewTime(dispatchedAt.Add(time.Hour))
+	lineageCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: talos.BootLineageKey().Namespace,
+			Name:      talos.BootLineageKey().Name,
+		},
+	}
+	if err := talos.SetBootLineageEntry(lineageCM, talos.BootLineageEntry{
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: upgDone.UID,
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    upgDoneDispatchedAt.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.c.Create(context.Background(), lineageCM); err != nil {
+		t.Fatal(err)
+	}
 	upgDone.Status = v1alpha1.TalosUpgradeStatus{
 		Phase: v1alpha1.TalosUpgradePhaseSucceeded,
 		Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
@@ -2778,35 +2800,36 @@ func TestTalosRollbackApprovalIdentityAndLineageGuards(t *testing.T) {
 		t.Fatalf("approve Rollback with mismatched nodeIdentity = %d, want 409", rr.Code)
 	}
 
-	// Fix node identity, then add a later dispatched UpgradeOS on cp-1 -> lineage blocks approval (409).
+	// Fix node identity; without a boot lineage ConfigMap, approval is blocked fail-closed (409).
 	tuRB.Status.Rollback.NodeIdentity = "cp-1"
 	if err := e.c.Status().Update(context.Background(), tuRB); err != nil {
 		t.Fatal(err)
 	}
+	missingLineageDetail := e.get("/requests/talos-req-rb-g", erin).Body.String()
+	if !strings.Contains(missingLineageDetail, "Rollback lineage check failed") {
+		t.Fatalf("expected missing boot lineage error on detail page, got:\n%s", missingLineageDetail)
+	}
+	if rr := e.post("/requests/talos-req-rb-g/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve Rollback with missing boot lineage = %d, want 409", rr.Code)
+	}
+
+	// Create boot lineage pointing to a superseding (already deleted) UpgradeOS UID -> still blocks approval (409).
 	disp2 := metav1.NewTime(disp1.Add(30 * time.Minute))
-	laterUpg := &v1alpha1.TalosUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-os-b", Namespace: "jita", UID: types.UID("uid-tu-os-b")},
-		Spec: v1alpha1.TalosUpgradeSpec{
-			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
-			RequesterUID: "uid-agent-1",
-			Operation:    v1alpha1.TalosOperationUpgradeOS,
-			Nodes:        []string{"cp-1"},
-			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
-		},
-		Status: v1alpha1.TalosUpgradeStatus{
-			Phase: v1alpha1.TalosUpgradePhaseFailed,
-			Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
-				Name:         "cp-1",
-				Endpoint:     "10.0.0.1:50000",
-				Phase:        v1alpha1.TalosNodePhaseFailed,
-				FromVersion:  "v1.11.0",
-				ToVersion:    "v1.12.0",
-				NodeIdentity: "cp-1",
-				DispatchedAt: &disp2,
-			}},
+	lineageCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: talos.BootLineageKey().Namespace,
+			Name:      talos.BootLineageKey().Name,
 		},
 	}
-	if err := e.c.Create(context.Background(), laterUpg); err != nil {
+	if err := talos.SetBootLineageEntry(lineageCM, talos.BootLineageEntry{
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: "uid-tu-os-b-deleted",
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    disp2.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.c.Create(context.Background(), lineageCM); err != nil {
 		t.Fatal(err)
 	}
 	lineageDetail := e.get("/requests/talos-req-rb-g", erin).Body.String()

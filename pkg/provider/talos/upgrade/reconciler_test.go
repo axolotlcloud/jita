@@ -178,7 +178,7 @@ func (c *fakeTalosClient) UpgradeOS(ctx context.Context, endpoint, image string,
 		if c.cluster.bootIDs == nil {
 			c.cluster.bootIDs = map[string]string{}
 		}
-		c.cluster.bootIDs[endpoint] = "boot-2-" + endpoint
+		c.cluster.bootIDs[endpoint] = fmt.Sprintf("boot-%d-%s", len(c.cluster.events)+1, endpoint)
 	}
 	c.cluster.mu.Unlock()
 	return nil
@@ -214,7 +214,7 @@ func (c *fakeTalosClient) Reboot(ctx context.Context, endpoint string, mode v1al
 		if c.cluster.bootIDs == nil {
 			c.cluster.bootIDs = map[string]string{}
 		}
-		c.cluster.bootIDs[endpoint] = "boot-2-" + endpoint
+		c.cluster.bootIDs[endpoint] = fmt.Sprintf("boot-%d-%s", len(c.cluster.events)+1, endpoint)
 	}
 	c.cluster.mu.Unlock()
 	return nil
@@ -4120,19 +4120,38 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		if !cp1Ready {
 			cp1Node.Status.Conditions[0].Status = corev1.ConditionFalse
 		}
+		initObjs := []client.Object{
+			sa.DeepCopy(),
+			ac.DeepCopy(),
+			ap.DeepCopy(),
+			target.DeepCopy(),
+			rbTU,
+			ar,
+			cp1Node,
+			readyNodeWithIP("cp-2", "10.0.0.2"),
+			readyNodeWithIP("cp-3", "10.0.0.3"),
+		}
+		if len(target.Status.Nodes) > 0 && target.Status.Nodes[0].NodeIdentity != "" && target.Status.Nodes[0].DispatchedAt != nil {
+			lineageCM := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: talos.BootLineageKey().Namespace,
+					Name:      talos.BootLineageKey().Name,
+					Labels:    talos.BootLineageLabels(),
+				},
+			}
+			if err := talos.SetBootLineageEntry(lineageCM, talos.BootLineageEntry{
+				NodeIdentity:    target.Status.Nodes[0].NodeIdentity,
+				TalosUpgradeUID: target.UID,
+				Operation:       v1alpha1.TalosOperationUpgradeOS,
+				DispatchedAt:    target.Status.Nodes[0].DispatchedAt.Time,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			initObjs = append(initObjs, lineageCM)
+		}
 		fc := fake.NewClientBuilder().WithScheme(newTestScheme(t)).
 			WithStatusSubresource(&v1alpha1.TalosUpgrade{}, &v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
-			WithObjects(
-				sa.DeepCopy(),
-				ac.DeepCopy(),
-				ap.DeepCopy(),
-				target.DeepCopy(),
-				rbTU,
-				ar,
-				cp1Node,
-				readyNodeWithIP("cp-2", "10.0.0.2"),
-				readyNodeWithIP("cp-3", "10.0.0.3"),
-			).Build()
+			WithObjects(initObjs...).Build()
 
 		cluster := &fakeTalosCluster{
 			versions: map[string]string{
@@ -4431,6 +4450,23 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		if err := fc.Status().Update(context.Background(), &withEv); err != nil {
 			t.Fatal(err)
 		}
+		// Match the durable boot lineage write performed immediately before
+		// persisting the Rollback dispatch fence.
+		var lineageCM corev1.ConfigMap
+		if err := fc.Get(context.Background(), talos.BootLineageKey(), &lineageCM); err != nil {
+			t.Fatal(err)
+		}
+		if err := talos.SetBootLineageEntry(&lineageCM, talos.BootLineageEntry{
+			NodeIdentity:    "node-10.0.0.1",
+			TalosUpgradeUID: withEv.UID,
+			Operation:       v1alpha1.TalosOperationRollback,
+			DispatchedAt:    disp.Time,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Update(context.Background(), &lineageCM); err != nil {
+			t.Fatal(err)
+		}
 
 		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
 			t.Fatalf("Reconcile(resume dispatched Rollback): %v", err)
@@ -4562,146 +4598,97 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		}
 	})
 
-	t.Run("lineage blocks chain, failed-later-upgrade, and double-rollback at evidence time", func(t *testing.T) {
+	t.Run("boot lineage blocks missing entry, deleted superseding UpgradeOS, and second rollback at evidence time", func(t *testing.T) {
 		later1 := metav1.NewTime(clk.Add(-5 * time.Minute))
-		later2 := metav1.NewTime(clk.Add(-2 * time.Minute))
-		clearedAt := metav1.NewTime(clk.Add(-1 * time.Minute))
 
 		cases := []struct {
 			name    string
-			extra   []client.Object
+			mutate  func(t *testing.T, fc client.Client)
 			wantMsg string
 		}{
 			{
-				name: "chain A->B->RB->R(A)",
-				extra: []client.Object{
-					&v1alpha1.TalosUpgrade{
-						ObjectMeta: metav1.ObjectMeta{Name: "upg-os-b", Namespace: "jita", UID: "tu-uid-upg-b"},
-						Spec: v1alpha1.TalosUpgradeSpec{
-							Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
-							RequesterUID: string(sa.UID),
-							Operation:    v1alpha1.TalosOperationUpgradeOS,
-							Nodes:        []string{"cp-1"},
-							UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.1"},
-						},
-						Status: v1alpha1.TalosUpgradeStatus{
-							Phase: v1alpha1.TalosUpgradePhaseSucceeded,
-							Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
-								Name:         "cp-1",
-								Endpoint:     "10.0.0.1:50000",
-								Phase:        v1alpha1.TalosNodePhaseSucceeded,
-								FromVersion:  "v1.11.0",
-								ToVersion:    "v1.11.1",
-								NodeIdentity: "node-10.0.0.1",
-								DispatchedAt: &later1,
-							}},
-						},
-					},
-					&v1alpha1.TalosUpgrade{
-						ObjectMeta: metav1.ObjectMeta{Name: "rb-b", Namespace: "jita", UID: "tu-uid-rb-b"},
-						Spec: v1alpha1.TalosUpgradeSpec{
-							Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
-							RequesterUID: string(sa.UID),
-							Operation:    v1alpha1.TalosOperationRollback,
-							Nodes:        []string{"cp-1"},
-							Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: "upg-os-b", ToVersion: "v1.11.0"},
-						},
-						Status: v1alpha1.TalosUpgradeStatus{
-							Phase: v1alpha1.TalosUpgradePhaseSucceeded,
-							Rollback: &v1alpha1.TalosRollbackEvidence{
-								TargetUpgrade:    "upg-os-b",
-								TargetUpgradeUID: "tu-uid-upg-b",
-								Node:             "cp-1",
-								NodeIdentity:     "node-10.0.0.1",
-							},
-							Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
-								Name:         "cp-1",
-								Endpoint:     "10.0.0.1:50000",
-								Phase:        v1alpha1.TalosNodePhaseSucceeded,
-								FromVersion:  "v1.11.1",
-								ToVersion:    "v1.11.0",
-								NodeIdentity: "node-10.0.0.1",
-								DispatchedAt: &later2,
-							}},
-						},
-					},
+				name: "missing boot lineage ConfigMap refuses fail-closed",
+				mutate: func(t *testing.T, fc client.Client) {
+					var cm corev1.ConfigMap
+					if err := fc.Get(context.Background(), talos.BootLineageKey(), &cm); err != nil {
+						t.Fatal(err)
+					}
+					if err := fc.Delete(context.Background(), &cm); err != nil {
+						t.Fatal(err)
+					}
 				},
-				wantMsg: "later",
+				wantMsg: "not found",
 			},
 			{
-				name: "failed later UpgradeOS with cleared fence",
-				extra: []client.Object{
-					&v1alpha1.TalosUpgrade{
-						ObjectMeta: metav1.ObjectMeta{Name: "upg-os-c-failed", Namespace: "jita", UID: "tu-uid-upg-c"},
-						Spec: v1alpha1.TalosUpgradeSpec{
-							Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
-							RequesterUID: string(sa.UID),
-							Operation:    v1alpha1.TalosOperationUpgradeOS,
-							Nodes:        []string{"cp-1"},
-							UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
-						},
-						Status: v1alpha1.TalosUpgradeStatus{
-							Phase:        v1alpha1.TalosUpgradePhaseFailed,
-							FenceCleared: &v1alpha1.TalosFenceClearedStatus{ClearedBy: "cf-c", ClearedAt: clearedAt},
-							Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
-								Name:         "cp-1",
-								Endpoint:     "10.0.0.1:50000",
-								Phase:        v1alpha1.TalosNodePhaseFailed,
-								FromVersion:  "v1.11.0",
-								ToVersion:    "v1.12.0",
-								NodeIdentity: "node-10.0.0.1",
-								DispatchedAt: &later1,
-							}},
-						},
-					},
+				name: "missing node identity entry refuses fail-closed",
+				mutate: func(t *testing.T, fc client.Client) {
+					var cm corev1.ConfigMap
+					if err := fc.Get(context.Background(), talos.BootLineageKey(), &cm); err != nil {
+						t.Fatal(err)
+					}
+					cm.Data = map[string]string{}
+					if err := talos.SetBootLineageEntry(&cm, talos.BootLineageEntry{
+						NodeIdentity:    "node-10.0.0.2",
+						TalosUpgradeUID: "tu-uid-other-node",
+						Operation:       v1alpha1.TalosOperationUpgradeOS,
+						DispatchedAt:    later1.Time,
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := fc.Update(context.Background(), &cm); err != nil {
+						t.Fatal(err)
+					}
 				},
-				wantMsg: "later UpgradeOS",
+				wantMsg: "no boot lineage entry",
 			},
 			{
-				name: "double rollback after timed-out first rollback and ClearFence",
-				extra: []client.Object{
-					&v1alpha1.TalosUpgrade{
-						ObjectMeta: metav1.ObjectMeta{Name: "rb-cp-1-first", Namespace: "jita", UID: "tu-uid-rb-first"},
-						Spec: v1alpha1.TalosUpgradeSpec{
-							Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
-							RequesterUID: string(sa.UID),
-							Operation:    v1alpha1.TalosOperationRollback,
-							Nodes:        []string{"cp-1"},
-							Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: targetUpg.Name, ToVersion: "v1.10.9"},
-						},
-						Status: v1alpha1.TalosUpgradeStatus{
-							Phase:        v1alpha1.TalosUpgradePhaseFailed,
-							FenceCleared: &v1alpha1.TalosFenceClearedStatus{ClearedBy: "cf-r1", ClearedAt: clearedAt},
-							Rollback: &v1alpha1.TalosRollbackEvidence{
-								TargetUpgrade:    targetUpg.Name,
-								TargetUpgradeUID: targetUpg.UID,
-								Node:             "cp-1",
-								NodeIdentity:     "node-10.0.0.1",
-							},
-							Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
-								Name:         "cp-1",
-								Endpoint:     "10.0.0.1:50000",
-								Phase:        v1alpha1.TalosNodePhaseFailed,
-								FromVersion:  "v1.11.0",
-								ToVersion:    "v1.10.9",
-								NodeIdentity: "node-10.0.0.1",
-								DispatchedAt: &later1,
-							}},
-						},
-					},
+				name: "deleted superseding UpgradeOS still blocks rollback",
+				mutate: func(t *testing.T, fc client.Client) {
+					var cm corev1.ConfigMap
+					if err := fc.Get(context.Background(), talos.BootLineageKey(), &cm); err != nil {
+						t.Fatal(err)
+					}
+					if err := talos.SetBootLineageEntry(&cm, talos.BootLineageEntry{
+						NodeIdentity:    "node-10.0.0.1",
+						TalosUpgradeUID: "tu-uid-upg-c-deleted",
+						Operation:       v1alpha1.TalosOperationUpgradeOS,
+						DispatchedAt:    later1.Time,
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := fc.Update(context.Background(), &cm); err != nil {
+						t.Fatal(err)
+					}
 				},
-				wantMsg: "already had Rollback",
+				wantMsg: "tu-uid-upg-c-deleted",
+			},
+			{
+				name: "second rollback refused after first rollback replaced lineage (even if deleted)",
+				mutate: func(t *testing.T, fc client.Client) {
+					var cm corev1.ConfigMap
+					if err := fc.Get(context.Background(), talos.BootLineageKey(), &cm); err != nil {
+						t.Fatal(err)
+					}
+					if err := talos.SetBootLineageEntry(&cm, talos.BootLineageEntry{
+						NodeIdentity:    "node-10.0.0.1",
+						TalosUpgradeUID: "tu-uid-rb-first-deleted",
+						Operation:       v1alpha1.TalosOperationRollback,
+						DispatchedAt:    later1.Time,
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := fc.Update(context.Background(), &cm); err != nil {
+						t.Fatal(err)
+					}
+				},
+				wantMsg: "Rollback UID",
 			},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				fc, rbTU, _, cluster, rec := newRollbackEnv(t, targetUpg, true)
-				for _, obj := range tc.extra {
-					if err := fc.Create(context.Background(), obj); err != nil {
-						t.Fatal(err)
-					}
-				}
+				tc.mutate(t, fc)
 				res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)})
 				if err != nil {
 					t.Fatalf("Reconcile: %v", err)
@@ -4773,38 +4760,27 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Inject a later dispatched UpgradeOS (with cleared fence so mutual
-		// exclusion passes) right after pre-flight bootProof read and before
-		// the pre-fence check.
+		// Replace the node's boot lineage entry (simulating a superseding
+		// dispatch whose TalosUpgrade object is already deleted) right after
+		// pre-flight bootProof read and before the pre-fence write.
 		laterDisp := metav1.NewTime(clk.Add(-1 * time.Minute))
 		injected := false
 		cluster.bootProofHook = func(ctx context.Context, ep string) (NodeBootProof, error) {
 			if !injected {
 				injected = true
-				later := &v1alpha1.TalosUpgrade{
-					ObjectMeta: metav1.ObjectMeta{Name: "upg-os-race", Namespace: "jita", UID: "tu-uid-upg-race"},
-					Spec: v1alpha1.TalosUpgradeSpec{
-						Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
-						RequesterUID: string(sa.UID),
-						Operation:    v1alpha1.TalosOperationUpgradeOS,
-						Nodes:        []string{"cp-1"},
-						UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
-					},
-					Status: v1alpha1.TalosUpgradeStatus{
-						Phase:        v1alpha1.TalosUpgradePhaseFailed,
-						FenceCleared: &v1alpha1.TalosFenceClearedStatus{ClearedBy: "cf-race", ClearedAt: granted},
-						Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
-							Name:         "cp-1",
-							Endpoint:     "10.0.0.1:50000",
-							Phase:        v1alpha1.TalosNodePhaseFailed,
-							FromVersion:  "v1.11.0",
-							ToVersion:    "v1.12.0",
-							NodeIdentity: "node-10.0.0.1",
-							DispatchedAt: &laterDisp,
-						}},
-					},
+				var cm corev1.ConfigMap
+				if err := fc.Get(ctx, talos.BootLineageKey(), &cm); err != nil {
+					return NodeBootProof{}, err
 				}
-				if err := fc.Create(ctx, later); err != nil {
+				if err := talos.SetBootLineageEntry(&cm, talos.BootLineageEntry{
+					NodeIdentity:    "node-10.0.0.1",
+					TalosUpgradeUID: "tu-uid-upg-race-deleted",
+					Operation:       v1alpha1.TalosOperationUpgradeOS,
+					DispatchedAt:    laterDisp.Time,
+				}); err != nil {
+					return NodeBootProof{}, err
+				}
+				if err := fc.Update(ctx, &cm); err != nil {
 					return NodeBootProof{}, err
 				}
 			}
@@ -4819,7 +4795,7 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed && got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
-			t.Fatalf("expected Failed or Cancelled when later UpgradeOS appeared before fence, got %s (%s)", got.Status.Phase, got.Status.Message)
+			t.Fatalf("expected Failed or Cancelled when boot lineage changed before fence, got %s (%s)", got.Status.Phase, got.Status.Message)
 		}
 		if len(got.Status.Nodes) > 0 && got.Status.Nodes[0].DispatchedAt != nil {
 			t.Fatalf("expected no dispatch fence written, got DispatchedAt=%v", got.Status.Nodes[0].DispatchedAt)
@@ -5046,6 +5022,910 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		}
 		if len(cluster2.events) != 0 {
 			t.Fatalf("expected zero Rollback RPCs on identity mismatch, got %v", cluster2.events)
+		}
+	})
+}
+
+type failingBootLineageClient struct {
+	client.Client
+	failWrites bool
+}
+
+func (c *failingBootLineageClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if c.failWrites {
+		if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Namespace == talos.DefaultBootLineageNamespace && cm.Name == talos.DefaultBootLineageConfigMapName {
+			return errors.New("simulated boot lineage create failure")
+		}
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c *failingBootLineageClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if c.failWrites {
+		if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Namespace == talos.DefaultBootLineageNamespace && cm.Name == talos.DefaultBootLineageConfigMapName {
+			return errors.New("simulated boot lineage update failure")
+		}
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
+	ctx := context.Background()
+	clk := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	authorizeAndRun := func(
+		t *testing.T,
+		fc client.Client,
+		rec *Reconciler,
+		ac *v1alpha1.AccessCatalog,
+		grantName string,
+		tu *v1alpha1.TalosUpgrade,
+		ar *v1alpha1.AccessRequest,
+	) *v1alpha1.TalosUpgrade {
+		t.Helper()
+		var grant v1alpha1.CatalogGrant
+		found := false
+		for _, g := range ac.Spec.Grants {
+			if g.Name == grantName {
+				grant = g
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("grant %q not found in catalog", grantName)
+		}
+		parsedCfg, err := talos.ParseConfig(grant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var liveTU v1alpha1.TalosUpgrade
+		if err := fc.Get(ctx, client.ObjectKeyFromObject(tu), &liveTU); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := talos.ComputeUpgradePlan(&liveTU, parsedCfg)
+		if err != nil {
+			t.Fatalf("ComputeUpgradePlan(%s): %v", tu.Name, err)
+		}
+		granted := metav1.NewTime(clk)
+		expires := metav1.NewTime(clk.Add(30 * time.Minute))
+		var liveAR v1alpha1.AccessRequest
+		if err := fc.Get(ctx, client.ObjectKeyFromObject(ar), &liveAR); err != nil {
+			t.Fatal(err)
+		}
+		liveAR.Status.Phase = v1alpha1.PhaseGranted
+		liveAR.Status.Provider = talos.ProviderName
+		liveAR.Status.GrantRef = talos.ControllerGrantRef(tu.Namespace, tu.Name, tu.UID)
+		liveAR.Status.GrantedAt = &granted
+		liveAR.Status.ExpiresAt = &expires
+		liveAR.Status.Approvals = []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         granted,
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: plan.Digest,
+		}}
+		if err := fc.Status().Update(ctx, &liveAR); err != nil {
+			t.Fatal(err)
+		}
+		liveTU.Status.Phase = v1alpha1.TalosUpgradePhaseAuthorized
+		liveTU.Status.AccessRequestName = liveAR.Name
+		liveTU.Status.AccessRequestUID = liveAR.UID
+		liveTU.Status.Grant = grantName
+		liveTU.Status.ApprovedPlanDigest = plan.Digest
+		liveTU.Status.ApprovedEndpoints = plan.Endpoints
+		liveTU.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+		liveTU.Status.AuthorizedAt = &granted
+		liveTU.Status.ExpiresAt = &expires
+		if err := fc.Status().Update(ctx, &liveTU); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile(%s): %v", tu.Name, err)
+		}
+		var out v1alpha1.TalosUpgrade
+		if err := fc.Get(ctx, client.ObjectKeyFromObject(tu), &out); err != nil {
+			t.Fatal(err)
+		}
+		return &out
+	}
+
+	buildEnv := func(t *testing.T, grants []v1alpha1.CatalogGrant, nodes []*corev1.Node) (client.Client, *corev1.ServiceAccount, *v1alpha1.AccessCatalog, *fakeTalosCluster, *Reconciler) {
+		t.Helper()
+		sa := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "upgrader", Namespace: "agents", UID: "sa-uid-1"},
+		}
+		ac := &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "ac-uid-lineage", Generation: 1},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects: []v1alpha1.Subject{{
+					Name:   "upgrader-sub",
+					Source: "kubernetes",
+					Grants: []string{v1alpha1.WildcardAll},
+					When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:upgrader"}}},
+				}},
+				Approvers: []v1alpha1.Approver{{
+					Name:     "alice",
+					Source:   "kubernetes",
+					Grants:   []string{v1alpha1.WildcardAll},
+					Subjects: []string{v1alpha1.WildcardAll},
+					When:     []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}},
+				}},
+				Grants: grants,
+			},
+		}
+		apGrants := make([]v1alpha1.GrantValidationStatus, 0, len(grants))
+		for _, g := range grants {
+			apGrants = append(apGrants, v1alpha1.GrantValidationStatus{
+				Name:               g.Name,
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: ac.Generation,
+				}},
+			})
+		}
+		ap := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: talos.ProviderName},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
+			},
+			Status: v1alpha1.AccessProviderStatus{
+				ObservedCatalogUID:        string(ac.UID),
+				ObservedCatalogGeneration: ac.Generation,
+				Grants:                    apGrants,
+			},
+		}
+		objs := []client.Object{sa, ac, ap}
+		for _, n := range nodes {
+			objs = append(objs, n)
+		}
+		fc := fake.NewClientBuilder().WithScheme(newTestScheme(t)).
+			WithStatusSubresource(&v1alpha1.TalosUpgrade{}, &v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+			WithObjects(objs...).Build()
+
+		cluster := &fakeTalosCluster{
+			versions: map[string]string{
+				"10.0.0.1:50000": "v1.10.9",
+				"10.0.0.2:50000": "v1.10.9",
+				"10.0.0.3:50000": "v1.10.9",
+			},
+			bootIDs: map[string]string{
+				"10.0.0.1:50000": "boot-1-cp1",
+				"10.0.0.2:50000": "boot-1-cp2",
+				"10.0.0.3:50000": "boot-1-cp3",
+			},
+			identities: map[string]string{
+				"10.0.0.1:50000": "cp-1",
+				"10.0.0.2:50000": "cp-2",
+				"10.0.0.3:50000": "cp-3",
+			},
+			etcdHealthHook: func(_ context.Context, endpoints []string) (EtcdHealth, error) {
+				st := make(map[string]string, len(endpoints))
+				for _, ep := range endpoints {
+					st[ep] = "healthy"
+				}
+				return EtcdHealth{
+					Members:        3,
+					HealthyMembers: len(endpoints),
+					MemberDetails:  []string{"cp-1", "cp-2", "cp-3"},
+					EndpointStatus: st,
+				}, nil
+			},
+		}
+		checkNodes := true
+		startReal := time.Now()
+		rec := &Reconciler{
+			Client:           fc,
+			APIReader:        fc,
+			ClientFactory:    cluster,
+			UpgradeNamespace: "jita",
+			CheckK8sNodes:    &checkNodes,
+			PollInterval:     time.Millisecond,
+			NodeWaitTimeout:  200 * time.Millisecond,
+			Clock:            func() time.Time { return clk.Add(time.Since(startReal)) },
+		}
+		return fc, sa, ac, cluster, rec
+	}
+
+	makeGrant := func(name string, cfg map[string]any) v1alpha1.CatalogGrant {
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v1alpha1.CatalogGrant{
+			Name:            name,
+			Provider:        talos.ProviderName,
+			Target:          v1alpha1.TargetRequired,
+			DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+			MaxDuration:     metav1.Duration{Duration: time.Hour},
+			Config:          &apiextensionsv1.JSON{Raw: raw},
+		}
+	}
+
+	newAR := func(name, grantName string, tu *v1alpha1.TalosUpgrade, sa *corev1.ServiceAccount) *v1alpha1.AccessRequest {
+		return &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "jita", UID: types.UID("ar-uid-" + name)},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        grantName,
+				Target:       talos.FormatControllerTarget(tu.Name, tu.UID),
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Subject: v1alpha1.SubjectDetails{
+					Entry:  "upgrader-sub",
+					Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+				},
+			},
+			Status: v1alpha1.AccessRequestStatus{
+				Phase:    v1alpha1.PhasePending,
+				Provider: talos.ProviderName,
+			},
+		}
+	}
+
+	t.Run("first rollback after real UpgradeOS succeeds and second rollback of same target is refused even after deletion", func(t *testing.T) {
+		eps := map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"}
+		grants := []v1alpha1.CatalogGrant{
+			makeGrant("talos-os", map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           eps,
+				"etcdEndpoints":       eps,
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+			}),
+			makeGrant("talos-rollback", map[string]any{
+				"mode":          "controller",
+				"operation":     "Rollback",
+				"endpoints":     eps,
+				"etcdEndpoints": eps,
+			}),
+		}
+		fc, sa, ac, cluster, rec := buildEnv(t, grants, []*corev1.Node{
+			readyNodeWithIP("cp-1", "10.0.0.1"),
+			readyNodeWithIP("cp-2", "10.0.0.2"),
+			readyNodeWithIP("cp-3", "10.0.0.3"),
+		})
+
+		// 1. Run a real UpgradeOS on cp-1 (v1.10.9 -> v1.11.0).
+		upgA := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-a", Namespace: "jita", UID: "uid-upg-a"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"cp-1"},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+			},
+		}
+		arA := newAR("ar-upg-a", "talos-os", upgA, sa)
+		if err := fc.Create(ctx, upgA); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arA); err != nil {
+			t.Fatal(err)
+		}
+		gotA := authorizeAndRun(t, fc, rec, ac, "talos-os", upgA, arA)
+		if gotA.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected UpgradeOS A Succeeded, got %s (%s)", gotA.Status.Phase, gotA.Status.Message)
+		}
+
+		// Verify controller recorded cp-1 boot lineage pointing to upgA.UID.
+		var cm corev1.ConfigMap
+		if err := fc.Get(ctx, talos.BootLineageKey(), &cm); err != nil {
+			t.Fatalf("expected boot lineage ConfigMap created by UpgradeOS: %v", err)
+		}
+		entry, ok, err := talos.GetBootLineageEntry(&cm, "cp-1")
+		if err != nil || !ok || entry.TalosUpgradeUID != upgA.UID || entry.Operation != v1alpha1.TalosOperationUpgradeOS {
+			t.Fatalf("unexpected boot lineage after UpgradeOS: entry=%+v ok=%v err=%v", entry, ok, err)
+		}
+
+		// 2. First Rollback targeting upgA succeeds.
+		cluster.rollbackVersion = map[string]string{"10.0.0.1:50000": "v1.10.9"}
+		rb1 := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-1", Namespace: "jita", UID: "uid-rb-1"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationRollback,
+				Nodes:        []string{"cp-1"},
+				Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: upgA.Name, ToVersion: "v1.10.9"},
+			},
+		}
+		arRB1 := newAR("ar-rb-1", "talos-rollback", rb1, sa)
+		if err := fc.Create(ctx, rb1); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arRB1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rb1)}); err != nil {
+			t.Fatalf("Reconcile(rb1 evidence): %v", err)
+		}
+		gotRB1 := authorizeAndRun(t, fc, rec, ac, "talos-rollback", rb1, arRB1)
+		if gotRB1.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected first Rollback Succeeded, got %s (%s)", gotRB1.Status.Phase, gotRB1.Status.Message)
+		}
+
+		// Verify lineage ConfigMap now points to rb1.UID (Rollback).
+		if err := fc.Get(ctx, talos.BootLineageKey(), &cm); err != nil {
+			t.Fatal(err)
+		}
+		entry, ok, err = talos.GetBootLineageEntry(&cm, "cp-1")
+		if err != nil || !ok || entry.TalosUpgradeUID != rb1.UID || entry.Operation != v1alpha1.TalosOperationRollback {
+			t.Fatalf("unexpected boot lineage after Rollback: entry=%+v ok=%v err=%v", entry, ok, err)
+		}
+
+		// 3. Delete rb1 and simulate cp-1 still reporting v1.11.0 (ambiguous first rollback):
+		// a second rollback of upgA MUST still be refused because rb1 replaced the lineage entry.
+		if err := fc.Delete(ctx, gotRB1); err != nil {
+			t.Fatal(err)
+		}
+		cluster.versions["10.0.0.1:50000"] = "v1.11.0"
+		eventsBefore := len(cluster.events)
+
+		rb2 := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-2", Namespace: "jita", UID: "uid-rb-2"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationRollback,
+				Nodes:        []string{"cp-1"},
+				Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: upgA.Name, ToVersion: "v1.10.9"},
+			},
+		}
+		arRB2 := newAR("ar-rb-2", "talos-rollback", rb2, sa)
+		if err := fc.Create(ctx, rb2); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arRB2); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rb2)}); err != nil {
+			t.Fatalf("Reconcile(rb2 evidence): %v", err)
+		}
+		var gotRB2 v1alpha1.TalosUpgrade
+		if err := fc.Get(ctx, client.ObjectKeyFromObject(rb2), &gotRB2); err != nil {
+			t.Fatal(err)
+		}
+		if gotRB2.Status.Rollback != nil || !strings.Contains(gotRB2.Status.Message, string(rb1.UID)) {
+			t.Fatalf("expected second rollback refused by boot lineage pointing to %s, got ev=%+v msg=%q", rb1.UID, gotRB2.Status.Rollback, gotRB2.Status.Message)
+		}
+		if len(cluster.events) != eventsBefore {
+			t.Fatalf("expected zero additional RPCs on refused second rollback, got %v", cluster.events[eventsBefore:])
+		}
+	})
+
+	t.Run("deleted superseding UpgradeOS still blocks rollback of earlier UpgradeOS", func(t *testing.T) {
+		eps := map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"}
+		grants := []v1alpha1.CatalogGrant{
+			makeGrant("talos-os", map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           eps,
+				"etcdEndpoints":       eps,
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+			}),
+			makeGrant("talos-rollback", map[string]any{
+				"mode":          "controller",
+				"operation":     "Rollback",
+				"endpoints":     eps,
+				"etcdEndpoints": eps,
+			}),
+		}
+		fc, sa, ac, cluster, rec := buildEnv(t, grants, []*corev1.Node{
+			readyNodeWithIP("cp-1", "10.0.0.1"),
+			readyNodeWithIP("cp-2", "10.0.0.2"),
+			readyNodeWithIP("cp-3", "10.0.0.3"),
+		})
+
+		// UpgradeOS A: v1.10.9 -> v1.11.0 (Succeeded).
+		upgA := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-a", Namespace: "jita", UID: "uid-upg-a"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"cp-1"},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+			},
+		}
+		arA := newAR("ar-upg-a", "talos-os", upgA, sa)
+		if err := fc.Create(ctx, upgA); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arA); err != nil {
+			t.Fatal(err)
+		}
+		if got := authorizeAndRun(t, fc, rec, ac, "talos-os", upgA, arA); got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected UpgradeOS A Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+
+		// UpgradeOS B: v1.11.0 -> v1.12.0 (Succeeded), then DELETED from the cluster.
+		upgB := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-b", Namespace: "jita", UID: "uid-upg-b"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"cp-1"},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			},
+		}
+		arB := newAR("ar-upg-b", "talos-os", upgB, sa)
+		if err := fc.Create(ctx, upgB); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arB); err != nil {
+			t.Fatal(err)
+		}
+		gotB := authorizeAndRun(t, fc, rec, ac, "talos-os", upgB, arB)
+		if gotB.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected UpgradeOS B Succeeded, got %s (%s)", gotB.Status.Phase, gotB.Status.Message)
+		}
+		if err := fc.Delete(ctx, gotB); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate node falling back to v1.11.0 while bad v1.12.0 UKI remains on ESP.
+		cluster.versions["10.0.0.1:50000"] = "v1.11.0"
+		eventsBefore := len(cluster.events)
+
+		// Rollback targeting A must STILL be blocked even though B was deleted.
+		rb := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-a", Namespace: "jita", UID: "uid-rb-a"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationRollback,
+				Nodes:        []string{"cp-1"},
+				Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: upgA.Name, ToVersion: "v1.10.9"},
+			},
+		}
+		arRB := newAR("ar-rb-a", "talos-rollback", rb, sa)
+		if err := fc.Create(ctx, rb); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arRB); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rb)}); err != nil {
+			t.Fatalf("Reconcile(rb-a): %v", err)
+		}
+		var gotRB v1alpha1.TalosUpgrade
+		if err := fc.Get(ctx, client.ObjectKeyFromObject(rb), &gotRB); err != nil {
+			t.Fatal(err)
+		}
+		if gotRB.Status.Rollback != nil || !strings.Contains(gotRB.Status.Message, string(upgB.UID)) {
+			t.Fatalf("expected deleted superseding UpgradeOS %s to still block rollback, got ev=%+v msg=%q", upgB.UID, gotRB.Status.Rollback, gotRB.Status.Message)
+		}
+		if len(cluster.events) != eventsBefore {
+			t.Fatalf("expected zero additional RPCs, got %v", cluster.events[eventsBefore:])
+		}
+	})
+
+	t.Run("two grants reusing the same endpoint name for different machines do not block each other's first rollback", func(t *testing.T) {
+		etcdAll := map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"}
+		grants := []v1alpha1.CatalogGrant{
+			makeGrant("os-canary-1", map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           map[string]string{"canary": "10.0.0.1:50000"},
+				"etcdEndpoints":       etcdAll,
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+			}),
+			makeGrant("os-canary-2", map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           map[string]string{"canary": "10.0.0.2:50000"},
+				"etcdEndpoints":       etcdAll,
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+			}),
+			makeGrant("rb-canary-1", map[string]any{
+				"mode":          "controller",
+				"operation":     "Rollback",
+				"endpoints":     map[string]string{"canary": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"},
+				"etcdEndpoints": etcdAll,
+			}),
+			makeGrant("rb-canary-2", map[string]any{
+				"mode":          "controller",
+				"operation":     "Rollback",
+				"endpoints":     map[string]string{"canary": "10.0.0.2:50000", "cp-1": "10.0.0.1:50000", "cp-3": "10.0.0.3:50000"},
+				"etcdEndpoints": etcdAll,
+			}),
+		}
+		fc, sa, ac, cluster, rec := buildEnv(t, grants, []*corev1.Node{
+			readyNodeWithIP("cp-1", "10.0.0.1"),
+			readyNodeWithIP("cp-2", "10.0.0.2"),
+			readyNodeWithIP("cp-3", "10.0.0.3"),
+		})
+		cluster.rollbackVersion = map[string]string{
+			"10.0.0.1:50000": "v1.10.9",
+			"10.0.0.2:50000": "v1.10.9",
+		}
+
+		// UpgradeOS A uses grant-local name "canary" for cp-1.
+		upgA := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-canary-1", Namespace: "jita", UID: "uid-upg-canary-1"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"canary"},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+			},
+		}
+		arA := newAR("ar-upg-canary-1", "os-canary-1", upgA, sa)
+		if err := fc.Create(ctx, upgA); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arA); err != nil {
+			t.Fatal(err)
+		}
+		if got := authorizeAndRun(t, fc, rec, ac, "os-canary-1", upgA, arA); got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected upgA Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+
+		// UpgradeOS B later uses the SAME grant-local name "canary" for cp-2.
+		upgB := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-canary-2", Namespace: "jita", UID: "uid-upg-canary-2"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"canary"},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+			},
+		}
+		arB := newAR("ar-upg-canary-2", "os-canary-2", upgB, sa)
+		if err := fc.Create(ctx, upgB); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arB); err != nil {
+			t.Fatal(err)
+		}
+		if got := authorizeAndRun(t, fc, rec, ac, "os-canary-2", upgB, arB); got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected upgB Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+
+		// First rollback of cp-1 ("canary" -> upgA) MUST NOT be blocked by cp-2's later dispatch under "canary".
+		rb1 := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-canary-1", Namespace: "jita", UID: "uid-rb-canary-1"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationRollback,
+				Nodes:        []string{"canary"},
+				Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: upgA.Name, ToVersion: "v1.10.9"},
+			},
+		}
+		arRB1 := newAR("ar-rb-canary-1", "rb-canary-1", rb1, sa)
+		if err := fc.Create(ctx, rb1); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arRB1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rb1)}); err != nil {
+			t.Fatalf("Reconcile(rb1 evidence): %v", err)
+		}
+		if got := authorizeAndRun(t, fc, rec, ac, "rb-canary-1", rb1, arRB1); got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected cp-1 first rollback to succeed despite cp-2 sharing grant key 'canary', got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+
+		// First rollback of cp-2 ("canary" -> upgB) ALSO succeeds independently.
+		rb2 := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-canary-2", Namespace: "jita", UID: "uid-rb-canary-2"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationRollback,
+				Nodes:        []string{"canary"},
+				Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: upgB.Name, ToVersion: "v1.10.9"},
+			},
+		}
+		arRB2 := newAR("ar-rb-canary-2", "rb-canary-2", rb2, sa)
+		if err := fc.Create(ctx, rb2); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arRB2); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rb2)}); err != nil {
+			t.Fatalf("Reconcile(rb2 evidence): %v", err)
+		}
+		if got := authorizeAndRun(t, fc, rec, ac, "rb-canary-2", rb2, arRB2); got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected cp-2 first rollback to succeed, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+	})
+
+	t.Run("failed boot lineage ConfigMap write prevents dispatch for UpgradeOS and Rollback", func(t *testing.T) {
+		eps := map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"}
+		grants := []v1alpha1.CatalogGrant{
+			makeGrant("talos-os", map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           eps,
+				"etcdEndpoints":       eps,
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+			}),
+			makeGrant("talos-rollback", map[string]any{
+				"mode":          "controller",
+				"operation":     "Rollback",
+				"endpoints":     eps,
+				"etcdEndpoints": eps,
+			}),
+		}
+		fc, sa, _, cluster, rec := buildEnv(t, grants, []*corev1.Node{
+			readyNodeWithIP("cp-1", "10.0.0.1"),
+			readyNodeWithIP("cp-2", "10.0.0.2"),
+			readyNodeWithIP("cp-3", "10.0.0.3"),
+		})
+		failClient := &failingBootLineageClient{Client: fc, failWrites: true}
+		rec.Client = failClient
+
+		// UpgradeOS fails before writing dispatch fence or calling UpgradeOS RPC.
+		upg := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-fail-lineage", Namespace: "jita", UID: "uid-upg-fail"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"cp-1"},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+			},
+		}
+		arUpg := newAR("ar-upg-fail", "talos-os", upg, sa)
+		if err := fc.Create(ctx, upg); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arUpg); err != nil {
+			t.Fatal(err)
+		}
+		parsedOS, _ := talos.ParseConfig(grants[0])
+		osPlan, err := talos.ComputeUpgradePlan(upg, parsedOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		granted := metav1.NewTime(clk)
+		expires := metav1.NewTime(clk.Add(30 * time.Minute))
+		arUpg.Status.Phase = v1alpha1.PhaseGranted
+		arUpg.Status.GrantRef = talos.ControllerGrantRef("jita", upg.Name, upg.UID)
+		arUpg.Status.GrantedAt = &granted
+		arUpg.Status.ExpiresAt = &expires
+		arUpg.Status.Approvals = []v1alpha1.Approval{{
+			By: "kubernetes:alice", RecordedBy: "alice", Entry: "alice", At: granted,
+			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}}, PlanDigest: osPlan.Digest,
+		}}
+		if err := fc.Status().Update(ctx, arUpg); err != nil {
+			t.Fatal(err)
+		}
+		upg.Status.Phase = v1alpha1.TalosUpgradePhaseAuthorized
+		upg.Status.AccessRequestName = arUpg.Name
+		upg.Status.AccessRequestUID = arUpg.UID
+		upg.Status.Grant = "talos-os"
+		upg.Status.ApprovedPlanDigest = osPlan.Digest
+		upg.Status.ApprovedEndpoints = osPlan.Endpoints
+		upg.Status.ApprovedEtcdEndpoints = osPlan.EtcdEndpoints
+		upg.Status.AuthorizedAt = &granted
+		upg.Status.ExpiresAt = &expires
+		if err := fc.Status().Update(ctx, upg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(upg)}); err == nil || !strings.Contains(err.Error(), "boot lineage") {
+			t.Fatalf("expected boot lineage write error from UpgradeOS reconcile, got %v", err)
+		}
+		var gotUpg v1alpha1.TalosUpgrade
+		if err := fc.Get(ctx, client.ObjectKeyFromObject(upg), &gotUpg); err != nil {
+			t.Fatal(err)
+		}
+		if len(gotUpg.Status.Nodes) > 0 && gotUpg.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected no UpgradeOS dispatch fence written on lineage write failure, got %v", gotUpg.Status.Nodes[0].DispatchedAt)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero RPCs on UpgradeOS lineage write failure, got %v", cluster.events)
+		}
+
+		// Now allow UpgradeOS to succeed, then fail the lineage ConfigMap update during Rollback.
+		failClient.failWrites = false
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(upg)}); err != nil {
+			t.Fatalf("Reconcile(UpgradeOS after healing): %v", err)
+		}
+
+		rb := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-fail-lineage", Namespace: "jita", UID: "uid-rb-fail"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationRollback,
+				Nodes:        []string{"cp-1"},
+				Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: upg.Name, ToVersion: "v1.10.9"},
+			},
+		}
+		arRB := newAR("ar-rb-fail", "talos-rollback", rb, sa)
+		if err := fc.Create(ctx, rb); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Create(ctx, arRB); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rb)}); err != nil {
+			t.Fatalf("Reconcile(rb evidence): %v", err)
+		}
+		var rbWithEv v1alpha1.TalosUpgrade
+		if err := fc.Get(ctx, client.ObjectKeyFromObject(rb), &rbWithEv); err != nil {
+			t.Fatal(err)
+		}
+		parsedRB, _ := talos.ParseConfig(grants[1])
+		rbPlan, err := talos.ComputeUpgradePlan(&rbWithEv, parsedRB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		arRB.Status.Phase = v1alpha1.PhaseGranted
+		arRB.Status.GrantRef = talos.ControllerGrantRef("jita", rb.Name, rb.UID)
+		arRB.Status.GrantedAt = &granted
+		arRB.Status.ExpiresAt = &expires
+		arRB.Status.Approvals = []v1alpha1.Approval{{
+			By: "kubernetes:alice", RecordedBy: "alice", Entry: "alice", At: granted,
+			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}}, PlanDigest: rbPlan.Digest,
+		}}
+		if err := fc.Status().Update(ctx, arRB); err != nil {
+			t.Fatal(err)
+		}
+		rbWithEv.Status.Phase = v1alpha1.TalosUpgradePhaseAuthorized
+		rbWithEv.Status.AccessRequestName = arRB.Name
+		rbWithEv.Status.AccessRequestUID = arRB.UID
+		rbWithEv.Status.Grant = "talos-rollback"
+		rbWithEv.Status.ApprovedPlanDigest = rbPlan.Digest
+		rbWithEv.Status.ApprovedEndpoints = rbPlan.Endpoints
+		rbWithEv.Status.ApprovedEtcdEndpoints = rbPlan.EtcdEndpoints
+		rbWithEv.Status.AuthorizedAt = &granted
+		rbWithEv.Status.ExpiresAt = &expires
+		if err := fc.Status().Update(ctx, &rbWithEv); err != nil {
+			t.Fatal(err)
+		}
+
+		failClient.failWrites = true
+		eventsBefore := len(cluster.events)
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rb)}); err == nil || !strings.Contains(err.Error(), "boot lineage") {
+			t.Fatalf("expected boot lineage write error from Rollback reconcile, got %v", err)
+		}
+		var gotRB v1alpha1.TalosUpgrade
+		if err := fc.Get(ctx, client.ObjectKeyFromObject(rb), &gotRB); err != nil {
+			t.Fatal(err)
+		}
+		if len(gotRB.Status.Nodes) > 0 && gotRB.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected no Rollback dispatch fence written on lineage write failure, got %v", gotRB.Status.Nodes[0].DispatchedAt)
+		}
+		if len(cluster.events) != eventsBefore {
+			t.Fatalf("expected zero Rollback RPCs on lineage write failure, got %v", cluster.events[eventsBefore:])
+		}
+	})
+
+	t.Run("unrelated NotReady Kubernetes node fails precheck when a grant key names it", func(t *testing.T) {
+		etcdAll := map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"}
+		// Grant key "wk-1" points to 10.0.0.22:50000 (whose verified Talos identity is "wk-2").
+		// Unrelated Kubernetes node "wk-1" (10.0.0.21) is NOT a configured Talos peer and is NotReady.
+		grants := []v1alpha1.CatalogGrant{
+			makeGrant("talos-rollback", map[string]any{
+				"mode":          "controller",
+				"operation":     "Rollback",
+				"endpoints":     map[string]string{"wk-1": "10.0.0.22:50000", "cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"},
+				"etcdEndpoints": etcdAll,
+			}),
+		}
+		wk1Unrelated := readyNodeWithIP("wk-1", "10.0.0.21")
+		wk1Unrelated.Status.Conditions[0].Status = corev1.ConditionFalse
+		wk2Target := readyNodeWithIP("wk-2", "10.0.0.22")
+		wk2Target.Status.Conditions[0].Status = corev1.ConditionFalse
+
+		fc, sa, ac, cluster, rec := buildEnv(t, grants, []*corev1.Node{
+			readyNodeWithIP("cp-1", "10.0.0.1"),
+			readyNodeWithIP("cp-2", "10.0.0.2"),
+			readyNodeWithIP("cp-3", "10.0.0.3"),
+			wk1Unrelated,
+			wk2Target,
+		})
+		cluster.versions["10.0.0.22:50000"] = "v1.11.0"
+		cluster.bootIDs["10.0.0.22:50000"] = "boot-1-wk2"
+		cluster.identities["10.0.0.22:50000"] = "wk-2"
+		cluster.rollbackVersion = map[string]string{"10.0.0.22:50000": "v1.10.9"}
+
+		disp := metav1.NewTime(clk.Add(-10 * time.Minute))
+		targetUpg := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-wk2", Namespace: "jita", UID: "uid-upg-wk2"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"wk-1"},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+			},
+			Status: v1alpha1.TalosUpgradeStatus{
+				Phase: v1alpha1.TalosUpgradePhaseSucceeded,
+				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+					Name:         "wk-1",
+					Endpoint:     "10.0.0.22:50000",
+					Phase:        v1alpha1.TalosNodePhaseSucceeded,
+					FromVersion:  "v1.10.9",
+					ToVersion:    "v1.11.0",
+					NodeIdentity: "wk-2",
+					DispatchedAt: &disp,
+				}},
+			},
+		}
+		lineageCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: talos.BootLineageKey().Namespace, Name: talos.BootLineageKey().Name},
+		}
+		if err := talos.SetBootLineageEntry(lineageCM, talos.BootLineageEntry{
+			NodeIdentity: "wk-2", TalosUpgradeUID: targetUpg.UID, Operation: v1alpha1.TalosOperationUpgradeOS, DispatchedAt: disp.Time,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rb := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-wk2", Namespace: "jita", UID: "uid-rb-wk2"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(sa.UID),
+				Operation:    v1alpha1.TalosOperationRollback,
+				Nodes:        []string{"wk-1"},
+				Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: targetUpg.Name, ToVersion: "v1.10.9"},
+			},
+		}
+		arRB := newAR("ar-rb-wk2", "talos-rollback", rb, sa)
+		for _, obj := range []client.Object{targetUpg, lineageCM, rb, arRB} {
+			if err := fc.Create(ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Evidence gathering MUST fail because unrelated node wk-1 (10.0.0.21) is NotReady.
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rb)}); err != nil {
+			t.Fatalf("Reconcile(evidence wk-1 NotReady): %v", err)
+		}
+		var gotEv v1alpha1.TalosUpgrade
+		if err := fc.Get(ctx, client.ObjectKeyFromObject(rb), &gotEv); err != nil {
+			t.Fatal(err)
+		}
+		if gotEv.Status.Rollback != nil || !strings.Contains(gotEv.Status.Message, `other kubernetes node "wk-1" is not Ready`) {
+			t.Fatalf("expected unrelated NotReady node wk-1 to fail evidence precheck, got ev=%+v msg=%q", gotEv.Status.Rollback, gotEv.Status.Message)
+		}
+
+		// Mark unrelated wk-1 Ready while verified target wk-2 stays NotReady -> evidence succeeds and identifies wk-2.
+		var n corev1.Node
+		if err := fc.Get(ctx, types.NamespacedName{Name: "wk-1"}, &n); err != nil {
+			t.Fatal(err)
+		}
+		n.Status.Conditions[0].Status = corev1.ConditionTrue
+		if err := fc.Status().Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rb)}); err != nil {
+			t.Fatalf("Reconcile(evidence wk-1 Ready): %v", err)
+		}
+		if err := fc.Get(ctx, client.ObjectKeyFromObject(rb), &gotEv); err != nil {
+			t.Fatal(err)
+		}
+		if gotEv.Status.Rollback == nil || gotEv.Status.Rollback.KubeNodeName != "wk-2" || gotEv.Status.Rollback.KubeNodeReady != "False" {
+			t.Fatalf("expected evidence targeting wk-2 (False), got %+v (msg=%q)", gotEv.Status.Rollback, gotEv.Status.Message)
+		}
+
+		// Mark unrelated wk-1 NotReady again right before dispatch -> execution pre-flight fails without fence or RPC.
+		n.Status.Conditions[0].Status = corev1.ConditionFalse
+		if err := fc.Status().Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+		gotDisp := authorizeAndRun(t, fc, rec, ac, "talos-rollback", rb, arRB)
+		if gotDisp.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(gotDisp.Status.Message, `other kubernetes node "wk-1" is not Ready`) {
+			t.Fatalf("expected dispatch precheck to fail on unrelated NotReady wk-1, got phase=%s msg=%q", gotDisp.Status.Phase, gotDisp.Status.Message)
+		}
+		if len(gotDisp.Status.Nodes) > 0 && gotDisp.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected no dispatch fence written, got %v", gotDisp.Status.Nodes[0].DispatchedAt)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero Rollback RPCs when unrelated wk-1 is NotReady, got %v", cluster.events)
 		}
 	})
 }

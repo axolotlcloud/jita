@@ -1226,6 +1226,28 @@ func TestRollbackConfigValidationAndTargetBinding(t *testing.T) {
 			Target:       FormatControllerTarget(rbTU.Name, rbTU.UID),
 		},
 	}
+	// Missing boot lineage ConfigMap rejects fail-closed even before evidence is gathered.
+	if err := p.Validate(context.Background(), ar, rbGrant); !errors.Is(err, provider.ErrRejected) {
+		t.Fatalf("expected Pending Rollback without boot lineage rejected, got %v", err)
+	}
+	// Seed controller-owned boot lineage for succeededUpgrade -> unapproved Pending Rollback passes initial Validate.
+	seedCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: BootLineageKey().Namespace,
+			Name:      BootLineageKey().Name,
+		},
+	}
+	if err := SetBootLineageEntry(seedCM, BootLineageEntry{
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: succeededUpgrade.UID,
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.Create(context.Background(), seedCM); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.Validate(context.Background(), ar, rbGrant); err != nil {
 		t.Fatalf("expected unapproved Pending Rollback to pass initial Validate before evidence gathered, got %v", err)
 	}
@@ -1324,112 +1346,140 @@ func TestRollbackConfigValidationAndTargetBinding(t *testing.T) {
 		t.Fatalf("CanonicalEndpointHost hostname = %q, want %q", got, want)
 	}
 
-	// Lineage validation: chain, failed-later-upgrade (with cleared fence), and double rollback.
-	earlierDisp := metav1.NewTime(now.Add(-10 * time.Minute))
+	// Controller-owned per-node boot lineage validation (ConfigMap keyed by verified identity).
 	laterDisp := metav1.NewTime(now.Add(5 * time.Minute))
-	laterDisp2 := metav1.NewTime(now.Add(10 * time.Minute))
-	earlierUpg := succeededUpgrade.DeepCopy()
-	earlierUpg.Name = "upg-os-0"
-	earlierUpg.UID = "tu-uid-upg-0"
-	earlierUpg.Status.Nodes[0].DispatchedAt = &earlierDisp
 
-	otherNodeLaterUpg := succeededUpgrade.DeepCopy()
-	otherNodeLaterUpg.Name = "upg-os-cp2"
-	otherNodeLaterUpg.UID = "tu-uid-upg-cp2"
-	otherNodeLaterUpg.Spec.Nodes = []string{"cp-2"}
-	otherNodeLaterUpg.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
-		Name:         "cp-2",
-		Endpoint:     "10.0.0.2:50000",
-		Phase:        v1alpha1.TalosNodePhaseSucceeded,
-		FromVersion:  "v1.10.9",
-		ToVersion:    "v1.11.0",
-		NodeIdentity: "cp-2",
-		DispatchedAt: &laterDisp,
-	}}
-
-	laterReboot := &v1alpha1.TalosUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "reboot-cp1", Namespace: "jita", UID: "tu-uid-reboot-1"},
-		Spec: v1alpha1.TalosUpgradeSpec{
-			Operation: v1alpha1.TalosOperationReboot,
-			Nodes:     []string{"cp-1"},
-		},
-		Status: v1alpha1.TalosUpgradeStatus{
-			Phase: v1alpha1.TalosUpgradePhaseSucceeded,
-			Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
-				Name:         "cp-1",
-				NodeIdentity: "cp-1",
-				DispatchedAt: &laterDisp,
-			}},
-		},
+	// Missing lineage ConfigMap fails closed (pre-release UpgradeOS cannot be rolled back).
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, nil); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected missing lineage ConfigMap to fail closed, got %v", err)
 	}
 
-	undispatchedRB := rbTrunc.DeepCopy()
-	undispatchedRB.Name = "rb-undispatched"
-	undispatchedRB.UID = "tu-uid-rb-undispatched"
-	undispatchedRB.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseFailed}}
+	// Empty lineage ConfigMap (missing node identity entry) fails closed.
+	emptyCM := &corev1.ConfigMap{}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, emptyCM); err == nil || !strings.Contains(err.Error(), "no boot lineage entry") {
+		t.Fatalf("expected missing lineage entry to fail closed, got %v", err)
+	}
 
-	if err := ValidateRollbackLineage(rbTrunc, succeededUpgrade, []v1alpha1.TalosUpgrade{
-		*earlierUpg, *succeededUpgrade, *otherNodeLaterUpg, *laterReboot, *undispatchedRB, *rbTrunc,
+	// Lineage ConfigMap containing an entry only for another machine fails closed.
+	otherMachineCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(otherMachineCM, BootLineageEntry{
+		NodeIdentity:    "cp-2",
+		TalosUpgradeUID: "tu-uid-upg-cp2",
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    laterDisp.Time,
 	}); err != nil {
-		t.Fatalf("expected valid lineage to pass, got %v", err)
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, otherMachineCM); err == nil || !strings.Contains(err.Error(), "no boot lineage entry") {
+		t.Fatalf("expected missing cp-1 entry to fail closed, got %v", err)
 	}
 
-	// Scenario A (chain): B upgraded cp-1 later and RB rolled B back -> rolling back A must be refused.
-	laterUpgB := succeededUpgrade.DeepCopy()
-	laterUpgB.Name = "upg-os-b"
-	laterUpgB.UID = "tu-uid-upg-b"
-	laterUpgB.Status.Nodes[0].FromVersion = "v1.11.0"
-	laterUpgB.Status.Nodes[0].ToVersion = "v1.11.1"
-	laterUpgB.Status.Nodes[0].DispatchedAt = &laterDisp
-	rbOfB := rbTrunc.DeepCopy()
-	rbOfB.Name = "rb-of-b"
-	rbOfB.UID = "tu-uid-rb-b"
-	rbOfB.Spec.Rollback.TargetUpgrade = laterUpgB.Name
-	rbOfB.Status.Rollback.TargetUpgrade = laterUpgB.Name
-	rbOfB.Status.Rollback.TargetUpgradeUID = laterUpgB.UID
-	rbOfB.Status.Phase = v1alpha1.TalosUpgradePhaseSucceeded
-	rbOfB.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+	// Corrupt lineage entry fails closed.
+	corruptCM := &corev1.ConfigMap{Data: map[string]string{BootLineageDataKey("cp-1"): "{not-json"}}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, corruptCM); err == nil || !strings.Contains(err.Error(), "parse boot lineage") {
+		t.Fatalf("expected corrupt lineage entry to fail closed, got %v", err)
+	}
+
+	// Valid entry matching target UpgradeOS UID passes (even when another machine has a later dispatch).
+	validCM := otherMachineCM.DeepCopy()
+	if err := SetBootLineageEntry(validCM, BootLineageEntry{
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: succeededUpgrade.UID,
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, validCM); err != nil {
+		t.Fatalf("expected matching UpgradeOS lineage entry to pass, got %v", err)
+	}
+
+	// Two grants reusing the same logical endpoint name ("canary") for different machines
+	// (cp-1 and cp-2) do not block each other's first rollback because lineage is keyed by identity.
+	canaryA := succeededUpgrade.DeepCopy()
+	canaryA.Name = "upg-canary-a"
+	canaryA.UID = "tu-uid-canary-a"
+	canaryA.Spec.Nodes = []string{"canary"}
+	canaryA.Status.Nodes[0].Name = "canary"
+	canaryA.Status.Nodes[0].NodeIdentity = "cp-1"
+	canaryB := succeededUpgrade.DeepCopy()
+	canaryB.Name = "upg-canary-b"
+	canaryB.UID = "tu-uid-canary-b"
+	canaryB.Spec.Nodes = []string{"canary"}
+	canaryB.Status.Nodes[0].Name = "canary"
+	canaryB.Status.Nodes[0].NodeIdentity = "cp-2"
+	canaryB.Status.Nodes[0].DispatchedAt = &laterDisp
+	canaryCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(canaryCM, BootLineageEntry{
+		NodeIdentity: "cp-1", TalosUpgradeUID: canaryA.UID, Operation: v1alpha1.TalosOperationUpgradeOS, DispatchedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetBootLineageEntry(canaryCM, BootLineageEntry{
+		NodeIdentity: "cp-2", TalosUpgradeUID: canaryB.UID, Operation: v1alpha1.TalosOperationUpgradeOS, DispatchedAt: laterDisp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rbCanaryA := rbTrunc.DeepCopy()
+	rbCanaryA.Spec.Nodes = []string{"canary"}
+	rbCanaryA.Spec.Rollback.TargetUpgrade = canaryA.Name
+	rbCanaryA.Status.Rollback.Node = "canary"
+	rbCanaryA.Status.Rollback.TargetUpgrade = canaryA.Name
+	rbCanaryA.Status.Rollback.TargetUpgradeUID = canaryA.UID
+	rbCanaryA.Status.Rollback.NodeIdentity = "cp-1"
+	if err := ValidateRollbackBootLineage(rbCanaryA, canaryA, canaryCM); err != nil {
+		t.Fatalf("expected canary grant A rollback on cp-1 not blocked by cp-2, got %v", err)
+	}
+
+	// Superseded by later UpgradeOS UID (even after that UpgradeOS object is deleted) -> refused.
+	supersededCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(supersededCM, BootLineageEntry{
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: "tu-uid-upg-later-deleted",
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    laterDisp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, supersededCM); err == nil || !strings.Contains(err.Error(), "tu-uid-upg-later-deleted") {
+		t.Fatalf("expected superseded lineage entry to refuse rollback, got %v", err)
+	}
+
+	// Second rollback of same target refused because first rollback replaced the lineage entry.
+	afterFirstRBCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(afterFirstRBCM, BootLineageEntry{
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: "tu-uid-rb-first",
+		Operation:       v1alpha1.TalosOperationRollback,
+		DispatchedAt:    laterDisp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, afterFirstRBCM); err == nil || !strings.Contains(err.Error(), "Rollback") {
+		t.Fatalf("expected second rollback refused after first rollback replaced lineage, got %v", err)
+	}
+
+	// Already-dispatched in-flight Rollback passes live validation only when lineage matches its own UID.
+	inFlightRB := rbTrunc.DeepCopy()
+	inFlightRB.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
 		Name:         "cp-1",
 		NodeIdentity: "cp-1",
-		Phase:        v1alpha1.TalosNodePhaseSucceeded,
-		DispatchedAt: &laterDisp2,
-	}}
-	if err := ValidateRollbackLineage(rbTrunc, succeededUpgrade, []v1alpha1.TalosUpgrade{
-		*succeededUpgrade, *laterUpgB, *rbOfB, *rbTrunc,
-	}); err == nil || !strings.Contains(err.Error(), "later") {
-		t.Fatalf("expected chain rollback targeting A refused, got %v", err)
-	}
-
-	// Scenario B (failed later UpgradeOS with fence cleared): must be refused.
-	failedLaterC := succeededUpgrade.DeepCopy()
-	failedLaterC.Name = "upg-os-c-failed"
-	failedLaterC.UID = "tu-uid-upg-c"
-	failedLaterC.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
-	failedLaterC.Status.FenceCleared = &v1alpha1.TalosFenceClearedStatus{ClearedBy: "cf-1", ClearedAt: laterDisp2}
-	failedLaterC.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-	failedLaterC.Status.Nodes[0].DispatchedAt = &laterDisp
-	if err := ValidateRollbackLineage(rbTrunc, succeededUpgrade, []v1alpha1.TalosUpgrade{
-		*succeededUpgrade, *failedLaterC, *rbTrunc,
-	}); err == nil || !strings.Contains(err.Error(), "later UpgradeOS") {
-		t.Fatalf("expected failed later UpgradeOS (even with fence cleared) to refuse rollback, got %v", err)
-	}
-
-	// Scenario C (double rollback after ambiguous first attempt + ClearFence): must be refused.
-	priorRB := rbTrunc.DeepCopy()
-	priorRB.Name = "rb-cp-1-first"
-	priorRB.UID = "tu-uid-rb-first"
-	priorRB.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
-	priorRB.Status.FenceCleared = &v1alpha1.TalosFenceClearedStatus{ClearedBy: "cf-2", ClearedAt: laterDisp2}
-	priorRB.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
-		Name:         "cp-1",
-		NodeIdentity: "cp-1",
-		Phase:        v1alpha1.TalosNodePhaseFailed,
 		DispatchedAt: &laterDisp,
 	}}
-	if err := ValidateRollbackLineage(rbTrunc, succeededUpgrade, []v1alpha1.TalosUpgrade{
-		*succeededUpgrade, *priorRB, *rbTrunc,
-	}); err == nil || !strings.Contains(err.Error(), "already had Rollback") {
-		t.Fatalf("expected second Rollback against same target refused, got %v", err)
+	inFlightCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(inFlightCM, BootLineageEntry{
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: inFlightRB.UID,
+		Operation:       v1alpha1.TalosOperationRollback,
+		DispatchedAt:    laterDisp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(inFlightRB, succeededUpgrade, inFlightCM); err != nil {
+		t.Fatalf("expected in-flight dispatched Rollback matching own lineage UID to pass, got %v", err)
+	}
+	if err := ValidateRollbackBootLineage(inFlightRB, succeededUpgrade, supersededCM); err == nil {
+		t.Fatal("expected in-flight dispatched Rollback with mismatched lineage UID to fail")
 	}
 
 	// HasDurableSuccess recognizes Rollback node completion while Running.
