@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
@@ -379,11 +380,17 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 					})
 				}
 			}
-			facts = append(facts, detailFact{
-				Label: "Object UID",
-				Value: notify.Clean(string(tu.UID), 64),
-				Mono:  true,
-			})
+			facts = append(facts,
+				detailFact{
+					Label: "Node drain",
+					Value: "Rollback does not cordon or drain the node (like Reboot); drain workloads first.",
+				},
+				detailFact{
+					Label: "Object UID",
+					Value: notify.Clean(string(tu.UID), 64),
+					Mono:  true,
+				},
+			)
 			rv.TargetDetails = facts
 			if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
 				rv.GrantUnavailable = true
@@ -430,6 +437,15 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		} else if _, vErr := talos.ValidateRollbackTarget(&tu, &targetTU, cfg); vErr != nil {
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = "Rollback target validation failed: " + notify.Clean(vErr.Error(), 200)
+		} else {
+			var allUpgrades v1alpha1.TalosUpgradeList
+			if lErr := s.store.API.List(ctx, &allUpgrades, client.InNamespace(ar.Namespace)); lErr != nil {
+				rv.GrantUnavailable = true
+				rv.GrantUnavailableReason = "Could not verify Rollback lineage from cluster TalosUpgrades."
+			} else if linErr := talos.ValidateRollbackLineage(&tu, &targetTU, allUpgrades.Items); linErr != nil {
+				rv.GrantUnavailable = true
+				rv.GrantUnavailableReason = "Rollback lineage check failed: " + notify.Clean(linErr.Error(), 200)
+			}
 		}
 	}
 	rv.PlanDigest = plan.Digest
@@ -571,8 +587,10 @@ func formatRollbackFacts(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) []d
 	)
 	facts := []detailFact{
 		{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true},
+		{Label: "Node identity", Value: cleanOrUnknown(ev.NodeIdentity), Mono: true},
 		{Label: "Version", Value: versionTransition, Mono: true},
 		{Label: "Target upgrade", Value: targetSummary, Mono: true},
+		{Label: "Node drain", Value: "Rollback does not cordon or drain the node (like Reboot); drain workloads first."},
 	}
 	if tu.Spec.Rollback != nil && tu.Spec.Rollback.Reason != "" {
 		facts = append(facts, detailFact{

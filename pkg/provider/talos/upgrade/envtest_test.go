@@ -1778,6 +1778,7 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 			Phase:        v1alpha1.TalosNodePhaseSucceeded,
 			FromVersion:  "v1.10.9",
 			ToVersion:    "v1.11.0",
+			NodeIdentity: "cp-1",
 			DispatchedAt: &disp,
 		}},
 	}
@@ -1866,7 +1867,8 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	if rbWithEv.Status.Rollback == nil || rbWithEv.Status.Rollback.TargetUpgradeUID != origUpg.UID ||
-		rbWithEv.Status.Rollback.CurrentVersion != "v1.11.0" || rbWithEv.Status.Rollback.RollbackVersion != "v1.10.9" {
+		rbWithEv.Status.Rollback.CurrentVersion != "v1.11.0" || rbWithEv.Status.Rollback.RollbackVersion != "v1.10.9" ||
+		rbWithEv.Status.Rollback.NodeIdentity != "cp-1" {
 		t.Fatalf("expected Rollback read-only evidence populated via API server, got %+v (msg=%q)", rbWithEv.Status.Rollback, rbWithEv.Status.Message)
 	}
 

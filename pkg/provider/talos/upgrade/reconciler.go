@@ -2592,6 +2592,24 @@ func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.
 		return ctrl.Result{}, nil
 	}
 
+	if lineageErr, apiErr := r.checkRollbackLineage(ctx, u, &target); apiErr != nil {
+		return ctrl.Result{}, apiErr
+	} else if lineageErr != nil {
+		msg := "rollback precondition not met: " + lineageErr.Error()
+		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
+		u.Status.CurrentVersion = versions.TargetVersion.String()
+		u.Status.TargetVersion = versions.FromVersion.String()
+		u.Status.Message = truncateMessage(msg)
+		r.setPreFlightCondition(u, false, lineageErr.Error())
+		if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
+			if errors.Is(pErr, errStaleStatusWrite) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
+			return ctrl.Result{}, pErr
+		}
+		return ctrl.Result{}, nil
+	}
+
 	ev, precondErr, err := r.gatherRollbackEvidence(ctx, u, ar, cfg, &target, versions)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -2685,69 +2703,136 @@ func (r *Reconciler) findPendingRollbackGrant(ctx context.Context, u *v1alpha1.T
 	return nil, talos.GrantConfig{}, nil
 }
 
+func (r *Reconciler) checkRollbackLineage(ctx context.Context, u, target *v1alpha1.TalosUpgrade) (lineageErr error, apiErr error) {
+	var list v1alpha1.TalosUpgradeList
+	if err := r.reader().List(ctx, &list, client.InNamespace(u.Namespace)); err != nil {
+		return nil, fmt.Errorf("list TalosUpgrades for rollback lineage: %w", err)
+	}
+	if err := talos.ValidateRollbackLineage(u, target, list.Items); err != nil {
+		return err, nil
+	}
+	return nil, nil
+}
+
 func rollbackPeerAndEtcdTargets(
 	targetNode string,
 	targetEndpoint string,
 	grantEndpoints map[string]string,
-	etcdEndpoints []string,
-) (otherNodes map[string]string, otherEtcdEndpoints []string) {
-	targetHost := talos.EndpointHost(targetEndpoint)
-	otherNodes = make(map[string]string)
-	seenHosts := map[string]struct{}{targetHost: {}}
+	etcdEndpointsMap map[string]string,
+) (otherNodes map[string]string, otherEtcdEndpoints []string, targetIsEtcdMember bool, targetEtcdEndpoint string) {
+	targetHosts := map[string]struct{}{
+		talos.CanonicalEndpointHost(targetEndpoint): {},
+	}
+	if ep, ok := etcdEndpointsMap[targetNode]; ok && ep != "" {
+		targetIsEtcdMember = true
+		targetEtcdEndpoint = ep
+		targetHosts[talos.CanonicalEndpointHost(ep)] = struct{}{}
+	}
 
+	otherNodes = make(map[string]string)
+	seenPeerHosts := make(map[string]struct{}, len(grantEndpoints))
 	for _, name := range talos.SortedEndpointNames(grantEndpoints) {
 		ep := grantEndpoints[name]
-		host := talos.EndpointHost(ep)
-		if name == targetNode || host == targetHost {
+		host := talos.CanonicalEndpointHost(ep)
+		if name == targetNode {
+			continue
+		}
+		if _, isTarget := targetHosts[host]; isTarget {
 			continue
 		}
 		otherNodes[name] = ep
-		seenHosts[host] = struct{}{}
+		seenPeerHosts[host] = struct{}{}
 	}
 
-	seenEtcd := make(map[string]struct{}, len(etcdEndpoints))
-	for _, ep := range etcdEndpoints {
-		host := talos.EndpointHost(ep)
-		if host == targetHost {
+	seenEtcd := make(map[string]struct{}, len(etcdEndpointsMap))
+	for _, name := range talos.SortedEndpointNames(etcdEndpointsMap) {
+		ep := etcdEndpointsMap[name]
+		host := talos.CanonicalEndpointHost(ep)
+		if name == targetNode {
+			targetIsEtcdMember = true
+			if targetEtcdEndpoint == "" {
+				targetEtcdEndpoint = ep
+			}
+			continue
+		}
+		if _, isTarget := targetHosts[host]; isTarget {
+			targetIsEtcdMember = true
+			if targetEtcdEndpoint == "" {
+				targetEtcdEndpoint = ep
+			}
 			continue
 		}
 		if _, dup := seenEtcd[ep]; !dup {
 			seenEtcd[ep] = struct{}{}
 			otherEtcdEndpoints = append(otherEtcdEndpoints, ep)
 		}
-		if _, covered := seenHosts[host]; !covered {
-			seenHosts[host] = struct{}{}
-			otherNodes[host] = ep
+		if _, exists := otherNodes[name]; !exists {
+			if _, covered := seenPeerHosts[host]; !covered {
+				seenPeerHosts[host] = struct{}{}
+				otherNodes[name] = ep
+			}
 		}
 	}
 	slices.Sort(otherEtcdEndpoints)
-	return otherNodes, otherEtcdEndpoints
+	return otherNodes, otherEtcdEndpoints, targetIsEtcdMember, targetEtcdEndpoint
 }
 
-func validateOtherEtcdQuorum(targetNode string, otherEtcdEndpoints []string, etcd EtcdHealth) error {
+func validateOtherEtcdQuorum(
+	targetNode string,
+	targetIdentity string,
+	targetIsEtcdMember bool,
+	otherEtcdEndpoints []string,
+	etcd EtcdHealth,
+	requireFullQuorum bool,
+) error {
 	if len(otherEtcdEndpoints) == 0 {
 		return fmt.Errorf("cannot preserve etcd quorum without %s: no other etcd endpoints configured", targetNode)
 	}
 	if etcd.Members <= 0 {
 		return fmt.Errorf("etcd health check without %s reported 0 voting members", targetNode)
 	}
-	if len(etcd.Errors) > 0 {
-		return fmt.Errorf("other etcd members unhealthy: %s", strings.Join(etcd.Errors, "; "))
-	}
-	if len(etcd.EndpointStatus) > 0 {
-		for _, ep := range otherEtcdEndpoints {
-			st, ok := etcd.EndpointStatus[ep]
-			if !ok || st == "" {
-				return fmt.Errorf("missing etcd health status for peer endpoint %s", ep)
-			}
-			if strings.HasPrefix(st, "unhealthy") {
-				return fmt.Errorf("peer etcd endpoint %s is %s", ep, st)
+	if targetIdentity != "" {
+		if _, ok := etcd.HealthyHostnames[targetIdentity]; ok {
+			return fmt.Errorf("peer etcd health check unexpectedly included target node %s (%s)", targetNode, targetIdentity)
+		}
+		if !targetIsEtcdMember {
+			if _, ok := etcd.VoterHostnames[targetIdentity]; ok {
+				targetIsEtcdMember = true
 			}
 		}
 	}
-	if etcd.HealthyMembers < len(otherEtcdEndpoints) {
-		return fmt.Errorf("etcd health check without %s found only %d distinct healthy voting members across %d peer etcd endpoints",
-			targetNode, etcd.HealthyMembers, len(otherEtcdEndpoints))
+	if requireFullQuorum {
+		if len(etcd.Errors) > 0 {
+			return fmt.Errorf("other etcd members unhealthy: %s", strings.Join(etcd.Errors, "; "))
+		}
+		if len(etcd.EndpointStatus) > 0 {
+			for _, ep := range otherEtcdEndpoints {
+				st, ok := etcd.EndpointStatus[ep]
+				if !ok || st == "" {
+					return fmt.Errorf("missing etcd health status for peer endpoint %s", ep)
+				}
+				if strings.HasPrefix(st, "unhealthy") {
+					return fmt.Errorf("peer etcd endpoint %s is %s", ep, st)
+				}
+			}
+		}
+		if etcd.HealthyMembers < len(otherEtcdEndpoints) {
+			return fmt.Errorf("etcd health check without %s found only %d distinct healthy voting members across %d peer etcd endpoints",
+				targetNode, etcd.HealthyMembers, len(otherEtcdEndpoints))
+		}
+		if etcd.HealthyMembers <= etcd.Members/2 {
+			return fmt.Errorf("etcd would lose quorum without %s: only %d/%d other voting members healthy",
+				targetNode, etcd.HealthyMembers, etcd.Members)
+		}
+		requiredFull := etcd.Members
+		if targetIsEtcdMember {
+			requiredFull = etcd.Members - 1
+		}
+		if etcd.HealthyMembers < requiredFull {
+			return fmt.Errorf("etcd quorum degraded without %s: only %d/%d other voting members healthy (%d total)",
+				targetNode, etcd.HealthyMembers, requiredFull, etcd.Members)
+		}
+		return nil
 	}
 	if etcd.HealthyMembers <= etcd.Members/2 {
 		return fmt.Errorf("etcd would lose quorum without %s: only %d/%d other voting members healthy",
@@ -2758,7 +2843,10 @@ func validateOtherEtcdQuorum(targetNode string, otherEtcdEndpoints []string, etc
 
 func (r *Reconciler) checkRollbackK8sNodesReady(
 	ctx context.Context,
+	targetNode string,
+	targetIdentity string,
 	targetEndpoint string,
+	targetEtcdEndpoint string,
 	otherExpectedTargets map[string]string,
 ) (map[string]*corev1.Node, error) {
 	var nodes corev1.NodeList
@@ -2769,29 +2857,37 @@ func (r *Reconciler) checkRollbackK8sNodesReady(
 		return nil, errors.New("kubernetes node readiness check failed: 0 nodes returned")
 	}
 
-	targetHost := talos.EndpointHost(targetEndpoint)
+	targetHosts := map[string]struct{}{
+		talos.CanonicalEndpointHost(targetEndpoint): {},
+	}
+	if targetEtcdEndpoint != "" {
+		targetHosts[talos.CanonicalEndpointHost(targetEtcdEndpoint)] = struct{}{}
+	}
 	byIP := make(map[string]*corev1.Node, len(nodes.Items))
 	readyOtherIPs := make(map[string]struct{}, len(nodes.Items))
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
 		ip := nodeSDKAddress(n)
+		canonIP := ""
 		if ip != "" {
-			byIP[ip] = n
+			canonIP = talos.CanonicalEndpointHost(ip)
+			byIP[canonIP] = n
 		}
-		if ip == targetHost {
+		_, isTargetHost := targetHosts[canonIP]
+		if isTargetHost || n.Name == targetNode || (targetIdentity != "" && n.Name == targetIdentity) {
 			// Target node itself may be unhealthy pre-rollback.
 			continue
 		}
 		if !isNodeReady(n) {
 			return byIP, fmt.Errorf("other kubernetes node %q is not Ready", n.Name)
 		}
-		if ip == "" {
+		if canonIP == "" {
 			return byIP, fmt.Errorf("other kubernetes node %q has no usable InternalIP or ExternalIP", n.Name)
 		}
-		readyOtherIPs[ip] = struct{}{}
+		readyOtherIPs[canonIP] = struct{}{}
 	}
 	for peerName, peerEP := range otherExpectedTargets {
-		if _, ok := readyOtherIPs[talos.EndpointHost(peerEP)]; !ok {
+		if _, ok := readyOtherIPs[talos.CanonicalEndpointHost(peerEP)]; !ok {
 			return byIP, fmt.Errorf("other node %q (%s) not found by IP among Ready Kubernetes nodes", peerName, peerEP)
 		}
 	}
@@ -2820,7 +2916,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 	}
 	slices.Sort(etcdEndpoints)
 
-	otherNodes, otherEtcdEndpoints := rollbackPeerAndEtcdTargets(targetNode, targetEndpoint, cfg.Endpoints, etcdEndpoints)
+	otherNodes, otherEtcdEndpoints, targetIsEtcdMember, targetEtcdEndpoint := rollbackPeerAndEtcdTargets(targetNode, targetEndpoint, cfg.Endpoints, etcdMap)
 	if len(otherEtcdEndpoints) == 0 {
 		return nil, fmt.Errorf("cannot preserve etcd quorum without %s: no other etcd endpoints configured", targetNode), nil
 	}
@@ -2858,10 +2954,18 @@ func (r *Reconciler) gatherRollbackEvidence(
 			targetNode, liveVer, target.Name, versions.TargetVersion), nil
 	}
 
-	// 2. Capture target node boot proof (needed for post-rollback reboot proof).
+	// 2. Capture target node boot proof and verify node identity matches the
+	// machine that target UpgradeOS upgraded.
 	bootProof, err := cli.NodeBootProof(opCtx, targetEndpoint)
 	if err != nil {
 		return nil, fmt.Errorf("read boot proof on %s (%s): %w", targetNode, targetEndpoint, err), nil
+	}
+	if bootProof.Identity == "" {
+		return nil, fmt.Errorf("empty node identity reported by %s (%s)", targetNode, targetEndpoint), nil
+	}
+	if bootProof.Identity != versions.NodeIdentity {
+		return nil, fmt.Errorf("node %s (%s) identifies as %q, expected UpgradeOS %s recorded nodeIdentity %q",
+			targetNode, targetEndpoint, bootProof.Identity, target.Name, versions.NodeIdentity), nil
 	}
 
 	// 3. Probe target node's own services for read-only evidence (may be unhealthy).
@@ -2875,7 +2979,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 	if err != nil {
 		return nil, fmt.Errorf("etcd health check without %s failed: %w", targetNode, err), nil
 	}
-	if err := validateOtherEtcdQuorum(targetNode, otherEtcdEndpoints, otherEtcd); err != nil {
+	if err := validateOtherEtcdQuorum(targetNode, bootProof.Identity, targetIsEtcdMember, otherEtcdEndpoints, otherEtcd, cfg.EffectiveRequireFullQuorum()); err != nil {
 		return nil, err, nil
 	}
 
@@ -2893,7 +2997,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 	var kubeNodesByIP map[string]*corev1.Node
 	if r.checkK8sNodes() {
 		var kErr error
-		kubeNodesByIP, kErr = r.checkRollbackK8sNodesReady(opCtx, targetEndpoint, otherNodes)
+		kubeNodesByIP, kErr = r.checkRollbackK8sNodesReady(opCtx, targetNode, bootProof.Identity, targetEndpoint, targetEtcdEndpoint, otherNodes)
 		if kErr != nil {
 			return nil, kErr, nil
 		}
@@ -2926,7 +3030,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 				pe.EtcdHealth = "healthy"
 			}
 		}
-		if kn, ok := kubeNodesByIP[talos.EndpointHost(peerEP)]; ok {
+		if kn, ok := kubeNodesByIP[talos.CanonicalEndpointHost(peerEP)]; ok {
 			pe.KubeNodeName = kn.Name
 			pe.KubeNodeReady = string(nodeReadyConditionStatus(kn))
 		}
@@ -2949,7 +3053,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 		EtcdHealth:       etcdHealthSummary,
 		OtherNodes:       peerEvidence,
 	}
-	if kn, ok := kubeNodesByIP[talos.EndpointHost(targetEndpoint)]; ok {
+	if kn := findRollbackTargetKubeNode(kubeNodesByIP, targetNode, bootProof.Identity, targetEndpoint, targetEtcdEndpoint); kn != nil {
 		ev.KubeNodeName = kn.Name
 		ev.KubeNodeReady = string(nodeReadyConditionStatus(kn))
 	} else if r.checkK8sNodes() {
@@ -2959,12 +3063,30 @@ func (r *Reconciler) gatherRollbackEvidence(
 	return ev, nil, nil
 }
 
+func findRollbackTargetKubeNode(byIP map[string]*corev1.Node, targetNode, targetIdentity, targetEndpoint, targetEtcdEndpoint string) *corev1.Node {
+	if kn, ok := byIP[talos.CanonicalEndpointHost(targetEndpoint)]; ok {
+		return kn
+	}
+	if targetEtcdEndpoint != "" {
+		if kn, ok := byIP[talos.CanonicalEndpointHost(targetEtcdEndpoint)]; ok {
+			return kn
+		}
+	}
+	for _, kn := range byIP {
+		if kn.Name == targetNode || (targetIdentity != "" && kn.Name == targetIdentity) {
+			return kn
+		}
+	}
+	return nil
+}
+
 func (r *Reconciler) checkRollbackClusterHealth(
 	ctx context.Context,
 	u *v1alpha1.TalosUpgrade,
 	auth *authorizedContext,
 	targetNode string,
 	targetEndpoint string,
+	targetIdentity string,
 ) error {
 	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
 	if err != nil {
@@ -2972,7 +3094,9 @@ func (r *Reconciler) checkRollbackClusterHealth(
 	}
 	defer cancel()
 
-	otherNodes, otherEtcdEndpoints := rollbackPeerAndEtcdTargets(targetNode, targetEndpoint, auth.cfg.Endpoints, auth.etcdEndpoints)
+	otherNodes, otherEtcdEndpoints, targetIsEtcdMember, targetEtcdEndpoint := rollbackPeerAndEtcdTargets(
+		targetNode, targetEndpoint, auth.cfg.Endpoints, auth.cfg.EffectiveEtcdEndpoints(),
+	)
 	if len(otherEtcdEndpoints) == 0 {
 		return fmt.Errorf("cannot preserve etcd quorum without %s: no other etcd endpoints configured", targetNode)
 	}
@@ -2994,7 +3118,7 @@ func (r *Reconciler) checkRollbackClusterHealth(
 	if err != nil {
 		return fmt.Errorf("etcd health check without %s failed: %w", targetNode, err)
 	}
-	if err := validateOtherEtcdQuorum(targetNode, otherEtcdEndpoints, etcd); err != nil {
+	if err := validateOtherEtcdQuorum(targetNode, targetIdentity, targetIsEtcdMember, otherEtcdEndpoints, etcd, auth.cfg.EffectiveRequireFullQuorum()); err != nil {
 		return err
 	}
 
@@ -3006,7 +3130,7 @@ func (r *Reconciler) checkRollbackClusterHealth(
 	}
 
 	if r.checkK8sNodes() {
-		if _, err := r.checkRollbackK8sNodesReady(opCtx, targetEndpoint, otherNodes); err != nil {
+		if _, err := r.checkRollbackK8sNodesReady(opCtx, targetNode, targetIdentity, targetEndpoint, targetEtcdEndpoint, otherNodes); err != nil {
 			return err
 		}
 	}
@@ -3070,9 +3194,18 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		return err
 	}
 
+	if lineageErr, apiErr := r.checkRollbackLineage(ctx, u, &target); apiErr != nil {
+		return fmt.Errorf("%w: %w", errStatusPersist, apiErr)
+	} else if lineageErr != nil {
+		r.setPreFlightCondition(u, false, lineageErr.Error())
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = lineageErr.Error()
+		return r.persistFailure(ctx, u, lineageErr)
+	}
+
 	// 1. Verify other nodes are healthy and etcd keeps quorum without this node
 	// (this node itself may be unhealthy).
-	if err := r.checkRollbackClusterHealth(ctx, u, liveAuth, nodeName, endpoint); err != nil {
+	if err := r.checkRollbackClusterHealth(ctx, u, liveAuth, nodeName, endpoint, versions.NodeIdentity); err != nil {
 		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
 		if errors.Is(err, errRequestCancelled) {
 			return err
@@ -3113,7 +3246,8 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	u.Status.Nodes[0].FromVersion = currentVer.String()
 	u.Status.Nodes[0].ToVersion = versions.FromVersion.String()
 
-	// 3. Read pre-rollback boot proof and verify node identity has not drifted.
+	// 3. Read pre-rollback boot proof and verify node identity matches both
+	// the target UpgradeOS's recorded NodeIdentity and the rollback evidence.
 	preProof, err := r.readNodeBootProof(ctx, u, liveAuth, endpoint)
 	if err != nil {
 		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
@@ -3125,7 +3259,15 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		u.Status.Nodes[0].Message = err.Error()
 		return r.persistFailure(ctx, u, err)
 	}
-	if u.Status.Rollback.NodeIdentity != "" && preProof.Identity != u.Status.Rollback.NodeIdentity {
+	if preProof.Identity == "" || preProof.Identity != versions.NodeIdentity {
+		msg := fmt.Sprintf("node %s (%s) identifies as %q at dispatch, expected UpgradeOS %s recorded nodeIdentity %q",
+			nodeName, endpoint, preProof.Identity, target.Name, versions.NodeIdentity)
+		r.setPreFlightCondition(u, false, msg)
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = msg
+		return r.persistFailure(ctx, u, errors.New(msg))
+	}
+	if preProof.Identity != u.Status.Rollback.NodeIdentity {
 		msg := fmt.Sprintf("node %s identity changed between evidence (%q) and dispatch (%q)",
 			nodeName, u.Status.Rollback.NodeIdentity, preProof.Identity)
 		r.setPreFlightCondition(u, false, msg)
@@ -3136,8 +3278,9 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy for rollback on %s (%s -> %s)",
 		nodeName, currentVer, versions.FromVersion))
 
-	// 4. Re-verify live authorization, target UpgradeOS, endpoint pinning, and
-	// mutual exclusion immediately before persisting the dispatch fence.
+	// 4. Re-verify live authorization, target UpgradeOS, rollback lineage,
+	// endpoint pinning, and mutual exclusion immediately before persisting the
+	// dispatch fence.
 	liveAuth, err = r.verifyLiveAuthorization(ctx, u)
 	if err != nil {
 		return err
@@ -3149,8 +3292,25 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		}
 		return err
 	}
-	if _, err := talos.ValidateRollbackTarget(u, &latestTarget, liveAuth.cfg); err != nil {
+	latestVersions, err := talos.ValidateRollbackTarget(u, &latestTarget, liveAuth.cfg)
+	if err != nil {
 		return fmt.Errorf("%w: %w", errRequestCancelled, err)
+	}
+	if preProof.Identity != latestVersions.NodeIdentity {
+		msg := fmt.Sprintf("node %s (%s) identity %q does not match latest UpgradeOS %s recorded nodeIdentity %q",
+			nodeName, endpoint, preProof.Identity, latestTarget.Name, latestVersions.NodeIdentity)
+		r.setPreFlightCondition(u, false, msg)
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = msg
+		return r.persistFailure(ctx, u, errors.New(msg))
+	}
+	if lineageErr, apiErr := r.checkRollbackLineage(ctx, u, &latestTarget); apiErr != nil {
+		return fmt.Errorf("%w: %w", errStatusPersist, apiErr)
+	} else if lineageErr != nil {
+		r.setPreFlightCondition(u, false, lineageErr.Error())
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = lineageErr.Error()
+		return r.persistFailure(ctx, u, lineageErr)
 	}
 	finalEndpoint, err := resolvePinnedNodeEndpoint(u, 0, liveAuth, nodeName)
 	if err != nil {

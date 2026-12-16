@@ -634,6 +634,15 @@ func TestLiveClientEtcdHealthDistinctVoters(t *testing.T) {
 		if health.Members != 2 || health.HealthyMembers != 1 {
 			t.Fatalf("expected 1/2 distinct healthy voters for aliased endpoints, got %+v", health)
 		}
+		if _, ok := health.VoterHostnames["cp-1"]; !ok {
+			t.Fatalf("expected cp-1 in VoterHostnames, got %+v", health.VoterHostnames)
+		}
+		if _, ok := health.VoterHostnames["cp-2"]; !ok {
+			t.Fatalf("expected cp-2 in VoterHostnames, got %+v", health.VoterHostnames)
+		}
+		if _, ok := health.HealthyHostnames["cp-1"]; !ok || len(health.HealthyHostnames) != 1 {
+			t.Fatalf("expected only cp-1 in HealthyHostnames, got %+v", health.HealthyHostnames)
+		}
 	})
 
 	t.Run("leader disagreement fails closed", func(t *testing.T) {

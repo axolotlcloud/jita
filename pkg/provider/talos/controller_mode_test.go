@@ -1094,6 +1094,7 @@ func TestRollbackConfigValidationAndTargetBinding(t *testing.T) {
 					Phase:        v1alpha1.TalosNodePhaseSucceeded,
 					FromVersion:  "v1.10.9",
 					ToVersion:    "v1.11.0",
+					NodeIdentity: "cp-1",
 					DispatchedAt: &dispatched,
 				},
 				{
@@ -1197,6 +1198,13 @@ func TestRollbackConfigValidationAndTargetBinding(t *testing.T) {
 		t.Fatalf("expected endpoint mismatch rejected, got %v", err)
 	}
 
+	// Reject target UpgradeOS missing recorded NodeIdentity.
+	missingIDTarget := succeededUpgrade.DeepCopy()
+	missingIDTarget.Status.Nodes[0].NodeIdentity = ""
+	if _, err := ValidateRollbackTarget(rbTU, missingIDTarget, cfg); err == nil || !strings.Contains(err.Error(), "no recorded nodeIdentity") {
+		t.Fatalf("expected target missing nodeIdentity rejected, got %v", err)
+	}
+
 	// Before evidence is gathered: ComputeUpgradePlan returns ErrRollbackEvidencePending,
 	// unapproved Pending Validate succeeds, premature approval fails closed.
 	if _, err := ComputeUpgradePlan(rbTU, cfg); !errors.Is(err, ErrRollbackEvidencePending) {
@@ -1204,7 +1212,7 @@ func TestRollbackConfigValidationAndTargetBinding(t *testing.T) {
 	}
 	fc := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.TalosUpgrade{}).
-		WithObjects(succeededUpgrade, failedUpgrade, k8sUpgrade, runningUpgrade, rbTU).Build()
+		WithObjects(succeededUpgrade, k8sUpgrade, rbTU).Build()
 	p := New(Options{UpgradeNamespace: "jita"})
 	p.Client = fc
 	p.APIReader = fc
@@ -1238,6 +1246,7 @@ func TestRollbackConfigValidationAndTargetBinding(t *testing.T) {
 		CurrentVersion:   "v1.11.0",
 		RollbackVersion:  "v1.10.9",
 		BootID:           "boot-time:1700000001",
+		NodeIdentity:     "cp-1",
 		ServiceHealth:    "unhealthy: kubelet failed",
 		KubeNodeName:     "cp-1",
 		KubeNodeReady:    "False",
@@ -1293,6 +1302,134 @@ func TestRollbackConfigValidationAndTargetBinding(t *testing.T) {
 	replacedTarget.UID = "tu-uid-replaced"
 	if _, err := ValidateRollbackTarget(rbTrunc, replacedTarget, cfg); err == nil || !strings.Contains(err.Error(), "does not match gathered evidence UID") {
 		t.Fatalf("expected replaced target UID mismatch rejected, got %v", err)
+	}
+
+	// Evidence NodeIdentity mismatch against target UpgradeOS fails ValidateRollbackTarget.
+	wrongIDRB := rbTrunc.DeepCopy()
+	wrongIDRB.Status.Rollback.NodeIdentity = "wk-1"
+	if _, err := ValidateRollbackTarget(wrongIDRB, succeededUpgrade, cfg); err == nil || !strings.Contains(err.Error(), "nodeIdentity") {
+		t.Fatalf("expected evidence nodeIdentity mismatch rejected, got %v", err)
+	}
+	emptyIDRB := rbTrunc.DeepCopy()
+	emptyIDRB.Status.Rollback.NodeIdentity = ""
+	if _, err := ComputeUpgradePlan(emptyIDRB, cfg); err == nil || !strings.Contains(err.Error(), "nodeIdentity") {
+		t.Fatalf("expected missing evidence nodeIdentity rejected by ComputeUpgradePlan, got %v", err)
+	}
+
+	// CanonicalEndpointHost normalizes IPv6 forms and hostnames.
+	if got, want := CanonicalEndpointHost("[fd00::0011]:50000"), "fd00::11"; got != want {
+		t.Fatalf("CanonicalEndpointHost IPv6 = %q, want %q", got, want)
+	}
+	if got, want := CanonicalEndpointHost("CP-1.LAN.:50000"), "cp-1.lan"; got != want {
+		t.Fatalf("CanonicalEndpointHost hostname = %q, want %q", got, want)
+	}
+
+	// Lineage validation: chain, failed-later-upgrade (with cleared fence), and double rollback.
+	earlierDisp := metav1.NewTime(now.Add(-10 * time.Minute))
+	laterDisp := metav1.NewTime(now.Add(5 * time.Minute))
+	laterDisp2 := metav1.NewTime(now.Add(10 * time.Minute))
+	earlierUpg := succeededUpgrade.DeepCopy()
+	earlierUpg.Name = "upg-os-0"
+	earlierUpg.UID = "tu-uid-upg-0"
+	earlierUpg.Status.Nodes[0].DispatchedAt = &earlierDisp
+
+	otherNodeLaterUpg := succeededUpgrade.DeepCopy()
+	otherNodeLaterUpg.Name = "upg-os-cp2"
+	otherNodeLaterUpg.UID = "tu-uid-upg-cp2"
+	otherNodeLaterUpg.Spec.Nodes = []string{"cp-2"}
+	otherNodeLaterUpg.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+		Name:         "cp-2",
+		Endpoint:     "10.0.0.2:50000",
+		Phase:        v1alpha1.TalosNodePhaseSucceeded,
+		FromVersion:  "v1.10.9",
+		ToVersion:    "v1.11.0",
+		NodeIdentity: "cp-2",
+		DispatchedAt: &laterDisp,
+	}}
+
+	laterReboot := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "reboot-cp1", Namespace: "jita", UID: "tu-uid-reboot-1"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Operation: v1alpha1.TalosOperationReboot,
+			Nodes:     []string{"cp-1"},
+		},
+		Status: v1alpha1.TalosUpgradeStatus{
+			Phase: v1alpha1.TalosUpgradePhaseSucceeded,
+			Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+				Name:         "cp-1",
+				NodeIdentity: "cp-1",
+				DispatchedAt: &laterDisp,
+			}},
+		},
+	}
+
+	undispatchedRB := rbTrunc.DeepCopy()
+	undispatchedRB.Name = "rb-undispatched"
+	undispatchedRB.UID = "tu-uid-rb-undispatched"
+	undispatchedRB.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseFailed}}
+
+	if err := ValidateRollbackLineage(rbTrunc, succeededUpgrade, []v1alpha1.TalosUpgrade{
+		*earlierUpg, *succeededUpgrade, *otherNodeLaterUpg, *laterReboot, *undispatchedRB, *rbTrunc,
+	}); err != nil {
+		t.Fatalf("expected valid lineage to pass, got %v", err)
+	}
+
+	// Scenario A (chain): B upgraded cp-1 later and RB rolled B back -> rolling back A must be refused.
+	laterUpgB := succeededUpgrade.DeepCopy()
+	laterUpgB.Name = "upg-os-b"
+	laterUpgB.UID = "tu-uid-upg-b"
+	laterUpgB.Status.Nodes[0].FromVersion = "v1.11.0"
+	laterUpgB.Status.Nodes[0].ToVersion = "v1.11.1"
+	laterUpgB.Status.Nodes[0].DispatchedAt = &laterDisp
+	rbOfB := rbTrunc.DeepCopy()
+	rbOfB.Name = "rb-of-b"
+	rbOfB.UID = "tu-uid-rb-b"
+	rbOfB.Spec.Rollback.TargetUpgrade = laterUpgB.Name
+	rbOfB.Status.Rollback.TargetUpgrade = laterUpgB.Name
+	rbOfB.Status.Rollback.TargetUpgradeUID = laterUpgB.UID
+	rbOfB.Status.Phase = v1alpha1.TalosUpgradePhaseSucceeded
+	rbOfB.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+		Name:         "cp-1",
+		NodeIdentity: "cp-1",
+		Phase:        v1alpha1.TalosNodePhaseSucceeded,
+		DispatchedAt: &laterDisp2,
+	}}
+	if err := ValidateRollbackLineage(rbTrunc, succeededUpgrade, []v1alpha1.TalosUpgrade{
+		*succeededUpgrade, *laterUpgB, *rbOfB, *rbTrunc,
+	}); err == nil || !strings.Contains(err.Error(), "later") {
+		t.Fatalf("expected chain rollback targeting A refused, got %v", err)
+	}
+
+	// Scenario B (failed later UpgradeOS with fence cleared): must be refused.
+	failedLaterC := succeededUpgrade.DeepCopy()
+	failedLaterC.Name = "upg-os-c-failed"
+	failedLaterC.UID = "tu-uid-upg-c"
+	failedLaterC.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
+	failedLaterC.Status.FenceCleared = &v1alpha1.TalosFenceClearedStatus{ClearedBy: "cf-1", ClearedAt: laterDisp2}
+	failedLaterC.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+	failedLaterC.Status.Nodes[0].DispatchedAt = &laterDisp
+	if err := ValidateRollbackLineage(rbTrunc, succeededUpgrade, []v1alpha1.TalosUpgrade{
+		*succeededUpgrade, *failedLaterC, *rbTrunc,
+	}); err == nil || !strings.Contains(err.Error(), "later UpgradeOS") {
+		t.Fatalf("expected failed later UpgradeOS (even with fence cleared) to refuse rollback, got %v", err)
+	}
+
+	// Scenario C (double rollback after ambiguous first attempt + ClearFence): must be refused.
+	priorRB := rbTrunc.DeepCopy()
+	priorRB.Name = "rb-cp-1-first"
+	priorRB.UID = "tu-uid-rb-first"
+	priorRB.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
+	priorRB.Status.FenceCleared = &v1alpha1.TalosFenceClearedStatus{ClearedBy: "cf-2", ClearedAt: laterDisp2}
+	priorRB.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+		Name:         "cp-1",
+		NodeIdentity: "cp-1",
+		Phase:        v1alpha1.TalosNodePhaseFailed,
+		DispatchedAt: &laterDisp,
+	}}
+	if err := ValidateRollbackLineage(rbTrunc, succeededUpgrade, []v1alpha1.TalosUpgrade{
+		*succeededUpgrade, *priorRB, *rbTrunc,
+	}); err == nil || !strings.Contains(err.Error(), "already had Rollback") {
+		t.Fatalf("expected second Rollback against same target refused, got %v", err)
 	}
 
 	// HasDurableSuccess recognizes Rollback node completion while Running.

@@ -4077,6 +4077,7 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 				Phase:        v1alpha1.TalosNodePhaseSucceeded,
 				FromVersion:  "v1.10.9",
 				ToVersion:    "v1.11.0",
+				NodeIdentity: "node-10.0.0.1",
 				DispatchedAt: &dispatched,
 			}},
 		},
@@ -4558,6 +4559,493 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		}
 		if unblocked.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
 			t.Fatalf("expected Rollback Succeeded after fence cleared, got %s (%s)", unblocked.Status.Phase, unblocked.Status.Message)
+		}
+	})
+
+	t.Run("lineage blocks chain, failed-later-upgrade, and double-rollback at evidence time", func(t *testing.T) {
+		later1 := metav1.NewTime(clk.Add(-5 * time.Minute))
+		later2 := metav1.NewTime(clk.Add(-2 * time.Minute))
+		clearedAt := metav1.NewTime(clk.Add(-1 * time.Minute))
+
+		cases := []struct {
+			name    string
+			extra   []client.Object
+			wantMsg string
+		}{
+			{
+				name: "chain A->B->RB->R(A)",
+				extra: []client.Object{
+					&v1alpha1.TalosUpgrade{
+						ObjectMeta: metav1.ObjectMeta{Name: "upg-os-b", Namespace: "jita", UID: "tu-uid-upg-b"},
+						Spec: v1alpha1.TalosUpgradeSpec{
+							Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+							RequesterUID: string(sa.UID),
+							Operation:    v1alpha1.TalosOperationUpgradeOS,
+							Nodes:        []string{"cp-1"},
+							UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.1"},
+						},
+						Status: v1alpha1.TalosUpgradeStatus{
+							Phase: v1alpha1.TalosUpgradePhaseSucceeded,
+							Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+								Name:         "cp-1",
+								Endpoint:     "10.0.0.1:50000",
+								Phase:        v1alpha1.TalosNodePhaseSucceeded,
+								FromVersion:  "v1.11.0",
+								ToVersion:    "v1.11.1",
+								NodeIdentity: "node-10.0.0.1",
+								DispatchedAt: &later1,
+							}},
+						},
+					},
+					&v1alpha1.TalosUpgrade{
+						ObjectMeta: metav1.ObjectMeta{Name: "rb-b", Namespace: "jita", UID: "tu-uid-rb-b"},
+						Spec: v1alpha1.TalosUpgradeSpec{
+							Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+							RequesterUID: string(sa.UID),
+							Operation:    v1alpha1.TalosOperationRollback,
+							Nodes:        []string{"cp-1"},
+							Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: "upg-os-b", ToVersion: "v1.11.0"},
+						},
+						Status: v1alpha1.TalosUpgradeStatus{
+							Phase: v1alpha1.TalosUpgradePhaseSucceeded,
+							Rollback: &v1alpha1.TalosRollbackEvidence{
+								TargetUpgrade:    "upg-os-b",
+								TargetUpgradeUID: "tu-uid-upg-b",
+								Node:             "cp-1",
+								NodeIdentity:     "node-10.0.0.1",
+							},
+							Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+								Name:         "cp-1",
+								Endpoint:     "10.0.0.1:50000",
+								Phase:        v1alpha1.TalosNodePhaseSucceeded,
+								FromVersion:  "v1.11.1",
+								ToVersion:    "v1.11.0",
+								NodeIdentity: "node-10.0.0.1",
+								DispatchedAt: &later2,
+							}},
+						},
+					},
+				},
+				wantMsg: "later",
+			},
+			{
+				name: "failed later UpgradeOS with cleared fence",
+				extra: []client.Object{
+					&v1alpha1.TalosUpgrade{
+						ObjectMeta: metav1.ObjectMeta{Name: "upg-os-c-failed", Namespace: "jita", UID: "tu-uid-upg-c"},
+						Spec: v1alpha1.TalosUpgradeSpec{
+							Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+							RequesterUID: string(sa.UID),
+							Operation:    v1alpha1.TalosOperationUpgradeOS,
+							Nodes:        []string{"cp-1"},
+							UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+						},
+						Status: v1alpha1.TalosUpgradeStatus{
+							Phase:        v1alpha1.TalosUpgradePhaseFailed,
+							FenceCleared: &v1alpha1.TalosFenceClearedStatus{ClearedBy: "cf-c", ClearedAt: clearedAt},
+							Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+								Name:         "cp-1",
+								Endpoint:     "10.0.0.1:50000",
+								Phase:        v1alpha1.TalosNodePhaseFailed,
+								FromVersion:  "v1.11.0",
+								ToVersion:    "v1.12.0",
+								NodeIdentity: "node-10.0.0.1",
+								DispatchedAt: &later1,
+							}},
+						},
+					},
+				},
+				wantMsg: "later UpgradeOS",
+			},
+			{
+				name: "double rollback after timed-out first rollback and ClearFence",
+				extra: []client.Object{
+					&v1alpha1.TalosUpgrade{
+						ObjectMeta: metav1.ObjectMeta{Name: "rb-cp-1-first", Namespace: "jita", UID: "tu-uid-rb-first"},
+						Spec: v1alpha1.TalosUpgradeSpec{
+							Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+							RequesterUID: string(sa.UID),
+							Operation:    v1alpha1.TalosOperationRollback,
+							Nodes:        []string{"cp-1"},
+							Rollback:     &v1alpha1.TalosRollbackSpec{TargetUpgrade: targetUpg.Name, ToVersion: "v1.10.9"},
+						},
+						Status: v1alpha1.TalosUpgradeStatus{
+							Phase:        v1alpha1.TalosUpgradePhaseFailed,
+							FenceCleared: &v1alpha1.TalosFenceClearedStatus{ClearedBy: "cf-r1", ClearedAt: clearedAt},
+							Rollback: &v1alpha1.TalosRollbackEvidence{
+								TargetUpgrade:    targetUpg.Name,
+								TargetUpgradeUID: targetUpg.UID,
+								Node:             "cp-1",
+								NodeIdentity:     "node-10.0.0.1",
+							},
+							Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+								Name:         "cp-1",
+								Endpoint:     "10.0.0.1:50000",
+								Phase:        v1alpha1.TalosNodePhaseFailed,
+								FromVersion:  "v1.11.0",
+								ToVersion:    "v1.10.9",
+								NodeIdentity: "node-10.0.0.1",
+								DispatchedAt: &later1,
+							}},
+						},
+					},
+				},
+				wantMsg: "already had Rollback",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fc, rbTU, _, cluster, rec := newRollbackEnv(t, targetUpg, true)
+				for _, obj := range tc.extra {
+					if err := fc.Create(context.Background(), obj); err != nil {
+						t.Fatal(err)
+					}
+				}
+				res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)})
+				if err != nil {
+					t.Fatalf("Reconcile: %v", err)
+				}
+				if res.RequeueAfter != 0 {
+					t.Fatalf("expected no busy requeue on lineage violation, got %+v", res)
+				}
+				var got v1alpha1.TalosUpgrade
+				if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+					t.Fatal(err)
+				}
+				if got.Status.Rollback != nil {
+					t.Fatalf("expected status.rollback nil on lineage violation, got %+v", got.Status.Rollback)
+				}
+				if !strings.Contains(got.Status.Message, tc.wantMsg) {
+					t.Fatalf("expected message containing %q, got %q", tc.wantMsg, got.Status.Message)
+				}
+				if len(cluster.events) != 0 {
+					t.Fatalf("expected zero mutating RPCs, got %v", cluster.events)
+				}
+			})
+		}
+	})
+
+	t.Run("lineage re-checked immediately before writing dispatch fence", func(t *testing.T) {
+		fc, rbTU, ar, cluster, rec := newRollbackEnv(t, targetUpg, true)
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(evidence): %v", err)
+		}
+		var withEv v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &withEv); err != nil {
+			t.Fatal(err)
+		}
+		parsedCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := talos.ComputeUpgradePlan(&withEv, parsedCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		granted := metav1.NewTime(clk)
+		expires := metav1.NewTime(clk.Add(30 * time.Minute))
+		ar.Status.Phase = v1alpha1.PhaseGranted
+		ar.Status.GrantRef = talos.ControllerGrantRef("jita", rbTU.Name, rbTU.UID)
+		ar.Status.GrantedAt = &granted
+		ar.Status.ExpiresAt = &expires
+		ar.Status.Approvals = []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         granted,
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: plan.Digest,
+		}}
+		if err := fc.Status().Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		withEv.Status.Phase = v1alpha1.TalosUpgradePhaseAuthorized
+		withEv.Status.AccessRequestName = ar.Name
+		withEv.Status.AccessRequestUID = ar.UID
+		withEv.Status.Grant = "talos-rollback"
+		withEv.Status.ApprovedPlanDigest = plan.Digest
+		withEv.Status.ApprovedEndpoints = plan.Endpoints
+		withEv.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+		withEv.Status.AuthorizedAt = &granted
+		withEv.Status.ExpiresAt = &expires
+		if err := fc.Status().Update(context.Background(), &withEv); err != nil {
+			t.Fatal(err)
+		}
+
+		// Inject a later dispatched UpgradeOS (with cleared fence so mutual
+		// exclusion passes) right after pre-flight bootProof read and before
+		// the pre-fence check.
+		laterDisp := metav1.NewTime(clk.Add(-1 * time.Minute))
+		injected := false
+		cluster.bootProofHook = func(ctx context.Context, ep string) (NodeBootProof, error) {
+			if !injected {
+				injected = true
+				later := &v1alpha1.TalosUpgrade{
+					ObjectMeta: metav1.ObjectMeta{Name: "upg-os-race", Namespace: "jita", UID: "tu-uid-upg-race"},
+					Spec: v1alpha1.TalosUpgradeSpec{
+						Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+						RequesterUID: string(sa.UID),
+						Operation:    v1alpha1.TalosOperationUpgradeOS,
+						Nodes:        []string{"cp-1"},
+						UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+					},
+					Status: v1alpha1.TalosUpgradeStatus{
+						Phase:        v1alpha1.TalosUpgradePhaseFailed,
+						FenceCleared: &v1alpha1.TalosFenceClearedStatus{ClearedBy: "cf-race", ClearedAt: granted},
+						Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+							Name:         "cp-1",
+							Endpoint:     "10.0.0.1:50000",
+							Phase:        v1alpha1.TalosNodePhaseFailed,
+							FromVersion:  "v1.11.0",
+							ToVersion:    "v1.12.0",
+							NodeIdentity: "node-10.0.0.1",
+							DispatchedAt: &laterDisp,
+						}},
+					},
+				}
+				if err := fc.Create(ctx, later); err != nil {
+					return NodeBootProof{}, err
+				}
+			}
+			return NodeBootProof{BootID: "boot-1-cp1", Identity: "node-10.0.0.1"}, nil
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(race): %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed && got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Failed or Cancelled when later UpgradeOS appeared before fence, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(got.Status.Nodes) > 0 && got.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected no dispatch fence written, got DispatchedAt=%v", got.Status.Nodes[0].DispatchedAt)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero Rollback RPCs when lineage broke before fence, got %v", cluster.events)
+		}
+	})
+
+	t.Run("quorum precheck excludes target by node name for differently-spelled endpoints and honors requireFullQuorum", func(t *testing.T) {
+		// Differently-spelled target endpoint: endpoints.cp-1 is hostname cp-1.lan:50000,
+		// while etcdEndpoints.cp-1 is IP 10.0.0.11:50000. cp-3 is absent and down.
+		otherNodes, otherEtcd, targetIsEtcd, targetEtcdEP := rollbackPeerAndEtcdTargets(
+			"cp-1",
+			"cp-1.lan:50000",
+			map[string]string{"cp-1": "cp-1.lan:50000", "cp-2": "10.0.0.12:50000"},
+			map[string]string{"cp-1": "10.0.0.11:50000", "cp-2": "10.0.0.12:50000"},
+		)
+		if !targetIsEtcd || targetEtcdEP != "10.0.0.11:50000" {
+			t.Fatalf("expected targetIsEtcd=true targetEtcdEP=10.0.0.11:50000, got %v %q", targetIsEtcd, targetEtcdEP)
+		}
+		if !slices.Equal(otherEtcd, []string{"10.0.0.12:50000"}) {
+			t.Fatalf("expected target 10.0.0.11:50000 excluded by node name, got otherEtcd=%v", otherEtcd)
+		}
+		if len(otherNodes) != 1 || otherNodes["cp-2"] != "10.0.0.12:50000" {
+			t.Fatalf("expected only cp-2 in otherNodes, got %v", otherNodes)
+		}
+		// With only cp-2 probed (1 healthy out of 3 voting members), quorum fails.
+		if err := validateOtherEtcdQuorum("cp-1", "cp-1", targetIsEtcd, otherEtcd, EtcdHealth{
+			Members:        3,
+			HealthyMembers: 1,
+			EndpointStatus: map[string]string{"10.0.0.12:50000": "healthy"},
+		}, true); err == nil {
+			t.Fatal("expected quorum check to fail when only 1/3 non-target voter is healthy")
+		}
+
+		// Non-canonical IPv6 form ([fd00::0011]:50000 vs [fd00::11]:50000) is also excluded.
+		_, otherEtcdV6, isEtcdV6, _ := rollbackPeerAndEtcdTargets(
+			"cp-1",
+			"[fd00::0011]:50000",
+			map[string]string{"cp-1": "[fd00::0011]:50000", "cp-2": "[fd00::12]:50000"},
+			map[string]string{"etcd-alias": "[fd00::11]:50000", "cp-2": "[fd00::12]:50000"},
+		)
+		if !isEtcdV6 || !slices.Equal(otherEtcdV6, []string{"[fd00::12]:50000"}) {
+			t.Fatalf("expected canonical IPv6 target excluded, got isEtcd=%v otherEtcd=%v", isEtcdV6, otherEtcdV6)
+		}
+
+		// Reported target hostname in HealthyHostnames fails closed even if aliased.
+		if err := validateOtherEtcdQuorum("cp-1", "cp-1", true, []string{"10.0.0.11:50000", "10.0.0.12:50000"}, EtcdHealth{
+			Members:          3,
+			HealthyMembers:   2,
+			HealthyHostnames: map[string]struct{}{"cp-1": {}, "cp-2": {}},
+			EndpointStatus:   map[string]string{"10.0.0.11:50000": "healthy", "10.0.0.12:50000": "healthy"},
+		}, true); err == nil || !strings.Contains(err.Error(), "included target node") {
+			t.Fatalf("expected target hostname in HealthyHostnames rejected, got %v", err)
+		}
+
+		// requireFullQuorum=true rejects degraded 5-node cluster (3/4 peers healthy, 5 total);
+		// requireFullQuorum=false allows it because 3 > 5/2 preserves majority without target.
+		fiveNodeDegraded := EtcdHealth{
+			Members:        5,
+			HealthyMembers: 3,
+			EndpointStatus: map[string]string{
+				"10.0.0.2:50000": "healthy",
+				"10.0.0.3:50000": "healthy",
+				"10.0.0.4:50000": "healthy",
+			},
+		}
+		peers3 := []string{"10.0.0.2:50000", "10.0.0.3:50000", "10.0.0.4:50000"}
+		if err := validateOtherEtcdQuorum("cp-1", "cp-1", true, peers3, fiveNodeDegraded, true); err == nil || !strings.Contains(err.Error(), "degraded") {
+			t.Fatalf("expected requireFullQuorum=true to reject 3/4 healthy peers in 5-node cluster, got %v", err)
+		}
+		if err := validateOtherEtcdQuorum("cp-1", "cp-1", true, peers3, fiveNodeDegraded, false); err != nil {
+			t.Fatalf("expected requireFullQuorum=false to allow 3/5 healthy peers without target, got %v", err)
+		}
+
+		// Worker rollback (targetIsEtcdMember=false) requires all 3/3 voters when requireFullQuorum=true,
+		// and allows 2/3 when requireFullQuorum=false.
+		workerDegraded := EtcdHealth{
+			Members:        3,
+			HealthyMembers: 2,
+			EndpointStatus: map[string]string{"10.0.0.1:50000": "healthy", "10.0.0.2:50000": "healthy"},
+		}
+		if err := validateOtherEtcdQuorum("wk-1", "wk-1", false, []string{"10.0.0.1:50000", "10.0.0.2:50000"}, workerDegraded, true); err == nil || !strings.Contains(err.Error(), "degraded") {
+			t.Fatalf("expected requireFullQuorum=true on worker rollback to require 3/3 voters, got %v", err)
+		}
+		if err := validateOtherEtcdQuorum("wk-1", "wk-1", false, []string{"10.0.0.1:50000", "10.0.0.2:50000"}, workerDegraded, false); err != nil {
+			t.Fatalf("expected requireFullQuorum=false on worker rollback to allow 2/3 voters, got %v", err)
+		}
+
+		// End-to-end reconciler check with differently-spelled endpoints: cp-1 is
+		// cp-1.lan:50000 in endpoints and 10.0.0.11:50000 in etcdEndpoints; cp-3 is
+		// missing from config and down -> reconciler probes only cp-2 and fails.
+		diffCfgRaw, err := json.Marshal(map[string]any{
+			"mode":          "controller",
+			"operation":     "Rollback",
+			"endpoints":     map[string]string{"cp-1": "cp-1.lan:50000", "cp-2": "10.0.0.12:50000"},
+			"etcdEndpoints": map[string]string{"cp-1": "10.0.0.11:50000", "cp-2": "10.0.0.12:50000"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		diffTarget := targetUpg.DeepCopy()
+		diffTarget.Status.Nodes[0].Endpoint = "cp-1.lan:50000"
+		diffTarget.Status.Nodes[0].NodeIdentity = "node-cp-1.lan"
+		fc, rbTU, _, cluster, rec := newRollbackEnv(t, diffTarget, false)
+		var curAC v1alpha1.AccessCatalog
+		if err := fc.Get(context.Background(), types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &curAC); err != nil {
+			t.Fatal(err)
+		}
+		curAC.Spec.Grants[0].Config = &apiextensionsv1.JSON{Raw: diffCfgRaw}
+		if err := fc.Update(context.Background(), &curAC); err != nil {
+			t.Fatal(err)
+		}
+		cluster.versions["cp-1.lan:50000"] = "v1.11.0"
+		cluster.versions["10.0.0.12:50000"] = "v1.10.9"
+		var probedEtcd []string
+		cluster.etcdHealthHook = func(_ context.Context, eps []string) (EtcdHealth, error) {
+			probedEtcd = slices.Clone(eps)
+			return EtcdHealth{
+				Members:        3,
+				HealthyMembers: len(eps),
+				EndpointStatus: map[string]string{"10.0.0.12:50000": "healthy"},
+			}, nil
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(differently-spelled): %v", err)
+		}
+		if !slices.Equal(probedEtcd, []string{"10.0.0.12:50000"}) {
+			t.Fatalf("expected only cp-2 probed in EtcdHealth (never cp-1's 10.0.0.11:50000), got %v", probedEtcd)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Rollback != nil || !strings.Contains(got.Status.Message, "would lose quorum") {
+			t.Fatalf("expected quorum failure with only 1/3 non-target voter healthy, got ev=%+v msg=%q", got.Status.Rollback, got.Status.Message)
+		}
+	})
+
+	t.Run("node identity mismatch rejected at evidence time and at dispatch time", func(t *testing.T) {
+		// Evidence time: endpoint 10.0.0.1:50000 now belongs to wk-1, while target
+		// UpgradeOS recorded node-10.0.0.1 -> refused before writing evidence.
+		fc, rbTU, _, cluster, rec := newRollbackEnv(t, targetUpg, true)
+		cluster.identities = map[string]string{"10.0.0.1:50000": "wk-1"}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+			t.Fatalf("Reconcile(evidence mismatch): %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Rollback != nil {
+			t.Fatalf("expected status.rollback nil on nodeIdentity mismatch, got %+v", got.Status.Rollback)
+		}
+		if !strings.Contains(got.Status.Message, "identifies as \"wk-1\"") {
+			t.Fatalf("expected nodeIdentity mismatch message, got %q", got.Status.Message)
+		}
+
+		// Dispatch time: evidence matched node-10.0.0.1, then endpoint remaps to
+		// wk-1 before dispatch -> refused without fence or RPC.
+		fc2, rbTU2, ar2, cluster2, rec2 := newRollbackEnv(t, targetUpg, true)
+		if _, err := rec2.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU2)}); err != nil {
+			t.Fatalf("Reconcile(evidence ok): %v", err)
+		}
+		var withEv v1alpha1.TalosUpgrade
+		if err := fc2.Get(context.Background(), client.ObjectKeyFromObject(rbTU2), &withEv); err != nil {
+			t.Fatal(err)
+		}
+		parsedCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := talos.ComputeUpgradePlan(&withEv, parsedCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		granted := metav1.NewTime(clk)
+		expires := metav1.NewTime(clk.Add(30 * time.Minute))
+		ar2.Status.Phase = v1alpha1.PhaseGranted
+		ar2.Status.GrantRef = talos.ControllerGrantRef("jita", rbTU2.Name, rbTU2.UID)
+		ar2.Status.GrantedAt = &granted
+		ar2.Status.ExpiresAt = &expires
+		ar2.Status.Approvals = []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         granted,
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: plan.Digest,
+		}}
+		if err := fc2.Status().Update(context.Background(), ar2); err != nil {
+			t.Fatal(err)
+		}
+		withEv.Status.Phase = v1alpha1.TalosUpgradePhaseAuthorized
+		withEv.Status.AccessRequestName = ar2.Name
+		withEv.Status.AccessRequestUID = ar2.UID
+		withEv.Status.Grant = "talos-rollback"
+		withEv.Status.ApprovedPlanDigest = plan.Digest
+		withEv.Status.ApprovedEndpoints = plan.Endpoints
+		withEv.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+		withEv.Status.AuthorizedAt = &granted
+		withEv.Status.ExpiresAt = &expires
+		if err := fc2.Status().Update(context.Background(), &withEv); err != nil {
+			t.Fatal(err)
+		}
+
+		cluster2.identities = map[string]string{"10.0.0.1:50000": "wk-1"}
+		if _, err := rec2.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU2)}); err != nil {
+			t.Fatalf("Reconcile(dispatch identity mismatch): %v", err)
+		}
+		var failed v1alpha1.TalosUpgrade
+		if err := fc2.Get(context.Background(), client.ObjectKeyFromObject(rbTU2), &failed); err != nil {
+			t.Fatal(err)
+		}
+		if failed.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed on dispatch identity mismatch, got %s (%s)", failed.Status.Phase, failed.Status.Message)
+		}
+		if !strings.Contains(failed.Status.Message, "identifies as \"wk-1\"") {
+			t.Fatalf("expected identity mismatch failure message, got %q", failed.Status.Message)
+		}
+		if len(failed.Status.Nodes) > 0 && failed.Status.Nodes[0].DispatchedAt != nil {
+			t.Fatalf("expected no dispatch fence written on identity mismatch, got %v", failed.Status.Nodes[0].DispatchedAt)
+		}
+		if len(cluster2.events) != 0 {
+			t.Fatalf("expected zero Rollback RPCs on identity mismatch, got %v", cluster2.events)
 		}
 	})
 }

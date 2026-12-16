@@ -73,11 +73,13 @@ const (
 
 // EtcdHealth summarizes etcd cluster voting membership and healthy voter count.
 type EtcdHealth struct {
-	Members        int
-	HealthyMembers int
-	MemberDetails  []string
-	EndpointStatus map[string]string
-	Errors         []string
+	Members          int
+	HealthyMembers   int
+	MemberDetails    []string
+	EndpointStatus   map[string]string
+	Errors           []string
+	VoterHostnames   map[string]struct{}
+	HealthyHostnames map[string]struct{}
 }
 
 // UpgradeK8sRequest parameterizes a bounded cluster-wide Kubernetes upgrade.
@@ -1017,6 +1019,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 	}
 
 	var expectedVoters map[uint64]struct{}
+	var expectedVoterHostnamesByID map[uint64]string
 	var memberDetails []string
 	var memberErrs []string
 	for _, ep := range endpoints {
@@ -1027,6 +1030,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 			continue
 		}
 		voters := make(map[uint64]struct{})
+		hostnamesByID := make(map[uint64]string)
 		var details []string
 		for _, msg := range membersResp.GetMessages() {
 			for _, m := range msg.GetMembers() {
@@ -1034,6 +1038,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 					voters[m.GetId()] = struct{}{}
 					label := fmt.Sprintf("id=%x", m.GetId())
 					if h := strings.TrimSpace(m.GetHostname()); h != "" {
+						hostnamesByID[m.GetId()] = h
 						label = fmt.Sprintf("%s(id=%x)", h, m.GetId())
 					}
 					details = append(details, label)
@@ -1046,21 +1051,37 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 		}
 		if expectedVoters == nil {
 			expectedVoters = voters
+			expectedVoterHostnamesByID = hostnamesByID
 			slices.Sort(details)
 			memberDetails = details
-		} else if !uint64SetsEqual(expectedVoters, voters) {
-			return EtcdHealth{}, fmt.Errorf("etcd voting membership disagreement detected at %s", ep)
+		} else {
+			if !uint64SetsEqual(expectedVoters, voters) {
+				return EtcdHealth{}, fmt.Errorf("etcd voting membership disagreement detected at %s", ep)
+			}
+			for id, h := range hostnamesByID {
+				if expectedVoterHostnamesByID[id] == "" {
+					expectedVoterHostnamesByID[id] = h
+				}
+			}
 		}
 	}
 	if len(expectedVoters) == 0 {
 		return EtcdHealth{}, fmt.Errorf("unable to query etcd voting membership from any endpoint: %s", strings.Join(memberErrs, "; "))
 	}
 
+	voterHostnames := make(map[string]struct{}, len(expectedVoterHostnamesByID))
+	for _, h := range expectedVoterHostnamesByID {
+		if h != "" {
+			voterHostnames[h] = struct{}{}
+		}
+	}
 	health := EtcdHealth{
-		Members:        len(expectedVoters),
-		MemberDetails:  memberDetails,
-		EndpointStatus: make(map[string]string, len(endpoints)),
-		Errors:         memberErrs,
+		Members:          len(expectedVoters),
+		MemberDetails:    memberDetails,
+		EndpointStatus:   make(map[string]string, len(endpoints)),
+		Errors:           memberErrs,
+		VoterHostnames:   voterHostnames,
+		HealthyHostnames: make(map[string]struct{}, len(expectedVoters)),
 	}
 	healthyVoterIDs := make(map[uint64]struct{}, len(expectedVoters))
 	var agreedLeader uint64
@@ -1104,6 +1125,9 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 				return EtcdHealth{}, fmt.Errorf("etcd leader disagreement: %d vs %d at %s", agreedLeader, ms.GetLeader(), ep)
 			}
 			healthyVoterIDs[ms.GetMemberId()] = struct{}{}
+			if h := expectedVoterHostnamesByID[ms.GetMemberId()]; h != "" {
+				health.HealthyHostnames[h] = struct{}{}
+			}
 			role := "follower"
 			if ms.GetMemberId() == ms.GetLeader() {
 				role = "leader"

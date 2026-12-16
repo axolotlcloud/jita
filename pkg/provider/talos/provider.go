@@ -281,6 +281,13 @@ func (p *Provider) validateRollbackTarget(ctx context.Context, tu *v1alpha1.Talo
 	if _, err := ValidateRollbackTarget(tu, &target, cfg); err != nil {
 		return fmt.Errorf("%w: %w", sentinel, err)
 	}
+	var allUpgrades v1alpha1.TalosUpgradeList
+	if err := p.reader().List(ctx, &allUpgrades, client.InNamespace(tu.Namespace)); err != nil {
+		return err
+	}
+	if err := ValidateRollbackLineage(tu, &target, allUpgrades.Items); err != nil {
+		return fmt.Errorf("%w: %w", sentinel, err)
+	}
 	return nil
 }
 
