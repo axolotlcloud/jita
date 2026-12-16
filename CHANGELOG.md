@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0](https://github.com/axolotlcloud/jita/compare/v0.2.1...v0.3.0) (2026-12-16)
+
+
+### Features
+
+* add provider-agnostic short-lived credential delivery ([#17](https://github.com/axolotlcloud/jita/issues/17)) ([00c0ba8](https://github.com/axolotlcloud/jita/commit/00c0ba830136a5d0c67537dd19b8f7be91325304))
+* **provider:** add talos access provider ([#18](https://github.com/axolotlcloud/jita/issues/18)) ([cd600a4](https://github.com/axolotlcloud/jita/commit/cd600a4688919983105384e397ae2e470727399e))
+* **talos:** add tier 2 talosupgrade controller ([#19](https://github.com/axolotlcloud/jita/issues/19)) ([9f02a97](https://github.com/axolotlcloud/jita/commit/9f02a97f1782fe12ecfa2e30b1e8c207c8fde312))
+
 ## [0.2.1](https://github.com/axolotlcloud/jita/compare/v0.2.0...v0.2.1) (2026-12-12)
 
 
