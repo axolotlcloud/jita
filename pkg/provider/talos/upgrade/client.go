@@ -1705,7 +1705,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	// kube-proxy DaemonSet + per-node pods, authoritative coredns Deployment +
 	// pods, and ALL node kubelets, validating every version against
 	// no-downgrade, maxMinorStep, and maxVersion before making any Talos RPC.
-	componentVersions, observedAddons, _, err := inspectEnabledComponents(ctx, inspectCS, pinned, pinnedAddons{}, false)
+	componentVersions, observedAddons, componentsConverged, err := inspectEnabledComponents(ctx, inspectCS, pinned, pinnedAddons{}, false)
 	if err != nil {
 		return "", "", err
 	}
@@ -1745,7 +1745,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 		addons.merge(extractAddonsFromManifests(objs))
 	}
 
-	if allVersionsAtTarget {
+	if allVersionsAtTarget && componentsConverged {
 		addonsConverged := true
 		if addons.expectKubeProxy || addons.expectCoreDNS || addons.expectedCoreDNSImage != "" {
 			if _, _, converged, cErr := inspectEnabledComponents(ctx, inspectCS, pinned, addons, false); cErr != nil {
@@ -2318,26 +2318,27 @@ func runningContainerImage(pod *corev1.Pod, container corev1.Container) (string,
 		pod.Name, container.Name)
 }
 
-func runningContainerVersion(pod *corev1.Pod, container corev1.Container) (talos.Semver, error) {
+func runningContainerVersion(pod *corev1.Pod, container corev1.Container) (talos.Semver, bool, error) {
 	specVer, err := talos.ExtractImageVersion(container.Image)
 	if err != nil {
-		return talos.Semver{}, fmt.Errorf("parse spec image %q on kube-system pod %s container %s: %w",
+		return talos.Semver{}, false, fmt.Errorf("parse spec image %q on kube-system pod %s container %s: %w",
 			container.Image, pod.Name, container.Name, err)
 	}
 	runningImg, err := runningContainerImage(pod, container)
 	if err != nil {
-		return talos.Semver{}, err
+		return talos.Semver{}, false, err
 	}
 	runVer, err := talos.ExtractImageVersion(runningImg)
 	if err != nil {
-		return talos.Semver{}, fmt.Errorf("parse running container image %q on kube-system pod %s container %s: %w",
+		return talos.Semver{}, false, fmt.Errorf("parse running container image %q on kube-system pod %s container %s: %w",
 			runningImg, pod.Name, container.Name, err)
 	}
 	if runVer.Compare(specVer) != 0 {
-		return talos.Semver{}, fmt.Errorf("kube-system pod %s container %s spec version %s differs from running version %s",
+		return talos.Semver{}, false, fmt.Errorf("kube-system pod %s container %s spec version %s differs from running version %s",
 			pod.Name, container.Name, specVer, runVer)
 	}
-	return runVer, nil
+	digestPinned := strings.Contains(container.Image, "@") || strings.Contains(runningImg, "@")
+	return runVer, digestPinned, nil
 }
 
 // inspectEnabledComponents verifies:
@@ -2454,6 +2455,7 @@ func inspectEnabledComponentsWithReader(
 	proxyByNode := make(map[string]talos.Semver)
 	var coreDNSPodImages []string
 	var versions []talos.Semver
+	converged := true
 
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -2470,16 +2472,30 @@ func inspectEnabledComponentsWithReader(
 				if !onPinnedCP {
 					continue
 				}
-				v, vErr := runningContainerVersion(pod, c)
+				v, digestPinned, vErr := runningContainerVersion(pod, c)
 				if vErr != nil {
 					return nil, observed, false, vErr
+				}
+				if digestPinned {
+					converged = false
+					if requireConverged {
+						return nil, observed, false, fmt.Errorf("kube-system pod %s container %s uses digest-pinned image %q; target version convergence is not proven",
+							pod.Name, c.Name, c.Image)
+					}
 				}
 				versions = append(versions, v)
 				comps[c.Name] = true
 			case c.Name == "kube-proxy" && isProxyPod:
-				v, vErr := runningContainerVersion(pod, c)
+				v, digestPinned, vErr := runningContainerVersion(pod, c)
 				if vErr != nil {
 					return nil, observed, false, vErr
+				}
+				if digestPinned {
+					converged = false
+					if requireConverged {
+						return nil, observed, false, fmt.Errorf("kube-system pod %s container %s uses digest-pinned image %q; target version convergence is not proven",
+							pod.Name, c.Name, c.Image)
+					}
 				}
 				versions = append(versions, v)
 				if pod.Spec.NodeName != "" {
@@ -2532,6 +2548,12 @@ func inspectEnabledComponentsWithReader(
 				if vErr != nil {
 					return nil, observed, false, fmt.Errorf("parse kube-proxy DaemonSet image %q: %w", c.Image, vErr)
 				}
+				if strings.Contains(c.Image, "@") {
+					converged = false
+					if requireConverged {
+						return nil, observed, false, fmt.Errorf("kube-system/kube-proxy DaemonSet uses digest-pinned image %q; target version convergence is not proven", c.Image)
+					}
+				}
 				dsSpecVer = &v
 				versions = append(versions, v)
 				break
@@ -2552,7 +2574,6 @@ func inspectEnabledComponentsWithReader(
 	}
 
 	// Authoritative CoreDNS Deployment check.
-	coreDNSConverged := true
 	if coreDNSDeploy != nil {
 		expectedReplicas := int32(1)
 		if coreDNSDeploy.Spec.Replicas != nil {
@@ -2592,14 +2613,14 @@ func inspectEnabledComponentsWithReader(
 			}
 		}
 		if expected.expectedCoreDNSImage != "" && deployImg != expected.expectedCoreDNSImage {
-			coreDNSConverged = false
+			converged = false
 			if requireConverged {
 				return nil, observed, false, fmt.Errorf("kube-system/coredns runs image %q (expected bootstrap manifest image %q)", deployImg, expected.expectedCoreDNSImage)
 			}
 		}
 	}
 
-	return versions, observed, coreDNSConverged, nil
+	return versions, observed, converged, nil
 }
 
 func waitForK8sConverged(

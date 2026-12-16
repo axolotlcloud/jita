@@ -2496,7 +2496,7 @@ func TestLiveClientServicesHealthy(t *testing.T) {
 	}
 }
 
-func TestUpgradeK8sAcceptsDigestPinnedComponentImages(t *testing.T) {
+func TestUpgradeK8sDigestPinnedComponentsNotConverged(t *testing.T) {
 	ctx := context.Background()
 	digest := "@sha256:" + strings.Repeat("a", 64)
 	cpNode := k8sNodeWithIP("cp-1", "127.0.0.1", "v1.34.0", true)
@@ -2505,49 +2505,92 @@ func TestUpgradeK8sAcceptsDigestPinnedComponentImages(t *testing.T) {
 		cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.34.0"+digest),
 		cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0"+digest),
 	}
+	cleanCPPods := []corev1.Pod{
+		cpPod("kube-apiserver-cp-1", "kube-apiserver", "registry.k8s.io/kube-apiserver:v1.34.0"),
+		cpPod("kube-controller-manager-cp-1", "kube-controller-manager", "registry.k8s.io/kube-controller-manager:v1.34.0"),
+		cpPod("kube-scheduler-cp-1", "kube-scheduler", "registry.k8s.io/kube-scheduler:v1.34.0"),
+	}
 
-	// 1. Convergence check accepts digest-pinned control-plane static pods and
-	// kube-proxy DaemonSet/Pod images.
 	dsUID := types.UID("kube-proxy-ds-uid")
-	proxyDS := &appsv1.DaemonSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "kube-proxy", Namespace: "kube-system", UID: dsUID, Generation: 1},
-		Spec: appsv1.DaemonSetSpec{
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-proxy"}},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-proxy"}},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "kube-proxy", Image: "registry.k8s.io/kube-proxy:v1.34.0" + digest}},
+	makeProxyDS := func(img string) *appsv1.DaemonSet {
+		return &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "kube-proxy", Namespace: "kube-system", UID: dsUID, Generation: 1},
+			Spec: appsv1.DaemonSetSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-proxy"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-proxy"}},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "kube-proxy", Image: img}},
+					},
 				},
 			},
-		},
-		Status: appsv1.DaemonSetStatus{
-			ObservedGeneration:     1,
-			DesiredNumberScheduled: 1,
-			UpdatedNumberScheduled: 1,
-			NumberReady:            1,
-		},
+			Status: appsv1.DaemonSetStatus{
+				ObservedGeneration:     1,
+				DesiredNumberScheduled: 1,
+				UpdatedNumberScheduled: 1,
+				NumberReady:            1,
+			},
+		}
 	}
-	proxyPod := cpPod("kube-proxy-abc", "kube-proxy", "registry.k8s.io/kube-proxy:v1.34.0"+digest)
-	proxyPod.Labels = map[string]string{"k8s-app": "kube-proxy"}
-	isCtrl := true
-	proxyPod.OwnerReferences = []metav1.OwnerReference{{
-		APIVersion: "apps/v1",
-		Kind:       "DaemonSet",
-		Name:       "kube-proxy",
-		UID:        dsUID,
-		Controller: &isCtrl,
-	}}
-	cs := k8sfake.NewClientset(&cpNode, &cpPods[0], &cpPods[1], &cpPods[2], proxyDS, &proxyPod)
+	makeProxyPod := func(img string) corev1.Pod {
+		p := cpPod("kube-proxy-abc", "kube-proxy", img)
+		p.Labels = map[string]string{"k8s-app": "kube-proxy"}
+		isCtrl := true
+		p.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "apps/v1",
+			Kind:       "DaemonSet",
+			Name:       "kube-proxy",
+			UID:        dsUID,
+			Controller: &isCtrl,
+		}}
+		return p
+	}
+
+	proxyDSDigest := makeProxyDS("registry.k8s.io/kube-proxy:v1.34.0" + digest)
+	proxyPodDigest := makeProxyPod("registry.k8s.io/kube-proxy:v1.34.0" + digest)
+	allowed := map[string]string{"cp-1": "127.0.0.1:50000"}
 	targetVer, err := talos.ParseSemver("v1.34.0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyK8sConverged(ctx, cs, map[string]string{"cp-1": "127.0.0.1:50000"}, nil, targetVer, pinnedAddons{expectKubeProxy: true}); err != nil {
-		t.Fatalf("verifyK8sConverged rejected digest-pinned K8s component images: %v", err)
+
+	// 1. Preflight inspection (requireConverged=false) still parses digest-pinned
+	// versions so existing clusters can be upgraded, but marks converged=false.
+	csDigestAll := k8sfake.NewClientset(&cpNode, &cpPods[0], &cpPods[1], &cpPods[2], proxyDSDigest, &proxyPodDigest)
+	pinned, _, err := inspectClusterNodesForUpgradeK8s(ctx, csDigestAll, allowed)
+	if err != nil {
+		t.Fatalf("inspectClusterNodes: %v", err)
+	}
+	versions, _, converged, err := inspectEnabledComponents(ctx, csDigestAll, pinned, pinnedAddons{expectKubeProxy: true}, false)
+	if err != nil {
+		t.Fatalf("preflight inspectEnabledComponents rejected digest-pinned images: %v", err)
+	}
+	if len(versions) == 0 {
+		t.Fatal("expected parsed versions during preflight")
+	}
+	if converged {
+		t.Fatal("expected converged=false for digest-pinned component images")
 	}
 
-	// 2. End-to-end UpgradeK8s dry-run preflight also accepts digest-pinned
-	// control-plane static pod images.
+	// 2. Post-rollout verifyK8sConverged rejects digest-pinned control-plane
+	// static pods even when their tag matches targetVer.
+	if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&cpNode, &cpPods[0], &cpPods[1], &cpPods[2]), allowed, nil, targetVer, pinnedAddons{}); err == nil || !strings.Contains(err.Error(), "digest-pinned") {
+		t.Fatalf("expected verifyK8sConverged to reject digest-pinned control-plane pod, got %v", err)
+	}
+
+	// 3. Post-rollout verifyK8sConverged rejects digest-pinned kube-proxy pod or
+	// DaemonSet even when control-plane pods are clean.
+	if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&cpNode, &cleanCPPods[0], &cleanCPPods[1], &cleanCPPods[2], proxyDSDigest, &proxyPodDigest), allowed, nil, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "digest-pinned") {
+		t.Fatalf("expected verifyK8sConverged to reject digest-pinned kube-proxy, got %v", err)
+	}
+	proxyPodClean := makeProxyPod("registry.k8s.io/kube-proxy:v1.34.0")
+	if err := verifyK8sConverged(ctx, k8sfake.NewClientset(&cpNode, &cleanCPPods[0], &cleanCPPods[1], &cleanCPPods[2], proxyDSDigest, &proxyPodClean), allowed, nil, targetVer, pinnedAddons{expectKubeProxy: true}); err == nil || !strings.Contains(err.Error(), "digest-pinned") {
+		t.Fatalf("expected verifyK8sConverged to reject digest-pinned kube-proxy DaemonSet, got %v", err)
+	}
+
+	// 4. End-to-end UpgradeK8s dry-run with digest-pinned component images at
+	// v1.34.0@sha256:... targeting v1.34.0 must NOT take the no-op early-return
+	// skip ("already at Kubernetes").
 	pki := newTestPKI(t)
 	coreState := inmem.NewState()
 	svc := &fakeMachineServer{version: "v1.14.8"}
@@ -2561,18 +2604,18 @@ func TestUpgradeK8sAcceptsDigestPinnedComponentImages(t *testing.T) {
 	}
 	defer cleanup()
 
-	fromVer, _, err := cli.UpgradeK8s(ctx, UpgradeK8sRequest{
+	fromVer, summary, err := cli.UpgradeK8s(ctx, UpgradeK8sRequest{
 		ControlPlaneEndpoint: addr,
 		AllowedEndpoints:     map[string]string{"cp-1": addr},
 		ToVersion:            "v1.34.0",
 		DryRun:               true,
 		MaxMinorStep:         1,
 	})
-	if err != nil {
-		t.Fatalf("expected UpgradeK8s dry-run with digest-pinned component images to succeed, got %v", err)
+	if strings.Contains(summary, "already at Kubernetes") {
+		t.Fatalf("UpgradeK8s must not take the already-at-target no-op skip for digest-pinned images (fromVer=%q summary=%q err=%v)", fromVer, summary, err)
 	}
 	if fromVer != "v1.34.0" {
-		t.Fatalf("fromVer = %q, want v1.34.0", fromVer)
+		t.Fatalf("fromVer = %q, want v1.34.0 (err=%v)", fromVer, err)
 	}
 }
 
