@@ -52,10 +52,11 @@
 {{/* The confirmation form body, used in dialogs and on the no-script confirm page. */}}
 {{define "confirmform"}}{{$r := .R}}
 <form method="post" action="/requests/{{$r.Name}}/{{.Action}}" class="confirm-form">
-  {{template "formfields" .}}<input type="hidden" name="confirm" value="1">
+  {{template "formfields" .}}<input type="hidden" name="confirm" value="1">{{if and (eq .Action "approve") $r.PlanDigest}}<input type="hidden" name="planDigest" value="{{$r.PlanDigest}}">{{end}}
   {{if eq .Action "approve"}}
     <h2 class="confirm-title" id="{{.Action}}-{{$r.Name}}-title">Approve {{$r.Grant}}?</h2>
     <p class="confirm-text"><span class="mono">{{$r.Requester}}</span> gets <strong>{{$r.Grant}}</strong> {{template "scope" $r}} for <strong>{{$r.Duration}}</strong>.</p>
+    {{if $r.TargetDetails}}<dl class="facts">{{range $r.TargetDetails}}<div><dt>{{.Label}}</dt><dd{{if .Mono}} class="mono"{{end}}>{{.Value}}</dd></div>{{end}}</dl>{{end}}
     {{if $r.MatchedClaims}}<p class="muted">Approving via <span class="mono">{{$r.MatchedClaims}}</span>.</p>{{end}}
     {{if $r.NoTarget}}
       <div class="callout callout-high">{{template "i-alert"}}<div><strong>This grant has no target and reaches the whole cluster.</strong></div></div>
@@ -108,6 +109,7 @@
   <dl class="facts">
     <div><dt>Requester</dt><dd class="mono">{{$r.Requester}}</dd></div>
     <div><dt>Duration</dt><dd>{{$r.Duration}}</dd></div>
+    {{range $r.TargetDetails}}<div><dt>{{.Label}}</dt><dd{{if .Mono}} class="mono"{{end}}>{{.Value}}</dd></div>{{end}}
     {{if and (eq .Return "active") $r.ExpiresAt}}<div><dt>Ends</dt><dd class="num"><time datetime="{{iso $r.ExpiresAt}}" data-until="{{iso $r.ExpiresAt}}">{{left $r.ExpiresAt}}</time></dd></div>
     <div><dt>Approved by</dt><dd>{{template "approver" $r}}</dd></div>
     {{else}}<div><dt>Requested</dt><dd class="num"><time datetime="{{iso $r.Created}}" data-since="{{iso $r.Created}}" title="{{clock $r.Created}}">{{ago $r.Created}}</time></dd></div>{{end}}

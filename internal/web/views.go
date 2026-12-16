@@ -2,6 +2,8 @@ package web
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -10,11 +12,14 @@ import (
 	"strings"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
 const (
@@ -69,6 +74,14 @@ type approvalView struct {
 	IsSelf      bool
 }
 
+// detailFact is a resolved label/value pair shown to approvers (for example
+// the bound TalosUpgrade operation, nodes/endpoints, version/image, and mode).
+type detailFact struct {
+	Label string
+	Value string
+	Mono  bool
+}
+
 // requestView is an AccessRequest prepared for display. Every string that
 // came from the requester has been cleaned of control and bidirectional
 // formatting characters and is escaped by html/template.
@@ -82,6 +95,8 @@ type requestView struct {
 	GrantUnavailableReason string
 	Target                 string
 	TargetLabel            string
+	TargetDetails          []detailFact
+	PlanDigest             string
 	Duration               string
 	DurationSeconds        int64
 	Reason                 string
@@ -117,12 +132,12 @@ type requestView struct {
 	BlockedActionLabel string
 }
 
-func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, providers map[string]*v1alpha1.AccessProvider, v *viewer, reasonRunes int) requestView {
+func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, providers map[string]*v1alpha1.AccessProvider, v *viewer, reasonRunes int) requestView {
 	rv := requestView{
 		Name:        ar.Name,
 		Requester:   notify.Clean(ar.Spec.Requester.Namespace+"/"+ar.Spec.Requester.Name, 200),
 		Grant:       ar.Spec.Grant,
-		Target:      notify.Clean(ar.Spec.Target, 63),
+		Target:      notify.Clean(ar.Spec.Target, 128),
 		TargetLabel: "Target",
 		Phase:       string(ar.Status.Phase),
 		Created:     ar.CreationTimestamp.Time,
@@ -147,6 +162,8 @@ func (s *Server) viewRequest(ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCata
 		if accepted, acceptReason, acceptMsg := catalog.GrantAccepted(ap, grant, ac); !accepted {
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = formatGrantUnavailableReason(grant.Provider, acceptReason, acceptMsg)
+		} else {
+			s.populateTalosUpgradeDetails(ctx, ar, grant, &rv)
 		}
 	}
 	d := grant.DefaultDuration.Duration
@@ -242,6 +259,277 @@ func formatGrantUnavailableReason(provider, reason, message string) string {
 		return fmt.Sprintf("This grant is unavailable (%s).", notify.Clean(reason, 64))
 	}
 	return fmt.Sprintf("This grant isn't accepted by AccessProvider %q.", notify.Clean(provider, 64))
+}
+
+// populateTalosUpgradeDetails resolves a controller-mode Talos grant's bound
+// TalosUpgrade object (<name>@<uid>) from the API server so approvers see the
+// exact operation, nodes/endpoints, image/version, mode, and UID before
+// approving, and blocks approval if the bound object is missing or replaced.
+func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant, rv *requestView) {
+	if grant.Provider != talos.ProviderName {
+		return
+	}
+	cfg, err := talos.ParseConfig(grant)
+	if err != nil || cfg.EffectiveMode() != talos.ModeController {
+		return
+	}
+	rv.TargetLabel = "TalosUpgrade"
+
+	tuName, targetUID, err := talos.ParseControllerTarget(ar.Spec.Target)
+	if err != nil {
+		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = "Target is not a valid TalosUpgrade <name>@<uid> reference."
+		}
+		return
+	}
+
+	if s.store.API == nil {
+		return
+	}
+	var tu v1alpha1.TalosUpgrade
+	if err := s.store.API.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: tuName}, &tu); err != nil {
+		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+			rv.GrantUnavailable = true
+			if apierrors.IsNotFound(err) {
+				rv.GrantUnavailableReason = fmt.Sprintf("Bound TalosUpgrade %q no longer exists.", notify.Clean(tuName, 64))
+			} else {
+				rv.GrantUnavailableReason = "Could not load the bound TalosUpgrade from the cluster."
+			}
+		}
+		return
+	}
+
+	if tu.UID != targetUID || !tu.DeletionTimestamp.IsZero() {
+		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = fmt.Sprintf("Bound TalosUpgrade %q UID does not match the requested UID (object was replaced or deleted).", notify.Clean(tuName, 64))
+		}
+		return
+	}
+
+	// Validate binding (skip snapshot directory check since web does not hold
+	// the controller's local snapshot filesystem flag).
+	snapshotDir := ""
+	if tu.Spec.Operation == v1alpha1.TalosOperationEtcdSnapshot {
+		snapshotDir = "/configured-in-controller"
+	}
+	if err := talos.ValidateUpgradeBinding(&tu, ar, cfg, snapshotDir); err != nil {
+		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = "Bound TalosUpgrade failed validation: " + notify.Clean(err.Error(), 200)
+		}
+		return
+	}
+	plan, err := talos.ComputeUpgradePlan(&tu, cfg)
+	if err != nil {
+		if errors.Is(err, talos.ErrClearFenceEvidencePending) {
+			facts := []detailFact{
+				{Label: "Operation", Value: notify.Clean(string(tu.Spec.Operation), 32), Mono: true},
+			}
+			if tu.Spec.ClearFence != nil && tu.Spec.ClearFence.TargetUpgrade != "" {
+				facts = append(facts, detailFact{
+					Label: "Target upgrade",
+					Value: notify.Clean(tu.Spec.ClearFence.TargetUpgrade, 253),
+					Mono:  true,
+				})
+			}
+			facts = append(facts, detailFact{
+				Label: "Object UID",
+				Value: notify.Clean(string(tu.UID), 64),
+				Mono:  true,
+			})
+			rv.TargetDetails = facts
+			if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+				rv.GrantUnavailable = true
+				rv.GrantUnavailableReason = "Waiting for the Talos controller to gather read-only ClearFence evidence before approval."
+			}
+			return
+		}
+		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = "Could not compute resolved TalosUpgrade plan: " + notify.Clean(err.Error(), 200)
+		}
+		return
+	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationClearFence && (ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending) {
+		var targetTU v1alpha1.TalosUpgrade
+		if err := s.store.API.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: tu.Spec.ClearFence.TargetUpgrade}, &targetTU); err != nil {
+			rv.GrantUnavailable = true
+			if apierrors.IsNotFound(err) {
+				rv.GrantUnavailableReason = fmt.Sprintf("Target fenced TalosUpgrade %q no longer exists.", notify.Clean(tu.Spec.ClearFence.TargetUpgrade, 64))
+			} else {
+				rv.GrantUnavailableReason = "Could not load the target fenced TalosUpgrade from the cluster."
+			}
+		} else if targetTU.UID != tu.Status.ClearFence.TargetUpgradeUID {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = fmt.Sprintf("Target TalosUpgrade %q UID does not match the gathered evidence UID.", notify.Clean(tu.Spec.ClearFence.TargetUpgrade, 64))
+		} else if !talos.IsFenceTargetEligible(&targetTU) {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = fmt.Sprintf("Target TalosUpgrade %q no longer holds an active dispatch fence eligible to clear.", notify.Clean(tu.Spec.ClearFence.TargetUpgrade, 64))
+		}
+	}
+	rv.PlanDigest = plan.Digest
+
+	facts := []detailFact{
+		{Label: "Operation", Value: notify.Clean(string(tu.Spec.Operation), 32), Mono: true},
+	}
+	switch tu.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS:
+		facts = append(facts, detailFact{Label: "Nodes", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
+		if len(plan.EtcdEndpoints) > 0 {
+			facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
+		}
+		if tu.Spec.UpgradeOS != nil {
+			facts = append(facts, detailFact{Label: "Image", Value: notify.Clean(tu.Spec.UpgradeOS.Image, len(tu.Spec.UpgradeOS.Image)), Mono: true})
+			mode := tu.Spec.UpgradeOS.RebootMode
+			if mode == "" {
+				mode = v1alpha1.TalosRebootModeDefault
+			}
+			facts = append(facts, detailFact{Label: "Reboot mode", Value: notify.Clean(string(mode), 32), Mono: true})
+		}
+	case v1alpha1.TalosOperationUpgradeK8s:
+		allNodes := talos.SortedEndpointNames(plan.Endpoints)
+		facts = append(facts, detailFact{
+			Label: "Scope",
+			Value: "Cluster-wide Kubernetes rollout (" + formatResolvedNodes(allNodes, plan.Endpoints) + ")",
+			Mono:  true,
+		})
+		if plan.ControlPlaneNode != "" && plan.ControlPlaneEndpoint != "" {
+			facts = append(facts, detailFact{
+				Label: "Control-plane endpoint",
+				Value: notify.Clean(plan.ControlPlaneNode, 300) + " (" + notify.Clean(plan.ControlPlaneEndpoint, 300) + ")",
+				Mono:  true,
+			})
+		}
+		if len(plan.EtcdEndpoints) > 0 {
+			facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
+		}
+		if tu.Spec.UpgradeK8s != nil {
+			facts = append(facts, detailFact{Label: "Target version", Value: notify.Clean(tu.Spec.UpgradeK8s.ToVersion, 64), Mono: true})
+			mode := "Live rollout"
+			if tu.Spec.UpgradeK8s.DryRun {
+				mode = "Dry run (read-only)"
+			}
+			facts = append(facts, detailFact{Label: "Mode", Value: mode})
+		}
+	case v1alpha1.TalosOperationReboot:
+		facts = append(facts, detailFact{Label: "Nodes", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
+		if len(plan.EtcdEndpoints) > 0 {
+			facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
+		}
+		if tu.Spec.Reboot != nil {
+			mode := tu.Spec.Reboot.Mode
+			if mode == "" {
+				mode = v1alpha1.TalosRebootModeDefault
+			}
+			facts = append(facts, detailFact{Label: "Reboot mode", Value: notify.Clean(string(mode), 32), Mono: true})
+		}
+	case v1alpha1.TalosOperationEtcdSnapshot:
+		facts = append(facts, detailFact{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
+	case v1alpha1.TalosOperationClearFence:
+		facts = append(facts, formatClearFenceFacts(tu.Status.ClearFence)...)
+	}
+	facts = append(facts,
+		detailFact{Label: "Object UID", Value: notify.Clean(string(tu.UID), 64), Mono: true},
+		detailFact{Label: "Plan digest", Value: notify.Clean(plan.Digest, 80), Mono: true},
+	)
+	rv.TargetDetails = facts
+}
+
+func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {
+	if ev == nil {
+		return nil
+	}
+	targetSummary := fmt.Sprintf("%s (UID %s, %s, phase %s)",
+		notify.Clean(ev.TargetUpgrade, 253),
+		notify.Clean(string(ev.TargetUpgradeUID), 64),
+		notify.Clean(string(ev.TargetOperation), 32),
+		notify.Clean(string(ev.TargetPhase), 32),
+	)
+	facts := []detailFact{
+		{Label: "Target upgrade", Value: targetSummary, Mono: true},
+		{Label: "Evidence gathered", Value: ev.GatheredAt.UTC().Truncate(time.Second).Format(time.RFC3339), Mono: true},
+	}
+	if ev.EtcdMembership != "" {
+		facts = append(facts, detailFact{Label: "Cluster etcd membership", Value: notify.Clean(ev.EtcdMembership, len(ev.EtcdMembership)), Mono: true})
+	}
+	if ev.EtcdHealth != "" {
+		facts = append(facts, detailFact{Label: "Cluster etcd health", Value: notify.Clean(ev.EtcdHealth, len(ev.EtcdHealth)), Mono: true})
+	}
+	for _, n := range ev.Nodes {
+		label := "Fenced node " + notify.Clean(n.Name, 253)
+		if n.Endpoint != "" {
+			label += " (" + notify.Clean(n.Endpoint, 253) + ")"
+		}
+		parts := []string{
+			"Talos=" + cleanOrUnknown(n.TalosVersion),
+			"BootID=" + formatBootIDChange(n.PreBootID, n.PostBootID, n.Rebooted),
+			"Services=" + cleanOrUnknown(n.ServiceHealth),
+		}
+		if n.EtcdMembership != "" {
+			parts = append(parts, "EtcdMembership="+notify.Clean(n.EtcdMembership, len(n.EtcdMembership)))
+		}
+		if n.EtcdHealth != "" {
+			parts = append(parts, "EtcdHealth="+notify.Clean(n.EtcdHealth, len(n.EtcdHealth)))
+		}
+		k8sSummary := "Ready=" + cleanOrUnknown(n.KubeNodeReady)
+		if n.KubeNodeName != "" {
+			k8sSummary = notify.Clean(n.KubeNodeName, 253) + " " + k8sSummary
+		}
+		if n.KubeletVersion != "" {
+			k8sSummary += " kubelet=" + notify.Clean(n.KubeletVersion, 128)
+		}
+		parts = append(parts, "K8s="+k8sSummary)
+		facts = append(facts, detailFact{
+			Label: label,
+			Value: strings.Join(parts, "; "),
+			Mono:  true,
+		})
+	}
+	return facts
+}
+
+func cleanOrUnknown(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return notify.Clean(s, len(s))
+}
+
+func formatBootIDChange(pre, post string, rebooted *bool) string {
+	preStr := cleanOrUnknown(pre)
+	postStr := cleanOrUnknown(post)
+	rbStr := "unknown"
+	if rebooted != nil {
+		if *rebooted {
+			rbStr = "yes"
+		} else {
+			rbStr = "no"
+		}
+	}
+	return fmt.Sprintf("%s -> %s (rebooted=%s)", preStr, postStr, rbStr)
+}
+
+func formatEndpointList(endpoints []string) string {
+	parts := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		parts = append(parts, notify.Clean(ep, 300))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatResolvedNodes(nodes []string, endpoints map[string]string) string {
+	parts := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		ep := endpoints[n]
+		if ep != "" {
+			parts = append(parts, notify.Clean(n, 300)+" ("+notify.Clean(ep, 300)+")")
+		} else {
+			parts = append(parts, notify.Clean(n, 300))
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 // noTarget reports whether a request has no target (reaches the whole cluster).

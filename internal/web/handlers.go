@@ -73,7 +73,7 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request, v *viewer
 	for i := range items {
 		ar := &items[i]
 		if (ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending) && !ar.Spec.Released {
-			d.Requests = append(d.Requests, s.viewRequest(ar, v.catalog, providers, v, cardReasonRunes))
+			d.Requests = append(d.Requests, s.viewRequest(r.Context(), ar, v.catalog, providers, v, cardReasonRunes))
 		}
 	}
 	// Oldest first: they're closest to their approval deadline.
@@ -89,7 +89,7 @@ func (s *Server) handleActive(w http.ResponseWriter, r *http.Request, v *viewer)
 	for i := range items {
 		ar := &items[i]
 		if ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved {
-			d.Requests = append(d.Requests, s.viewRequest(ar, v.catalog, providers, v, cardReasonRunes))
+			d.Requests = append(d.Requests, s.viewRequest(r.Context(), ar, v.catalog, providers, v, cardReasonRunes))
 		}
 	}
 	slices.SortFunc(d.Requests, func(a, b requestView) int {
@@ -149,7 +149,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, v *viewer
 		if needle != "" && !matchesQuery(ar, needle) {
 			continue
 		}
-		matched = append(matched, s.viewRequest(ar, v.catalog, providers, v, cardReasonRunes))
+		matched = append(matched, s.viewRequest(r.Context(), ar, v.catalog, providers, v, cardReasonRunes))
 	}
 	if !grants[f.Grant] {
 		f.Grant = ""
@@ -205,7 +205,7 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request, v *viewer)
 	name := r.PathValue("name")
 	for i := range items {
 		if items[i].Name == name {
-			rv := s.viewRequest(&items[i], v.catalog, providers, v, detailReasonRunes)
+			rv := s.viewRequest(r.Context(), &items[i], v.catalog, providers, v, detailReasonRunes)
 			d.Request = &rv
 			d.Title = rv.Grant + " for " + rv.Requester
 			d.Reauth = r.URL.Query().Get("reauth") == "1" && rv.CanApprove
@@ -276,7 +276,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 			providers = map[string]*v1alpha1.AccessProvider{ap.Name: ap}
 		}
 	}
-	rv := s.viewRequest(&ar, v.catalog, providers, v, detailReasonRunes)
+	rv := s.viewRequest(r.Context(), &ar, v.catalog, providers, v, detailReasonRunes)
 
 	switch action {
 	case "approve":
@@ -315,6 +315,15 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderConfirm(w, r, v, http.StatusUnprocessableEntity, confirm)
 		return
 	}
+	if action == "approve" && rv.PlanDigest != "" {
+		submitted := strings.TrimSpace(r.PostFormValue("planDigest"))
+		if submitted == "" || submitted != rv.PlanDigest {
+			s.metrics.decisions.WithLabelValues(action, "plan_changed").Inc()
+			confirm.Error = "The resolved target plan changed since this confirmation form was rendered. Review the updated details and approve again."
+			s.renderConfirm(w, r, v, http.StatusConflict, confirm)
+			return
+		}
+	}
 
 	note := strings.TrimSpace(notify.Clean(r.PostFormValue("note"), maxDecisionReasonRunes))
 	now := metav1.NewTime(nowTime)
@@ -327,6 +336,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 			Entry:       match.Approver.Name,
 			DisplayName: v.sess.approverDisplayName(),
 			Claims:      match.Claims,
+			PlanDigest:  rv.PlanDigest,
 		})
 	case "deny", "revoke":
 		ar.Status.Phase = v1alpha1.PhaseDenied

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -199,7 +200,7 @@ func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
 			testRequest("pod-exec-c3", "pod-exec", "web", v1alpha1.PhaseGranted, "rotate a secret"),
 		}
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}, &v1alpha1.TalosUpgrade{}).Build()
 	cfg := &Config{
 		BaseURL: testBaseURL,
 		Sources: []SourceConfig{{
@@ -2026,5 +2027,477 @@ func TestMultipleApprovalsAppendOnly(t *testing.T) {
 	body := e.get("/requests/pod-exec-a1", erin).Body.String()
 	if !strings.Contains(body, "You approved this request") || strings.Contains(body, "/requests/pod-exec-a1/approve") {
 		t.Fatalf("detail page after own approval missing callout or still shows approve button")
+	}
+}
+
+func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
+	ac := testCatalog()
+	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-upgrade-os",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"UpgradeOS",
+			"endpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000"},
+			"allowedImagePattern":"^factory\\.talos\\.dev/installer/abc:v1\\.[0-9]+\\.[0-9]+$"
+		}`)},
+	})
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "talos-upgrade-os",
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: ac.Generation,
+				}},
+			}},
+		},
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-cp", Namespace: "jita", UID: types.UID("uid-tu-1")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1", "cp-2"},
+			UpgradeOS: &v1alpha1.TalosUpgradeOSSpec{
+				Image:      "factory.talos.dev/installer/abc:v1.12.0",
+				RebootMode: v1alpha1.TalosRebootModeDefault,
+			},
+		},
+	}
+	ar := testRequest("talos-req-1", "talos-upgrade-os", "upgrade-cp@uid-tu-1", v1alpha1.PhasePending, "upgrade control plane")
+	ar.Spec.RequesterUID = "uid-agent-1"
+
+	e := newTestEnv(t, ac, testAccessProvider(), ap, tu, ar)
+	erin := e.session("sub-erin", time.Minute)
+
+	// Detail page and pending card show the resolved operation, nodes+endpoints,
+	// etcd endpoints, image, mode, UID, and visible plan digest.
+	detailBody := e.get("/requests/talos-req-1", erin).Body.String()
+	for _, want := range []string{
+		"UpgradeOS",
+		"cp-1 (10.0.0.1:50000)",
+		"cp-2 (10.0.0.2:50000)",
+		"Etcd endpoints",
+		"10.0.0.1:50000, 10.0.0.2:50000",
+		"factory.talos.dev/installer/abc:v1.12.0",
+		"default",
+		"uid-tu-1",
+		"Plan digest",
+	} {
+		if !strings.Contains(detailBody, want) {
+			t.Fatalf("detail page missing resolved TalosUpgrade field %q", want)
+		}
+	}
+	pendingBody := e.get("/", erin).Body.String()
+	if !strings.Contains(pendingBody, "UpgradeOS") || !strings.Contains(pendingBody, "cp-1 (10.0.0.1:50000)") {
+		t.Fatalf("pending card missing resolved TalosUpgrade summary")
+	}
+
+	// Confirmation form embeds the resolved planDigest AND displays it visibly
+	// in TargetDetails; approving without it or with a stale digest after
+	// endpoint remapping must fail closed (409).
+	planPrefix := `name="planDigest" value="`
+	idx := strings.Index(detailBody, planPrefix)
+	if idx < 0 {
+		t.Fatalf("detail page missing hidden planDigest input")
+	}
+	rest := detailBody[idx+len(planPrefix):]
+	endIdx := strings.IndexByte(rest, '"')
+	if endIdx <= 0 {
+		t.Fatalf("malformed planDigest attribute in detail page")
+	}
+	planDigest := rest[:endIdx]
+	if !strings.HasPrefix(planDigest, "sha256:") {
+		t.Fatalf("unexpected planDigest format %q", planDigest)
+	}
+	if !strings.Contains(detailBody, `<dd class="mono">`+planDigest+`</dd>`) {
+		t.Fatalf("detail page does not visibly display planDigest %q", planDigest)
+	}
+
+	// Missing planDigest -> 409 Conflict, no approval recorded.
+	if rr := e.post("/requests/talos-req-1/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve without planDigest = %d, want 409", rr.Code)
+	}
+	if got := e.request(t, "talos-req-1").Status.Approvals; len(got) != 0 {
+		t.Fatalf("missing planDigest recorded approvals: %+v", got)
+	}
+
+	// Remap cp-1 endpoint in the catalog between GET and POST -> stale
+	// planDigest must be rejected with 409 Conflict.
+	var liveAC v1alpha1.AccessCatalog
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	origConfig := liveAC.Spec.Grants[len(liveAC.Spec.Grants)-1].Config.Raw
+	liveAC.Spec.Grants[len(liveAC.Spec.Grants)-1].Config = &apiextensionsv1.JSON{Raw: []byte(`{
+		"mode":"controller",
+		"operation":"UpgradeOS",
+		"endpoints":{"cp-1":"10.0.0.99:50000","cp-2":"10.0.0.2:50000"},
+		"allowedImagePattern":"^factory\\.talos\\.dev/installer/abc:v1\\.[0-9]+\\.[0-9]+$"
+	}`)}
+	if err := e.c.Update(context.Background(), &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	staleForm := confirmed(erin)
+	staleForm.Set("planDigest", planDigest)
+	if rr := e.post("/requests/talos-req-1/approve", erin, staleForm); rr.Code != http.StatusConflict {
+		t.Fatalf("approve with stale planDigest after endpoint remap = %d, want 409", rr.Code)
+	}
+	if got := e.request(t, "talos-req-1").Status.Approvals; len(got) != 0 {
+		t.Fatalf("stale planDigest recorded approvals: %+v", got)
+	}
+
+	// Restore original endpoint config and approve with matching planDigest.
+	liveAC.Spec.Grants[len(liveAC.Spec.Grants)-1].Config = &apiextensionsv1.JSON{Raw: origConfig}
+	if err := e.c.Update(context.Background(), &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	validForm := confirmed(erin)
+	validForm.Set("planDigest", planDigest)
+	if rr := e.post("/requests/talos-req-1/approve", erin, validForm); rr.Code != http.StatusSeeOther {
+		t.Fatalf("approve valid TalosUpgrade = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if got := e.request(t, "talos-req-1").Status.Approvals; len(got) != 1 || got[0].PlanDigest != planDigest {
+		t.Fatalf("recorded approval planDigest = %+v, want %q", got, planDigest)
+	}
+
+	// Replace the TalosUpgrade with a different UID for a second request targeting uid-old.
+	arMismatch := testRequest("talos-req-mismatch", "talos-upgrade-os", "upgrade-cp@uid-old", v1alpha1.PhasePending, "stale target")
+	arMismatch.Spec.RequesterUID = "uid-agent-1"
+	if err := e.c.Create(context.Background(), arMismatch); err != nil {
+		t.Fatal(err)
+	}
+	mismatchBody := e.get("/requests/talos-req-mismatch", erin).Body.String()
+	if !strings.Contains(mismatchBody, "UID does not match") {
+		t.Fatalf("expected UID mismatch warning on detail page")
+	}
+	if rr := e.post("/requests/talos-req-mismatch/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve UID-mismatched TalosUpgrade = %d, want 409", rr.Code)
+	}
+	if got := e.request(t, "talos-req-mismatch").Status.Approvals; len(got) != 0 {
+		t.Fatalf("UID-mismatched TalosUpgrade recorded approvals: %+v", got)
+	}
+
+	// UpgradeK8s confirmation displays selected Control-plane endpoint, Etcd
+	// endpoints, and visible Plan digest.
+	var curAC v1alpha1.AccessCatalog
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &curAC); err != nil {
+		t.Fatal(err)
+	}
+	curAC.Spec.Grants = append(curAC.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-upgrade-k8s",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"UpgradeK8s",
+			"endpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000"},
+			"etcdEndpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000"}
+		}`)},
+	})
+	if err := e.c.Update(context.Background(), &curAC); err != nil {
+		t.Fatal(err)
+	}
+	var curAP v1alpha1.AccessProvider
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: "talos"}, &curAP); err != nil {
+		t.Fatal(err)
+	}
+	curAP.Status.ObservedCatalogGeneration = curAC.Generation
+	curAP.Status.Grants = append(curAP.Status.Grants, v1alpha1.GrantValidationStatus{
+		Name:               "talos-upgrade-k8s",
+		ObservedCatalogUID: string(curAC.UID),
+		Conditions: []metav1.Condition{{
+			Type:               v1alpha1.ConditionAccepted,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: curAC.Generation,
+		}},
+	})
+	if err := e.c.Status().Update(context.Background(), &curAP); err != nil {
+		t.Fatal(err)
+	}
+	tuK8s := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-k8s", Namespace: "jita", UID: types.UID("uid-tu-k8s")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationUpgradeK8s,
+			UpgradeK8s:   &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+		},
+	}
+	if err := e.c.Create(context.Background(), tuK8s); err != nil {
+		t.Fatal(err)
+	}
+	arK8s := testRequest("talos-req-k8s", "talos-upgrade-k8s", "upgrade-k8s@uid-tu-k8s", v1alpha1.PhasePending, "upgrade k8s")
+	arK8s.Spec.RequesterUID = "uid-agent-1"
+	if err := e.c.Create(context.Background(), arK8s); err != nil {
+		t.Fatal(err)
+	}
+	k8sRR := e.get("/requests/talos-req-k8s", erin)
+	k8sDetail := k8sRR.Body.String()
+	for _, want := range []string{
+		"UpgradeK8s",
+		"Control-plane endpoint",
+		"cp-1 (10.0.0.1:50000)",
+		"Etcd endpoints",
+		"10.0.0.1:50000, 10.0.0.2:50000",
+		"Plan digest",
+		"sha256:",
+	} {
+		if !strings.Contains(k8sDetail, want) {
+			t.Fatalf("UpgradeK8s detail page (status=%d) missing %q:\n%s", k8sRR.Code, want, k8sDetail)
+		}
+	}
+
+	// Long valid DNS hostnames (>64 chars) are shown untruncated on confirmation.
+	longHost := "cp-01.very-long-production-talos-control-plane-cluster-west.internal.example.com:50000"
+	curAC.Spec.Grants[len(curAC.Spec.Grants)-1].Config = &apiextensionsv1.JSON{Raw: []byte(`{
+		"mode":"controller",
+		"operation":"UpgradeK8s",
+		"endpoints":{"cp-1":"` + longHost + `"},
+		"etcdEndpoints":{"cp-1":"` + longHost + `"}
+	}`)}
+	if err := e.c.Update(context.Background(), &curAC); err != nil {
+		t.Fatal(err)
+	}
+	longDetail := e.get("/requests/talos-req-k8s", erin).Body.String()
+	if !strings.Contains(longDetail, longHost) {
+		t.Fatalf("expected untruncated long hostname %q in confirmation page", longHost)
+	}
+
+	// Long UpgradeOS image references (>200 chars) are shown untruncated.
+	longImg := "registry.internal.example.com/" + strings.Repeat("segment/", 25) + "installer/" + strings.Repeat("a", 64) + ":v1.12.3"
+	if len(longImg) <= 200 {
+		t.Fatalf("test image length %d must exceed 200", len(longImg))
+	}
+	curAC.Spec.Grants = append(curAC.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-upgrade-os-long",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"UpgradeOS",
+			"endpoints":{"cp-1":"10.0.0.1:50000"},
+			"allowedImagePattern":"^registry\\.internal\\.example\\.com/(segment/){25}installer/[a-f0-9]{64}:v1\\.[0-9]+\\.[0-9]+$"
+		}`)},
+	})
+	if err := e.c.Update(context.Background(), &curAC); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: "talos"}, &curAP); err != nil {
+		t.Fatal(err)
+	}
+	curAP.Status.Grants = append(curAP.Status.Grants, v1alpha1.GrantValidationStatus{
+		Name:               "talos-upgrade-os-long",
+		ObservedCatalogUID: string(curAC.UID),
+		Conditions: []metav1.Condition{{
+			Type:               v1alpha1.ConditionAccepted,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: curAC.Generation,
+		}},
+	})
+	if err := e.c.Status().Update(context.Background(), &curAP); err != nil {
+		t.Fatal(err)
+	}
+	tuLong := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-long-img", Namespace: "jita", UID: types.UID("uid-tu-long")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1"},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: longImg},
+		},
+	}
+	if err := e.c.Create(context.Background(), tuLong); err != nil {
+		t.Fatal(err)
+	}
+	arLong := testRequest("talos-req-long-img", "talos-upgrade-os-long", "upgrade-long-img@uid-tu-long", v1alpha1.PhasePending, "upgrade long image")
+	arLong.Spec.RequesterUID = "uid-agent-1"
+	if err := e.c.Create(context.Background(), arLong); err != nil {
+		t.Fatal(err)
+	}
+	longImgDetail := e.get("/requests/talos-req-long-img", erin).Body.String()
+	if !strings.Contains(longImgDetail, longImg) {
+		t.Fatalf("expected untruncated long image %q in confirmation page", longImg)
+	}
+
+	// ClearFence blocks approval while status.clearFence is pending, displays full
+	// read-only per-node & cluster evidence once populated, and binds planDigest.
+	curAC.Spec.Grants = append(curAC.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-clear-fence",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: 30 * time.Minute},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"ClearFence",
+			"endpoints":{"cp-1":"10.0.0.1:50000"}
+		}`)},
+	})
+	if err := e.c.Update(context.Background(), &curAC); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: "talos"}, &curAP); err != nil {
+		t.Fatal(err)
+	}
+	curAP.Status.ObservedCatalogGeneration = curAC.Generation
+	curAP.Status.Grants = append(curAP.Status.Grants, v1alpha1.GrantValidationStatus{
+		Name:               "talos-clear-fence",
+		ObservedCatalogUID: string(curAC.UID),
+		Conditions: []metav1.Condition{{
+			Type:               v1alpha1.ConditionAccepted,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: curAC.Generation,
+		}},
+	})
+	if err := e.c.Status().Update(context.Background(), &curAP); err != nil {
+		t.Fatal(err)
+	}
+
+	dispatchedAt := metav1.NewTime(time.Date(2026, 12, 15, 11, 55, 0, 0, time.UTC))
+	fencedTU := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade-fenced", Namespace: "jita", UID: types.UID("uid-tu-fenced")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1"},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+		},
+	}
+	if err := e.c.Create(context.Background(), fencedTU); err != nil {
+		t.Fatal(err)
+	}
+	fencedTU.Status = v1alpha1.TalosUpgradeStatus{
+		Phase: v1alpha1.TalosUpgradePhaseFailed,
+		Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:         "cp-1",
+			Endpoint:     "10.0.0.1:50000",
+			Phase:        v1alpha1.TalosNodePhaseFailed,
+			PreBootID:    "boot-before-1",
+			DispatchedAt: &dispatchedAt,
+		}},
+	}
+	if err := e.c.Status().Update(context.Background(), fencedTU); err != nil {
+		t.Fatal(err)
+	}
+
+	tuCF := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "clear-fenced-1", Namespace: "jita", UID: types.UID("uid-tu-cf")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationClearFence,
+			ClearFence:   &v1alpha1.TalosClearFenceSpec{TargetUpgrade: fencedTU.Name},
+		},
+	}
+	if err := e.c.Create(context.Background(), tuCF); err != nil {
+		t.Fatal(err)
+	}
+	arCF := testRequest("talos-req-cf", "talos-clear-fence", "clear-fenced-1@uid-tu-cf", v1alpha1.PhasePending, "clear fence after verification")
+	arCF.Spec.RequesterUID = "uid-agent-1"
+	if err := e.c.Create(context.Background(), arCF); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before evidence is gathered, detail page shows pending message and POST /approve returns 409.
+	cfPendingDetail := e.get("/requests/talos-req-cf", erin).Body.String()
+	if !strings.Contains(cfPendingDetail, "gather read-only ClearFence evidence") {
+		t.Fatalf("expected pending ClearFence evidence warning on detail page, got:\n%s", cfPendingDetail)
+	}
+	if rr := e.post("/requests/talos-req-cf/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve ClearFence before evidence gathered = %d, want 409", rr.Code)
+	}
+
+	// Populate read-only evidence on tuCF.Status.ClearFence and verify approval page + planDigest binding.
+	rbYes := true
+	tuCF.Status.ClearFence = &v1alpha1.TalosClearFenceEvidence{
+		TargetUpgrade:    fencedTU.Name,
+		TargetUpgradeUID: fencedTU.UID,
+		TargetOperation:  v1alpha1.TalosOperationUpgradeOS,
+		TargetPhase:      v1alpha1.TalosUpgradePhaseFailed,
+		GatheredAt:       metav1.NewTime(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)),
+		EtcdMembership:   "3 voting members: cp-1, cp-2, cp-3",
+		EtcdHealth:       "3/3 healthy",
+		Nodes: []v1alpha1.TalosFenceNodeEvidence{{
+			Name:           "cp-1",
+			Endpoint:       "10.0.0.1:50000",
+			DispatchedAt:   &dispatchedAt,
+			TalosVersion:   "v1.12.0",
+			PreBootID:      "boot-before-1",
+			PostBootID:     "boot-after-2",
+			Rebooted:       &rbYes,
+			ServiceHealth:  "healthy",
+			EtcdMembership: "3 voting members: cp-1, cp-2, cp-3",
+			EtcdHealth:     "healthy",
+			KubeNodeName:   "cp-1",
+			KubeNodeReady:  "True",
+			KubeletVersion: "v1.33.5",
+		}},
+	}
+	if err := e.c.Status().Update(context.Background(), tuCF); err != nil {
+		t.Fatal(err)
+	}
+
+	cfDetail := e.get("/requests/talos-req-cf", erin).Body.String()
+	for _, want := range []string{
+		"ClearFence",
+		"upgrade-fenced",
+		"uid-tu-fenced",
+		"3 voting members: cp-1, cp-2, cp-3",
+		"3/3 healthy",
+		"Talos=v1.12.0",
+		"boot-before-1",
+		"boot-after-2",
+		"rebooted=yes",
+		"Services=healthy",
+		"Ready=True",
+		"kubelet=v1.33.5",
+		"Plan digest",
+	} {
+		if !strings.Contains(cfDetail, want) {
+			t.Fatalf("ClearFence detail page missing %q:\n%s", want, cfDetail)
+		}
+	}
+
+	cfIdx := strings.Index(cfDetail, planPrefix)
+	if cfIdx < 0 {
+		t.Fatalf("ClearFence detail page missing hidden planDigest input")
+	}
+	cfRest := cfDetail[cfIdx+len(planPrefix):]
+	cfEnd := strings.IndexByte(cfRest, '"')
+	cfPlanDigest := cfRest[:cfEnd]
+
+	// Missing planDigest -> 409.
+	if rr := e.post("/requests/talos-req-cf/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve ClearFence without planDigest = %d, want 409", rr.Code)
+	}
+	// Matching planDigest -> 303 and records PlanDigest.
+	cfForm := confirmed(erin)
+	cfForm.Set("planDigest", cfPlanDigest)
+	if rr := e.post("/requests/talos-req-cf/approve", erin, cfForm); rr.Code != http.StatusSeeOther {
+		t.Fatalf("approve ClearFence with planDigest = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if got := e.request(t, "talos-req-cf").Status.Approvals; len(got) != 1 || got[0].PlanDigest != cfPlanDigest {
+		t.Fatalf("ClearFence recorded approval planDigest = %+v, want %q", got, cfPlanDigest)
 	}
 }

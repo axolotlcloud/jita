@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -284,6 +285,99 @@ func TestParseCASecretAndMintClientCert(t *testing.T) {
 		if bytes.Contains(s2.ServerCAPEM, []byte("extra-preamble-text")) {
 			t.Fatalf("expected ca.crt preamble stripped on re-encode, got %q", s2.ServerCAPEM)
 		}
+	})
+}
+
+type secretKeyTrackingReader struct {
+	client.Reader
+	certPEM    []byte
+	keyBuf     []byte
+	secretType corev1.SecretType
+}
+
+func (r *secretKeyTrackingReader) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	sec := obj.(*corev1.Secret)
+	sec.Namespace = key.Namespace
+	sec.Name = key.Name
+	sec.Type = r.secretType
+	sec.Data = map[string][]byte{
+		corev1.TLSCertKey:       r.certPEM,
+		corev1.TLSPrivateKeyKey: r.keyBuf,
+	}
+	return nil
+}
+
+// getSecretAfterPublish retries transient Forbidden errors while kube-apiserver's
+// RBAC authorizer cache observes a newly-created RoleBinding from Publish.
+func getSecretAfterPublish(ctx context.Context, c client.Client, key types.NamespacedName, out *corev1.Secret) error {
+	var lastErr error
+	if err := wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(pollCtx context.Context) (bool, error) {
+		err := c.Get(pollCtx, key, out)
+		if err == nil {
+			return true, nil
+		}
+		if apierrors.IsForbidden(err) {
+			lastErr = err
+			return false, nil
+		}
+		return false, err
+	}); err != nil {
+		if lastErr != nil {
+			return lastErr
+		}
+		return err
+	}
+	return nil
+}
+
+func TestLoadCASignerClearsSecretKeyBytes(t *testing.T) {
+	now := time.Now().UTC()
+	caCertPEM, caKeyPEM, _ := generateTestCA(t, "talos-root", now.Add(-time.Hour), now.Add(24*time.Hour), false)
+
+	assertZeroed := func(t *testing.T, buf []byte) {
+		t.Helper()
+		for i, b := range buf {
+			if b != 0 {
+				t.Fatalf("Secret tls.key byte %d was not cleared: got 0x%02x", i, b)
+			}
+		}
+	}
+
+	t.Run("valid secret clears tls.key bytes after parsing", func(t *testing.T) {
+		keyBuf := append([]byte(nil), caKeyPEM...)
+		reader := &secretKeyTrackingReader{
+			certPEM:    caCertPEM,
+			keyBuf:     keyBuf,
+			secretType: corev1.SecretTypeTLS,
+		}
+		signer, err := LoadCASigner(context.Background(), reader, types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-ca"})
+		if err != nil {
+			t.Fatalf("LoadCASigner: %v", err)
+		}
+		assertZeroed(t, keyBuf)
+
+		// Signer remains usable after the Secret's PEM buffer is cleared.
+		if _, err := signer.MintClientCert(MintOptions{
+			Roles:      []string{RoleReader},
+			CommonName: "test",
+			Now:        now,
+			NotAfter:   now.Add(10 * time.Minute),
+		}); err != nil {
+			t.Fatalf("MintClientCert: %v", err)
+		}
+	})
+
+	t.Run("invalid secret still clears tls.key bytes", func(t *testing.T) {
+		keyBuf := []byte("sensitive-unparseable-key-bytes")
+		reader := &secretKeyTrackingReader{
+			certPEM:    caCertPEM,
+			keyBuf:     keyBuf,
+			secretType: corev1.SecretTypeTLS,
+		}
+		if _, err := LoadCASigner(context.Background(), reader, types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-ca"}); err == nil {
+			t.Fatal("expected parse error for invalid tls.key")
+		}
+		assertZeroed(t, keyBuf)
 	})
 }
 
@@ -620,7 +714,7 @@ func TestProviderEnvtest(t *testing.T) {
 
 		// agent-a reads the Secret and verifies the minted talosconfig + certificate.
 		var sec corev1.Secret
-		if err := agentAClient.Get(ctx, secKey, &sec); err != nil {
+		if err := getSecretAfterPublish(ctx, agentAClient, secKey, &sec); err != nil {
 			t.Fatalf("agent-a Get credential Secret: %v", err)
 		}
 		// agent-b in the same namespace is Forbidden.
@@ -742,7 +836,7 @@ func TestProviderEnvtest(t *testing.T) {
 
 		secKey := types.NamespacedName{Namespace: "agents", Name: credential.SecretName(ProviderName, req.UID)}
 		var sec corev1.Secret
-		if err := agentAClient.Get(ctx, secKey, &sec); err != nil {
+		if err := getSecretAfterPublish(ctx, agentAClient, secKey, &sec); err != nil {
 			t.Fatalf("agent-a Get all-nodes Secret: %v", err)
 		}
 		parsed, err := ParseTalosConfig(sec.Data[CredentialKey])

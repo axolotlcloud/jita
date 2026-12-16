@@ -146,6 +146,7 @@ func (c *CASigner) MintClientCert(opts MintOptions) (*ClientCert, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generate Ed25519 key pair: %w", err)
 	}
+	defer clear(priv)
 
 	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serial, err := rand.Int(rand.Reader, serialLimit)
@@ -234,6 +235,7 @@ func parsePrivateKeyPEM(data []byte) (crypto.Signer, error) {
 	if block == nil {
 		return nil, errors.New("no PEM private key block found")
 	}
+	defer clear(block.Bytes)
 
 	switch block.Type {
 	case "PRIVATE KEY", "ED25519 PRIVATE KEY":
