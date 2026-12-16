@@ -27,6 +27,8 @@ spec:
       expression: "'system:serviceaccount:jita-system:jita-talos-provider'"
     - name: isController
       expression: "request.userInfo.username == variables.controllerUsername"
+    - name: fenceFinalizer
+      expression: "'jita.axolotl.cloud/talos-upgrade-fence'"
     - name: requesterUsername
       expression: >-
         has(object.spec.requester)
@@ -39,10 +41,10 @@ spec:
       message: "spec.requesterUID must match the UID of the ServiceAccount creating the TalosUpgrade"
     - expression: "!variables.isUpdate || object.spec == oldObject.spec"
       message: "TalosUpgrade spec is immutable"
-    - expression: "!variables.isCreate || variables.isController || !has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0"
-      message: "non-controller callers may not set finalizers on TalosUpgrade"
-    - expression: "!variables.isUpdate || variables.isController || (has(object.metadata.finalizers) ? object.metadata.finalizers : []) == (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : [])"
-      message: "non-controller callers may not modify finalizers on TalosUpgrade"
+    - expression: "!variables.isCreate || variables.isController || !(has(object.metadata.finalizers) && variables.fenceFinalizer in object.metadata.finalizers)"
+      message: "non-controller callers may not set the jita fence finalizer on TalosUpgrade"
+    - expression: "!variables.isUpdate || variables.isController || (has(object.metadata.finalizers) && variables.fenceFinalizer in object.metadata.finalizers) == (has(oldObject.metadata.finalizers) && variables.fenceFinalizer in oldObject.metadata.finalizers)"
+      message: "non-controller callers may not add or remove the jita fence finalizer on TalosUpgrade"
     - expression: "variables.isStatus || variables.isController || !has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0"
       message: "non-controller callers may not set ownerReferences on TalosUpgrade"
     - expression: "!variables.isStatus || variables.isController"

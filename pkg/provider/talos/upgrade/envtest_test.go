@@ -606,17 +606,35 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 		t.Fatalf("controller update fenced TalosUpgrade status: %v", err)
 	}
 
-	// Even a non-controller user with full RBAC (admin) must be denied stripping finalizers by VAP.
+	// Even a non-controller user with full RBAC (admin) must be denied stripping jita's fence finalizer by VAP.
 	stripAttempt := fencedTU.DeepCopy()
 	stripAttempt.Finalizers = nil
 	if err := admin.Update(ctx, stripAttempt); !isVAPDenied(err) {
 		t.Fatalf("expected VAP to deny non-controller finalizer removal on UPDATE, got %v", err)
 	}
 
-	// Deleting fencedTU keeps it Terminating while cp-1 is still on its PreBootID.
-	if err := admin.Delete(ctx, fencedTU); err != nil {
-		t.Fatalf("delete fenced TalosUpgrade: %v", err)
+	// Non-controller callers (such as the Kubernetes garbage collector) must still
+	// be allowed to manage unrelated finalizers like foregroundDeletion while jita's
+	// fence finalizer remains untouched.
+	fgProp := metav1.DeletePropagationForeground
+	if err := admin.Delete(ctx, fencedTU, &client.DeleteOptions{PropagationPolicy: &fgProp}); err != nil {
+		t.Fatalf("foreground delete fenced TalosUpgrade: %v", err)
 	}
+	var fgTU v1alpha1.TalosUpgrade
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(fencedTU), &fgTU); err != nil {
+		t.Fatalf("get foreground-deleting TalosUpgrade: %v", err)
+	}
+	if !slices.Contains(fgTU.Finalizers, metav1.FinalizerDeleteDependents) {
+		t.Fatalf("expected %s finalizer after foreground delete, got %v", metav1.FinalizerDeleteDependents, fgTU.Finalizers)
+	}
+	// Simulate the garbage collector removing foregroundDeletion while keeping jita's fence finalizer.
+	gcUpdate := fgTU.DeepCopy()
+	gcUpdate.Finalizers = []string{TalosUpgradeFinalizer}
+	if err := admin.Update(ctx, gcUpdate); err != nil {
+		t.Fatalf("expected VAP to allow removing foregroundDeletion while keeping jita fence finalizer, got %v", err)
+	}
+
+	// Deleting fencedTU keeps it Terminating while cp-1 is still on its PreBootID.
 	resDel, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fencedTU)})
 	if err != nil {
 		t.Fatalf("upgradeRec.Reconcile(deleting fencedTU): %v", err)
