@@ -3,6 +3,7 @@ package credential
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -297,8 +299,10 @@ func TestSecretStoreEnvtest(t *testing.T) {
 	if err := store.Delete(ctx, req); err != nil {
 		t.Fatalf("Delete failed: %v", err)
 	}
-	if err := agentAClient.Get(ctx, key, &corev1.Secret{}); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected agent-a Forbidden after Delete, got %v", err)
+	if err := waitForForbidden(ctx, func(pollCtx context.Context) error {
+		return agentAClient.Get(pollCtx, key, &corev1.Secret{})
+	}); err != nil {
+		t.Fatalf("expected agent-a Forbidden after Delete: %v", err)
 	}
 	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.Secret{}} {
 		if err := adminClient.Get(ctx, key, obj); !apierrors.IsNotFound(err) {
@@ -608,8 +612,10 @@ func TestSecretStoreEnvtest(t *testing.T) {
 	if err := adminClient.Get(ctx, key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected RoleBinding deleted by Unpublish, got %v", err)
 	}
-	if err := agentAClient.Get(ctx, key, &corev1.Secret{}); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected agent-a Forbidden after Unpublish, got %v", err)
+	if err := waitForForbidden(ctx, func(pollCtx context.Context) error {
+		return agentAClient.Get(pollCtx, key, &corev1.Secret{})
+	}); err != nil {
+		t.Fatalf("expected agent-a Forbidden after Unpublish: %v", err)
 	}
 	if err := adminClient.Get(ctx, key, &corev1.Secret{}); err != nil {
 		t.Fatalf("expected staged Secret preserved by Unpublish, got %v", err)
@@ -633,8 +639,10 @@ func TestSecretStoreEnvtest(t *testing.T) {
 		t.Fatalf("drop provider RoleBinding in retired namespace: %v", err)
 	}
 	// Sanity check: providerClient truly has no permissions in "agents" anymore.
-	if err := providerClient.List(ctx, &corev1.SecretList{}, client.InNamespace("agents")); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected providerClient Forbidden in retired namespace after RBAC drop, got %v", err)
+	if err := waitForForbidden(ctx, func(pollCtx context.Context) error {
+		return providerClient.List(pollCtx, &corev1.SecretList{}, client.InNamespace("agents"))
+	}); err != nil {
+		t.Fatalf("expected providerClient Forbidden in retired namespace after RBAC drop: %v", err)
 	}
 	retiredReq := req.DeepCopy()
 	retiredReq.Status.Credential = store.CredentialRef(req, "talosconfig", "TALOSCONFIG")
@@ -662,6 +670,29 @@ func (f *failRBDeleteClient) Delete(ctx context.Context, obj client.Object, opts
 		return f.err
 	}
 	return f.Client.Delete(ctx, obj, opts...)
+}
+
+// waitForForbidden polls fn until kube-apiserver's RBAC authorizer cache
+// reflects a recently deleted RoleBinding and returns Forbidden.
+func waitForForbidden(ctx context.Context, fn func(context.Context) error) error {
+	var lastErr error
+	if err := wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(pollCtx context.Context) (bool, error) {
+		err := fn(pollCtx)
+		if apierrors.IsForbidden(err) {
+			return true, nil
+		}
+		if err == nil || apierrors.IsNotFound(err) {
+			lastErr = err
+			return false, nil
+		}
+		return false, err
+	}); err != nil {
+		if lastErr != nil {
+			return fmt.Errorf("timed out waiting for Forbidden (last error: %w): %w", lastErr, err)
+		}
+		return fmt.Errorf("timed out waiting for Forbidden (last error: <nil>): %w", err)
+	}
+	return nil
 }
 
 func TestConfigureCacheDeduplicatesByObject(t *testing.T) {
