@@ -32,7 +32,8 @@ import (
 // TalosUpgradeFinalizer retains a TalosUpgrade until the operation reaches
 // Succeeded, has no active dispatch fence (e.g. unsent RPC), or its fence is
 // explicitly cleared by a human-approved ClearFence operation, so deleting a
-// cancelled or failed upgrade cannot drop its mutual-exclusion fence.
+// cancelled or failed upgrade cannot drop its mutual-exclusion fence. It also
+// retains an EtcdSnapshot while streaming, without a post-dispatch fence.
 const TalosUpgradeFinalizer = "jita.axolotl.cloud/talos-upgrade-fence"
 
 const (
@@ -611,8 +612,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
+	if changesBootLineage(u.Spec.Operation) &&
+		(controllerutil.ContainsFinalizer(&u, TalosUpgradeFinalizer) ||
+			u.Status.Phase == v1alpha1.TalosUpgradePhaseAuthorized || u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning) {
+		if err := r.settleBootLineage(ctx); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	if !u.DeletionTimestamp.IsZero() {
 		return r.reconcileDeleting(ctx, &u)
+	}
+
+	// Reconciliation is serialized; any snapshot protection still present
+	// here belongs to a stream that has already stopped.
+	if u.Spec.Operation == v1alpha1.TalosOperationEtcdSnapshot {
+		if err := r.removeFinalizer(ctx, &u); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	if u.Status.Phase.IsTerminal() {
@@ -1053,6 +1070,9 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 		if other.UID == u.UID || other.Spec.Operation == v1alpha1.TalosOperationClearFence {
 			continue
 		}
+		if other.Spec.Operation == v1alpha1.TalosOperationEtcdSnapshot && controllerutil.ContainsFinalizer(other, TalosUpgradeFinalizer) {
+			return fmt.Errorf("%w: TalosUpgrade %s/%s is holding snapshot protection", errAnotherUpgradeActive, other.Namespace, other.Name)
+		}
 		switch other.Status.Phase {
 		case v1alpha1.TalosUpgradePhaseRunning:
 			return fmt.Errorf("%w: TalosUpgrade %s/%s is Running", errAnotherUpgradeActive, other.Namespace, other.Name)
@@ -1438,7 +1458,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 		}
 
 		now := metav1.NewTime(r.now())
-		if err := r.recordUpgradeOSBootLineage(ctx, talos.BootLineageEntry{
+		if _, err := r.recordBootLineage(ctx, u, nil, nodeName, talos.BootLineageEntry{
 			HardwareUUID:    preProof.HardwareUUID,
 			NodeIdentity:    preProof.Identity,
 			TalosUpgradeUID: u.UID,
@@ -1456,11 +1476,16 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 		u.Status.Nodes[i].StartedAt = &now
 		u.Status.Nodes[i].Message = fmt.Sprintf("upgrading %s -> %s", currentVer, targetVer)
 		u.Status.Message = fmt.Sprintf("upgrading node %s (%d/%d)", nodeName, i+1, len(u.Spec.Nodes))
-		if err := r.persistStatus(ctx, u); err != nil {
+		if err := r.persistBootDispatch(ctx, u); err != nil {
 			return err
 		}
 
 		dispatched, err := r.callUpgradeOS(ctx, u, i, nodeName, liveAuth, endpoint, u.Spec.UpgradeOS.Image, rebootMode)
+		if dispatched {
+			if pErr := r.settleBootLineage(ctx); pErr != nil {
+				return pErr
+			}
+		}
 		if err != nil {
 			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
 			if !dispatched {
@@ -1901,7 +1926,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 	return r.persistStatus(ctx, u)
 }
 
-func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosUpgrade, _ *authorizedContext) error {
+func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosUpgrade, _ *authorizedContext) (result error) {
 	if r.EtcdSnapshotDir == "" {
 		return errors.New("etcd snapshots are disabled: --talos-etcd-snapshot-dir is not configured")
 	}
@@ -1934,6 +1959,15 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 	if err := r.checkMutualExclusion(ctx, u); err != nil {
 		return err
 	}
+
+	if err := r.ensureFinalizer(ctx, u); err != nil {
+		return err
+	}
+	defer func() {
+		if err := r.removeFinalizer(ctx, u); err != nil {
+			result = errors.Join(err, result)
+		}
+	}()
 
 	now := metav1.NewTime(r.now())
 	u.Status.CurrentNode = nodeName
@@ -2755,202 +2789,6 @@ func (r *Reconciler) checkRollbackLineage(ctx context.Context, u, target *v1alph
 	return nil, nil
 }
 
-func (r *Reconciler) recordUpgradeOSBootLineage(ctx context.Context, entry talos.BootLineageEntry) error {
-	writeCtx, cancel := context.WithTimeout(ctx, statusPersistTimeout)
-	defer cancel()
-
-	key := talos.BootLineageKey()
-	const maxAttempts = 5
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		var cm corev1.ConfigMap
-		err := r.reader().Get(writeCtx, key, &cm)
-		if apierrors.IsNotFound(err) {
-			fresh := corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace: key.Namespace,
-					Name:      key.Name,
-					Labels:    talos.BootLineageLabels(),
-				},
-			}
-			if err := talos.SetBootLineageEntry(&fresh, entry); err != nil {
-				return err
-			}
-			if err := r.Create(writeCtx, &fresh); err != nil {
-				if apierrors.IsAlreadyExists(err) {
-					continue
-				}
-				return err
-			}
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if cm.Labels == nil {
-			cm.Labels = talos.BootLineageLabels()
-		} else {
-			for k, v := range talos.BootLineageLabels() {
-				cm.Labels[k] = v
-			}
-		}
-		if err := talos.SetBootLineageEntry(&cm, entry); err != nil {
-			return err
-		}
-		if err := r.Update(writeCtx, &cm); err != nil {
-			if apierrors.IsConflict(err) {
-				continue
-			}
-			return err
-		}
-		return nil
-	}
-	return fmt.Errorf("conflict updating boot lineage ConfigMap %s after %d attempts", key, maxAttempts)
-}
-
-func targetUpgradeLineageEntry(target *v1alpha1.TalosUpgrade, nodeName, hardwareUUID string) (talos.BootLineageEntry, error) {
-	for i := range target.Status.Nodes {
-		ns := target.Status.Nodes[i]
-		if ns.Name != nodeName {
-			continue
-		}
-		if ns.DispatchedAt == nil || ns.DispatchedAt.IsZero() {
-			return talos.BootLineageEntry{}, fmt.Errorf("target UpgradeOS %s/%s has no dispatchedAt for node %q", target.Namespace, target.Name, nodeName)
-		}
-		if ns.HardwareUUID != hardwareUUID {
-			return talos.BootLineageEntry{}, fmt.Errorf("target UpgradeOS %s/%s hardwareUUID %q does not match %q", target.Namespace, target.Name, ns.HardwareUUID, hardwareUUID)
-		}
-		return talos.BootLineageEntry{
-			HardwareUUID:    ns.HardwareUUID,
-			NodeIdentity:    ns.NodeIdentity,
-			TalosUpgradeUID: target.UID,
-			Operation:       v1alpha1.TalosOperationUpgradeOS,
-			DispatchedAt:    ns.DispatchedAt.UTC(),
-		}, nil
-	}
-	return talos.BootLineageEntry{}, fmt.Errorf("target UpgradeOS %s/%s has no status entry for node %q", target.Namespace, target.Name, nodeName)
-}
-
-func (r *Reconciler) recordRollbackBootLineage(
-	ctx context.Context,
-	u, target *v1alpha1.TalosUpgrade,
-	entry talos.BootLineageEntry,
-) (prev talos.BootLineageEntry, lineageErr error, apiErr error) {
-	writeCtx, cancel := context.WithTimeout(ctx, statusPersistTimeout)
-	defer cancel()
-
-	key := talos.BootLineageKey()
-	const maxAttempts = 5
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		var cm corev1.ConfigMap
-		err := r.reader().Get(writeCtx, key, &cm)
-		if apierrors.IsNotFound(err) {
-			return talos.BootLineageEntry{}, talos.ValidateRollbackBootLineage(u, target, nil), nil
-		}
-		if err != nil {
-			return talos.BootLineageEntry{}, nil, err
-		}
-		if lErr := talos.ValidateRollbackBootLineage(u, target, &cm); lErr != nil {
-			return talos.BootLineageEntry{}, lErr, nil
-		}
-		cur, ok, lErr := talos.GetBootLineageEntry(&cm, entry.HardwareUUID)
-		if lErr != nil {
-			return talos.BootLineageEntry{}, lErr, nil
-		}
-		if ok && cur.TalosUpgradeUID == u.UID && cur.Operation == v1alpha1.TalosOperationRollback {
-			targetEntry, tErr := targetUpgradeLineageEntry(target, u.Spec.Nodes[0], entry.HardwareUUID)
-			if tErr != nil {
-				return talos.BootLineageEntry{}, tErr, nil
-			}
-			return targetEntry, nil, nil
-		}
-		if !ok || cur.TalosUpgradeUID != target.UID || cur.Operation != v1alpha1.TalosOperationUpgradeOS {
-			return talos.BootLineageEntry{}, fmt.Errorf("hardware UUID %q boot lineage does not match target UpgradeOS %s/%s UID %q",
-				entry.HardwareUUID, target.Namespace, target.Name, target.UID), nil
-		}
-		prev = cur
-		if cm.Labels == nil {
-			cm.Labels = talos.BootLineageLabels()
-		} else {
-			for k, v := range talos.BootLineageLabels() {
-				cm.Labels[k] = v
-			}
-		}
-		if err := talos.SetBootLineageEntry(&cm, entry); err != nil {
-			return talos.BootLineageEntry{}, nil, err
-		}
-		if err := r.Update(writeCtx, &cm); err != nil {
-			if apierrors.IsConflict(err) {
-				continue
-			}
-			return talos.BootLineageEntry{}, nil, err
-		}
-		return prev, nil, nil
-	}
-	return talos.BootLineageEntry{}, nil, fmt.Errorf("conflict updating boot lineage ConfigMap %s after %d attempts", key, maxAttempts)
-}
-
-// restoreRollbackBootLineage compare-and-swaps the boot lineage entry for
-// prev.HardwareUUID back from rollbackUID to prev (the target UpgradeOS entry)
-// after a Rollback ends with its RPC known not sent and its fence released.
-// If the entry no longer belongs to rollbackUID or the update fails, it leaves
-// the ConfigMap untouched (fail closed) and returns the error.
-func (r *Reconciler) restoreRollbackBootLineage(
-	ctx context.Context,
-	rollbackUID types.UID,
-	prev talos.BootLineageEntry,
-) error {
-	if rollbackUID == "" {
-		return errors.New("cannot restore boot lineage without rollback UID")
-	}
-	if err := talos.ValidateBootLineageEntry(prev); err != nil {
-		return fmt.Errorf("invalid target boot lineage entry: %w", err)
-	}
-
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
-	defer cancel()
-
-	key := talos.BootLineageKey()
-	const maxAttempts = 5
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		var cm corev1.ConfigMap
-		if err := r.reader().Get(writeCtx, key, &cm); err != nil {
-			return fmt.Errorf("read boot lineage ConfigMap %s: %w", key, err)
-		}
-		cur, ok, err := talos.GetBootLineageEntry(&cm, prev.HardwareUUID)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("boot lineage entry for hardware UUID %q is missing", prev.HardwareUUID)
-		}
-		if cur.TalosUpgradeUID == prev.TalosUpgradeUID && cur.Operation == prev.Operation {
-			return nil
-		}
-		if cur.TalosUpgradeUID != rollbackUID || cur.Operation != v1alpha1.TalosOperationRollback {
-			return fmt.Errorf("boot lineage entry for hardware UUID %q changed concurrently to %s UID %q (expected Rollback UID %q)",
-				prev.HardwareUUID, cur.Operation, cur.TalosUpgradeUID, rollbackUID)
-		}
-		if cm.Labels == nil {
-			cm.Labels = talos.BootLineageLabels()
-		} else {
-			for k, v := range talos.BootLineageLabels() {
-				cm.Labels[k] = v
-			}
-		}
-		if err := talos.SetBootLineageEntry(&cm, prev); err != nil {
-			return err
-		}
-		if err := r.Update(writeCtx, &cm); err != nil {
-			if apierrors.IsConflict(err) {
-				continue
-			}
-			return fmt.Errorf("update boot lineage ConfigMap %s: %w", key, err)
-		}
-		return nil
-	}
-	return fmt.Errorf("conflict restoring boot lineage ConfigMap %s after %d attempts", key, maxAttempts)
-}
-
 func rollbackPeerAndEtcdTargets(
 	targetNode string,
 	targetEndpoint string,
@@ -3624,7 +3462,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	}
 
 	now := metav1.NewTime(r.now())
-	prevLineage, lineageErr, apiErr := r.recordRollbackBootLineage(ctx, u, &latestTarget, talos.BootLineageEntry{
+	lineageErr, apiErr := r.recordBootLineage(ctx, u, &latestTarget, nodeName, talos.BootLineageEntry{
 		HardwareUUID:    preProof.HardwareUUID,
 		NodeIdentity:    preProof.Identity,
 		TalosUpgradeUID: u.UID,
@@ -3650,23 +3488,18 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	u.Status.Nodes[0].StartedAt = &now
 	u.Status.Nodes[0].Message = fmt.Sprintf("rolling back %s -> %s", currentVer, versions.FromVersion)
 	u.Status.Message = fmt.Sprintf("rolling back node %s (%s -> %s)", nodeName, currentVer, versions.FromVersion)
-	if err := r.persistStatus(ctx, u); err != nil {
-		if (errors.Is(err, errAlreadyTerminal) && !talos.HasActiveFence(u)) || errors.Is(err, errRequestCancelled) {
-			if rErr := r.restoreRollbackBootLineage(ctx, u.UID, prevLineage); rErr != nil {
-				restoreNote := fmt.Sprintf("boot lineage restore failed (kept fail-closed): %v", rErr)
-				if errors.Is(err, errAlreadyTerminal) {
-					r.appendTerminalStatusNote(ctx, u, 0, restoreNote)
-				} else {
-					err = fmt.Errorf("%w; %s", err, restoreNote)
-				}
-			}
-		}
+	if err := r.persistBootDispatch(ctx, u); err != nil {
 		return err
 	}
 
 	// 5. Mint a short-lived os:admin cert scoped ONLY to this single node and
 	// dispatch MachineService/Rollback.
 	dispatched, err := r.callRollback(ctx, u, 0, nodeName, liveAuth, endpoint)
+	if dispatched {
+		if pErr := r.settleBootLineage(ctx); pErr != nil {
+			return pErr
+		}
+	}
 	if err != nil {
 		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
 		if !dispatched {
@@ -3674,29 +3507,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 			if errors.Is(err, errAwaitingValidation) {
 				clearMsg = "awaiting catalog validation before Rollback dispatch"
 			}
-			pErr := r.clearNotDispatchedFence(ctx, u, 0, clearMsg)
-			if pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
-				return pErr
-			}
-			// Fence was released with the RPC known not sent: CAS-restore the
-			// boot lineage entry back to the target UpgradeOS UID. If restore
-			// fails, leave lineage fail-closed and record the failure in status.
-			if !talos.HasActiveFence(u) {
-				if rErr := r.restoreRollbackBootLineage(ctx, u.UID, prevLineage); rErr != nil {
-					restoreNote := fmt.Sprintf("boot lineage restore failed (kept fail-closed): %v", rErr)
-					if errors.Is(pErr, errAlreadyTerminal) {
-						r.appendTerminalStatusNote(ctx, u, 0, restoreNote)
-						return pErr
-					}
-					if errors.Is(err, errAwaitingValidation) {
-						u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-						u.Status.Nodes[0].Message = truncateMessage(restoreNote)
-						return r.persistFailure(ctx, u, errors.New(restoreNote))
-					}
-					err = fmt.Errorf("%w; %s", err, restoreNote)
-				}
-			}
-			if errors.Is(pErr, errAlreadyTerminal) {
+			if pErr := r.clearNotDispatchedFence(ctx, u, 0, clearMsg); pErr != nil {
 				return pErr
 			}
 			if errors.Is(err, errAwaitingValidation) {
@@ -4311,7 +4122,23 @@ func upgradePhaseRank(p v1alpha1.TalosUpgradePhase) int {
 //     clears only that unsent node fence while preserving the terminal phase
 //     and metadata, removes the finalizer if no active fences remain, and
 //     returns errAlreadyTerminal.
-func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int, msg string) error {
+func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int, msg string) (result error) {
+	// The RPC is known unsent even if the status clear fails. If the lineage
+	// write fails instead, still try to clear the marker so recovery can retry.
+	restoreErr := r.restoreUnsentBootLineage(ctx, u, idx)
+	retryLineage := func() error {
+		if restoreErr == nil {
+			return nil
+		}
+		restoreErr = nil
+		return r.restoreUnsentBootLineage(ctx, u, idx)
+	}
+	defer func() {
+		if restoreErr != nil && result != nil {
+			result = fmt.Errorf("%w; clear unsent dispatch status: %w", restoreErr, result)
+		}
+	}()
+
 	if !u.DeletionTimestamp.IsZero() && len(u.Finalizers) == 0 {
 		return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
 	}
@@ -4341,6 +4168,9 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 		if candidate.ResourceVersion != "" {
 			err := r.Status().Update(writeCtx, candidate)
 			if err == nil {
+				if err := retryLineage(); err != nil {
+					return err
+				}
 				u.Status = candidate.Status
 				u.ResourceVersion = candidate.ResourceVersion
 				u.Finalizers = slices.Clone(candidate.Finalizers)
@@ -4377,6 +4207,9 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 				candidate = &latest
 				clearingTerminal = true
 				continue
+			}
+			if err := retryLineage(); err != nil {
+				return err
 			}
 			if !talos.HasActiveFence(&latest) && controllerutil.ContainsFinalizer(&latest, TalosUpgradeFinalizer) {
 				if fErr := r.removeFinalizer(ctx, &latest); fErr != nil {
@@ -4527,63 +4360,6 @@ func sameSnapshotStatus(a, b *v1alpha1.TalosEtcdSnapshotStatus) bool {
 		return a == nil && b == nil
 	}
 	return *a == *b
-}
-
-// appendTerminalStatusNote appends a diagnostic note (such as a failed boot
-// lineage restore after an unsent rollback) to an already-terminal
-// TalosUpgrade using conditional optimistic concurrency without altering its
-// terminal phase or fence state.
-func (r *Reconciler) appendTerminalStatusNote(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int, note string) {
-	if note == "" {
-		return
-	}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
-	defer cancel()
-
-	const maxAttempts = 3
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		var latest v1alpha1.TalosUpgrade
-		if err := r.reader().Get(writeCtx, client.ObjectKeyFromObject(u), &latest); err != nil {
-			return
-		}
-		if latest.UID != u.UID || !latest.Status.Phase.IsTerminal() {
-			return
-		}
-		if !strings.Contains(latest.Status.Message, note) {
-			if latest.Status.Message != "" {
-				latest.Status.Message = truncateMessage(latest.Status.Message + "; " + note)
-			} else {
-				latest.Status.Message = truncateMessage(note)
-			}
-		}
-		if idx >= 0 && idx < len(latest.Status.Nodes) && !strings.Contains(latest.Status.Nodes[idx].Message, note) {
-			if latest.Status.Nodes[idx].Message != "" {
-				latest.Status.Nodes[idx].Message = truncateMessage(latest.Status.Nodes[idx].Message + "; " + note)
-			} else {
-				latest.Status.Nodes[idx].Message = truncateMessage(note)
-			}
-		}
-		condStatus := metav1.ConditionFalse
-		if latest.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded {
-			condStatus = metav1.ConditionTrue
-		}
-		meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{
-			Type:               v1alpha1.ConditionTalosUpgradeComplete,
-			Status:             condStatus,
-			ObservedGeneration: latest.Generation,
-			Reason:             string(latest.Status.Phase),
-			Message:            latest.Status.Message,
-		})
-		if err := r.Status().Update(writeCtx, &latest); err != nil {
-			if apierrors.IsConflict(err) {
-				continue
-			}
-			return
-		}
-		u.Status = latest.Status
-		u.ResourceVersion = latest.ResourceVersion
-		return
-	}
 }
 
 // persistFailure persists a node/pre-flight failure status before returning
