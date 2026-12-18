@@ -1338,14 +1338,18 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 			}
 		})
 
-		t.Run("can't create or update requests", func(t *testing.T) {
+		t.Run("can only update requests to claim notifications", func(t *testing.T) {
 			expectDenied(t, webClient.Create(ctx, podExecRequest("web-create-", testRequester, reqUID)), "must be the ServiceAccount creating the request")
 
 			ar := newRequest(t, v1alpha1.PhasePending)
 			relPatch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
-			expectDenied(t, webClient.Patch(ctx, ar, relPatch), "may only write AccessRequest status")
+			expectDenied(t, webClient.Patch(ctx, ar, relPatch), "may only write AccessRequest status or the notification annotation")
 			labelPatch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"x":"y"}}}`))
-			expectDenied(t, webClient.Patch(ctx, ar, labelPatch), "may only write AccessRequest status")
+			expectDenied(t, webClient.Patch(ctx, ar, labelPatch), "may only write AccessRequest status or the notification annotation")
+			notifPatch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"annotations":{"jita.axolotl.cloud/notified":"created"}}}`))
+			if err := webClient.Patch(ctx, ar.DeepCopy(), notifPatch); err != nil {
+				t.Fatalf("expected web notification annotation claim to be allowed: %v", err)
+			}
 		})
 
 		t.Run("Kubernetes claims are verified against userInfo, honor multi-condition AND, notValues, and grants, and ServiceAccounts match only by username", func(t *testing.T) {
@@ -3208,9 +3212,15 @@ func TestWebRBACManifest(t *testing.T) {
 	if err := web.Status().Update(ctx, &cur); err != nil {
 		t.Fatalf("web should update status (no admission policy here): %v", err)
 	}
+	if cur.Annotations == nil {
+		cur.Annotations = map[string]string{}
+	}
+	cur.Annotations["jita.axolotl.cloud/notified"] = "created"
+	if err := web.Update(ctx, &cur); err != nil {
+		t.Fatalf("web should update the notification annotation: %v", err)
+	}
 
 	forbidden := map[string]error{
-		"update spec":                  web.Update(ctx, cur.DeepCopy()),
 		"delete request":               web.Delete(ctx, cur.DeepCopy()),
 		"create request":               web.Create(ctx, podExecRequest("web-create-", testRequester, reqUID)),
 		"list requests in app":         web.List(ctx, &v1alpha1.AccessRequestList{}, client.InNamespace("app")),

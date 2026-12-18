@@ -37,7 +37,7 @@ The interface follows the system light or dark theme and works without JavaScrip
 
 Serve `jita-web` at the root of its own host because session cookies use the `__Host-` prefix. Keep the separate `jita-web-metrics` `Service` internal and do not expose it through your ingress.
 
-Consider adding a `NetworkPolicy` that allows traffic only from your ingress controller and Prometheus, and pin the image to a version or digest in your overlay. The base `Deployment` runs `replicas: 1`; running multiple replicas serves the web UI cleanly, but each replica sends its own notifications.
+Consider adding a `NetworkPolicy` that allows traffic only from your ingress controller and Prometheus, and pin the image to a version or digest in your overlay. The base `Deployment` runs `replicas: 1`; running multiple replicas serves the web UI cleanly, and notification delivery is deduplicated across replicas (see [Notifications](#notifications-and-webhook-signatures)).
 
 ## Configuration reference
 
@@ -153,6 +153,8 @@ Signing out revokes the session in the replica's memory, which does not survive 
 ## Notifications and webhook signatures
 
 `jita-web` can send notifications when a request arrives (`request.created`) and when it is approved, denied, or revoked (`request.decided`).
+
+Each notification event is claimed once by updating the `jita.axolotl.cloud/notified` annotation on the `AccessRequest` with optimistic concurrency, so only the replica whose update wins sends it. The annotation persists across restarts, so restarts and multiple replicas don't send duplicates. Delivery is at-most-once: the event is claimed before it is queued, so if the sending replica crashes after claiming but before sending, that notification is lost rather than sent twice.
 
 ### Discord
 

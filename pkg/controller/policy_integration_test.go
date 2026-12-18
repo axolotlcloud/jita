@@ -20,6 +20,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/internal/web"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
 
@@ -664,6 +665,53 @@ func TestStatusIntegrity(t *testing.T) {
 		released := e.waitPhase(t, keyRelease, v1alpha1.PhaseReleased)
 		if cond := meta.FindStatusCondition(released.Status.Conditions, v1alpha1.ConditionGranted); cond == nil || cond.Reason != "Released" {
 			t.Fatalf("released ownerless request condition = %+v, want Reason=Released", cond)
+		}
+	})
+
+	t.Run("an identity source can claim only the notification annotation", func(t *testing.T) {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, key, v1alpha1.PhasePending)
+		webClient := impersonatedClient(t, e.cfg, e.scheme, webUsername, "system:masters")
+		update := func(c client.Client, mutate func(*v1alpha1.AccessRequest)) error {
+			return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var ar v1alpha1.AccessRequest
+				if err := c.Get(e.ctx, key, &ar); err != nil {
+					return err
+				}
+				mutate(&ar)
+				return c.Update(e.ctx, &ar)
+			})
+		}
+		if err := update(webClient, func(ar *v1alpha1.AccessRequest) {
+			ar.Annotations = map[string]string{web.NotificationAnnotation: "created"}
+		}); err != nil {
+			t.Fatalf("claim created notification: %v", err)
+		}
+		if err := update(webClient, func(ar *v1alpha1.AccessRequest) {
+			ar.Annotations[web.NotificationAnnotation] = "created,Approved"
+		}); err != nil {
+			t.Fatalf("append Approved notification claim: %v", err)
+		}
+		const rejected = "an identity source may only write AccessRequest status or the notification annotation"
+		wantRejected(t, update(webClient, func(ar *v1alpha1.AccessRequest) {
+			ar.Spec.Released = true
+		}), rejected)
+		wantRejected(t, update(webClient, func(ar *v1alpha1.AccessRequest) {
+			ar.Labels = map[string]string{"example.com/changed": "true"}
+		}), rejected)
+		wantRejected(t, update(webClient, func(ar *v1alpha1.AccessRequest) {
+			ar.Annotations["example.com/other"] = "true"
+		}), rejected)
+		wantRejected(t, update(webClient, func(ar *v1alpha1.AccessRequest) {
+			ar.Annotations[web.NotificationAnnotation] = "Approved"
+		}), rejected)
+		wantRejected(t, update(webClient, func(ar *v1alpha1.AccessRequest) {
+			delete(ar.Annotations, web.NotificationAnnotation)
+		}), rejected)
+
+		ar := e.get(t, key)
+		if got := ar.Annotations[web.NotificationAnnotation]; got != "created,Approved" {
+			t.Fatalf("notification annotation = %q, want created,Approved", got)
 		}
 	})
 }

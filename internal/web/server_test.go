@@ -1252,8 +1252,16 @@ func TestEventStream(t *testing.T) {
 func TestNotificationsFromEvents(t *testing.T) {
 	e := newTestEnv(t)
 	pending := testRequest("pod-exec-new", "pod-exec", "app", v1alpha1.PhasePending, hostile)
+	if err := e.c.Create(context.Background(), pending); err != nil {
+		t.Fatal(err)
+	}
 	e.srv.OnRequestEvent(nil, pending, true) // initial list: no notification
 	e.srv.OnRequestEvent(nil, pending, false)
+	// Replaying the same event (another replica, or a later restart) must not
+	// notify again.
+	e.srv.OnRequestEvent(nil, pending, false)
+	pending = e.request(t, "pod-exec-new")
+
 	approved := pending.DeepCopy()
 	approved.Status.Phase = v1alpha1.PhaseApproved
 	approved.Status.Approvals = []v1alpha1.Approval{{
@@ -1262,20 +1270,86 @@ func TestNotificationsFromEvents(t *testing.T) {
 		Entry:       "sso-erin",
 		DisplayName: "Erin",
 	}}
+	if err := e.c.Status().Update(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
 	e.srv.OnRequestEvent(pending, approved, false)
+	e.srv.OnRequestEvent(pending, approved, false)
+	approved = e.request(t, "pod-exec-new")
+
 	granted := approved.DeepCopy()
 	granted.Status.Phase = v1alpha1.PhaseGranted
+	if err := e.c.Status().Update(context.Background(), granted); err != nil {
+		t.Fatal(err)
+	}
 	e.srv.OnRequestEvent(approved, granted, false) // not a decision
+	granted = e.request(t, "pod-exec-new")
+
+	revoked := granted.DeepCopy()
+	revoked.Status.Phase = v1alpha1.PhaseRevoked
+	revoked.Status.Decision = &v1alpha1.Decision{
+		By:    "sso:sub-erin",
+		At:    metav1.NewTime(testNow),
+		Entry: "sso-erin",
+	}
+	if err := e.c.Status().Update(context.Background(), revoked); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.OnRequestEvent(granted, revoked, false)
+	revoked = e.request(t, "pod-exec-new")
+	if got := revoked.Annotations[NotificationAnnotation]; got != "created,Approved,Revoked" {
+		t.Fatalf("notification annotation = %q, want created,Approved,Revoked", got)
+	}
+
+	// A new server sharing the same API state (a restart) must not replay
+	// claims for events that were already sent.
+	cfg := &Config{
+		BaseURL: testBaseURL,
+		Sources: []SourceConfig{{
+			Name:        testSource,
+			DisplayName: "Example",
+			OIDC:        &OIDCConfig{Issuer: testIssuer, ClientID: "jita"},
+		}},
+		Session: SessionConfig{KeyFile: "unused"},
+	}
+	if err := cfg.setDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	restartRec := &recorder{}
+	restartDisp := notify.NewDispatcher(slog.New(slog.DiscardHandler), nil, restartRec)
+	restarted, err := New(Options{
+		Config:         cfg,
+		Store:          Store{Cache: e.c, API: e.c, Writer: e.c},
+		Authenticators: map[string]Authenticator{testSource: &fakeAuth{}},
+		Notifier:       restartDisp,
+		SessionKeys:    []byte("0123456789abcdef0123456789abcdef-test-key"),
+		WriterUsername: "system:serviceaccount:jita-system:jita-web",
+		Now:            func() time.Time { return testNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.OnRequestEvent(nil, pending, false)
+	restarted.OnRequestEvent(pending, approved, false)
+	restarted.OnRequestEvent(granted, revoked, false)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	e.disp.Close(ctx)
+	restartDisp.Close(ctx)
+
+	restartRec.mu.Lock()
+	if len(restartRec.events) != 0 {
+		t.Fatalf("restart replayed %d notifications: %+v", len(restartRec.events), restartRec.events)
+	}
+	restartRec.mu.Unlock()
 
 	e.rec.mu.Lock()
 	defer e.rec.mu.Unlock()
-	if len(e.rec.events) != 2 {
-		t.Fatalf("got %d notifications, want 2: %+v", len(e.rec.events), e.rec.events)
+	if len(e.rec.events) != 3 {
+		t.Fatalf("got %d notifications, want 3: %+v", len(e.rec.events), e.rec.events)
 	}
-	created, decided := e.rec.events[0], e.rec.events[1]
+	created, decided, revokedEvent := e.rec.events[0], e.rec.events[1], e.rec.events[2]
 	if created.Kind != notify.EventCreated || created.URL != testBaseURL+"/requests/pod-exec-new" ||
 		created.Requester != "agents/build-agent" || created.Duration != 30*time.Minute || created.HighImpact {
 		t.Fatalf("created event = %+v", created)
@@ -1283,6 +1357,133 @@ func TestNotificationsFromEvents(t *testing.T) {
 	if decided.Kind != notify.EventDecided || decided.Outcome != "Approved" || decided.DecidedBy != "sso:sub-erin" || decided.DecidedByName != "Erin" {
 		t.Fatalf("decided event = %+v", decided)
 	}
+	if revokedEvent.Kind != notify.EventDecided || revokedEvent.Outcome != "Revoked" || revokedEvent.DecidedBy != "sso:sub-erin" {
+		t.Fatalf("revoked event = %+v", revokedEvent)
+	}
+}
+
+func TestNotificationConcurrentReplicasSendOnce(t *testing.T) {
+	newReplicas := func(t *testing.T, objs ...client.Object) (client.Client, []*Server, []*notify.Dispatcher, []*recorder) {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		if err := v1alpha1.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+			WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}, &v1alpha1.TalosUpgrade{}).Build()
+		const replicas = 8
+		servers := make([]*Server, replicas)
+		dispatchers := make([]*notify.Dispatcher, replicas)
+		recorders := make([]*recorder, replicas)
+		for i := range replicas {
+			cfg := &Config{
+				BaseURL: testBaseURL,
+				Sources: []SourceConfig{{
+					Name:        testSource,
+					DisplayName: "Example",
+					OIDC:        &OIDCConfig{Issuer: testIssuer, ClientID: "jita"},
+				}},
+				Session: SessionConfig{KeyFile: "unused"},
+			}
+			if err := cfg.setDefaultsAndValidate(); err != nil {
+				t.Fatal(err)
+			}
+			recorders[i] = &recorder{}
+			dispatchers[i] = notify.NewDispatcher(slog.New(slog.DiscardHandler), nil, recorders[i])
+			srv, err := New(Options{
+				Config:         cfg,
+				Store:          Store{Cache: c, API: c, Writer: c},
+				Authenticators: map[string]Authenticator{testSource: &fakeAuth{}},
+				Notifier:       dispatchers[i],
+				SessionKeys:    []byte("0123456789abcdef0123456789abcdef-test-key"),
+				WriterUsername: "system:serviceaccount:jita-system:jita-web",
+				Now:            func() time.Time { return testNow },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			servers[i] = srv
+		}
+		return c, servers, dispatchers, recorders
+	}
+
+	fire := func(t *testing.T, servers []*Server, oldObj, newObj *v1alpha1.AccessRequest) {
+		t.Helper()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, srv := range servers {
+			wg.Add(1)
+			go func(srv *Server) {
+				defer wg.Done()
+				<-start
+				srv.OnRequestEvent(oldObj, newObj, false)
+			}(srv)
+		}
+		close(start)
+		wg.Wait()
+	}
+
+	closeAll := func(t *testing.T, dispatchers []*notify.Dispatcher) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, d := range dispatchers {
+			d.Close(ctx)
+		}
+	}
+
+	countEvents := func(recorders []*recorder) int {
+		total := 0
+		for _, r := range recorders {
+			r.mu.Lock()
+			total += len(r.events)
+			r.mu.Unlock()
+		}
+		return total
+	}
+
+	t.Run("created", func(t *testing.T) {
+		pending := testRequest("pod-exec-race", "pod-exec", "app", v1alpha1.PhasePending, "debug the race")
+		c, servers, dispatchers, recorders := newReplicas(t, testCatalog(), testAccessProvider(), pending)
+		fire(t, servers, nil, pending)
+		closeAll(t, dispatchers)
+		if got := countEvents(recorders); got != 1 {
+			t.Fatalf("concurrent replicas sent %d created notifications, want 1", got)
+		}
+		var ar v1alpha1.AccessRequest
+		if err := c.Get(context.Background(), types.NamespacedName{Namespace: "jita", Name: pending.Name}, &ar); err != nil {
+			t.Fatal(err)
+		}
+		if got := ar.Annotations[NotificationAnnotation]; got != "created" {
+			t.Fatalf("notification annotation = %q, want created", got)
+		}
+	})
+
+	t.Run("decided", func(t *testing.T) {
+		pending := testRequest("pod-exec-race", "pod-exec", "app", v1alpha1.PhasePending, "debug the race")
+		approved := pending.DeepCopy()
+		approved.Status.Phase = v1alpha1.PhaseApproved
+		approved.Status.Approvals = []v1alpha1.Approval{{
+			By:     "sso:sub-erin",
+			At:     metav1.NewTime(testNow),
+			Entry:  "sso-erin",
+			Claims: map[string]v1alpha1.ClaimRecord{"sub": {Matched: "sub-erin"}},
+		}}
+		approved.Annotations = map[string]string{NotificationAnnotation: "created"}
+		c, servers, dispatchers, recorders := newReplicas(t, testCatalog(), testAccessProvider(), approved)
+		fire(t, servers, pending, approved)
+		closeAll(t, dispatchers)
+		if got := countEvents(recorders); got != 1 {
+			t.Fatalf("concurrent replicas sent %d decided notifications, want 1", got)
+		}
+		var ar v1alpha1.AccessRequest
+		if err := c.Get(context.Background(), types.NamespacedName{Namespace: "jita", Name: approved.Name}, &ar); err != nil {
+			t.Fatal(err)
+		}
+		if got := ar.Annotations[NotificationAnnotation]; got != "created,Approved" {
+			t.Fatalf("notification annotation = %q, want created,Approved", got)
+		}
+	})
 }
 
 func TestSealerRotationAndBinding(t *testing.T) {

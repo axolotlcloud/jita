@@ -73,6 +73,38 @@ spec:
       expression: "request.operation == 'CREATE' && !variables.isStatus"
     - name: isSpecUpdate
       expression: "request.operation == 'UPDATE' && !variables.isStatus"
+    - name: oldAnnotations
+      expression: "request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: otherAnnotationsUnchanged
+      expression: >-
+        variables.oldAnnotations.all(k,
+          k == 'jita.axolotl.cloud/notified' ||
+          (k in variables.newAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+        variables.newAnnotations.all(k,
+          k == 'jita.axolotl.cloud/notified' ||
+          (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.newAnnotations[k]))
+    - name: oldNotified
+      expression: "'jita.axolotl.cloud/notified' in variables.oldAnnotations ? variables.oldAnnotations['jita.axolotl.cloud/notified'] : ''"
+    - name: newNotified
+      expression: "'jita.axolotl.cloud/notified' in variables.newAnnotations ? variables.newAnnotations['jita.axolotl.cloud/notified'] : ''"
+    # An identity source may claim notification delivery by appended tokens on
+    # the notification annotation, without changing anything else.
+    - name: isNotificationClaim
+      expression: >-
+        variables.isSpecUpdate &&
+        variables.isIdentitySource &&
+        object.spec == oldObject.spec &&
+        (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) == (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []) &&
+        variables.otherAnnotationsUnchanged &&
+        variables.newNotified != '' &&
+        variables.newNotified != variables.oldNotified &&
+        size(variables.newNotified) <= 128 &&
+        variables.newNotified.matches('^[A-Za-z]+(,[A-Za-z]+)*$') &&
+        (variables.oldNotified == '' || variables.newNotified.startsWith(variables.oldNotified + ','))
     - name: oldPhase
       expression: "request.operation == 'UPDATE' ? oldObject.?status.?phase.orValue('') : ''"
     - name: newPhase
@@ -539,8 +571,8 @@ spec:
     - expression: >-
         !variables.isDecision || variables.isController || variables.isOwnerlessEnd || variables.isIdentitySource || variables.isKubernetesApprover
       message: "only approvers in the default AccessCatalog may deny or revoke requests for this grant and subject"
-    - expression: "!variables.isIdentitySource || variables.isStatus"
-      message: "an identity source may only write AccessRequest status"
+    - expression: "!variables.isIdentitySource || variables.isStatus || variables.isNotificationClaim"
+      message: "an identity source may only write AccessRequest status or the notification annotation"
     - expression: >-
         !(variables.isIdentitySource && variables.isStatus) ||
         (variables.isApprovalAppend && variables.oldPhase == 'Pending' && variables.newPhase == 'Pending') ||
