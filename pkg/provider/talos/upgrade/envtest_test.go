@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
 	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
 	talosv1alpha1 "github.com/siderolabs/talos/pkg/machinery/resources/v1alpha1"
+	"google.golang.org/grpc/metadata"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -875,16 +877,57 @@ func TestTalosUpgradeK8sRealSDKEnvtest(t *testing.T) {
 	}
 
 	// Stock client-go config (ContentType == "" -> protobuf!) impersonating
-	// the shipped non-admin jita-talos-provider ServiceAccount.
+	// the shipped jita-talos-provider ServiceAccount (ZERO Kubernetes
+	// object-write RBAC for UpgradeK8s; only read-only nodes/pods plus
+	// create on selfsubjectaccessreviews). Attach a transport spy recording
+	// EVERY non-GET/HEAD/OPTIONS Kubernetes HTTP request, including
+	// SelfSubjectAccessReview POSTs, so the test explicitly verifies both
+	// that SSAR POSTs occur and that zero persisting writes are ever sent.
+	var k8sNonReadMu sync.Mutex
+	var k8sNonReadReqs []string
 	talosSACfg := rest.CopyConfig(cfg)
 	talosSACfg.Impersonate = rest.ImpersonationConfig{
 		UserName: "system:serviceaccount:jita-system:jita-talos-provider",
 		UID:      string(ctrlSA.UID),
 		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:jita-system"},
 	}
+	talosSACfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			m := strings.ToUpper(r.Method)
+			if m != http.MethodGet && m != http.MethodHead && m != http.MethodOptions {
+				k8sNonReadMu.Lock()
+				k8sNonReadReqs = append(k8sNonReadReqs, m+" "+r.URL.Path)
+				k8sNonReadMu.Unlock()
+			}
+			return rt.RoundTrip(r)
+		})
+	})
+	assertOnlySSARNonReads := func(phase string) {
+		t.Helper()
+		k8sNonReadMu.Lock()
+		got := append([]string(nil), k8sNonReadReqs...)
+		k8sNonReadMu.Unlock()
+		var ssarCount int
+		var unexpected []string
+		for _, reqLine := range got {
+			if reqLine == "POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+				ssarCount++
+			} else {
+				unexpected = append(unexpected, reqLine)
+			}
+		}
+		if ssarCount == 0 {
+			t.Fatalf("%s: expected preflight SelfSubjectAccessReview POST requests to be observed by HTTP spy, got %v", phase, got)
+		}
+		if len(unexpected) != 0 {
+			t.Fatalf("%s: UpgradeK8s must NEVER issue persisting Kubernetes write requests, got %v", phase, unexpected)
+		}
+	}
 
-	// Seed real Kubernetes nodes, static pods, kube-proxy DaemonSet+pods,
-	// CoreDNS Deployment+pod, and an unrelated ConfigMap that NoPrune must preserve.
+	// Seed real Kubernetes nodes, static pods, stale kube-proxy DaemonSet+pods,
+	// stale CoreDNS Deployment+pod, and an unrelated ConfigMap. UpgradeK8s must
+	// upgrade only control-plane static pods and kubelets without touching any
+	// bootstrap-manifest workload or requiring Kubernetes write RBAC.
 	createNode := func(name, ip, ver string, isCP bool) {
 		t.Helper()
 		n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
@@ -1066,7 +1109,7 @@ cluster:
 		t.Fatalf("create COSI kubelet Service: %v", err)
 	}
 	kubeletSpec := talosk8sres.NewKubeletSpec(talosk8sres.NamespaceName, "kubelet")
-	kubeletSpec.TypedSpec().Image = "ghcr.io/siderolabs/kubelet:v1.34.0"
+	kubeletSpec.TypedSpec().Image = "ghcr.io/siderolabs/kubelet:v1.33.1"
 	if err := coreState.Create(ctx, kubeletSpec); err != nil {
 		t.Fatalf("create COSI KubeletSpec: %v", err)
 	}
@@ -1085,6 +1128,22 @@ cluster:
 	if err := coreState.Create(ctx, schedCfg); err != nil {
 		t.Fatalf("create COSI SchedulerConfig: %v", err)
 	}
+	seedCOSIStaticPods(t, ctx, coreState)
+	// Seed Talos's unconditional 00-kubelet-bootstrapping-token Secret AND
+	// 01-coredns in COSI Manifests. Live UpgradeK8s must NEVER list/sync them
+	// and the bootstrap-token Secret must NOT block preflight.
+	tokenMF := talosk8sres.NewManifest(talosk8sres.ControlPlaneNamespaceName, "00-kubelet-bootstrapping-token")
+	tokenMF.TypedSpec().Items = []talosk8sres.SingleManifest{{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"type":       "bootstrap.kubernetes.io/token",
+			"metadata":   map[string]any{"name": "bootstrap-token-abcdef", "namespace": "kube-system"},
+		},
+	}}
+	if err := coreState.Create(ctx, tokenMF); err != nil {
+		t.Fatalf("create COSI bootstrap-token Manifest: %v", err)
+	}
 	bootstrapMF := talosk8sres.NewManifest(talosk8sres.ControlPlaneNamespaceName, "01-coredns")
 	bootstrapMF.TypedSpec().Items = []talosk8sres.SingleManifest{{
 		Object: map[string]any{
@@ -1098,12 +1157,25 @@ cluster:
 		t.Fatalf("create COSI Manifest: %v", err)
 	}
 
+	var listMu sync.Mutex
+	var cosiListCalls int
+	cosiProxy := &nodeCaptureCOSIServer{
+		inner: cosipbserver.NewState(coreState),
+		onList: func(context.Context) {
+			listMu.Lock()
+			cosiListCalls++
+			listMu.Unlock()
+		},
+	}
+
 	// Simulate Talos applying machine config patches by updating COSI static-pod
-	// configs and updating envtest pods/nodes/kube-proxy to v1.34.0!
+	// configs, restarting the COSI kubelet service, and updating envtest pods
+	// and node kubelet versions to v1.34.0.
 	var applyMu sync.Mutex
 	var applyCount int
-	var talosMutationsComplete bool
-	var holdWorkerProxy bool
+	var appliedKubeProxy bool
+	var staticPodsComplete bool
+	var holdWorkerKubelet bool
 	updatePodImageAndVer := func(podName, image, cfgVer string) {
 		var p corev1.Pod
 		if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: podName}, &p); err != nil {
@@ -1127,13 +1199,25 @@ cluster:
 			_ = admin.Status().Update(ctx, &p)
 		}
 	}
+	updateNodeKubelet := func(nodeName, ver string) {
+		var n corev1.Node
+		if err := admin.Get(ctx, types.NamespacedName{Name: nodeName}, &n); err == nil {
+			n.Status.NodeInfo.KubeletVersion = ver
+			_ = admin.Status().Update(ctx, &n)
+		}
+	}
 	svc := &fakeMachineServer{
 		version: "v1.13.5",
-		onApplyConfig: func(_ context.Context, req *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error) {
+		onApplyConfig: func(callCtx context.Context, req *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error) {
 			applyMu.Lock()
 			applyCount++
 			applyMu.Unlock()
 			data := string(req.GetData())
+			if strings.Contains(data, "kube-proxy:v1.34.0") {
+				applyMu.Lock()
+				appliedKubeProxy = true
+				applyMu.Unlock()
+			}
 			if strings.Contains(data, "kube-apiserver:v1.34.0") {
 				if cur, err := coreState.Get(ctx, cosires.NewMetadata(talosk8sres.ControlPlaneNamespaceName, talosk8sres.APIServerConfigType, talosk8sres.FinalPrefix+"kube-apiserver", cosires.VersionUndefined)); err == nil {
 					if r, ok := cur.(*talosk8sres.APIServerConfig); ok && r.TypedSpec().Image != "registry.k8s.io/kube-apiserver:v1.34.0" {
@@ -1163,42 +1247,45 @@ cluster:
 						updatePodImageAndVer("kube-scheduler-cp-1", "registry.k8s.io/kube-scheduler:v1.34.0", cp.Metadata().Version().String())
 					}
 				}
-			}
-			if strings.Contains(data, "kube-proxy:v1.34.0") {
-				var ds appsv1.DaemonSet
-				if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "kube-proxy"}, &ds); err == nil {
-					ds.Spec.Template.Spec.Containers[0].Image = "registry.k8s.io/kube-proxy:v1.34.0"
-					_ = admin.Update(ctx, &ds)
-					_ = admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "kube-proxy"}, &ds)
-					ds.Status.ObservedGeneration = ds.Generation
-					_ = admin.Status().Update(ctx, &ds)
-				}
-				updatePodImageAndVer("kube-proxy-cp-1", "registry.k8s.io/kube-proxy:v1.34.0", "")
 				applyMu.Lock()
-				deferWorkerProxy := holdWorkerProxy
+				staticPodsComplete = true
 				applyMu.Unlock()
-				if !deferWorkerProxy {
-					updatePodImageAndVer("kube-proxy-worker-1", "registry.k8s.io/kube-proxy:v1.34.0", "")
-				}
-				// Also simulate kubelet reaching v1.34.0 on pinned nodes so
-				// Talos SDK upgradeKubelet completes before legacy manifest sync.
-				for _, nodeName := range []string{"cp-1", "worker-1"} {
-					var n corev1.Node
-					if err := admin.Get(ctx, types.NamespacedName{Name: nodeName}, &n); err == nil {
-						n.Status.NodeInfo.KubeletVersion = "v1.34.0"
-						_ = admin.Status().Update(ctx, &n)
+			}
+			if strings.Contains(data, "kubelet:v1.34.0") {
+				targetIP := "127.0.0.1"
+				if md, ok := metadata.FromIncomingContext(callCtx); ok {
+					if nodes := md.Get("node"); len(nodes) > 0 {
+						targetIP = nodes[0]
+					} else if nodes := md.Get("nodes"); len(nodes) > 0 {
+						targetIP = nodes[0]
 					}
 				}
-				applyMu.Lock()
-				talosMutationsComplete = true
-				applyMu.Unlock()
+				// Simulate kubelet service stop + restart in COSI.
+				svcMD := cosires.NewMetadata(talosv1alpha1.NamespaceName, talosv1alpha1.ServiceType, "kubelet", cosires.VersionUndefined)
+				_ = coreState.Destroy(ctx, svcMD)
+				restarted := talosv1alpha1.NewService("kubelet")
+				restarted.TypedSpec().Running = true
+				restarted.TypedSpec().Healthy = true
+				_ = coreState.Create(ctx, restarted)
+
+				if targetIP == "127.0.0.1" {
+					updateNodeKubelet("cp-1", "v1.34.0")
+				} else {
+					applyMu.Lock()
+					deferWorker := holdWorkerKubelet
+					applyMu.Unlock()
+					if !deferWorker {
+						updateNodeKubelet("worker-1", "v1.34.0")
+					}
+				}
 			}
 			return &machine.ApplyConfigurationResponse{}, nil
 		},
 	}
-	talosAddr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+	talosAddr := startFakeTalosServerWithCOSI(t, pki, svc, cosiProxy)
 
 	factory := newLiveFactory(t, pki, talosSACfg)
+	factory.ConvergencePollInterval = 25 * time.Millisecond
 	cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-envtest-sdk", time.Now().Add(2*time.Minute), []string{talosAddr, "127.0.0.2:50000"}, pki.caCertPEM)
 	if err != nil {
 		t.Fatal(err)
@@ -1216,86 +1303,52 @@ cluster:
 		MaxMinorStep: 1,
 	}
 
-	// Step 1: With ONLY shipped read-only RBAC, preflight runs real stock-protobuf
-	// GET /api/v1/nodes + SSAR against envtest and fails closed on missing
-	// kube-system configmap write RBAC BEFORE calling any Talos mutation!
-	_, _, err = cli.UpgradeK8s(ctx, req)
-	if err == nil || !strings.Contains(err.Error(), "configmaps") || !strings.Contains(err.Error(), "UpgradeK8s RBAC preflight failed") {
-		t.Fatalf("expected shipped RBAC preflight to reject missing configmap write verbs cleanly (not protobuf decode error), got %v", err)
+	// Step 1: With ONLY the shipped read-only RBAC (no write verbs) and a
+	// bootstrap-token Secret in COSI Manifests, dry-run succeeds cleanly with
+	// zero Talos mutations, zero COSI List calls, and zero K8s writes.
+	dryReq := req
+	dryReq.DryRun = true
+	dryFrom, drySummary, err := cli.UpgradeK8s(ctx, dryReq)
+	if err != nil {
+		t.Fatalf("dry-run UpgradeK8s failed with shipped read-only RBAC: %v", err)
+	}
+	if dryFrom != "v1.33.1" || !strings.Contains(drySummary, "talosctl upgrade-k8s --to v1.34.0") || !strings.Contains(drySummary, "CoreDNS") {
+		t.Fatalf("unexpected dry-run result: fromVer=%q summary=%q", dryFrom, drySummary)
 	}
 	if applyCount != 0 {
-		t.Fatalf("expected zero ApplyConfiguration calls when RBAC preflight fails, got %d", applyCount)
+		t.Fatalf("expected zero ApplyConfiguration calls during dry-run, got %d", applyCount)
 	}
 
-	// Step 2: Grant ONLY the minimal operator-configured kube-system ConfigMap
-	// verbs (get/list/create/update/patch — NO delete verb, proving NoPrune: true!).
-	for _, obj := range []client.Object{
-		&rbacv1.Role{
-			ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-k8s-manifest-sync", Namespace: "kube-system"},
-			Rules: []rbacv1.PolicyRule{{
-				APIGroups: []string{""},
-				Resources: []string{"configmaps"},
-				Verbs:     []string{"get", "list", "create", "update", "patch"},
-			}},
-		},
-		&rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-k8s-manifest-sync", Namespace: "kube-system"},
-			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-talos-k8s-manifest-sync"},
-			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "jita-talos-provider", Namespace: "jita-system"}},
-		},
-	} {
-		if err := admin.Create(ctx, obj); err != nil {
-			t.Fatalf("create manifest-sync RBAC %s: %v", obj.GetName(), err)
-		}
-	}
-
-	// Step 3: Verify AuthorizeMutation gates the post-Talos K8s manifest write!
-	// Allow all Talos mutations through kube-proxy ApplyConfiguration, then
-	// reject the very next AuthorizeMutation call (inside k8sMutationGuard
-	// before the protobuf POST for talos-bootstrap-manifests-inventory).
-	var authMu sync.Mutex
+	// Step 2: Verify AuthorizeMutation gates Talos mutations (aborting before
+	// kubelet ApplyConfiguration stops before any kubelet is upgraded).
 	abortReq := req
 	abortReq.AuthorizeMutation = func(context.Context) error {
 		applyMu.Lock()
-		doneTalos := talosMutationsComplete
+		doneStatic := staticPodsComplete
 		applyMu.Unlock()
-		if doneTalos {
-			return errors.New("authorization revoked before K8s manifest write")
+		if doneStatic {
+			return errors.New("authorization revoked before kubelet upgrade")
 		}
 		return nil
 	}
 	_, _, err = cli.UpgradeK8s(ctx, abortReq)
-	if err == nil || !strings.Contains(err.Error(), "authorization revoked before K8s manifest write") || !strings.Contains(err.Error(), "Kubernetes") {
-		t.Fatalf("expected k8sMutationGuard AuthorizeMutation to abort K8s manifest write after Talos mutations, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "authorization revoked before kubelet upgrade") {
+		t.Fatalf("expected AuthorizeMutation to abort before kubelet upgrade, got %v", err)
 	}
-	applyMu.Lock()
-	abortedApplyCount := applyCount
-	applyMu.Unlock()
-	if abortedApplyCount == 0 {
-		t.Fatalf("expected Talos ApplyConfiguration calls before K8s manifest-write abort, got 0")
+	var cpNodeAfterAbort corev1.Node
+	if err := admin.Get(ctx, types.NamespacedName{Name: "cp-1"}, &cpNodeAfterAbort); err != nil {
+		t.Fatal(err)
 	}
-	// Neither the SSA inventory ConfigMap nor the coredns ConfigMap was written!
-	var invCM corev1.ConfigMap
-	if getErr := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: constants.KubernetesBootstrapManifestsInventoryName}, &invCM); !apierrors.IsNotFound(getErr) {
-		t.Fatalf("expected SSA inventory ConfigMap NOT created after AuthorizeMutation abort, got err=%v", getErr)
-	}
-	var corednsCM corev1.ConfigMap
-	if getErr := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &corednsCM); !apierrors.IsNotFound(getErr) {
-		t.Fatalf("expected coredns ConfigMap NOT created after AuthorizeMutation abort, got err=%v", getErr)
+	if cpNodeAfterAbort.Status.NodeInfo.KubeletVersion != "v1.33.1" {
+		t.Fatalf("expected cp-1 kubelet unchanged after AuthorizeMutation abort, got %s", cpNodeAfterAbort.Status.NodeInfo.KubeletVersion)
 	}
 
-	// Step 4: Reset nodes to v1.33.1 so the live rollout runs cleanly all the
-	// way through stock-protobuf SSA manifest writes + NoPrune + verifyK8sConverged!
-	for _, nodeName := range []string{"cp-1", "worker-1"} {
-		var n corev1.Node
-		if err := admin.Get(ctx, types.NamespacedName{Name: nodeName}, &n); err != nil {
-			t.Fatal(err)
-		}
-		n.Status.NodeInfo.KubeletVersion = "v1.33.1"
-		if err := admin.Status().Update(ctx, &n); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// Step 3: Live UpgradeK8s with ONLY shipped read-only RBAC (ZERO Kubernetes
+	// write RBAC!) and bootstrap-token Secret in COSI succeeds end-to-end on
+	// Talos v1.13.5, upgrades all control-plane static pods and kubelets, NEVER
+	// calls COSI List / manifest sync, NEVER sends a Kubernetes write, and
+	// leaves CoreDNS and kube-proxy untouched.
+	var authMu sync.Mutex
 	var fullAuthCalls int
 	fullReq := req
 	fullReq.AuthorizeMutation = func(context.Context) error {
@@ -1306,127 +1359,106 @@ cluster:
 	}
 	fromVer, summary, err := cli.UpgradeK8s(ctx, fullReq)
 	if err != nil {
-		t.Fatalf("real stock-protobuf UpgradeK8s SDK rollout failed: %v", err)
+		t.Fatalf("live UpgradeK8s failed with shipped read-only RBAC: %v", err)
 	}
-	if fromVer != "v1.33.1" || !strings.Contains(summary, "v1.34.0") {
+	if fromVer != "v1.33.1" || !strings.Contains(summary, "v1.34.0") || !strings.Contains(summary, "CoreDNS") || !strings.Contains(summary, "talosctl upgrade-k8s --to v1.34.0") {
 		t.Fatalf("unexpected UpgradeK8s result: fromVer=%q summary=%q", fromVer, summary)
 	}
-	if fullAuthCalls < 3 {
-		t.Fatalf("expected AuthorizeMutation invoked for Talos + K8s manifest writes, got %d", fullAuthCalls)
+	if fullAuthCalls < 2 {
+		t.Fatalf("expected AuthorizeMutation invoked for Talos mutations, got %d", fullAuthCalls)
 	}
-	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: constants.KubernetesBootstrapManifestsInventoryName}, &invCM); err != nil {
-		t.Fatalf("expected SSA inventory ConfigMap created via stock protobuf POST: %v", err)
+	if appliedKubeProxy {
+		t.Fatal("live UpgradeK8s must NEVER patch kube-proxy in machine config")
 	}
-	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &corednsCM); err != nil {
-		t.Fatalf("expected bootstrap coredns ConfigMap applied via SSA: %v", err)
+	listMu.Lock()
+	gotLists := cosiListCalls
+	listMu.Unlock()
+	if gotLists != 0 {
+		t.Fatalf("live UpgradeK8s must NEVER call COSI List (manifest sync), got %d calls", gotLists)
 	}
-	if !strings.Contains(corednsCM.Data["Corefile"], "health") {
-		t.Fatalf("unexpected coredns ConfigMap data: %+v", corednsCM.Data)
+	assertOnlySSARNonReads("after live UpgradeK8s")
+	var invCM corev1.ConfigMap
+	if getErr := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: constants.KubernetesBootstrapManifestsInventoryName}, &invCM); !apierrors.IsNotFound(getErr) {
+		t.Fatalf("expected SSA inventory ConfigMap NOT created, got err=%v", getErr)
+	}
+	var corednsCM corev1.ConfigMap
+	if getErr := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &corednsCM); !apierrors.IsNotFound(getErr) {
+		t.Fatalf("expected coredns ConfigMap NOT created, got err=%v", getErr)
+	}
+	var gotCoreDNS appsv1.Deployment
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &gotCoreDNS); err != nil {
+		t.Fatal(err)
+	}
+	if gotCoreDNS.Spec.Template.Spec.Containers[0].Image != "registry.k8s.io/coredns/coredns:v1.11.3" {
+		t.Fatalf("expected coredns Deployment untouched, got %q", gotCoreDNS.Spec.Template.Spec.Containers[0].Image)
+	}
+	var gotProxy appsv1.DaemonSet
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "kube-proxy"}, &gotProxy); err != nil {
+		t.Fatal(err)
+	}
+	if gotProxy.Spec.Template.Spec.Containers[0].Image != "registry.k8s.io/kube-proxy:v1.33.1" {
+		t.Fatalf("expected kube-proxy DaemonSet untouched, got %q", gotProxy.Spec.Template.Spec.Containers[0].Image)
 	}
 	var keptCM corev1.ConfigMap
 	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "unrelated-keep-me"}, &keptCM); err != nil {
-		t.Fatalf("NoPrune: true should preserve unrelated ConfigMap: %v", err)
+		t.Fatalf("unrelated ConfigMap should remain untouched: %v", err)
 	}
 	if slices.Contains(svc.calledMethods, "Kubeconfig") {
 		t.Fatalf("UpgradeK8s must NEVER call Talos Kubeconfig RPC: %v", svc.calledMethods)
 	}
 
-	// Step 5: Pre-1.13 (v1.12.5) legacy non-SSA real-SDK rollout with delayed
-	// worker kube-proxy pod convergence polled by live UpgradeK8s -> waitForK8sConverged.
-	// Reset kube-proxy DaemonSet + pods and kubelets to v1.33.1 so preflight
-	// sees a clean v1.33.1 baseline, and delete SSA inventory + coredns ConfigMaps.
-	resetLegacyBaseline := func() {
-		for _, cmName := range []string{constants.KubernetesBootstrapManifestsInventoryName, "coredns"} {
-			_ = admin.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: cmName, Namespace: "kube-system"}})
-		}
-		var ds appsv1.DaemonSet
-		if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "kube-proxy"}, &ds); err != nil {
-			t.Fatal(err)
-		}
-		ds.Spec.Template.Spec.Containers[0].Image = "registry.k8s.io/kube-proxy:v1.33.1"
-		if err := admin.Update(ctx, &ds); err != nil {
-			t.Fatal(err)
-		}
-		if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "kube-proxy"}, &ds); err != nil {
-			t.Fatal(err)
-		}
-		ds.Status.ObservedGeneration = ds.Generation
-		if err := admin.Status().Update(ctx, &ds); err != nil {
-			t.Fatal(err)
-		}
-		updatePodImageAndVer("kube-proxy-cp-1", "registry.k8s.io/kube-proxy:v1.33.1", "")
-		updatePodImageAndVer("kube-proxy-worker-1", "registry.k8s.io/kube-proxy:v1.33.1", "")
-		for _, nodeName := range []string{"cp-1", "worker-1"} {
-			var n corev1.Node
-			if err := admin.Get(ctx, types.NamespacedName{Name: nodeName}, &n); err != nil {
-				t.Fatal(err)
-			}
-			n.Status.NodeInfo.KubeletVersion = "v1.33.1"
-			if err := admin.Status().Update(ctx, &n); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	// Step 4: Verify delayed kubelet convergence polling and deadline expiry
+	// on pre-1.13 Talos (v1.12.5) with zero K8s writes.
 	svc.mu.Lock()
 	svc.version = "v1.12.5"
 	svc.mu.Unlock()
 	applyMu.Lock()
-	holdWorkerProxy = true
+	holdWorkerKubelet = true
 	applyMu.Unlock()
-	resetLegacyBaseline()
+	updateNodeKubelet("cp-1", "v1.33.1")
+	updateNodeKubelet("worker-1", "v1.33.1")
 
-	fastFactory := newLiveFactory(t, pki, talosSACfg)
-	fastFactory.ConvergencePollInterval = 25 * time.Millisecond
-	legacyCli, legacyCleanup, err := fastFactory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-envtest-legacy", time.Now().Add(2*time.Minute), []string{talosAddr, "127.0.0.2:50000"}, pki.caCertPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer legacyCleanup()
-
-	// Wait for the legacy non-SSA SDK sync to create kube-system/coredns
-	// ConfigMap (after upgradeKubelet completes), then delay kube-proxy-worker-1
-	// pod image convergence by 150ms so live UpgradeK8s MUST poll waitForK8sConverged.
 	workerUpdated := make(chan struct{})
 	go func() {
 		defer close(workerUpdated)
 		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
-			var cm corev1.ConfigMap
-			if admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &cm) == nil {
+			var n corev1.Node
+			if admin.Get(ctx, types.NamespacedName{Name: "cp-1"}, &n) == nil && n.Status.NodeInfo.KubeletVersion == "v1.34.0" {
 				time.Sleep(150 * time.Millisecond)
-				updatePodImageAndVer("kube-proxy-worker-1", "registry.k8s.io/kube-proxy:v1.34.0", "")
+				updateNodeKubelet("worker-1", "v1.34.0")
 				return
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
 	}()
 
-	legacyFrom, legacySummary, err := legacyCli.UpgradeK8s(ctx, fullReq)
+	legacyFrom, legacySummary, err := cli.UpgradeK8s(ctx, fullReq)
 	<-workerUpdated
 	if err != nil {
-		t.Fatalf("pre-1.13 legacy non-SSA UpgradeK8s with delayed convergence failed: %v", err)
+		t.Fatalf("delayed kubelet convergence UpgradeK8s failed: %v", err)
 	}
 	if legacyFrom != "v1.33.1" || !strings.Contains(legacySummary, "v1.34.0") {
-		t.Fatalf("unexpected legacy UpgradeK8s result: fromVer=%q summary=%q", legacyFrom, legacySummary)
-	}
-	// Confirm pre-1.13 legacy non-SSA path ran: coredns ConfigMap was written,
-	// while the SSA inventory ConfigMap was NOT created.
-	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &corednsCM); err != nil {
-		t.Fatalf("expected legacy non-SSA sync to create coredns ConfigMap: %v", err)
-	}
-	if getErr := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: constants.KubernetesBootstrapManifestsInventoryName}, &invCM); !apierrors.IsNotFound(getErr) {
-		t.Fatalf("expected pre-1.13 legacy non-SSA path NOT to create SSA inventory ConfigMap, got err=%v", getErr)
+		t.Fatalf("unexpected delayed convergence result: fromVer=%q summary=%q", legacyFrom, legacySummary)
 	}
 
-	// Step 6: Pre-1.13 legacy non-SSA convergence deadline expiry through live
-	// UpgradeK8s when kube-proxy-worker-1 never reaches v1.34.0 before the grant deadline.
-	resetLegacyBaseline()
+	// Step 5: Convergence deadline expiry when worker-1 kubelet never reaches v1.34.0.
+	updateNodeKubelet("cp-1", "v1.33.1")
+	updateNodeKubelet("worker-1", "v1.33.1")
 	shortCtx, shortCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer shortCancel()
-	_, _, err = legacyCli.UpgradeK8s(shortCtx, fullReq)
-	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "post-rollout Kubernetes convergence check failed") {
-		t.Fatalf("expected pre-1.13 live UpgradeK8s convergence deadline failure, got %v", err)
+	_, _, err = cli.UpgradeK8s(shortCtx, fullReq)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected UpgradeK8s deadline failure when worker-1 kubelet never converges, got %v", err)
 	}
+
+	assertOnlySSARNonReads("across entire test")
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {

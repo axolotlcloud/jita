@@ -477,7 +477,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		allNodes := talos.SortedEndpointNames(plan.Endpoints)
 		facts = append(facts, detailFact{
 			Label: "Scope",
-			Value: "Cluster-wide Kubernetes rollout (" + formatResolvedNodes(allNodes, plan.Endpoints) + ")",
+			Value: "Control-plane static pods and kubelets only; does not sync CoreDNS or other bootstrap manifests (" + formatResolvedNodes(allNodes, plan.Endpoints) + ")",
 			Mono:  true,
 		})
 		if plan.ControlPlaneNode != "" && plan.ControlPlaneEndpoint != "" {

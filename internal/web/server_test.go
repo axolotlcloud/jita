@@ -2267,6 +2267,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 	k8sDetail := k8sRR.Body.String()
 	for _, want := range []string{
 		"UpgradeK8s",
+		"does not sync CoreDNS or other bootstrap manifests",
 		"Control-plane endpoint",
 		"cp-1 (10.0.0.1:50000)",
 		"Etcd endpoints",

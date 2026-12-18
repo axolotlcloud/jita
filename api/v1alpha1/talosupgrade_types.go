@@ -132,9 +132,13 @@ type TalosUpgradeSpec struct {
 	// +optional
 	UpgradeOS *TalosUpgradeOSSpec `json:"upgradeOS,omitempty"`
 
-	// UpgradeK8s configures a Kubernetes control-plane and kubelet upgrade.
-	// The controller pins official upstream image registries and never accepts
-	// arbitrary container images or machine config patches.
+	// UpgradeK8s configures a Kubernetes control-plane static pod
+	// (kube-apiserver, kube-controller-manager, kube-scheduler) and kubelet
+	// upgrade through the Talos API. It never syncs CoreDNS or other Talos
+	// bootstrap manifests; a maintainer runs `talosctl upgrade-k8s --to <version>`
+	// separately to sync them. The controller pins official upstream image
+	// registries and never accepts arbitrary container images or machine config
+	// patches.
 	// +optional
 	UpgradeK8s *TalosUpgradeK8sSpec `json:"upgradeK8s,omitempty"`
 
@@ -187,8 +191,9 @@ type TalosUpgradeK8sSpec struct {
 	// +kubebuilder:validation:Pattern=`^v?[0-9]+\.[0-9]+\.[0-9]+$`
 	ToVersion string `json:"toVersion"`
 
-	// DryRun runs the Kubernetes upgrade planner without modifying nodes or
-	// cluster manifests and records the summary in status.message.
+	// DryRun runs the shared read-only preflight with os:reader, without
+	// modifying nodes. Checks that need os:admin run only during a live upgrade.
+	// The dry-run summary is recorded in status.message.
 	// +optional
 	DryRun bool `json:"dryRun,omitempty"`
 }
