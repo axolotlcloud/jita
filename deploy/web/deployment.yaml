@@ -7,8 +7,8 @@ metadata:
     app.kubernetes.io/name: jita-web
     app.kubernetes.io/part-of: jita
 spec:
-  # More replicas serve the interface fine; notification delivery is claimed
-  # on each AccessRequest so only one replica sends each notification.
+  # More replicas serve the UI and SSE fine; notification delivery is gated on
+  # the jita-web-notifications Lease in jita-system so only one replica sends.
   replicas: 1
   selector:
     matchLabels:

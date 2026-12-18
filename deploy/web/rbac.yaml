@@ -1,10 +1,10 @@
 # jita-web reads requests, the catalog, and AccessProviders, and writes
-# request status. The admission policy limits status writes to appending
+# request status. The admission policy limits those writes to appending
 # approvals or denying Pending requests and revoking Approved or Granted ones,
-# on behalf of an OIDC approver in the catalog. It can also update a request's
-# metadata only to claim notification delivery via the notification annotation
-# (enforced by the same policy). It has no access to RBAC objects or other
-# Secrets.
+# on behalf of an OIDC approver in the catalog. In jita-system it can only get
+# and update the single notification leader-election Lease so one replica sends
+# notifications while all replicas serve the UI and SSE. It has no access to
+# RBAC objects or other Secrets.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -23,12 +23,6 @@ rules:
   - apiGroups:
       - jita.axolotl.cloud
     resources:
-      - accessrequests
-    verbs:
-      - update
-  - apiGroups:
-      - jita.axolotl.cloud
-    resources:
       - accessrequests/status
     verbs:
       - update
@@ -43,6 +37,36 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: jita-web
+subjects:
+  - kind: ServiceAccount
+    name: jita-web
+    namespace: jita-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-web-notifications
+  namespace: jita-system
+rules:
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    resourceNames:
+      - jita-web-notifications
+    verbs:
+      - get
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-web-notifications
+  namespace: jita-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-web-notifications
 subjects:
   - kind: ServiceAccount
     name: jita-web

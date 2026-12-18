@@ -19,7 +19,7 @@ The interface follows the system light or dark theme and works without JavaScrip
 
 ## Deploying jita-web
 
-`deploy/web/` is a separate Kustomize directory so the base in `deploy/` installs without it. It contains the `jita-web` `ServiceAccount`, RBAC, `Deployment`, and `Service` objects, and an example `config.yaml` to replace in your overlay. The `jita-web` binary ships in the same container image as the controller (`/jita-web`).
+`deploy/web/` is a separate Kustomize directory so the base in `deploy/` installs without it. It contains the `jita-web` `ServiceAccount`, RBAC, notification leader-election `Lease`, `Deployment`, and `Service` objects, and an example `config.yaml` to replace in your overlay. The `jita-web` binary ships in the same container image as the controller (`/jita-web`).
 
 1. Register an OIDC client for each sign-in source with the redirect URI `https://<your-host>/callback/<source>` (for example `https://jita.example.com/callback/sso`).
 2. Create the `jita-web` `Secret` in `jita-system` with session keys, the OIDC client secret, and any webhook URLs:
@@ -37,7 +37,7 @@ The interface follows the system light or dark theme and works without JavaScrip
 
 Serve `jita-web` at the root of its own host because session cookies use the `__Host-` prefix. Keep the separate `jita-web-metrics` `Service` internal and do not expose it through your ingress.
 
-Consider adding a `NetworkPolicy` that allows traffic only from your ingress controller and Prometheus, and pin the image to a version or digest in your overlay. The base `Deployment` runs `replicas: 1`; running multiple replicas serves the web UI cleanly, and notification delivery is deduplicated across replicas (see [Notifications](#notifications-and-webhook-signatures)).
+Consider adding a `NetworkPolicy` that allows traffic only from your ingress controller and Prometheus, and pin the image to a version or digest in your overlay. The base `Deployment` runs `replicas: 1`; running multiple replicas serves the web UI and SSE cleanly, while only the replica holding the `jita-web-notifications` `Lease` in `jita-system` sends notifications (see [Notifications](#notifications-and-webhook-signatures)).
 
 ## Configuration reference
 
@@ -101,6 +101,9 @@ All secrets are read from files, typically mounted from the `jita-web` `Secret`,
 | `--listen-address` | `:8080` | Address for the web UI, `/healthz`, and `/readyz`. |
 | `--metrics-address` | `:9090` | Address for Prometheus `/metrics` (empty disables metrics). |
 | `--log-level` | `info` | Log level (`debug`, `info`, `warn`, or `error`). |
+| `--leader-elect` | `true` | Enable `Lease` leader election for notification delivery (used when at least one notifier is configured). |
+| `--leader-election-id` | `jita-web-notifications` | Name of the `coordination.k8s.io` `Lease` used for notification leader election. |
+| `--leader-election-namespace` | `jita-system` | Namespace holding the notification leader-election `Lease`. |
 
 Logs are written as JSON. Every sign-in and decision logs the approver's source, identity, display name, and email, so treat logs as personal data.
 
@@ -154,7 +157,7 @@ Signing out revokes the session in the replica's memory, which does not survive 
 
 `jita-web` can send notifications when a request arrives (`request.created`) and when it is approved, denied, or revoked (`request.decided`).
 
-Each notification event is claimed once by updating the `jita.axolotl.cloud/notified` annotation on the `AccessRequest` with optimistic concurrency, so only the replica whose update wins sends it. The annotation persists across restarts, so restarts and multiple replicas don't send duplicates. Delivery is at-most-once: the event is claimed before it is queued, so if the sending replica crashes after claiming but before sending, that notification is lost rather than sent twice.
+When notifications are configured and `--leader-elect` is enabled (the default), replicas coordinate through the pre-created `jita-web-notifications` `Lease` in `jita-system` (`deploy/web/lease.yaml`). Every replica serves the UI and SSE streams, but only the replica holding the `Lease` queues and sends notifications. Delivery is at-most-once: a replica that takes over leadership processes only live transitions observed after it becomes leader and never replays pre-existing requests, so a failover or crash can drop notifications in flight rather than send duplicates. On graceful shutdown (`SIGTERM`), the leader stops accepting new notification events, drains its worker, releases the `Lease` so another replica takes over promptly, and finishes sending already-queued notifications before exiting.
 
 ### Discord
 

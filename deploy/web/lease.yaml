@@ -1,0 +1,11 @@
+# Pre-created Lease for jita-web notification leader election. Pre-creating
+# this object lets jita-web's RBAC stay limited to get and update on this one
+# Lease (Kubernetes RBAC cannot scope create with resourceNames).
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: jita-web-notifications
+  namespace: jita-system
+  labels:
+    app.kubernetes.io/name: jita-web
+    app.kubernetes.io/part-of: jita
