@@ -848,6 +848,16 @@ func (s *Server) explainApproverFailure(ac *v1alpha1.AccessCatalog, source, gran
 					"Your identity provider didn't verify your email address (email_verified wasn't true), so jita can't check email conditions.",
 					"", ""
 			case catalog.ClaimUnknownMissing:
+				if f.Kind == catalog.FailureMaxAgeMissing && !hasIdentityOrDisallowedFailure(failure) {
+					if f.Claim == "auth_time" {
+						return "Missing auth_time from sign-in",
+							"Your identity provider didn't include the \"auth_time\" claim in your sign-in, so jita can't verify when you authenticated. Configure the provider to emit auth_time in ID tokens without max_age (for Microsoft Entra ID, add the auth_time ID-token optional claim; see docs/web.md).",
+							"", ""
+					}
+					return "Missing claim from sign-in",
+						fmt.Sprintf("Your identity provider didn't include the %q claim in your sign-in, so jita can't verify it.", notify.Clean(f.Claim, 128)),
+						"", ""
+				}
 				if f.Kind == catalog.FailureClaimUnknown {
 					return "Missing claim from sign-in",
 						fmt.Sprintf("Your identity provider didn't include the %q claim in your sign-in, so jita can't verify it.", notify.Clean(f.Claim, 128)),
@@ -930,6 +940,27 @@ func formatExpectedValues(values []string) string {
 	default:
 		return fmt.Sprintf("%s, %s, or %d more", clean[0], clean[1], len(values)-2)
 	}
+}
+
+func hasIdentityOrDisallowedFailure(failure *catalog.EntryFailure) bool {
+	if failure == nil {
+		return false
+	}
+	for _, f := range failure.Failures {
+		switch f.Kind {
+		case catalog.FailureDisallowedValue:
+			return true
+		case catalog.FailureMissingValue:
+			if f.Claim == "amr" || f.Claim == "acr" {
+				continue
+			}
+			if failure.Matched > 0 && f.Claim != "sub" && f.Claim != "email" && f.Claim != "groups" {
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func hasSourceClaimBlock(failure *catalog.EntryFailure) bool {

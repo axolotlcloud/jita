@@ -179,10 +179,6 @@ func (ef *EntryFailure) CanFixWithFreshSignIn() bool {
 		switch f.Kind {
 		case FailureMaxAgeStale, FailureMaxAgeFuture:
 			continue
-		case FailureMaxAgeMissing:
-			if f.UnknownReason == ClaimUnknownOverage || f.UnknownReason == ClaimUnknownUnverified {
-				return false
-			}
 		case FailureClaimUnknown:
 			if f.UnknownReason != ClaimUnknownStale {
 				return false
@@ -212,7 +208,7 @@ func (ef *EntryFailure) NeedsStepUpParams() bool {
 	}
 	for _, f := range ef.Failures {
 		switch f.Kind {
-		case FailureMaxAgeStale, FailureMaxAgeFuture, FailureMaxAgeMissing, FailureMissingValue:
+		case FailureMaxAgeStale, FailureMaxAgeFuture, FailureMissingValue:
 			return true
 		}
 	}
@@ -552,7 +548,7 @@ func entryFailureScore(ef *EntryFailure) (tier, matched, negFailures int) {
 	hasSourceBlock := false
 	hasDisallowed := false
 	for _, f := range ef.Failures {
-		if f.Kind == FailureClaimUnknown && (f.UnknownReason == ClaimUnknownOverage || f.UnknownReason == ClaimUnknownUnverified || f.UnknownReason == ClaimUnknownMissing) {
+		if (f.Kind == FailureClaimUnknown || f.Kind == FailureMaxAgeMissing) && (f.UnknownReason == ClaimUnknownOverage || f.UnknownReason == ClaimUnknownUnverified || f.UnknownReason == ClaimUnknownMissing) {
 			hasSourceBlock = true
 		}
 		if f.Kind == FailureDisallowedValue {
