@@ -236,21 +236,26 @@ func run() error {
 	}
 
 	stop()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), web.NotificationShutdownTimeout)
-	defer cancel()
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), web.NotificationDrainTimeout)
+	defer cancelDrain()
+	releaseCtx, cancelRelease := context.WithTimeout(context.Background(), web.NotificationDrainTimeout+web.NotificationLeaseReleaseTimeout)
+	defer cancelRelease()
 
 	// Stop taking new notification work, drain the worker and dispatcher while
-	// still holding and renewing the Lease, then release the Lease if still held.
-	leader.Shutdown(shutdownCtx, srv, dispatcher, cancelInformer)
+	// still holding and renewing the Lease, then release the Lease within its
+	// own reserved budget if this replica still holds it.
+	leader.Shutdown(drainCtx, releaseCtx, srv, dispatcher, cancelInformer)
 	cancelWorker()
 
 	// End live-update streams so HTTP shutdown doesn't wait for them.
+	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelHTTP()
 	cancelBase()
-	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+	if err := httpSrv.Shutdown(httpShutdownCtx); err != nil {
 		log.Warn("HTTP shutdown", "error", err.Error())
 	}
 	if metricsSrv != nil {
-		_ = metricsSrv.Shutdown(shutdownCtx)
+		_ = metricsSrv.Shutdown(httpShutdownCtx)
 	}
 	return runErr
 }

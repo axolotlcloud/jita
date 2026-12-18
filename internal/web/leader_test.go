@@ -2,8 +2,10 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -32,13 +34,15 @@ import (
 // ResourceVersion optimistic concurrency, matching Kubernetes apiserver Lease
 // semantics for multi-replica leader election tests.
 type fakeLeaseStore struct {
-	mu          sync.Mutex
-	leases      map[types.NamespacedName]*coordinationv1.Lease
-	nextRV      uint64
-	updates     int
-	failUpdates bool
-	onGet       func(store *fakeLeaseStore, ns, name string)
-	onBeforeUpd func(store *fakeLeaseStore, ns, name string, incoming *coordinationv1.Lease)
+	mu              sync.Mutex
+	leases          map[types.NamespacedName]*coordinationv1.Lease
+	nextRV          uint64
+	updates         int
+	releaseAttempts int
+	failRenewals    bool
+	onGet           func(store *fakeLeaseStore, ns, name string)
+	onBeforeUpd     func(store *fakeLeaseStore, ns, name string, incoming *coordinationv1.Lease)
+	onAfterUpd      func(store *fakeLeaseStore, ns, name string, saved *coordinationv1.Lease)
 }
 
 func newFakeLeaseStore(initial ...*coordinationv1.Lease) *fakeLeaseStore {
@@ -69,10 +73,16 @@ func (s *fakeLeaseStore) holder(ns, name string) string {
 	return *l.Spec.HolderIdentity
 }
 
-func (s *fakeLeaseStore) setFailUpdates(fail bool) {
+func (s *fakeLeaseStore) setFailRenewals(fail bool) {
 	s.mu.Lock()
-	s.failUpdates = fail
+	s.failRenewals = fail
 	s.mu.Unlock()
+}
+
+func (s *fakeLeaseStore) getReleaseAttempts() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.releaseAttempts
 }
 
 func (s *fakeLeaseStore) setHolder(ns, name, holder string) {
@@ -120,22 +130,29 @@ func (c *fakeLeaseClient) Create(_ context.Context, lease *coordinationv1.Lease,
 
 func (c *fakeLeaseClient) Update(_ context.Context, lease *coordinationv1.Lease, _ metav1.UpdateOptions) (*coordinationv1.Lease, error) {
 	c.store.mu.Lock()
-	hook := c.store.onBeforeUpd
+	beforeHook := c.store.onBeforeUpd
+	afterHook := c.store.onAfterUpd
 	c.store.mu.Unlock()
-	if hook != nil {
-		hook(c.store, c.ns, lease.Name, lease)
+	if beforeHook != nil {
+		beforeHook(c.store, c.ns, lease.Name, lease)
 	}
+	isRelease := lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == ""
 	c.store.mu.Lock()
-	defer c.store.mu.Unlock()
-	if c.store.failUpdates {
-		return nil, apierrors.NewServiceUnavailable("simulated lease update failure")
+	if isRelease {
+		c.store.releaseAttempts++
+	}
+	if !isRelease && c.store.failRenewals {
+		c.store.mu.Unlock()
+		return nil, apierrors.NewServiceUnavailable("simulated lease renewal failure")
 	}
 	key := types.NamespacedName{Namespace: c.ns, Name: lease.Name}
 	cur, ok := c.store.leases[key]
 	if !ok {
+		c.store.mu.Unlock()
 		return nil, apierrors.NewNotFound(leaseGR, lease.Name)
 	}
 	if lease.ResourceVersion != cur.ResourceVersion {
+		c.store.mu.Unlock()
 		return nil, apierrors.NewConflict(leaseGR, lease.Name, fmt.Errorf("resourceVersion mismatch: got %q want %q", lease.ResourceVersion, cur.ResourceVersion))
 	}
 	cp := lease.DeepCopy()
@@ -144,7 +161,12 @@ func (c *fakeLeaseClient) Update(_ context.Context, lease *coordinationv1.Lease,
 	c.store.nextRV++
 	c.store.updates++
 	c.store.leases[key] = cp
-	return cp.DeepCopy(), nil
+	saved := cp.DeepCopy()
+	c.store.mu.Unlock()
+	if afterHook != nil {
+		afterHook(c.store, c.ns, lease.Name, saved)
+	}
+	return saved, nil
 }
 
 func (c *fakeLeaseClient) Delete(context.Context, string, metav1.DeleteOptions) error {
@@ -182,9 +204,11 @@ func (r *testReplica) shutdown(t *testing.T) {
 		return
 	}
 	r.closed = true
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	r.leader.Shutdown(ctx, r.srv, r.disp, nil)
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDrain()
+	releaseCtx, cancelRelease := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelRelease()
+	r.leader.Shutdown(drainCtx, releaseCtx, r.srv, r.disp, nil)
 	r.cancelWorker()
 }
 
@@ -547,9 +571,11 @@ func TestNotificationLeaderElection(t *testing.T) {
 		shutdownDone := make(chan struct{})
 		go func() {
 			defer close(shutdownDone)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			r.leader.Shutdown(ctx, r.srv, r.disp, func() { close(informerStopped) })
+			drainCtx, cancelDrain := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelDrain()
+			releaseCtx, cancelRelease := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelRelease()
+			r.leader.Shutdown(drainCtx, releaseCtx, r.srv, r.disp, func() { close(informerStopped) })
 			r.cancelWorker()
 		}()
 
@@ -594,15 +620,25 @@ func TestNotificationLeaderElection(t *testing.T) {
 	t.Run("leadership loss cancels in-flight retry and drops queued sends", func(t *testing.T) {
 		var (
 			mu          sync.Mutex
-			httpCalls   int
+			received    []string
 			attempt1Hit = make(chan struct{})
-			hitOnce     sync.Once
+			probeHit    = make(chan struct{})
+			hit1Once    sync.Once
+			probeOnce   sync.Once
 		)
-		webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			var p notify.WebhookPayload
+			_ = json.Unmarshal(b, &p)
 			mu.Lock()
-			httpCalls++
+			received = append(received, p.Request.Name)
 			mu.Unlock()
-			hitOnce.Do(func() { close(attempt1Hit) })
+			if p.Request.Name == "live-probe" {
+				probeOnce.Do(func() { close(probeHit) })
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			hit1Once.Do(func() { close(attempt1Hit) })
 			// Trigger a long retry wait (30s) that must be cancelled on leadership loss.
 			w.Header().Set("Retry-After", "30")
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -631,29 +667,142 @@ func TestNotificationLeaderElection(t *testing.T) {
 			t.Fatal("first webhook attempt did not execute")
 		}
 
-		// Force involuntary renewal failure; replica must lose leadership and cancel
-		// the 30s retry wait and drop req2 without touching the Lease on loss.
-		leaseStore.setFailUpdates(true)
+		// Fail renewals ONLY while allowing (and recording) any release update so a
+		// ReleaseOnCancel=true regression is caught immediately.
+		leaseStore.setFailRenewals(true)
 		waitForCondition(t, "replica loses leadership after renewal failure", func() bool {
 			return !r.srv.IsNotificationLeader()
 		})
 
-		// Shut down quickly: if the 30s retry wait were still running, Close would block.
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		r.leader.Shutdown(ctx, r.srv, r.disp, nil)
+		// Before Shutdown/Close is called:
+		// 1. Involuntary loss must not have attempted any automatic release.
+		if got := leaseStore.getReleaseAttempts(); got != 0 {
+			t.Fatalf("involuntary leadership loss made %d lease release attempts, want 0", got)
+		}
+		if got := leaseStore.holder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID); got != r.id {
+			t.Fatalf("lease holder after involuntary loss = %q, want %q (left to expire)", got, r.id)
+		}
+		// 2. Sending a fresh live-context event must succeed immediately without
+		//    calling Close, proving leadership cancellation aborted req1's 30s
+		//    retry wait and dropped queued req2.
+		r.disp.SendContext(context.Background(), notify.Event{
+			Kind:      notify.EventCreated,
+			Name:      "live-probe",
+			Requester: "agents/build-agent",
+			Grant:     "pod-exec",
+			Reason:    "probe",
+			URL:       testBaseURL + "/requests/live-probe",
+			Time:      testNow,
+		})
+		select {
+		case <-probeHit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("live-probe did not deliver after leadership loss (old 30s retry wait was not cancelled)")
+		}
+
+		mu.Lock()
+		gotReceived := slices.Clone(received)
+		mu.Unlock()
+		wantReceived := []string{req1.Name, "live-probe"}
+		if !slices.Equal(gotReceived, wantReceived) {
+			t.Fatalf("webhook received %v, want %v (req1 not retried and req2 dropped)", gotReceived, wantReceived)
+		}
+
+		r.shutdown(t)
+	})
+
+	t.Run("shutdown with retry longer than drain budget still explicitly releases lease", func(t *testing.T) {
+		attempt1Hit := make(chan struct{})
+		var hitOnce sync.Once
+		webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hitOnce.Do(func() { close(attempt1Hit) })
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer webhookSrv.Close()
+
+		leaseStore := newSeededLeaseStore()
+		replicas := startTestReplicasWithNotifier(t, 1, leaseStore, replicaTiming{}, func(string) (notify.Notifier, *recorder) {
+			return notify.NewWebhook("ops", webhookSrv.URL, nil), &recorder{}
+		})
+		r := replicas[0]
+		waitForLeader(t, replicas, "")
+
+		r.srv.OnRequestEvent(nil, testRequest("pod-exec-slow-retry", "pod-exec", "app", v1alpha1.PhasePending, "slow retry"), false)
+		select {
+		case <-attempt1Hit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first webhook attempt did not run")
+		}
+
+		// Drain budget (150ms) is much shorter than the 30s retry wait, while release
+		// gets its own reserved budget (2s) and must still explicitly release the Lease.
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancelDrain()
+		releaseCtx, cancelRelease := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelRelease()
+		r.leader.Shutdown(drainCtx, releaseCtx, r.srv, r.disp, nil)
 		r.cancelWorker()
 		r.closed = true
 
-		mu.Lock()
-		gotCalls := httpCalls
-		mu.Unlock()
-		if gotCalls != 1 {
-			t.Fatalf("webhook received %d HTTP attempts, want 1 (retry cancelled and queued req2 dropped)", gotCalls)
+		if drainCtx.Err() == nil {
+			t.Fatal("expected drainCtx to expire during 30s retry wait")
 		}
-		// Involuntary loss must leave the Lease alone (not clear it).
-		if got := leaseStore.holder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID); got != r.id {
-			t.Fatalf("lease holder after involuntary loss = %q, want %q (left to expire)", got, r.id)
+		if got := leaseStore.holder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID); got != "" {
+			t.Fatalf("lease holder after drain timeout = %q, want empty (explicitly released)", got)
+		}
+	})
+
+	t.Run("shutdown racing a finishing acquisition still releases lease", func(t *testing.T) {
+		leaseStore := newSeededLeaseStore()
+		writtenToStore := make(chan struct{})
+		allowUpdateReturn := make(chan struct{})
+		var trapOnce sync.Once
+		leaseStore.onAfterUpd = func(_ *fakeLeaseStore, _, _ string, saved *coordinationv1.Lease) {
+			if saved.Spec.HolderIdentity != nil && *saved.Spec.HolderIdentity != "" {
+				trapOnce.Do(func() {
+					close(writtenToStore)
+					<-allowUpdateReturn
+				})
+			}
+		}
+
+		replicas := startTestReplicasWithNotifier(t, 1, leaseStore, replicaTiming{}, nil)
+		r := replicas[0]
+
+		// Wait until the acquisition Update has committed to the Lease store,
+		// before client-go has returned from Update or run OnStartedLeading.
+		select {
+		case <-writtenToStore:
+		case <-time.After(2 * time.Second):
+			t.Fatal("initial lease acquisition did not commit")
+		}
+		if r.srv.IsNotificationLeader() {
+			t.Fatal("expected OnStartedLeading not to have published leadership yet")
+		}
+
+		shutdownDone := make(chan struct{})
+		go func() {
+			defer close(shutdownDone)
+			drainCtx, cancelDrain := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelDrain()
+			releaseCtx, cancelRelease := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelRelease()
+			r.leader.Shutdown(drainCtx, releaseCtx, r.srv, r.disp, nil)
+			r.cancelWorker()
+		}()
+
+		// Let the in-flight acquisition Update return after Shutdown has started.
+		close(allowUpdateReturn)
+		select {
+		case <-shutdownDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("shutdown timed out")
+		}
+		r.closed = true
+
+		if got := leaseStore.holder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID); got != "" {
+			t.Fatalf("lease holder after shutdown racing acquisition = %q, want empty (released)", got)
 		}
 	})
 

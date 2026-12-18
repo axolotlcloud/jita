@@ -3251,12 +3251,12 @@ func TestWebRBACManifest(t *testing.T) {
 	select {
 	case <-acquired:
 	case <-time.After(10 * time.Second):
-		leader.Shutdown(ctx, nil, nil, nil)
+		leader.Shutdown(ctx, ctx, nil, nil, nil)
 		t.Fatal("web failed to acquire its notification Lease with shipped RBAC")
 	}
 	shutdownCtx, cancelShutdown := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelShutdown()
-	leader.Shutdown(shutdownCtx, nil, nil, nil)
+	leader.Shutdown(shutdownCtx, shutdownCtx, nil, nil, nil)
 
 	var curNotifLease coordinationv1.Lease
 	if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita-system", Name: web.DefaultLeaderElectionID}, &curNotifLease); err != nil {

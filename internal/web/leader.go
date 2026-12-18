@@ -28,10 +28,14 @@ const (
 	// leader-election Lease.
 	DefaultLeaderElectionNamespace = "jita-system"
 
-	// NotificationShutdownTimeout is the drain budget for stopping intake,
-	// draining queued worker and dispatcher deliveries while still holding the
-	// Lease, and releasing the Lease on graceful shutdown.
-	NotificationShutdownTimeout = 15 * time.Second
+	// NotificationDrainTimeout is the budget for stopping intake and draining
+	// queued worker and HTTP deliveries while still holding and renewing the
+	// Lease on graceful shutdown.
+	NotificationDrainTimeout = 10 * time.Second
+
+	// NotificationLeaseReleaseTimeout is the separate reserved budget for
+	// stopping leader election and explicitly releasing the Lease after drain.
+	NotificationLeaseReleaseTimeout = 5 * time.Second
 
 	defaultLeaseDuration = 15 * time.Second
 	defaultRenewDeadline = 10 * time.Second
@@ -96,15 +100,12 @@ func NewLeaderIdentity() string {
 
 // NotificationLeader runs Lease-based leader election for a replica and owns
 // the ordered graceful shutdown path (drain worker and dispatcher while still
-// holding and renewing the Lease, then explicitly release the Lease if still
-// owned by this replica).
+// holding and renewing the Lease, then explicitly release the Lease if an
+// authoritative read after election stops confirms this replica still holds it).
 type NotificationLeader struct {
 	cfg    LeaderElectionConfig
 	cancel context.CancelFunc
 	done   chan struct{}
-
-	mu         sync.Mutex
-	activeLead context.Context
 }
 
 // StartNotificationLeader begins Lease leader election in the background once
@@ -133,24 +134,6 @@ func StartNotificationLeader(ready <-chan struct{}, cfg LeaderElectionConfig) *N
 
 // Identity returns the Lease holder identity used by this replica.
 func (l *NotificationLeader) Identity() string { return l.cfg.Identity }
-
-func (l *NotificationLeader) setActiveLead(ctx context.Context) {
-	l.mu.Lock()
-	l.activeLead = ctx
-	l.mu.Unlock()
-}
-
-func (l *NotificationLeader) clearActiveLead() {
-	l.mu.Lock()
-	l.activeLead = nil
-	l.mu.Unlock()
-}
-
-func (l *NotificationLeader) isLeading() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.activeLead != nil && l.activeLead.Err() == nil
-}
 
 func (l *NotificationLeader) run(ctx context.Context) {
 	leaseDesc := l.cfg.LeaseNamespace + "/" + l.cfg.LeaseName
@@ -188,7 +171,6 @@ func (l *NotificationLeader) run(ctx context.Context) {
 					}
 					done := make(chan struct{})
 					startedDone = done
-					l.setActiveLead(leadCtx)
 					l.cfg.OnLeadingChanged(leadCtx)
 					mu.Unlock()
 					defer close(done)
@@ -197,7 +179,6 @@ func (l *NotificationLeader) run(ctx context.Context) {
 					<-leadCtx.Done()
 					mu.Lock()
 					if !stopped {
-						l.clearActiveLead()
 						l.cfg.OnLeadingChanged(nil)
 					}
 					mu.Unlock()
@@ -206,7 +187,6 @@ func (l *NotificationLeader) run(ctx context.Context) {
 					mu.Lock()
 					stopped = true
 					done := startedDone
-					l.clearActiveLead()
 					l.cfg.OnLeadingChanged(nil)
 					mu.Unlock()
 					if done != nil {
@@ -237,38 +217,43 @@ func (l *NotificationLeader) run(ctx context.Context) {
 	}
 }
 
-// Shutdown executes the graceful shutdown sequence within ctx:
-//  1. Stop intake and drain the background notification worker into disp.
+// Shutdown executes the graceful shutdown sequence using separate drain and
+// release budgets:
+//  1. Stop intake and drain the background notification worker into disp
+//     within drainCtx.
 //  2. Stop informers (if stopInformers is non-nil).
-//  3. Drain and close disp (real HTTP deliveries) while still holding and
-//     renewing the Lease.
-//  4. Stop leader election and, if this replica still held the Lease when
-//     drain finished, explicitly release it with a fresh holderIdentity check
-//     and resourceVersion-conditional update.
-func (l *NotificationLeader) Shutdown(ctx context.Context, srv *Server, disp *notify.Dispatcher, stopInformers func()) {
+//  3. Drain and close disp (real HTTP deliveries) within drainCtx while still
+//     holding and renewing the Lease.
+//  4. Stop leader election within releaseCtx, then explicitly release the
+//     Lease using a fresh GET confirming holderIdentity still equals this
+//     replica and a resourceVersion-conditional Update.
+func (l *NotificationLeader) Shutdown(drainCtx, releaseCtx context.Context, srv *Server, disp *notify.Dispatcher, stopInformers func()) {
 	if srv != nil {
-		srv.StopNotifications(ctx)
+		srv.StopNotifications(drainCtx)
 	}
 	if stopInformers != nil {
 		stopInformers()
 	}
 	if disp != nil {
-		disp.Close(ctx)
+		disp.Close(drainCtx)
 	}
 	if l == nil {
 		return
 	}
-	shouldRelease := l.isLeading()
+	if releaseCtx == nil {
+		var cancel context.CancelFunc
+		releaseCtx, cancel = context.WithTimeout(context.Background(), NotificationLeaseReleaseTimeout)
+		defer cancel()
+	}
 	l.cancel()
 	select {
 	case <-l.done:
-	case <-ctx.Done():
+	case <-releaseCtx.Done():
 		l.cfg.Logger.Warn("timed out waiting for notification leader election to stop")
+		return
 	}
-	if shouldRelease && ctx.Err() == nil {
-		if err := ReleaseNotificationLease(ctx, l.cfg.Client, l.cfg.LeaseNamespace, l.cfg.LeaseName, l.cfg.Identity); err != nil {
-			l.cfg.Logger.Warn("release notification lease", "lease", l.cfg.LeaseNamespace+"/"+l.cfg.LeaseName, "error", err.Error())
-		}
+	if err := ReleaseNotificationLease(releaseCtx, l.cfg.Client, l.cfg.LeaseNamespace, l.cfg.LeaseName, l.cfg.Identity); err != nil {
+		l.cfg.Logger.Warn("release notification lease", "lease", l.cfg.LeaseNamespace+"/"+l.cfg.LeaseName, "error", err.Error())
 	}
 }
 

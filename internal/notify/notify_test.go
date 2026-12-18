@@ -298,10 +298,12 @@ func TestWebhookDeliveryIDStableAcrossRetries(t *testing.T) {
 }
 
 type blockingRetryNotifier struct {
-	mu       sync.Mutex
-	calls    []string
-	after1st chan struct{}
-	once     sync.Once
+	mu          sync.Mutex
+	calls       []string
+	after1st    chan struct{}
+	liveArrived chan struct{}
+	once1st     sync.Once
+	onceLive    sync.Once
 }
 
 func (b *blockingRetryNotifier) Name() string { return "blocking-retry" }
@@ -310,12 +312,19 @@ func (b *blockingRetryNotifier) Notify(_ context.Context, ev Event) error {
 	b.mu.Lock()
 	b.calls = append(b.calls, ev.Name)
 	b.mu.Unlock()
-	b.once.Do(func() { close(b.after1st) })
+	if ev.Name == "req-live" {
+		b.onceLive.Do(func() { close(b.liveArrived) })
+		return nil
+	}
+	b.once1st.Do(func() { close(b.after1st) })
 	return &retryableError{err: io.ErrUnexpectedEOF, after: 30 * time.Second}
 }
 
 func TestDispatcherContextCancelAbortsRetryAndDropsQueued(t *testing.T) {
-	n := &blockingRetryNotifier{after1st: make(chan struct{})}
+	n := &blockingRetryNotifier{
+		after1st:    make(chan struct{}),
+		liveArrived: make(chan struct{}),
+	}
 	d := NewDispatcher(slog.New(slog.DiscardHandler), nil, n)
 	defer d.Close(context.Background())
 
@@ -334,14 +343,21 @@ func TestDispatcherContextCancelAbortsRetryAndDropsQueued(t *testing.T) {
 	}
 	cancelLead()
 
-	closeCtx, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancelClose()
-	d.Close(closeCtx)
+	// Before calling Close, send a live-context event to prove leadCtx
+	// cancellation immediately aborted req-1's 30s retry wait and dropped req-2.
+	evLive := testEvent(EventCreated)
+	evLive.Name = "req-live"
+	d.SendContext(context.Background(), evLive)
+	select {
+	case <-n.liveArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("live-context event did not run after cancelling leadership context")
+	}
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if len(n.calls) != 1 || n.calls[0] != "req-1" {
-		t.Fatalf("notifier calls = %v, want only [req-1]", n.calls)
+	if len(n.calls) != 2 || n.calls[0] != "req-1" || n.calls[1] != "req-live" {
+		t.Fatalf("notifier calls = %v, want [req-1 req-live] (req-1 not retried and req-2 dropped)", n.calls)
 	}
 }
 
