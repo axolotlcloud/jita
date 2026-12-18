@@ -327,6 +327,14 @@ spec:
                   writer-supplied approval times or provider retry markers.
                 format: date-time
                 type: string
+              breakGlassNodes:
+                description: |-
+                  BreakGlassNodes records the configured client endpoints for a
+                  break-glass request. The provider controller sets it before approval
+                  and retains it even if the catalog grant is removed.
+                items:
+                  type: string
+                type: array
               conditions:
                 description: Conditions describe the latest observations of the request.
                 items:

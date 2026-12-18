@@ -111,6 +111,12 @@ type GrantConfigValidator interface {
 	ValidateGrantConfig(ctx context.Context, grant v1alpha1.CatalogGrant) error
 }
 
+// BreakGlassProvider reports the node endpoints to retain for break-glass
+// lifecycle events. It returns nil for requests without a valid break-glass plan.
+type BreakGlassProvider interface {
+	BreakGlassNodes(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) []string
+}
+
 // CredentialProvider is optionally implemented by providers that deliver a
 // short-lived credential to the requester (for example, via a Kubernetes
 // Secret in the requester's namespace).

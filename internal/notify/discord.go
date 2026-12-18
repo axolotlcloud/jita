@@ -107,6 +107,24 @@ func DiscordPayload(ev Event) ([]byte, error) {
 		if ev.DecidedByName != "" {
 			embed.Fields = append(embed.Fields, discordField{Name: "Name from the identity provider", Value: discordCode(ev.DecidedByName), Inline: false})
 		}
+	case EventIssued:
+		embed.Title = "Credential issued"
+	case EventReleased:
+		embed.Title = "Grant released"
+	case EventExpired:
+		embed.Title = "Request expired"
+	}
+	if ev.BreakGlass {
+		embed.Title = "BREAK-GLASS: " + embed.Title
+		embed.Color = colorHigh
+		embed.Description = "**Reason** (from the requester)\n" + discordCodeBlock(ev.Reason)
+		embed.Fields = append(embed.Fields, discordField{Name: "Node endpoints (client defaults)", Value: discordCode(strings.Join(ev.Nodes, ", "))})
+		if ev.Approver != "" && ev.Approver != ev.DecidedBy {
+			embed.Fields = append(embed.Fields, discordField{Name: "Approver", Value: discordCode(ev.Approver)})
+		}
+		if ev.ExpiresAt != nil {
+			embed.Fields = append(embed.Fields, discordField{Name: "Credential expiry", Value: discordCode(ev.ExpiresAt.UTC().Format(time.RFC3339))})
+		}
 	}
 	embed.Fields = append(embed.Fields, discordField{Name: "Request", Value: discordCode(ev.Name), Inline: false})
 	return json.Marshal(discordPayload{

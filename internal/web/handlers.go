@@ -16,6 +16,7 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
 const maxDecisionReasonRunes = 280
@@ -293,7 +294,13 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		return
 	}
 	nowTime := s.now().UTC().Truncate(time.Second)
-	match, failure, canAct := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant, ar.Spec.Subject.Entry, nowTime)
+	breakGlass := len(ar.Status.BreakGlassNodes) != 0
+	if !breakGlass && action == "approve" {
+		grant, _ := catalog.FindGrant(v.catalog, ar.Spec.Grant)
+		plan, _ := talos.ResolveBreakGlass(&ar, grant)
+		breakGlass = plan != nil
+	}
+	match, failure, canAct := matchRequestApprover(v, &ar, v.catalog, nowTime, action == "approve" && breakGlass)
 	if !canAct {
 		if failure != nil && failure.CanFixWithFreshSignIn() {
 			s.metrics.decisions.WithLabelValues(action, "step_up").Inc()
@@ -350,7 +357,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderConfirm(w, r, v, http.StatusOK, confirm)
 		return
 	}
-	if action == "approve" && rv.NoTarget && r.PostFormValue("ack") != "1" {
+	if action == "approve" && rv.NeedsAck() && r.PostFormValue("ack") != "1" {
 		confirm.Error = "Check the box to confirm you understand what this grants."
 		s.renderConfirm(w, r, v, http.StatusUnprocessableEntity, confirm)
 		return

@@ -429,7 +429,21 @@ func TestValidateGrantConfig(t *testing.T) {
 		{
 			name:    "rejects os:admin",
 			grant:   v1alpha1.CatalogGrant{Name: "bad-admin", Target: v1alpha1.TargetNone, Config: &apiextensionsv1.JSON{Raw: []byte(`{"roles":["os:admin"],"endpoints":{"cp-1":"10.0.0.11"}}`)}},
-			wantSub: "os:admin",
+			wantSub: "forbids role \"os:admin\": os:admin certificates are never issued to requesters",
+		},
+		{
+			name: "rejects break-glass over thirty minutes",
+			grant: v1alpha1.CatalogGrant{Name: "long-admin", Target: v1alpha1.TargetNone,
+				MaxDuration: metav1.Duration{Duration: 31 * time.Minute},
+				Config:      &apiextensionsv1.JSON{Raw: []byte(`{"breakGlass":true,"roles":["os:admin"],"endpoints":{"cp-1":"10.0.0.11"}}`)}},
+			wantSub: "maxDuration",
+		},
+		{
+			name: "rejects break-glass with mixed roles",
+			grant: v1alpha1.CatalogGrant{Name: "mixed-admin", Target: v1alpha1.TargetNone,
+				MaxDuration: metav1.Duration{Duration: 30 * time.Minute},
+				Config:      &apiextensionsv1.JSON{Raw: []byte(`{"breakGlass":true,"roles":["os:reader","os:admin"],"endpoints":{"cp-1":"10.0.0.11"}}`)}},
+			wantSub: "exactly [os:admin]",
 		},
 		{
 			name:    "rejects os:etcd:backup",

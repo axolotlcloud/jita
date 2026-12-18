@@ -147,6 +147,12 @@ type AccessRequestStatus struct {
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 
+	// BreakGlassNodes records the configured client endpoints for a
+	// break-glass request. The provider controller sets it before approval
+	// and retains it even if the catalog grant is removed.
+	// +optional
+	BreakGlassNodes []string `json:"breakGlassNodes,omitempty"`
+
 	// Conditions describe the latest observations of the request.
 	// +optional
 	// +listType=map

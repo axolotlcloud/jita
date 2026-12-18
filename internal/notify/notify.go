@@ -25,7 +25,10 @@ const (
 	// EventCreated is sent when a new request arrives.
 	EventCreated EventKind = "request.created"
 	// EventDecided is sent when a request is approved, denied, or revoked.
-	EventDecided EventKind = "request.decided"
+	EventDecided  EventKind = "request.decided"
+	EventIssued   EventKind = "request.issued"
+	EventReleased EventKind = "request.released"
+	EventExpired  EventKind = "request.expired"
 )
 
 // Event describes one request event. Every field except URL and Kind comes
@@ -39,6 +42,10 @@ type Event struct {
 	Duration   time.Duration
 	Reason     string
 	HighImpact bool
+	BreakGlass bool
+	Nodes      []string
+	ExpiresAt  *time.Time
+	Approver   string
 	// Outcome is the new phase for EventDecided: Approved, Denied, or Revoked.
 	Outcome string
 	// DecidedBy is the identity that made the decision, when known.

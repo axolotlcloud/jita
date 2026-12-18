@@ -34,6 +34,8 @@
 
 {{define "scope"}}{{if .Target}}in <span class="mono">{{.Target}}</span>{{else}}across the whole cluster{{end}}{{end}}
 
+{{define "breakglass-warning"}}<p class="callout callout-high">{{template "i-alert"}}<strong>BREAK-GLASS: full Talos API administration (os:admin). The listed endpoints are client defaults, not a boundary; this certificate can reach any Talos node in the cluster. Approve only for incident recovery.</strong></p>{{end}}
+
 {{define "reason"}}<figure class="reason">
   <figcaption>Reason, as written by the requester</figcaption>
   <blockquote><p>{{.Reason}}</p></blockquote>
@@ -58,9 +60,9 @@
     <p class="confirm-text"><span class="mono">{{$r.Requester}}</span> gets <strong>{{$r.Grant}}</strong> {{template "scope" $r}} for <strong>{{$r.Duration}}</strong>.</p>
     {{if $r.TargetDetails}}<dl class="facts">{{range $r.TargetDetails}}<div><dt>{{.Label}}</dt><dd{{if .Mono}} class="mono"{{end}}>{{.Value}}</dd></div>{{end}}</dl>{{end}}
     {{if $r.MatchedClaims}}<p class="muted">Approving via <span class="mono">{{$r.MatchedClaims}}</span>.</p>{{end}}
-    {{if $r.NoTarget}}
-      <div class="callout callout-high">{{template "i-alert"}}<div><strong>This grant has no target and reaches the whole cluster.</strong></div></div>
-      <label class="ack"><input type="checkbox" name="ack" value="1" required data-ack><span>I understand this gives <span class="mono">{{$r.Requester}}</span> {{$r.Grant}} {{template "scope" $r}} for {{$r.Duration}}.</span></label>
+    {{if $r.NeedsAck}}
+      {{if $r.BreakGlass}}{{template "breakglass-warning"}}{{else}}<div class="callout callout-high">{{template "i-alert"}}<div><strong>This grant has no target and reaches the whole cluster.</strong></div></div>{{end}}
+      <label class="ack"><input type="checkbox" name="ack" value="1" required data-ack><span>I understand this gives <span class="mono">{{$r.Requester}}</span> {{if $r.BreakGlass}}full Talos API administration across the whole cluster{{else}}{{$r.Grant}} {{template "scope" $r}}{{end}} for {{$r.Duration}}.</span></label>
     {{end}}
   {{else if eq .Action "deny"}}
     <h2 class="confirm-title" id="{{.Action}}-{{$r.Name}}-title">Deny this request?</h2>
@@ -74,7 +76,7 @@
   {{if .Error}}<p class="form-error" role="alert">{{.Error}}</p>{{end}}
   <div class="confirm-actions">
     {{if .Page}}<a class="btn btn-secondary" href="/requests/{{$r.Name}}">Cancel</a>{{else}}<button type="button" class="btn btn-secondary" data-close>Cancel</button>{{end}}
-    {{if eq .Action "approve"}}<button type="submit" class="btn {{if $r.NoTarget}}btn-danger{{else}}btn-primary{{end}}"{{if $r.NoTarget}} data-ack-submit{{end}} data-busy="Approving…">Approve</button>
+    {{if eq .Action "approve"}}<button type="submit" class="btn {{if $r.NeedsAck}}btn-danger{{else}}btn-primary{{end}}"{{if $r.NeedsAck}} data-ack-submit{{end}} data-busy="Approving…">Approve</button>
     {{else if eq .Action "deny"}}<button type="submit" class="btn btn-danger-quiet" data-busy="Denying…">Deny</button>
     {{else}}<button type="submit" class="btn btn-danger" data-busy="Revoking…">Revoke</button>{{end}}
   </div>
@@ -88,7 +90,7 @@
     <form method="post" action="/requests/{{$r.Name}}/deny">{{template "formfields" .}}<button type="submit" class="btn btn-secondary" data-dialog="deny-{{$r.Name}}">Deny</button></form>
   {{end}}
   {{if $r.CanApprove}}
-    <form method="post" action="/requests/{{$r.Name}}/approve">{{template "formfields" .}}<button type="submit" class="btn {{if $r.NoTarget}}btn-danger{{else}}btn-primary{{end}}" data-dialog="approve-{{$r.Name}}">{{if $r.NoTarget}}Approve…{{else}}Approve{{end}}</button></form>
+    <form method="post" action="/requests/{{$r.Name}}/approve">{{template "formfields" .}}<button type="submit" class="btn {{if $r.NeedsAck}}btn-danger{{else}}btn-primary{{end}}" data-dialog="approve-{{$r.Name}}">{{if $r.NeedsAck}}Approve…{{else}}Approve{{end}}</button></form>
   {{end}}
   {{if $r.CanRevoke}}
     <form method="post" action="/requests/{{$r.Name}}/revoke">{{template "formfields" .}}<button type="submit" class="btn btn-danger-quiet" data-dialog="revoke-{{$r.Name}}">Revoke</button></form>
@@ -97,8 +99,8 @@
 {{if $r.CanDeny}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "deny")}}{{end}}{{if $r.CanApprove}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "approve")}}{{end}}{{if $r.CanRevoke}}{{template "dialog" (dict "P" .P "R" $r "Return" .Return "Action" "revoke")}}{{end}}
 {{else if $r.Waiting}}<p class="waiting">Waiting for the controller to accept this request.</p>{{end}}{{end}}
 
-{{define "card"}}{{$r := .R}}<article class="card{{if $r.NoTarget}} card-high{{end}}" aria-labelledby="t-{{$r.Name}}">
-  {{if $r.NoTarget}}<p class="impact">{{template "i-alert"}}<span>Grant without a target</span></p>{{end}}
+{{define "card"}}{{$r := .R}}<article class="card{{if $r.NeedsAck}} card-high{{end}}" aria-labelledby="t-{{$r.Name}}">
+  {{if $r.BreakGlass}}{{template "breakglass-warning"}}{{else if $r.NoTarget}}<p class="impact">{{template "i-alert"}}<span>Grant without a target</span></p>{{end}}
   <header class="card-head">
     <div class="card-heading">
       <h2 class="card-title" id="t-{{$r.Name}}"><a href="/requests/{{$r.Name}}">{{$r.Grant}}</a></h2>

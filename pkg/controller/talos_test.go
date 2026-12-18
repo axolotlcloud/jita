@@ -6,8 +6,11 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
+	"log/slog"
 	"math/big"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -133,11 +137,30 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 
 	const talosProviderUser = "system:serviceaccount:jita-system:jita-talos-provider"
 	forbiddenRef := v1alpha1.ServiceAccountReference{Namespace: "forbidden-ns", Name: "forbidden-requester"}
+	breakGlass := v1alpha1.CatalogGrant{
+		Name:            "talos-break-glass",
+		Provider:        talosprovider.ProviderName,
+		Target:          v1alpha1.TargetNone,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: 30 * time.Minute},
+		Config:          &apiextensionsv1.JSON{Raw: []byte(`{"breakGlass":true,"roles":["os:admin"],"endpoints":{"cp-1":"10.0.0.11","cp-2":"10.0.0.12:50000"}}`)},
+	}
+	source := &v1alpha1.IdentitySource{
+		ObjectMeta: metav1.ObjectMeta{Name: testSource},
+		Spec: v1alpha1.IdentitySourceSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-web"},
+		},
+	}
+	if err := adminClient.Create(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	webUser := saUsername(source.Spec.ServiceAccount)
 
 	ac := &v1alpha1.AccessCatalog{
 		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
 		Spec: v1alpha1.AccessCatalogSpec{
 			Grants: []v1alpha1.CatalogGrant{
+				breakGlass,
 				{
 					Name:            "talos-reader",
 					Provider:        talosprovider.ProviderName,
@@ -197,7 +220,7 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 			Username:    talosProviderUser,
 			TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone},
 		},
-	}, nil)
+	}, map[string]string{testSource: webUser})
 
 	// Seed an already-Approved out-of-allowlist request (no provisioning markers)
 	// before starting the unprivileged manager so reconcileApproved directly
@@ -266,7 +289,13 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 		Clock:                nowFn,
 	})
 	skipNameValidation := true
+	auditFile, err := os.CreateTemp(t.TempDir(), "audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = auditFile.Close() })
 	mgr, err := ctrl.NewManager(talosCfg, ctrl.Options{
+		Logger:                 logr.FromSlogHandler(slog.NewJSONHandler(auditFile, nil)),
 		Scheme:                 scheme,
 		Cache:                  CacheOptions("jita", tp),
 		Metrics:                metricsserver.Options{BindAddress: "0"},
@@ -306,7 +335,7 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 		if err := adminClient.Get(ctx, types.NamespacedName{Name: talosprovider.ProviderName}, &got); err != nil {
 			return false
 		}
-		var readerOK, adminRejected, backupRejected, operatorRejected bool
+		var readerOK, adminRejected, backupRejected, operatorRejected, breakGlassOK bool
 		for _, g := range got.Status.Grants {
 			cond := meta.FindStatusCondition(g.Conditions, v1alpha1.ConditionAccepted)
 			if cond == nil {
@@ -314,6 +343,9 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 			}
 			if g.Name == "talos-reader" && cond.Status == metav1.ConditionTrue {
 				readerOK = true
+			}
+			if g.Name == breakGlass.Name && cond.Status == metav1.ConditionTrue {
+				breakGlassOK = true
 			}
 			if g.Name == "talos-forbidden-admin" && cond.Status == metav1.ConditionFalse && strings.Contains(cond.Message, "os:admin") {
 				adminRejected = true
@@ -325,7 +357,7 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 				operatorRejected = true
 			}
 		}
-		return readerOK && adminRejected && backupRejected && operatorRejected
+		return readerOK && adminRejected && backupRejected && operatorRejected && breakGlassOK
 	})
 
 	// Under shipped deploy/providers/talos/rbac.yaml, jita-talos-provider can read
@@ -533,5 +565,151 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 	})
 	if err := unprivClient.Get(ctx, expSecKey, &corev1.Secret{}); !apierrors.IsForbidden(err) {
 		t.Fatalf("requester Get after expiry = %v, want Forbidden", err)
+	}
+
+	webCfg := rest.CopyConfig(cfg)
+	webCfg.Impersonate = rest.ImpersonationConfig{UserName: webUser, Groups: []string{"system:masters"}}
+	webClient, err := client.New(webCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := []string{"10.0.0.11", "10.0.0.12:50000"}
+	for _, tc := range []struct {
+		name        string
+		authAge     time.Duration
+		wantDenial  string
+		missingPlan bool
+		endPhase    v1alpha1.Phase
+	}{
+		{name: "missing-auth", wantDenial: "sign-in within five minutes"},
+		{name: "stale-auth", authAge: 5*time.Minute + time.Second, wantDenial: "sign-in within five minutes"},
+		{name: "missing-plan", authAge: time.Minute, missingPlan: true, wantDenial: "confirmed plan"},
+		{name: "release", authAge: 5 * time.Minute, endPhase: v1alpha1.PhaseReleased},
+		{name: "expiry", authAge: time.Minute, endPhase: v1alpha1.PhaseExpired},
+	} {
+		t.Run("break-glass-"+tc.name, func(t *testing.T) {
+			request := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "break-glass-" + tc.name, Namespace: "jita"},
+				Spec: v1alpha1.AccessRequestSpec{
+					Requester: testRequester, RequesterUID: string(reqSA.UID), Subject: testRequesterSubject(),
+					Grant: breakGlass.Name, Reason: "incident recovery",
+				},
+			}
+			if tc.endPhase == v1alpha1.PhaseExpired {
+				request.Spec.Duration = &metav1.Duration{Duration: 2 * time.Second}
+			}
+			if err := reqClient.Create(ctx, request); err != nil {
+				t.Fatal(err)
+			}
+			key := client.ObjectKeyFromObject(request)
+			waitUntil(t, 10*time.Second, "break-glass request pending with snapshot", func() bool {
+				return adminClient.Get(ctx, key, request) == nil &&
+					request.Status.Phase == v1alpha1.PhasePending && slices.Equal(request.Status.BreakGlassNodes, nodes)
+			})
+			plan, err := talosprovider.ResolveBreakGlass(request, breakGlass)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := request.CreationTimestamp
+			ap := v1alpha1.Approval{By: "sso:sub-erin", RecordedBy: webUser, Entry: "sso-erin", At: at,
+				Claims: map[string]v1alpha1.ClaimRecord{"sub": matchedClaim("sub-erin")}, PlanDigest: plan.Digest}
+			if tc.authAge != 0 {
+				ap.Claims["auth_time"] = matchedClaim(at.Add(-tc.authAge).UTC().Format(time.RFC3339))
+			}
+			if tc.missingPlan {
+				ap.PlanDigest = ""
+			}
+			// This catalog entry deliberately does not require maxAge. Even an
+			// approval that passes admission must pass the Talos controller check.
+			request.Status.Approvals = []v1alpha1.Approval{ap}
+			if tc.endPhase == v1alpha1.PhaseReleased {
+				changed := request.DeepCopy()
+				changed.Status.BreakGlassNodes = []string{"10.0.0.99"}
+				if err := webClient.Status().Update(ctx, changed); !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
+					t.Fatalf("identity source was not denied an endpoint rewrite: %v", err)
+				}
+			}
+			if err := webClient.Status().Update(ctx, request); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantDenial != "" {
+				waitUntil(t, 10*time.Second, "break-glass approval rejected", func() bool {
+					return adminClient.Get(ctx, key, request) == nil && request.Status.Phase == v1alpha1.PhaseDenied
+				})
+				cond := meta.FindStatusCondition(request.Status.Conditions, v1alpha1.ConditionGranted)
+				if cond == nil || !strings.Contains(cond.Message, tc.wantDenial) || request.Status.Credential != nil {
+					t.Fatalf("denied request did not reject approval before provisioning: %+v", request.Status)
+				}
+				return
+			}
+			waitUntil(t, 10*time.Second, "break-glass credential published", func() bool {
+				return adminClient.Get(ctx, key, request) == nil &&
+					meta.IsStatusConditionTrue(request.Status.Conditions, v1alpha1.ConditionCredentialPublished)
+			})
+			ref := request.Status.Credential.SecretRef
+			secretKey := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
+			var secret corev1.Secret
+			if err := unprivClient.Get(ctx, secretKey, &secret); err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := talosprovider.ParseTalosConfig(secret.Data[talosprovider.CredentialKey])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(parsed.Cert.Subject.Organization, []string{talosprovider.RoleAdmin}) ||
+				!slices.Equal(parsed.Endpoints, nodes) ||
+				!parsed.Cert.NotAfter.Equal(request.Status.ExpiresAt.Time) ||
+				parsed.Cert.NotAfter.Sub(parsed.Cert.NotBefore) != plan.Duration {
+				t.Fatalf("unexpected roles, scope, or TTL: roles=%v endpoints=%v validity=%s",
+					parsed.Cert.Subject.Organization, parsed.Endpoints, parsed.Cert.NotAfter.Sub(parsed.Cert.NotBefore))
+			}
+			endEvent := "request.released"
+			if tc.endPhase == v1alpha1.PhaseExpired {
+				endEvent = "request.expired"
+				nowMu.Lock()
+				fakeNow = request.Status.ExpiresAt.Add(time.Second)
+				nowMu.Unlock()
+			} else if err := reqClient.Patch(ctx, request, patch); err != nil {
+				t.Fatal(err)
+			}
+			waitUntil(t, 10*time.Second, "break-glass grant ended and credential removed", func() bool {
+				return adminClient.Get(ctx, key, request) == nil && request.Status.Phase == tc.endPhase &&
+					apierrors.IsNotFound(adminClient.Get(ctx, secretKey, &corev1.Secret{}))
+			})
+
+			// The phase is persisted before logging; allow the controller to
+			// finish emitting the final audit line.
+			wantEvents := []string{"request.created", "request.approved", "request.issued", endEvent}
+			waitUntil(t, 5*time.Second, "break-glass audit lifecycle", func() bool {
+				raw, err := os.ReadFile(auditFile.Name())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var events []string
+				for line := range strings.SplitSeq(string(raw), "\n") {
+					var record struct {
+						Message                                     string `json:"msg"`
+						BreakGlass                                  bool
+						Event, Request, Requester, Approver, Reason string
+						Nodes                                       []string
+						ExpiresAt                                   *time.Time
+					}
+					if json.Unmarshal([]byte(line), &record) != nil || record.Message != "BREAK-GLASS" || record.Request != key.String() {
+						continue
+					}
+					if !record.BreakGlass || record.Requester != "jita/jita-requester" ||
+						record.Reason != "incident recovery" || !slices.Equal(record.Nodes, nodes) ||
+						(record.Event != "request.created" && record.Approver != ap.By) {
+						t.Fatalf("incomplete audit line: %s", line)
+					}
+					if (record.Event == "request.issued" || record.Event == endEvent) &&
+						(record.ExpiresAt == nil || !record.ExpiresAt.Equal(request.Status.ExpiresAt.Time)) {
+						t.Fatalf("incorrect audit expiry: %s", line)
+					}
+					events = append(events, record.Event)
+				}
+				return slices.Equal(events, wantEvents)
+			})
+		})
 	}
 }

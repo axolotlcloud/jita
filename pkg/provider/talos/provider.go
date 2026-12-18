@@ -215,10 +215,23 @@ func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, gr
 	if err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
+	if !cfg.BreakGlass && len(req.Status.BreakGlassNodes) != 0 {
+		return fmt.Errorf("%w: grant is no longer marked BREAK-GLASS", provider.ErrRejected)
+	}
 	if cfg.EffectiveMode() == ModeController {
 		return p.validateControllerRequest(ctx, req, cfg)
 	}
-	if _, err := resolveEndpoints(grant, cfg, req.Spec.Target); err != nil {
+	if cfg.BreakGlass {
+		plan, err := resolveBreakGlass(req, grant, cfg)
+		if err != nil {
+			return fmt.Errorf("%w: %w", provider.ErrRejected, err)
+		}
+		if len(req.Status.Approvals) > 0 {
+			if err := plan.validateApprovals(req, p.now()); err != nil {
+				return fmt.Errorf("%w: %w", provider.ErrRejected, err)
+			}
+		}
+	} else if _, err := resolveEndpoints(grant, cfg, req.Spec.Target); err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
 	if err := p.validateDeliveryNamespace(req.Spec.Requester.Namespace); err != nil {
@@ -436,7 +449,7 @@ func (p *Provider) CredentialRef(req *v1alpha1.AccessRequest, grant v1alpha1.Cat
 }
 
 // Grant provisions the grant:
-//   - mode "cert": mints an Ed25519 os:reader certificate and stages the
+//   - mode "cert": mints an Ed25519 client certificate and stages the
 //     talosconfig Secret without read RBAC (published in Publish).
 //   - mode "controller": binds and authorizes the target TalosUpgrade object
 //     in status without creating any Secret or RoleBinding.
@@ -448,12 +461,32 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 	if gctx.ExpiresAt.IsZero() {
 		return fmt.Errorf("%w: grant expiry is zero", provider.ErrPermanent)
 	}
+	if !cfg.BreakGlass && len(gctx.Request.Status.BreakGlassNodes) != 0 {
+		return fmt.Errorf("%w: grant is no longer marked BREAK-GLASS", provider.ErrPermanent)
+	}
 	if cfg.EffectiveMode() == ModeController {
 		return p.grantController(ctx, gctx, cfg)
 	}
-	endpoints, err := resolveEndpoints(gctx.Grant, cfg, gctx.Request.Spec.Target)
-	if err != nil {
-		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+	var endpoints []string
+	var breakGlassDuration time.Duration
+	if cfg.BreakGlass {
+		plan, err := resolveBreakGlass(gctx.Request, gctx.Grant, cfg)
+		if err != nil {
+			return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+		}
+		if err := plan.validateApprovals(gctx.Request, p.now()); err != nil {
+			return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+		}
+		breakGlassDuration = plan.Duration
+		endpoints = plan.Endpoints
+		if err := validateBreakGlassExpiry(gctx, breakGlassDuration, p.now()); err != nil {
+			return err
+		}
+	} else {
+		endpoints, err = resolveEndpoints(gctx.Grant, cfg, gctx.Request.Spec.Target)
+		if err != nil {
+			return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+		}
 	}
 	if err := p.validateDeliveryNamespace(gctx.Requester.Namespace); err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
@@ -498,10 +531,17 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 	}
 
 	now := p.now()
+	notBefore := now.Add(-time.Minute)
+	if cfg.BreakGlass {
+		if err := validateBreakGlassExpiry(gctx, breakGlassDuration, now); err != nil {
+			return err
+		}
+		notBefore = now
+	}
 	cert, err := ca.MintClientCert(MintOptions{
 		Roles:      cfg.Roles,
 		CommonName: fmt.Sprintf("jita:%s:%s", gctx.Request.Namespace, gctx.Request.Name),
-		NotBefore:  now.Add(-time.Minute),
+		NotBefore:  notBefore,
 		NotAfter:   gctx.ExpiresAt,
 		Now:        now,
 	})
@@ -524,6 +564,15 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 	return store.Stage(ctx, gctx, map[string][]byte{
 		CredentialKey: talosCfg,
 	})
+}
+
+func validateBreakGlassExpiry(gctx provider.GrantContext, duration time.Duration, now time.Time) error {
+	start := gctx.Request.Status.GrantedAt
+	if start == nil || !gctx.ExpiresAt.After(now) ||
+		gctx.ExpiresAt.After(start.Add(duration)) || gctx.ExpiresAt.After(now.Add(duration)) {
+		return fmt.Errorf("%w: BREAK-GLASS expiry must be within the original request duration", provider.ErrPermanent)
+	}
+	return nil
 }
 
 // PreparePublish verifies the staged talosconfig Secret and creates its

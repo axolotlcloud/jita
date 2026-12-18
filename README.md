@@ -234,6 +234,7 @@ Build with `go build ./cmd/jita` or `nix build .#jita`, or download from [GitHub
 - **No self-approval:** Subjects cannot write `accessrequests/status`, and admission control and controllers reject approvals from subjects covering the grant.
 - **Explicit namespace filtering:** The `kubernetes` provider has no namespace floor; keep `jita`, `jita-system`, `kube-system`, and credential namespaces out of `config.namespaceSelector`.
 - **Time limits do not undo side effects:** Roles that create bindings or read tokens can outlast a grant; prefer narrow `ClusterRole` objects.
+- **Talos admin is emergency-only:** Jita never issues `os:admin` to requesters unless a [break-glass grant](docs/providers.md#break-glass-talos-administration) explicitly allows it, with fresh sign-in and a lifetime of at most 30 minutes.
 - **Cluster-admin-only registrations:** Restrict `AccessProvider` and `IdentitySource` changes to cluster admins, and protect `jita-web`'s `ServiceAccount` token.
 
 See the full threat model and known limits in [Security model](docs/security.md).
