@@ -144,7 +144,7 @@ Each session cookie stores:
 
 Any distributed claim listed in `_claim_names` (such as Entra's `groups` overage), the `hasgroups: true` overage signal, an unverified `email` claim, or a claim omitted from the ID token is recorded as unknown and never satisfies `notValues`.
 
-When an approver's session does not satisfy a catalog entry covering a request (for example, a stale `auth_time` against `maxAge` or a missing `amr` value), `jita-web` explains what is missing. It offers a fresh step-up sign-in on that source sending `max_age=0`, `prompt=login`, and any configured `acrValues`, or prompts the user to switch to another configured source covering the request.
+When an approver's session does not satisfy a catalog entry covering a request (for example, a stale `auth_time` against `maxAge` or a missing `amr` value), `jita-web` explains what is missing. It offers a fresh step-up sign-in on that source sending `prompt=login` and any configured `acrValues`, or prompts the user to switch to another configured source covering the request. `jita-web` omits `max_age=0` because providers such as Microsoft Entra ID cap the ID token's `exp` claim to `max_age`, making `max_age=0` tokens expire immediately; freshness is enforced from the verified ID token's `auth_time` claim.
 
 Removing a source or changing its security-relevant configuration invalidates existing sessions for that source. Removing an approver from the catalog takes effect on their next request, while adding a new `notValues` entry or claim condition requires existing sessions to sign in again before they can attest absence.
 

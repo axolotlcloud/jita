@@ -14,13 +14,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 )
 
@@ -191,8 +194,11 @@ func TestOIDCAuthCodeURL(t *testing.T) {
 			q.Get("acr_values") != "" {
 			t.Fatalf("AuthCodeURL(stepUp=%v) = %s", stepUp, raw)
 		}
-		if got := q.Get("max_age") == "0" && q.Get("prompt") == "login"; got != stepUp {
-			t.Fatalf("AuthCodeURL(stepUp=%v) max_age=%q prompt=%q", stepUp, q.Get("max_age"), q.Get("prompt"))
+		if got := q.Get("prompt") == "login"; got != stepUp {
+			t.Fatalf("AuthCodeURL(stepUp=%v) prompt=%q", stepUp, q.Get("prompt"))
+		}
+		if got := q.Get("max_age"); got != "" {
+			t.Fatalf("AuthCodeURL(stepUp=%v) max_age=%q, want empty", stepUp, got)
 		}
 	}
 
@@ -481,5 +487,187 @@ func TestOIDCIssuerParameterEnforcement(t *testing.T) {
 	}
 	if rr := e.do(req); rr.Code != http.StatusSeeOther {
 		t.Fatalf("valid single iss = %d, want 303", rr.Code)
+	}
+}
+
+// TestOIDCStepUpEntraIDBehavior reproduces the Entra ID step-up failure where
+// sending max_age=0 causes the provider to set exp to the current second so
+// go-oidc immediately rejects the freshly minted ID token as expired. It also
+// verifies that expired tokens, stale auth_time claims, and replayed callbacks
+// remain rejected.
+func TestOIDCStepUpEntraIDBehavior(t *testing.T) {
+	idp := newTestIdP(t)
+	a := idp.authenticator(t, nil)
+
+	fiveMin := &metav1.Duration{Duration: 5 * time.Minute}
+	ac := testCatalog()
+	ac.Spec.Approvers = []v1alpha1.Approver{
+		{
+			Name:     "approvers",
+			Source:   testSource,
+			When:     []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}},
+			Grants:   []string{"pod-exec"},
+			Subjects: []string{v1alpha1.WildcardAll},
+		},
+		{
+			Name:   "admin-approvers",
+			Source: testSource,
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "groups", Values: []string{"approvers"}},
+				{Claim: "auth_time", MaxAge: fiveMin},
+			},
+			Grants:   []string{"cluster-admin"},
+			Subjects: []string{v1alpha1.WildcardAll},
+		},
+	}
+	e := newTestEnv(t, ac, testAccessProvider(), testRequest("cluster-admin-b2", "cluster-admin", "", v1alpha1.PhasePending, "emergency"))
+	e.srv.now = time.Now
+	e.srv.auths[testSource] = a
+	e.srv.cfg.Sources[0].OIDC.Issuer = idp.srv.URL
+
+	// Simulate an Entra-like IdP: if max_age is sent, cap exp to now + max_age
+	// (so max_age=0 yields an immediately expired token); if prompt=login is
+	// sent (and forceStaleAuth is false), emit a fresh auth_time.
+	completeOIDCStepUp := func(loginLoc string, forceStaleAuth bool) (state string, exp int64, authTime int64) {
+		t.Helper()
+		u, err := url.Parse(loginLoc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := u.Query()
+		now := time.Now().UTC()
+		exp = now.Add(time.Hour).Unix()
+		if rawMaxAge := q.Get("max_age"); rawMaxAge != "" {
+			sec, err := strconv.ParseInt(rawMaxAge, 10, 64)
+			if err != nil {
+				t.Fatalf("invalid max_age %q: %v", rawMaxAge, err)
+			}
+			exp = now.Unix() + sec
+		}
+		authTime = now.Add(-10 * time.Minute).Unix()
+		if q.Get("prompt") == "login" && !forceStaleAuth {
+			authTime = now.Unix()
+		}
+		idp.mu.Lock()
+		idp.challenge = q.Get("code_challenge")
+		idp.claims = map[string]any{
+			"iss":       idp.srv.URL,
+			"sub":       "sub-erin",
+			"aud":       "jita",
+			"exp":       exp,
+			"iat":       now.Unix(),
+			"nonce":     q.Get("nonce"),
+			"auth_time": authTime,
+			"groups":    []string{"approvers"},
+			"name":      "Erin Example",
+		}
+		idp.mu.Unlock()
+		return q.Get("state"), exp, authTime
+	}
+
+	// Start with a valid session whose auth_time is older than 5m.
+	now := time.Now().UTC()
+	staleSess := &session{
+		Version:           sessionFormatVersion,
+		Source:            testSource,
+		ConfigFingerprint: e.srv.cfg.Sources[0].OIDC.fingerprint(),
+		Issuer:            idp.srv.URL,
+		Subject:           "sub-erin",
+		Name:              "Erin Example",
+		Claims: map[string]catalog.ClaimData{
+			"groups":    {Values: []string{"approvers"}, Complete: true},
+			"auth_time": {Timestamps: []string{now.Add(-30 * time.Minute).Format(time.RFC3339)}, Unknown: catalog.ClaimUnknownStale},
+		},
+		AuthTime:  now.Add(-30 * time.Minute).Unix(),
+		ID:        "sess-stale",
+		CreatedAt: now.Add(-30 * time.Minute).Unix(),
+		ExpiresAt: now.Add(30 * time.Minute).Unix(),
+		CSRF:      "csrf-stale",
+	}
+	rr := e.post("/requests/cluster-admin-b2/approve", staleSess, confirmed(staleSess, "ack", "1"))
+	loc := stepUpLink(rr.Body.String())
+	if rr.Code != http.StatusForbidden || !strings.HasPrefix(loc, "/login?source="+testSource+"&stepup=1&next=") {
+		t.Fatalf("stale approve = %d, step-up link %q", rr.Code, loc)
+	}
+
+	// 1. If the IdP ignores prompt=login and returns a stale auth_time, the
+	// callback succeeds as a normal sign-in, but approval is still refused.
+	loginRR := e.get(loc, nil)
+	if loginRR.Code != http.StatusFound {
+		t.Fatalf("step-up login = %d, want 302", loginRR.Code)
+	}
+	state, _, _ := completeOIDCStepUp(loginRR.Header().Get("Location"), true)
+	cbReq := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(state), nil)
+	for _, c := range loginRR.Result().Cookies() {
+		cbReq.AddCookie(c)
+	}
+	cbRR := e.do(cbReq)
+	if cbRR.Code != http.StatusSeeOther {
+		t.Fatalf("callback with stale auth_time = %d: %s", cbRR.Code, cbRR.Body.String())
+	}
+	var refreshedStale session
+	sessReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	for _, c := range cbRR.Result().Cookies() {
+		if c.Name == sessionCookie {
+			sessReq.AddCookie(c)
+		}
+	}
+	if !readCookie(sessReq, e.srv.sessions, sessionCookie, &refreshedStale) {
+		t.Fatal("failed to read session cookie after callback")
+	}
+	if rr := e.post("/requests/cluster-admin-b2/approve", &refreshedStale, confirmed(&refreshedStale, "ack", "1")); rr.Code != http.StatusForbidden {
+		t.Fatalf("approve with stale auth_time after step-up = %d, want 403", rr.Code)
+	}
+
+	// 2. Step-up against the Entra-like IdP sends prompt=login without
+	// max_age=0, receives a valid ID token with fresh auth_time, and allows
+	// approving the admin grant.
+	loginRR = e.get(loc, nil)
+	if loginRR.Code != http.StatusFound {
+		t.Fatalf("step-up login = %d, want 302", loginRR.Code)
+	}
+	authURL, _ := url.Parse(loginRR.Header().Get("Location"))
+	if authURL.Query().Get("prompt") != "login" || authURL.Query().Get("max_age") != "" {
+		t.Fatalf("step-up authorize params: prompt=%q max_age=%q", authURL.Query().Get("prompt"), authURL.Query().Get("max_age"))
+	}
+	state, _, freshAuthTime := completeOIDCStepUp(loginRR.Header().Get("Location"), false)
+	cbReq = httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(state), nil)
+	for _, c := range loginRR.Result().Cookies() {
+		cbReq.AddCookie(c)
+	}
+	cbRR = e.do(cbReq)
+	if cbRR.Code != http.StatusSeeOther || cbRR.Header().Get("Location") != "/requests/cluster-admin-b2?reauth=1" {
+		t.Fatalf("step-up callback = %d %q: %s", cbRR.Code, cbRR.Header().Get("Location"), cbRR.Body.String())
+	}
+	// Login cookie is cleared on callback, so replaying the callback without
+	// the cleared login cookie is rejected.
+	replayReq := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(state), nil)
+	if rr := e.do(replayReq); rr.Code != http.StatusBadRequest {
+		t.Fatalf("replayed callback without login cookie = %d, want 400", rr.Code)
+	}
+
+	var freshSess session
+	sessReq = httptest.NewRequest(http.MethodGet, "/", nil)
+	for _, c := range cbRR.Result().Cookies() {
+		if c.Name == sessionCookie {
+			sessReq.AddCookie(c)
+		}
+	}
+	if !readCookie(sessReq, e.srv.sessions, sessionCookie, &freshSess) {
+		t.Fatal("failed to read fresh session cookie")
+	}
+	if rr := e.post("/requests/cluster-admin-b2/approve", &freshSess, confirmed(&freshSess, "ack", "1")); rr.Code != http.StatusSeeOther {
+		t.Fatalf("approve after step-up = %d: %s", rr.Code, rr.Body.String())
+	}
+	ar := e.request(t, "cluster-admin-b2")
+	wantAuthTime := time.Unix(freshAuthTime, 0).UTC().Format(time.RFC3339)
+	if len(ar.Status.Approvals) != 1 || ar.Status.Approvals[0].Claims["auth_time"].Matched != wantAuthTime {
+		t.Fatalf("approval = %+v, want auth_time=%s", ar.Status.Approvals, wantAuthTime)
+	}
+
+	// 3. An ID token whose exp is at or before now (the exact failure mode
+	// Entra ID produced for max_age=0) is still strictly rejected.
+	if _, err := idp.signIn(t, a, map[string]any{"exp": time.Now().Add(-time.Second).Unix()}); err == nil || !strings.Contains(err.Error(), "token is expired") {
+		t.Fatalf("expired ID token error = %v, want token is expired", err)
 	}
 }

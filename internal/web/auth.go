@@ -175,7 +175,11 @@ func (a *oidcAuthenticator) AuthCodeURL(state, nonce, verifier string, stepUp bo
 		opts = append(opts, oauth2.SetAuthURLParam("acr_values", strings.Join(a.cfg.ACRValues, " ")))
 	}
 	if stepUp {
-		opts = append(opts, oauth2.SetAuthURLParam("max_age", "0"), oauth2.SetAuthURLParam("prompt", "login"))
+		// Use prompt=login without max_age=0: Microsoft Entra ID sets an ID
+		// token's exp claim to the current second for max_age=0, causing
+		// verification to reject the freshly minted token as expired.
+		// Freshness is enforced from the verified token's auth_time claim.
+		opts = append(opts, oauth2.SetAuthURLParam("prompt", "login"))
 	}
 	return a.oauth.AuthCodeURL(state, opts...), nil
 }

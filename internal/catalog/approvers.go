@@ -205,7 +205,7 @@ func (ef *EntryFailure) CanFixWithFreshSignIn() bool {
 }
 
 // NeedsStepUpParams reports whether a fresh sign-in for this failure should
-// send max_age=0 and prompt=login (as opposed to only refreshing catalog claims).
+// send prompt=login (as opposed to only refreshing catalog claims).
 func (ef *EntryFailure) NeedsStepUpParams() bool {
 	if ef == nil {
 		return false
