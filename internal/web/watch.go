@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
@@ -10,10 +11,141 @@ import (
 	"github.com/axolotlcloud/jita/internal/notify"
 )
 
+const notifyQueueSize = 256
+
+type notifyWork struct {
+	ctx  context.Context
+	kind notify.EventKind
+	ar   *v1alpha1.AccessRequest
+}
+
+type notifyWorker struct {
+	mu      sync.Mutex
+	leadCtx context.Context
+	started bool
+	stopped bool
+	queue   chan notifyWork
+	done    chan struct{}
+	cancel  context.CancelFunc
+}
+
+func newNotifyWorker(leading bool) *notifyWorker {
+	var leadCtx context.Context
+	if leading {
+		leadCtx = context.Background()
+	}
+	return &notifyWorker{
+		leadCtx: leadCtx,
+		queue:   make(chan notifyWork, notifyQueueSize),
+	}
+}
+
+// StartNotifications starts the bounded background worker that builds and
+// queues notifications. It is tied to ctx; call StopNotifications before
+// closing the dispatcher and releasing the leader lease on shutdown.
+func (s *Server) StartNotifications(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.notify.mu.Lock()
+	if s.notify.started || s.notify.stopped {
+		s.notify.mu.Unlock()
+		return
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	s.notify.started = true
+	s.notify.done = make(chan struct{})
+	s.notify.cancel = cancel
+	s.notify.mu.Unlock()
+
+	go s.runNotifyWorker(workCtx)
+}
+
+// StopNotifications stops accepting new notification work and waits up to
+// ctx's deadline for queued events to be processed by the background worker.
+func (s *Server) StopNotifications(ctx context.Context) {
+	s.notify.mu.Lock()
+	if !s.notify.stopped {
+		s.notify.stopped = true
+		s.notify.leadCtx = nil
+		close(s.notify.queue)
+	}
+	done := s.notify.done
+	cancel := s.notify.cancel
+	s.notify.mu.Unlock()
+
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		if cancel != nil {
+			cancel()
+		}
+		<-done
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// SetNotificationLeadership sets the active leadership context for this
+// replica (or nil when not leading). Queued work and dispatcher sends are
+// tied to leadCtx so losing leadership immediately cancels in-flight attempts
+// and drops queued sends.
+func (s *Server) SetNotificationLeadership(leadCtx context.Context) {
+	s.notify.mu.Lock()
+	if !s.notify.stopped {
+		s.notify.leadCtx = leadCtx
+	}
+	s.notify.mu.Unlock()
+}
+
+// IsNotificationLeader reports whether this replica currently has an active
+// leadership session and is accepting notification work.
+func (s *Server) IsNotificationLeader() bool {
+	s.notify.mu.Lock()
+	defer s.notify.mu.Unlock()
+	return !s.notify.stopped && s.notify.leadCtx != nil && s.notify.leadCtx.Err() == nil
+}
+
+func (s *Server) runNotifyWorker(ctx context.Context) {
+	defer close(s.notify.done)
+	for {
+		select {
+		case work, ok := <-s.notify.queue:
+			if !ok {
+				return
+			}
+			s.deliverNotification(ctx, work)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Server) deliverNotification(workerCtx context.Context, work notifyWork) {
+	if !s.notifier.Enabled() || work.ctx.Err() != nil || workerCtx.Err() != nil {
+		return
+	}
+	evCtx, cancel := context.WithCancel(work.ctx)
+	stop := context.AfterFunc(workerCtx, cancel)
+	ev := s.event(evCtx, work.kind, work.ar)
+	stop()
+	cancel()
+	if work.ctx.Err() != nil || workerCtx.Err() != nil {
+		return
+	}
+	s.notifier.SendContext(work.ctx, ev)
+}
+
 // OnRequestEvent handles an informer event for an AccessRequest: it wakes
-// live pages and sends notifications. old is nil for additions and cur is
-// nil for deletions. Events from the informer's initial list don't notify,
-// so a restart doesn't repeat notifications.
+// live pages and, when this replica leads notifications, queues live
+// transitions for the bounded background worker without blocking the informer.
+// old is nil for additions and cur is nil for deletions. Events from the
+// informer's initial list never notify, so a restart doesn't repeat
+// notifications for requests that already existed.
 func (s *Server) OnRequestEvent(old, cur *v1alpha1.AccessRequest, initialList bool) {
 	s.hub.broadcast()
 	if initialList || cur == nil || cur.Namespace != s.cfg.Namespace {
@@ -24,12 +156,32 @@ func (s *Server) OnRequestEvent(old, cur *v1alpha1.AccessRequest, initialList bo
 		oldPhase = old.Status.Phase
 	}
 	newPhase := cur.Status.Phase
+	var kind notify.EventKind
 	switch {
 	case old == nil && (newPhase == "" || newPhase == v1alpha1.PhasePending) && !cur.Spec.Released:
-		s.notifier.Send(s.event(notify.EventCreated, cur))
+		kind = notify.EventCreated
 	case old != nil && oldPhase != newPhase &&
 		(newPhase == v1alpha1.PhaseApproved || newPhase == v1alpha1.PhaseDenied || newPhase == v1alpha1.PhaseRevoked):
-		s.notifier.Send(s.event(notify.EventDecided, cur))
+		kind = notify.EventDecided
+	default:
+		return
+	}
+	s.enqueueNotification(kind, cur)
+}
+
+func (s *Server) enqueueNotification(kind notify.EventKind, ar *v1alpha1.AccessRequest) {
+	if !s.notifier.Enabled() {
+		return
+	}
+	s.notify.mu.Lock()
+	defer s.notify.mu.Unlock()
+	if !s.notify.started || s.notify.stopped || s.notify.leadCtx == nil || s.notify.leadCtx.Err() != nil {
+		return
+	}
+	select {
+	case s.notify.queue <- notifyWork{ctx: s.notify.leadCtx, kind: kind, ar: ar.DeepCopy()}:
+	default:
+		s.log.Warn("notification worker queue is full; dropping event", "event", kind, "request", ar.Name)
 	}
 }
 
@@ -39,7 +191,7 @@ func (s *Server) OnCatalogEvent() { s.hub.broadcast() }
 // OnProviderEvent wakes live pages when an AccessProvider changes.
 func (s *Server) OnProviderEvent() { s.hub.broadcast() }
 
-func (s *Server) event(kind notify.EventKind, ar *v1alpha1.AccessRequest) notify.Event {
+func (s *Server) event(ctx context.Context, kind notify.EventKind, ar *v1alpha1.AccessRequest) notify.Event {
 	ev := notify.Event{
 		Kind:      kind,
 		Name:      ar.Name,
@@ -54,12 +206,12 @@ func (s *Server) event(kind notify.EventKind, ar *v1alpha1.AccessRequest) notify
 	var grant v1alpha1.CatalogGrant
 	var ac *v1alpha1.AccessCatalog
 	var ap *v1alpha1.AccessProvider
-	if cat, err := s.catalog(context.Background()); err == nil {
+	if cat, err := s.catalog(ctx); err == nil {
 		ac = cat
 		if g, found := catalog.FindGrant(ac, ar.Spec.Grant); found {
 			grant = g
 			if g.Provider != "" {
-				ap = s.accessProviders(context.Background())[g.Provider]
+				ap = s.accessProviders(ctx)[g.Provider]
 			}
 		}
 	}

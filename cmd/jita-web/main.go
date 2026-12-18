@@ -45,15 +45,21 @@ func main() {
 
 func run() error {
 	var (
-		configPath  string
-		listenAddr  string
-		metricsAddr string
-		logLevel    string
+		configPath              string
+		listenAddr              string
+		metricsAddr             string
+		logLevel                string
+		leaderElect             bool
+		leaderElectionID        string
+		leaderElectionNamespace string
 	)
 	flag.StringVar(&configPath, "config", "/etc/jita-web/config.yaml", "Path to the configuration file.")
 	flag.StringVar(&listenAddr, "listen-address", ":8080", "Address for the web interface and health checks.")
 	flag.StringVar(&metricsAddr, "metrics-address", ":9090", "Address for Prometheus metrics; empty disables them.")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn, or error.")
+	flag.BoolVar(&leaderElect, "leader-elect", true, "Enable Lease leader election for notification delivery.")
+	flag.StringVar(&leaderElectionID, "leader-election-id", web.DefaultLeaderElectionID, "Lease name for notification leader election.")
+	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", web.DefaultLeaderElectionNamespace, "Namespace for the notification leader-election Lease.")
 	flag.Parse()
 
 	var level slog.Level
@@ -129,6 +135,7 @@ func run() error {
 	}
 
 	synced := make(chan struct{})
+	useLeaderElection := leaderElect && len(notifiers) > 0
 	var srv *web.Server
 	dispatcher := notify.NewDispatcher(log.With("component", "notify"), func(name string, kind notify.EventKind, err error) {
 		srv.NotificationResult(name, kind, err)
@@ -140,6 +147,7 @@ func run() error {
 		WriterUsername: writerUsername,
 		Authenticators: auths,
 		Notifier:       dispatcher,
+		LeaderElection: useLeaderElection,
 		Registry:       reg,
 		SessionKeys:    keys,
 		Ready: func() bool {
@@ -155,18 +163,35 @@ func run() error {
 		return err
 	}
 
-	if err := watch(ctx, cl, srv); err != nil {
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	defer cancelWorker()
+	srv.StartNotifications(workerCtx)
+
+	informerCtx, cancelInformer := context.WithCancel(context.Background())
+	defer cancelInformer()
+	if err := watch(informerCtx, cl, srv); err != nil {
 		return err
 	}
 
 	errCh := make(chan error, 3)
-	go func() { errCh <- cl.Start(ctx) }()
+	go func() { errCh <- cl.Start(informerCtx) }()
 	go func() {
-		if cl.GetCache().WaitForCacheSync(ctx) {
+		if cl.GetCache().WaitForCacheSync(informerCtx) {
 			close(synced)
 			log.Info("cache synced")
 		}
 	}()
+	var leader *web.NotificationLeader
+	if useLeaderElection {
+		leader = web.StartNotificationLeader(synced, web.LeaderElectionConfig{
+			Client:           kubeClient.CoordinationV1(),
+			LeaseName:        leaderElectionID,
+			LeaseNamespace:   leaderElectionNamespace,
+			Identity:         web.NewLeaderIdentity(),
+			Logger:           log.With("component", "leaderelection"),
+			OnLeadingChanged: srv.SetNotificationLeadership,
+		})
+	}
 	for name, a := range oidcAuths {
 		go func(source string, auth interface {
 			Discover(context.Context, func(error)) error
@@ -190,7 +215,7 @@ func run() error {
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	go func() {
-		log.Info("serving web interface", "address", listenAddr, "baseURL", cfg.BaseURL, "notifiers", len(notifiers))
+		log.Info("serving web interface", "address", listenAddr, "baseURL", cfg.BaseURL, "notifiers", len(notifiers), "leaderElect", useLeaderElection)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -214,20 +239,28 @@ func run() error {
 	case runErr = <-errCh:
 	}
 
-	// Stop the informers first, so no events arrive after the dispatcher
-	// closes.
 	stop()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	// End live-update streams so Shutdown doesn't wait for them.
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), web.NotificationDrainTimeout)
+	defer cancelDrain()
+	releaseCtx, cancelRelease := context.WithTimeout(context.Background(), web.NotificationDrainTimeout+web.NotificationLeaseReleaseTimeout)
+	defer cancelRelease()
+
+	// Stop taking new notification work, drain the worker and dispatcher while
+	// still holding and renewing the Lease, then release the Lease within its
+	// own reserved budget if this replica still holds it.
+	leader.Shutdown(drainCtx, releaseCtx, srv, dispatcher, cancelInformer)
+	cancelWorker()
+
+	// End live-update streams so HTTP shutdown doesn't wait for them.
+	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelHTTP()
 	cancelBase()
-	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+	if err := httpSrv.Shutdown(httpShutdownCtx); err != nil {
 		log.Warn("HTTP shutdown", "error", err.Error())
 	}
 	if metricsSrv != nil {
-		_ = metricsSrv.Shutdown(shutdownCtx)
+		_ = metricsSrv.Shutdown(httpShutdownCtx)
 	}
-	dispatcher.Close(shutdownCtx)
 	return runErr
 }
 

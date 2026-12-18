@@ -234,6 +234,15 @@ func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	srv.StartNotifications(workerCtx)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.StopNotifications(ctx)
+		cancelWorker()
+		disp.Close(ctx)
+	})
 	return &testEnv{srv: srv, h: srv.Handler(), c: c, auth: auth, rec: rec, disp: disp}
 }
 
@@ -1273,6 +1282,7 @@ func TestNotificationsFromEvents(t *testing.T) {
 	e.srv.OnRequestEvent(approved, granted, false) // not a decision
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	e.srv.StopNotifications(ctx)
 	e.disp.Close(ctx)
 
 	e.rec.mu.Lock()

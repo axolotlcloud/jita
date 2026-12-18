@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -35,6 +36,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/web"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
@@ -3178,49 +3180,110 @@ func TestWebRBACManifest(t *testing.T) {
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "controller", "accessprovider.yaml"), &k8sAP)
 	var role rbacv1.Role
 	var roleBinding rbacv1.RoleBinding
+	var leaseRole rbacv1.Role
+	var leaseRoleBinding rbacv1.RoleBinding
 	var clusterRole rbacv1.ClusterRole
 	var clusterRoleBinding rbacv1.ClusterRoleBinding
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "web", "rbac.yaml"), &role, &roleBinding, &clusterRole, &clusterRoleBinding)
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "web", "rbac.yaml"), &role, &roleBinding, &leaseRole, &leaseRoleBinding, &clusterRole, &clusterRoleBinding)
+	var notifLease coordinationv1.Lease
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "web", "lease.yaml"), &notifLease)
+
+	otherLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-controller-kubernetes", Namespace: "jita-system"},
+	}
+	if err := adminClient.Create(ctx, otherLease); err != nil {
+		t.Fatalf("create other lease: %v", err)
+	}
 
 	reqUID := saUID(t, ctx, adminClient, testRequester)
 	ar := podExecRequest("web-rbac-", testRequester, reqUID)
 	if err := adminClient.Create(ctx, ar); err != nil {
 		t.Fatalf("create request: %v", err)
 	}
-	web := impersonatedClient(t, cfg, scheme, webUsername, "system:serviceaccounts", "system:serviceaccounts:jita-system")
+	webClient := impersonatedClient(t, cfg, scheme, webUsername, "system:serviceaccounts", "system:serviceaccounts:jita-system")
 
 	var list v1alpha1.AccessRequestList
-	if err := web.List(ctx, &list, client.InNamespace("jita")); err != nil {
+	if err := webClient.List(ctx, &list, client.InNamespace("jita")); err != nil {
 		t.Fatalf("web should list AccessRequests: %v", err)
 	}
 	var ac v1alpha1.AccessCatalog
-	if err := web.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
+	if err := webClient.Get(ctx, types.NamespacedName{Name: "default"}, &ac); err != nil {
 		t.Fatalf("web should read the AccessCatalog: %v", err)
 	}
-	if err := web.List(ctx, &v1alpha1.AccessProviderList{}); err != nil {
+	if err := webClient.List(ctx, &v1alpha1.AccessProviderList{}); err != nil {
 		t.Fatalf("web should list AccessProviders: %v", err)
 	}
 	var cur v1alpha1.AccessRequest
-	if err := web.Get(ctx, client.ObjectKeyFromObject(ar), &cur); err != nil {
+	if err := webClient.Get(ctx, client.ObjectKeyFromObject(ar), &cur); err != nil {
 		t.Fatalf("web should get an AccessRequest: %v", err)
 	}
 	cur.Status.Phase = v1alpha1.PhasePending
-	if err := web.Status().Update(ctx, &cur); err != nil {
+	if err := webClient.Status().Update(ctx, &cur); err != nil {
 		t.Fatalf("web should update status (no admission policy here): %v", err)
 	}
 
+	// Verify jita-web can acquire and release its single pre-created notification Lease.
+	webREST := rest.CopyConfig(cfg)
+	webREST.Impersonate = rest.ImpersonationConfig{
+		UserName: webUsername,
+		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:jita-system"},
+	}
+	webKube, err := kubernetes.NewForConfig(webREST)
+	if err != nil {
+		t.Fatalf("create impersonated kubernetes clientset: %v", err)
+	}
+	acquired := make(chan struct{})
+	var acquiredOnce sync.Once
+	leader := web.StartNotificationLeader(nil, web.LeaderElectionConfig{
+		Client:         webKube.CoordinationV1(),
+		LeaseName:      web.DefaultLeaderElectionID,
+		LeaseNamespace: web.DefaultLeaderElectionNamespace,
+		Identity:       "jita-web-rbac-test",
+		LeaseDuration:  2 * time.Second,
+		RenewDeadline:  1 * time.Second,
+		RetryPeriod:    100 * time.Millisecond,
+		OnLeadingChanged: func(leadCtx context.Context) {
+			if leadCtx != nil {
+				acquiredOnce.Do(func() { close(acquired) })
+			}
+		},
+	})
+	select {
+	case <-acquired:
+	case <-time.After(10 * time.Second):
+		leader.Shutdown(ctx, ctx, nil, nil, nil)
+		t.Fatal("web failed to acquire its notification Lease with shipped RBAC")
+	}
+	shutdownCtx, cancelShutdown := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelShutdown()
+	leader.Shutdown(shutdownCtx, shutdownCtx, nil, nil, nil)
+
+	var curNotifLease coordinationv1.Lease
+	if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita-system", Name: web.DefaultLeaderElectionID}, &curNotifLease); err != nil {
+		t.Fatalf("read notification lease after release: %v", err)
+	}
+	if curNotifLease.Spec.HolderIdentity != nil && *curNotifLease.Spec.HolderIdentity != "" {
+		t.Fatalf("notification lease holder after cancel = %q, want empty", *curNotifLease.Spec.HolderIdentity)
+	}
+
 	forbidden := map[string]error{
-		"update spec":                  web.Update(ctx, cur.DeepCopy()),
-		"delete request":               web.Delete(ctx, cur.DeepCopy()),
-		"create request":               web.Create(ctx, podExecRequest("web-create-", testRequester, reqUID)),
-		"list requests in app":         web.List(ctx, &v1alpha1.AccessRequestList{}, client.InNamespace("app")),
-		"update catalog":               web.Update(ctx, ac.DeepCopy()),
-		"update catalog status":        web.Status().Update(ctx, ac.DeepCopy()),
-		"update accessprovider status": web.Status().Update(ctx, k8sAP.DeepCopy()),
-		"create identitysource":        web.Create(ctx, &v1alpha1.IdentitySource{ObjectMeta: metav1.ObjectMeta{Name: "evil"}, Spec: v1alpha1.IdentitySourceSpec{ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-web"}}}),
-		"list secrets":                 web.List(ctx, &corev1.SecretList{}, client.InNamespace("jita-system")),
-		"create role binding":          web.Create(ctx, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "app"}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"}}),
-		"list cluster bindings":        web.List(ctx, &rbacv1.ClusterRoleBindingList{}),
+		"update spec":                  webClient.Update(ctx, cur.DeepCopy()),
+		"delete request":               webClient.Delete(ctx, cur.DeepCopy()),
+		"create request":               webClient.Create(ctx, podExecRequest("web-create-", testRequester, reqUID)),
+		"list requests in app":         webClient.List(ctx, &v1alpha1.AccessRequestList{}, client.InNamespace("app")),
+		"update catalog":               webClient.Update(ctx, ac.DeepCopy()),
+		"update catalog status":        webClient.Status().Update(ctx, ac.DeepCopy()),
+		"update accessprovider status": webClient.Status().Update(ctx, k8sAP.DeepCopy()),
+		"create identitysource":        webClient.Create(ctx, &v1alpha1.IdentitySource{ObjectMeta: metav1.ObjectMeta{Name: "evil"}, Spec: v1alpha1.IdentitySourceSpec{ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-web"}}}),
+		"get other lease":              webClient.Get(ctx, client.ObjectKeyFromObject(otherLease), &coordinationv1.Lease{}),
+		"update other lease":           webClient.Update(ctx, otherLease.DeepCopy()),
+		"delete notification lease":    webClient.Delete(ctx, curNotifLease.DeepCopy()),
+		"create lease":                 webClient.Create(ctx, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "other-lease", Namespace: "jita-system"}}),
+		"list leases":                  webClient.List(ctx, &coordinationv1.LeaseList{}, client.InNamespace("jita-system")),
+		"create event":                 webClient.Create(ctx, &corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "web-ev", Namespace: "jita-system"}}),
+		"list secrets":                 webClient.List(ctx, &corev1.SecretList{}, client.InNamespace("jita-system")),
+		"create role binding":          webClient.Create(ctx, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "app"}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"}}),
+		"list cluster bindings":        webClient.List(ctx, &rbacv1.ClusterRoleBindingList{}),
 	}
 	for name, err := range forbidden {
 		if !apierrors.IsForbidden(err) {

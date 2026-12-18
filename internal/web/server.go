@@ -50,6 +50,9 @@ type Options struct {
 	WriterUsername string
 	Authenticators map[string]Authenticator
 	Notifier       *notify.Dispatcher
+	// LeaderElection gates notification delivery behind SetNotificationLeadership
+	// so only the replica holding the notification Lease sends notifications.
+	LeaderElection bool
 	Registry       prometheus.Registerer
 	// SessionKeys is the content of the session key file.
 	SessionKeys []byte
@@ -66,6 +69,7 @@ type Server struct {
 	writerUsername string
 	auths          map[string]Authenticator
 	notifier       *notify.Dispatcher
+	notify         *notifyWorker
 	metrics        *metrics
 	hub            *hub
 	sessions       *sealer
@@ -115,6 +119,7 @@ func New(opts Options) (*Server, error) {
 		writerUsername:  opts.WriterUsername,
 		auths:           auths,
 		notifier:        opts.Notifier,
+		notify:          newNotifyWorker(!opts.LeaderElection),
 		hub:             newHub(),
 		revoked:         newRevocations(),
 		sessions:        sessions,

@@ -228,6 +228,139 @@ func TestSendAfterCloseIsDropped(t *testing.T) {
 	}
 }
 
+func TestWebhookDeliveryIDStableAcrossRetries(t *testing.T) {
+	type attempt struct {
+		delivery string
+		ts       string
+		sig      string
+		body     []byte
+		reqName  string
+	}
+	var (
+		mu       sync.Mutex
+		attempts []attempt
+		first    = true
+	)
+	secret := []byte("s3cret")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var p WebhookPayload
+		_ = json.Unmarshal(b, &p)
+		mu.Lock()
+		attempts = append(attempts, attempt{
+			delivery: r.Header.Get("X-Jita-Delivery"),
+			ts:       r.Header.Get("X-Jita-Timestamp"),
+			sig:      r.Header.Get("X-Jita-Signature-256"),
+			body:     b,
+			reqName:  p.Request.Name,
+		})
+		failNow := first
+		first = false
+		mu.Unlock()
+		if failNow {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	d := NewDispatcher(slog.New(slog.DiscardHandler), nil, NewWebhook("ops", srv.URL, secret))
+	d.backoff = time.Millisecond
+
+	ev1 := testEvent(EventCreated)
+	ev1.Name = "req-1"
+	ev2 := testEvent(EventCreated)
+	ev2.Name = "req-2"
+	d.Send(ev1)
+	d.Send(ev2)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d.Close(ctx)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(attempts) != 3 {
+		t.Fatalf("got %d attempts, want 3 (2 for req-1, 1 for req-2)", len(attempts))
+	}
+	if len(attempts[0].delivery) != 32 || attempts[0].delivery != attempts[1].delivery {
+		t.Fatalf("retry changed X-Jita-Delivery: attempt1=%q attempt2=%q", attempts[0].delivery, attempts[1].delivery)
+	}
+	if len(attempts[2].delivery) != 32 || attempts[2].delivery == attempts[0].delivery {
+		t.Fatalf("distinct events reused X-Jita-Delivery: req1=%q req2=%q", attempts[0].delivery, attempts[2].delivery)
+	}
+	for i, a := range attempts {
+		if a.sig != Sign(secret, a.ts, a.body) {
+			t.Fatalf("attempt %d signature mismatch", i)
+		}
+	}
+}
+
+type blockingRetryNotifier struct {
+	mu          sync.Mutex
+	calls       []string
+	after1st    chan struct{}
+	liveArrived chan struct{}
+	once1st     sync.Once
+	onceLive    sync.Once
+}
+
+func (b *blockingRetryNotifier) Name() string { return "blocking-retry" }
+
+func (b *blockingRetryNotifier) Notify(_ context.Context, ev Event) error {
+	b.mu.Lock()
+	b.calls = append(b.calls, ev.Name)
+	b.mu.Unlock()
+	if ev.Name == "req-live" {
+		b.onceLive.Do(func() { close(b.liveArrived) })
+		return nil
+	}
+	b.once1st.Do(func() { close(b.after1st) })
+	return &retryableError{err: io.ErrUnexpectedEOF, after: 30 * time.Second}
+}
+
+func TestDispatcherContextCancelAbortsRetryAndDropsQueued(t *testing.T) {
+	n := &blockingRetryNotifier{
+		after1st:    make(chan struct{}),
+		liveArrived: make(chan struct{}),
+	}
+	d := NewDispatcher(slog.New(slog.DiscardHandler), nil, n)
+	defer d.Close(context.Background())
+
+	leadCtx, cancelLead := context.WithCancel(context.Background())
+	ev1 := testEvent(EventCreated)
+	ev1.Name = "req-1"
+	ev2 := testEvent(EventCreated)
+	ev2.Name = "req-2"
+	d.SendContext(leadCtx, ev1)
+	d.SendContext(leadCtx, ev2)
+
+	select {
+	case <-n.after1st:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first attempt did not run")
+	}
+	cancelLead()
+
+	// Before calling Close, send a live-context event to prove leadCtx
+	// cancellation immediately aborted req-1's 30s retry wait and dropped req-2.
+	evLive := testEvent(EventCreated)
+	evLive.Name = "req-live"
+	d.SendContext(context.Background(), evLive)
+	select {
+	case <-n.liveArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("live-context event did not run after cancelling leadership context")
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.calls) != 2 || n.calls[0] != "req-1" || n.calls[1] != "req-live" {
+		t.Fatalf("notifier calls = %v, want [req-1 req-live] (req-1 not retried and req-2 dropped)", n.calls)
+	}
+}
+
 func TestClean(t *testing.T) {
 	if got := Clean("a\u202Eb\x00c\r\nd", 100); got != "a\uFFFDbc\nd" {
 		t.Fatalf("Clean = %q", got)
