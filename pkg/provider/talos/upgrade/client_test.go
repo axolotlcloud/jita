@@ -32,6 +32,7 @@ import (
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
 	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
+	taloshw "github.com/siderolabs/talos/pkg/machinery/resources/hardware"
 	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
 	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	talosv1alpha1 "github.com/siderolabs/talos/pkg/machinery/resources/v1alpha1"
@@ -103,7 +104,7 @@ func newTestPKI(t *testing.T) testPKI {
 	srvTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("127.0.0.2"), net.ParseIP("127.0.0.3")},
 		DNSNames:     []string{"localhost"},
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.Add(24 * time.Hour),
@@ -147,6 +148,7 @@ type fakeMachineServer struct {
 	bootTime        uint64
 	statHostname    string
 	perNode         map[string]fakeNodeEtcd
+	peers           map[string]*fakeMachineServer
 	members         []*machine.EtcdMember
 	statusMember    uint64
 	statusLeader    uint64
@@ -155,6 +157,7 @@ type fakeMachineServer struct {
 	calledMethods   []string
 	lastClientOrg   []string
 	onApplyConfig   func(context.Context, *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error)
+	onRollback      func(context.Context) error
 }
 
 func (s *fakeMachineServer) etcdFor(ctx context.Context) fakeNodeEtcd {
@@ -186,16 +189,41 @@ func (s *fakeMachineServer) record(ctx context.Context, method string) {
 	}
 }
 
-func (s *fakeMachineServer) Version(ctx context.Context, _ *emptypb.Empty) (*machine.VersionResponse, error) {
+func (s *fakeMachineServer) route(ctx context.Context) *fakeMachineServer {
+	if len(s.peers) == 0 {
+		return s
+	}
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		for _, key := range []string{"node", "nodes"} {
+			if nodes := md.Get(key); len(nodes) > 0 {
+				if target, found := s.peers[nodes[0]]; found && target != nil {
+					return target
+				}
+			}
+		}
+	}
+	return s
+}
+
+func (s *fakeMachineServer) Version(ctx context.Context, req *emptypb.Empty) (*machine.VersionResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.Version(ctx, req)
+	}
 	s.record(ctx, "Version")
+	s.mu.Lock()
+	ver := s.version
+	s.mu.Unlock()
 	return &machine.VersionResponse{
 		Messages: []*machine.Version{{
-			Version: &machine.VersionInfo{Tag: s.version},
+			Version: &machine.VersionInfo{Tag: ver},
 		}},
 	}, nil
 }
 
-func (s *fakeMachineServer) ServiceList(ctx context.Context, _ *emptypb.Empty) (*machine.ServiceListResponse, error) {
+func (s *fakeMachineServer) ServiceList(ctx context.Context, req *emptypb.Empty) (*machine.ServiceListResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.ServiceList(ctx, req)
+	}
 	s.record(ctx, "ServiceList")
 	s.mu.Lock()
 	resp := s.serviceListResp
@@ -206,7 +234,10 @@ func (s *fakeMachineServer) ServiceList(ctx context.Context, _ *emptypb.Empty) (
 	return resp, nil
 }
 
-func (s *fakeMachineServer) EtcdMemberList(ctx context.Context, _ *machine.EtcdMemberListRequest) (*machine.EtcdMemberListResponse, error) {
+func (s *fakeMachineServer) EtcdMemberList(ctx context.Context, req *machine.EtcdMemberListRequest) (*machine.EtcdMemberListResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.EtcdMemberList(ctx, req)
+	}
 	s.record(ctx, "EtcdMemberList")
 	cfg := s.etcdFor(ctx)
 	return &machine.EtcdMemberListResponse{
@@ -214,7 +245,10 @@ func (s *fakeMachineServer) EtcdMemberList(ctx context.Context, _ *machine.EtcdM
 	}, nil
 }
 
-func (s *fakeMachineServer) EtcdStatus(ctx context.Context, _ *emptypb.Empty) (*machine.EtcdStatusResponse, error) {
+func (s *fakeMachineServer) EtcdStatus(ctx context.Context, req *emptypb.Empty) (*machine.EtcdStatusResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.EtcdStatus(ctx, req)
+	}
 	s.record(ctx, "EtcdStatus")
 	cfg := s.etcdFor(ctx)
 	return &machine.EtcdStatusResponse{
@@ -233,6 +267,54 @@ func (s *fakeMachineServer) Reset(ctx context.Context, _ *machine.ResetRequest) 
 	return &machine.ResetResponse{}, nil
 }
 
+func (s *fakeMachineServer) Rollback(ctx context.Context, req *machine.RollbackRequest) (*machine.RollbackResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.Rollback(ctx, req)
+	}
+	s.record(ctx, "Rollback")
+	if s.onRollback != nil {
+		if err := s.onRollback(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return &machine.RollbackResponse{}, nil
+}
+
+func (s *fakeMachineServer) Upgrade(ctx context.Context, _ *machine.UpgradeRequest) (*machine.UpgradeResponse, error) {
+	s.record(ctx, "Upgrade")
+	return &machine.UpgradeResponse{}, nil
+}
+
+func (s *fakeMachineServer) Reboot(ctx context.Context, _ *machine.RebootRequest) (*machine.RebootResponse, error) {
+	s.record(ctx, "Reboot")
+	return &machine.RebootResponse{}, nil
+}
+
+func (s *fakeMachineServer) Shutdown(ctx context.Context, _ *machine.ShutdownRequest) (*machine.ShutdownResponse, error) {
+	s.record(ctx, "Shutdown")
+	return &machine.ShutdownResponse{}, nil
+}
+
+func (s *fakeMachineServer) Bootstrap(ctx context.Context, _ *machine.BootstrapRequest) (*machine.BootstrapResponse, error) {
+	s.record(ctx, "Bootstrap")
+	return &machine.BootstrapResponse{}, nil
+}
+
+func (s *fakeMachineServer) EtcdLeaveCluster(ctx context.Context, _ *machine.EtcdLeaveClusterRequest) (*machine.EtcdLeaveClusterResponse, error) {
+	s.record(ctx, "EtcdLeaveCluster")
+	return &machine.EtcdLeaveClusterResponse{}, nil
+}
+
+func (s *fakeMachineServer) EtcdForfeitLeadership(ctx context.Context, _ *machine.EtcdForfeitLeadershipRequest) (*machine.EtcdForfeitLeadershipResponse, error) {
+	s.record(ctx, "EtcdForfeitLeadership")
+	return &machine.EtcdForfeitLeadershipResponse{}, nil
+}
+
+func (s *fakeMachineServer) EtcdRemoveMemberByID(ctx context.Context, _ *machine.EtcdRemoveMemberByIDRequest) (*machine.EtcdRemoveMemberByIDResponse, error) {
+	s.record(ctx, "EtcdRemoveMemberByID")
+	return &machine.EtcdRemoveMemberByIDResponse{}, nil
+}
+
 func (s *fakeMachineServer) ApplyConfiguration(ctx context.Context, req *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error) {
 	s.record(ctx, "ApplyConfiguration")
 	if s.onApplyConfig != nil {
@@ -246,7 +328,10 @@ func (s *fakeMachineServer) ImagePull(ctx context.Context, _ *machine.ImagePullR
 	return &machine.ImagePullResponse{}, nil
 }
 
-func (s *fakeMachineServer) Hostname(ctx context.Context, _ *emptypb.Empty) (*machine.HostnameResponse, error) {
+func (s *fakeMachineServer) Hostname(ctx context.Context, req *emptypb.Empty) (*machine.HostnameResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.Hostname(ctx, req)
+	}
 	s.record(ctx, "Hostname")
 	if s.hostnameErr != nil {
 		return nil, s.hostnameErr
@@ -258,18 +343,25 @@ func (s *fakeMachineServer) Hostname(ctx context.Context, _ *emptypb.Empty) (*ma
 	}, nil
 }
 
-func (s *fakeMachineServer) SystemStat(ctx context.Context, _ *emptypb.Empty) (*machine.SystemStatResponse, error) {
+func (s *fakeMachineServer) SystemStat(ctx context.Context, req *emptypb.Empty) (*machine.SystemStatResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.SystemStat(ctx, req)
+	}
 	s.record(ctx, "SystemStat")
+	s.mu.Lock()
+	bootTime := s.bootTime
+	statHostname := s.statHostname
+	s.mu.Unlock()
 	//nolint:staticcheck // Tests legacy Talos Metadata.Hostname fallback.
 	var md *common.Metadata
-	if s.statHostname != "" {
+	if statHostname != "" {
 		//nolint:staticcheck // Tests legacy Talos Metadata.Hostname fallback.
-		md = &common.Metadata{Hostname: s.statHostname}
+		md = &common.Metadata{Hostname: statHostname}
 	}
 	return &machine.SystemStatResponse{
 		Messages: []*machine.SystemStat{{
 			Metadata: md,
-			BootTime: s.bootTime,
+			BootTime: bootTime,
 		}},
 	}, nil
 }
@@ -286,8 +378,12 @@ func startFakeTalosServer(t *testing.T, pki testPKI, svc *fakeMachineServer) str
 }
 
 func startFakeTalosServerWithCOSI(t *testing.T, pki testPKI, svc *fakeMachineServer, cosi cosiapi.StateServer) string {
+	return startFakeTalosServerOnAddr(t, "127.0.0.1:0", pki, svc, cosi)
+}
+
+func startFakeTalosServerOnAddr(t *testing.T, listenAddr string, pki testPKI, svc *fakeMachineServer, cosi cosiapi.StateServer) string {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	lis, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,6 +486,124 @@ func TestLiveClientFactoryKeyZeroingAndRPCGuard(t *testing.T) {
 	}
 }
 
+func TestLiveClientRollbackRPCAllowlist(t *testing.T) {
+	pki := newTestPKI(t)
+	svc := &fakeMachineServer{version: "v1.11.0"}
+	addr := startFakeTalosServer(t, pki, svc)
+
+	factory := newLiveFactory(t, pki, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Non-admin roles MUST NOT be permitted to invoke Rollback.
+	for _, badRole := range []string{talos.RoleReader, talos.RoleOperator, talos.RoleEtcdBackup} {
+		badCli, badCleanup, err := factory.ForRole(ctx, badRole, "jita-controller:rb-bad", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatalf("ForRole(%s): %v", badRole, err)
+		}
+		err = badCli.Rollback(ctx, addr)
+		badCleanup()
+		if err == nil || !strings.Contains(err.Error(), "forbidden") {
+			t.Fatalf("expected role %s rejected for Rollback, got %v", badRole, err)
+		}
+	}
+
+	cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita-controller:rb-test", time.Now().Add(5*time.Minute), []string{addr}, pki.caCertPEM)
+	if err != nil {
+		t.Fatalf("ForRole(RoleAdmin): %v", err)
+	}
+	lc := cli.(*liveClient)
+
+	// MachineService/Rollback is allowed on the approved endpoint and uses os:admin.
+	if err := lc.Rollback(ctx, addr); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	svc.mu.Lock()
+	gotOrg := append([]string(nil), svc.lastClientOrg...)
+	svc.mu.Unlock()
+	if len(gotOrg) != 1 || gotOrg[0] != talos.RoleAdmin {
+		t.Fatalf("expected client cert Organization [%s], got %v", talos.RoleAdmin, gotOrg)
+	}
+
+	// Targeting any unapproved node MUST fail closed before reaching the server.
+	if err := lc.Rollback(ctx, "10.99.99.99:50000"); err == nil || !strings.Contains(err.Error(), "targets unapproved node") {
+		t.Fatalf("expected Rollback to unapproved node blocked, got %v", err)
+	}
+
+	// While scoped to rpcOpRollback, EVERY other mutating RPC (and even
+	// read-only RPCs on this admin client) MUST be rejected by rpcGuard before
+	// reaching the server.
+	endOp := lc.guard.withOperation(rpcOpRollback, nil)
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(addr))
+	blocked := []struct {
+		name string
+		call func() error
+	}{
+		{"Upgrade", func() error {
+			//nolint:staticcheck // Deliberately invokes MachineService/Upgrade to assert rpcGuard blocks it under rpcOpRollback.
+			_, err := lc.raw.MachineClient.Upgrade(nodeCtx, &machine.UpgradeRequest{
+				Image: "factory.talos.dev/installer/abc:v1.12.0",
+			})
+			return err
+		}},
+		{"Reboot", func() error { return lc.raw.Reboot(nodeCtx) }},
+		{"Reset", func() error { return lc.raw.Reset(nodeCtx, true, false) }},
+		{"ApplyConfiguration", func() error {
+			_, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{})
+			return err
+		}},
+		{"Shutdown", func() error { return lc.raw.Shutdown(nodeCtx) }},
+		{"Bootstrap", func() error { return lc.raw.Bootstrap(nodeCtx, &machine.BootstrapRequest{}) }},
+		{"EtcdSnapshot", func() error {
+			rc, err := lc.raw.EtcdSnapshot(nodeCtx, &machine.EtcdSnapshotRequest{})
+			if err != nil {
+				return err
+			}
+			_ = rc.Close()
+			return nil
+		}},
+		{"Kubeconfig", func() error {
+			_, err := lc.raw.Kubeconfig(nodeCtx)
+			return err
+		}},
+		{"EtcdLeaveCluster", func() error { return lc.raw.EtcdLeaveCluster(nodeCtx, &machine.EtcdLeaveClusterRequest{}) }},
+		{"EtcdForfeitLeadership", func() error {
+			_, err := lc.raw.EtcdForfeitLeadership(nodeCtx, &machine.EtcdForfeitLeadershipRequest{})
+			return err
+		}},
+		{"EtcdRemoveMemberByID", func() error { return lc.raw.EtcdRemoveMemberByID(nodeCtx, &machine.EtcdRemoveMemberByIDRequest{}) }},
+		{"Version", func() error {
+			_, err := lc.raw.Version(nodeCtx)
+			return err
+		}},
+		{"ServiceList", func() error {
+			_, err := lc.raw.ServiceList(nodeCtx)
+			return err
+		}},
+	}
+	for _, tc := range blocked {
+		if err := tc.call(); err == nil || !strings.Contains(err.Error(), "forbidden") {
+			t.Fatalf("expected %s blocked on rpcOpRollback client, got %v", tc.name, err)
+		}
+	}
+	endOp()
+
+	svc.mu.Lock()
+	called := append([]string(nil), svc.calledMethods...)
+	svc.mu.Unlock()
+	if !slices.Equal(called, []string{"Rollback"}) {
+		t.Fatalf("expected ONLY Rollback to reach server, got %v", called)
+	}
+
+	keySlice := lc.privKey
+	cleanup()
+	for i, b := range keySlice {
+		if b != 0 {
+			t.Fatalf("privKey byte %d was not zeroed after cleanup: %#x", i, b)
+		}
+	}
+}
+
 func TestLiveClientEtcdHealthDistinctVoters(t *testing.T) {
 	pki := newTestPKI(t)
 	factory := newLiveFactory(t, pki, nil)
@@ -420,6 +634,15 @@ func TestLiveClientEtcdHealthDistinctVoters(t *testing.T) {
 		}
 		if health.Members != 2 || health.HealthyMembers != 1 {
 			t.Fatalf("expected 1/2 distinct healthy voters for aliased endpoints, got %+v", health)
+		}
+		if _, ok := health.VoterHostnames["cp-1"]; !ok {
+			t.Fatalf("expected cp-1 in VoterHostnames, got %+v", health.VoterHostnames)
+		}
+		if _, ok := health.VoterHostnames["cp-2"]; !ok {
+			t.Fatalf("expected cp-2 in VoterHostnames, got %+v", health.VoterHostnames)
+		}
+		if _, ok := health.HealthyHostnames["cp-1"]; !ok || len(health.HealthyHostnames) != 1 {
+			t.Fatalf("expected only cp-1 in HealthyHostnames, got %+v", health.HealthyHostnames)
 		}
 	})
 
@@ -671,13 +894,25 @@ func TestLiveClientUpgradeK8sScopeVersionsAndMutationGuard(t *testing.T) {
 	})
 }
 
+func seedSystemInfoState(t *testing.T, ctx context.Context, uuid string) *inmem.State {
+	t.Helper()
+	coreState := inmem.NewState()
+	st := cosistate.WrapCore(coreState)
+	sysInfo := taloshw.NewSystemInformation(taloshw.SystemInformationID)
+	sysInfo.TypedSpec().UUID = uuid
+	if err := st.Create(ctx, sysInfo); err != nil {
+		t.Fatalf("seed COSI SystemInformation: %v", err)
+	}
+	return coreState
+}
+
 func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 	pki := newTestPKI(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	t.Run("Talos >= 1.14 uses COSI runtime.BootID and Hostname identity", func(t *testing.T) {
-		coreState := inmem.NewState()
+	t.Run("Talos >= 1.14 uses COSI SystemInformation UUID, runtime.BootID, and Hostname identity", func(t *testing.T) {
+		coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655440001")
 		st := cosistate.WrapCore(coreState)
 		bootRes := talosruntime.NewBootID()
 		bootRes.TypedSpec().BootID = "8f9b7c6d-1111-2222-3333-444455556666"
@@ -707,18 +942,25 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 		if proof.Identity != "cp-1.internal" {
 			t.Fatalf("expected Hostname identity cp-1.internal, got %+v", proof)
 		}
+		if proof.HardwareUUID != "550e8400-e29b-41d4-a716-446655440001" {
+			t.Fatalf("expected SMBIOS hardware UUID, got %+v", proof)
+		}
 	})
 
 	t.Run("Talos 1.10-1.13 COSI access-filter PermissionDenied unsupported-type falls back to SystemStat", func(t *testing.T) {
+		coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655441109")
 		svc := &fakeMachineServer{
 			version:  "v1.10.9",
 			hostname: "cp-1109",
 			bootTime: 1712345699,
 		}
 		// Reproduce the exact gRPC error returned by Talos 1.10.9-1.13.9
-		// internal/app/resources/access.go for an unregistered COSI type.
+		// internal/app/resources/access.go for an unregistered COSI BootID type
+		// while still serving hardware.SystemInformation.
 		cosiSrv := &errCOSIStateServer{
-			getErr: status.Error(codes.PermissionDenied, `resource type "BootIDs.runtime.talos.dev" is not supported`),
+			onlyType: talosruntime.BootIDType,
+			getErr:   status.Error(codes.PermissionDenied, `resource type "BootIDs.runtime.talos.dev" is not supported`),
+			fallback: cosipbserver.NewState(coreState),
 		}
 		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiSrv)
 		factory := newLiveFactory(t, pki, nil)
@@ -732,7 +974,7 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NodeBootProof legacy PermissionDenied unsupported-type fallback: %v", err)
 		}
-		if proof.BootID != "boot-time:1712345699" || proof.Identity != "cp-1109" {
+		if proof.BootID != "boot-time:1712345699" || proof.Identity != "cp-1109" || proof.HardwareUUID != "550e8400-e29b-41d4-a716-446655441109" {
 			t.Fatalf("unexpected legacy boot proof: %+v", proof)
 		}
 	})
@@ -766,13 +1008,16 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 			`Resource Type "BootIDs.runtime.talos.dev" is not supported`,
 		}
 		for _, msg := range nearMatches {
+			coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655441110")
 			svc := &fakeMachineServer{
 				version:  "v1.14.8",
 				hostname: "cp-near-match",
 				bootTime: 1712345701,
 			}
 			cosiSrv := &errCOSIStateServer{
-				getErr: status.Error(codes.PermissionDenied, msg),
+				onlyType: talosruntime.BootIDType,
+				getErr:   status.Error(codes.PermissionDenied, msg),
+				fallback: cosipbserver.NewState(coreState),
 			}
 			addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiSrv)
 			factory := newLiveFactory(t, pki, nil)
@@ -789,8 +1034,8 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 	})
 
 	t.Run("Talos 1.10-1.13 legacy fallback when COSI runtime.BootID is NotFound", func(t *testing.T) {
-		// Empty COSI state returns NotFound for runtime.BootID.
-		coreState := inmem.NewState()
+		// COSI state has SystemInformation but no runtime.BootID -> NotFound fallback to SystemStat.
+		coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655441111")
 		svc := &fakeMachineServer{
 			version:  "v1.10.9",
 			hostname: "cp-legacy-1",
@@ -808,19 +1053,24 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NodeBootProof legacy NotFound fallback: %v", err)
 		}
-		if proof.BootID != "boot-time:1712345678" || proof.Identity != "cp-legacy-1" {
+		if proof.BootID != "boot-time:1712345678" || proof.Identity != "cp-legacy-1" || proof.HardwareUUID != "550e8400-e29b-41d4-a716-446655441111" {
 			t.Fatalf("unexpected legacy boot proof: %+v", proof)
 		}
 	})
 
-	t.Run("legacy fallback when COSI StateService is Unimplemented", func(t *testing.T) {
+	t.Run("legacy fallback when COSI runtime.BootID is Unimplemented", func(t *testing.T) {
+		coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655441112")
 		svc := &fakeMachineServer{
 			version:      "v1.10.9",
 			statHostname: "cp-legacy-unimpl",
 			bootTime:     1712349999,
 		}
-		// Register only MachineService (no COSI StateService -> codes.Unimplemented).
-		addr := startFakeTalosServer(t, pki, svc)
+		cosiSrv := &errCOSIStateServer{
+			onlyType: talosruntime.BootIDType,
+			getErr:   status.Error(codes.Unimplemented, "BootID not implemented"),
+			fallback: cosipbserver.NewState(coreState),
+		}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosiSrv)
 		factory := newLiveFactory(t, pki, nil)
 		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-legacy-unimpl", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
 		if err != nil {
@@ -832,17 +1082,68 @@ func TestLiveClientNodeBootProofCOSIAndLegacyFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NodeBootProof legacy Unimplemented fallback: %v", err)
 		}
-		if proof.BootID != "boot-time:1712349999" || proof.Identity != "cp-legacy-unimpl" {
+		if proof.BootID != "boot-time:1712349999" || proof.Identity != "cp-legacy-unimpl" || proof.HardwareUUID != "550e8400-e29b-41d4-a716-446655441112" {
 			t.Fatalf("unexpected legacy unimpl boot proof: %+v", proof)
 		}
 	})
 
+	t.Run("unreadable or missing hardware SystemInformation fails closed", func(t *testing.T) {
+		// No COSI StateService registered -> Unimplemented must fail closed.
+		svc := &fakeMachineServer{
+			version:  "v1.10.9",
+			hostname: "cp-no-cosi",
+			bootTime: 1712345001,
+		}
+		addr := startFakeTalosServer(t, pki, svc)
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-no-cosi", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		if _, err := cli.NodeBootProof(ctx, addr); err == nil || !strings.Contains(err.Error(), "hardware system UUID") {
+			t.Fatalf("expected missing COSI SystemInformation to fail closed, got %v", err)
+		}
+
+		// Empty COSI state -> NotFound on SystemInformation must fail closed.
+		addrEmpty := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(inmem.NewState()))
+		cli2, cleanup2, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-missing-sysinfo", time.Now().Add(time.Minute), []string{addrEmpty}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup2()
+		if _, err := cli2.NodeBootProof(ctx, addrEmpty); err == nil || !strings.Contains(err.Error(), "hardware system UUID") {
+			t.Fatalf("expected NotFound SystemInformation to fail closed, got %v", err)
+		}
+	})
+
+	t.Run("empty hardware UUID in SystemInformation fails closed", func(t *testing.T) {
+		coreState := seedSystemInfoState(t, ctx, "   ")
+		svc := &fakeMachineServer{
+			version:  "v1.14.8",
+			hostname: "cp-empty-uuid",
+			bootTime: 1712345002,
+		}
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
+		factory := newLiveFactory(t, pki, nil)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-empty-uuid", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		if _, err := cli.NodeBootProof(ctx, addr); err == nil || !strings.Contains(err.Error(), "empty hardware system UUID") {
+			t.Fatalf("expected empty hardware system UUID error, got %v", err)
+		}
+	})
+
 	t.Run("missing node identity fails closed", func(t *testing.T) {
+		coreState := seedSystemInfoState(t, ctx, "550e8400-e29b-41d4-a716-446655441113")
 		svc := &fakeMachineServer{
 			version:  "v1.10.9",
 			bootTime: 1712345000,
 		}
-		addr := startFakeTalosServer(t, pki, svc)
+		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
 		factory := newLiveFactory(t, pki, nil)
 		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:boot-no-id", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
 		if err != nil {
@@ -868,12 +1169,36 @@ func writeK8sNotFound(w http.ResponseWriter, name string) {
 	})
 }
 
-type errCOSIStateServer struct {
+type routingCOSIStateServer struct {
 	cosiapi.UnimplementedStateServer
-	getErr error
+	local cosiapi.StateServer
+	peers map[string]cosiapi.StateServer
 }
 
-func (e *errCOSIStateServer) Get(context.Context, *cosiapi.GetRequest) (*cosiapi.GetResponse, error) {
+func (r *routingCOSIStateServer) Get(ctx context.Context, req *cosiapi.GetRequest) (*cosiapi.GetResponse, error) {
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		for _, key := range []string{"nodes", "node"} {
+			for _, raw := range md.Get(key) {
+				if peer, exists := r.peers[talos.EndpointHost(strings.TrimSpace(raw))]; exists {
+					return peer.Get(ctx, req)
+				}
+			}
+		}
+	}
+	return r.local.Get(ctx, req)
+}
+
+type errCOSIStateServer struct {
+	cosiapi.UnimplementedStateServer
+	onlyType string
+	getErr   error
+	fallback cosiapi.StateServer
+}
+
+func (e *errCOSIStateServer) Get(ctx context.Context, req *cosiapi.GetRequest) (*cosiapi.GetResponse, error) {
+	if e.onlyType != "" && req.GetType() != e.onlyType && e.fallback != nil {
+		return e.fallback.Get(ctx, req)
+	}
 	return nil, e.getErr
 }
 

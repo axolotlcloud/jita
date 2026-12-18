@@ -8,7 +8,7 @@ import (
 // TalosUpgradeOperation identifies which bounded action a TalosUpgrade
 // requests from the in-cluster Talos controller.
 //
-// +kubebuilder:validation:Enum=UpgradeOS;UpgradeK8s;Reboot;EtcdSnapshot;ClearFence
+// +kubebuilder:validation:Enum=UpgradeOS;UpgradeK8s;Reboot;EtcdSnapshot;ClearFence;Rollback
 type TalosUpgradeOperation string
 
 const (
@@ -17,6 +17,7 @@ const (
 	TalosOperationReboot       TalosUpgradeOperation = "Reboot"
 	TalosOperationEtcdSnapshot TalosUpgradeOperation = "EtcdSnapshot"
 	TalosOperationClearFence   TalosUpgradeOperation = "ClearFence"
+	TalosOperationRollback     TalosUpgradeOperation = "Rollback"
 )
 
 // TalosRebootMode selects the reboot behavior for UpgradeOS and Reboot.
@@ -55,13 +56,14 @@ func (p TalosUpgradePhase) IsTerminal() bool {
 // TalosUpgradeNodePhase tracks the state of a single node within a rolling
 // TalosUpgrade.
 //
-// +kubebuilder:validation:Enum=Pending;PreFlight;Upgrading;Rebooting;WaitingForReady;HealthCheck;Snapshotting;Succeeded;Failed;Skipped
+// +kubebuilder:validation:Enum=Pending;PreFlight;Upgrading;RollingBack;Rebooting;WaitingForReady;HealthCheck;Snapshotting;Succeeded;Failed;Skipped
 type TalosUpgradeNodePhase string
 
 const (
 	TalosNodePhasePending         TalosUpgradeNodePhase = "Pending"
 	TalosNodePhasePreFlight       TalosUpgradeNodePhase = "PreFlight"
 	TalosNodePhaseUpgrading       TalosUpgradeNodePhase = "Upgrading"
+	TalosNodePhaseRollingBack     TalosUpgradeNodePhase = "RollingBack"
 	TalosNodePhaseRebooting       TalosUpgradeNodePhase = "Rebooting"
 	TalosNodePhaseWaitingForReady TalosUpgradeNodePhase = "WaitingForReady"
 	TalosNodePhaseHealthCheck     TalosUpgradeNodePhase = "HealthCheck"
@@ -89,11 +91,12 @@ const (
 // jita approval.
 //
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeOS' || (has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) > 0)",message="UpgradeOS requires upgradeOS and at least one node, and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeK8s' || (has(self.upgradeK8s) && !has(self.upgradeOS) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence))",message="UpgradeK8s requires upgradeK8s and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'Reboot' || (has(self.reboot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) > 0)",message="Reboot requires reboot and at least one node, and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) == 1)",message="EtcdSnapshot requires etcdSnapshot and exactly one node, and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && (!has(self.nodes) || size(self.nodes) == 0))",message="ClearFence requires clearFence, forbids nodes, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeOS' || (has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) > 0)",message="UpgradeOS requires upgradeOS and at least one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeK8s' || (has(self.upgradeK8s) && !has(self.upgradeOS) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback))",message="UpgradeK8s requires upgradeK8s and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'Reboot' || (has(self.reboot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) > 0)",message="Reboot requires reboot and at least one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) == 1)",message="EtcdSnapshot requires etcdSnapshot and exactly one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.rollback) && (!has(self.nodes) || size(self.nodes) == 0))",message="ClearFence requires clearFence, forbids nodes, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'Rollback' || (has(self.rollback) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) == 1)",message="Rollback requires rollback and exactly one node, and forbids other operation blocks"
 type TalosUpgradeSpec struct {
 	// Requester is the ServiceAccount creating this TalosUpgrade. Admission
 	// enforces that it matches the calling ServiceAccount, and the Talos
@@ -109,13 +112,14 @@ type TalosUpgradeSpec struct {
 	RequesterUID string `json:"requesterUID"`
 
 	// Operation selects the bounded Talos action to run: UpgradeOS,
-	// UpgradeK8s, Reboot, EtcdSnapshot, or ClearFence.
+	// UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, or Rollback.
 	Operation TalosUpgradeOperation `json:"operation"`
 
 	// Nodes lists the logical node names (matching keys in the grant's
 	// config.endpoints) to operate on sequentially, one node at a time.
 	// Required for UpgradeOS and Reboot; must contain exactly one node for
-	// EtcdSnapshot; optional for UpgradeK8s; forbidden for ClearFence.
+	// EtcdSnapshot and Rollback; optional for UpgradeK8s; forbidden for
+	// ClearFence.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MinLength=1
@@ -150,6 +154,12 @@ type TalosUpgradeSpec struct {
 	// evidence. ClearFence never calls any mutating Talos RPC.
 	// +optional
 	ClearFence *TalosClearFenceSpec `json:"clearFence,omitempty"`
+
+	// Rollback requests rolling a single node back to the previous Talos OS
+	// version recorded by a Succeeded or Failed UpgradeOS TalosUpgrade in the
+	// same namespace. Kubernetes rollbacks are not supported.
+	// +optional
+	Rollback *TalosRollbackSpec `json:"rollback,omitempty"`
 }
 
 // TalosUpgradeOSSpec configures an UpgradeOS operation.
@@ -206,6 +216,66 @@ type TalosClearFenceSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	TargetUpgrade string `json:"targetUpgrade"`
+}
+
+// TalosRollbackSpec configures a human-approved single-node Talos OS rollback
+// undoing a Succeeded or Failed UpgradeOS TalosUpgrade in the same namespace.
+type TalosRollbackSpec struct {
+	// TargetUpgrade is the name of the Succeeded or Failed UpgradeOS
+	// TalosUpgrade in the same namespace being undone. Bound by name and UID in
+	// the approved plan digest.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	TargetUpgrade string `json:"targetUpgrade"`
+
+	// ToVersion is the Talos version the node must return to. It must equal the
+	// target UpgradeOS object's recorded fromVersion for this node.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^v?[0-9]+\.[0-9]+\.[0-9]+$`
+	ToVersion string `json:"toVersion"`
+
+	// Reason optionally records why the rollback is requested on the
+	// TalosUpgrade object itself (in addition to AccessRequest.spec.reason).
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Reason string `json:"reason,omitempty"`
+}
+
+// TalosRollbackEvidence records the read-only target-node and cluster evidence
+// gathered with os:reader and Kubernetes Node reads before human approval of a
+// Rollback operation. Every field here is included in the approved plan digest.
+type TalosRollbackEvidence struct {
+	TargetUpgrade    string                      `json:"targetUpgrade"`
+	TargetUpgradeUID types.UID                   `json:"targetUpgradeUID"`
+	TargetPhase      TalosUpgradePhase           `json:"targetPhase"`
+	Node             string                      `json:"node"`
+	Endpoint         string                      `json:"endpoint"`
+	CurrentVersion   string                      `json:"currentVersion"`
+	RollbackVersion  string                      `json:"rollbackVersion"`
+	GatheredAt       metav1.Time                 `json:"gatheredAt"`
+	BootID           string                      `json:"bootID,omitempty"`
+	NodeIdentity     string                      `json:"nodeIdentity,omitempty"`
+	HardwareUUID     string                      `json:"hardwareUUID,omitempty"`
+	ServiceHealth    string                      `json:"serviceHealth,omitempty"`
+	KubeNodeName     string                      `json:"kubeNodeName,omitempty"`
+	KubeNodeReady    string                      `json:"kubeNodeReady,omitempty"`
+	EtcdMembership   string                      `json:"etcdMembership,omitempty"`
+	EtcdHealth       string                      `json:"etcdHealth,omitempty"`
+	OtherNodes       []TalosRollbackPeerEvidence `json:"otherNodes,omitempty"`
+}
+
+// TalosRollbackPeerEvidence records read-only health evidence gathered for one
+// non-target cluster node prior to a Rollback operation.
+type TalosRollbackPeerEvidence struct {
+	Name          string `json:"name"`
+	Endpoint      string `json:"endpoint"`
+	TalosVersion  string `json:"talosVersion,omitempty"`
+	ServiceHealth string `json:"serviceHealth,omitempty"`
+	EtcdHealth    string `json:"etcdHealth,omitempty"`
+	KubeNodeName  string `json:"kubeNodeName,omitempty"`
+	KubeNodeReady string `json:"kubeNodeReady,omitempty"`
 }
 
 // TalosFenceClearedStatus records the human-approved ClearFence operation that
@@ -275,10 +345,16 @@ type TalosUpgradeNodeStatus struct {
 	// dispatching a Reboot or UpgradeOS so the controller proves the node
 	// actually rebooted before advancing to the next node.
 	PreBootID string `json:"preBootID,omitempty"`
-	// NodeIdentity records the target node's stable identity (Talos machine
-	// hostname) read at the dispatched endpoint before invoking a Reboot or
-	// UpgradeOS so post-operation polls verify the same node rebooted.
+	// NodeIdentity records the target node's reported Talos machine hostname
+	// read at the dispatched endpoint before invoking a Reboot, UpgradeOS, or
+	// Rollback for display and post-operation verification.
 	NodeIdentity string `json:"nodeIdentity,omitempty"`
+	// HardwareUUID records the target node's stable SMBIOS system UUID (COSI
+	// hardware.SystemInformation) read at the dispatched endpoint before
+	// invoking a Reboot, UpgradeOS, or Rollback so boot lineage and
+	// post-operation polls stay bound to the same physical/virtual machine
+	// across hostname changes.
+	HardwareUUID string `json:"hardwareUUID,omitempty"`
 	// DispatchedAt is persisted immediately before invoking a mutating Talos
 	// RPC (UpgradeOS, UpgradeK8s, Reboot, or EtcdSnapshot) so a controller
 	// restart or failed status write never replays the operation.
@@ -370,6 +446,11 @@ type TalosUpgradeStatus struct {
 	// for a ClearFence operation before human approval.
 	// +optional
 	ClearFence *TalosClearFenceEvidence `json:"clearFence,omitempty"`
+
+	// Rollback records the read-only target-node and peer-cluster evidence
+	// gathered for a Rollback operation before human approval.
+	// +optional
+	Rollback *TalosRollbackEvidence `json:"rollback,omitempty"`
 
 	// FenceCleared is set on a fenced TalosUpgrade when a human-approved
 	// ClearFence operation releases its dispatch fence.
