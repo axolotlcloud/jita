@@ -59,19 +59,19 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 
 	// Apply the ACTUAL shipped manifests from deploy/providers/talos/ so the
 	// provider runs under its real namespaced + cluster RBAC (no system:masters).
-	var provSA corev1.ServiceAccount
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "serviceaccount.yaml"), &provSA)
+	var provSA, manifestSyncSA corev1.ServiceAccount
+	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "serviceaccount.yaml"), &provSA, &manifestSyncSA)
 
 	var (
-		jitaRole, jitaCredRole, sysRole, webLineageRole, k8sInspectRole, ctrlSyncRole, upgradeReqRole rbacv1.Role
-		jitaRB, jitaCredRB, sysRB, webLineageRB, k8sInspectRB, ctrlSyncRB                             rbacv1.RoleBinding
-		provCR, syncClusterCR, syncKubeSystemCR, ctrlSyncCR                                           rbacv1.ClusterRole
-		provCRB, ctrlSyncCRB                                                                          rbacv1.ClusterRoleBinding
+		jitaRole, jitaCredRole, sysRole, webLineageRole, k8sInspectRole, ctrlProbeRole, ctrlSyncRole, upgradeReqRole rbacv1.Role
+		jitaRB, jitaCredRB, sysRB, webLineageRB, k8sInspectRB, ctrlProbeRB, ctrlSyncRB                               rbacv1.RoleBinding
+		provCR, syncClusterCR, syncKubeSystemCR, ctrlSyncCR                                                          rbacv1.ClusterRole
+		provCRB, ctrlSyncCRB                                                                                         rbacv1.ClusterRoleBinding
 	)
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "rbac.yaml"),
 		&jitaRole, &jitaRB, &jitaCredRole, &jitaCredRB, &sysRole, &sysRB, &webLineageRole, &webLineageRB,
 		&provCR, &provCRB, &k8sInspectRole, &k8sInspectRB,
-		&syncClusterCR, &syncKubeSystemCR, &ctrlSyncCR, &ctrlSyncCRB, &ctrlSyncRole, &ctrlSyncRB,
+		&syncClusterCR, &syncKubeSystemCR, &ctrlSyncCR, &ctrlSyncCRB, &ctrlProbeRole, &ctrlProbeRB, &ctrlSyncRole, &ctrlSyncRB,
 		&upgradeReqRole)
 
 	var ap v1alpha1.AccessProvider

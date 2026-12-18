@@ -29,6 +29,7 @@ import (
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
 	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	authzv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,6 +44,8 @@ import (
 	"k8s.io/client-go/restmapper"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/axolotlcloud/jita/pkg/controller"
 )
 
 const (
@@ -52,6 +55,10 @@ const (
 	bootstrapTokenSecretPrefix = "bootstrap-token-"
 	//nolint:gosec // Kubernetes Secret type identifier, not a credential.
 	bootstrapTokenSecretType = "bootstrap.kubernetes.io/token"
+
+	// Kubernetes TokenRequest enforces a minimum expirationSeconds of 600 (10m).
+	minTokenRequestExpirationSeconds int64 = 600
+	maxTokenRequestExpirationSeconds int64 = int64(controller.DefaultMaxManifestSyncDuration / time.Second)
 
 	manifestSyncReconcileTimeout = 5 * time.Minute
 	defaultSSAWaitInterval       = 2 * time.Second
@@ -151,50 +158,63 @@ func fetchFilteredBootstrapManifests(
 	return objects, nil
 }
 
-type gvkFallback struct {
-	resource   string
-	namespaced bool
+type manifestSyncObjectKey struct {
+	GVK       schema.GroupVersionKind
+	Namespace string
+	Name      string
 }
 
-var standardGVKResources = map[schema.GroupKind]gvkFallback{
-	{Group: "", Kind: "ConfigMap"}:                                    {resource: "configmaps", namespaced: true},
-	{Group: "", Kind: "Namespace"}:                                    {resource: "namespaces", namespaced: false},
-	{Group: "", Kind: "Pod"}:                                          {resource: "pods", namespaced: true},
-	{Group: "", Kind: "Secret"}:                                       {resource: "secrets", namespaced: true},
-	{Group: "", Kind: "Service"}:                                      {resource: "services", namespaced: true},
-	{Group: "", Kind: "ServiceAccount"}:                               {resource: "serviceaccounts", namespaced: true},
-	{Group: "apps", Kind: "DaemonSet"}:                                {resource: "daemonsets", namespaced: true},
-	{Group: "apps", Kind: "Deployment"}:                               {resource: "deployments", namespaced: true},
-	{Group: "apps", Kind: "ReplicaSet"}:                               {resource: "replicasets", namespaced: true},
-	{Group: "rbac.authorization.k8s.io", Kind: "ClusterRole"}:         {resource: "clusterroles", namespaced: false},
-	{Group: "rbac.authorization.k8s.io", Kind: "ClusterRoleBinding"}:  {resource: "clusterrolebindings", namespaced: false},
-	{Group: "rbac.authorization.k8s.io", Kind: "Role"}:                {resource: "roles", namespaced: true},
-	{Group: "rbac.authorization.k8s.io", Kind: "RoleBinding"}:         {resource: "rolebindings", namespaced: true},
-	{Group: "apiextensions.k8s.io", Kind: "CustomResourceDefinition"}: {resource: "customresourcedefinitions", namespaced: false},
+// allowedBootstrapManifestObjects is the exact set of Talos-rendered bootstrap
+// objects permitted for manifest sync, checked strictly BEFORE discovery or
+// SSAR so a rendered manifest can never target standing provider objects (such
+// as jita-system/jita-talos-boot-lineage) or unexpected API versions/kinds even
+// if SSAR would otherwise allow them. The SSA inventory ConfigMap is added
+// separately only when useSSA is true.
+var allowedBootstrapManifestObjects = map[manifestSyncObjectKey]struct{}{
+	{GVK: schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ServiceAccount"}, Namespace: kubeSystemNamespace, Name: "coredns"}:                                              {},
+	{GVK: schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, Namespace: kubeSystemNamespace, Name: "coredns"}:                                                   {},
+	{GVK: schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, Namespace: kubeSystemNamespace, Name: "kubeconfig-in-cluster"}:                                     {},
+	{GVK: schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Service"}, Namespace: kubeSystemNamespace, Name: "kube-dns"}:                                                    {},
+	{GVK: schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}, Namespace: kubeSystemNamespace, Name: "coredns"}:                                              {},
+	{GVK: schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole"}, Namespace: "", Name: "system:coredns"}:                                  {},
+	{GVK: schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole"}, Namespace: "", Name: "system:talos-nodes"}:                              {},
+	{GVK: schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRoleBinding"}, Namespace: "", Name: "system:coredns"}:                           {},
+	{GVK: schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRoleBinding"}, Namespace: "", Name: "system-bootstrap-node-bootstrapper"}:       {},
+	{GVK: schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRoleBinding"}, Namespace: "", Name: "system-bootstrap-approve-node-client-csr"}: {},
+	{GVK: schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRoleBinding"}, Namespace: "", Name: "system-bootstrap-node-renewal"}:            {},
+	{GVK: schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRoleBinding"}, Namespace: "", Name: "system:talos-nodes"}:                       {},
 }
 
-func resolveGVKResource(cs kubernetes.Interface, gvk schema.GroupVersionKind) (string, bool, error) {
-	if cs != nil && cs.Discovery() != nil {
-		if resList, err := cs.Discovery().ServerResourcesForGroupVersion(gvk.GroupVersion().String()); err == nil && resList != nil {
-			for _, r := range resList.APIResources {
-				if r.Kind == gvk.Kind && !strings.Contains(r.Name, "/") {
-					return r.Name, r.Namespaced, nil
-				}
+// resolveGVKResourceStrict queries live cluster discovery for gvk and fails
+// closed if the API version or kind is not actually served by kube-apiserver.
+// Unlike a static fallback map, this rejects unserved API versions before any
+// manifest write occurs.
+func resolveGVKResourceStrict(cs kubernetes.Interface, gvk schema.GroupVersionKind) (string, bool, error) {
+	if cs == nil || cs.Discovery() == nil {
+		return "", false, fmt.Errorf("kubernetes discovery client is unavailable to verify %s", gvk)
+	}
+	resList, err := cs.Discovery().ServerResourcesForGroupVersion(gvk.GroupVersion().String())
+	if err != nil {
+		return "", false, fmt.Errorf("API version %s is not served by this cluster: %w", gvk.GroupVersion().String(), err)
+	}
+	if resList != nil {
+		for _, r := range resList.APIResources {
+			if r.Kind == gvk.Kind && !strings.Contains(r.Name, "/") {
+				return r.Name, r.Namespaced, nil
 			}
 		}
 	}
-	if fb, ok := standardGVKResources[gvk.GroupKind()]; ok {
-		return fb.resource, fb.namespaced, nil
-	}
-	return "", false, fmt.Errorf("cannot resolve Kubernetes resource for %s", gvk)
+	return "", false, fmt.Errorf("API version %s kind %s is not served by this cluster", gvk.GroupVersion().String(), gvk.Kind)
 }
 
-// preflightManifestSyncRBAC derives the exact allowed Kubernetes mutation
-// target set strictly from Talos's filtered rendered manifests (adding the SSA
-// inventory ConfigMap only when useSSA is true), rejects any forbidden
-// resource (including Secrets), and verifies every required RBAC verb via
-// SelfSubjectAccessReview before any manifest write occurs. Any newly added or
-// unexpected Talos manifest fails closed here with a clear error.
+// preflightManifestSyncRBAC validates every rendered manifest against the
+// exact supported (GVK, namespace, name) allowlist independent of SSAR,
+// verifies via live discovery that every API version/kind is served by the
+// cluster, rejects any forbidden resource (including Secrets), derives the
+// exact allowed Kubernetes mutation target set (adding the SSA inventory
+// ConfigMap only when useSSA is true), and verifies every required RBAC verb
+// for the dedicated sync ServiceAccount via SelfSubjectAccessReview before any
+// manifest write occurs.
 func preflightManifestSyncRBAC(
 	ctx context.Context,
 	cs kubernetes.Interface,
@@ -207,10 +227,24 @@ func preflightManifestSyncRBAC(
 
 	for _, obj := range objects {
 		gvk := obj.GroupVersionKind()
-		if gvk.Kind == "" || strings.TrimSpace(obj.GetName()) == "" {
-			return nil, fmt.Errorf("bootstrap manifest %s has empty kind or metadata.name", gvk)
+		if gvk.Version == "" || gvk.Kind == "" || strings.TrimSpace(obj.GetName()) == "" {
+			return nil, fmt.Errorf("bootstrap manifest %s has empty apiVersion, kind, or metadata.name", gvk)
 		}
-		res, namespaced, err := resolveGVKResource(cs, gvk)
+		if gvk.Group == "" && gvk.Kind == "Secret" {
+			return nil, fmt.Errorf("bootstrap manifest %s %s/%s targets a forbidden Kubernetes resource (/secrets)",
+				gvk, obj.GetNamespace(), obj.GetName())
+		}
+		key := manifestSyncObjectKey{
+			GVK:       gvk,
+			Namespace: obj.GetNamespace(),
+			Name:      obj.GetName(),
+		}
+		if _, ok := allowedBootstrapManifestObjects[key]; !ok {
+			return nil, fmt.Errorf("rendered Talos bootstrap manifest %s %s/%s is outside the supported manifest-sync allowlist",
+				gvk, obj.GetNamespace(), obj.GetName())
+		}
+
+		res, namespaced, err := resolveGVKResourceStrict(cs, gvk)
 		if err != nil {
 			return nil, fmt.Errorf("resolve bootstrap manifest %s %s/%s: %w", gvk, obj.GetNamespace(), obj.GetName(), err)
 		}
@@ -220,9 +254,11 @@ func preflightManifestSyncRBAC(
 		}
 		ns := obj.GetNamespace()
 		if !namespaced {
-			ns = ""
+			if ns != "" {
+				return nil, fmt.Errorf("cluster-scoped bootstrap manifest %s %q unexpectedly sets namespace %q", gvk, obj.GetName(), ns)
+			}
 		} else if ns == "" {
-			ns = metav1.NamespaceDefault
+			return nil, fmt.Errorf("namespaced bootstrap manifest %s %q is missing metadata.namespace", gvk, obj.GetName())
 		}
 		target := k8sMutationTarget{
 			Group:     gvk.Group,
@@ -637,19 +673,114 @@ func (r *directResourceManager) Get(ctx context.Context, objMeta object.ObjMetad
 	return obj, nil
 }
 
+// mintManifestSyncRestConfig mints a short-lived bound ServiceAccount token
+// via TokenRequest strictly for the dedicated jita-system/jita-talos-manifest-sync
+// ServiceAccount (which holds zero standing RBAC). The returned *rest.Config
+// is built from rest.AnonymousClientConfig so none of jita-talos-provider's
+// own credentials or impersonation settings are carried over.
+func mintManifestSyncRestConfig(
+	ctx context.Context,
+	providerCfg *rest.Config,
+	now time.Time,
+	deadline time.Time,
+) (*rest.Config, kubernetes.Interface, error) {
+	if providerCfg == nil {
+		return nil, nil, errors.New("provider Kubernetes REST config is required to mint manifest-sync token")
+	}
+	provCS, err := kubernetes.NewForConfig(providerCfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create provider Kubernetes client for TokenRequest: %w", err)
+	}
+
+	expSec := maxTokenRequestExpirationSeconds
+	if !deadline.IsZero() {
+		rem := int64(deadline.Sub(now).Seconds())
+		if rem < expSec {
+			expSec = rem
+		}
+	}
+	if expSec < minTokenRequestExpirationSeconds {
+		// Kubernetes TokenRequest rejects expirationSeconds < 600; jita-controller
+		// still revokes the transient bindings at the exact latched deadline,
+		// leaving the token with zero RBAC permissions afterward.
+		expSec = minTokenRequestExpirationSeconds
+	}
+
+	syncSA := controller.TalosManifestSyncServiceAccount()
+	tr, err := provCS.CoreV1().ServiceAccounts(syncSA.Namespace).CreateToken(
+		ctx,
+		syncSA.Name,
+		&authenticationv1.TokenRequest{
+			Spec: authenticationv1.TokenRequestSpec{
+				ExpirationSeconds: &expSec,
+			},
+		},
+		metav1.CreateOptions{},
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("mint TokenRequest for %s/%s: %w", syncSA.Namespace, syncSA.Name, err)
+	}
+	if tr.Status.Token == "" {
+		return nil, nil, fmt.Errorf("TokenRequest for %s/%s returned empty token", syncSA.Namespace, syncSA.Name)
+	}
+
+	syncCfg := rest.AnonymousClientConfig(providerCfg)
+	syncCfg.BearerToken = tr.Status.Token
+	syncCS, err := kubernetes.NewForConfig(syncCfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create manifest-sync Kubernetes client: %w", err)
+	}
+	return syncCfg, syncCS, nil
+}
+
+// manifestSyncSSARProbes returns representative cluster-scoped and kube-system
+// write ResourceAttributes polled via SelfSubjectAccessReview as
+// jita-system/jita-talos-manifest-sync to confirm both transient bindings are
+// live in kube-apiserver's RBAC authorizer before syncing and gone after
+// release.
+func manifestSyncSSARProbes() []authzv1.ResourceAttributes {
+	return []authzv1.ResourceAttributes{
+		{Group: "apps", Resource: "deployments", Namespace: kubeSystemNamespace, Name: "coredns", Verb: "patch"},
+		{Group: "", Resource: "configmaps", Namespace: kubeSystemNamespace, Name: "coredns", Verb: "update"},
+		{Group: "rbac.authorization.k8s.io", Resource: "clusterroles", Name: "system:coredns", Verb: "patch"},
+		{Group: "rbac.authorization.k8s.io", Resource: "clusterrolebindings", Name: "system:coredns", Verb: "update"},
+	}
+}
+
+// checkManifestSyncSSAR probes all representative manifest-sync write
+// permissions and reports whether every probe matches wantAllowed.
+func checkManifestSyncSSAR(ctx context.Context, syncCS kubernetes.Interface, wantAllowed bool) (bool, error) {
+	for _, ra := range manifestSyncSSARProbes() {
+		sar, err := syncCS.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authzv1.SelfSubjectAccessReview{
+			Spec: authzv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &ra},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			return false, err
+		}
+		if sar.Status.Allowed != wantAllowed {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // syncBootstrapManifests executes the manifest-sync phase strictly after all
 // control-plane static pods and kubelets have converged:
-//  1. acquires transient RBAC bindings via req.BeginManifestSync (and always
-//     releases them in a defer before returning),
+//  1. acquires transient RBAC bindings and a TokenRequest-backed *rest.Config
+//     for jita-system/jita-talos-manifest-sync via req.BeginManifestSync (and
+//     always releases them in a defer before returning, waiting until SSAR
+//     confirms revocation),
 //  2. lists COSI controlplane/Manifests under rpcOpUpgradeK8sManifestSync,
 //     filtering out ONLY 00-kubelet-bootstrapping-token,
-//  3. derives the exact allowed target set and runs SSAR preflight (failing
-//     closed on any Secret or unlisted/new Talos manifest),
-//  4. executes legacy or SSA sync (NoPrune: true) through k8sMutationGuard.
+//  3. validates the exact supported (GVK, namespace, name) allowlist, strict
+//     discovery, and SSAR as the sync SA (failing closed on any Secret,
+//     unserved API version, or unlisted/new Talos manifest),
+//  4. executes legacy or SSA sync (NoPrune: true) through k8sMutationGuard
+//     using ONLY the dedicated sync SA's *rest.Config.
 func (c *liveClient) syncBootstrapManifests(
 	ctx context.Context,
 	req UpgradeK8sRequest,
-	inspectCS kubernetes.Interface,
+	_ kubernetes.Interface,
 	cpRaw *talosclient.Client,
 	pinned *pinnedClusterNodes,
 	payloadPolicy *upgradeK8sPayloadPolicy,
@@ -668,7 +799,7 @@ func (c *liveClient) syncBootstrapManifests(
 		return notDispatched(errors.New("live UpgradeK8s requires BeginManifestSync callback to provision transient RBAC bindings"))
 	}
 
-	release, err := req.BeginManifestSync(ctx)
+	syncRestCfg, release, err := req.BeginManifestSync(ctx)
 	if err != nil {
 		return notDispatched(fmt.Errorf("acquire transient manifest-sync RBAC bindings: %w", err))
 	}
@@ -684,6 +815,9 @@ func (c *liveClient) syncBootstrapManifests(
 			}
 		}
 	}()
+	if syncRestCfg == nil {
+		return notDispatched(errors.New("BeginManifestSync returned nil sync Kubernetes REST config"))
+	}
 
 	var objects []*unstructured.Unstructured
 	if err := func() error {
@@ -697,12 +831,17 @@ func (c *liveClient) syncBootstrapManifests(
 		return notDispatched(err)
 	}
 
-	allowedTargets, err := preflightManifestSyncRBAC(ctx, inspectCS, objects, useSSA)
+	syncCS, err := kubernetes.NewForConfig(syncRestCfg)
+	if err != nil {
+		return notDispatched(fmt.Errorf("create manifest-sync Kubernetes client: %w", err))
+	}
+
+	allowedTargets, err := preflightManifestSyncRBAC(ctx, syncCS, objects, useSSA)
 	if err != nil {
 		return notDispatched(err)
 	}
 
-	guardedCfg := rest.CopyConfig(c.kubeConfig)
+	guardedCfg := rest.CopyConfig(syncRestCfg)
 	guardedCfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return &k8sMutationGuard{
 			base:           rt,

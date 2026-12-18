@@ -10,21 +10,29 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -40,6 +48,20 @@ import (
 )
 
 const (
+	// TalosManifestSyncServiceAccountNamespace is the fixed namespace of the
+	// dedicated manifest-sync ServiceAccount. Never read from AccessProvider.
+	TalosManifestSyncServiceAccountNamespace = "jita-system"
+
+	// TalosManifestSyncServiceAccountName is the fixed name of the dedicated
+	// manifest-sync ServiceAccount holding zero standing RBAC. Both
+	// jita-controller and the jita-talos-provider-manifest-sync VAP pin this
+	// exact identity.
+	TalosManifestSyncServiceAccountName = "jita-talos-manifest-sync"
+
+	// TalosManifestSyncUsername is the exact Kubernetes username matched by the
+	// jita-talos-provider-manifest-sync ValidatingAdmissionPolicy.
+	TalosManifestSyncUsername = "system:serviceaccount:" + TalosManifestSyncServiceAccountNamespace + ":" + TalosManifestSyncServiceAccountName
+
 	// TalosManifestSyncClusterRoleName is the unbound ClusterRole bound
 	// transiently at cluster scope during live UpgradeK8s manifest sync.
 	TalosManifestSyncClusterRoleName = "jita-talos-provider-manifest-sync-cluster"
@@ -71,6 +93,11 @@ const (
 	// LabelTalosUpgradeUID records the owning TalosUpgrade UID.
 	LabelTalosUpgradeUID = "jita.axolotl.cloud/talos-upgrade-uid"
 
+	// AnnotationManifestSyncExpiresAt latches the hard RFC3339 UTC deadline on
+	// the transient bindings themselves so deadline cleanup works without
+	// relying on provider-written status timestamps.
+	AnnotationManifestSyncExpiresAt = "jita.axolotl.cloud/manifest-sync-expires-at"
+
 	// DefaultMaxManifestSyncDuration caps how long transient manifest-sync
 	// bindings may remain active even if the authorizing AccessRequest has a
 	// longer remaining lifetime or jita-talos-provider crashes permanently.
@@ -80,6 +107,9 @@ const (
 	// manifest-sync bindings are re-verified against live admission policy,
 	// authorization, and expiry.
 	DefaultManifestSyncRecheckInterval = 5 * time.Second
+
+	defaultEnforcementProbeTimeout  = 2 * time.Second
+	defaultEnforcementProbeInterval = 50 * time.Millisecond
 
 	manifestSyncStartClockSkew = time.Minute
 
@@ -95,10 +125,27 @@ const (
 	ReasonManifestSyncPolicyBindingDeleting   = "ManifestSyncPolicyBindingDeleting"
 	ReasonManifestSyncPolicyBindingInvalid    = "ManifestSyncPolicyBindingInvalid"
 	ReasonManifestSyncPolicyNotEnforcing      = "ManifestSyncPolicyNotEnforcing"
+	ReasonManifestSyncPolicyChanged           = "ManifestSyncPolicyChanged"
 	ReasonManifestSyncBindForbidden           = "ManifestSyncBindForbidden"
+	ReasonManifestSyncBindingMismatch         = "ManifestSyncBindingMismatch"
 	ReasonManifestSyncProviderInvalid         = "ManifestSyncProviderInvalid"
 	ReasonManifestSyncInvalidStart            = "ManifestSyncInvalidStart"
+	ReasonManifestSyncMissingFence            = "ManifestSyncMissingFence"
 )
+
+var (
+	errUpgradeGoneOrReplaced  = errors.New("TalosUpgrade was deleted or replaced")
+	errManifestSyncBindingBad = errors.New("existing manifest-sync binding does not match expected role or subject")
+)
+
+// TalosManifestSyncServiceAccount returns the fixed ServiceAccount bound
+// transiently during live UpgradeK8s bootstrap manifest sync.
+func TalosManifestSyncServiceAccount() v1alpha1.ServiceAccountReference {
+	return v1alpha1.ServiceAccountReference{
+		Namespace: TalosManifestSyncServiceAccountNamespace,
+		Name:      TalosManifestSyncServiceAccountName,
+	}
+}
 
 // ManifestSyncBindingName returns the deterministic ClusterRoleBinding and
 // kube-system RoleBinding name for a TalosUpgrade UID.
@@ -274,8 +321,8 @@ func CanonicalPolicySpecDigest(spec *admissionregistrationv1.ValidatingAdmission
 	if len(spec.Validations) > 0 {
 		norm.Validations = make([]normalizedValidation, len(spec.Validations))
 		for i, v := range spec.Validations {
-			var reason metav1.StatusReason
-			if v.Reason != nil {
+			reason := metav1.StatusReasonInvalid
+			if v.Reason != nil && *v.Reason != "" {
 				reason = *v.Reason
 			}
 			norm.Validations[i] = normalizedValidation{
@@ -295,48 +342,95 @@ func CanonicalPolicySpecDigest(spec *admissionregistrationv1.ValidatingAdmission
 	if len(spec.Variables) > 0 {
 		norm.Variables = slices.Clone(spec.Variables)
 	}
-
 	raw, err := json.Marshal(norm)
 	if err != nil {
-		return "", fmt.Errorf("marshal normalized ValidatingAdmissionPolicySpec: %w", err)
+		return "", fmt.Errorf("marshal canonical ValidatingAdmissionPolicy spec: %w", err)
 	}
 	sum := sha256.Sum256(raw)
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
-// TalosManifestSyncReconciler runs inside jita-controller to provision and
-// tear down transient Kubernetes RBAC bindings for jita-talos-provider
-// strictly during the manifest-sync phase of an approved live UpgradeK8s.
+// TalosManifestSyncReconciler runs inside jita-controller (which already owns
+// Kubernetes RBAC binding lifecycle) and creates/removes transient
+// least-privilege manifest-sync bindings for the dedicated
+// jita-system/jita-talos-manifest-sync ServiceAccount strictly during the
+// manifest-sync phase of an approved live UpgradeK8s TalosUpgrade.
 //
-// jita-talos-provider holds zero bind or kube-system/cluster binding RBAC and
-// cannot grant itself write access. Before creating bindings, this reconciler
-// independently verifies the live TalosUpgrade, AccessRequest, AccessCatalog,
-// AccessProvider, approvals/IdentitySources, planDigest, and that the exact
-// shipped jita-talos-provider-manifest-sync ValidatingAdmissionPolicy and its
-// Deny ValidatingAdmissionPolicyBinding are present and enforcing.
+// Before reporting bindings ready, it verifies the shipped
+// jita-talos-provider-manifest-sync ValidatingAdmissionPolicy and its Deny
+// binding statically AND proves active kube-apiserver enforcement with
+// server-side dryRun probes impersonating jita-talos-manifest-sync. It also
+// watches the policy and binding and immediately deletes live bindings on any
+// change.
 type TalosManifestSyncReconciler struct {
 	client.Client
 
+	// APIReader bypasses the informer cache for security-sensitive reads
+	// (TalosUpgrade status, ValidatingAdmissionPolicy/Binding verification,
+	// ServiceAccount checks, and orphan cleanup).
 	APIReader client.Reader
-	Recorder  events.EventRecorder
 
+	// RestConfig is jita-controller's Kubernetes REST config used to construct
+	// an impersonated client for server-side dryRun enforcement probes against
+	// jita-system/jita-talos-manifest-sync.
+	RestConfig *rest.Config
+
+	// EnforcementProbeClient optionally overrides the impersonated client used
+	// to run server-side dryRun admission enforcement probes (used in tests).
+	EnforcementProbeClient client.Client
+
+	// GrantVerifier verifies that the TalosUpgrade's authorizing AccessRequest
+	// is currently Granted, valid, and unexpired.
 	GrantVerifier *AccessRequestReconciler
-	Namespace     string
-	Clock         func() time.Time
 
-	MaxSyncDuration       time.Duration
-	ActiveRecheckInterval time.Duration
+	// Recorder emits Warning events on TalosUpgrade when manifest-sync binding
+	// provisioning is refused or revoked.
+	Recorder events.EventRecorder
 
-	// ExpectedPolicySpecDigest overrides the embedded shipped policy digest
-	// when non-empty (for tests).
-	ExpectedPolicySpecDigest string
+	// Namespace is the namespace containing TalosUpgrade and AccessRequest
+	// objects (defaults to catalog.DefaultNamespace).
+	Namespace string
+
+	// Clock overrides time.Now for tests.
+	Clock func() time.Time
+
+	// MaxSyncDuration caps how long transient bindings remain active for one
+	// manifest-sync phase (defaults to DefaultMaxManifestSyncDuration).
+	MaxSyncDuration time.Duration
+
+	// RecheckInterval controls how frequently active bindings are re-verified
+	// (defaults to DefaultManifestSyncRecheckInterval).
+	RecheckInterval time.Duration
+
+	// EnforcementProbeTimeout bounds how long dryRun probes retry while RBAC
+	// propagates after newly creating the transient bindings.
+	EnforcementProbeTimeout time.Duration
+
+	// ExpectedPolicyDigest overrides ShippedManifestSyncPolicyDigest in tests.
+	ExpectedPolicyDigest string
+
+	probeClientMu   sync.Mutex
+	probeClientOnce client.Client
+
+	keyLocks sync.Map // types.NamespacedName -> *sync.Mutex
+	uidLocks sync.Map // types.UID -> *sync.Mutex
 }
 
-func (r *TalosManifestSyncReconciler) namespace() string {
-	if r.Namespace == "" {
-		return catalog.DefaultNamespace
+func (r *TalosManifestSyncReconciler) lockKey(key types.NamespacedName) func() {
+	v, _ := r.keyLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (r *TalosManifestSyncReconciler) lockUID(uid types.UID) func() {
+	if uid == "" {
+		return func() {}
 	}
-	return r.Namespace
+	v, _ := r.uidLocks.LoadOrStore(uid, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (r *TalosManifestSyncReconciler) reader() client.Reader {
@@ -344,6 +438,13 @@ func (r *TalosManifestSyncReconciler) reader() client.Reader {
 		return r.APIReader
 	}
 	return r.Client
+}
+
+func (r *TalosManifestSyncReconciler) namespace() string {
+	if r.Namespace == "" {
+		return catalog.DefaultNamespace
+	}
+	return r.Namespace
 }
 
 func (r *TalosManifestSyncReconciler) now() time.Time {
@@ -361,24 +462,70 @@ func (r *TalosManifestSyncReconciler) maxSyncDuration() time.Duration {
 }
 
 func (r *TalosManifestSyncReconciler) activeRecheckInterval() time.Duration {
-	if r.ActiveRecheckInterval > 0 {
-		return r.ActiveRecheckInterval
+	if r.RecheckInterval > 0 {
+		return r.RecheckInterval
 	}
 	return DefaultManifestSyncRecheckInterval
 }
 
+func (r *TalosManifestSyncReconciler) enforcementProbeTimeout() time.Duration {
+	if r.EnforcementProbeTimeout > 0 {
+		return r.EnforcementProbeTimeout
+	}
+	return defaultEnforcementProbeTimeout
+}
+
 func (r *TalosManifestSyncReconciler) expectedPolicyDigest() (string, error) {
-	if r.ExpectedPolicySpecDigest != "" {
-		return r.ExpectedPolicySpecDigest, nil
+	if r.ExpectedPolicyDigest != "" {
+		return r.ExpectedPolicyDigest, nil
 	}
 	return ShippedManifestSyncPolicyDigest()
 }
 
-// SetupWithManager registers the transient manifest-sync binder and a startup
-// orphan sweep on mgr.
+func (r *TalosManifestSyncReconciler) enforcementProbeClient() (client.Client, error) {
+	if r.EnforcementProbeClient != nil {
+		return r.EnforcementProbeClient, nil
+	}
+	r.probeClientMu.Lock()
+	defer r.probeClientMu.Unlock()
+	if r.probeClientOnce != nil {
+		return r.probeClientOnce, nil
+	}
+	if r.RestConfig == nil {
+		return nil, errors.New("TalosManifestSyncReconciler requires RestConfig or EnforcementProbeClient to prove ValidatingAdmissionPolicy enforcement")
+	}
+	probeCfg := rest.CopyConfig(r.RestConfig)
+	// Impersonate ONLY the dedicated manifest-sync ServiceAccount username (no
+	// groups) so RBAC only needs namespaced impersonate on that single SA.
+	probeCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: TalosManifestSyncUsername,
+	}
+	probeScheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(probeScheme); err != nil {
+		return nil, err
+	}
+	if err := appsv1.AddToScheme(probeScheme); err != nil {
+		return nil, err
+	}
+	c, err := client.New(probeCfg, client.Options{Scheme: probeScheme})
+	if err != nil {
+		return nil, fmt.Errorf("create manifest-sync enforcement probe client: %w", err)
+	}
+	r.probeClientOnce = c
+	return c, nil
+}
+
+// SetupWithManager registers the manifest-sync binding controller, watches
+// TalosUpgrade, AccessRequest, AccessCatalog, AccessProvider, managed RBAC
+// bindings, AND ValidatingAdmissionPolicy / ValidatingAdmissionPolicyBinding
+// (revoking live bindings immediately on policy change), and adds a startup
+// orphan sweep that never invokes Reconcile outside the work queue.
 func (r *TalosManifestSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
-		r.Recorder = mgr.GetEventRecorder("jita-talos-manifest-sync")
+		r.Recorder = mgr.GetEventRecorder("jita-talos-manifest-sync-binder")
+	}
+	if r.RestConfig == nil {
+		r.RestConfig = mgr.GetConfig()
 	}
 
 	isManifestSyncBinding := predicate.NewPredicateFuncs(func(obj client.Object) bool {
@@ -389,12 +536,9 @@ func (r *TalosManifestSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	mapBinding := func(_ context.Context, obj client.Object) []reconcile.Request {
 		lbls := obj.GetLabels()
-		if lbls[k8sprovider.LabelManagedBy] != k8sprovider.ManagedByValue || lbls[LabelTalosManifestSync] != "true" {
-			return nil
-		}
 		ns := lbls[LabelTalosUpgradeNamespace]
 		name := lbls[LabelTalosUpgrade]
-		if ns == "" || name == "" {
+		if ns == "" || name == "" || ns != r.namespace() {
 			return nil
 		}
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}}
@@ -417,24 +561,52 @@ func (r *TalosManifestSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	enqueueActiveUpgrades := func(ctx context.Context, _ client.Object) []reconcile.Request {
-		var list v1alpha1.TalosUpgradeList
-		if err := r.List(ctx, &list, client.InNamespace(r.namespace())); err != nil {
-			log.FromContext(ctx).Error(err, "list TalosUpgrades for manifest-sync recheck")
-			return nil
-		}
-		var reqs []reconcile.Request
-		for i := range list.Items {
-			tu := &list.Items[i]
-			if tu.Spec.Operation != v1alpha1.TalosOperationUpgradeK8s {
-				continue
+		return r.activeUpgradeRequests(ctx)
+	}
+
+	isManifestSyncPolicy := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return e.Object != nil && e.Object.GetName() == TalosManifestSyncPolicyName
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew == nil || e.ObjectNew.GetName() != TalosManifestSyncPolicyName {
+				return false
 			}
-			activeSync := tu.Status.ManifestSync != nil && tu.Status.ManifestSync.Phase == v1alpha1.TalosManifestSyncPhaseActive
-			bound := tu.Status.ManifestSyncBinding != nil && tu.Status.ManifestSyncBinding.State == v1alpha1.TalosManifestSyncBindingBound
-			if activeSync || bound {
-				reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+			// Ignore pure informer resyncs where ResourceVersion is unchanged.
+			if e.ObjectOld != nil && e.ObjectOld.GetResourceVersion() == e.ObjectNew.GetResourceVersion() {
+				return false
 			}
-		}
-		return reqs
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil && e.Object.GetName() == TalosManifestSyncPolicyName
+		},
+		GenericFunc: func(e event.GenericEvent) bool {
+			return false
+		},
+	}
+
+	// On any update or deletion of the manifest-sync ValidatingAdmissionPolicy
+	// or its binding, immediately delete all active transient bindings before
+	// enqueuing upgrades for status update. (On Create, only enqueue.)
+	policyEventHandler := handler.Funcs{
+		CreateFunc: func(ctx context.Context, _ event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			for _, req := range r.activeUpgradeRequests(ctx) {
+				q.Add(req)
+			}
+		},
+		UpdateFunc: func(ctx context.Context, _ event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			r.revokeAllBindingsOnPolicyChange(ctx)
+			for _, req := range r.activeUpgradeRequests(ctx) {
+				q.Add(req)
+			}
+		},
+		DeleteFunc: func(ctx context.Context, _ event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			r.revokeAllBindingsOnPolicyChange(ctx)
+			for _, req := range r.activeUpgradeRequests(ctx) {
+				q.Add(req)
+			}
+		},
 	}
 
 	if err := ctrl.NewControllerManagedBy(mgr).
@@ -443,6 +615,8 @@ func (r *TalosManifestSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&v1alpha1.AccessRequest{}, handler.EnqueueRequestsFromMapFunc(mapAccessRequest)).
 		Watches(&v1alpha1.AccessCatalog{}, handler.EnqueueRequestsFromMapFunc(enqueueActiveUpgrades)).
 		Watches(&v1alpha1.AccessProvider{}, handler.EnqueueRequestsFromMapFunc(enqueueActiveUpgrades)).
+		Watches(&admissionregistrationv1.ValidatingAdmissionPolicy{}, policyEventHandler, builder.WithPredicates(isManifestSyncPolicy)).
+		Watches(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, policyEventHandler, builder.WithPredicates(isManifestSyncPolicy)).
 		Watches(&rbacv1.ClusterRoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapBinding), builder.WithPredicates(isManifestSyncBinding)).
 		Watches(&rbacv1.RoleBinding{}, handler.EnqueueRequestsFromMapFunc(mapBinding), builder.WithPredicates(isManifestSyncBinding)).
 		Complete(r); err != nil {
@@ -460,9 +634,73 @@ func (r *TalosManifestSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}))
 }
 
+func (r *TalosManifestSyncReconciler) activeUpgradeRequests(ctx context.Context) []reconcile.Request {
+	var list v1alpha1.TalosUpgradeList
+	if err := r.List(ctx, &list, client.InNamespace(r.namespace())); err != nil {
+		log.FromContext(ctx).Error(err, "list TalosUpgrades for manifest-sync recheck")
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		tu := &list.Items[i]
+		if tu.Spec.Operation != v1alpha1.TalosOperationUpgradeK8s {
+			continue
+		}
+		activeSync := tu.Status.ManifestSync != nil && tu.Status.ManifestSync.Phase == v1alpha1.TalosManifestSyncPhaseActive
+		bound := tu.Status.ManifestSyncBinding != nil && tu.Status.ManifestSyncBinding.State == v1alpha1.TalosManifestSyncBindingBound
+		if activeSync || bound {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		}
+	}
+	return reqs
+}
+
+// revokeAllBindingsOnPolicyChange immediately withdraws all live
+// jita-managed manifest-sync bindings when the required
+// ValidatingAdmissionPolicy or its binding changes or is deleted. Each
+// deletion is serialized under the binding's owning TalosUpgrade UID lock.
+func (r *TalosManifestSyncReconciler) revokeAllBindingsOnPolicyChange(ctx context.Context) {
+	delCtx, cancel := rollbackContext(ctx)
+	defer cancel()
+
+	sel := labels.SelectorFromSet(labels.Set{
+		k8sprovider.LabelManagedBy: k8sprovider.ManagedByValue,
+		LabelTalosManifestSync:     "true",
+	})
+	var crbList rbacv1.ClusterRoleBindingList
+	if err := r.reader().List(delCtx, &crbList, &client.ListOptions{LabelSelector: sel}); err != nil {
+		log.FromContext(ctx).Error(err, "list manifest-sync ClusterRoleBindings for policy-change revocation")
+	} else {
+		for i := range crbList.Items {
+			b := &crbList.Items[i]
+			unlock := r.lockUID(types.UID(b.Labels[LabelTalosUpgradeUID]))
+			if err := r.deleteBinding(delCtx, b); err != nil {
+				log.FromContext(ctx).Error(err, "delete manifest-sync ClusterRoleBinding on policy change", "name", b.Name)
+			}
+			unlock()
+		}
+	}
+
+	var rbList rbacv1.RoleBindingList
+	if err := r.reader().List(delCtx, &rbList, &client.ListOptions{LabelSelector: sel}); err != nil {
+		log.FromContext(ctx).Error(err, "list manifest-sync RoleBindings for policy-change revocation")
+	} else {
+		for i := range rbList.Items {
+			b := &rbList.Items[i]
+			unlock := r.lockUID(types.UID(b.Labels[LabelTalosUpgradeUID]))
+			if err := r.deleteBinding(delCtx, b); err != nil {
+				log.FromContext(ctx).Error(err, "delete manifest-sync RoleBinding on policy change", "namespace", b.Namespace, "name", b.Name)
+			}
+			unlock()
+		}
+	}
+}
+
 // SweepOrphanBindings scans all jita-managed manifest-sync bindings uncached
-// and reconciles or deletes any binding whose TalosUpgrade is missing,
-// UID-mismatched, no longer actively syncing, expired, or unauthorized.
+// and deletes any binding whose TalosUpgrade is missing, UID-mismatched,
+// ineligible, already revoked, or past its latched deadline. It never invokes
+// Reconcile directly outside the controller-runtime work queue; eligible active
+// upgrades are reconciled serially by the queue's startup watch events.
 func (r *TalosManifestSyncReconciler) SweepOrphanBindings(ctx context.Context) error {
 	sel := labels.SelectorFromSet(labels.Set{
 		k8sprovider.LabelManagedBy: k8sprovider.ManagedByValue,
@@ -486,7 +724,7 @@ func (r *TalosManifestSyncReconciler) SweepOrphanBindings(ctx context.Context) e
 		objs = append(objs, &rbList.Items[i])
 	}
 
-	reconcileTargets := map[types.NamespacedName]struct{}{}
+	now := r.now()
 	var errs []error
 	for _, obj := range objs {
 		lbls := obj.GetLabels()
@@ -500,183 +738,67 @@ func (r *TalosManifestSyncReconciler) SweepOrphanBindings(ctx context.Context) e
 			continue
 		}
 		key := types.NamespacedName{Namespace: ns, Name: name}
-		var tu v1alpha1.TalosUpgrade
-		err := r.reader().Get(ctx, key, &tu)
-		if apierrors.IsNotFound(err) {
-			if delErr := r.deleteBinding(ctx, obj); delErr != nil {
-				errs = append(errs, delErr)
-			}
-			continue
-		}
+		unlockKey := r.lockKey(key)
+		unlockUID := r.lockUID(uid)
+		err := r.sweepOneBindingLocked(ctx, key, uid, obj, now)
+		unlockUID()
+		unlockKey()
 		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if tu.UID != uid {
-			if delErr := r.deleteBinding(ctx, obj); delErr != nil {
-				errs = append(errs, delErr)
-			}
-			continue
-		}
-		reconcileTargets[key] = struct{}{}
-	}
-	for key := range reconcileTargets {
-		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// Reconcile enforces that transient manifest-sync bindings exist for req if
-// and only if it is an actively syncing, validly authorized live UpgradeK8s
-// with the exact shipped enforcing ValidatingAdmissionPolicy in place.
-func (r *TalosManifestSyncReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	if req.Namespace != r.namespace() {
-		return ctrl.Result{}, nil
+func (r *TalosManifestSyncReconciler) sweepOneBindingLocked(
+	ctx context.Context,
+	key types.NamespacedName,
+	uid types.UID,
+	obj client.Object,
+	now time.Time,
+) error {
+	if exp, ok := parseBindingExpiresAt(obj.GetAnnotations()); ok && !now.Before(exp) {
+		return r.deleteBinding(ctx, obj)
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
-	defer cancel()
 
 	var tu v1alpha1.TalosUpgrade
-	if err := r.reader().Get(ctx, req.NamespacedName, &tu); err != nil {
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, r.cleanupBindingsForName(ctx, req.Namespace, req.Name, "")
-		}
-		return ctrl.Result{}, err
+	err := r.reader().Get(ctx, key, &tu)
+	if apierrors.IsNotFound(err) {
+		return r.deleteBinding(ctx, obj)
 	}
-
-	// Clean up stale bindings left behind by a previously deleted TalosUpgrade
-	// that reused the same namespace/name.
-	if err := r.cleanupBindingsForName(ctx, tu.Namespace, tu.Name, tu.UID); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	if !wantsManifestSyncBindings(&tu) {
-		deleted, err := r.revokeBindingsForUpgrade(ctx, tu.UID)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if deleted || (tu.Status.ManifestSyncBinding != nil && tu.Status.ManifestSyncBinding.State == v1alpha1.TalosManifestSyncBindingBound) {
-			if pErr := r.setBindingStatus(ctx, &tu, &v1alpha1.TalosManifestSyncBindingStatus{
-				State:   v1alpha1.TalosManifestSyncBindingRevoked,
-				Reason:  ReasonManifestSyncRevoked,
-				Message: "transient manifest-sync RBAC bindings removed",
-			}); pErr != nil {
-				return ctrl.Result{}, pErr
-			}
-		}
-		return ctrl.Result{}, nil
-	}
-
-	now := r.now()
-	startedAt := tu.Status.ManifestSync.StartedAt
-	if startedAt == nil || startedAt.IsZero() {
-		return r.refuseOrRevoke(ctx, &tu, ReasonManifestSyncInvalidStart, "TalosUpgrade.status.manifestSync.startedAt is required")
-	}
-	if startedAt.After(now.Add(manifestSyncStartClockSkew)) {
-		return r.refuseOrRevoke(ctx, &tu, ReasonManifestSyncInvalidStart, "TalosUpgrade.status.manifestSync.startedAt is too far in the future")
-	}
-	effectiveStart := startedAt.Time
-	if effectiveStart.After(now) {
-		effectiveStart = now
-	}
-	syncDeadline := effectiveStart.Add(r.maxSyncDuration())
-	if !now.Before(syncDeadline) {
-		return r.refuseOrRevoke(ctx, &tu, ReasonManifestSyncExpired,
-			fmt.Sprintf("manifest-sync phase exceeded maximum binding duration (%s)", r.maxSyncDuration()))
-	}
-
-	if r.GrantVerifier == nil {
-		return ctrl.Result{}, errors.New("TalosManifestSyncReconciler requires GrantVerifier")
-	}
-	if tu.Status.AccessRequestName == "" || tu.Status.AccessRequestUID == "" {
-		return r.refuseOrRevoke(ctx, &tu, "AccessRequestMissing", "TalosUpgrade has no bound AccessRequest")
-	}
-
-	arKey := types.NamespacedName{Namespace: tu.Namespace, Name: tu.Status.AccessRequestName}
-	ver, err := r.GrantVerifier.VerifyLiveGrant(ctx, arKey, tu.Status.AccessRequestUID, &readOnlyTalosValidator{reader: r.reader()})
 	if err != nil {
-		return ctrl.Result{}, err
+		return err
 	}
-	if ver.AwaitingValidation {
-		return ctrl.Result{RequeueAfter: providerValidationRetry}, nil
+	if tu.UID != uid || !wantsManifestSyncBindings(&tu) || isBindingAlreadyRevoked(&tu) {
+		return r.deleteBinding(ctx, obj)
 	}
-	if ver.Revoked || ver.Request == nil {
-		reason := ver.RevokeReason
-		if reason == "" {
-			reason = "NotAuthorized"
-		}
-		msg := ver.RevokeMessage
-		if msg == "" {
-			msg = "authorizing AccessRequest is no longer active"
-		}
-		return r.refuseOrRevoke(ctx, &tu, reason, msg)
+	if tu.Status.ManifestSyncBinding != nil && tu.Status.ManifestSyncBinding.ExpiresAt != nil && !now.Before(tu.Status.ManifestSyncBinding.ExpiresAt.Time) {
+		return r.deleteBinding(ctx, obj)
 	}
+	return nil
+}
 
-	wantTarget := talosprovider.FormatControllerTarget(tu.Name, tu.UID)
-	wantGrantRef := talosprovider.ControllerGrantRef(tu.Namespace, tu.Name, tu.UID)
-	if ver.Request.Spec.Target != wantTarget || ver.Request.Status.GrantRef != wantGrantRef {
-		return r.refuseOrRevoke(ctx, &tu, "TargetMismatch", "authorizing AccessRequest target or grantRef does not match TalosUpgrade UID")
+func parseBindingExpiresAt(ann map[string]string) (time.Time, bool) {
+	raw := strings.TrimSpace(ann[AnnotationManifestSyncExpiresAt])
+	if raw == "" {
+		return time.Time{}, false
 	}
-	if ver.Request.Status.ExpiresAt == nil || !now.Before(ver.Request.Status.ExpiresAt.Time) {
-		return r.refuseOrRevoke(ctx, &tu, ReasonManifestSyncExpired, "authorizing AccessRequest has expired")
-	}
-
-	deadline := ver.Request.Status.ExpiresAt.Time
-	if syncDeadline.Before(deadline) {
-		deadline = syncDeadline
-	}
-
-	providerSA, reason, msg, err := r.resolveTalosProviderSA(ctx)
+	t, err := time.Parse(time.RFC3339, raw)
 	if err != nil {
-		return ctrl.Result{}, err
+		return time.Time{}, false
 	}
-	if reason != "" {
-		return r.refuseOrRevoke(ctx, &tu, reason, msg)
-	}
+	return t.UTC(), true
+}
 
-	if reason, msg, err := r.verifyManifestSyncAdmissionPolicy(ctx); err != nil {
-		return ctrl.Result{}, err
-	} else if reason != "" {
-		return r.refuseOrRevoke(ctx, &tu, reason, msg)
-	}
+func isBindingAlreadyRevoked(tu *v1alpha1.TalosUpgrade) bool {
+	return tu.Status.ManifestSyncBinding != nil &&
+		tu.Status.ManifestSyncBinding.State == v1alpha1.TalosManifestSyncBindingRevoked
+}
 
-	bindingName := ManifestSyncBindingName(tu.UID)
-	if err := r.ensureManifestSyncBindings(ctx, &tu, ver.Request, providerSA, bindingName); err != nil {
-		if apierrors.IsForbidden(err) {
-			return r.refuseOrRevoke(ctx, &tu, ReasonManifestSyncBindForbidden,
-				fmt.Sprintf("jita-controller lacks bind permission for manifest-sync ClusterRoles: %v", err))
-		}
-		return ctrl.Result{}, err
-	}
-
-	exp := metav1.NewTime(deadline.UTC().Truncate(time.Second))
-	if err := r.setBindingStatus(ctx, &tu, &v1alpha1.TalosManifestSyncBindingStatus{
-		State:              v1alpha1.TalosManifestSyncBindingBound,
-		Reason:             ReasonManifestSyncBound,
-		Message:            fmt.Sprintf("transient manifest-sync RBAC bindings active until %s", exp.UTC().Format(time.RFC3339)),
-		ClusterRoleBinding: bindingName,
-		RoleBinding:        TalosManifestSyncNamespace + "/" + bindingName,
-		ExpiresAt:          &exp,
-	}); err != nil {
-		// If persisting Bound status failed because the upgrade vanished or
-		// became terminal, clean up immediately so bindings never strand.
-		if apierrors.IsNotFound(err) {
-			_, _ = r.revokeBindingsForUpgrade(ctx, tu.UID)
-			return ctrl.Result{}, nil
-		}
-		return ctrl.Result{}, err
-	}
-
-	requeue := deadline.Sub(r.now())
-	if requeue <= 0 {
-		requeue = 100 * time.Millisecond
-	} else if recheck := r.activeRecheckInterval(); recheck < requeue {
-		requeue = recheck
-	}
-	return ctrl.Result{RequeueAfter: requeue}, nil
+func hasDispatchFence(tu *v1alpha1.TalosUpgrade) bool {
+	return len(tu.Status.Nodes) > 0 &&
+		tu.Status.Nodes[0].DispatchedAt != nil &&
+		!tu.Status.Nodes[0].DispatchedAt.IsZero()
 }
 
 func wantsManifestSyncBindings(tu *v1alpha1.TalosUpgrade) bool {
@@ -689,70 +811,422 @@ func wantsManifestSyncBindings(tu *v1alpha1.TalosUpgrade) bool {
 	if tu.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
 		return false
 	}
+	if !hasDispatchFence(tu) {
+		return false
+	}
 	return tu.Status.ManifestSync != nil && tu.Status.ManifestSync.Phase == v1alpha1.TalosManifestSyncPhaseActive
+}
+
+// Reconcile enforces that transient manifest-sync bindings exist for req if
+// and only if it is an actively syncing, dispatched, validly authorized live
+// UpgradeK8s within its single latched deadline, with the exact shipped
+// ValidatingAdmissionPolicy verified and actively denying dry-run probes.
+func (r *TalosManifestSyncReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if req.Namespace != r.namespace() {
+		return ctrl.Result{}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
+	defer cancel()
+
+	unlockKey := r.lockKey(req.NamespacedName)
+	defer unlockKey()
+
+	var tu v1alpha1.TalosUpgrade
+	if err := r.reader().Get(ctx, req.NamespacedName, &tu); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, r.cleanupBindingsForName(ctx, req.Namespace, req.Name, "")
+		}
+		return ctrl.Result{}, err
+	}
+
+	unlockUID := r.lockUID(tu.UID)
+	defer unlockUID()
+
+	now := r.now()
+
+	// 1. Deadline and terminal/ineligible cleanup BY EXACT DETERMINISTIC NAME
+	// FIRST, before any List, catalog read, grant verification, or VAP read so
+	// unrelated API errors can never stall revocation.
+	latchedDeadline, hasLatchedDeadline := r.readLatchedDeadlineByName(ctx, &tu)
+
+	// If this upgrade already reached Revoked, never reopen bindings (one sync
+	// attempt per upgrade).
+	if isBindingAlreadyRevoked(&tu) {
+		if _, err := r.revokeNamedBindingsForUID(ctx, tu.UID); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
+
+	// If the upgrade is not actively syncing (including missing dispatch fence),
+	// immediately revoke by name.
+	if !wantsManifestSyncBindings(&tu) {
+		// Special case: provider set Active without a dispatch fence.
+		if tu.DeletionTimestamp.IsZero() &&
+			tu.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s &&
+			tu.Spec.UpgradeK8s != nil && !tu.Spec.UpgradeK8s.DryRun &&
+			tu.Status.Phase == v1alpha1.TalosUpgradePhaseRunning &&
+			tu.Status.ManifestSync != nil && tu.Status.ManifestSync.Phase == v1alpha1.TalosManifestSyncPhaseActive &&
+			!hasDispatchFence(&tu) {
+			return r.refuseOrRevoke(ctx, &tu, latchedDeadline, hasLatchedDeadline,
+				ReasonManifestSyncMissingFence, "TalosUpgrade has no persisted dispatch fence (status.nodes[0].dispatchedAt)")
+		}
+		deleted, err := r.revokeNamedBindingsForUID(ctx, tu.UID)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if deleted || (tu.Status.ManifestSyncBinding != nil && tu.Status.ManifestSyncBinding.State == v1alpha1.TalosManifestSyncBindingBound) {
+			desired := &v1alpha1.TalosManifestSyncBindingStatus{
+				State:   v1alpha1.TalosManifestSyncBindingRevoked,
+				Reason:  ReasonManifestSyncRevoked,
+				Message: "transient manifest-sync RBAC bindings removed",
+			}
+			if hasLatchedDeadline {
+				exp := metav1.NewTime(latchedDeadline)
+				desired.ExpiresAt = &exp
+			}
+			if pErr := r.setBindingStatus(ctx, &tu, desired); pErr != nil && !errors.Is(pErr, errUpgradeGoneOrReplaced) {
+				return ctrl.Result{}, pErr
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+
+	// Enforce latched controller-owned deadline first (never extendable).
+	if hasLatchedDeadline && !now.Before(latchedDeadline) {
+		return r.refuseOrRevoke(ctx, &tu, latchedDeadline, true, ReasonManifestSyncExpired,
+			fmt.Sprintf("manifest-sync phase reached latched binding deadline (%s)", latchedDeadline.UTC().Format(time.RFC3339)))
+	}
+
+	// Validate provider-reported startedAt (can only tighten, never extend).
+	startedAt := tu.Status.ManifestSync.StartedAt
+	if startedAt == nil || startedAt.IsZero() {
+		return r.refuseOrRevoke(ctx, &tu, latchedDeadline, hasLatchedDeadline,
+			ReasonManifestSyncInvalidStart, "TalosUpgrade.status.manifestSync.startedAt is required")
+	}
+	if startedAt.After(now.Add(manifestSyncStartClockSkew)) {
+		return r.refuseOrRevoke(ctx, &tu, latchedDeadline, hasLatchedDeadline,
+			ReasonManifestSyncInvalidStart, "TalosUpgrade.status.manifestSync.startedAt is too far in the future")
+	}
+	effectiveStart := startedAt.Time
+	if effectiveStart.After(now) {
+		effectiveStart = now
+	}
+	syncCapDeadline := effectiveStart.Add(r.maxSyncDuration())
+	if !now.Before(syncCapDeadline) {
+		return r.refuseOrRevoke(ctx, &tu, latchedDeadline, hasLatchedDeadline, ReasonManifestSyncExpired,
+			fmt.Sprintf("manifest-sync phase exceeded maximum binding duration (%s)", r.maxSyncDuration()))
+	}
+
+	// Best-effort cleanup of stale bindings from a previously deleted
+	// TalosUpgrade that reused the same namespace/name.
+	if err := r.cleanupBindingsForName(ctx, tu.Namespace, tu.Name, tu.UID); err != nil {
+		_, _ = r.revokeNamedBindingsForUID(ctx, tu.UID)
+		return ctrl.Result{}, err
+	}
+
+	// 2. Positive verification: withdraw any existing bindings immediately
+	// whenever positive verification fails or is pending.
+	withdrawAndReturnErr := func(err error) (ctrl.Result, error) {
+		if _, revErr := r.revokeNamedBindingsForUID(ctx, tu.UID); revErr != nil {
+			return ctrl.Result{}, errors.Join(err, revErr)
+		}
+		return ctrl.Result{}, err
+	}
+
+	if r.GrantVerifier == nil {
+		return withdrawAndReturnErr(errors.New("TalosManifestSyncReconciler requires GrantVerifier"))
+	}
+	if tu.Status.AccessRequestName == "" || tu.Status.AccessRequestUID == "" {
+		return r.refuseOrRevoke(ctx, &tu, latchedDeadline, hasLatchedDeadline,
+			"AccessRequestMissing", "TalosUpgrade has no bound AccessRequest")
+	}
+
+	arKey := types.NamespacedName{Namespace: tu.Namespace, Name: tu.Status.AccessRequestName}
+	ver, err := r.GrantVerifier.VerifyLiveGrant(ctx, arKey, tu.Status.AccessRequestUID, &readOnlyTalosValidator{reader: r.reader()})
+	if err != nil {
+		return withdrawAndReturnErr(err)
+	}
+	if ver.AwaitingValidation {
+		if _, revErr := r.revokeNamedBindingsForUID(ctx, tu.UID); revErr != nil {
+			return ctrl.Result{}, revErr
+		}
+		return ctrl.Result{RequeueAfter: providerValidationRetry}, nil
+	}
+	if ver.Revoked || ver.Request == nil {
+		reason := ver.RevokeReason
+		if reason == "" {
+			reason = "NotAuthorized"
+		}
+		msg := ver.RevokeMessage
+		if msg == "" {
+			msg = "authorizing AccessRequest is no longer active"
+		}
+		return r.refuseOrRevoke(ctx, &tu, latchedDeadline, hasLatchedDeadline, reason, msg)
+	}
+
+	wantTarget := talosprovider.FormatControllerTarget(tu.Name, tu.UID)
+	wantGrantRef := talosprovider.ControllerGrantRef(tu.Namespace, tu.Name, tu.UID)
+	if ver.Request.Spec.Target != wantTarget || ver.Request.Status.GrantRef != wantGrantRef {
+		return r.refuseOrRevoke(ctx, &tu, latchedDeadline, hasLatchedDeadline,
+			"TargetMismatch", "authorizing AccessRequest target or grantRef does not match TalosUpgrade UID")
+	}
+	if ver.Request.Status.ExpiresAt == nil || !now.Before(ver.Request.Status.ExpiresAt.Time) {
+		return r.refuseOrRevoke(ctx, &tu, latchedDeadline, hasLatchedDeadline,
+			ReasonManifestSyncExpired, "authorizing AccessRequest has expired")
+	}
+
+	// Verify the fixed dedicated sync ServiceAccount exists and is not
+	// terminating. Never resolve the subject from AccessProvider.
+	syncSA := TalosManifestSyncServiceAccount()
+	if reason, msg, err := r.verifyFixedManifestSyncSA(ctx, syncSA); err != nil {
+		return withdrawAndReturnErr(err)
+	} else if reason != "" {
+		return r.refuseOrRevoke(ctx, &tu, latchedDeadline, hasLatchedDeadline, reason, msg)
+	}
+
+	// Verify ValidatingAdmissionPolicy + Binding statically.
+	if reason, msg, err := r.verifyManifestSyncAdmissionPolicy(ctx); err != nil {
+		return withdrawAndReturnErr(err)
+	} else if reason != "" {
+		return r.refuseOrRevoke(ctx, &tu, latchedDeadline, hasLatchedDeadline, reason, msg)
+	}
+
+	// 3. Latch deadline once (never extend). The persisted ExpiresAt is
+	// immutable once set; if the grant's ExpiresAt is even earlier, cap
+	// effectiveDeadline so requeue/revocation fires at the earlier time.
+	candidateDeadline := now.Add(r.maxSyncDuration())
+	if syncCapDeadline.Before(candidateDeadline) {
+		candidateDeadline = syncCapDeadline
+	}
+	if ver.Request.Status.ExpiresAt.Before(&metav1.Time{Time: candidateDeadline}) {
+		candidateDeadline = ver.Request.Status.ExpiresAt.Time
+	}
+	candidateDeadline = candidateDeadline.UTC().Truncate(time.Second)
+
+	persistedDeadline := candidateDeadline
+	if hasLatchedDeadline {
+		persistedDeadline = latchedDeadline.UTC().Truncate(time.Second)
+	}
+	effectiveDeadline := persistedDeadline
+	if ver.Request.Status.ExpiresAt.Time.Before(effectiveDeadline) {
+		effectiveDeadline = ver.Request.Status.ExpiresAt.Time
+	}
+	if !r.now().Before(effectiveDeadline) {
+		return r.refuseOrRevoke(ctx, &tu, persistedDeadline, true, ReasonManifestSyncExpired,
+			"manifest-sync binding deadline has elapsed")
+	}
+
+	// 4. Recheck freshness immediately before creating bindings.
+	if freshErr := r.recheckFreshEligibility(ctx, &tu, effectiveDeadline); freshErr != nil {
+		_, _ = r.revokeNamedBindingsForUID(ctx, tu.UID)
+		if errors.Is(freshErr, errUpgradeGoneOrReplaced) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+	}
+
+	// 5. Ensure both bindings exist (bound ONLY to fixed syncSA, annotated
+	// with latched persistedDeadline). Roll back partial publication on error
+	// and revoke on any subject/roleRef mismatch.
+	bindingName := ManifestSyncBindingName(tu.UID)
+	if err := r.ensureManifestSyncBindings(ctx, &tu, ver.Request, syncSA, bindingName, persistedDeadline); err != nil {
+		_, _ = r.revokeNamedBindingsForUID(ctx, tu.UID)
+		if errors.Is(err, errManifestSyncBindingBad) {
+			return r.refuseOrRevoke(ctx, &tu, persistedDeadline, hasLatchedDeadline, ReasonManifestSyncBindingMismatch, err.Error())
+		}
+		if apierrors.IsForbidden(err) {
+			return r.refuseOrRevoke(ctx, &tu, persistedDeadline, hasLatchedDeadline, ReasonManifestSyncBindForbidden,
+				fmt.Sprintf("jita-controller lacks bind permission for manifest-sync ClusterRoles: %v", err))
+		}
+		return ctrl.Result{}, err
+	}
+
+	// 6. Prove kube-apiserver is ACTIVELY enforcing jita-talos-provider-manifest-sync
+	// via server-side dryRun probes as jita-system/jita-talos-manifest-sync
+	// before reporting bindings ready.
+	if reason, msg, err := r.probeManifestSyncEnforcement(ctx); err != nil {
+		_, _ = r.revokeNamedBindingsForUID(ctx, tu.UID)
+		return ctrl.Result{}, err
+	} else if reason != "" {
+		return r.refuseOrRevoke(ctx, &tu, persistedDeadline, hasLatchedDeadline, reason, msg)
+	}
+
+	// 7. Final freshness recheck right before publishing Bound status: confirm
+	// the TalosUpgrade is still active/unreplaced, the grant is still valid,
+	// and the VAP has not changed since binding creation.
+	if freshErr := r.recheckFreshEligibility(ctx, &tu, effectiveDeadline); freshErr != nil {
+		_, _ = r.revokeNamedBindingsForUID(ctx, tu.UID)
+		if errors.Is(freshErr, errUpgradeGoneOrReplaced) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+	}
+	reVer, err := r.GrantVerifier.VerifyLiveGrant(ctx, arKey, tu.Status.AccessRequestUID, &readOnlyTalosValidator{reader: r.reader()})
+	if err != nil {
+		_, _ = r.revokeNamedBindingsForUID(ctx, tu.UID)
+		return ctrl.Result{}, err
+	}
+	if reVer.AwaitingValidation {
+		_, _ = r.revokeNamedBindingsForUID(ctx, tu.UID)
+		return ctrl.Result{RequeueAfter: providerValidationRetry}, nil
+	}
+	if reVer.Revoked || reVer.Request == nil || reVer.Request.Status.ExpiresAt == nil || !r.now().Before(reVer.Request.Status.ExpiresAt.Time) {
+		return r.refuseOrRevoke(ctx, &tu, persistedDeadline, hasLatchedDeadline,
+			ReasonManifestSyncRevoked, "authorizing AccessRequest ended before manifest-sync bindings were published")
+	}
+	if reason, msg, err := r.verifyManifestSyncAdmissionPolicy(ctx); err != nil {
+		_, _ = r.revokeNamedBindingsForUID(ctx, tu.UID)
+		return ctrl.Result{}, err
+	} else if reason != "" {
+		return r.refuseOrRevoke(ctx, &tu, persistedDeadline, hasLatchedDeadline, reason, msg)
+	}
+
+	exp := metav1.NewTime(persistedDeadline)
+	if err := r.setBindingStatus(ctx, &tu, &v1alpha1.TalosManifestSyncBindingStatus{
+		State:              v1alpha1.TalosManifestSyncBindingBound,
+		Reason:             ReasonManifestSyncBound,
+		Message:            fmt.Sprintf("transient manifest-sync RBAC bindings active for %s/%s until %s", syncSA.Namespace, syncSA.Name, exp.UTC().Format(time.RFC3339)),
+		ClusterRoleBinding: bindingName,
+		RoleBinding:        TalosManifestSyncNamespace + "/" + bindingName,
+		ExpiresAt:          &exp,
+	}); err != nil {
+		// Always roll back published bindings if persisting Bound failed
+		// because the upgrade vanished, was replaced, or became ineligible.
+		_, _ = r.revokeNamedBindingsForUID(ctx, tu.UID)
+		if errors.Is(err, errUpgradeGoneOrReplaced) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	requeue := effectiveDeadline.Sub(r.now())
+	if requeue <= 0 {
+		requeue = 100 * time.Millisecond
+	} else if recheck := r.activeRecheckInterval(); recheck < requeue {
+		requeue = recheck
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+func (r *TalosManifestSyncReconciler) readLatchedDeadlineByName(
+	ctx context.Context,
+	tu *v1alpha1.TalosUpgrade,
+) (time.Time, bool) {
+	var latched time.Time
+	var ok bool
+	consider := func(t time.Time) {
+		if t.IsZero() {
+			return
+		}
+		t = t.UTC().Truncate(time.Second)
+		if !ok || t.Before(latched) {
+			latched = t
+			ok = true
+		}
+	}
+	if tu.Status.ManifestSyncBinding != nil && tu.Status.ManifestSyncBinding.ExpiresAt != nil {
+		consider(tu.Status.ManifestSyncBinding.ExpiresAt.Time)
+	}
+	bindingName := ManifestSyncBindingName(tu.UID)
+	var crb rbacv1.ClusterRoleBinding
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: bindingName}, &crb); err == nil {
+		if manifestSyncBindingOwnedBy(crb.Labels, tu.UID) {
+			if t, parsed := parseBindingExpiresAt(crb.Annotations); parsed {
+				consider(t)
+			}
+		}
+	}
+	var rb rbacv1.RoleBinding
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: TalosManifestSyncNamespace, Name: bindingName}, &rb); err == nil {
+		if manifestSyncBindingOwnedBy(rb.Labels, tu.UID) {
+			if t, parsed := parseBindingExpiresAt(rb.Annotations); parsed {
+				consider(t)
+			}
+		}
+	}
+	return latched, ok
+}
+
+func (r *TalosManifestSyncReconciler) recheckFreshEligibility(
+	ctx context.Context,
+	tu *v1alpha1.TalosUpgrade,
+	effectiveDeadline time.Time,
+) error {
+	if !r.now().Before(effectiveDeadline) {
+		return errors.New("manifest-sync deadline reached")
+	}
+	var latest v1alpha1.TalosUpgrade
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(tu), &latest); err != nil {
+		if apierrors.IsNotFound(err) {
+			return errUpgradeGoneOrReplaced
+		}
+		return err
+	}
+	if latest.UID != tu.UID {
+		return errUpgradeGoneOrReplaced
+	}
+	if !wantsManifestSyncBindings(&latest) || isBindingAlreadyRevoked(&latest) {
+		return errors.New("TalosUpgrade is no longer eligible for manifest-sync bindings")
+	}
+	return nil
 }
 
 func (r *TalosManifestSyncReconciler) refuseOrRevoke(
 	ctx context.Context,
 	tu *v1alpha1.TalosUpgrade,
+	latchedDeadline time.Time,
+	hasLatchedDeadline bool,
 	reason, msg string,
 ) (ctrl.Result, error) {
-	hadBindings, err := r.revokeBindingsForUpgrade(ctx, tu.UID)
-	if err != nil {
+	if _, err := r.revokeNamedBindingsForUID(ctx, tu.UID); err != nil {
 		return ctrl.Result{}, err
 	}
 	state := v1alpha1.TalosManifestSyncBindingRefused
-	if hadBindings || (tu.Status.ManifestSyncBinding != nil && tu.Status.ManifestSyncBinding.State == v1alpha1.TalosManifestSyncBindingBound) {
-		if reason == ReasonManifestSyncExpired || reason == ReasonManifestSyncRevoked {
-			state = v1alpha1.TalosManifestSyncBindingRevoked
-		}
+	if (tu.Status.ManifestSyncBinding != nil && tu.Status.ManifestSyncBinding.State == v1alpha1.TalosManifestSyncBindingBound) ||
+		reason == ReasonManifestSyncExpired || reason == ReasonManifestSyncRevoked {
+		state = v1alpha1.TalosManifestSyncBindingRevoked
 	}
 	if r.Recorder != nil {
 		r.Recorder.Eventf(tu, nil, corev1.EventTypeWarning, reason, "ProvisionManifestSyncBindings", "%s", msg)
 	}
-	if err := r.setBindingStatus(ctx, tu, &v1alpha1.TalosManifestSyncBindingStatus{
+	desired := &v1alpha1.TalosManifestSyncBindingStatus{
 		State:   state,
 		Reason:  reason,
 		Message: msg,
-	}); err != nil {
+	}
+	// Preserve any previously latched expiresAt to satisfy immutability in VAP.
+	if tu.Status.ManifestSyncBinding != nil && tu.Status.ManifestSyncBinding.ExpiresAt != nil {
+		exp := *tu.Status.ManifestSyncBinding.ExpiresAt
+		desired.ExpiresAt = &exp
+	} else if hasLatchedDeadline && !latchedDeadline.IsZero() && state == v1alpha1.TalosManifestSyncBindingRevoked {
+		exp := metav1.NewTime(latchedDeadline.UTC().Truncate(time.Second))
+		desired.ExpiresAt = &exp
+	}
+	if err := r.setBindingStatus(ctx, tu, desired); err != nil && !errors.Is(err, errUpgradeGoneOrReplaced) {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
 }
 
-func (r *TalosManifestSyncReconciler) resolveTalosProviderSA(
+func (r *TalosManifestSyncReconciler) verifyFixedManifestSyncSA(
 	ctx context.Context,
-) (v1alpha1.ServiceAccountReference, string, string, error) {
-	var ap v1alpha1.AccessProvider
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: talosprovider.ProviderName}, &ap); err != nil {
-		if apierrors.IsNotFound(err) {
-			return v1alpha1.ServiceAccountReference{}, ReasonManifestSyncProviderInvalid,
-				"AccessProvider \"talos\" is not registered", nil
-		}
-		return v1alpha1.ServiceAccountReference{}, "", "", err
-	}
-	if !ap.DeletionTimestamp.IsZero() {
-		return v1alpha1.ServiceAccountReference{}, ReasonManifestSyncProviderInvalid,
-			"AccessProvider \"talos\" is being deleted", nil
-	}
-	saRef := ap.Spec.ServiceAccount
-	if saRef.Namespace == "" || saRef.Name == "" {
-		return v1alpha1.ServiceAccountReference{}, ReasonManifestSyncProviderInvalid,
-			"AccessProvider \"talos\" has no configured ServiceAccount", nil
-	}
+	syncSA v1alpha1.ServiceAccountReference,
+) (string, string, error) {
 	var sa corev1.ServiceAccount
-	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: saRef.Namespace, Name: saRef.Name}, &sa); err != nil {
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: syncSA.Namespace, Name: syncSA.Name}, &sa); err != nil {
 		if apierrors.IsNotFound(err) {
-			return v1alpha1.ServiceAccountReference{}, ReasonManifestSyncProviderInvalid,
-				fmt.Sprintf("Talos provider ServiceAccount %s/%s does not exist", saRef.Namespace, saRef.Name), nil
+			return ReasonManifestSyncProviderInvalid,
+				fmt.Sprintf("dedicated manifest-sync ServiceAccount %s/%s does not exist", syncSA.Namespace, syncSA.Name), nil
 		}
-		return v1alpha1.ServiceAccountReference{}, "", "", err
+		return "", "", err
 	}
 	if !sa.DeletionTimestamp.IsZero() {
-		return v1alpha1.ServiceAccountReference{}, ReasonManifestSyncProviderInvalid,
-			fmt.Sprintf("Talos provider ServiceAccount %s/%s is being deleted", saRef.Namespace, saRef.Name), nil
+		return ReasonManifestSyncProviderInvalid,
+			fmt.Sprintf("dedicated manifest-sync ServiceAccount %s/%s is being deleted", syncSA.Namespace, syncSA.Name), nil
 	}
-	return saRef, "", "", nil
+	return "", "", nil
 }
 
 // verifyManifestSyncAdmissionPolicy verifies uncached that the exact shipped
@@ -836,6 +1310,154 @@ func (r *TalosManifestSyncReconciler) verifyManifestSyncAdmissionPolicy(
 	return "", "", nil
 }
 
+func baseProbeCoreDNSDeployment(name string) *appsv1.Deployment {
+	replicas := int32(1)
+	maxUnavailable := intstr.FromInt(1)
+	allowPrivEsc := false
+	readOnlyRootFS := true
+	defaultMode := int32(420)
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: TalosManifestSyncNamespace,
+			Labels:    map[string]string{"k8s-app": "kube-dns"},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Strategy: appsv1.DeploymentStrategy{
+				Type:          appsv1.RollingUpdateDeploymentStrategyType,
+				RollingUpdate: &appsv1.RollingUpdateDeployment{MaxUnavailable: &maxUnavailable},
+			},
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-dns"}},
+				Spec: corev1.PodSpec{
+					ServiceAccountName: "coredns",
+					DNSPolicy:          corev1.DNSDefault,
+					Containers: []corev1.Container{{
+						Name:  "coredns",
+						Image: "registry.k8s.io/coredns/coredns:v1.12.1",
+						Args:  []string{"-conf", "/etc/coredns/Corefile"},
+						Resources: corev1.ResourceRequirements{
+							Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("170Mi")},
+							Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("70Mi")},
+						},
+						SecurityContext: &corev1.SecurityContext{
+							AllowPrivilegeEscalation: &allowPrivEsc,
+							ReadOnlyRootFilesystem:   &readOnlyRootFS,
+							Capabilities: &corev1.Capabilities{
+								Add:  []corev1.Capability{"NET_BIND_SERVICE"},
+								Drop: []corev1.Capability{"ALL"},
+							},
+						},
+					}},
+					Volumes: []corev1.Volume{{
+						Name: "config-volume",
+						VolumeSource: corev1.VolumeSource{
+							ConfigMap: &corev1.ConfigMapVolumeSource{
+								LocalObjectReference: corev1.LocalObjectReference{Name: "coredns"},
+								DefaultMode:          &defaultMode,
+								Items:                []corev1.KeyToPath{{Key: "Corefile", Path: "Corefile"}},
+							},
+						},
+					}},
+				},
+			},
+		},
+	}
+}
+
+// probeManifestSyncEnforcement sends two server-side dryRun Deployment CREATE
+// requests as jita-system/jita-talos-manifest-sync and requires both to be
+// actively denied by ValidatingAdmissionPolicy jita-talos-provider-manifest-sync:
+//  1. A privileged Deployment named kube-system/coredns (must hit the
+//     privileged container rule).
+//  2. A valid Deployment with a different name in kube-system (must hit the
+//     exact Deployment name rule).
+//
+// This proves kube-apiserver's live admission informer has loaded and is
+// actively enforcing the policy before jita-controller reports bindings ready.
+func (r *TalosManifestSyncReconciler) probeManifestSyncEnforcement(
+	ctx context.Context,
+) (reason, msg string, err error) {
+	probeClient, err := r.enforcementProbeClient()
+	if err != nil {
+		return ReasonManifestSyncPolicyNotEnforcing, err.Error(), nil
+	}
+
+	privDep := baseProbeCoreDNSDeployment("coredns")
+	priv := true
+	privDep.Spec.Template.Spec.Containers[0].SecurityContext.Privileged = &priv
+	// Leave AllowPrivilegeEscalation unset so Kubernetes schema validation
+	// accepts the pod spec and kube-apiserver reaches ValidatingAdmissionPolicy.
+	privDep.Spec.Template.Spec.Containers[0].SecurityContext.AllowPrivilegeEscalation = nil
+
+	unlistedDep := baseProbeCoreDNSDeployment("jita-vap-enforcement-probe")
+
+	probes := []struct {
+		desc        string
+		dep         *appsv1.Deployment
+		wantSubstr  string
+		allowExists bool
+	}{
+		{
+			desc:        "privileged Deployment kube-system/coredns",
+			dep:         privDep,
+			wantSubstr:  "must not run privileged",
+			allowExists: true,
+		},
+		{
+			desc:       "unlisted Deployment kube-system/jita-vap-enforcement-probe",
+			dep:        unlistedDep,
+			wantSubstr: "Deployment kube-system/coredns",
+		},
+	}
+
+	deadline := time.Now().Add(r.enforcementProbeTimeout())
+	for _, p := range probes {
+		for {
+			obj := p.dep.DeepCopy()
+			probeErr := probeClient.Create(ctx, obj, client.DryRunAll)
+			if probeErr == nil {
+				return ReasonManifestSyncPolicyNotEnforcing,
+					fmt.Sprintf("ValidatingAdmissionPolicy %q is not enforcing: dryRun %s was admitted", TalosManifestSyncPolicyName, p.desc), nil
+			}
+			// If Deployment/coredns already exists in kube-system, CREATE
+			// dryRun may hit AlreadyExists after admission or before; fall back
+			// to UPDATE dryRun on the existing object so admission always runs!
+			if p.allowExists && apierrors.IsAlreadyExists(probeErr) {
+				var existing appsv1.Deployment
+				if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: TalosManifestSyncNamespace, Name: p.dep.Name}, &existing); getErr == nil {
+					upd := existing.DeepCopy()
+					upd.Spec = p.dep.Spec
+					probeErr = probeClient.Update(ctx, upd, client.DryRunAll)
+					if probeErr == nil {
+						return ReasonManifestSyncPolicyNotEnforcing,
+							fmt.Sprintf("ValidatingAdmissionPolicy %q is not enforcing: dryRun update of %s was admitted", TalosManifestSyncPolicyName, p.desc), nil
+					}
+				}
+			}
+			if strings.Contains(probeErr.Error(), TalosManifestSyncPolicyName) && strings.Contains(probeErr.Error(), p.wantSubstr) {
+				break
+			}
+			// Retry briefly while RBAC propagates after creating new bindings,
+			// or while the apiserver VAP informer catches up on fresh install.
+			if time.Now().Before(deadline) && (apierrors.IsForbidden(probeErr) || apierrors.IsInvalid(probeErr)) {
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(defaultEnforcementProbeInterval):
+				}
+				continue
+			}
+			return ReasonManifestSyncPolicyNotEnforcing,
+				fmt.Sprintf("ValidatingAdmissionPolicy %q enforcement probe (%s) did not return expected policy denial: %v",
+					TalosManifestSyncPolicyName, p.desc, probeErr), nil
+		}
+	}
+	return "", "", nil
+}
+
 func manifestSyncBindingLabels(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest) map[string]string {
 	return map[string]string{
 		k8sprovider.LabelManagedBy:        k8sprovider.ManagedByValue,
@@ -847,6 +1469,13 @@ func manifestSyncBindingLabels(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessReq
 		LabelTalosUpgrade:                 tu.Name,
 		LabelTalosUpgradeNamespace:        tu.Namespace,
 		LabelTalosUpgradeUID:              string(tu.UID),
+	}
+}
+
+func manifestSyncBindingAnnotations(ar *v1alpha1.AccessRequest, expiresAt time.Time) map[string]string {
+	return map[string]string{
+		k8sprovider.AnnotationReason:    ar.Spec.Reason,
+		AnnotationManifestSyncExpiresAt: expiresAt.UTC().Truncate(time.Second).Format(time.RFC3339),
 	}
 }
 
@@ -864,7 +1493,7 @@ func manifestSyncBindingMatches(
 	tu *v1alpha1.TalosUpgrade,
 	ar *v1alpha1.AccessRequest,
 	wantRole string,
-	providerSA v1alpha1.ServiceAccountReference,
+	syncSA v1alpha1.ServiceAccountReference,
 ) bool {
 	if !manifestSyncBindingOwnedBy(lbls, tu.UID) ||
 		lbls[LabelTalosUpgrade] != tu.Name ||
@@ -881,8 +1510,8 @@ func manifestSyncBindingMatches(
 	}
 	wantSubj := rbacv1.Subject{
 		Kind:      rbacv1.ServiceAccountKind,
-		Name:      providerSA.Name,
-		Namespace: providerSA.Namespace,
+		Name:      syncSA.Name,
+		Namespace: syncSA.Namespace,
 	}
 	return len(subjects) == 1 && subjects[0] == wantSubj
 }
@@ -891,14 +1520,15 @@ func (r *TalosManifestSyncReconciler) ensureManifestSyncBindings(
 	ctx context.Context,
 	tu *v1alpha1.TalosUpgrade,
 	ar *v1alpha1.AccessRequest,
-	providerSA v1alpha1.ServiceAccountReference,
+	syncSA v1alpha1.ServiceAccountReference,
 	bindingName string,
+	expiresAt time.Time,
 ) error {
-	if err := r.ensureClusterRoleBinding(ctx, tu, ar, providerSA, bindingName); err != nil {
+	if err := r.ensureClusterRoleBinding(ctx, tu, ar, syncSA, bindingName, expiresAt); err != nil {
 		return err
 	}
-	if err := r.ensureKubeSystemRoleBinding(ctx, tu, ar, providerSA, bindingName); err != nil {
-		_, _ = r.revokeBindingsForUpgrade(ctx, tu.UID)
+	if err := r.ensureKubeSystemRoleBinding(ctx, tu, ar, syncSA, bindingName, expiresAt); err != nil {
+		_, _ = r.revokeNamedBindingsForUID(ctx, tu.UID)
 		return err
 	}
 	return nil
@@ -908,17 +1538,24 @@ func (r *TalosManifestSyncReconciler) ensureClusterRoleBinding(
 	ctx context.Context,
 	tu *v1alpha1.TalosUpgrade,
 	ar *v1alpha1.AccessRequest,
-	providerSA v1alpha1.ServiceAccountReference,
+	syncSA v1alpha1.ServiceAccountReference,
 	bindingName string,
+	expiresAt time.Time,
 ) error {
 	var existing rbacv1.ClusterRoleBinding
 	key := types.NamespacedName{Name: bindingName}
 	err := r.reader().Get(ctx, key, &existing)
 	if err == nil {
-		if manifestSyncBindingMatches(existing.Labels, existing.RoleRef, existing.Subjects, tu, ar, TalosManifestSyncClusterRoleName, providerSA) {
+		if manifestSyncBindingMatches(existing.Labels, existing.RoleRef, existing.Subjects, tu, ar, TalosManifestSyncClusterRoleName, syncSA) {
 			return nil
 		}
-		return fmt.Errorf("existing ClusterRoleBinding %s does not match TalosUpgrade %s/%s", bindingName, tu.Namespace, tu.Name)
+		// Immediately delete mismatched managed bindings so an unexpected
+		// subject or roleRef can never remain active.
+		if existing.Labels[k8sprovider.LabelManagedBy] == k8sprovider.ManagedByValue &&
+			existing.Labels[LabelTalosManifestSync] == "true" {
+			_ = r.deleteBinding(ctx, &existing)
+		}
+		return fmt.Errorf("%w: ClusterRoleBinding %s for TalosUpgrade %s/%s", errManifestSyncBindingBad, bindingName, tu.Namespace, tu.Name)
 	}
 	if !apierrors.IsNotFound(err) {
 		return err
@@ -926,11 +1563,9 @@ func (r *TalosManifestSyncReconciler) ensureClusterRoleBinding(
 
 	crb := &rbacv1.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:   bindingName,
-			Labels: manifestSyncBindingLabels(tu, ar),
-			Annotations: map[string]string{
-				k8sprovider.AnnotationReason: ar.Spec.Reason,
-			},
+			Name:        bindingName,
+			Labels:      manifestSyncBindingLabels(tu, ar),
+			Annotations: manifestSyncBindingAnnotations(ar, expiresAt),
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: rbacv1.GroupName,
@@ -939,8 +1574,8 @@ func (r *TalosManifestSyncReconciler) ensureClusterRoleBinding(
 		},
 		Subjects: []rbacv1.Subject{{
 			Kind:      rbacv1.ServiceAccountKind,
-			Name:      providerSA.Name,
-			Namespace: providerSA.Namespace,
+			Name:      syncSA.Name,
+			Namespace: syncSA.Namespace,
 		}},
 	}
 	if err := r.Create(ctx, crb); err != nil {
@@ -948,10 +1583,14 @@ func (r *TalosManifestSyncReconciler) ensureClusterRoleBinding(
 			if getErr := r.reader().Get(ctx, key, &existing); getErr != nil {
 				return getErr
 			}
-			if manifestSyncBindingMatches(existing.Labels, existing.RoleRef, existing.Subjects, tu, ar, TalosManifestSyncClusterRoleName, providerSA) {
+			if manifestSyncBindingMatches(existing.Labels, existing.RoleRef, existing.Subjects, tu, ar, TalosManifestSyncClusterRoleName, syncSA) {
 				return nil
 			}
-			return fmt.Errorf("existing ClusterRoleBinding %s does not match TalosUpgrade %s/%s", bindingName, tu.Namespace, tu.Name)
+			if existing.Labels[k8sprovider.LabelManagedBy] == k8sprovider.ManagedByValue &&
+				existing.Labels[LabelTalosManifestSync] == "true" {
+				_ = r.deleteBinding(ctx, &existing)
+			}
+			return fmt.Errorf("%w: ClusterRoleBinding %s for TalosUpgrade %s/%s", errManifestSyncBindingBad, bindingName, tu.Namespace, tu.Name)
 		}
 		return err
 	}
@@ -962,17 +1601,22 @@ func (r *TalosManifestSyncReconciler) ensureKubeSystemRoleBinding(
 	ctx context.Context,
 	tu *v1alpha1.TalosUpgrade,
 	ar *v1alpha1.AccessRequest,
-	providerSA v1alpha1.ServiceAccountReference,
+	syncSA v1alpha1.ServiceAccountReference,
 	bindingName string,
+	expiresAt time.Time,
 ) error {
 	var existing rbacv1.RoleBinding
 	key := types.NamespacedName{Namespace: TalosManifestSyncNamespace, Name: bindingName}
 	err := r.reader().Get(ctx, key, &existing)
 	if err == nil {
-		if manifestSyncBindingMatches(existing.Labels, existing.RoleRef, existing.Subjects, tu, ar, TalosManifestSyncKubeSystemRoleName, providerSA) {
+		if manifestSyncBindingMatches(existing.Labels, existing.RoleRef, existing.Subjects, tu, ar, TalosManifestSyncKubeSystemRoleName, syncSA) {
 			return nil
 		}
-		return fmt.Errorf("existing RoleBinding %s/%s does not match TalosUpgrade %s/%s", TalosManifestSyncNamespace, bindingName, tu.Namespace, tu.Name)
+		if existing.Labels[k8sprovider.LabelManagedBy] == k8sprovider.ManagedByValue &&
+			existing.Labels[LabelTalosManifestSync] == "true" {
+			_ = r.deleteBinding(ctx, &existing)
+		}
+		return fmt.Errorf("%w: RoleBinding %s/%s for TalosUpgrade %s/%s", errManifestSyncBindingBad, TalosManifestSyncNamespace, bindingName, tu.Namespace, tu.Name)
 	}
 	if !apierrors.IsNotFound(err) {
 		return err
@@ -980,12 +1624,10 @@ func (r *TalosManifestSyncReconciler) ensureKubeSystemRoleBinding(
 
 	rb := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      bindingName,
-			Namespace: TalosManifestSyncNamespace,
-			Labels:    manifestSyncBindingLabels(tu, ar),
-			Annotations: map[string]string{
-				k8sprovider.AnnotationReason: ar.Spec.Reason,
-			},
+			Name:        bindingName,
+			Namespace:   TalosManifestSyncNamespace,
+			Labels:      manifestSyncBindingLabels(tu, ar),
+			Annotations: manifestSyncBindingAnnotations(ar, expiresAt),
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: rbacv1.GroupName,
@@ -994,8 +1636,8 @@ func (r *TalosManifestSyncReconciler) ensureKubeSystemRoleBinding(
 		},
 		Subjects: []rbacv1.Subject{{
 			Kind:      rbacv1.ServiceAccountKind,
-			Name:      providerSA.Name,
-			Namespace: providerSA.Namespace,
+			Name:      syncSA.Name,
+			Namespace: syncSA.Namespace,
 		}},
 	}
 	if err := r.Create(ctx, rb); err != nil {
@@ -1003,17 +1645,23 @@ func (r *TalosManifestSyncReconciler) ensureKubeSystemRoleBinding(
 			if getErr := r.reader().Get(ctx, key, &existing); getErr != nil {
 				return getErr
 			}
-			if manifestSyncBindingMatches(existing.Labels, existing.RoleRef, existing.Subjects, tu, ar, TalosManifestSyncKubeSystemRoleName, providerSA) {
+			if manifestSyncBindingMatches(existing.Labels, existing.RoleRef, existing.Subjects, tu, ar, TalosManifestSyncKubeSystemRoleName, syncSA) {
 				return nil
 			}
-			return fmt.Errorf("existing RoleBinding %s/%s does not match TalosUpgrade %s/%s", TalosManifestSyncNamespace, bindingName, tu.Namespace, tu.Name)
+			if existing.Labels[k8sprovider.LabelManagedBy] == k8sprovider.ManagedByValue &&
+				existing.Labels[LabelTalosManifestSync] == "true" {
+				_ = r.deleteBinding(ctx, &existing)
+			}
+			return fmt.Errorf("%w: RoleBinding %s/%s for TalosUpgrade %s/%s", errManifestSyncBindingBad, TalosManifestSyncNamespace, bindingName, tu.Namespace, tu.Name)
 		}
 		return err
 	}
 	return nil
 }
 
-func (r *TalosManifestSyncReconciler) revokeBindingsForUpgrade(ctx context.Context, uid types.UID) (bool, error) {
+// revokeNamedBindingsForUID deletes the exact deterministic ClusterRoleBinding
+// and kube-system RoleBinding by name FIRST without requiring any List call.
+func (r *TalosManifestSyncReconciler) revokeNamedBindingsForUID(ctx context.Context, uid types.UID) (bool, error) {
 	if uid == "" {
 		return false, nil
 	}
@@ -1021,42 +1669,39 @@ func (r *TalosManifestSyncReconciler) revokeBindingsForUpgrade(ctx context.Conte
 	defer cancel()
 
 	var deleted bool
+	var errs []error
 	bindingName := ManifestSyncBindingName(uid)
 
 	var crb rbacv1.ClusterRoleBinding
 	if err := r.reader().Get(delCtx, types.NamespacedName{Name: bindingName}, &crb); err == nil {
 		if manifestSyncBindingOwnedBy(crb.Labels, uid) {
 			if delErr := r.deleteBinding(delCtx, &crb); delErr != nil {
-				return deleted, delErr
+				errs = append(errs, delErr)
+			} else {
+				deleted = true
 			}
-			deleted = true
 		}
 	} else if !apierrors.IsNotFound(err) {
-		return deleted, err
+		errs = append(errs, err)
 	}
 
 	var rb rbacv1.RoleBinding
 	if err := r.reader().Get(delCtx, types.NamespacedName{Namespace: TalosManifestSyncNamespace, Name: bindingName}, &rb); err == nil {
 		if manifestSyncBindingOwnedBy(rb.Labels, uid) {
 			if delErr := r.deleteBinding(delCtx, &rb); delErr != nil {
-				return deleted, delErr
+				errs = append(errs, delErr)
+			} else {
+				deleted = true
 			}
-			deleted = true
 		}
 	} else if !apierrors.IsNotFound(err) {
-		return deleted, err
+		errs = append(errs, err)
 	}
 
-	sel := labels.SelectorFromSet(labels.Set{
-		k8sprovider.LabelManagedBy: k8sprovider.ManagedByValue,
-		LabelTalosManifestSync:     "true",
-		LabelTalosUpgradeUID:       string(uid),
-	})
-	swept, err := r.cleanupBindingsBySelector(delCtx, sel, "")
-	if swept {
-		deleted = true
+	if len(errs) > 0 {
+		return deleted, errors.Join(errs...)
 	}
-	return deleted, err
+	return deleted, nil
 }
 
 func (r *TalosManifestSyncReconciler) cleanupBindingsForName(ctx context.Context, namespace, name string, keepUID types.UID) error {
@@ -1132,35 +1777,35 @@ func equalBindingStatus(a, b *v1alpha1.TalosManifestSyncBindingStatus) bool {
 // setBindingStatus updates ONLY status.manifestSyncBinding via a merge patch
 // against a fresh uncached read so jita-controller never modifies
 // provider-owned status fields (enforced by the jita-talosupgrade VAP).
+// Returns errUpgradeGoneOrReplaced if the TalosUpgrade disappeared or changed
+// UID so callers can roll back published bindings immediately.
 func (r *TalosManifestSyncReconciler) setBindingStatus(
 	ctx context.Context,
 	tu *v1alpha1.TalosUpgrade,
 	desired *v1alpha1.TalosManifestSyncBindingStatus,
 ) error {
-	if equalBindingStatus(tu.Status.ManifestSyncBinding, desired) {
-		return nil
-	}
 	writeCtx, cancel := rollbackContext(ctx)
 	defer cancel()
 
 	var latest v1alpha1.TalosUpgrade
 	if err := r.reader().Get(writeCtx, client.ObjectKeyFromObject(tu), &latest); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil
+			return errUpgradeGoneOrReplaced
 		}
 		return err
 	}
 	if latest.UID != tu.UID {
-		return nil
+		return errUpgradeGoneOrReplaced
 	}
 	if equalBindingStatus(latest.Status.ManifestSyncBinding, desired) {
+		tu.Status.ManifestSyncBinding = latest.Status.ManifestSyncBinding
 		return nil
 	}
 	base := latest.DeepCopy()
 	latest.Status.ManifestSyncBinding = desired.DeepCopy()
 	if err := r.Status().Patch(writeCtx, &latest, client.MergeFrom(base)); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil
+			return errUpgradeGoneOrReplaced
 		}
 		return err
 	}

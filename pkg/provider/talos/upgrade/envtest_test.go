@@ -1347,28 +1347,39 @@ cluster:
 	assertOnlySSARNonReads("after aborted pre-kubelet rollout")
 
 	// Helper simulating jita-controller transiently binding and revoking the
-	// shipped manifest-sync ClusterRoles strictly for the manifest-sync phase.
+	// shipped manifest-sync ClusterRoles for the dedicated
+	// jita-system/jita-talos-manifest-sync ServiceAccount strictly during the
+	// manifest-sync phase.
+	syncSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: controller.TalosManifestSyncServiceAccountName, Namespace: controller.TalosManifestSyncServiceAccountNamespace}}
+	if err := admin.Create(ctx, syncSA); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("create manifest-sync SA: %v", err)
+	}
+	syncSACfg := rest.CopyConfig(cfg)
+	syncSACfg.Impersonate = rest.ImpersonationConfig{
+		UserName: controller.TalosManifestSyncUsername,
+		Groups:   []string{"system:authenticated", "system:serviceaccounts", "system:serviceaccounts:jita-system"},
+	}
 	var syncPhaseBindingsCreated, syncPhaseBindingsRemoved int
-	transientSyncHook := func(syncCtx context.Context) (func(error) error, error) {
+	transientSyncHook := func(syncCtx context.Context) (*rest.Config, func(error) error, error) {
 		crb := &rbacv1.ClusterRoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-sync-test"},
 			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: controller.TalosManifestSyncClusterRoleName},
-			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "jita-talos-provider", Namespace: "jita-system"}},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: controller.TalosManifestSyncServiceAccountName, Namespace: controller.TalosManifestSyncServiceAccountNamespace}},
 		}
 		rb := &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-sync-test", Namespace: "kube-system"},
 			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: controller.TalosManifestSyncKubeSystemRoleName},
-			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "jita-talos-provider", Namespace: "jita-system"}},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: controller.TalosManifestSyncServiceAccountName, Namespace: controller.TalosManifestSyncServiceAccountNamespace}},
 		}
 		if err := admin.Create(syncCtx, crb); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := admin.Create(syncCtx, rb); err != nil {
 			_ = admin.Delete(syncCtx, crb)
-			return nil, err
+			return nil, nil, err
 		}
 		syncPhaseBindingsCreated++
-		return func(error) error {
+		return syncSACfg, func(error) error {
 			_ = admin.Delete(context.WithoutCancel(syncCtx), rb)
 			_ = admin.Delete(context.WithoutCancel(syncCtx), crb)
 			syncPhaseBindingsRemoved++

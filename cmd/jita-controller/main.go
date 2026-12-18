@@ -9,6 +9,7 @@ import (
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -138,6 +139,10 @@ func main() {
 		setupLog.Error(err, "add corev1 to scheme")
 		os.Exit(1)
 	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		setupLog.Error(err, "add appsv1 to scheme")
+		os.Exit(1)
+	}
 	if err := rbacv1.AddToScheme(scheme); err != nil {
 		setupLog.Error(err, "add rbacv1 to scheme")
 		os.Exit(1)
@@ -185,6 +190,7 @@ func main() {
 			manifestSyncBinder := &controller.TalosManifestSyncReconciler{
 				Client:        mgr.GetClient(),
 				APIReader:     mgr.GetAPIReader(),
+				RestConfig:    mgr.GetConfig(),
 				GrantVerifier: reconciler,
 				Namespace:     namespace,
 			}
@@ -197,6 +203,7 @@ func main() {
 			upgradeReconciler := &talosupgrade.Reconciler{
 				Client:           mgr.GetClient(),
 				APIReader:        mgr.GetAPIReader(),
+				KubeConfig:       mgr.GetConfig(),
 				UpgradeNamespace: namespace,
 				EtcdSnapshotDir:  talosEtcdSnapshotDir,
 				GrantVerifier:    reconciler,

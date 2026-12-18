@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -29,6 +30,7 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/pkg/provider"
+	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
 
 const (
@@ -253,6 +255,14 @@ func CacheOptions(namespace string, providers ...provider.Provider) cache.Option
 		},
 	}
 	for _, p := range providers {
+		if _, ok := p.(*k8sprovider.Provider); ok {
+			opts.ByObject[&admissionregistrationv1.ValidatingAdmissionPolicy{}] = cache.ByObject{
+				Field: fields.OneTermEqualSelector("metadata.name", TalosManifestSyncPolicyName),
+			}
+			opts.ByObject[&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}] = cache.ByObject{
+				Field: fields.OneTermEqualSelector("metadata.name", TalosManifestSyncPolicyName),
+			}
+		}
 		if cc, ok := p.(provider.CacheConfigurer); ok {
 			cc.ConfigureCache(&opts)
 		}

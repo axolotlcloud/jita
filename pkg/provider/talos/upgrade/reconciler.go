@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -110,6 +111,7 @@ type authorizedContext struct {
 type Reconciler struct {
 	client.Client
 	APIReader                  client.Reader
+	KubeConfig                 *rest.Config
 	UpgradeNamespace           string
 	EtcdSnapshotDir            string
 	ClientFactory              ClientFactory
@@ -171,6 +173,16 @@ func (r *Reconciler) manifestSyncReleaseTimeout() time.Duration {
 		return r.ManifestSyncReleaseTimeout
 	}
 	return defaultManifestSyncReleaseTimeout
+}
+
+func (r *Reconciler) kubeConfig() *rest.Config {
+	if r.KubeConfig != nil {
+		return r.KubeConfig
+	}
+	if lf, ok := r.ClientFactory.(*LiveClientFactory); ok && lf != nil {
+		return lf.KubeConfig
+	}
+	return nil
 }
 
 // verifyLiveAuthorizationWithWait retries transient errAwaitingValidation for
@@ -3912,7 +3924,7 @@ func (r *Reconciler) callUpgradeK8s(
 	}
 
 	var authorizeMutation func(context.Context) error
-	var beginManifestSync func(context.Context) (func(error) error, error)
+	var beginManifestSync func(context.Context) (*rest.Config, func(error) error, error)
 	if !dryRun {
 		authorizeMutation = func(mutCtx context.Context) error {
 			liveAuth, vErr := r.verifyLiveAuthorizationWithWait(mutCtx, u, auth.expiresAt)
@@ -3924,7 +3936,7 @@ func (r *Reconciler) callUpgradeK8s(
 			}
 			return r.checkClusterHealth(mutCtx, u, liveAuth)
 		}
-		beginManifestSync = func(syncCtx context.Context) (func(error) error, error) {
+		beginManifestSync = func(syncCtx context.Context) (*rest.Config, func(error) error, error) {
 			return r.beginManifestSync(syncCtx, u, auth.expiresAt)
 		}
 	}
@@ -3950,13 +3962,20 @@ func (r *Reconciler) beginManifestSync(
 	ctx context.Context,
 	u *v1alpha1.TalosUpgrade,
 	grantExpiresAt time.Time,
-) (func(error) error, error) {
+) (*rest.Config, func(error) error, error) {
 	liveAuth, err := r.verifyLiveAuthorizationWithWait(ctx, u, grantExpiresAt)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !r.now().Before(liveAuth.expiresAt) {
-		return nil, fmt.Errorf("%w: grant expired before UpgradeK8s manifest sync", errRequestCancelled)
+		return nil, nil, fmt.Errorf("%w: grant expired before UpgradeK8s manifest sync", errRequestCancelled)
+	}
+
+	// Mint a short-lived TokenRequest token strictly for the dedicated
+	// jita-system/jita-talos-manifest-sync ServiceAccount (zero standing RBAC).
+	syncCfg, syncCS, err := mintManifestSyncRestConfig(ctx, r.kubeConfig(), r.now(), liveAuth.expiresAt)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	started := metav1.NewTime(r.now().Truncate(time.Second))
@@ -3966,7 +3985,7 @@ func (r *Reconciler) beginManifestSync(
 		Message:   "waiting for jita-controller to provision transient manifest-sync RBAC bindings",
 	}
 	if err := r.patchManifestSyncStatus(ctx, u, activeStatus); err != nil {
-		return nil, fmt.Errorf("enter manifest-sync phase: %w", err)
+		return nil, nil, fmt.Errorf("enter manifest-sync phase: %w", err)
 	}
 
 	release := func(syncErr error) error {
@@ -3989,34 +4008,31 @@ func (r *Reconciler) beginManifestSync(
 			return pErr
 		}
 
-		// Wait until jita-controller confirms the transient bindings are gone
-		// (or none were ever created).
+		// Poll actual Kubernetes RBAC authorization via SSAR as the dedicated
+		// sync ServiceAccount until ALL transient write probes are denied.
+		// Status is read only for diagnostics and ResourceVersion refresh.
 		pollEvery := manifestSyncPollInterval
 		if p := r.pollInterval(); p > 0 && p < pollEvery {
 			pollEvery = p
 		}
 		for {
 			var latest v1alpha1.TalosUpgrade
-			getErr := r.reader().Get(relCtx, client.ObjectKeyFromObject(u), &latest)
-			if apierrors.IsNotFound(getErr) {
-				return nil
-			}
-			if getErr == nil {
-				if latest.UID != u.UID {
-					return nil
-				}
+			if getErr := r.reader().Get(relCtx, client.ObjectKeyFromObject(u), &latest); getErr == nil && latest.UID == u.UID {
 				u.ResourceVersion = latest.ResourceVersion
 				u.Status.ManifestSyncBinding = latest.Status.ManifestSyncBinding.DeepCopy()
-				if latest.Status.ManifestSyncBinding == nil ||
-					latest.Status.ManifestSyncBinding.State != v1alpha1.TalosManifestSyncBindingBound {
-					return nil
-				}
+			}
+			revoked, ssarErr := checkManifestSyncSSAR(relCtx, syncCS, false)
+			if ssarErr == nil && revoked {
+				return nil
 			}
 			timer := time.NewTimer(pollEvery)
 			select {
 			case <-relCtx.Done():
 				timer.Stop()
-				return fmt.Errorf("timed out waiting for jita-controller to revoke manifest-sync RBAC bindings: %w", relCtx.Err())
+				if ssarErr != nil {
+					return fmt.Errorf("timed out confirming manifest-sync RBAC revocation via SSAR (last error: %w): %w", ssarErr, relCtx.Err())
+				}
+				return fmt.Errorf("timed out waiting for manifest-sync RBAC revocation to take effect in SSAR: %w", relCtx.Err())
 			case <-timer.C:
 			}
 		}
@@ -4029,7 +4045,7 @@ func (r *Reconciler) beginManifestSync(
 	if waitTimeout <= 0 {
 		cancelErr := fmt.Errorf("%w: grant expired while waiting for manifest-sync RBAC bindings", errRequestCancelled)
 		_ = release(cancelErr)
-		return nil, cancelErr
+		return nil, nil, cancelErr
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
 	defer cancel()
@@ -4040,41 +4056,47 @@ func (r *Reconciler) beginManifestSync(
 	}
 	for {
 		var latest v1alpha1.TalosUpgrade
+		var boundByController bool
 		if err := r.reader().Get(waitCtx, client.ObjectKeyFromObject(u), &latest); err != nil {
 			if apierrors.IsNotFound(err) {
 				_ = release(errUpgradeReplaced)
-				return nil, fmt.Errorf("%w: %w", errRequestCancelled, errUpgradeReplaced)
+				return nil, nil, fmt.Errorf("%w: %w", errRequestCancelled, errUpgradeReplaced)
 			}
 			if waitCtx.Err() != nil {
 				waitErr := fmt.Errorf("timed out waiting for jita-controller to provision manifest-sync RBAC bindings: %w", waitCtx.Err())
 				_ = release(waitErr)
-				return nil, waitErr
+				return nil, nil, waitErr
 			}
 		} else {
 			if latest.UID != u.UID || !latest.DeletionTimestamp.IsZero() {
 				_ = release(errUpgradeReplaced)
-				return nil, fmt.Errorf("%w: %w", errRequestCancelled, errUpgradeReplaced)
+				return nil, nil, fmt.Errorf("%w: %w", errRequestCancelled, errUpgradeReplaced)
 			}
 			u.ResourceVersion = latest.ResourceVersion
 			u.Status.ManifestSyncBinding = latest.Status.ManifestSyncBinding.DeepCopy()
 			if b := latest.Status.ManifestSyncBinding; b != nil {
 				switch b.State {
 				case v1alpha1.TalosManifestSyncBindingBound:
-					return release, nil
+					boundByController = true
 				case v1alpha1.TalosManifestSyncBindingRefused:
 					refuseErr := fmt.Errorf("manifest-sync RBAC bindings refused (%s): %s", b.Reason, b.Message)
 					_ = release(refuseErr)
-					return nil, refuseErr
+					return nil, nil, refuseErr
 				case v1alpha1.TalosManifestSyncBindingRevoked:
-					// Ignore a stale Revoked state from a previous step only if
-					// it wasn't for this active attempt; once an active attempt
-					// is revoked (e.g. Expired), fail closed.
-					if b.Reason != "" && b.Reason != "ManifestSyncEnded" {
-						revErr := fmt.Errorf("manifest-sync RBAC bindings revoked (%s): %s", b.Reason, b.Message)
-						_ = release(revErr)
-						return nil, revErr
-					}
+					revErr := fmt.Errorf("manifest-sync RBAC bindings revoked (%s): %s", b.Reason, b.Message)
+					_ = release(revErr)
+					return nil, nil, revErr
 				}
+			}
+		}
+
+		// Require BOTH controller sign-off (Bound, proving policy verification
+		// and dryRun enforcement probes passed) AND live SSAR confirmation that
+		// kube-apiserver's RBAC authorizer actually permits the sync SA writes.
+		if boundByController {
+			allowed, ssarErr := checkManifestSyncSSAR(waitCtx, syncCS, true)
+			if ssarErr == nil && allowed {
+				return syncCfg, release, nil
 			}
 		}
 
@@ -4082,9 +4104,9 @@ func (r *Reconciler) beginManifestSync(
 		select {
 		case <-waitCtx.Done():
 			timer.Stop()
-			waitErr := fmt.Errorf("timed out waiting for jita-controller to provision manifest-sync RBAC bindings: %w", waitCtx.Err())
+			waitErr := fmt.Errorf("timed out waiting for manifest-sync RBAC bindings to become active in SSAR: %w", waitCtx.Err())
 			_ = release(waitErr)
-			return nil, waitErr
+			return nil, nil, waitErr
 		case <-timer.C:
 		}
 	}

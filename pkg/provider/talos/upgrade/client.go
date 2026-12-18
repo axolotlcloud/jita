@@ -96,9 +96,12 @@ type UpgradeK8sRequest struct {
 	// BeginManifestSync is invoked strictly during the live UpgradeK8s
 	// bootstrap manifest-sync phase (after all control-plane static pods and
 	// kubelets have converged) to request transient manifest-sync RBAC
-	// bindings from jita-controller and return a release callback that removes
-	// them before post-rollout convergence runs.
-	BeginManifestSync func(ctx context.Context) (release func(syncErr error) error, err error)
+	// bindings from jita-controller for the dedicated
+	// jita-system/jita-talos-manifest-sync ServiceAccount, return a
+	// TokenRequest-backed *rest.Config for that identity once SSAR confirms
+	// acquisition, and return a release callback that waits until SSAR confirms
+	// revocation before post-rollout convergence runs.
+	BeginManifestSync func(ctx context.Context) (syncRestCfg *rest.Config, release func(syncErr error) error, err error)
 }
 
 // NodeBootProof proves both node identity (hardware UUID and hostname) and
