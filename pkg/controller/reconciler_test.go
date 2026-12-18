@@ -3232,39 +3232,31 @@ func TestWebRBACManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create impersonated kubernetes clientset: %v", err)
 	}
-	leaseCtx, cancelLease := context.WithCancel(ctx)
 	acquired := make(chan struct{})
 	var acquiredOnce sync.Once
-	leaseDone := make(chan struct{})
-	go func() {
-		defer close(leaseDone)
-		web.RunNotificationLeaderElection(leaseCtx, web.LeaderElectionConfig{
-			Client:         webKube.CoordinationV1(),
-			LeaseName:      web.DefaultLeaderElectionID,
-			LeaseNamespace: web.DefaultLeaderElectionNamespace,
-			Identity:       "jita-web-rbac-test",
-			LeaseDuration:  2 * time.Second,
-			RenewDeadline:  1 * time.Second,
-			RetryPeriod:    100 * time.Millisecond,
-			OnLeadingChanged: func(leading bool) {
-				if leading {
-					acquiredOnce.Do(func() { close(acquired) })
-				}
-			},
-		})
-	}()
+	leader := web.StartNotificationLeader(nil, web.LeaderElectionConfig{
+		Client:         webKube.CoordinationV1(),
+		LeaseName:      web.DefaultLeaderElectionID,
+		LeaseNamespace: web.DefaultLeaderElectionNamespace,
+		Identity:       "jita-web-rbac-test",
+		LeaseDuration:  2 * time.Second,
+		RenewDeadline:  1 * time.Second,
+		RetryPeriod:    100 * time.Millisecond,
+		OnLeadingChanged: func(leadCtx context.Context) {
+			if leadCtx != nil {
+				acquiredOnce.Do(func() { close(acquired) })
+			}
+		},
+	})
 	select {
 	case <-acquired:
 	case <-time.After(10 * time.Second):
-		cancelLease()
+		leader.Shutdown(ctx, nil, nil, nil)
 		t.Fatal("web failed to acquire its notification Lease with shipped RBAC")
 	}
-	cancelLease()
-	select {
-	case <-leaseDone:
-	case <-time.After(10 * time.Second):
-		t.Fatal("web timed out releasing its notification Lease")
-	}
+	shutdownCtx, cancelShutdown := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelShutdown()
+	leader.Shutdown(shutdownCtx, nil, nil, nil)
 
 	var curNotifLease coordinationv1.Lease
 	if err := adminClient.Get(ctx, types.NamespacedName{Namespace: "jita-system", Name: web.DefaultLeaderElectionID}, &curNotifLease); err != nil {

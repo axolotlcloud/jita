@@ -3,6 +3,8 @@ package notify
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -46,6 +48,10 @@ type Event struct {
 	DecidedByName string
 	URL           string
 	Time          time.Time
+	// DeliveryID is a stable identifier reused across retries of the same
+	// event (sent as X-Jita-Delivery by generic webhooks). When empty,
+	// Dispatcher generates one per event before starting delivery attempts.
+	DeliveryID string
 }
 
 // Notifier delivers an event to one destination.
@@ -57,16 +63,24 @@ type Notifier interface {
 // Result reports the outcome of one delivery, for metrics.
 type Result func(notifier string, kind EventKind, err error)
 
+type dispatchItem struct {
+	ctx context.Context
+	ev  Event
+}
+
 // Dispatcher delivers events asynchronously so a slow endpoint never blocks
-// the caller. Events are dropped when the queue is full.
+// the caller. Events are dropped when the queue is full or when their context
+// is cancelled (for example, on leadership loss).
 type Dispatcher struct {
-	notifiers []Notifier
-	queue     chan Event
-	log       *slog.Logger
-	result    Result
-	attempts  int
-	backoff   time.Duration
-	wg        sync.WaitGroup
+	notifiers  []Notifier
+	queue      chan dispatchItem
+	log        *slog.Logger
+	result     Result
+	attempts   int
+	backoff    time.Duration
+	wg         sync.WaitGroup
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
 
 	// mu guards closed so Send never writes to the closed queue.
 	mu     sync.RWMutex
@@ -75,13 +89,16 @@ type Dispatcher struct {
 
 // NewDispatcher starts a dispatcher for notifiers.
 func NewDispatcher(log *slog.Logger, result Result, notifiers ...Notifier) *Dispatcher {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	d := &Dispatcher{
-		notifiers: notifiers,
-		queue:     make(chan Event, 256),
-		log:       log,
-		result:    result,
-		attempts:  3,
-		backoff:   time.Second,
+		notifiers:  notifiers,
+		queue:      make(chan dispatchItem, 256),
+		log:        log,
+		result:     result,
+		attempts:   3,
+		backoff:    time.Second,
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
 	}
 	d.wg.Add(1)
 	go d.run()
@@ -91,9 +108,22 @@ func NewDispatcher(log *slog.Logger, result Result, notifiers ...Notifier) *Disp
 // Enabled reports whether any notifier is configured.
 func (d *Dispatcher) Enabled() bool { return d != nil && len(d.notifiers) > 0 }
 
-// Send queues ev for delivery.
+// Send queues ev for delivery without a per-event cancellation context.
 func (d *Dispatcher) Send(ev Event) {
+	d.SendContext(context.Background(), ev)
+}
+
+// SendContext queues ev for delivery tied to ctx. If ctx is cancelled before
+// or during delivery, queued sends are dropped and in-flight attempts and
+// retry waits are cancelled.
+func (d *Dispatcher) SendContext(ctx context.Context, ev Event) {
 	if !d.Enabled() {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	d.mu.RLock()
@@ -103,7 +133,7 @@ func (d *Dispatcher) Send(ev Event) {
 		return
 	}
 	select {
-	case d.queue <- ev:
+	case d.queue <- dispatchItem{ctx: ctx, ev: ev}:
 	default:
 		d.log.Warn("notification queue is full; dropping event", "event", ev.Kind, "request", ev.Name)
 		for _, n := range d.notifiers {
@@ -113,7 +143,8 @@ func (d *Dispatcher) Send(ev Event) {
 }
 
 // Close stops accepting events and waits up to ctx's deadline for queued
-// events to be delivered.
+// events to be delivered. If ctx expires before draining completes, remaining
+// attempts and retry waits are cancelled and joined before Close returns.
 func (d *Dispatcher) Close(ctx context.Context) {
 	d.mu.Lock()
 	if !d.closed {
@@ -127,30 +158,54 @@ func (d *Dispatcher) Close(ctx context.Context) {
 	case <-done:
 	case <-ctx.Done():
 		d.log.Warn("stopped before delivering all notifications")
+		d.stopCancel()
+		<-done
 	}
+	d.stopCancel()
 }
 
 func (d *Dispatcher) run() {
 	defer d.wg.Done()
-	for ev := range d.queue {
+	for item := range d.queue {
+		if item.ctx.Err() != nil || d.stopCtx.Err() != nil {
+			continue
+		}
+		ev := item.ev
+		if ev.DeliveryID == "" {
+			ev.DeliveryID = newDeliveryID()
+		}
+		deliverCtx, cancel := mergeCancel(item.ctx, d.stopCtx)
 		for _, n := range d.notifiers {
-			err := d.deliver(n, ev)
+			if deliverCtx.Err() != nil {
+				break
+			}
+			err := d.deliver(deliverCtx, n, ev)
+			if deliverCtx.Err() != nil {
+				break
+			}
 			d.report(n.Name(), ev.Kind, err)
 			if err != nil {
 				d.log.Error("notification failed", "notifier", n.Name(), "event", ev.Kind, "request", ev.Name, "error", err.Error())
 			}
 		}
+		cancel()
 	}
 }
 
-func (d *Dispatcher) deliver(n Notifier, ev Event) error {
+func (d *Dispatcher) deliver(ctx context.Context, n Notifier, ev Event) error {
 	var err error
 	for attempt := 1; attempt <= d.attempts; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err = n.Notify(ctx, ev)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = n.Notify(attemptCtx, ev)
 		cancel()
 		if err == nil {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		var re *retryableError
 		if !errors.As(err, &re) || attempt == d.attempts {
@@ -160,9 +215,30 @@ func (d *Dispatcher) deliver(n Notifier, ev Event) error {
 		if re.after > 0 {
 			wait = min(re.after, 30*time.Second)
 		}
-		time.Sleep(wait)
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
 	}
 	return err
+}
+
+func mergeCancel(base, extra context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(base)
+	stop := context.AfterFunc(extra, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func newDeliveryID() string {
+	id := make([]byte, 16)
+	_, _ = rand.Read(id)
+	return hex.EncodeToString(id)
 }
 
 func (d *Dispatcher) report(name string, kind EventKind, err error) {

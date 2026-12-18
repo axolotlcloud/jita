@@ -3,7 +3,6 @@ package notify
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -97,13 +96,15 @@ func (w *Webhook) Notify(ctx context.Context, ev Event) error {
 	if err != nil {
 		return err
 	}
-	id := make([]byte, 16)
-	_, _ = rand.Read(id)
+	deliveryID := ev.DeliveryID
+	if deliveryID == "" {
+		deliveryID = newDeliveryID()
+	}
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	h := http.Header{
 		"Content-Type":     {"application/json"},
 		"X-Jita-Event":     {string(ev.Kind)},
-		"X-Jita-Delivery":  {hex.EncodeToString(id)},
+		"X-Jita-Delivery":  {deliveryID},
 		"X-Jita-Timestamp": {ts},
 	}
 	if len(w.secret) > 0 {

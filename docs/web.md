@@ -157,7 +157,9 @@ Signing out revokes the session in the replica's memory, which does not survive 
 
 `jita-web` can send notifications when a request arrives (`request.created`) and when it is approved, denied, or revoked (`request.decided`).
 
-When notifications are configured and `--leader-elect` is enabled (the default), replicas coordinate through the pre-created `jita-web-notifications` `Lease` in `jita-system` (`deploy/web/lease.yaml`). Every replica serves the UI and SSE streams, but only the replica holding the `Lease` queues and sends notifications. Delivery is at-most-once: a replica that takes over leadership processes only live transitions observed after it becomes leader and never replays pre-existing requests, so a failover or crash can drop notifications in flight rather than send duplicates. On graceful shutdown (`SIGTERM`), the leader stops accepting new notification events, drains its worker, releases the `Lease` so another replica takes over promptly, and finishes sending already-queued notifications before exiting.
+When notifications are configured and `--leader-elect` is enabled (the default), replicas coordinate through the pre-created `jita-web-notifications` `Lease` in `jita-system` (`deploy/web/lease.yaml`). Every replica serves the UI and SSE streams, while only the replica holding the `Lease` queues and sends notifications.
+
+Notifications are best-effort: normally each transition is sent once, but a failover, queue overflow, or ambiguous HTTP retry can rarely drop or duplicate a notification. Generic webhook retries reuse the same `X-Jita-Delivery` ID so receivers can deduplicate them. On graceful shutdown (`SIGTERM`), the leader stops accepting new notification events, drains both the worker queue and in-flight HTTP deliveries while still holding and renewing the `Lease` (up to the `15s` shutdown drain deadline), and then explicitly releases the `Lease` after confirming it still holds it. On involuntary leadership loss, in-flight attempts and retry waits are cancelled, queued sends are dropped, and the `Lease` is left to expire.
 
 ### Discord
 
@@ -209,7 +211,7 @@ Webhook requests include these headers:
 | Header | Description |
 | --- | --- |
 | `X-Jita-Event` | Event name (`request.created` or `request.decided`). |
-| `X-Jita-Delivery` | Random 16-byte hex delivery ID for deduplication. |
+| `X-Jita-Delivery` | Random 16-byte hex delivery ID, reused across retries of the same event for deduplication. |
 | `X-Jita-Timestamp` | Unix timestamp in seconds when the delivery was sent. |
 | `X-Jita-Signature-256` | Present when `secretFile` is set: `sha256=` followed by the hex HMAC-SHA256 of `<timestamp>.<body>`. |
 

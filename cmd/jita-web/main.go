@@ -169,9 +169,6 @@ func run() error {
 		return err
 	}
 
-	leaseCtx, cancelLease := context.WithCancel(context.Background())
-	defer cancelLease()
-
 	errCh := make(chan error, 3)
 	go func() { errCh <- cl.Start(informerCtx) }()
 	go func() {
@@ -180,26 +177,16 @@ func run() error {
 			log.Info("cache synced")
 		}
 	}()
-	var leaseDone chan struct{}
+	var leader *web.NotificationLeader
 	if useLeaderElection {
-		identity := web.NewLeaderIdentity()
-		leaseDone = make(chan struct{})
-		go func() {
-			defer close(leaseDone)
-			select {
-			case <-synced:
-			case <-leaseCtx.Done():
-				return
-			}
-			web.RunNotificationLeaderElection(leaseCtx, web.LeaderElectionConfig{
-				Client:           kubeClient.CoordinationV1(),
-				LeaseName:        leaderElectionID,
-				LeaseNamespace:   leaderElectionNamespace,
-				Identity:         identity,
-				Logger:           log.With("component", "leaderelection"),
-				OnLeadingChanged: srv.SetNotificationLeader,
-			})
-		}()
+		leader = web.StartNotificationLeader(synced, web.LeaderElectionConfig{
+			Client:           kubeClient.CoordinationV1(),
+			LeaseName:        leaderElectionID,
+			LeaseNamespace:   leaderElectionNamespace,
+			Identity:         web.NewLeaderIdentity(),
+			Logger:           log.With("component", "leaderelection"),
+			OnLeadingChanged: srv.SetNotificationLeadership,
+		})
 	}
 	for name, a := range oidcAuths {
 		go func(source string, auth interface {
@@ -249,27 +236,15 @@ func run() error {
 	}
 
 	stop()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), web.NotificationShutdownTimeout)
 	defer cancel()
 
-	// Stop taking new notification work and drain the background worker while
-	// this replica still holds the lease and the cache is synced.
-	srv.StopNotifications(shutdownCtx)
+	// Stop taking new notification work, drain the worker and dispatcher while
+	// still holding and renewing the Lease, then release the Lease if still held.
+	leader.Shutdown(shutdownCtx, srv, dispatcher, cancelInformer)
 	cancelWorker()
-	cancelInformer()
 
-	// Release the notification lease so another replica can take over promptly.
-	cancelLease()
-	if leaseDone != nil {
-		select {
-		case <-leaseDone:
-		case <-shutdownCtx.Done():
-			log.Warn("timed out waiting for notification lease release")
-		}
-	}
-
-	// End live-update streams so HTTP shutdown doesn't wait for them, then
-	// close the dispatcher to finish delivering already-queued notifications.
+	// End live-update streams so HTTP shutdown doesn't wait for them.
 	cancelBase()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("HTTP shutdown", "error", err.Error())
@@ -277,7 +252,6 @@ func run() error {
 	if metricsSrv != nil {
 		_ = metricsSrv.Shutdown(shutdownCtx)
 	}
-	dispatcher.Close(shutdownCtx)
 	return runErr
 }
 

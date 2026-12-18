@@ -22,7 +22,6 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	applycoordinationv1 "k8s.io/client-go/applyconfigurations/coordination/v1"
 	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
@@ -33,10 +32,13 @@ import (
 // ResourceVersion optimistic concurrency, matching Kubernetes apiserver Lease
 // semantics for multi-replica leader election tests.
 type fakeLeaseStore struct {
-	mu      sync.Mutex
-	leases  map[types.NamespacedName]*coordinationv1.Lease
-	nextRV  uint64
-	updates int
+	mu          sync.Mutex
+	leases      map[types.NamespacedName]*coordinationv1.Lease
+	nextRV      uint64
+	updates     int
+	failUpdates bool
+	onGet       func(store *fakeLeaseStore, ns, name string)
+	onBeforeUpd func(store *fakeLeaseStore, ns, name string, incoming *coordinationv1.Lease)
 }
 
 func newFakeLeaseStore(initial ...*coordinationv1.Lease) *fakeLeaseStore {
@@ -67,6 +69,28 @@ func (s *fakeLeaseStore) holder(ns, name string) string {
 	return *l.Spec.HolderIdentity
 }
 
+func (s *fakeLeaseStore) setFailUpdates(fail bool) {
+	s.mu.Lock()
+	s.failUpdates = fail
+	s.mu.Unlock()
+}
+
+func (s *fakeLeaseStore) setHolder(ns, name, holder string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	l := s.leases[key].DeepCopy()
+	now := metav1.NewMicroTime(time.Now())
+	dur := int32(15)
+	l.Spec.HolderIdentity = &holder
+	l.Spec.LeaseDurationSeconds = &dur
+	l.Spec.AcquireTime = &now
+	l.Spec.RenewTime = &now
+	l.ResourceVersion = strconv.FormatUint(s.nextRV, 10)
+	s.nextRV++
+	s.leases[key] = l
+}
+
 type fakeLeaseClient struct {
 	store *fakeLeaseStore
 	ns    string
@@ -75,6 +99,12 @@ type fakeLeaseClient struct {
 var leaseGR = schema.GroupResource{Group: coordinationv1.GroupName, Resource: "leases"}
 
 func (c *fakeLeaseClient) Get(_ context.Context, name string, _ metav1.GetOptions) (*coordinationv1.Lease, error) {
+	c.store.mu.Lock()
+	hook := c.store.onGet
+	c.store.mu.Unlock()
+	if hook != nil {
+		hook(c.store, c.ns, name)
+	}
 	c.store.mu.Lock()
 	defer c.store.mu.Unlock()
 	l, ok := c.store.leases[types.NamespacedName{Namespace: c.ns, Name: name}]
@@ -90,7 +120,16 @@ func (c *fakeLeaseClient) Create(_ context.Context, lease *coordinationv1.Lease,
 
 func (c *fakeLeaseClient) Update(_ context.Context, lease *coordinationv1.Lease, _ metav1.UpdateOptions) (*coordinationv1.Lease, error) {
 	c.store.mu.Lock()
+	hook := c.store.onBeforeUpd
+	c.store.mu.Unlock()
+	if hook != nil {
+		hook(c.store, c.ns, lease.Name, lease)
+	}
+	c.store.mu.Lock()
 	defer c.store.mu.Unlock()
+	if c.store.failUpdates {
+		return nil, apierrors.NewServiceUnavailable("simulated lease update failure")
+	}
 	key := types.NamespacedName{Namespace: c.ns, Name: lease.Name}
 	cur, ok := c.store.leases[key]
 	if !ok {
@@ -132,9 +171,8 @@ type testReplica struct {
 	srv          *Server
 	disp         *notify.Dispatcher
 	rec          *recorder
+	leader       *NotificationLeader
 	cancelWorker context.CancelFunc
-	cancelLease  context.CancelFunc
-	leaseDone    chan struct{}
 	closed       bool
 }
 
@@ -146,15 +184,8 @@ func (r *testReplica) shutdown(t *testing.T) {
 	r.closed = true
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	r.srv.StopNotifications(ctx)
+	r.leader.Shutdown(ctx, r.srv, r.disp, nil)
 	r.cancelWorker()
-	r.cancelLease()
-	select {
-	case <-r.leaseDone:
-	case <-ctx.Done():
-		t.Fatalf("replica %s timed out releasing lease", r.id)
-	}
-	r.disp.Close(ctx)
 }
 
 func (r *testReplica) events() []notify.Event {
@@ -163,8 +194,27 @@ func (r *testReplica) events() []notify.Event {
 	return slices.Clone(r.rec.events)
 }
 
-func startTestReplicas(t *testing.T, n int, leaseStore *fakeLeaseStore, cacheReader client.Reader) []*testReplica {
+type replicaTiming struct {
+	leaseDuration time.Duration
+	renewDeadline time.Duration
+	retryPeriod   time.Duration
+}
+
+func startTestReplicasWithNotifier(
+	t *testing.T,
+	n int,
+	leaseStore *fakeLeaseStore,
+	timing replicaTiming,
+	makeNotifier func(id string) (notify.Notifier, *recorder),
+) []*testReplica {
 	t.Helper()
+	if timing.leaseDuration == 0 {
+		timing = replicaTiming{
+			leaseDuration: 2 * time.Second,
+			renewDeadline: 1 * time.Second,
+			retryPeriod:   50 * time.Millisecond,
+		}
+	}
 	scheme := runtime.NewScheme()
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -172,9 +222,6 @@ func startTestReplicas(t *testing.T, n int, leaseStore *fakeLeaseStore, cacheRea
 	baseClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithObjects(testCatalog(), testAccessProvider()).
 		WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}, &v1alpha1.TalosUpgrade{}).Build()
-	if cacheReader == nil {
-		cacheReader = baseClient
-	}
 
 	replicas := make([]*testReplica, n)
 	for i := range n {
@@ -190,11 +237,19 @@ func startTestReplicas(t *testing.T, n int, leaseStore *fakeLeaseStore, cacheRea
 		if err := cfg.setDefaultsAndValidate(); err != nil {
 			t.Fatal(err)
 		}
-		rec := &recorder{}
-		disp := notify.NewDispatcher(slog.New(slog.DiscardHandler), nil, rec)
+		id := fmt.Sprintf("jita-web-%d", i)
+		var notif notify.Notifier
+		var rec *recorder
+		if makeNotifier != nil {
+			notif, rec = makeNotifier(id)
+		} else {
+			rec = &recorder{}
+			notif = rec
+		}
+		disp := notify.NewDispatcher(slog.New(slog.DiscardHandler), nil, notif)
 		srv, err := New(Options{
 			Config:         cfg,
-			Store:          Store{Cache: cacheReader, API: baseClient, Writer: baseClient},
+			Store:          Store{Cache: baseClient, API: baseClient, Writer: baseClient},
 			Authenticators: map[string]Authenticator{testSource: &fakeAuth{}},
 			Notifier:       disp,
 			LeaderElection: true,
@@ -208,31 +263,24 @@ func startTestReplicas(t *testing.T, n int, leaseStore *fakeLeaseStore, cacheRea
 		workerCtx, cancelWorker := context.WithCancel(context.Background())
 		srv.StartNotifications(workerCtx)
 
-		leaseCtx, cancelLease := context.WithCancel(context.Background())
-		leaseDone := make(chan struct{})
-		id := fmt.Sprintf("jita-web-%d", i)
-		go func() {
-			defer close(leaseDone)
-			RunNotificationLeaderElection(leaseCtx, LeaderElectionConfig{
-				Client:           leaseStore,
-				LeaseName:        DefaultLeaderElectionID,
-				LeaseNamespace:   DefaultLeaderElectionNamespace,
-				Identity:         id,
-				LeaseDuration:    2 * time.Second,
-				RenewDeadline:    1 * time.Second,
-				RetryPeriod:      50 * time.Millisecond,
-				OnLeadingChanged: srv.SetNotificationLeader,
-			})
-		}()
+		leader := StartNotificationLeader(nil, LeaderElectionConfig{
+			Client:           leaseStore,
+			LeaseName:        DefaultLeaderElectionID,
+			LeaseNamespace:   DefaultLeaderElectionNamespace,
+			Identity:         id,
+			LeaseDuration:    timing.leaseDuration,
+			RenewDeadline:    timing.renewDeadline,
+			RetryPeriod:      timing.retryPeriod,
+			OnLeadingChanged: srv.SetNotificationLeadership,
+		})
 
 		r := &testReplica{
 			id:           id,
 			srv:          srv,
 			disp:         disp,
 			rec:          rec,
+			leader:       leader,
 			cancelWorker: cancelWorker,
-			cancelLease:  cancelLease,
-			leaseDone:    leaseDone,
 		}
 		t.Cleanup(func() { r.shutdown(t) })
 		replicas[i] = r
@@ -271,6 +319,27 @@ func waitForCondition(t *testing.T, desc string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", desc)
 }
 
+type gatedNotifier struct {
+	mu          sync.Mutex
+	onNotify    func(ctx context.Context, ev notify.Event) error
+	delivered   []notify.Event
+	holdersSeen []string
+}
+
+func (g *gatedNotifier) Name() string { return "gated" }
+
+func (g *gatedNotifier) Notify(ctx context.Context, ev notify.Event) error {
+	if g.onNotify != nil {
+		if err := g.onNotify(ctx, ev); err != nil {
+			return err
+		}
+	}
+	g.mu.Lock()
+	g.delivered = append(g.delivered, ev)
+	g.mu.Unlock()
+	return nil
+}
+
 func TestNotificationLeaderElection(t *testing.T) {
 	newSeededLeaseStore := func() *fakeLeaseStore {
 		return newFakeLeaseStore(&coordinationv1.Lease{
@@ -283,7 +352,7 @@ func TestNotificationLeaderElection(t *testing.T) {
 
 	t.Run("only the leader sends with 3 replicas", func(t *testing.T) {
 		leaseStore := newSeededLeaseStore()
-		replicas := startTestReplicas(t, 3, leaseStore, nil)
+		replicas := startTestReplicasWithNotifier(t, 3, leaseStore, replicaTiming{}, nil)
 		leader := waitForLeader(t, replicas, "")
 
 		// Every replica (including followers) keeps serving the UI/health endpoints.
@@ -350,7 +419,7 @@ func TestNotificationLeaderElection(t *testing.T) {
 
 	t.Run("failover does not resend old requests", func(t *testing.T) {
 		leaseStore := newSeededLeaseStore()
-		replicas := startTestReplicas(t, 3, leaseStore, nil)
+		replicas := startTestReplicasWithNotifier(t, 3, leaseStore, replicaTiming{}, nil)
 		leader1 := waitForLeader(t, replicas, "")
 
 		// Existing request from initial list must not notify on any replica.
@@ -422,36 +491,32 @@ func TestNotificationLeaderElection(t *testing.T) {
 		}
 	})
 
-	t.Run("shutdown drains before releasing lease and closing dispatcher", func(t *testing.T) {
-		scheme := runtime.NewScheme()
-		if err := v1alpha1.AddToScheme(scheme); err != nil {
-			t.Fatal(err)
-		}
-		baseClient := fake.NewClientBuilder().WithScheme(scheme).
-			WithObjects(testCatalog(), testAccessProvider()).
-			WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}, &v1alpha1.TalosUpgrade{}).Build()
-
-		// Gate the background worker on its first catalog read so we can verify
-		// OnRequestEvent stays non-blocking and shutdown drains before releasing
-		// the lease and closing the dispatcher.
-		workerBlocked := make(chan struct{})
-		unblockWorker := make(chan struct{})
-		var blockOnce sync.Once
-		gatedCache := &gatedReader{
-			Reader: baseClient,
-			onGet: func(ctx context.Context) {
-				blockOnce.Do(func() {
-					close(workerBlocked)
+	t.Run("production shutdown drains gated notifier while holding lease then releases", func(t *testing.T) {
+		leaseStore := newSeededLeaseStore()
+		inFirstDelivery := make(chan struct{})
+		unblockDelivery := make(chan struct{})
+		var firstOnce sync.Once
+		var gn *gatedNotifier
+		gn = &gatedNotifier{
+			onNotify: func(ctx context.Context, _ notify.Event) error {
+				firstOnce.Do(func() {
+					close(inFirstDelivery)
 					select {
-					case <-unblockWorker:
+					case <-unblockDelivery:
 					case <-ctx.Done():
 					}
 				})
+				holder := leaseStore.holder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID)
+				gn.mu.Lock()
+				gn.holdersSeen = append(gn.holdersSeen, holder)
+				gn.mu.Unlock()
+				return ctx.Err()
 			},
 		}
 
-		leaseStore := newSeededLeaseStore()
-		replicas := startTestReplicas(t, 1, leaseStore, gatedCache)
+		replicas := startTestReplicasWithNotifier(t, 1, leaseStore, replicaTiming{}, func(string) (notify.Notifier, *recorder) {
+			return gn, &recorder{}
+		})
 		r := replicas[0]
 		waitForLeader(t, replicas, "")
 
@@ -459,7 +524,7 @@ func TestNotificationLeaderElection(t *testing.T) {
 		req2 := testRequest("pod-exec-drain-2", "pod-exec", "app", v1alpha1.PhasePending, "second")
 		req3 := testRequest("pod-exec-drain-3", "pod-exec", "app", v1alpha1.PhasePending, "after stop")
 
-		// Both informer callbacks must return immediately without blocking on the worker.
+		// Informer handler must stay non-blocking while real delivery is gated.
 		doneEnqueue := make(chan struct{})
 		go func() {
 			r.srv.OnRequestEvent(nil, req1, false)
@@ -469,78 +534,159 @@ func TestNotificationLeaderElection(t *testing.T) {
 		select {
 		case <-doneEnqueue:
 		case <-time.After(time.Second):
-			t.Fatal("OnRequestEvent blocked while background notification worker was stalled")
+			t.Fatal("OnRequestEvent blocked while notifier delivery was stalled")
 		}
 		select {
-		case <-workerBlocked:
-		case <-time.After(time.Second):
-			t.Fatal("background worker did not start processing req1")
+		case <-inFirstDelivery:
+		case <-time.After(2 * time.Second):
+			t.Fatal("gated notifier did not start delivering req1")
 		}
 
-		// Begin ordered SIGTERM shutdown while req1 is in-flight and req2 is queued.
-		var mu sync.Mutex
-		var order []string
-		record := func(step string) {
-			mu.Lock()
-			order = append(order, step)
-			mu.Unlock()
-		}
+		// Run the exact production Shutdown path while req1 is in-flight and req2 is queued.
+		informerStopped := make(chan struct{})
 		shutdownDone := make(chan struct{})
 		go func() {
 			defer close(shutdownDone)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			r.srv.StopNotifications(ctx)
+			r.leader.Shutdown(ctx, r.srv, r.disp, func() { close(informerStopped) })
 			r.cancelWorker()
-			record("worker-drained")
-			r.cancelLease()
-			<-r.leaseDone
-			record("lease-released")
-			r.disp.Close(ctx)
-			record("dispatcher-closed")
-			r.closed = true
 		}()
 
-		// Wait until StopNotifications has closed the queue and stopped taking work.
-		waitForCondition(t, "server stops accepting notifications", func() bool {
-			return !r.srv.IsNotificationLeader()
-		})
-		// While draining, the lease must still be held and new events must be ignored.
+		// Wait until intake and informers have stopped, while real delivery is still draining.
+		select {
+		case <-informerStopped:
+		case <-time.After(2 * time.Second):
+			t.Fatal("production shutdown did not stop intake and informers")
+		}
+		// While dispatcher is still draining req1 and req2, the Lease must remain held
+		// by this replica, and new events must be ignored.
 		if got := leaseStore.holder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID); got != r.id {
-			t.Fatalf("lease holder while draining = %q, want %q", got, r.id)
+			t.Fatalf("lease holder while draining dispatcher = %q, want %q", got, r.id)
 		}
 		r.srv.OnRequestEvent(nil, req3, false)
 
-		// Unblock the worker and wait for the ordered shutdown to finish.
-		close(unblockWorker)
+		// Unblock real delivery and wait for production Shutdown to finish.
+		close(unblockDelivery)
 		select {
 		case <-shutdownDone:
 		case <-time.After(5 * time.Second):
-			t.Fatal("ordered shutdown timed out")
+			t.Fatal("production shutdown timed out")
 		}
+		r.closed = true
 
-		wantOrder := []string{"worker-drained", "lease-released", "dispatcher-closed"}
-		if !slices.Equal(order, wantOrder) {
-			t.Fatalf("shutdown order = %v, want %v", order, wantOrder)
+		gn.mu.Lock()
+		delivered := slices.Clone(gn.delivered)
+		holders := slices.Clone(gn.holdersSeen)
+		gn.mu.Unlock()
+
+		if len(delivered) != 2 || delivered[0].Name != req1.Name || delivered[1].Name != req2.Name {
+			t.Fatalf("delivered events = %+v, want [%s, %s] (and not %s)", delivered, req1.Name, req2.Name, req3.Name)
+		}
+		if len(holders) != 2 || holders[0] != r.id || holders[1] != r.id {
+			t.Fatalf("lease holder observed during delivery = %v, want [%q, %q]", holders, r.id, r.id)
 		}
 		if got := leaseStore.holder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID); got != "" {
-			t.Fatalf("lease holder after shutdown = %q, want empty (released)", got)
-		}
-		evs := r.events()
-		if len(evs) != 2 || evs[0].Name != req1.Name || evs[1].Name != req2.Name {
-			t.Fatalf("delivered events = %+v, want [%s, %s] (and not %s)", evs, req1.Name, req2.Name, req3.Name)
+			t.Fatalf("lease holder after production shutdown = %q, want empty (released)", got)
 		}
 	})
-}
 
-type gatedReader struct {
-	client.Reader
-	onGet func(context.Context)
-}
+	t.Run("leadership loss cancels in-flight retry and drops queued sends", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			httpCalls   int
+			attempt1Hit = make(chan struct{})
+			hitOnce     sync.Once
+		)
+		webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			httpCalls++
+			mu.Unlock()
+			hitOnce.Do(func() { close(attempt1Hit) })
+			// Trigger a long retry wait (30s) that must be cancelled on leadership loss.
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer webhookSrv.Close()
 
-func (g *gatedReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if g.onGet != nil {
-		g.onGet(ctx)
-	}
-	return g.Reader.Get(ctx, key, obj, opts...)
+		leaseStore := newSeededLeaseStore()
+		replicas := startTestReplicasWithNotifier(t, 1, leaseStore, replicaTiming{
+			leaseDuration: 1 * time.Second,
+			renewDeadline: 300 * time.Millisecond,
+			retryPeriod:   50 * time.Millisecond,
+		}, func(string) (notify.Notifier, *recorder) {
+			return notify.NewWebhook("ops", webhookSrv.URL, nil), &recorder{}
+		})
+		r := replicas[0]
+		waitForLeader(t, replicas, "")
+
+		req1 := testRequest("pod-exec-loss-1", "pod-exec", "app", v1alpha1.PhasePending, "first")
+		req2 := testRequest("pod-exec-loss-2", "pod-exec", "app", v1alpha1.PhasePending, "queued second")
+		r.srv.OnRequestEvent(nil, req1, false)
+		r.srv.OnRequestEvent(nil, req2, false)
+
+		select {
+		case <-attempt1Hit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first webhook attempt did not execute")
+		}
+
+		// Force involuntary renewal failure; replica must lose leadership and cancel
+		// the 30s retry wait and drop req2 without touching the Lease on loss.
+		leaseStore.setFailUpdates(true)
+		waitForCondition(t, "replica loses leadership after renewal failure", func() bool {
+			return !r.srv.IsNotificationLeader()
+		})
+
+		// Shut down quickly: if the 30s retry wait were still running, Close would block.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		r.leader.Shutdown(ctx, r.srv, r.disp, nil)
+		r.cancelWorker()
+		r.closed = true
+
+		mu.Lock()
+		gotCalls := httpCalls
+		mu.Unlock()
+		if gotCalls != 1 {
+			t.Fatalf("webhook received %d HTTP attempts, want 1 (retry cancelled and queued req2 dropped)", gotCalls)
+		}
+		// Involuntary loss must leave the Lease alone (not clear it).
+		if got := leaseStore.holder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID); got != r.id {
+			t.Fatalf("lease holder after involuntary loss = %q, want %q (left to expire)", got, r.id)
+		}
+	})
+
+	t.Run("release does not clear a successor Lease", func(t *testing.T) {
+		// Case 1: stalled GET observes that a successor already holds the Lease.
+		store1 := newSeededLeaseStore()
+		store1.setHolder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID, "jita-web-successor")
+		updatesBefore := store1.updates
+		if err := ReleaseNotificationLease(context.Background(), store1, DefaultLeaderElectionNamespace, DefaultLeaderElectionID, "jita-web-old"); err != nil {
+			t.Fatalf("ReleaseNotificationLease: %v", err)
+		}
+		if got := store1.holder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID); got != "jita-web-successor" {
+			t.Fatalf("case 1 holder = %q, want jita-web-successor", got)
+		}
+		if store1.updates != updatesBefore {
+			t.Fatalf("case 1 performed %d updates, want 0", store1.updates-updatesBefore)
+		}
+
+		// Case 2: GET sees old leader, then successor takes over before Update;
+		// resourceVersion conflict triggers re-GET, sees successor, and leaves it intact.
+		store2 := newSeededLeaseStore()
+		store2.setHolder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID, "jita-web-old")
+		var injectOnce sync.Once
+		store2.onBeforeUpd = func(s *fakeLeaseStore, ns, name string, _ *coordinationv1.Lease) {
+			injectOnce.Do(func() {
+				s.setHolder(ns, name, "jita-web-successor")
+			})
+		}
+		if err := ReleaseNotificationLease(context.Background(), store2, DefaultLeaderElectionNamespace, DefaultLeaderElectionID, "jita-web-old"); err != nil {
+			t.Fatalf("ReleaseNotificationLease on conflict race: %v", err)
+		}
+		if got := store2.holder(DefaultLeaderElectionNamespace, DefaultLeaderElectionID); got != "jita-web-successor" {
+			t.Fatalf("case 2 holder = %q, want jita-web-successor", got)
+		}
+	})
 }

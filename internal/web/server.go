@@ -50,7 +50,7 @@ type Options struct {
 	WriterUsername string
 	Authenticators map[string]Authenticator
 	Notifier       *notify.Dispatcher
-	// LeaderElection gates notification delivery behind SetNotificationLeader(true)
+	// LeaderElection gates notification delivery behind SetNotificationLeadership
 	// so only the replica holding the notification Lease sends notifications.
 	LeaderElection bool
 	Registry       prometheus.Registerer

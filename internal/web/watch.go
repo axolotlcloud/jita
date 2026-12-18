@@ -14,13 +14,14 @@ import (
 const notifyQueueSize = 256
 
 type notifyWork struct {
+	ctx  context.Context
 	kind notify.EventKind
 	ar   *v1alpha1.AccessRequest
 }
 
 type notifyWorker struct {
 	mu      sync.Mutex
-	leading bool
+	leadCtx context.Context
 	started bool
 	stopped bool
 	queue   chan notifyWork
@@ -29,15 +30,19 @@ type notifyWorker struct {
 }
 
 func newNotifyWorker(leading bool) *notifyWorker {
+	var leadCtx context.Context
+	if leading {
+		leadCtx = context.Background()
+	}
 	return &notifyWorker{
-		leading: leading,
+		leadCtx: leadCtx,
 		queue:   make(chan notifyWork, notifyQueueSize),
 	}
 }
 
 // StartNotifications starts the bounded background worker that builds and
 // queues notifications. It is tied to ctx; call StopNotifications before
-// releasing the leader lease and closing the dispatcher on shutdown.
+// closing the dispatcher and releasing the leader lease on shutdown.
 func (s *Server) StartNotifications(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -62,7 +67,7 @@ func (s *Server) StopNotifications(ctx context.Context) {
 	s.notify.mu.Lock()
 	if !s.notify.stopped {
 		s.notify.stopped = true
-		s.notify.leading = false
+		s.notify.leadCtx = nil
 		close(s.notify.queue)
 	}
 	done := s.notify.done
@@ -85,23 +90,24 @@ func (s *Server) StopNotifications(ctx context.Context) {
 	}
 }
 
-// SetNotificationLeader sets whether this replica currently holds the
-// notification leader lease. Only live transitions observed while leading are
-// queued for delivery, so a failover never resends pre-existing requests.
-func (s *Server) SetNotificationLeader(leading bool) {
+// SetNotificationLeadership sets the active leadership context for this
+// replica (or nil when not leading). Queued work and dispatcher sends are
+// tied to leadCtx so losing leadership immediately cancels in-flight attempts
+// and drops queued sends.
+func (s *Server) SetNotificationLeadership(leadCtx context.Context) {
 	s.notify.mu.Lock()
 	if !s.notify.stopped {
-		s.notify.leading = leading
+		s.notify.leadCtx = leadCtx
 	}
 	s.notify.mu.Unlock()
 }
 
-// IsNotificationLeader reports whether this replica is currently enabled to
-// send notifications.
+// IsNotificationLeader reports whether this replica currently has an active
+// leadership session and is accepting notification work.
 func (s *Server) IsNotificationLeader() bool {
 	s.notify.mu.Lock()
 	defer s.notify.mu.Unlock()
-	return s.notify.leading && !s.notify.stopped
+	return !s.notify.stopped && s.notify.leadCtx != nil && s.notify.leadCtx.Err() == nil
 }
 
 func (s *Server) runNotifyWorker(ctx context.Context) {
@@ -119,22 +125,26 @@ func (s *Server) runNotifyWorker(ctx context.Context) {
 	}
 }
 
-func (s *Server) deliverNotification(ctx context.Context, work notifyWork) {
-	if !s.notifier.Enabled() {
+func (s *Server) deliverNotification(workerCtx context.Context, work notifyWork) {
+	if !s.notifier.Enabled() || work.ctx.Err() != nil || workerCtx.Err() != nil {
 		return
 	}
-	ev := s.event(ctx, work.kind, work.ar)
-	if ctx.Err() != nil {
+	evCtx, cancel := context.WithCancel(work.ctx)
+	stop := context.AfterFunc(workerCtx, cancel)
+	ev := s.event(evCtx, work.kind, work.ar)
+	stop()
+	cancel()
+	if work.ctx.Err() != nil || workerCtx.Err() != nil {
 		return
 	}
-	s.notifier.Send(ev)
+	s.notifier.SendContext(work.ctx, ev)
 }
 
 // OnRequestEvent handles an informer event for an AccessRequest: it wakes
 // live pages and, when this replica leads notifications, queues live
 // transitions for the bounded background worker without blocking the informer.
 // old is nil for additions and cur is nil for deletions. Events from the
-// informer's initial list never notify, so a restart or failover doesn't repeat
+// informer's initial list never notify, so a restart doesn't repeat
 // notifications for requests that already existed.
 func (s *Server) OnRequestEvent(old, cur *v1alpha1.AccessRequest, initialList bool) {
 	s.hub.broadcast()
@@ -165,11 +175,11 @@ func (s *Server) enqueueNotification(kind notify.EventKind, ar *v1alpha1.AccessR
 	}
 	s.notify.mu.Lock()
 	defer s.notify.mu.Unlock()
-	if !s.notify.leading || !s.notify.started || s.notify.stopped {
+	if !s.notify.started || s.notify.stopped || s.notify.leadCtx == nil || s.notify.leadCtx.Err() != nil {
 		return
 	}
 	select {
-	case s.notify.queue <- notifyWork{kind: kind, ar: ar.DeepCopy()}:
+	case s.notify.queue <- notifyWork{ctx: s.notify.leadCtx, kind: kind, ar: ar.DeepCopy()}:
 	default:
 		s.log.Warn("notification worker queue is full; dropping event", "event", kind, "request", ar.Name)
 	}

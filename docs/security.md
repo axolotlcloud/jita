@@ -106,7 +106,7 @@ Providers that mint short-lived credentials (such as client certificates or toke
 
 ## Approvals and identity source trust
 
-`jita-web`'s `ServiceAccount` can read `AccessRequest`, `AccessCatalog`, and `AccessProvider` objects, update `accessrequests/status`, and `get`/`update` the single pre-created `jita-web-notifications` `Lease` in `jita-system` (via `resourceNames`, with no `create` or access to other `Lease` objects) so only one replica sends notifications, nothing else: no `AccessRequest` spec or metadata writes, no RBAC objects, no `bind`, and no `Secret` objects beyond the one mounted into its pod. All grant power stays with the provider controller.
+`jita-web`'s `ServiceAccount` can read `AccessRequest`, `AccessCatalog`, and `AccessProvider` objects, update `accessrequests/status`, and `get`/`update` the single pre-created `jita-web-notifications` `Lease` in `jita-system` (via `resourceNames`, with no `create` or access to other `Lease` objects) for best-effort single-leader notification delivery (15s graceful drain deadline before releasing the `Lease`), nothing else: no `AccessRequest` spec or metadata writes, no RBAC objects, no `bind`, and no `Secret` objects beyond the one mounted into its pod. All grant power stays with the provider controller.
 
 The admission policy and controller cannot directly verify that a person signed in or that they signed in recently; they trust each registered `IdentitySource` `ServiceAccount` (such as `jita-web`) to attest both. Anything that holds that `ServiceAccount`'s token can approve any request allowed for its registered sources in the catalog, in the name of any listed approver and without a fresh sign-in, including `target: None` grants.
 
