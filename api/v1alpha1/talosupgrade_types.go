@@ -191,8 +191,9 @@ type TalosUpgradeK8sSpec struct {
 	// +kubebuilder:validation:Pattern=`^v?[0-9]+\.[0-9]+\.[0-9]+$`
 	ToVersion string `json:"toVersion"`
 
-	// DryRun runs the Kubernetes upgrade compatibility and preflight checks
-	// without modifying nodes and records the summary in status.message.
+	// DryRun runs the shared read-only preflight with os:reader, without
+	// modifying nodes. Checks that need os:admin run only during a live upgrade.
+	// The dry-run summary is recorded in status.message.
 	// +optional
 	DryRun bool `json:"dryRun,omitempty"`
 }

@@ -201,8 +201,9 @@ spec:
                 properties:
                   dryRun:
                     description: |-
-                      DryRun runs the Kubernetes upgrade compatibility and preflight checks
-                      without modifying nodes and records the summary in status.message.
+                      DryRun runs the shared read-only preflight with os:reader, without
+                      modifying nodes. Checks that need os:admin run only during a live upgrade.
+                      The dry-run summary is recorded in status.message.
                     type: boolean
                   toVersion:
                     description: |-

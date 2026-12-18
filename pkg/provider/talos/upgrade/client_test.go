@@ -24,6 +24,8 @@ import (
 	"time"
 
 	cosiapi "github.com/cosi-project/runtime/api/v1alpha1"
+	"github.com/cosi-project/runtime/pkg/resource/meta"
+	"github.com/cosi-project/runtime/pkg/safe"
 	cosistate "github.com/cosi-project/runtime/pkg/state"
 	"github.com/cosi-project/runtime/pkg/state/impl/inmem"
 	cosipbserver "github.com/cosi-project/runtime/pkg/state/protobuf/server"
@@ -389,7 +391,7 @@ func startFakeTalosServerOnAddr(t *testing.T, listenAddr string, pki testPKI, sv
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(pki.srvTLS)))
 	machine.RegisterMachineServiceServer(srv, svc)
 	if cosi != nil {
-		cosiapi.RegisterStateServer(srv, cosi)
+		cosiapi.RegisterStateServer(srv, sensitiveCOSIState{cosi})
 	}
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(func() {
@@ -397,6 +399,53 @@ func startFakeTalosServerOnAddr(t *testing.T, listenAddr string, pki testPKI, sv
 		_ = lis.Close()
 	})
 	return lis.Addr().String()
+}
+
+type sensitiveCOSIState struct {
+	cosiapi.StateServer
+}
+
+var upgradeCOSIResourceDefinitions = map[string]meta.ResourceDefinitionSpec{
+	taloscfg.MachineConfigType:      (&taloscfg.MachineConfig{}).ResourceDefinition(),
+	talosk8sres.KubeletSpecType:     (talosk8sres.KubeletSpecExtension{}).ResourceDefinition(),
+	talosk8sres.APIServerConfigType: (talosk8sres.APIServerConfigExtension{}).ResourceDefinition(),
+}
+
+func checkSensitiveCOSIResource(ctx context.Context, resourceType string) error {
+	if upgradeCOSIResourceDefinitions[resourceType].Sensitivity != meta.Sensitive {
+		return nil
+	}
+	if p, ok := peer.FromContext(ctx); ok {
+		if tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo); ok {
+			for _, chain := range tlsInfo.State.VerifiedChains {
+				if slices.Contains(chain[0].Subject.Organization, talos.RoleAdmin) {
+					return nil
+				}
+			}
+		}
+	}
+	return status.Error(codes.PermissionDenied, "sensitive Talos resource requires os:admin")
+}
+
+func (s sensitiveCOSIState) Get(ctx context.Context, req *cosiapi.GetRequest) (*cosiapi.GetResponse, error) {
+	if err := checkSensitiveCOSIResource(ctx, req.GetType()); err != nil {
+		return nil, err
+	}
+	return s.StateServer.Get(ctx, req)
+}
+
+func (s sensitiveCOSIState) List(req *cosiapi.ListRequest, stream cosiapi.State_ListServer) error {
+	if err := checkSensitiveCOSIResource(stream.Context(), req.GetType()); err != nil {
+		return err
+	}
+	return s.StateServer.List(req, stream)
+}
+
+func (s sensitiveCOSIState) Watch(req *cosiapi.WatchRequest, stream cosiapi.State_WatchServer) error {
+	if err := checkSensitiveCOSIResource(stream.Context(), req.GetType()); err != nil {
+		return err
+	}
+	return s.StateServer.Watch(req, stream)
 }
 
 func newLiveFactory(t *testing.T, pki testPKI, kubeCfg *rest.Config) *LiveClientFactory {
@@ -892,19 +941,17 @@ cluster:
 		if pErr != nil {
 			t.Fatal(pErr)
 		}
-		policy, pErr := newUpgradeK8sPayloadPolicy("1.34.0", []string{talos.EndpointHost(addr)})
+		policy, pErr := newUpgradeK8sComponentPolicy("1.34.0", kubeAPIServer, "registry.k8s.io/kube-apiserver:v1.34.0", []string{talos.EndpointHost(addr)})
 		if pErr != nil {
 			t.Fatal(pErr)
 		}
 		hookCalled := false
-		lc.guard.setUpgradeK8sMutationWithPolicy(true, policy, func(context.Context) error {
+		defer lc.guard.withOperation(rpcOpUpgradeK8s, func(context.Context) error {
 			hookCalled = true
 			return errors.New("revoked before mutation")
-		})
-		lc.guard.mu.Lock()
-		lc.guard.machineConfigs[talos.EndpointHost(addr)] = baseProvider
-		lc.guard.mu.Unlock()
-		if _, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{
+		})()
+		applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{talos.EndpointHost(addr), policy, taloscfg.NewMachineConfig(baseProvider)})
+		if _, err := lc.raw.ApplyConfiguration(applyCtx, &machine.ApplyConfigurationRequest{
 			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
 			Data: []byte(patchedCfgYAML),
 		}); err == nil || !strings.Contains(err.Error(), "revoked before mutation") {
@@ -913,7 +960,6 @@ cluster:
 		if !hookCalled {
 			t.Fatal("expected AuthorizeMutation hook to be invoked on ApplyConfiguration")
 		}
-		lc.guard.setUpgradeK8sMutation(false, nil)
 
 		// Scoped K8s provider refuses Talos Kubeconfig RPC.
 		sp := &scopedK8sProvider{kubeConfig: &rest.Config{Host: "http://127.0.0.1:1"}}
@@ -1767,7 +1813,7 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		}
 	})
 
-	t.Run("real UpgradeK8s dry-run executes strictly read-only and matches live compatibility checks", func(t *testing.T) {
+	t.Run("real UpgradeK8s dry-run executes strictly read-only", func(t *testing.T) {
 		coreState := inmem.NewState()
 		seedHealthyCOSIRolloutResources(t, ctx, coreState, "v1.33.1")
 		svc := &fakeMachineServer{version: "v1.11.5"}
@@ -1783,7 +1829,7 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 			nil,
 		)
 		factory := newLiveFactory(t, pki, kubeCfg)
-		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-dryrun", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:k8s-dryrun", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2628,6 +2674,22 @@ func seedHealthyCOSIRolloutResources(t *testing.T, ctx context.Context, coreStat
 	if err := coreState.Create(ctx, schedCfg); err != nil {
 		t.Fatalf("seed SchedulerConfig: %v", err)
 	}
+	seedCOSIStaticPods(t, ctx, coreState)
+}
+
+func seedCOSIStaticPods(t *testing.T, ctx context.Context, coreState cosistate.CoreState) {
+	t.Helper()
+	for _, service := range requiredControlPlaneComponents {
+		pod := talosk8sres.NewStaticPod(talosk8sres.NamespaceName, service)
+		pod.TypedSpec().Pod = map[string]any{
+			"spec": map[string]any{
+				"containers": []any{map[string]any{"name": service}},
+			},
+		}
+		if err := coreState.Create(ctx, pod); err != nil {
+			t.Fatalf("seed static pod %s: %v", service, err)
+		}
+	}
 }
 
 func TestRPCGuardApplyConfigurationNoRebootAndCOSIAllowlist(t *testing.T) {
@@ -2707,18 +2769,17 @@ cluster:
 	defer cleanup()
 	lc := cli.(*liveClient)
 	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(addr))
-	policy, err := newUpgradeK8sPayloadPolicy("1.34.0", []string{talos.EndpointHost(addr)})
+	policy, err := newUpgradeK8sComponentPolicy("1.34.0", kubeAPIServer, "registry.k8s.io/kube-apiserver:v1.34.0", []string{talos.EndpointHost(addr)})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	t.Run("ApplyConfiguration enforces NO_REBOOT mode and machine config diff", func(t *testing.T) {
 		var mutateCalls int
-		lc.guard.setUpgradeK8sMutationWithPolicy(true, policy, func(context.Context) error {
+		defer lc.guard.withOperation(rpcOpUpgradeK8s, func(context.Context) error {
 			mutateCalls++
 			return nil
-		})
-		defer lc.guard.setUpgradeK8sMutation(false, nil)
+		})()
 
 		disallowedModes := []machine.ApplyConfigurationRequest_Mode{
 			machine.ApplyConfigurationRequest_REBOOT, //nolint:staticcheck // explicitly verify deprecated REBOOT mode is rejected
@@ -2741,33 +2802,49 @@ cluster:
 			t.Fatalf("expected ApplyConfiguration without prior MachineConfig fetch to be rejected, got %v", err)
 		}
 
-		// Fetch current active MachineConfig via COSI Get so the interceptor records the baseline.
-		cosiClient := cosiapi.NewStateClient(lc.raw.Conn())
-		if _, err := cosiClient.Get(nodeCtx, &cosiapi.GetRequest{
-			Namespace: taloscfg.NamespaceName,
-			Type:      taloscfg.MachineConfigType,
-			Id:        taloscfg.ActiveID,
-		}); err != nil {
+		baseline, err := safe.StateGetByID[*taloscfg.MachineConfig](nodeCtx, lc.raw.COSI, taloscfg.ActiveID)
+		if err != nil {
 			t.Fatalf("COSI Get MachineConfig: %v", err)
 		}
+		applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{talos.EndpointHost(addr), policy, baseline})
 
 		// Extra field (inlineManifests) must be rejected at the gRPC interceptor boundary before onMutate.
-		if _, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{
+		if _, err := lc.raw.ApplyConfiguration(applyCtx, &machine.ApplyConfigurationRequest{
 			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
 			Data: []byte(extraFieldYAML),
 		}); err == nil || !strings.Contains(err.Error(), "cluster.inlineManifests") {
 			t.Fatalf("expected extra inlineManifests field to be rejected at interceptor, got %v", err)
 		}
+
+		multiComponent := strings.Replace(validPatchedYAML, "kube-scheduler:v1.33.1", "kube-scheduler:v1.34.0", 1)
+		if _, err := lc.raw.ApplyConfiguration(applyCtx, &machine.ApplyConfigurationRequest{
+			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+			Data: []byte(multiComponent),
+		}); err == nil || !strings.Contains(err.Error(), "cluster.scheduler.image") {
+			t.Fatalf("expected second component to be rejected at interceptor, got %v", err)
+		}
+
+		kubeletPolicy, err := newUpgradeK8sComponentPolicy("1.34.0", kubeletServiceID, "ghcr.io/siderolabs/kubelet:v1.34.0-fat", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kubeletCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{talos.EndpointHost(addr), kubeletPolicy, baseline})
+		wrongFlavor := strings.Replace(baseMachineYAML, "kubelet:v1.33.1", "kubelet:v1.34.0-slim", 1)
+		if _, err := lc.raw.ApplyConfiguration(kubeletCtx, &machine.ApplyConfigurationRequest{
+			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+			Data: []byte(wrongFlavor),
+		}); err == nil || !strings.Contains(err.Error(), "machine.kubelet.image") {
+			t.Fatalf("expected wrong kubelet flavor to be rejected at interceptor, got %v", err)
+		}
 		if mutateCalls != 0 {
 			t.Fatalf("expected onMutate not to run for forbidden ApplyConfiguration payloads, got %d calls", mutateCalls)
 		}
 
-		// Approved image-only NO_REBOOT diff passes the guard (the fake server returns Unimplemented, not a guard error).
-		_, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{
+		_, err = lc.raw.ApplyConfiguration(applyCtx, &machine.ApplyConfigurationRequest{
 			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
 			Data: []byte(validPatchedYAML),
 		})
-		if err != nil && strings.Contains(err.Error(), "guardrails") {
+		if err != nil {
 			t.Fatalf("expected valid image-only NO_REBOOT ApplyConfiguration to pass rpcGuard, got %v", err)
 		}
 		if mutateCalls != 1 {
@@ -2775,9 +2852,43 @@ cluster:
 		}
 	})
 
+	t.Run("ApplyConfiguration rejects a config changed during authorization", func(t *testing.T) {
+		newProvider, err := configloader.NewFromBytes([]byte(strings.Replace(baseMachineYAML, "10.0.0.1:6443", "10.0.0.2:6443", 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lc.guard.withOperation(rpcOpUpgradeK8s, func(ctx context.Context) error {
+			current, err := coreState.Get(ctx, taloscfg.NewMachineConfig(nil).Metadata())
+			if err != nil {
+				return err
+			}
+			updated := taloscfg.NewMachineConfig(newProvider)
+			*updated.Metadata() = *current.Metadata()
+			return coreState.Update(ctx, updated)
+		})()
+		baseline, err := safe.StateGetByID[*taloscfg.MachineConfig](nodeCtx, lc.raw.COSI, taloscfg.ActiveID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{talos.EndpointHost(addr), policy, baseline})
+		srv.mu.Lock()
+		before := len(srv.calledMethods)
+		srv.mu.Unlock()
+		if _, err := lc.raw.ApplyConfiguration(applyCtx, &machine.ApplyConfigurationRequest{
+			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+			Data: []byte(validPatchedYAML),
+		}); err == nil || !strings.Contains(err.Error(), "changed since the patch was built") {
+			t.Fatalf("expected stale config rejection after mutation authorization, got %v", err)
+		}
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		if len(srv.calledMethods) != before {
+			t.Fatalf("stale config reached the mutation RPC: %v", srv.calledMethods[before:])
+		}
+	})
+
 	t.Run("admin UpgradeK8s COSI Get/List/Watch allowlist rejects unapproved resources", func(t *testing.T) {
-		lc.guard.setUpgradeK8sMutation(true, func(context.Context) error { return nil })
-		defer lc.guard.setUpgradeK8sMutation(false, nil)
+		defer lc.guard.withOperation(rpcOpUpgradeK8s, nil)()
 
 		cosiClient := cosiapi.NewStateClient(lc.raw.Conn())
 
@@ -2866,6 +2977,7 @@ cluster:
 	})
 
 	t.Run("dry-run UpgradeK8s and reader COSI allowlists are narrower than live admin", func(t *testing.T) {
+		defer lc.guard.withOperation(rpcOpUpgradeK8sDryRun, nil)()
 		lc.guard.setReadOnly(true)
 		defer lc.guard.setReadOnly(false)
 		cosiClient := cosiapi.NewStateClient(lc.raw.Conn())

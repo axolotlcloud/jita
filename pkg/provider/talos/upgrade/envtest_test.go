@@ -1128,6 +1128,7 @@ cluster:
 	if err := coreState.Create(ctx, schedCfg); err != nil {
 		t.Fatalf("create COSI SchedulerConfig: %v", err)
 	}
+	seedCOSIStaticPods(t, ctx, coreState)
 	// Seed Talos's unconditional 00-kubelet-bootstrapping-token Secret AND
 	// 01-coredns in COSI Manifests. Live UpgradeK8s must NEVER list/sync them
 	// and the bootstrap-token Secret must NOT block preflight.

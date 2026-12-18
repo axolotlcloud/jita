@@ -67,20 +67,14 @@ func prePullUpgradeK8sImages(
 	toVersion string,
 	logf func(string, ...any),
 ) error {
-	for _, imageRef := range []string{
-		fmt.Sprintf("%s:v%s", constants.KubernetesAPIServerImage, toVersion),
-		fmt.Sprintf("%s:v%s", constants.KubernetesControllerManagerImage, toVersion),
-		fmt.Sprintf("%s:v%s", constants.KubernetesSchedulerImage, toVersion),
-	} {
+	for _, service := range requiredControlPlaneComponents {
+		imageRef, err := controlPlaneComponentImage(service, toVersion)
+		if err != nil {
+			return err
+		}
 		for _, node := range controlPlaneNodes {
-			logf(" > %q: pre-pulling %s", node, imageRef)
-			//nolint:staticcheck // MachineClient.ImagePull is required for compatibility with Talos < 1.14 nodes.
-			if err := cpRaw.ImagePull(talosclient.WithNode(ctx, node), common.ContainerdNamespace_NS_CRI, imageRef); err != nil {
-				if status.Code(err) == codes.Unimplemented {
-					logf(" < %q: not implemented, skipping", node)
-					continue
-				}
-				return fmt.Errorf("error pre-pulling %s on %s: %w", imageRef, node, err)
+			if err := prePullUpgradeK8sImage(ctx, cpRaw, node, common.ContainerdNamespace_NS_CRI, imageRef, logf); err != nil {
+				return err
 			}
 		}
 	}
@@ -97,17 +91,26 @@ func prePullUpgradeK8sImages(
 
 		imageRef := targetKubeletImage(kubeletSpec.TypedSpec().Image, toVersion)
 
-		logf(" > %q: pre-pulling %s", node, imageRef)
-		//nolint:staticcheck // MachineClient.ImagePull is required for compatibility with Talos < 1.14 nodes.
-		if err := cpRaw.ImagePull(talosclient.WithNode(ctx, node), common.ContainerdNamespace_NS_SYSTEM, imageRef); err != nil {
-			if status.Code(err) == codes.Unimplemented {
-				logf(" < %q: not implemented, skipping", node)
-				continue
-			}
-			return fmt.Errorf("error pre-pulling %s on %s: %w", imageRef, node, err)
+		if err := prePullUpgradeK8sImage(ctx, cpRaw, node, common.ContainerdNamespace_NS_SYSTEM, imageRef, logf); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+func prePullUpgradeK8sImage(ctx context.Context, cpRaw *talosclient.Client, node string, ns common.ContainerdNamespace, image string, logf func(string, ...any)) error {
+	logf(" > %q: pre-pulling %s", node, image)
+	nodeCtx := talosclient.WithNode(ctx, node)
+	pullCtx := context.WithValue(nodeCtx, upgradeK8sImagePullKey{}, upgradeK8sImagePull{talos.EndpointHost(node), ns, image})
+	//nolint:staticcheck // MachineClient.ImagePull is required for compatibility with Talos < 1.14 nodes.
+	if err := cpRaw.ImagePull(pullCtx, ns, image); err != nil {
+		if status.Code(err) == codes.Unimplemented {
+			logf(" < %q: not implemented, skipping", node)
+			return nil
+		}
+		return fmt.Errorf("error pre-pulling %s on %s: %w", image, node, err)
+	}
 	return nil
 }
 
@@ -241,13 +244,7 @@ func isCOSINotFound(err error) bool {
 	return cosistate.IsNotFoundError(err) || status.Code(err) == codes.NotFound
 }
 
-// preflightUpgradeK8sReadiness verifies the read-only Talos rollout
-// prerequisites on every discovered node before dry-run reports success or
-// live rollout sends any mutating RPC:
-//   - kubelet service is Running and Healthy on every control-plane and worker node,
-//   - KubeletSpec is readable on every control-plane and worker node, and
-//   - each control-plane static-pod config resource (final-prefixed or legacy)
-//     is readable on every control-plane node.
+// preflightUpgradeK8sReadiness uses only os:reader-accessible resources.
 func preflightUpgradeK8sReadiness(
 	ctx context.Context,
 	cpRaw *talosclient.Client,
@@ -269,9 +266,27 @@ func preflightUpgradeK8sReadiness(
 			return fmt.Errorf("preflight kubelet service on node %q is not healthy (running=%v, healthy=%v)",
 				node, svc.TypedSpec().Running, svc.TypedSpec().Healthy)
 		}
+	}
 
+	for _, node := range controlPlaneNodes {
+		nodeCtx := talosclient.WithNode(ctx, node)
+		for _, service := range requiredControlPlaneComponents {
+			if _, err := safe.StateGetByID[*talosk8sres.StaticPod](nodeCtx, cpRaw.COSI, service); err != nil {
+				return fmt.Errorf("preflight static pod %q on control-plane node %q: %w", service, node, err)
+			}
+		}
+	}
+	if logf != nil {
+		logf("preflight verified kubelet service health and static pods across %d control-plane and %d worker nodes",
+			len(controlPlaneNodes), len(workerNodes))
+	}
+	return nil
+}
+
+func preflightUpgradeK8sRolloutConfigs(ctx context.Context, cpRaw *talosclient.Client, controlPlaneNodes, workerNodes []string) error {
+	for _, node := range slices.Concat(controlPlaneNodes, workerNodes) {
 		kubeletSpec, err := safe.StateGet[*talosk8sres.KubeletSpec](
-			nodeCtx,
+			talosclient.WithNode(ctx, node),
 			cpRaw.COSI,
 			resource.NewMetadata(talosk8sres.NamespaceName, talosk8sres.KubeletSpecType, kubeletServiceID, resource.VersionUndefined),
 		)
@@ -316,10 +331,6 @@ func preflightUpgradeK8sReadiness(
 				return fmt.Errorf("preflight %s configuration on control-plane node %q has empty image", service, node)
 			}
 		}
-	}
-	if logf != nil {
-		logf("preflight verified kubelet service health and rollout resources across %d control-plane and %d worker nodes",
-			len(controlPlaneNodes), len(workerNodes))
 	}
 	return nil
 }
@@ -848,7 +859,8 @@ func patchTalosNodeConfig(
 		return fmt.Errorf("machine configuration diff rejected before ApplyConfiguration: %w", err)
 	}
 
-	if _, err := cpRaw.ApplyConfiguration(nodeCtx, &machineapi.ApplyConfigurationRequest{
+	applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{talos.EndpointHost(node), policy, mc})
+	if _, err := cpRaw.ApplyConfiguration(applyCtx, &machineapi.ApplyConfigurationRequest{
 		Data: cfgBytes,
 		Mode: machineapi.ApplyConfigurationRequest_NO_REBOOT,
 	}); err != nil {
@@ -858,9 +870,8 @@ func patchTalosNodeConfig(
 	return nil
 }
 
-// upgradeK8sPayloadPolicy constrains live UpgradeK8s ImagePull and
-// ApplyConfiguration payloads to the exact approved component images for a
-// single target Kubernetes version.
+// upgradeK8sPayloadPolicy constrains the image fields and values allowed in
+// an UpgradeK8s machine config diff.
 type upgradeK8sPayloadPolicy struct {
 	toVersion              string
 	apiServerImage         string
@@ -939,36 +950,6 @@ func (p *upgradeK8sPayloadPolicy) allowsControlPlaneHost(targetHost string) bool
 	}
 	_, ok := p.controlPlaneHosts[talos.EndpointHost(targetHost)]
 	return ok
-}
-
-func (p *upgradeK8sPayloadPolicy) checkImagePull(targetHost string, req *machineapi.ImagePullRequest) error {
-	if p == nil {
-		return errors.New("talos RPC /machine.MachineService/ImagePull is forbidden by controller guardrails (no UpgradeK8s payload policy configured)")
-	}
-	if req == nil {
-		return errors.New("talos RPC /machine.MachineService/ImagePull requires *machine.ImagePullRequest")
-	}
-	ref := req.GetReference()
-	ns := req.GetNamespace()
-	switch ns {
-	case common.ContainerdNamespace_NS_CRI:
-		if !p.allowsControlPlaneHost(targetHost) {
-			return fmt.Errorf("talos RPC /machine.MachineService/ImagePull for control-plane image %q targets non-control-plane node %q (forbidden by controller guardrails)", ref, targetHost)
-		}
-		if ref == p.apiServerImage || ref == p.controllerManagerImage || ref == p.schedulerImage {
-			return nil
-		}
-		return fmt.Errorf("talos RPC /machine.MachineService/ImagePull image %q in namespace %s is forbidden by controller guardrails (only approved control-plane images for v%s are allowed)",
-			ref, ns.String(), p.toVersion)
-	case common.ContainerdNamespace_NS_SYSTEM:
-		if _, ok := p.allowedKubeletImages[ref]; ok {
-			return nil
-		}
-		return fmt.Errorf("talos RPC /machine.MachineService/ImagePull image %q in namespace %s is forbidden by controller guardrails (only approved kubelet image for v%s is allowed)",
-			ref, ns.String(), p.toVersion)
-	default:
-		return fmt.Errorf("talos RPC /machine.MachineService/ImagePull containerd namespace %s is forbidden by controller guardrails", ns.String())
-	}
 }
 
 type mapDiffEntry struct {

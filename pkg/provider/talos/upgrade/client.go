@@ -19,16 +19,16 @@ import (
 	"time"
 
 	cosiapi "github.com/cosi-project/runtime/api/v1alpha1"
-	cosiprotobuf "github.com/cosi-project/runtime/pkg/resource/protobuf"
 	"github.com/cosi-project/runtime/pkg/safe"
 	cosistate "github.com/cosi-project/runtime/pkg/state"
+	cosiclient "github.com/cosi-project/runtime/pkg/state/protobuf/client"
 	gok8s "github.com/siderolabs/go-kubernetes/kubernetes"
 	k8supgrade "github.com/siderolabs/go-kubernetes/kubernetes/upgrade"
 	talosk8s "github.com/siderolabs/talos/pkg/cluster/kubernetes"
 	talosk8sclient "github.com/siderolabs/talos/pkg/kubernetes"
+	"github.com/siderolabs/talos/pkg/machinery/api/common"
 	machineapi "github.com/siderolabs/talos/pkg/machinery/api/machine"
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
-	talosconfig "github.com/siderolabs/talos/pkg/machinery/config"
 	machinetype "github.com/siderolabs/talos/pkg/machinery/config/machine"
 	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
 	taloshw "github.com/siderolabs/talos/pkg/machinery/resources/hardware"
@@ -556,12 +556,8 @@ var allowedCOSIResources = map[rpcOperation]map[string]map[cosiResourceKey]struc
 	},
 	rpcOpUpgradeK8sDryRun: {
 		"/cosi.resource.State/Get": {
-			{talosv1alpha1.NamespaceName, talosv1alpha1.ServiceType}:                         {},
-			{talosk8sres.NamespaceName, talosk8sres.KubeletSpecType}:                         {},
-			{talosk8sres.NamespaceName, talosk8sres.StaticPodType}:                           {},
-			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.APIServerConfigType}:         {},
-			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.ControllerManagerConfigType}: {},
-			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.SchedulerConfigType}:         {},
+			{talosv1alpha1.NamespaceName, talosv1alpha1.ServiceType}: {},
+			{talosk8sres.NamespaceName, talosk8sres.StaticPodType}:   {},
 		},
 	},
 	rpcOpUpgradeK8s: {
@@ -618,14 +614,21 @@ func singleTargetNodeHost(ctx context.Context, method string) (string, error) {
 	return hosts[0], nil
 }
 
-func checkRPCPayload(
-	ctx context.Context,
-	op rpcOperation,
-	method string,
-	req any,
-	policy *upgradeK8sPayloadPolicy,
-	baselineConfigs map[string]talosconfig.Provider,
-) error {
+type upgradeK8sImagePullKey struct{}
+type upgradeK8sImagePull struct {
+	host      string
+	namespace common.ContainerdNamespace
+	image     string
+}
+
+type upgradeK8sApplyKey struct{}
+type upgradeK8sApply struct {
+	host     string
+	policy   *upgradeK8sPayloadPolicy
+	baseline *taloscfg.MachineConfig
+}
+
+func checkRPCPayload(ctx context.Context, op rpcOperation, method string, req any) error {
 	switch method {
 	case "/machine.MachineService/ImagePull":
 		pullReq, ok := req.(*machineapi.ImagePullRequest)
@@ -636,7 +639,10 @@ func checkRPCPayload(
 		if err != nil {
 			return err
 		}
-		return policy.checkImagePull(targetHost, pullReq)
+		want, ok := ctx.Value(upgradeK8sImagePullKey{}).(upgradeK8sImagePull)
+		if !ok || want.host != targetHost || want.namespace != pullReq.GetNamespace() || want.image != pullReq.GetReference() {
+			return fmt.Errorf("talos RPC %s on node %q does not match the per-call image pull expectation (blocked by controller guardrails)", method, targetHost)
+		}
 	case "/machine.MachineService/ApplyConfiguration":
 		applyReq, ok := req.(*machineapi.ApplyConfigurationRequest)
 		if !ok || applyReq == nil {
@@ -650,15 +656,12 @@ func checkRPCPayload(
 		if err != nil {
 			return err
 		}
-		var oldCfg talosconfig.Provider
-		if baselineConfigs != nil {
-			oldCfg = baselineConfigs[targetHost]
-		}
-		if oldCfg == nil {
-			return fmt.Errorf("talos RPC %s on node %q is forbidden by controller guardrails (must fetch active MachineConfig before ApplyConfiguration)",
+		want, ok := ctx.Value(upgradeK8sApplyKey{}).(upgradeK8sApply)
+		if !ok || want.host != targetHost || want.baseline == nil || want.policy == nil || len(want.policy.allowedComponents) != 1 {
+			return fmt.Errorf("talos RPC %s on node %q is forbidden by controller guardrails (requires an active MachineConfig baseline and a single-component expectation for this node)",
 				method, targetHost)
 		}
-		if err := verifyUpgradeK8sMachineConfigDiff(oldCfg, applyReq.GetData(), policy, targetHost); err != nil {
+		if err := verifyUpgradeK8sMachineConfigDiff(want.baseline.Container(), applyReq.GetData(), want.policy, targetHost); err != nil {
 			return fmt.Errorf("talos RPC %s on node %q rejected: %w", method, targetHost, err)
 		}
 	case "/cosi.resource.State/Get":
@@ -731,21 +734,18 @@ type rpcGuard struct {
 	role         string
 	allowedHosts map[string]struct{}
 
-	mu               sync.Mutex
-	op               rpcOperation
-	readOnly         bool
-	onMutate         func(context.Context) error
-	upgradeK8sPolicy *upgradeK8sPayloadPolicy
-	machineConfigs   map[string]talosconfig.Provider
+	mu       sync.Mutex
+	op       rpcOperation
+	readOnly bool
+	onMutate func(context.Context) error
 }
 
 func newRPCGuard(role string, allowedHosts map[string]struct{}) *rpcGuard {
 	return &rpcGuard{
-		role:           role,
-		allowedHosts:   allowedHosts,
-		op:             defaultOperationForRole(role),
-		readOnly:       role == talos.RoleReader,
-		machineConfigs: map[string]talosconfig.Provider{},
+		role:         role,
+		allowedHosts: allowedHosts,
+		op:           defaultOperationForRole(role),
+		readOnly:     role == talos.RoleReader,
 	}
 }
 
@@ -753,61 +753,14 @@ func (g *rpcGuard) withOperation(op rpcOperation, onMutate func(context.Context)
 	g.mu.Lock()
 	prevOp := g.op
 	prevOnMutate := g.onMutate
-	prevPolicy := g.upgradeK8sPolicy
 	g.op = op
 	g.onMutate = onMutate
-	if op != rpcOpUpgradeK8s {
-		g.upgradeK8sPolicy = nil
-		g.machineConfigs = map[string]talosconfig.Provider{}
-	}
 	g.mu.Unlock()
 	return func() {
 		g.mu.Lock()
 		g.op = prevOp
 		g.onMutate = prevOnMutate
-		g.upgradeK8sPolicy = prevPolicy
-		g.machineConfigs = map[string]talosconfig.Provider{}
 		g.mu.Unlock()
-	}
-}
-
-func (g *rpcGuard) withUpgradeK8sOperation(policy *upgradeK8sPayloadPolicy, onMutate func(context.Context) error) func() {
-	g.mu.Lock()
-	prevOp := g.op
-	prevOnMutate := g.onMutate
-	prevPolicy := g.upgradeK8sPolicy
-	g.op = rpcOpUpgradeK8s
-	g.onMutate = onMutate
-	g.upgradeK8sPolicy = policy
-	g.machineConfigs = map[string]talosconfig.Provider{}
-	g.mu.Unlock()
-	return func() {
-		g.mu.Lock()
-		g.op = prevOp
-		g.onMutate = prevOnMutate
-		g.upgradeK8sPolicy = prevPolicy
-		g.machineConfigs = map[string]talosconfig.Provider{}
-		g.mu.Unlock()
-	}
-}
-
-func (g *rpcGuard) setUpgradeK8sMutation(allowApply bool, onMutate func(context.Context) error) {
-	g.setUpgradeK8sMutationWithPolicy(allowApply, nil, onMutate)
-}
-
-func (g *rpcGuard) setUpgradeK8sMutationWithPolicy(allowApply bool, policy *upgradeK8sPayloadPolicy, onMutate func(context.Context) error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if allowApply {
-		g.op = rpcOpUpgradeK8s
-		g.onMutate = onMutate
-		g.upgradeK8sPolicy = policy
-		g.machineConfigs = map[string]talosconfig.Provider{}
-	} else {
-		g.op = defaultOperationForRole(g.role)
-		g.onMutate = nil
-		g.upgradeK8sPolicy = nil
-		g.machineConfigs = map[string]talosconfig.Provider{}
 	}
 }
 
@@ -849,14 +802,6 @@ func (g *rpcGuard) checkAccess(ctx context.Context, method string, req any, veri
 	op := g.op
 	readOnly := g.readOnly
 	onMutate := g.onMutate
-	policy := g.upgradeK8sPolicy
-	var baselineConfigs map[string]talosconfig.Provider
-	if len(g.machineConfigs) > 0 {
-		baselineConfigs = make(map[string]talosconfig.Provider, len(g.machineConfigs))
-		for k, v := range g.machineConfigs {
-			baselineConfigs[k] = v
-		}
-	}
 	g.mu.Unlock()
 
 	mutating := isMutatingTalosMethod(method)
@@ -873,7 +818,7 @@ func (g *rpcGuard) checkAccess(ctx context.Context, method string, req any, veri
 	}
 
 	if verifyPayload {
-		if err := checkRPCPayload(ctx, op, method, req, policy, baselineConfigs); err != nil {
+		if err := checkRPCPayload(ctx, op, method, req); err != nil {
 			return rpcOpNone, err
 		}
 	}
@@ -897,48 +842,37 @@ func (g *rpcGuard) unaryInterceptor(
 	if _, err := g.checkAccess(ctx, method, req, true); err != nil {
 		return err
 	}
-	if err := invoker(ctx, method, req, reply, cc, opts...); err != nil {
-		return err
+	if method == "/machine.MachineService/ApplyConfiguration" {
+		want, ok := ctx.Value(upgradeK8sApplyKey{}).(upgradeK8sApply)
+		if !ok {
+			return errors.New("ApplyConfiguration requires an UpgradeK8s call expectation")
+		}
+		if err := want.recheckMachineConfig(ctx, cc); err != nil {
+			return err
+		}
 	}
-	switch method {
-	case "/cosi.resource.State/Get":
-		if getReq, ok := req.(*cosiapi.GetRequest); ok &&
-			getReq.GetNamespace() == taloscfg.NamespaceName &&
-			getReq.GetType() == taloscfg.MachineConfigType &&
-			getReq.GetId() == taloscfg.ActiveID {
-			targetHost, hostErr := singleTargetNodeHost(ctx, method)
-			if hostErr != nil {
-				return hostErr
-			}
-			getResp, ok := reply.(*cosiapi.GetResponse)
-			if !ok || getResp == nil || getResp.GetResource() == nil {
-				return errors.New("unexpected empty COSI GetResponse for MachineConfig")
-			}
-			protoRes, err := cosiprotobuf.Unmarshal(getResp.GetResource())
-			if err != nil {
-				return fmt.Errorf("unmarshal COSI MachineConfig protobuf response: %w", err)
-			}
-			res, err := cosiprotobuf.UnmarshalResource(protoRes)
-			if err != nil {
-				return fmt.Errorf("decode COSI MachineConfig resource: %w", err)
-			}
-			mc, ok := res.(*taloscfg.MachineConfig)
-			if !ok {
-				return fmt.Errorf("unexpected COSI MachineConfig resource type %T", res)
-			}
-			g.mu.Lock()
-			if g.machineConfigs == nil {
-				g.machineConfigs = map[string]talosconfig.Provider{}
-			}
-			g.machineConfigs[targetHost] = mc.Provider()
-			g.mu.Unlock()
-		}
-	case "/machine.MachineService/ApplyConfiguration":
-		if targetHost, err := singleTargetNodeHost(ctx, method); err == nil {
-			g.mu.Lock()
-			delete(g.machineConfigs, targetHost)
-			g.mu.Unlock()
-		}
+	return invoker(ctx, method, req, reply, cc, opts...)
+}
+
+func (want upgradeK8sApply) recheckMachineConfig(ctx context.Context, cc *grpc.ClientConn) error {
+	baselineBytes, err := want.baseline.Provider().Bytes()
+	if err != nil {
+		return fmt.Errorf("encode MachineConfig baseline on node %q: %w", want.host, err)
+	}
+
+	// Talos does not support conditional ApplyConfiguration. Read through the
+	// same guarded connection after authorization and just before dispatch.
+	st := cosistate.WrapCore(cosiclient.NewAdapter(cosiapi.NewStateClient(cc)))
+	current, err := safe.StateGetByID[*taloscfg.MachineConfig](ctx, st, taloscfg.ActiveID)
+	if err != nil {
+		return fmt.Errorf("re-read active MachineConfig on node %q before ApplyConfiguration: %w", want.host, err)
+	}
+	currentBytes, err := current.Provider().Bytes()
+	if err != nil {
+		return fmt.Errorf("encode current MachineConfig on node %q: %w", want.host, err)
+	}
+	if !current.Metadata().Version().Equal(want.baseline.Metadata().Version()) || !bytes.Equal(currentBytes, baselineBytes) {
+		return fmt.Errorf("active MachineConfig on node %q changed since the patch was built; refusing ApplyConfiguration", want.host)
 	}
 	return nil
 }
@@ -982,7 +916,7 @@ type guardedClientStream struct {
 }
 
 func (s *guardedClientStream) SendMsg(m any) error {
-	if err := checkRPCPayload(s.ctx, s.op, s.method, m, nil, nil); err != nil {
+	if err := checkRPCPayload(s.ctx, s.op, s.method, m); err != nil {
 		s.cancel()
 		return err
 	}
@@ -1772,9 +1706,8 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	}
 	defer func() { _ = cpRaw.Close() }()
 
-	// Scope rpcGuard to strictly read-only UpgradeK8s preflight checks; live
-	// rollout explicitly widens to rpcOpUpgradeK8s only after all read-only
-	// preflight and compatibility checks pass.
+	// Start with the shared os:reader allowlist. Only live runs switch to the
+	// allowlist for privileged preflight and per-call guarded mutations.
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpUpgradeK8sDryRun, nil)()
 		if req.DryRun {
@@ -1850,10 +1783,8 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 		_, _ = fmt.Fprintf(logWriter, format+"\n", args...)
 	}
 
-	// 4. Shared read-only node rediscovery (through k8sReadOnlyGuard's TOCTOU
-	// node-set check), Talos version compatibility, and Kubernetes upgrade
-	// compatibility checks. Both dry-run and live run this exact read-only
-	// preflight before any mutating Talos RPC is armed.
+	// 4. Shared read-only node rediscovery, Talos version compatibility,
+	// and readiness checks using only resources accessible to os:reader.
 	provider := &scopedK8sProvider{
 		raw:          cpRaw,
 		allowedHosts: c.allowedHosts,
@@ -1883,18 +1814,6 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 		return minVer.String(), "", markNotDispatched(fmt.Errorf("verify Talos compatibility for Kubernetes %s: %w", targetVer, err))
 	}
 
-	restCfg, err := provider.K8sRestConfig(ctx)
-	if err != nil {
-		return minVer.String(), "", markNotDispatched(err)
-	}
-	checks, err := k8supgrade.NewChecks(upgradePath, cpRaw.COSI, restCfg, controlPlaneNodes, workerNodes, logf)
-	if err != nil {
-		return minVer.String(), "", markNotDispatched(fmt.Errorf("initialize Kubernetes upgrade compatibility checks: %w", err))
-	}
-	if err := checks.Run(ctx); err != nil {
-		return minVer.String(), "", markNotDispatched(fmt.Errorf("kubernetes compatibility checks %s -> %s failed: %w", minVer, targetVer, err))
-	}
-
 	if err := preflightUpgradeK8sReadiness(ctx, cpRaw, controlPlaneNodes, workerNodes, logf); err != nil {
 		return minVer.String(), "", markNotDispatched(fmt.Errorf("upgrade readiness preflight failed before any mutation: %w", err))
 	}
@@ -1906,16 +1825,24 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 		), nil
 	}
 
-	// 5. Live rollout: arm ImagePull and ApplyConfiguration (NO_REBOOT) with
-	// payload policy enforcement, live mutation-boundary authorization, and
-	// cluster health checks. The rollout Kubernetes transport remains strictly
-	// read-only and bootstrap manifests are never read or synced.
-	payloadPolicy, err := newUpgradeK8sPayloadPolicy(upgradePath.ToVersion(), controlPlaneNodes)
+	// 5. Before making any mutating RPC, verify rollout config and run the SDK
+	// compatibility checks, which also read sensitive KubeletSpec on some paths.
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpUpgradeK8s, req.AuthorizeMutation)()
+	}
+	if err := preflightUpgradeK8sRolloutConfigs(ctx, cpRaw, controlPlaneNodes, workerNodes); err != nil {
+		return minVer.String(), "", markNotDispatched(fmt.Errorf("upgrade rollout config preflight failed before any mutation: %w", err))
+	}
+	restCfg, err := provider.K8sRestConfig(ctx)
 	if err != nil {
 		return minVer.String(), "", markNotDispatched(err)
 	}
-	if c.guard != nil {
-		defer c.guard.withUpgradeK8sOperation(payloadPolicy, req.AuthorizeMutation)()
+	checks, err := k8supgrade.NewChecks(upgradePath, cpRaw.COSI, restCfg, controlPlaneNodes, workerNodes, logf)
+	if err != nil {
+		return minVer.String(), "", markNotDispatched(fmt.Errorf("initialize Kubernetes upgrade compatibility checks: %w", err))
+	}
+	if err := checks.Run(ctx); err != nil {
+		return minVer.String(), "", markNotDispatched(fmt.Errorf("kubernetes compatibility checks %s -> %s failed: %w", minVer, targetVer, err))
 	}
 
 	if err := prePullUpgradeK8sImages(ctx, cpRaw, controlPlaneNodes, workerNodes, upgradePath.ToVersion(), logf); err != nil {

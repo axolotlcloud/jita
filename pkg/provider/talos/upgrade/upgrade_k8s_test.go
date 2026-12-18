@@ -29,7 +29,9 @@ import (
 	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
 	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
 	talosv1alpha1 "github.com/siderolabs/talos/pkg/machinery/resources/v1alpha1"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
@@ -293,47 +295,10 @@ func newClientTLSConfig(t *testing.T, pki testPKI, role string) *tls.Config {
 	return cli.(*liveClient).tlsCfg
 }
 
-func TestRPCGuardImagePullAndBaselineReset(t *testing.T) {
+func TestRPCGuardImagePull(t *testing.T) {
 	ctx := context.Background()
 	pki := newTestPKI(t)
-	coreState := inmem.NewState()
-	const baseYAML = `version: v1alpha1
-machine:
-  type: controlplane
-  kubelet:
-    image: ghcr.io/siderolabs/kubelet:v1.33.1
-cluster:
-  controlPlane:
-    endpoint: https://10.0.0.1:6443
-  apiServer:
-    image: registry.k8s.io/kube-apiserver:v1.33.1
-`
-	const validYAML = `version: v1alpha1
-machine:
-  type: controlplane
-  kubelet:
-    image: ghcr.io/siderolabs/kubelet:v1.33.1
-cluster:
-  controlPlane:
-    endpoint: https://10.0.0.1:6443
-  apiServer:
-    image: registry.k8s.io/kube-apiserver:v1.34.0
-`
-	mcProvider, err := configloader.NewFromBytes([]byte(baseYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := coreState.Create(ctx, taloscfg.NewMachineConfig(mcProvider)); err != nil {
-		t.Fatal(err)
-	}
-
-	srv := &fakeMachineServer{
-		version: "v1.14.8",
-		onApplyConfig: func(context.Context, *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error) {
-			return &machine.ApplyConfigurationResponse{}, nil
-		},
-	}
-	addr := startFakeTalosServerWithCOSI(t, pki, srv, cosipbserver.NewState(coreState))
+	addr := startFakeTalosServer(t, pki, &fakeMachineServer{version: "v1.14.8"})
 	factory := newLiveFactory(t, pki, nil)
 	cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:imgpull-guard", time.Now().Add(time.Minute), []string{addr, "127.0.0.2:50000"}, pki.caCertPEM)
 	if err != nil {
@@ -342,34 +307,35 @@ cluster:
 	defer cleanup()
 	lc := cli.(*liveClient)
 
-	policy, err := newUpgradeK8sPayloadPolicy("1.34.0", []string{"127.0.0.1"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	var mutateCalls int
-	lc.guard.setUpgradeK8sMutationWithPolicy(true, policy, func(context.Context) error {
+	defer lc.guard.withOperation(rpcOpUpgradeK8s, func(context.Context) error {
 		mutateCalls++
 		return nil
-	})
-	defer lc.guard.setUpgradeK8sMutation(false, nil)
+	})()
 
 	cpCtx := talosclient.WithNode(ctx, "127.0.0.1")
 	workerCtx := talosclient.WithNode(ctx, "127.0.0.2")
+	const apiImage = "registry.k8s.io/kube-apiserver:v1.34.0"
+	const slimImage = "ghcr.io/siderolabs/kubelet:v1.34.0-slim"
+	const fatImage = "ghcr.io/siderolabs/kubelet:v1.34.0-fat"
+	apiStep := upgradeK8sImagePull{"127.0.0.1", common.ContainerdNamespace_NS_CRI, apiImage}
+	workerStep := upgradeK8sImagePull{"127.0.0.2", common.ContainerdNamespace_NS_SYSTEM, slimImage}
+	cpKubeletStep := upgradeK8sImagePull{"127.0.0.1", common.ContainerdNamespace_NS_SYSTEM, fatImage}
+	cpPullCtx := context.WithValue(cpCtx, upgradeK8sImagePullKey{}, apiStep)
+	workerPullCtx := context.WithValue(workerCtx, upgradeK8sImagePullKey{}, workerStep)
 
-	// Rejected ImagePull payloads must fail before onMutate.
 	for _, tc := range []struct {
 		name string
 		ctx  context.Context
 		ns   common.ContainerdNamespace
 		ref  string
 	}{
-		{"wrong version tag", cpCtx, common.ContainerdNamespace_NS_CRI, "registry.k8s.io/kube-apiserver:v1.35.0"},
-		{"kube-proxy image forbidden", cpCtx, common.ContainerdNamespace_NS_CRI, "registry.k8s.io/kube-proxy:v1.34.0"},
-		{"arbitrary image forbidden", cpCtx, common.ContainerdNamespace_NS_CRI, "evil.example/shell:v1.34.0"},
-		{"apiserver in NS_SYSTEM forbidden", cpCtx, common.ContainerdNamespace_NS_SYSTEM, "registry.k8s.io/kube-apiserver:v1.34.0"},
-		{"kubelet in NS_CRI forbidden", cpCtx, common.ContainerdNamespace_NS_CRI, "ghcr.io/siderolabs/kubelet:v1.34.0"},
-		{"NS_UNKNOWN forbidden", cpCtx, common.ContainerdNamespace_NS_UNKNOWN, "registry.k8s.io/kube-apiserver:v1.34.0"},
-		{"CP image on worker forbidden", workerCtx, common.ContainerdNamespace_NS_CRI, "registry.k8s.io/kube-apiserver:v1.34.0"},
+		{"missing expectation", cpCtx, common.ContainerdNamespace_NS_CRI, apiImage},
+		{"wrong version tag", cpPullCtx, common.ContainerdNamespace_NS_CRI, "registry.k8s.io/kube-apiserver:v1.35.0"},
+		{"wrong component", cpPullCtx, common.ContainerdNamespace_NS_CRI, "registry.k8s.io/kube-scheduler:v1.34.0"},
+		{"wrong namespace", cpPullCtx, common.ContainerdNamespace_NS_SYSTEM, apiImage},
+		{"wrong kubelet flavor for node", workerPullCtx, common.ContainerdNamespace_NS_SYSTEM, fatImage},
+		{"wrong node", context.WithValue(cpCtx, upgradeK8sImagePullKey{}, workerStep), common.ContainerdNamespace_NS_SYSTEM, slimImage},
 	} {
 		t.Run("reject "+tc.name, func(t *testing.T) {
 			//nolint:staticcheck // testing guarded MachineClient.ImagePull boundary
@@ -383,20 +349,19 @@ cluster:
 		t.Fatalf("expected zero onMutate calls for rejected ImagePull requests, got %d", mutateCalls)
 	}
 
-	// Approved ImagePull payloads pass the guard (fake server returns Unimplemented, not guardrails).
 	for _, tc := range []struct {
 		name string
 		ctx  context.Context
 		ns   common.ContainerdNamespace
 		ref  string
 	}{
-		{"apiserver in NS_CRI on CP", cpCtx, common.ContainerdNamespace_NS_CRI, "registry.k8s.io/kube-apiserver:v1.34.0"},
-		{"kubelet in NS_SYSTEM on worker", workerCtx, common.ContainerdNamespace_NS_SYSTEM, "ghcr.io/siderolabs/kubelet:v1.34.0"},
-		{"kubelet-fat in NS_SYSTEM on CP", cpCtx, common.ContainerdNamespace_NS_SYSTEM, "ghcr.io/siderolabs/kubelet:v1.34.0-fat"},
+		{"apiserver in NS_CRI on CP", cpPullCtx, common.ContainerdNamespace_NS_CRI, apiImage},
+		{"kubelet-slim in NS_SYSTEM on worker", workerPullCtx, common.ContainerdNamespace_NS_SYSTEM, slimImage},
+		{"kubelet-fat in NS_SYSTEM on CP", context.WithValue(cpCtx, upgradeK8sImagePullKey{}, cpKubeletStep), common.ContainerdNamespace_NS_SYSTEM, fatImage},
 	} {
 		//nolint:staticcheck // testing guarded MachineClient.ImagePull boundary
 		err := lc.raw.ImagePull(tc.ctx, tc.ns, tc.ref)
-		if err != nil && strings.Contains(err.Error(), "guardrails") {
+		if err != nil {
 			t.Fatalf("expected approved ImagePull %s to pass guardrails, got %v", tc.name, err)
 		}
 	}
@@ -414,27 +379,6 @@ cluster:
 		t.Fatalf("expected COSI Get persistent MachineConfig to be blocked, got %v", err)
 	}
 
-	// After a successful ApplyConfiguration, the cached baseline is cleared so a
-	// second ApplyConfiguration without re-fetching MachineConfig is rejected.
-	if _, err := cosiClient.Get(cpCtx, &cosiapi.GetRequest{
-		Namespace: taloscfg.NamespaceName,
-		Type:      taloscfg.MachineConfigType,
-		Id:        taloscfg.ActiveID,
-	}); err != nil {
-		t.Fatalf("COSI Get active MachineConfig: %v", err)
-	}
-	if _, err := lc.raw.ApplyConfiguration(cpCtx, &machine.ApplyConfigurationRequest{
-		Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
-		Data: []byte(validYAML),
-	}); err != nil {
-		t.Fatalf("first ApplyConfiguration should succeed: %v", err)
-	}
-	if _, err := lc.raw.ApplyConfiguration(cpCtx, &machine.ApplyConfigurationRequest{
-		Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
-		Data: []byte(validYAML),
-	}); err == nil || !strings.Contains(err.Error(), "active MachineConfig") {
-		t.Fatalf("expected second ApplyConfiguration without re-fetching MachineConfig to be rejected, got %v", err)
-	}
 }
 
 func TestUpgradeK8sKubeProxySkewPreflight(t *testing.T) {
@@ -919,8 +863,8 @@ func TestUpgradeK8sDryRunAndLiveReadinessPreflight(t *testing.T) {
 		}
 	}
 
-	// 3. Fix worker-1 kubelet health, then remove APIServerConfig on cp-1:
-	// dry-run MUST catch the missing control-plane rollout resource.
+	// Fix worker kubelet health, then check that dry-run can see a missing
+	// StaticPod without reading the sensitive config used to render it.
 	curSvc, err := workerState.Get(ctx, cosires.NewMetadata(talosv1alpha1.NamespaceName, talosv1alpha1.ServiceType, "kubelet", cosires.VersionUndefined))
 	if err != nil {
 		t.Fatal(err)
@@ -931,19 +875,16 @@ func TestUpgradeK8sDryRunAndLiveReadinessPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	apiMD := cosires.NewMetadata(talosk8sres.ControlPlaneNamespaceName, talosk8sres.APIServerConfigType, talosk8sres.FinalPrefix+"kube-apiserver", cosires.VersionUndefined)
-	if err := cpState.Destroy(ctx, apiMD); err != nil {
+	staticPod := talosk8sres.NewStaticPod(talosk8sres.NamespaceName, kubeAPIServer)
+	if err := cpState.Destroy(ctx, staticPod.Metadata()); err != nil {
 		t.Fatal(err)
 	}
 	_, _, err = readerCli.UpgradeK8s(ctx, dryReq)
 	if err == nil || !errors.Is(err, errNotDispatched) || !strings.Contains(err.Error(), "kube-apiserver") {
-		t.Fatalf("expected dry-run to reject missing APIServerConfig rollout resource, got %v", err)
+		t.Fatalf("expected dry-run to reject missing StaticPod rollout resource, got %v", err)
 	}
 
-	// 4. Restore APIServerConfig: now dry-run succeeds cleanly.
-	restoredAPI := talosk8sres.NewAPIServerConfig(talosk8sres.FinalPrefix + "kube-apiserver")
-	restoredAPI.TypedSpec().Image = "registry.k8s.io/kube-apiserver:v1.33.1"
-	if err := cpState.Create(ctx, restoredAPI); err != nil {
+	if err := cpState.Create(ctx, staticPod); err != nil {
 		t.Fatal(err)
 	}
 	fromVer, summary, err := readerCli.UpgradeK8s(ctx, dryReq)
@@ -952,5 +893,24 @@ func TestUpgradeK8sDryRunAndLiveReadinessPreflight(t *testing.T) {
 	}
 	if fromVer != "v1.33.1" || !strings.Contains(summary, "1 control-plane, 1 worker") {
 		t.Fatalf("unexpected dry-run result: fromVer=%q summary=%q", fromVer, summary)
+	}
+
+	readerRaw, err := talosclient.New(ctx, talosclient.WithTLSConfig(newClientTLSConfig(t, pki, talos.RoleReader)), talosclient.WithEndpoints(addr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = readerRaw.Close() })
+	apiMD := talosk8sres.NewAPIServerConfig(talosk8sres.FinalAPIServerConfigID).Metadata()
+	for _, md := range []*cosires.Metadata{apiMD, workerKubeletSpec.Metadata()} {
+		if _, err := readerRaw.COSI.Get(talosclient.WithNode(ctx, "127.0.0.1"), md); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("expected fake Talos to deny os:reader access to %s, got %v", md.Type(), err)
+		}
+	}
+	if err := cpState.Destroy(ctx, apiMD); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = adminCli.UpgradeK8s(ctx, liveReq)
+	if err == nil || !errors.Is(err, errNotDispatched) || !strings.Contains(err.Error(), "configuration for service \"kube-apiserver\"") {
+		t.Fatalf("expected live run to reject missing APIServerConfig before mutations, got %v", err)
 	}
 }
