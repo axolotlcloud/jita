@@ -31,6 +31,7 @@ import (
 	talosconfig "github.com/siderolabs/talos/pkg/machinery/config"
 	machinetype "github.com/siderolabs/talos/pkg/machinery/config/machine"
 	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
+	taloshw "github.com/siderolabs/talos/pkg/machinery/resources/hardware"
 	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
 	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	talosv1alpha1 "github.com/siderolabs/talos/pkg/machinery/resources/v1alpha1"
@@ -66,11 +67,13 @@ const (
 
 // EtcdHealth summarizes etcd cluster voting membership and healthy voter count.
 type EtcdHealth struct {
-	Members        int
-	HealthyMembers int
-	MemberDetails  []string
-	EndpointStatus map[string]string
-	Errors         []string
+	Members          int
+	HealthyMembers   int
+	MemberDetails    []string
+	EndpointStatus   map[string]string
+	Errors           []string
+	VoterHostnames   map[string]struct{}
+	HealthyHostnames map[string]struct{}
 }
 
 // UpgradeK8sRequest parameterizes a bounded cluster-wide Kubernetes upgrade.
@@ -92,15 +95,19 @@ type UpgradeK8sRequest struct {
 	AuthorizeCertRefresh func(ctx context.Context) error
 }
 
-// NodeBootProof proves both node identity and boot epoch so post-operation
-// verification cannot be fooled by either an un-rebooted node or an endpoint
-// remapped to a different machine's boot ID.
+// NodeBootProof proves both node identity (hardware UUID and hostname) and
+// boot epoch so post-operation verification and boot lineage cannot be fooled
+// by an un-rebooted node, a hostname change, or an endpoint remapped to a
+// different machine.
 type NodeBootProof struct {
 	// BootID is "boot-id:<uuid>" on Talos >= 1.14 (COSI runtime.BootID) or
 	// "boot-time:<unix-sec>" on Talos < 1.14 (MachineService.SystemStat).
 	BootID string
 	// Identity is the node's reported hostname from Talos os:reader RPCs.
 	Identity string
+	// HardwareUUID is the node's stable SMBIOS system UUID read from COSI
+	// hardware.SystemInformation via os:reader.
+	HardwareUUID string
 }
 
 // Client is the strictly bounded Talos API surface available to the Tier 2
@@ -115,6 +122,7 @@ type Client interface {
 	EtcdHealth(ctx context.Context, endpoints []string) (EtcdHealth, error)
 	ServicesHealthy(ctx context.Context, endpoint string) error
 	UpgradeOS(ctx context.Context, endpoint, image string, rebootMode v1alpha1.TalosRebootMode) error
+	Rollback(ctx context.Context, endpoint string) error
 	UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (fromVersion string, summary string, err error)
 	Reboot(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
 	EtcdSnapshot(ctx context.Context, endpoint string, dst io.Writer, maxBytes int64) (int64, error)
@@ -467,6 +475,7 @@ const (
 	rpcOpNone             rpcOperation = "none"
 	rpcOpRead             rpcOperation = "read"
 	rpcOpUpgradeOS        rpcOperation = "UpgradeOS"
+	rpcOpRollback         rpcOperation = "Rollback"
 	rpcOpReboot           rpcOperation = "Reboot"
 	rpcOpEtcdSnapshot     rpcOperation = "EtcdSnapshot"
 	rpcOpUpgradeK8sDryRun rpcOperation = "UpgradeK8s(dry-run)"
@@ -499,6 +508,9 @@ var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
 	rpcOpUpgradeOS: {
 		"/machine.MachineService/Upgrade": {},
 	},
+	rpcOpRollback: {
+		"/machine.MachineService/Rollback": {},
+	},
 	rpcOpReboot: {
 		"/machine.MachineService/Reboot": {},
 	},
@@ -520,6 +532,7 @@ var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
 
 var mutatingAllowedMethods = map[string]struct{}{
 	"/machine.MachineService/Upgrade":            {},
+	"/machine.MachineService/Rollback":           {},
 	"/machine.MachineService/Reboot":             {},
 	"/machine.MachineService/EtcdSnapshot":       {},
 	"/machine.MachineService/ImagePull":          {},
@@ -537,7 +550,8 @@ type cosiResourceKey struct {
 var allowedCOSIResources = map[rpcOperation]map[string]map[cosiResourceKey]struct{}{
 	rpcOpRead: {
 		"/cosi.resource.State/Get": {
-			{talosruntime.NamespaceName, talosruntime.BootIDType}: {},
+			{talosruntime.NamespaceName, talosruntime.BootIDType}:  {},
+			{taloshw.NamespaceName, taloshw.SystemInformationType}: {},
 		},
 	},
 	rpcOpUpgradeK8sDryRun: {
@@ -703,7 +717,7 @@ func roleAllowsOperation(role string, op rpcOperation) bool {
 	case talos.RoleEtcdBackup:
 		return op == rpcOpRead || op == rpcOpEtcdSnapshot
 	case talos.RoleAdmin:
-		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s
+		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpRollback || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s
 	default:
 		return false
 	}
@@ -1027,10 +1041,12 @@ func (c *liveClient) NodeVersion(ctx context.Context, endpoint string) (string, 
 	return "", fmt.Errorf("no Talos version reported by %s", endpoint)
 }
 
-// NodeBootProof reads both stable node identity (hostname) and a boot-epoch
-// token using only os:reader RPCs. On Talos >= 1.14 it prefers COSI
-// runtime.BootID ("boot-id:<uuid>"); when that resource is absent or
-// unimplemented on Talos < 1.14 (for example 1.10.9–1.13.x), it falls back to
+// NodeBootProof reads stable hardware identity (SMBIOS system UUID from COSI
+// hardware.SystemInformation), hostname (for display), and a boot-epoch token
+// using only os:reader RPCs. It fails closed if the hardware UUID cannot be
+// read or is empty. On Talos >= 1.14 it prefers COSI runtime.BootID
+// ("boot-id:<uuid>"); when that resource is absent or unimplemented on Talos
+// < 1.14 (for example 1.10.9–1.13.x), it falls back to
 // MachineService.SystemStat BootTime ("boot-time:<unix-sec>").
 func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error) {
 	if c.guard != nil {
@@ -1051,6 +1067,19 @@ func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBo
 		if code != codes.Unimplemented && code != codes.NotFound {
 			return NodeBootProof{}, fmt.Errorf("query hostname on %s: %w", endpoint, err)
 		}
+	}
+
+	sysInfo, err := safe.StateGet[*taloshw.SystemInformation](
+		nodeCtx,
+		c.raw.COSI,
+		taloshw.NewSystemInformation(taloshw.SystemInformationID).Metadata(),
+	)
+	if err != nil {
+		return NodeBootProof{}, fmt.Errorf("query hardware system UUID on %s: %w", endpoint, err)
+	}
+	hwUUID := strings.TrimSpace(sysInfo.TypedSpec().UUID)
+	if hwUUID == "" {
+		return NodeBootProof{}, fmt.Errorf("empty hardware system UUID reported by %s", endpoint)
 	}
 
 	res, err := safe.StateGet[*talosruntime.BootID](nodeCtx, c.raw.COSI, talosruntime.NewBootID().Metadata())
@@ -1084,8 +1113,9 @@ func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBo
 			proof = fmt.Sprintf("boot-id:%s;boot-time:%d", bootID, bootTime)
 		}
 		return NodeBootProof{
-			BootID:   proof,
-			Identity: identity,
+			BootID:       proof,
+			Identity:     identity,
+			HardwareUUID: hwUUID,
 		}, nil
 	}
 
@@ -1119,8 +1149,9 @@ func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBo
 		return NodeBootProof{}, fmt.Errorf("empty node identity reported by %s", endpoint)
 	}
 	return NodeBootProof{
-		BootID:   fmt.Sprintf("boot-time:%d", bootTime),
-		Identity: identity,
+		BootID:       fmt.Sprintf("boot-time:%d", bootTime),
+		Identity:     identity,
+		HardwareUUID: hwUUID,
 	}, nil
 }
 
@@ -1163,6 +1194,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 	}
 
 	var expectedVoters map[uint64]struct{}
+	var expectedVoterHostnamesByID map[uint64]string
 	var memberDetails []string
 	var memberErrs []string
 	for _, ep := range endpoints {
@@ -1173,6 +1205,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 			continue
 		}
 		voters := make(map[uint64]struct{})
+		hostnamesByID := make(map[uint64]string)
 		var details []string
 		for _, msg := range membersResp.GetMessages() {
 			for _, m := range msg.GetMembers() {
@@ -1180,6 +1213,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 					voters[m.GetId()] = struct{}{}
 					label := fmt.Sprintf("id=%x", m.GetId())
 					if h := strings.TrimSpace(m.GetHostname()); h != "" {
+						hostnamesByID[m.GetId()] = h
 						label = fmt.Sprintf("%s(id=%x)", h, m.GetId())
 					}
 					details = append(details, label)
@@ -1192,21 +1226,37 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 		}
 		if expectedVoters == nil {
 			expectedVoters = voters
+			expectedVoterHostnamesByID = hostnamesByID
 			slices.Sort(details)
 			memberDetails = details
-		} else if !uint64SetsEqual(expectedVoters, voters) {
-			return EtcdHealth{}, fmt.Errorf("etcd voting membership disagreement detected at %s", ep)
+		} else {
+			if !uint64SetsEqual(expectedVoters, voters) {
+				return EtcdHealth{}, fmt.Errorf("etcd voting membership disagreement detected at %s", ep)
+			}
+			for id, h := range hostnamesByID {
+				if expectedVoterHostnamesByID[id] == "" {
+					expectedVoterHostnamesByID[id] = h
+				}
+			}
 		}
 	}
 	if len(expectedVoters) == 0 {
 		return EtcdHealth{}, fmt.Errorf("unable to query etcd voting membership from any endpoint: %s", strings.Join(memberErrs, "; "))
 	}
 
+	voterHostnames := make(map[string]struct{}, len(expectedVoterHostnamesByID))
+	for _, h := range expectedVoterHostnamesByID {
+		if h != "" {
+			voterHostnames[h] = struct{}{}
+		}
+	}
 	health := EtcdHealth{
-		Members:        len(expectedVoters),
-		MemberDetails:  memberDetails,
-		EndpointStatus: make(map[string]string, len(endpoints)),
-		Errors:         memberErrs,
+		Members:          len(expectedVoters),
+		MemberDetails:    memberDetails,
+		EndpointStatus:   make(map[string]string, len(endpoints)),
+		Errors:           memberErrs,
+		VoterHostnames:   voterHostnames,
+		HealthyHostnames: make(map[string]struct{}, len(expectedVoters)),
 	}
 	healthyVoterIDs := make(map[uint64]struct{}, len(expectedVoters))
 	var agreedLeader uint64
@@ -1250,6 +1300,9 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 				return EtcdHealth{}, fmt.Errorf("etcd leader disagreement: %d vs %d at %s", agreedLeader, ms.GetLeader(), ep)
 			}
 			healthyVoterIDs[ms.GetMemberId()] = struct{}{}
+			if h := expectedVoterHostnamesByID[ms.GetMemberId()]; h != "" {
+				health.HealthyHostnames[h] = struct{}{}
+			}
 			role := "follower"
 			if ms.GetMemberId() == ms.GetLeader() {
 				role = "leader"
@@ -1337,6 +1390,22 @@ func (c *liveClient) UpgradeOS(ctx context.Context, endpoint, image string, rebo
 	_, err = talosclient.FilterMessages(resp, err)
 	if err != nil {
 		return fmt.Errorf("upgrade Talos OS on %s: %w", endpoint, err)
+	}
+	return nil
+}
+
+// Rollback invokes Talos MachineClient.Rollback on a single node, reverting
+// the bootloader default to the previous Talos OS UKI/entry and triggering a
+// node reboot.
+func (c *liveClient) Rollback(ctx context.Context, endpoint string) error {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpRollback, nil)()
+	}
+	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
+	resp, err := c.raw.MachineClient.Rollback(nodeCtx, &machineapi.RollbackRequest{})
+	_, err = talosclient.FilterMessages(resp, err)
+	if err != nil {
+		return fmt.Errorf("rollback Talos OS on %s: %w", endpoint, err)
 	}
 	return nil
 }

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	cosiapi "github.com/cosi-project/runtime/api/v1alpha1"
 	cosires "github.com/cosi-project/runtime/pkg/resource"
 	"github.com/cosi-project/runtime/pkg/state/impl/inmem"
 	cosipbserver "github.com/cosi-project/runtime/pkg/state/protobuf/server"
@@ -1457,4 +1458,677 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		appsv1.AddToScheme,
+		rbacv1.AddToScheme,
+		admissionv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := &envtest.Environment{
+		CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "..", "deploy", "crd", "bases")},
+	}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatalf("start envtest: %v", err)
+	}
+	t.Cleanup(func() { _ = env.Stop() })
+
+	ctx := context.Background()
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("admin client: %v", err)
+	}
+	for _, ns := range []string{"jita", "jita-system", "agents"} {
+		if err := admin.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+			t.Fatalf("create namespace %s: %v", ns, err)
+		}
+	}
+	deployRoot := filepath.Join("..", "..", "..", "..", "deploy")
+	applyYAMLManifests(t, ctx, admin,
+		filepath.Join(deployRoot, "policy", "validatingadmissionpolicy.yaml"),
+		filepath.Join(deployRoot, "providers", "talos", "validatingadmissionpolicy.yaml"),
+		filepath.Join(deployRoot, "rbac", "controller_rbac.yaml"),
+		filepath.Join(deployRoot, "rbac", "requester_rbac.yaml"),
+		filepath.Join(deployRoot, "rbac", "approver_rbac.yaml"),
+		filepath.Join(deployRoot, "providers", "talos", "rbac.yaml"),
+	)
+
+	agentSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "upgrader", Namespace: "agents"}}
+	if err := admin.Create(ctx, agentSA); err != nil {
+		t.Fatal(err)
+	}
+	jitaCtrlSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-controller", Namespace: "jita-system"}}
+	if err := admin.Create(ctx, jitaCtrlSA); err != nil {
+		t.Fatal(err)
+	}
+	talosProvSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-provider", Namespace: "jita-system"}}
+	if err := admin.Create(ctx, talosProvSA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start three real TLS 1.3 Talos MachineService servers on 127.0.0.{1,2,3}.
+	pki := newTestPKI(t)
+	if err := admin.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-ca", Namespace: "jita-system"},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       pki.caCertPEM,
+			corev1.TLSPrivateKeyKey: pki.caKeyPEM,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	allVoters := []*machine.EtcdMember{
+		{Id: 1, Hostname: "cp-1"},
+		{Id: 2, Hostname: "cp-2"},
+		{Id: 3, Hostname: "cp-3"},
+	}
+	healthySvcs := &machine.ServiceListResponse{
+		Messages: []*machine.ServiceList{{
+			Services: []*machine.ServiceInfo{{
+				Id:     "kubelet",
+				State:  "Running",
+				Health: &machine.ServiceHealth{Healthy: true},
+			}},
+		}},
+	}
+	unhealthySvcs := &machine.ServiceListResponse{
+		Messages: []*machine.ServiceList{{
+			Services: []*machine.ServiceInfo{{
+				Id:     "kubelet",
+				State:  "Running",
+				Health: &machine.ServiceHealth{Healthy: false, LastMessage: "crashlooping"},
+			}},
+		}},
+	}
+
+	var cp1Srv *fakeMachineServer
+	cp1Srv = &fakeMachineServer{
+		version:         "v1.11.0",
+		hostname:        "cp-1",
+		bootTime:        1700000100,
+		members:         allVoters,
+		statusMember:    1,
+		statusLeader:    2,
+		serviceListResp: unhealthySvcs,
+		onRollback: func(ctx context.Context) error {
+			// Simulate Secure Boot systemd-boot revert + reboot into v1.10.9.
+			cp1Srv.mu.Lock()
+			cp1Srv.version = "v1.10.9"
+			cp1Srv.bootTime = 1700000200
+			cp1Srv.serviceListResp = healthySvcs
+			cp1Srv.mu.Unlock()
+			var n corev1.Node
+			if err := admin.Get(ctx, types.NamespacedName{Name: "cp-1"}, &n); err != nil {
+				return err
+			}
+			n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			return admin.Status().Update(ctx, &n)
+		},
+	}
+	cp2Srv := &fakeMachineServer{
+		version:         "v1.10.9",
+		hostname:        "cp-2",
+		bootTime:        1700000050,
+		members:         allVoters,
+		statusMember:    2,
+		statusLeader:    2,
+		serviceListResp: healthySvcs,
+	}
+	cp3Srv := &fakeMachineServer{
+		version:         "v1.10.9",
+		hostname:        "cp-3",
+		bootTime:        1700000060,
+		members:         allVoters,
+		statusMember:    3,
+		statusLeader:    2,
+		serviceListResp: healthySvcs,
+	}
+
+	peers := map[string]*fakeMachineServer{
+		"127.0.0.1": cp1Srv,
+		"127.0.0.2": cp2Srv,
+		"127.0.0.3": cp3Srv,
+	}
+	cp1Srv.peers = peers
+	cp2Srv.peers = peers
+	cp3Srv.peers = peers
+
+	cosiPeers := map[string]cosiapi.StateServer{
+		"127.0.0.1": cosipbserver.NewState(seedSystemInfoState(t, ctx, "uuid-cp-1")),
+		"127.0.0.2": cosipbserver.NewState(seedSystemInfoState(t, ctx, "uuid-cp-2")),
+		"127.0.0.3": cosipbserver.NewState(seedSystemInfoState(t, ctx, "uuid-cp-3")),
+	}
+	cp1Addr := startFakeTalosServerOnAddr(t, "127.0.0.1:0", pki, cp1Srv, &routingCOSIStateServer{local: cosiPeers["127.0.0.1"], peers: cosiPeers})
+	cp2Addr := startFakeTalosServerOnAddr(t, "127.0.0.2:0", pki, cp2Srv, &routingCOSIStateServer{local: cosiPeers["127.0.0.2"], peers: cosiPeers})
+	cp3Addr := startFakeTalosServerOnAddr(t, "127.0.0.3:0", pki, cp3Srv, &routingCOSIStateServer{local: cosiPeers["127.0.0.3"], peers: cosiPeers})
+
+	// Seed Kubernetes Nodes: cp-1 is NotReady; cp-2 and cp-3 are Ready.
+	seedNode := func(name, ip string, ready bool) {
+		t.Helper()
+		n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if err := admin.Create(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+		st := corev1.ConditionTrue
+		if !ready {
+			st = corev1.ConditionFalse
+		}
+		n.Status = corev1.NodeStatus{
+			Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: st}},
+		}
+		if err := admin.Status().Update(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedNode("cp-1", "127.0.0.1", false)
+	seedNode("cp-2", "127.0.0.2", true)
+	seedNode("cp-3", "127.0.0.3", true)
+
+	rbCfgJSON, err := json.Marshal(map[string]any{
+		"mode":      "controller",
+		"operation": "Rollback",
+		"endpoints": map[string]string{
+			"cp-1": cp1Addr,
+			"cp-2": cp2Addr,
+			"cp-3": cp3Addr,
+		},
+		"etcdEndpoints": map[string]string{
+			"cp-1": cp1Addr,
+			"cp-2": cp2Addr,
+			"cp-3": cp3Addr,
+		},
+		"serverCA": string(pki.caCertPEM),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Grants: []v1alpha1.CatalogGrant{{
+				Name:            "talos-rollback",
+				Provider:        talos.ProviderName,
+				DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+				Target:          v1alpha1.TargetRequired,
+				Config:          &apiextensionsv1.JSON{Raw: rbCfgJSON},
+			}},
+			Subjects: []v1alpha1.Subject{{
+				Name:   "upgrader-sub",
+				Source: "kubernetes",
+				When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:upgrader"}}},
+				Grants: []string{"*"},
+			}},
+			Approvers: []v1alpha1.Approver{{
+				Name:     "alice",
+				Source:   "kubernetes",
+				When:     []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}},
+				Grants:   []string{"*"},
+				Subjects: []string{"*"},
+			}},
+		},
+	}
+	if err := admin.Create(ctx, ac); err != nil {
+		t.Fatal(err)
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: talos.ProviderName},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		},
+	}
+	if err := admin.Create(ctx, ap); err != nil {
+		t.Fatal(err)
+	}
+
+	jitaCtrlClient := clientAs(t, cfg, scheme, "system:serviceaccount:jita-system:jita-controller", string(jitaCtrlSA.UID), "system:serviceaccounts", "system:serviceaccounts:jita-system")
+	controllerClient := clientAs(t, cfg, scheme, "system:serviceaccount:jita-system:jita-talos-provider", string(talosProvSA.UID), "system:serviceaccounts", "system:serviceaccounts:jita-system")
+
+	providerSyncRec := &controller.ProviderSyncReconciler{
+		Client:    jitaCtrlClient,
+		APIReader: jitaCtrlClient,
+	}
+	if _, err := providerSyncRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}}); err != nil {
+		t.Fatalf("ProviderSyncReconciler.Reconcile: %v", err)
+	}
+	ap.Status = v1alpha1.AccessProviderStatus{
+		ObservedCatalogUID:        string(ac.UID),
+		ObservedCatalogGeneration: ac.Generation,
+		Grants: []v1alpha1.GrantValidationStatus{{
+			Name:               "talos-rollback",
+			ObservedCatalogUID: string(ac.UID),
+			Conditions: []metav1.Condition{{
+				Type:               v1alpha1.ConditionAccepted,
+				Status:             metav1.ConditionTrue,
+				Reason:             "Accepted",
+				ObservedGeneration: ac.Generation,
+				LastTransitionTime: metav1.Now(),
+			}},
+		}},
+	}
+	if err := controllerClient.Status().Update(ctx, ap); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := admin.Create(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrader-requester", Namespace: "jita"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-requester"},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "upgrader", Namespace: "agents"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Create(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "alice-approver", Namespace: "jita"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-approver"},
+		Subjects:   []rbacv1.Subject{{Kind: "User", APIGroup: rbacv1.GroupName, Name: "alice"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Create(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrader-talosupgrade", Namespace: "jita"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "jita-talos-upgrade-requester"},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "upgrader", Namespace: "agents"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	agentClient := clientAs(t, cfg, scheme, "system:serviceaccount:agents:upgrader", string(agentSA.UID), "system:serviceaccounts", "system:serviceaccounts:agents")
+	approverClient := clientAs(t, cfg, scheme, "alice", "user-alice-1", "system:authenticated")
+
+	// CRD CEL rejects invalid Rollback specs (0 nodes, 2 nodes, missing rollback block, mixed spec blocks).
+	for name, bad := range map[string]*v1alpha1.TalosUpgrade{
+		"zero-nodes": {
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-bad-0", Namespace: "jita"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester: v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"}, RequesterUID: string(agentSA.UID),
+				Operation: v1alpha1.TalosOperationRollback,
+				Rollback:  &v1alpha1.TalosRollbackSpec{TargetUpgrade: "upg-os-1", ToVersion: "v1.10.9"},
+			},
+		},
+		"two-nodes": {
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-bad-2", Namespace: "jita"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester: v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"}, RequesterUID: string(agentSA.UID),
+				Operation: v1alpha1.TalosOperationRollback,
+				Nodes:     []string{"cp-1", "cp-2"},
+				Rollback:  &v1alpha1.TalosRollbackSpec{TargetUpgrade: "upg-os-1", ToVersion: "v1.10.9"},
+			},
+		},
+		"missing-rollback-block": {
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-bad-nil", Namespace: "jita"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester: v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"}, RequesterUID: string(agentSA.UID),
+				Operation: v1alpha1.TalosOperationRollback,
+				Nodes:     []string{"cp-1"},
+			},
+		},
+		"mixed-with-upgradeOS": {
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-bad-mix", Namespace: "jita"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester: v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"}, RequesterUID: string(agentSA.UID),
+				Operation: v1alpha1.TalosOperationRollback,
+				Nodes:     []string{"cp-1"},
+				Rollback:  &v1alpha1.TalosRollbackSpec{TargetUpgrade: "upg-os-1", ToVersion: "v1.10.9"},
+				UpgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+			},
+		},
+	} {
+		if err := agentClient.Create(ctx, bad); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected CRD CEL to reject %s, got %v", name, err)
+		}
+	}
+
+	// Create a Succeeded UpgradeOS TalosUpgrade for cp-1 (v1.10.9 -> v1.11.0).
+	origUpg := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upg-os-cp1", Namespace: "jita"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1"},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+		},
+	}
+	if err := agentClient.Create(ctx, origUpg); err != nil {
+		t.Fatal(err)
+	}
+	disp := metav1.Now()
+	origUpg.Status = v1alpha1.TalosUpgradeStatus{
+		Phase: v1alpha1.TalosUpgradePhaseSucceeded,
+		Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+			Name:         "cp-1",
+			Endpoint:     cp1Addr,
+			Phase:        v1alpha1.TalosNodePhaseSucceeded,
+			FromVersion:  "v1.10.9",
+			ToVersion:    "v1.11.0",
+			NodeIdentity: "cp-1",
+			HardwareUUID: "uuid-cp-1",
+			DispatchedAt: &disp,
+		}},
+	}
+	if err := controllerClient.Status().Update(ctx, origUpg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify shipped RBAC on the controller-owned boot lineage ConfigMap:
+	// - controllerClient can create, get, and update jita-system/jita-talos-boot-lineage,
+	//   but cannot patch it (unused verb dropped);
+	// - jita-web can only get it (update is Forbidden);
+	// - requester (agentClient) gets Forbidden on get/create/update/delete.
+	webSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-web", Namespace: "jita-system"}}
+	if err := admin.Create(ctx, webSA); err != nil {
+		t.Fatal(err)
+	}
+	webClient := clientAs(t, cfg, scheme, "system:serviceaccount:jita-system:jita-web", string(webSA.UID), "system:serviceaccounts", "system:serviceaccounts:jita-system")
+
+	lineageCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: talos.BootLineageKey().Namespace,
+			Name:      talos.BootLineageKey().Name,
+			Labels:    talos.BootLineageLabels(),
+		},
+	}
+	if err := talos.SetBootLineageEntry(lineageCM, talos.BootLineageEntry{
+		HardwareUUID:    "uuid-cp-1",
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: origUpg.UID,
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    disp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := agentClient.Create(ctx, lineageCM.DeepCopy()); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected requester Create on boot lineage ConfigMap Forbidden, got %v", err)
+	}
+	if err := controllerClient.Create(ctx, lineageCM); err != nil {
+		t.Fatalf("expected controllerClient Create on boot lineage ConfigMap allowed under shipped RBAC: %v", err)
+	}
+	var gotCM corev1.ConfigMap
+	if err := controllerClient.Get(ctx, talos.BootLineageKey(), &gotCM); err != nil {
+		t.Fatalf("expected controllerClient Get on boot lineage ConfigMap allowed under shipped RBAC: %v", err)
+	}
+	patchedCM := gotCM.DeepCopy()
+	if patchedCM.Annotations == nil {
+		patchedCM.Annotations = map[string]string{}
+	}
+	patchedCM.Annotations["test"] = "patch-forbidden"
+	if err := controllerClient.Patch(ctx, patchedCM, client.MergeFrom(&gotCM)); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected controllerClient Patch on boot lineage ConfigMap Forbidden (unused verb dropped), got %v", err)
+	}
+	if err := agentClient.Get(ctx, talos.BootLineageKey(), &gotCM); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected requester Get on boot lineage ConfigMap Forbidden, got %v", err)
+	}
+	if err := webClient.Get(ctx, talos.BootLineageKey(), &gotCM); err != nil {
+		t.Fatalf("expected jita-web Get on boot lineage ConfigMap allowed under shipped RBAC: %v", err)
+	}
+	if err := webClient.Update(ctx, &gotCM); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected jita-web Update on boot lineage ConfigMap Forbidden, got %v", err)
+	}
+	if err := agentClient.Delete(ctx, &gotCM); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected requester Delete on boot lineage ConfigMap Forbidden, got %v", err)
+	}
+
+	// Agent creates Rollback TalosUpgrade and AccessRequest.
+	rbTU := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "rollback-cp1", Namespace: "jita"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Operation:    v1alpha1.TalosOperationRollback,
+			Nodes:        []string{"cp-1"},
+			Rollback: &v1alpha1.TalosRollbackSpec{
+				TargetUpgrade: origUpg.Name,
+				ToVersion:     "v1.10.9",
+				Reason:        "kubelet unhealthy after v1.11.0",
+			},
+		},
+	}
+	if err := agentClient.Create(ctx, rbTU); err != nil {
+		t.Fatal(err)
+	}
+	rbAR := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "req-rollback-cp1", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "talos-rollback",
+			Target:       talos.FormatControllerTarget(rbTU.Name, rbTU.UID),
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Subject: v1alpha1.SubjectDetails{
+				Entry:  "upgrader-sub",
+				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+			},
+			Duration: &metav1.Duration{Duration: 30 * time.Minute},
+			Reason:   "rollback cp-1 to v1.10.9",
+		},
+	}
+	if err := agentClient.Create(ctx, rbAR); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wire real LiveClientFactory (real TLS 1.3 mTLS + rpcGuard!), Talos Provider,
+	// AccessRequestReconciler, and TalosUpgrade Reconciler under shipped non-admin RBAC.
+	liveFactory := &LiveClientFactory{
+		APIReader: controllerClient,
+		CASecret:  types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-ca"},
+	}
+	prov := talos.New(talos.Options{
+		CredentialNamespaces: []string{"jita"},
+		UpgradeNamespace:     "jita",
+	})
+	prov.Client = controllerClient
+	prov.APIReader = controllerClient
+	arRec := &controller.AccessRequestReconciler{
+		Client:    controllerClient,
+		APIReader: controllerClient,
+		Namespace: "jita",
+		Providers: []provider.Provider{prov},
+	}
+	checkNodes := true
+	upgradeRec := &Reconciler{
+		Client:           controllerClient,
+		APIReader:        controllerClient,
+		UpgradeNamespace: "jita",
+		GrantVerifier:    arRec,
+		TalosProvider:    prov,
+		ClientFactory:    liveFactory,
+		CheckK8sNodes:    &checkNodes,
+		PollInterval:     10 * time.Millisecond,
+		NodeWaitTimeout:  5 * time.Second,
+	}
+	prov.OnRevokeUpgrade = upgradeRec.Cancel
+
+	// Transition AccessRequest "" -> Pending, then gather read-only evidence over real TLS 1.3!
+	if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbAR)}); err != nil {
+		t.Fatalf("arRec.Reconcile(New): %v", err)
+	}
+	if _, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+		t.Fatalf("upgradeRec.Reconcile(evidence): %v", err)
+	}
+	var rbWithEv v1alpha1.TalosUpgrade
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(rbTU), &rbWithEv); err != nil {
+		t.Fatal(err)
+	}
+	if rbWithEv.Status.Rollback == nil || rbWithEv.Status.Rollback.TargetUpgradeUID != origUpg.UID ||
+		rbWithEv.Status.Rollback.CurrentVersion != "v1.11.0" || rbWithEv.Status.Rollback.RollbackVersion != "v1.10.9" ||
+		rbWithEv.Status.Rollback.NodeIdentity != "cp-1" || rbWithEv.Status.Rollback.HardwareUUID != "uuid-cp-1" {
+		t.Fatalf("expected Rollback read-only evidence populated via API server, got %+v (msg=%q)", rbWithEv.Status.Rollback, rbWithEv.Status.Message)
+	}
+
+	// Compute real planDigest for the approved rollback.
+	parsedCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbPlan, err := talos.ComputeUpgradePlan(&rbWithEv, parsedCfg)
+	if err != nil {
+		t.Fatalf("ComputeUpgradePlan(Rollback): %v", err)
+	}
+
+	// Verify a rollback cannot target a different node or version than approved:
+	// an approval digest computed for a different node or version MUST be rejected!
+	diffVerTU := rbWithEv.DeepCopy()
+	diffVerTU.Spec.Rollback.ToVersion = "v1.10.8"
+	diffVerTU.Status.Rollback.RollbackVersion = "v1.10.8"
+	diffVerPlan, err := talos.ComputeUpgradePlan(diffVerTU, parsedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffNodeTU := rbWithEv.DeepCopy()
+	diffNodeTU.Spec.Nodes = []string{"cp-2"}
+	diffNodeTU.Status.Rollback.Node = "cp-2"
+	diffNodeTU.Status.Rollback.Endpoint = cp2Addr
+	diffNodePlan, err := talos.ComputeUpgradePlan(diffNodeTU, parsedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, wrongDigest := range map[string]string{
+		"different-version": diffVerPlan.Digest,
+		"different-node":    diffNodePlan.Digest,
+	} {
+		testAR := rbAR.DeepCopy()
+		testAR.Status.Approvals = []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         metav1.Now(),
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: wrongDigest,
+		}}
+		if err := prov.Validate(ctx, testAR, ac.Spec.Grants[0]); !errors.Is(err, provider.ErrRejected) {
+			t.Fatalf("expected Rollback with %s planDigest rejected, got %v", label, err)
+		}
+	}
+
+	// Approve with the exact planDigest, Grant via arRec, and execute via upgradeRec.
+	if err := approverClient.Get(ctx, client.ObjectKeyFromObject(rbAR), rbAR); err != nil {
+		t.Fatal(err)
+	}
+	rbAR.Status.Approvals = []v1alpha1.Approval{{
+		By:         "kubernetes:alice",
+		RecordedBy: "alice",
+		Entry:      "alice",
+		At:         metav1.Now(),
+		Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+		PlanDigest: rbPlan.Digest,
+	}}
+	if err := approverClient.Status().Update(ctx, rbAR); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbAR)}); err != nil {
+		t.Fatalf("arRec.Reconcile(Approved): %v", err)
+	}
+	if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbAR)}); err != nil {
+		t.Fatalf("arRec.Reconcile(Grant): %v", err)
+	}
+	if _, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+		t.Fatalf("upgradeRec.Reconcile(Execute Rollback): %v", err)
+	}
+
+	var rbDone v1alpha1.TalosUpgrade
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(rbTU), &rbDone); err != nil {
+		t.Fatal(err)
+	}
+	if rbDone.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("expected Rollback Succeeded, got %s (%s)", rbDone.Status.Phase, rbDone.Status.Message)
+	}
+	if slices.Contains(rbDone.Finalizers, TalosUpgradeFinalizer) {
+		t.Fatalf("expected fence finalizer removed on Succeeded, got %v", rbDone.Finalizers)
+	}
+
+	// Confirm the ONLY mutating RPC received across all three real TLS servers
+	// was MachineService/Rollback on cp-1 (and zero mutating RPCs on cp-2/cp-3).
+	isReadOnly := func(m string) bool {
+		switch m {
+		case "Version", "ServiceList", "Hostname", "SystemStat", "EtcdMemberList", "EtcdStatus":
+			return true
+		default:
+			return false
+		}
+	}
+	var cp1Mutating []string
+	cp1Srv.mu.Lock()
+	for _, m := range cp1Srv.calledMethods {
+		if !isReadOnly(m) {
+			cp1Mutating = append(cp1Mutating, m)
+		}
+	}
+	cp1Srv.mu.Unlock()
+	if !slices.Equal(cp1Mutating, []string{"Rollback"}) {
+		t.Fatalf("expected ONLY Rollback mutating RPC on cp-1, got %v", cp1Mutating)
+	}
+	for name, srv := range map[string]*fakeMachineServer{"cp-2": cp2Srv, "cp-3": cp3Srv} {
+		srv.mu.Lock()
+		for _, m := range srv.calledMethods {
+			if !isReadOnly(m) {
+				t.Fatalf("expected ZERO mutating RPCs on peer %s, got %s", name, m)
+			}
+		}
+		srv.mu.Unlock()
+	}
+
+	// Confirm the controller-owned boot lineage ConfigMap was durably updated
+	// to the Rollback UID so a second Rollback against origUpg is refused even
+	// after rbDone is deleted.
+	var finalCM corev1.ConfigMap
+	if err := controllerClient.Get(ctx, talos.BootLineageKey(), &finalCM); err != nil {
+		t.Fatalf("read final boot lineage ConfigMap: %v", err)
+	}
+	finalEntry, ok, err := talos.GetBootLineageEntry(&finalCM, "uuid-cp-1")
+	if err != nil || !ok || finalEntry.TalosUpgradeUID != rbDone.UID || finalEntry.Operation != v1alpha1.TalosOperationRollback || finalEntry.NodeIdentity != "cp-1" {
+		t.Fatalf("expected boot lineage updated to Rollback %s, got entry=%+v ok=%v err=%v", rbDone.UID, finalEntry, ok, err)
+	}
+	if err := admin.Delete(ctx, &rbDone); err != nil {
+		t.Fatal(err)
+	}
+	rb2 := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "rollback-cp1-second", Namespace: "jita"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Operation:    v1alpha1.TalosOperationRollback,
+			Nodes:        []string{"cp-1"},
+			Rollback: &v1alpha1.TalosRollbackSpec{
+				TargetUpgrade: origUpg.Name,
+				ToVersion:     "v1.10.9",
+			},
+		},
+	}
+	if err := agentClient.Create(ctx, rb2); err != nil {
+		t.Fatal(err)
+	}
+	rb2AR := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "req-rollback-cp1-second", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "talos-rollback",
+			Target:       talos.FormatControllerTarget(rb2.Name, rb2.UID),
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(agentSA.UID),
+			Subject: v1alpha1.SubjectDetails{
+				Entry:  "upgrader-sub",
+				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+			},
+			Duration: &metav1.Duration{Duration: 30 * time.Minute},
+			Reason:   "second rollback should be refused",
+		},
+	}
+	if err := agentClient.Create(ctx, rb2AR); err != nil {
+		t.Fatal(err)
+	}
+	if err := prov.Validate(ctx, rb2AR, ac.Spec.Grants[0]); !errors.Is(err, provider.ErrRejected) {
+		t.Fatalf("expected second rollback of origUpg rejected by controller-owned boot lineage, got %v", err)
+	}
 }

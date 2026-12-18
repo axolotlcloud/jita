@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/axolotlcloud/jita/compare/v0.3.0...v0.3.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **nix:** update the flake's vendorHash for the talos dependencies ([#23](https://github.com/axolotlcloud/jita/issues/23)) ([a649e9b](https://github.com/axolotlcloud/jita/commit/a649e9b00e396648afbcb0131c2c97888d35fcda))
+
 ## [0.3.0](https://github.com/axolotlcloud/jita/compare/v0.2.1...v0.3.0) (2026-12-16)
 
 

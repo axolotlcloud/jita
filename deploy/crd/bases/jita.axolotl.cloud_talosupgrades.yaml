@@ -92,7 +92,8 @@ spec:
                   Nodes lists the logical node names (matching keys in the grant's
                   config.endpoints) to operate on sequentially, one node at a time.
                   Required for UpgradeOS and Reboot; must contain exactly one node for
-                  EtcdSnapshot; optional for UpgradeK8s; forbidden for ClearFence.
+                  EtcdSnapshot and Rollback; optional for UpgradeK8s; forbidden for
+                  ClearFence.
                 items:
                   maxLength: 63
                   minLength: 1
@@ -103,13 +104,14 @@ spec:
               operation:
                 description: |-
                   Operation selects the bounded Talos action to run: UpgradeOS,
-                  UpgradeK8s, Reboot, EtcdSnapshot, or ClearFence.
+                  UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, or Rollback.
                 enum:
                 - UpgradeOS
                 - UpgradeK8s
                 - Reboot
                 - EtcdSnapshot
                 - ClearFence
+                - Rollback
                 type: string
               reboot:
                 description: Reboot configures a rolling node reboot (default or powercycle).
@@ -154,6 +156,39 @@ spec:
                 maxLength: 64
                 minLength: 1
                 type: string
+              rollback:
+                description: |-
+                  Rollback requests rolling a single node back to the previous Talos OS
+                  version recorded by a Succeeded or Failed UpgradeOS TalosUpgrade in the
+                  same namespace. Kubernetes rollbacks are not supported.
+                properties:
+                  reason:
+                    description: |-
+                      Reason optionally records why the rollback is requested on the
+                      TalosUpgrade object itself (in addition to AccessRequest.spec.reason).
+                    maxLength: 1024
+                    type: string
+                  targetUpgrade:
+                    description: |-
+                      TargetUpgrade is the name of the Succeeded or Failed UpgradeOS
+                      TalosUpgrade in the same namespace being undone. Bound by name and UID in
+                      the approved plan digest.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  toVersion:
+                    description: |-
+                      ToVersion is the Talos version the node must return to. It must equal the
+                      target UpgradeOS object's recorded fromVersion for this node.
+                    maxLength: 32
+                    minLength: 1
+                    pattern: ^v?[0-9]+\.[0-9]+\.[0-9]+$
+                    type: string
+                required:
+                - targetUpgrade
+                - toVersion
+                type: object
               upgradeK8s:
                 description: |-
                   UpgradeK8s configures a Kubernetes control-plane static pod
@@ -217,27 +252,35 @@ spec:
                 other operation blocks
               rule: self.operation != 'UpgradeOS' || (has(self.upgradeOS) && !has(self.upgradeK8s)
                 && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence)
-                && has(self.nodes) && size(self.nodes) > 0)
+                && !has(self.rollback) && has(self.nodes) && size(self.nodes) > 0)
             - message: UpgradeK8s requires upgradeK8s and forbids other operation
                 blocks
               rule: self.operation != 'UpgradeK8s' || (has(self.upgradeK8s) && !has(self.upgradeOS)
-                && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence))
+                && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence)
+                && !has(self.rollback))
             - message: Reboot requires reboot and at least one node, and forbids other
                 operation blocks
               rule: self.operation != 'Reboot' || (has(self.reboot) && !has(self.upgradeOS)
                 && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && !has(self.clearFence)
-                && has(self.nodes) && size(self.nodes) > 0)
+                && !has(self.rollback) && has(self.nodes) && size(self.nodes) > 0)
             - message: EtcdSnapshot requires etcdSnapshot and exactly one node, and
                 forbids other operation blocks
               rule: self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) &&
                 !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot)
-                && !has(self.clearFence) && has(self.nodes) && size(self.nodes) ==
-                1)
+                && !has(self.clearFence) && !has(self.rollback) && has(self.nodes)
+                && size(self.nodes) == 1)
             - message: ClearFence requires clearFence, forbids nodes, and forbids
                 other operation blocks
               rule: self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS)
                 && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
-                && (!has(self.nodes) || size(self.nodes) == 0))
+                && !has(self.rollback) && (!has(self.nodes) || size(self.nodes) ==
+                0))
+            - message: Rollback requires rollback and exactly one node, and forbids
+                other operation blocks
+              rule: self.operation != 'Rollback' || (has(self.rollback) && !has(self.upgradeOS)
+                && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
+                && !has(self.clearFence) && has(self.nodes) && size(self.nodes) ==
+                1)
           status:
             description: |-
               TalosUpgradeStatus records authorization binding, per-node progress, and
@@ -338,6 +381,7 @@ spec:
                     - Reboot
                     - EtcdSnapshot
                     - ClearFence
+                    - Rollback
                     type: string
                   targetPhase:
                     description: TalosUpgradePhase is the lifecycle state of a TalosUpgrade.
@@ -526,15 +570,23 @@ spec:
                       type: string
                     fromVersion:
                       type: string
+                    hardwareUUID:
+                      description: |-
+                        HardwareUUID records the target node's stable SMBIOS system UUID (COSI
+                        hardware.SystemInformation) read at the dispatched endpoint before
+                        invoking a Reboot, UpgradeOS, or Rollback so boot lineage and
+                        post-operation polls stay bound to the same physical/virtual machine
+                        across hostname changes.
+                      type: string
                     message:
                       type: string
                     name:
                       type: string
                     nodeIdentity:
                       description: |-
-                        NodeIdentity records the target node's stable identity (Talos machine
-                        hostname) read at the dispatched endpoint before invoking a Reboot or
-                        UpgradeOS so post-operation polls verify the same node rebooted.
+                        NodeIdentity records the target node's reported Talos machine hostname
+                        read at the dispatched endpoint before invoking a Reboot, UpgradeOS, or
+                        Rollback for display and post-operation verification.
                       type: string
                     phase:
                       description: |-
@@ -544,6 +596,7 @@ spec:
                       - Pending
                       - PreFlight
                       - Upgrading
+                      - RollingBack
                       - Rebooting
                       - WaitingForReady
                       - HealthCheck
@@ -579,6 +632,91 @@ spec:
                 - Failed
                 - Cancelled
                 type: string
+              rollback:
+                description: |-
+                  Rollback records the read-only target-node and peer-cluster evidence
+                  gathered for a Rollback operation before human approval.
+                properties:
+                  bootID:
+                    type: string
+                  currentVersion:
+                    type: string
+                  endpoint:
+                    type: string
+                  etcdHealth:
+                    type: string
+                  etcdMembership:
+                    type: string
+                  gatheredAt:
+                    format: date-time
+                    type: string
+                  hardwareUUID:
+                    type: string
+                  kubeNodeName:
+                    type: string
+                  kubeNodeReady:
+                    type: string
+                  node:
+                    type: string
+                  nodeIdentity:
+                    type: string
+                  otherNodes:
+                    items:
+                      description: |-
+                        TalosRollbackPeerEvidence records read-only health evidence gathered for one
+                        non-target cluster node prior to a Rollback operation.
+                      properties:
+                        endpoint:
+                          type: string
+                        etcdHealth:
+                          type: string
+                        kubeNodeName:
+                          type: string
+                        kubeNodeReady:
+                          type: string
+                        name:
+                          type: string
+                        serviceHealth:
+                          type: string
+                        talosVersion:
+                          type: string
+                      required:
+                      - endpoint
+                      - name
+                      type: object
+                    type: array
+                  rollbackVersion:
+                    type: string
+                  serviceHealth:
+                    type: string
+                  targetPhase:
+                    description: TalosUpgradePhase is the lifecycle state of a TalosUpgrade.
+                    enum:
+                    - WaitingForApproval
+                    - Authorized
+                    - Running
+                    - Succeeded
+                    - Failed
+                    - Cancelled
+                    type: string
+                  targetUpgrade:
+                    type: string
+                  targetUpgradeUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                required:
+                - currentVersion
+                - endpoint
+                - gatheredAt
+                - node
+                - rollbackVersion
+                - targetPhase
+                - targetUpgrade
+                - targetUpgradeUID
+                type: object
               startedAt:
                 description: StartedAt is when execution began.
                 format: date-time

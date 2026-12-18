@@ -29,6 +29,11 @@ import (
 // before a plan digest can be computed and approved.
 var ErrClearFenceEvidencePending = errors.New("ClearFence read-only evidence has not been gathered yet")
 
+// ErrRollbackEvidencePending indicates that a Rollback TalosUpgrade is waiting
+// for the in-cluster upgrade controller to verify preconditions and gather
+// read-only evidence before a plan digest can be computed and approved.
+var ErrRollbackEvidencePending = errors.New("rollback read-only evidence has not been gathered yet")
+
 const (
 	ProviderName = "talos"
 
@@ -321,8 +326,13 @@ func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig)
 			cfg.AllowPowercycle || cfg.RequireFullQuorum != nil || cfg.MaxSnapshotBytes != 0 {
 			return fmt.Errorf("grant %q with operation %s forbids upgrade/reboot/snapshot config fields", grant.Name, cfg.Operation)
 		}
+	case v1alpha1.TalosOperationRollback:
+		if cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil || cfg.MaxVersion != "" ||
+			cfg.AllowPowercycle || cfg.MaxSnapshotBytes != 0 {
+			return fmt.Errorf("grant %q with operation %s forbids upgrade/reboot/snapshot config fields", grant.Name, cfg.Operation)
+		}
 	default:
-		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot, ClearFence}, got %q",
+		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback}, got %q",
 			grant.Name, ModeController, cfg.Operation)
 	}
 	return nil
@@ -427,10 +437,208 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 		if tu.Spec.ClearFence.TargetUpgrade == tu.Name {
 			return errors.New("ClearFence cannot target itself")
 		}
+	case v1alpha1.TalosOperationRollback:
+		if tu.Spec.Rollback == nil || tu.Spec.Rollback.TargetUpgrade == "" || tu.Spec.Rollback.ToVersion == "" {
+			return errors.New("rollback requires spec.rollback.targetUpgrade and spec.rollback.toVersion")
+		}
+		if len(tu.Spec.Nodes) != 1 {
+			return errors.New("rollback requires exactly one node in spec.nodes")
+		}
+		if errs := validation.IsDNS1123Subdomain(tu.Spec.Rollback.TargetUpgrade); len(errs) > 0 {
+			return fmt.Errorf("invalid Rollback targetUpgrade %q: %s", tu.Spec.Rollback.TargetUpgrade, strings.Join(errs, "; "))
+		}
+		if tu.Spec.Rollback.TargetUpgrade == tu.Name {
+			return errors.New("rollback cannot target itself")
+		}
+		if _, err := ParseSemver(tu.Spec.Rollback.ToVersion); err != nil {
+			return fmt.Errorf("invalid Rollback toVersion %q: %w", tu.Spec.Rollback.ToVersion, err)
+		}
 	default:
 		return fmt.Errorf("unsupported TalosUpgrade operation %q", tu.Spec.Operation)
 	}
 	return nil
+}
+
+// RollbackTargetVersions holds the verified version transition, dispatch time,
+// node identity (hostname and hardware UUID), and endpoint extracted from the
+// target UpgradeOS TalosUpgrade for a single-node Rollback.
+type RollbackTargetVersions struct {
+	FromVersion   Semver    // recorded pre-upgrade version (rollback destination)
+	TargetVersion Semver    // recorded upgrade target version (expected current version)
+	NodeEndpoint  string    // resolved apid endpoint for the single target node
+	NodeIdentity  string    // recorded machine hostname identity from the target UpgradeOS
+	HardwareUUID  string    // recorded stable SMBIOS hardware UUID from the target UpgradeOS
+	DispatchedAt  time.Time // recorded UpgradeOS dispatch timestamp for the target node
+}
+
+// ValidateRollbackTarget verifies that target is an eligible Succeeded or
+// Failed UpgradeOS TalosUpgrade in the same namespace, that it dispatched an
+// OS upgrade to tu.Spec.Nodes[0], that tu.Spec.Rollback.ToVersion equals the
+// upgrade's recorded fromVersion for that node, and that endpoints, node
+// identity, and any already-gathered status.rollback evidence agree with
+// target and cfg.
+func ValidateRollbackTarget(tu, target *v1alpha1.TalosUpgrade, cfg GrantConfig) (RollbackTargetVersions, error) {
+	if tu == nil || tu.Spec.Operation != v1alpha1.TalosOperationRollback || tu.Spec.Rollback == nil {
+		return RollbackTargetVersions{}, errors.New("TalosUpgrade is not a Rollback operation")
+	}
+	if len(tu.Spec.Nodes) != 1 {
+		return RollbackTargetVersions{}, errors.New("rollback requires exactly one node in spec.nodes")
+	}
+	if target == nil {
+		return RollbackTargetVersions{}, errors.New("rollback target TalosUpgrade is nil")
+	}
+	if target.Namespace != tu.Namespace || target.Name != tu.Spec.Rollback.TargetUpgrade {
+		return RollbackTargetVersions{}, fmt.Errorf("rollback target %s/%s does not match spec.rollback.targetUpgrade %s/%s",
+			target.Namespace, target.Name, tu.Namespace, tu.Spec.Rollback.TargetUpgrade)
+	}
+	if target.UID == "" {
+		return RollbackTargetVersions{}, fmt.Errorf("rollback target %s/%s has empty UID", target.Namespace, target.Name)
+	}
+	if tu.UID != "" && target.UID == tu.UID {
+		return RollbackTargetVersions{}, errors.New("rollback cannot target itself")
+	}
+	if target.Spec.Operation != v1alpha1.TalosOperationUpgradeOS || target.Spec.UpgradeOS == nil {
+		return RollbackTargetVersions{}, fmt.Errorf("rollback target %s/%s has operation %q; only UpgradeOS can be rolled back (Kubernetes rollbacks are not supported)",
+			target.Namespace, target.Name, target.Spec.Operation)
+	}
+	if target.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded && target.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+		return RollbackTargetVersions{}, fmt.Errorf("rollback target %s/%s must be Succeeded or Failed (current phase: %q)",
+			target.Namespace, target.Name, target.Status.Phase)
+	}
+	if tu.Status.Rollback != nil && tu.Status.Rollback.TargetUpgradeUID != "" && target.UID != tu.Status.Rollback.TargetUpgradeUID {
+		return RollbackTargetVersions{}, fmt.Errorf("rollback target %s/%s UID %q does not match gathered evidence UID %q",
+			target.Namespace, target.Name, target.UID, tu.Status.Rollback.TargetUpgradeUID)
+	}
+
+	upgradeTargetVer, err := ExtractInstallerImageVersion(target.Spec.UpgradeOS.Image)
+	if err != nil {
+		return RollbackTargetVersions{}, fmt.Errorf("extract target version from UpgradeOS %s/%s: %w", target.Namespace, target.Name, err)
+	}
+	if target.Status.TargetVersion != "" {
+		recordedTarget, err := ParseSemver(target.Status.TargetVersion)
+		if err != nil {
+			return RollbackTargetVersions{}, fmt.Errorf("parse UpgradeOS %s/%s status.targetVersion %q: %w",
+				target.Namespace, target.Name, target.Status.TargetVersion, err)
+		}
+		if recordedTarget.Compare(upgradeTargetVer) != 0 {
+			return RollbackTargetVersions{}, fmt.Errorf("UpgradeOS %s/%s status.targetVersion %s does not match installer image version %s",
+				target.Namespace, target.Name, recordedTarget, upgradeTargetVer)
+		}
+	}
+
+	nodeName := tu.Spec.Nodes[0]
+	var nodeStatus *v1alpha1.TalosUpgradeNodeStatus
+	for i := range target.Status.Nodes {
+		if target.Status.Nodes[i].Name == nodeName {
+			nodeStatus = &target.Status.Nodes[i]
+			break
+		}
+	}
+	if nodeStatus == nil {
+		return RollbackTargetVersions{}, fmt.Errorf("node %q is not recorded in UpgradeOS %s/%s status.nodes",
+			nodeName, target.Namespace, target.Name)
+	}
+	if nodeStatus.DispatchedAt == nil || nodeStatus.DispatchedAt.IsZero() {
+		return RollbackTargetVersions{}, fmt.Errorf("UpgradeOS %s/%s never dispatched an OS upgrade to node %q",
+			target.Namespace, target.Name, nodeName)
+	}
+	if nodeStatus.NodeIdentity == "" {
+		return RollbackTargetVersions{}, fmt.Errorf("UpgradeOS %s/%s has no recorded nodeIdentity for node %q",
+			target.Namespace, target.Name, nodeName)
+	}
+	if nodeStatus.HardwareUUID == "" {
+		return RollbackTargetVersions{}, fmt.Errorf("UpgradeOS %s/%s has no recorded hardwareUUID for node %q",
+			target.Namespace, target.Name, nodeName)
+	}
+	if nodeStatus.FromVersion == "" {
+		return RollbackTargetVersions{}, fmt.Errorf("UpgradeOS %s/%s has no recorded fromVersion for node %q",
+			target.Namespace, target.Name, nodeName)
+	}
+	fromVer, err := ParseSemver(nodeStatus.FromVersion)
+	if err != nil {
+		return RollbackTargetVersions{}, fmt.Errorf("parse UpgradeOS %s/%s fromVersion %q for node %q: %w",
+			target.Namespace, target.Name, nodeStatus.FromVersion, nodeName, err)
+	}
+	if nodeStatus.ToVersion != "" {
+		nodeToVer, err := ParseSemver(nodeStatus.ToVersion)
+		if err != nil {
+			return RollbackTargetVersions{}, fmt.Errorf("parse UpgradeOS %s/%s toVersion %q for node %q: %w",
+				target.Namespace, target.Name, nodeStatus.ToVersion, nodeName, err)
+		}
+		if nodeToVer.Compare(upgradeTargetVer) != 0 {
+			return RollbackTargetVersions{}, fmt.Errorf("UpgradeOS %s/%s recorded toVersion %s for node %q does not match installer target %s",
+				target.Namespace, target.Name, nodeToVer, nodeName, upgradeTargetVer)
+		}
+	}
+	if fromVer.Compare(upgradeTargetVer) >= 0 {
+		return RollbackTargetVersions{}, fmt.Errorf("UpgradeOS %s/%s did not upgrade node %q forward (fromVersion=%s, targetVersion=%s)",
+			target.Namespace, target.Name, nodeName, fromVer, upgradeTargetVer)
+	}
+
+	specToVer, err := ParseSemver(tu.Spec.Rollback.ToVersion)
+	if err != nil {
+		return RollbackTargetVersions{}, fmt.Errorf("invalid Rollback toVersion %q: %w", tu.Spec.Rollback.ToVersion, err)
+	}
+	if specToVer.Compare(fromVer) != 0 {
+		return RollbackTargetVersions{}, fmt.Errorf("rollback toVersion %s does not equal UpgradeOS %s/%s recorded fromVersion %s for node %q",
+			specToVer, target.Namespace, target.Name, fromVer, nodeName)
+	}
+
+	endpoint, ok := cfg.Endpoints[nodeName]
+	if !ok || endpoint == "" {
+		return RollbackTargetVersions{}, fmt.Errorf("node %q is not in grant config.endpoints", nodeName)
+	}
+	if nodeStatus.Endpoint != "" && nodeStatus.Endpoint != endpoint {
+		return RollbackTargetVersions{}, fmt.Errorf("node %q endpoint %q does not match UpgradeOS %s/%s recorded endpoint %q",
+			nodeName, endpoint, target.Namespace, target.Name, nodeStatus.Endpoint)
+	}
+	if approvedEP, ok := target.Status.ApprovedEndpoints[nodeName]; ok && approvedEP != "" && approvedEP != endpoint {
+		return RollbackTargetVersions{}, fmt.Errorf("node %q endpoint %q does not match UpgradeOS %s/%s approved endpoint %q",
+			nodeName, endpoint, target.Namespace, target.Name, approvedEP)
+	}
+
+	if ev := tu.Status.Rollback; ev != nil {
+		if ev.TargetUpgrade != target.Name {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence target %q does not match %q", ev.TargetUpgrade, target.Name)
+		}
+		if ev.Node != nodeName {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence node %q does not match spec.nodes[0] %q", ev.Node, nodeName)
+		}
+		if ev.Endpoint != endpoint {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence endpoint %q does not match resolved endpoint %q", ev.Endpoint, endpoint)
+		}
+		evCur, err := ParseSemver(ev.CurrentVersion)
+		if err != nil || evCur.Compare(upgradeTargetVer) != 0 {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence currentVersion %q does not match UpgradeOS targetVersion %s", ev.CurrentVersion, upgradeTargetVer)
+		}
+		evTo, err := ParseSemver(ev.RollbackVersion)
+		if err != nil || evTo.Compare(fromVer) != 0 {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence rollbackVersion %q does not match UpgradeOS fromVersion %s", ev.RollbackVersion, fromVer)
+		}
+		if ev.NodeIdentity == "" {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence is missing nodeIdentity for node %q", nodeName)
+		}
+		if ev.NodeIdentity != nodeStatus.NodeIdentity {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence nodeIdentity %q does not match UpgradeOS %s/%s recorded nodeIdentity %q for node %q",
+				ev.NodeIdentity, target.Namespace, target.Name, nodeStatus.NodeIdentity, nodeName)
+		}
+		if ev.HardwareUUID == "" {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence is missing hardwareUUID for node %q", nodeName)
+		}
+		if ev.HardwareUUID != nodeStatus.HardwareUUID {
+			return RollbackTargetVersions{}, fmt.Errorf("rollback evidence hardwareUUID %q does not match UpgradeOS %s/%s recorded hardwareUUID %q for node %q",
+				ev.HardwareUUID, target.Namespace, target.Name, nodeStatus.HardwareUUID, nodeName)
+		}
+	}
+
+	return RollbackTargetVersions{
+		FromVersion:   fromVer,
+		TargetVersion: upgradeTargetVer,
+		NodeEndpoint:  endpoint,
+		NodeIdentity:  nodeStatus.NodeIdentity,
+		HardwareUUID:  nodeStatus.HardwareUUID,
+		DispatchedAt:  nodeStatus.DispatchedAt.Time,
+	}, nil
 }
 
 // OperationRequiresFence reports whether op mutates node/cluster state and
@@ -438,7 +646,7 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 // human-approved ClearFence operation.
 func OperationRequiresFence(op v1alpha1.TalosUpgradeOperation) bool {
 	switch op {
-	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationUpgradeK8s, v1alpha1.TalosOperationReboot:
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationUpgradeK8s, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback:
 		return true
 	default:
 		return false
@@ -501,7 +709,7 @@ func HasDurableSuccess(tu *v1alpha1.TalosUpgrade) bool {
 		return false
 	}
 	switch tu.Spec.Operation {
-	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot:
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback:
 		if len(tu.Spec.Nodes) == 0 || len(tu.Status.Nodes) != len(tu.Spec.Nodes) {
 			return false
 		}
@@ -554,6 +762,40 @@ type canonicalClearFencePlan struct {
 	Nodes            []canonicalClearFenceNode `json:"nodes,omitempty"`
 }
 
+type canonicalRollbackPeer struct {
+	Name          string `json:"name"`
+	Endpoint      string `json:"endpoint"`
+	TalosVersion  string `json:"talosVersion,omitempty"`
+	ServiceHealth string `json:"serviceHealth,omitempty"`
+	EtcdHealth    string `json:"etcdHealth,omitempty"`
+	KubeNodeName  string `json:"kubeNodeName,omitempty"`
+	KubeNodeReady string `json:"kubeNodeReady,omitempty"`
+}
+
+type canonicalRollbackPlan struct {
+	TargetUpgrade     string                  `json:"targetUpgrade"`
+	TargetUpgradeUID  string                  `json:"targetUpgradeUID"`
+	TargetPhase       string                  `json:"targetPhase"`
+	Node              string                  `json:"node"`
+	Endpoint          string                  `json:"endpoint"`
+	CurrentVersion    string                  `json:"currentVersion"`
+	RollbackVersion   string                  `json:"rollbackVersion"`
+	SpecToVersion     string                  `json:"specToVersion"`
+	Reason            string                  `json:"reason,omitempty"`
+	GatheredAt        string                  `json:"gatheredAt"`
+	BootID            string                  `json:"bootID,omitempty"`
+	NodeIdentity      string                  `json:"nodeIdentity,omitempty"`
+	HardwareUUID      string                  `json:"hardwareUUID,omitempty"`
+	ServiceHealth     string                  `json:"serviceHealth,omitempty"`
+	KubeNodeName      string                  `json:"kubeNodeName,omitempty"`
+	KubeNodeReady     string                  `json:"kubeNodeReady,omitempty"`
+	EtcdMembership    string                  `json:"etcdMembership,omitempty"`
+	EtcdHealth        string                  `json:"etcdHealth,omitempty"`
+	PeerEndpoints     []canonicalPlanNode     `json:"peerEndpoints,omitempty"`
+	EtcdNodeEndpoints []canonicalPlanNode     `json:"etcdNodeEndpoints,omitempty"`
+	OtherNodes        []canonicalRollbackPeer `json:"otherNodes,omitempty"`
+}
+
 type canonicalUpgradePlan struct {
 	Namespace           string                   `json:"namespace"`
 	Name                string                   `json:"name"`
@@ -573,6 +815,7 @@ type canonicalUpgradePlan struct {
 	MaxVersion          string                   `json:"maxVersion,omitempty"`
 	MaxSnapshotBytes    int64                    `json:"maxSnapshotBytes,omitempty"`
 	ClearFence          *canonicalClearFencePlan `json:"clearFence,omitempty"`
+	Rollback            *canonicalRollbackPlan   `json:"rollback,omitempty"`
 }
 
 // ComputeUpgradePlan resolves the exact target and etcd endpoints for tu under
@@ -740,6 +983,96 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 			EtcdHealth:       ev.EtcdHealth,
 			Nodes:            evNodes,
 		}
+	case v1alpha1.TalosOperationRollback:
+		if tu.Spec.Rollback == nil || tu.Spec.Rollback.TargetUpgrade == "" || tu.Spec.Rollback.ToVersion == "" {
+			return nil, errors.New("rollback requires spec.rollback.targetUpgrade and spec.rollback.toVersion")
+		}
+		if len(tu.Spec.Nodes) != 1 {
+			return nil, errors.New("rollback requires exactly one node in spec.nodes")
+		}
+		ev := tu.Status.Rollback
+		if ev == nil || ev.TargetUpgrade == "" || ev.TargetUpgradeUID == "" {
+			return nil, ErrRollbackEvidencePending
+		}
+		if ev.TargetUpgrade != tu.Spec.Rollback.TargetUpgrade {
+			return nil, fmt.Errorf("rollback evidence target %q does not match spec.rollback.targetUpgrade %q",
+				ev.TargetUpgrade, tu.Spec.Rollback.TargetUpgrade)
+		}
+		targetNode := tu.Spec.Nodes[0]
+		targetEP := resolved[targetNode]
+		if ev.Node != targetNode {
+			return nil, fmt.Errorf("rollback evidence node %q does not match spec.nodes[0] %q", ev.Node, targetNode)
+		}
+		if ev.Endpoint != targetEP {
+			return nil, fmt.Errorf("rollback evidence endpoint %q does not match resolved endpoint %q", ev.Endpoint, targetEP)
+		}
+		specToVer, err := ParseSemver(tu.Spec.Rollback.ToVersion)
+		if err != nil {
+			return nil, fmt.Errorf("invalid Rollback toVersion %q: %w", tu.Spec.Rollback.ToVersion, err)
+		}
+		evCurVer, err := ParseSemver(ev.CurrentVersion)
+		if err != nil {
+			return nil, fmt.Errorf("invalid Rollback evidence currentVersion %q: %w", ev.CurrentVersion, err)
+		}
+		evToVer, err := ParseSemver(ev.RollbackVersion)
+		if err != nil {
+			return nil, fmt.Errorf("invalid Rollback evidence rollbackVersion %q: %w", ev.RollbackVersion, err)
+		}
+		if evToVer.Compare(specToVer) != 0 {
+			return nil, fmt.Errorf("rollback evidence rollbackVersion %s does not match spec.rollback.toVersion %s", evToVer, specToVer)
+		}
+		if ev.NodeIdentity == "" {
+			return nil, fmt.Errorf("rollback evidence is missing nodeIdentity for node %q", targetNode)
+		}
+		if ev.HardwareUUID == "" {
+			return nil, fmt.Errorf("rollback evidence is missing hardwareUUID for node %q", targetNode)
+		}
+		peerEndpoints := make([]canonicalPlanNode, 0, len(cfg.Endpoints))
+		for _, n := range SortedEndpointNames(cfg.Endpoints) {
+			if n == targetNode {
+				continue
+			}
+			peerEndpoints = append(peerEndpoints, canonicalPlanNode{Name: n, Endpoint: cfg.Endpoints[n]})
+		}
+		etcdNodeEndpoints := make([]canonicalPlanNode, 0, len(etcdMap))
+		for _, n := range SortedEndpointNames(etcdMap) {
+			etcdNodeEndpoints = append(etcdNodeEndpoints, canonicalPlanNode{Name: n, Endpoint: etcdMap[n]})
+		}
+		otherNodes := make([]canonicalRollbackPeer, 0, len(ev.OtherNodes))
+		for _, p := range ev.OtherNodes {
+			otherNodes = append(otherNodes, canonicalRollbackPeer{
+				Name:          p.Name,
+				Endpoint:      p.Endpoint,
+				TalosVersion:  p.TalosVersion,
+				ServiceHealth: p.ServiceHealth,
+				EtcdHealth:    p.EtcdHealth,
+				KubeNodeName:  p.KubeNodeName,
+				KubeNodeReady: p.KubeNodeReady,
+			})
+		}
+		canon.Rollback = &canonicalRollbackPlan{
+			TargetUpgrade:     ev.TargetUpgrade,
+			TargetUpgradeUID:  string(ev.TargetUpgradeUID),
+			TargetPhase:       string(ev.TargetPhase),
+			Node:              ev.Node,
+			Endpoint:          ev.Endpoint,
+			CurrentVersion:    evCurVer.String(),
+			RollbackVersion:   evToVer.String(),
+			SpecToVersion:     specToVer.String(),
+			Reason:            tu.Spec.Rollback.Reason,
+			GatheredAt:        ev.GatheredAt.UTC().Truncate(time.Second).Format(time.RFC3339),
+			BootID:            ev.BootID,
+			NodeIdentity:      ev.NodeIdentity,
+			HardwareUUID:      ev.HardwareUUID,
+			ServiceHealth:     ev.ServiceHealth,
+			KubeNodeName:      ev.KubeNodeName,
+			KubeNodeReady:     ev.KubeNodeReady,
+			EtcdMembership:    ev.EtcdMembership,
+			EtcdHealth:        ev.EtcdHealth,
+			PeerEndpoints:     peerEndpoints,
+			EtcdNodeEndpoints: etcdNodeEndpoints,
+			OtherNodes:        otherNodes,
+		}
 	}
 
 	raw, err := json.Marshal(canon)
@@ -808,6 +1141,18 @@ func EndpointHost(ep string) string {
 		return h
 	}
 	return strings.Trim(ep, "[]")
+}
+
+// CanonicalEndpointHost returns a normalized host key for comparing endpoints:
+// IP addresses (including IPv6 forms like fd00::0011 and IPv4-mapped IPv6) are
+// canonicalized via netip.ParseAddr, and DNS hostnames are lowercased without a
+// trailing dot.
+func CanonicalEndpointHost(ep string) string {
+	h := EndpointHost(ep)
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.Unmap().String()
+	}
+	return strings.ToLower(strings.TrimSuffix(h, "."))
 }
 
 // SortedEndpointNames returns the sorted logical node names from endpoints.

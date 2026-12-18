@@ -1026,3 +1026,523 @@ func TestClearFenceValidationAndPlanDigest(t *testing.T) {
 		t.Fatalf("expected ClearFence with matching evidence-bound planDigest to pass Validate, got %v", err)
 	}
 }
+
+func TestRollbackConfigValidationAndTargetBinding(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	rbGrant := v1alpha1.CatalogGrant{
+		Name:            "talos-rollback",
+		Provider:        ProviderName,
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"Rollback",
+			"endpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.3:50000"},
+			"etcdEndpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.3:50000"}
+		}`)},
+	}
+	cfg, err := ParseConfig(rbGrant)
+	if err != nil {
+		t.Fatalf("ParseConfig(Rollback): %v", err)
+	}
+	if cfg.Operation != v1alpha1.TalosOperationRollback {
+		t.Fatalf("expected Rollback operation, got %q", cfg.Operation)
+	}
+	if !OperationRequiresFence(v1alpha1.TalosOperationRollback) {
+		t.Fatal("expected OperationRequiresFence(Rollback) == true")
+	}
+
+	// Reject forbidden config fields on Rollback grant config.
+	for name, raw := range map[string]string{
+		"allowedImagePattern": `{"mode":"controller","operation":"Rollback","endpoints":{"cp-1":"10.0.0.1:50000"},"allowedImagePattern":"^foo$"}`,
+		"maxMinorStep":        `{"mode":"controller","operation":"Rollback","endpoints":{"cp-1":"10.0.0.1:50000"},"maxMinorStep":1}`,
+		"maxVersion":          `{"mode":"controller","operation":"Rollback","endpoints":{"cp-1":"10.0.0.1:50000"},"maxVersion":"v1.12.0"}`,
+		"maxSnapshotBytes":    `{"mode":"controller","operation":"Rollback","endpoints":{"cp-1":"10.0.0.1:50000"},"maxSnapshotBytes":1024}`,
+	} {
+		bad := rbGrant
+		bad.Config = &apiextensionsv1.JSON{Raw: []byte(raw)}
+		if _, err := ParseConfig(bad); err == nil {
+			t.Fatalf("expected Rollback config with %s rejected", name)
+		}
+	}
+
+	now := time.Date(2026, 12, 16, 12, 0, 0, 500_000_000, time.UTC)
+	dispatched := metav1.NewTime(now)
+	succeededUpgrade := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upg-os-1", Namespace: "jita", UID: "tu-uid-upg-1"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: "sa-uid-1",
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1", "cp-2"},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+		},
+		Status: v1alpha1.TalosUpgradeStatus{
+			Phase: v1alpha1.TalosUpgradePhaseSucceeded,
+			Nodes: []v1alpha1.TalosUpgradeNodeStatus{
+				{
+					Name:         "cp-1",
+					Endpoint:     "10.0.0.1:50000",
+					Phase:        v1alpha1.TalosNodePhaseSucceeded,
+					FromVersion:  "v1.10.9",
+					ToVersion:    "v1.11.0",
+					NodeIdentity: "cp-1",
+					HardwareUUID: "uuid-cp-1",
+					DispatchedAt: &dispatched,
+				},
+				{
+					Name:        "cp-2",
+					Endpoint:    "10.0.0.2:50000",
+					Phase:       v1alpha1.TalosNodePhasePending,
+					FromVersion: "v1.10.9",
+					ToVersion:   "v1.11.0",
+				},
+			},
+		},
+	}
+
+	failedUpgrade := succeededUpgrade.DeepCopy()
+	failedUpgrade.Name = "upg-os-failed"
+	failedUpgrade.UID = "tu-uid-upg-failed"
+	failedUpgrade.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
+	failedUpgrade.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+
+	k8sUpgrade := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upg-k8s-1", Namespace: "jita", UID: "tu-uid-k8s-1"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: "sa-uid-1",
+			Operation:    v1alpha1.TalosOperationUpgradeK8s,
+			UpgradeK8s:   &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.34.0"},
+		},
+		Status: v1alpha1.TalosUpgradeStatus{Phase: v1alpha1.TalosUpgradePhaseSucceeded},
+	}
+
+	runningUpgrade := succeededUpgrade.DeepCopy()
+	runningUpgrade.Name = "upg-os-running"
+	runningUpgrade.UID = "tu-uid-upg-running"
+	runningUpgrade.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+
+	rbTU := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-cp-1", Namespace: "jita", UID: "tu-uid-rb-1"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: "sa-uid-1",
+			Operation:    v1alpha1.TalosOperationRollback,
+			Nodes:        []string{"cp-1"},
+			Rollback: &v1alpha1.TalosRollbackSpec{
+				TargetUpgrade: succeededUpgrade.Name,
+				ToVersion:     "v1.10.9",
+				Reason:        "regression after v1.11.0 upgrade",
+			},
+		},
+	}
+
+	// Valid against Succeeded and Failed UpgradeOS targets.
+	info, err := ValidateRollbackTarget(rbTU, succeededUpgrade, cfg)
+	if err != nil {
+		t.Fatalf("ValidateRollbackTarget(Succeeded): %v", err)
+	}
+	if info.FromVersion.String() != "v1.10.9" || info.TargetVersion.String() != "v1.11.0" {
+		t.Fatalf("unexpected RollbackTargetVersions: %+v", info)
+	}
+	rbFailed := rbTU.DeepCopy()
+	rbFailed.Spec.Rollback.TargetUpgrade = failedUpgrade.Name
+	if _, err := ValidateRollbackTarget(rbFailed, failedUpgrade, cfg); err != nil {
+		t.Fatalf("ValidateRollbackTarget(Failed): %v", err)
+	}
+
+	// Reject UpgradeK8s (no Kubernetes rollback).
+	rbK8s := rbTU.DeepCopy()
+	rbK8s.Spec.Rollback.TargetUpgrade = k8sUpgrade.Name
+	if _, err := ValidateRollbackTarget(rbK8s, k8sUpgrade, cfg); err == nil || !strings.Contains(err.Error(), "only UpgradeOS") {
+		t.Fatalf("expected UpgradeK8s rollback rejected, got %v", err)
+	}
+
+	// Reject Running UpgradeOS target.
+	rbRunning := rbTU.DeepCopy()
+	rbRunning.Spec.Rollback.TargetUpgrade = runningUpgrade.Name
+	if _, err := ValidateRollbackTarget(rbRunning, runningUpgrade, cfg); err == nil || !strings.Contains(err.Error(), "Succeeded or Failed") {
+		t.Fatalf("expected Running UpgradeOS rollback rejected, got %v", err)
+	}
+
+	// Reject node that was never dispatched in target UpgradeOS.
+	rbUndispatched := rbTU.DeepCopy()
+	rbUndispatched.Spec.Nodes = []string{"cp-2"}
+	if _, err := ValidateRollbackTarget(rbUndispatched, succeededUpgrade, cfg); err == nil || !strings.Contains(err.Error(), "never dispatched") {
+		t.Fatalf("expected undispatched node rejected, got %v", err)
+	}
+
+	// Reject wrong toVersion (must equal target's recorded fromVersion).
+	rbWrongVer := rbTU.DeepCopy()
+	rbWrongVer.Spec.Rollback.ToVersion = "v1.10.8"
+	if _, err := ValidateRollbackTarget(rbWrongVer, succeededUpgrade, cfg); err == nil || !strings.Contains(err.Error(), "does not equal") {
+		t.Fatalf("expected wrong toVersion rejected, got %v", err)
+	}
+
+	// Reject endpoint mismatch between target UpgradeOS and current config.
+	cfgRemapped := cfg
+	cfgRemapped.Endpoints = map[string]string{
+		"cp-1": "10.0.0.99:50000",
+		"cp-2": "10.0.0.2:50000",
+		"cp-3": "10.0.0.3:50000",
+	}
+	if _, err := ValidateRollbackTarget(rbTU, succeededUpgrade, cfgRemapped); err == nil || !strings.Contains(err.Error(), "does not match UpgradeOS") {
+		t.Fatalf("expected endpoint mismatch rejected, got %v", err)
+	}
+
+	// Reject target UpgradeOS missing recorded NodeIdentity or HardwareUUID.
+	missingIDTarget := succeededUpgrade.DeepCopy()
+	missingIDTarget.Status.Nodes[0].NodeIdentity = ""
+	if _, err := ValidateRollbackTarget(rbTU, missingIDTarget, cfg); err == nil || !strings.Contains(err.Error(), "no recorded nodeIdentity") {
+		t.Fatalf("expected target missing nodeIdentity rejected, got %v", err)
+	}
+	missingUUIDTarget := succeededUpgrade.DeepCopy()
+	missingUUIDTarget.Status.Nodes[0].HardwareUUID = ""
+	if _, err := ValidateRollbackTarget(rbTU, missingUUIDTarget, cfg); err == nil || !strings.Contains(err.Error(), "no recorded hardwareUUID") {
+		t.Fatalf("expected target missing hardwareUUID rejected, got %v", err)
+	}
+
+	// Before evidence is gathered: ComputeUpgradePlan returns ErrRollbackEvidencePending,
+	// unapproved Pending Validate succeeds, premature approval fails closed.
+	if _, err := ComputeUpgradePlan(rbTU, cfg); !errors.Is(err, ErrRollbackEvidencePending) {
+		t.Fatalf("expected ErrRollbackEvidencePending before evidence gathered, got %v", err)
+	}
+	fc := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.TalosUpgrade{}).
+		WithObjects(succeededUpgrade, k8sUpgrade, rbTU).Build()
+	p := New(Options{UpgradeNamespace: "jita"})
+	p.Client = fc
+	p.APIReader = fc
+
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ar-rb-1", Namespace: "jita", UID: "ar-uid-rb-1"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: "sa-uid-1",
+			Grant:        rbGrant.Name,
+			Target:       FormatControllerTarget(rbTU.Name, rbTU.UID),
+		},
+	}
+	// Missing boot lineage ConfigMap rejects fail-closed even before evidence is gathered.
+	if err := p.Validate(context.Background(), ar, rbGrant); !errors.Is(err, provider.ErrRejected) {
+		t.Fatalf("expected Pending Rollback without boot lineage rejected, got %v", err)
+	}
+	// Seed controller-owned boot lineage for succeededUpgrade -> unapproved Pending Rollback passes initial Validate.
+	seedCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: BootLineageKey().Namespace,
+			Name:      BootLineageKey().Name,
+		},
+	}
+	if err := SetBootLineageEntry(seedCM, BootLineageEntry{
+		HardwareUUID:    "uuid-cp-1",
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: succeededUpgrade.UID,
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.Create(context.Background(), seedCM); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Validate(context.Background(), ar, rbGrant); err != nil {
+		t.Fatalf("expected unapproved Pending Rollback to pass initial Validate before evidence gathered, got %v", err)
+	}
+	arPremature := ar.DeepCopy()
+	arPremature.Status.Approvals = []v1alpha1.Approval{{By: "alice", PlanDigest: "sha256:deadbeef"}}
+	if err := p.Validate(context.Background(), arPremature, rbGrant); !errors.Is(err, provider.ErrRejected) {
+		t.Fatalf("expected approval before Rollback evidence rejected, got %v", err)
+	}
+
+	// Populate read-only evidence and verify planDigest determinism and binding.
+	rbTU.Status.Rollback = &v1alpha1.TalosRollbackEvidence{
+		TargetUpgrade:    succeededUpgrade.Name,
+		TargetUpgradeUID: succeededUpgrade.UID,
+		TargetPhase:      v1alpha1.TalosUpgradePhaseSucceeded,
+		GatheredAt:       metav1.NewTime(now),
+		Node:             "cp-1",
+		Endpoint:         "10.0.0.1:50000",
+		CurrentVersion:   "v1.11.0",
+		RollbackVersion:  "v1.10.9",
+		BootID:           "boot-time:1700000001",
+		NodeIdentity:     "cp-1",
+		HardwareUUID:     "uuid-cp-1",
+		ServiceHealth:    "unhealthy: kubelet failed",
+		KubeNodeName:     "cp-1",
+		KubeNodeReady:    "False",
+		EtcdMembership:   "3 voting members: cp-1, cp-2, cp-3",
+		EtcdHealth:       "2/3 voting members healthy without cp-1",
+		OtherNodes: []v1alpha1.TalosRollbackPeerEvidence{
+			{Name: "cp-2", Endpoint: "10.0.0.2:50000", TalosVersion: "v1.10.9", ServiceHealth: "healthy", EtcdHealth: "healthy", KubeNodeName: "cp-2", KubeNodeReady: "True"},
+			{Name: "cp-3", Endpoint: "10.0.0.3:50000", TalosVersion: "v1.10.9", ServiceHealth: "healthy", EtcdHealth: "healthy", KubeNodeName: "cp-3", KubeNodeReady: "True"},
+		},
+	}
+	plan1, err := ComputeUpgradePlan(rbTU, cfg)
+	if err != nil {
+		t.Fatalf("ComputeUpgradePlan(Rollback): %v", err)
+	}
+	rbTrunc := rbTU.DeepCopy()
+	rbTrunc.Status.Rollback.GatheredAt = metav1.NewTime(now.UTC().Truncate(time.Second))
+	planTrunc, err := ComputeUpgradePlan(rbTrunc, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan1.Digest != planTrunc.Digest {
+		t.Fatalf("Rollback planDigest must be invariant to sub-second RFC3339 truncation: %s != %s", plan1.Digest, planTrunc.Digest)
+	}
+
+	// Any change to target UID, node, version, reason, or evidence changes planDigest.
+	for name, mutate := range map[string]func(*v1alpha1.TalosUpgrade){
+		"targetUpgradeUID": func(u *v1alpha1.TalosUpgrade) { u.Status.Rollback.TargetUpgradeUID = "tu-uid-replaced" },
+		"node": func(u *v1alpha1.TalosUpgrade) {
+			u.Spec.Nodes = []string{"cp-2"}
+			u.Status.Rollback.Node = "cp-2"
+			u.Status.Rollback.Endpoint = "10.0.0.2:50000"
+		},
+		"rollbackVersion": func(u *v1alpha1.TalosUpgrade) {
+			u.Spec.Rollback.ToVersion = "v1.10.8"
+			u.Status.Rollback.RollbackVersion = "v1.10.8"
+		},
+		"reason":       func(u *v1alpha1.TalosUpgrade) { u.Spec.Rollback.Reason = "different reason" },
+		"hardwareUUID": func(u *v1alpha1.TalosUpgrade) { u.Status.Rollback.HardwareUUID = "uuid-other" },
+		"evidence":     func(u *v1alpha1.TalosUpgrade) { u.Status.Rollback.EtcdHealth = "1/3 unhealthy" },
+	} {
+		mut := rbTrunc.DeepCopy()
+		mutate(mut)
+		pMut, err := ComputeUpgradePlan(mut, cfg)
+		if err != nil {
+			t.Fatalf("ComputeUpgradePlan(%s): %v", name, err)
+		}
+		if pMut.Digest == plan1.Digest {
+			t.Fatalf("expected Rollback planDigest to change when %s changes", name)
+		}
+	}
+
+	// Replaced target UpgradeOS (different UID) fails ValidateRollbackTarget.
+	replacedTarget := succeededUpgrade.DeepCopy()
+	replacedTarget.UID = "tu-uid-replaced"
+	if _, err := ValidateRollbackTarget(rbTrunc, replacedTarget, cfg); err == nil || !strings.Contains(err.Error(), "does not match gathered evidence UID") {
+		t.Fatalf("expected replaced target UID mismatch rejected, got %v", err)
+	}
+
+	// Evidence NodeIdentity / HardwareUUID mismatch against target UpgradeOS fails ValidateRollbackTarget.
+	wrongIDRB := rbTrunc.DeepCopy()
+	wrongIDRB.Status.Rollback.NodeIdentity = "wk-1"
+	if _, err := ValidateRollbackTarget(wrongIDRB, succeededUpgrade, cfg); err == nil || !strings.Contains(err.Error(), "nodeIdentity") {
+		t.Fatalf("expected evidence nodeIdentity mismatch rejected, got %v", err)
+	}
+	emptyIDRB := rbTrunc.DeepCopy()
+	emptyIDRB.Status.Rollback.NodeIdentity = ""
+	if _, err := ComputeUpgradePlan(emptyIDRB, cfg); err == nil || !strings.Contains(err.Error(), "nodeIdentity") {
+		t.Fatalf("expected missing evidence nodeIdentity rejected by ComputeUpgradePlan, got %v", err)
+	}
+	wrongUUIDRB := rbTrunc.DeepCopy()
+	wrongUUIDRB.Status.Rollback.HardwareUUID = "uuid-other"
+	if _, err := ValidateRollbackTarget(wrongUUIDRB, succeededUpgrade, cfg); err == nil || !strings.Contains(err.Error(), "hardwareUUID") {
+		t.Fatalf("expected evidence hardwareUUID mismatch rejected, got %v", err)
+	}
+	emptyUUIDRB := rbTrunc.DeepCopy()
+	emptyUUIDRB.Status.Rollback.HardwareUUID = ""
+	if _, err := ComputeUpgradePlan(emptyUUIDRB, cfg); err == nil || !strings.Contains(err.Error(), "hardwareUUID") {
+		t.Fatalf("expected missing evidence hardwareUUID rejected by ComputeUpgradePlan, got %v", err)
+	}
+
+	// CanonicalEndpointHost normalizes IPv6 forms and hostnames.
+	if got, want := CanonicalEndpointHost("[fd00::0011]:50000"), "fd00::11"; got != want {
+		t.Fatalf("CanonicalEndpointHost IPv6 = %q, want %q", got, want)
+	}
+	if got, want := CanonicalEndpointHost("CP-1.LAN.:50000"), "cp-1.lan"; got != want {
+		t.Fatalf("CanonicalEndpointHost hostname = %q, want %q", got, want)
+	}
+
+	// Controller-owned per-node boot lineage validation (ConfigMap keyed by hardware UUID).
+	laterDisp := metav1.NewTime(now.Add(5 * time.Minute))
+
+	// Missing lineage ConfigMap fails closed (pre-release UpgradeOS cannot be rolled back).
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, nil); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected missing lineage ConfigMap to fail closed, got %v", err)
+	}
+
+	// Empty lineage ConfigMap (missing hardware UUID entry) fails closed.
+	emptyCM := &corev1.ConfigMap{}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, emptyCM); err == nil || !strings.Contains(err.Error(), "no boot lineage entry") {
+		t.Fatalf("expected missing lineage entry to fail closed, got %v", err)
+	}
+
+	// Lineage ConfigMap containing an entry only for another machine fails closed.
+	otherMachineCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(otherMachineCM, BootLineageEntry{
+		HardwareUUID:    "uuid-cp-2",
+		NodeIdentity:    "cp-2",
+		TalosUpgradeUID: "tu-uid-upg-cp2",
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    laterDisp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, otherMachineCM); err == nil || !strings.Contains(err.Error(), "no boot lineage entry") {
+		t.Fatalf("expected missing uuid-cp-1 entry to fail closed, got %v", err)
+	}
+
+	// Corrupt lineage entry fails closed.
+	corruptCM := &corev1.ConfigMap{Data: map[string]string{BootLineageDataKey("uuid-cp-1"): "{not-json"}}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, corruptCM); err == nil || !strings.Contains(err.Error(), "parse boot lineage") {
+		t.Fatalf("expected corrupt lineage entry to fail closed, got %v", err)
+	}
+
+	// Valid entry matching target UpgradeOS UID passes (even when another machine has a later dispatch).
+	validCM := otherMachineCM.DeepCopy()
+	if err := SetBootLineageEntry(validCM, BootLineageEntry{
+		HardwareUUID:    "uuid-cp-1",
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: succeededUpgrade.UID,
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, validCM); err != nil {
+		t.Fatalf("expected matching UpgradeOS lineage entry to pass, got %v", err)
+	}
+
+	// Two grants reusing the same logical endpoint name ("canary") for different machines
+	// (uuid-cp-1 and uuid-cp-2) do not block each other's first rollback because lineage is keyed by hardware UUID.
+	canaryA := succeededUpgrade.DeepCopy()
+	canaryA.Name = "upg-canary-a"
+	canaryA.UID = "tu-uid-canary-a"
+	canaryA.Spec.Nodes = []string{"canary"}
+	canaryA.Status.Nodes[0].Name = "canary"
+	canaryA.Status.Nodes[0].NodeIdentity = "cp-1"
+	canaryA.Status.Nodes[0].HardwareUUID = "uuid-cp-1"
+	canaryB := succeededUpgrade.DeepCopy()
+	canaryB.Name = "upg-canary-b"
+	canaryB.UID = "tu-uid-canary-b"
+	canaryB.Spec.Nodes = []string{"canary"}
+	canaryB.Status.Nodes[0].Name = "canary"
+	canaryB.Status.Nodes[0].NodeIdentity = "cp-2"
+	canaryB.Status.Nodes[0].HardwareUUID = "uuid-cp-2"
+	canaryB.Status.Nodes[0].DispatchedAt = &laterDisp
+	canaryCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(canaryCM, BootLineageEntry{
+		HardwareUUID: "uuid-cp-1", NodeIdentity: "cp-1", TalosUpgradeUID: canaryA.UID, Operation: v1alpha1.TalosOperationUpgradeOS, DispatchedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetBootLineageEntry(canaryCM, BootLineageEntry{
+		HardwareUUID: "uuid-cp-2", NodeIdentity: "cp-2", TalosUpgradeUID: canaryB.UID, Operation: v1alpha1.TalosOperationUpgradeOS, DispatchedAt: laterDisp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rbCanaryA := rbTrunc.DeepCopy()
+	rbCanaryA.Spec.Nodes = []string{"canary"}
+	rbCanaryA.Spec.Rollback.TargetUpgrade = canaryA.Name
+	rbCanaryA.Status.Rollback.Node = "canary"
+	rbCanaryA.Status.Rollback.TargetUpgrade = canaryA.Name
+	rbCanaryA.Status.Rollback.TargetUpgradeUID = canaryA.UID
+	rbCanaryA.Status.Rollback.NodeIdentity = "cp-1"
+	rbCanaryA.Status.Rollback.HardwareUUID = "uuid-cp-1"
+	if err := ValidateRollbackBootLineage(rbCanaryA, canaryA, canaryCM); err != nil {
+		t.Fatalf("expected canary grant A rollback on uuid-cp-1 not blocked by uuid-cp-2, got %v", err)
+	}
+
+	// Superseded by later UpgradeOS UID on the same hardware UUID (even under a renamed hostname
+	// and even after that UpgradeOS object is deleted) -> refused.
+	supersededCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(supersededCM, BootLineageEntry{
+		HardwareUUID:    "uuid-cp-1",
+		NodeIdentity:    "cp-1-renamed",
+		TalosUpgradeUID: "tu-uid-upg-later-deleted",
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    laterDisp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, supersededCM); err == nil || !strings.Contains(err.Error(), "tu-uid-upg-later-deleted") {
+		t.Fatalf("expected superseded lineage entry to refuse rollback, got %v", err)
+	}
+
+	// Second rollback of same target refused because first rollback replaced the lineage entry.
+	afterFirstRBCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(afterFirstRBCM, BootLineageEntry{
+		HardwareUUID:    "uuid-cp-1",
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: "tu-uid-rb-first",
+		Operation:       v1alpha1.TalosOperationRollback,
+		DispatchedAt:    laterDisp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, afterFirstRBCM); err == nil || !strings.Contains(err.Error(), "Rollback") {
+		t.Fatalf("expected second rollback refused after first rollback replaced lineage, got %v", err)
+	}
+
+	// Pre-dispatch window: during this Rollback's own lineage write (before DispatchedAt is persisted),
+	// live validation MUST accept this Rollback's own UID for this Rollback, and ONLY for this Rollback.
+	ownPreDispatchCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(ownPreDispatchCM, BootLineageEntry{
+		HardwareUUID:    "uuid-cp-1",
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: rbTrunc.UID,
+		Operation:       v1alpha1.TalosOperationRollback,
+		DispatchedAt:    laterDisp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rbTrunc, succeededUpgrade, ownPreDispatchCM); err != nil {
+		t.Fatalf("expected pre-dispatch Rollback matching its own lineage UID to pass live validation, got %v", err)
+	}
+	otherRB := rbTrunc.DeepCopy()
+	otherRB.UID = "tu-uid-rb-other"
+	if err := ValidateRollbackBootLineage(otherRB, succeededUpgrade, ownPreDispatchCM); err == nil || !strings.Contains(err.Error(), string(rbTrunc.UID)) {
+		t.Fatalf("expected another Rollback to be rejected by rbTrunc's lineage entry, got %v", err)
+	}
+
+	// Already-dispatched in-flight Rollback passes live validation only when lineage matches its own UID.
+	inFlightRB := rbTrunc.DeepCopy()
+	inFlightRB.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+		Name:         "cp-1",
+		NodeIdentity: "cp-1",
+		HardwareUUID: "uuid-cp-1",
+		DispatchedAt: &laterDisp,
+	}}
+	inFlightCM := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(inFlightCM, BootLineageEntry{
+		HardwareUUID:    "uuid-cp-1",
+		NodeIdentity:    "cp-1",
+		TalosUpgradeUID: inFlightRB.UID,
+		Operation:       v1alpha1.TalosOperationRollback,
+		DispatchedAt:    laterDisp.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(inFlightRB, succeededUpgrade, inFlightCM); err != nil {
+		t.Fatalf("expected in-flight dispatched Rollback matching own lineage UID to pass, got %v", err)
+	}
+	if err := ValidateRollbackBootLineage(inFlightRB, succeededUpgrade, supersededCM); err == nil {
+		t.Fatal("expected in-flight dispatched Rollback with mismatched lineage UID to fail")
+	}
+
+	// HasDurableSuccess recognizes Rollback node completion while Running.
+	rbDone := rbTrunc.DeepCopy()
+	rbDone.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+	fin := metav1.NewTime(now)
+	rbDone.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+		Name:        "cp-1",
+		Endpoint:    "10.0.0.1:50000",
+		Phase:       v1alpha1.TalosNodePhaseSucceeded,
+		CompletedAt: &fin,
+	}}
+	if !HasDurableSuccess(rbDone) {
+		t.Fatal("expected HasDurableSuccess(Rollback) == true when node succeeded")
+	}
+}
