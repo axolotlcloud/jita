@@ -458,11 +458,12 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 		t.Fatalf("future auth_time: ok=%v failure=%+v", ok, failure)
 	}
 
-	// MatchSourceApprover: non-UTC RFC 3339 rejected as missing/invalid.
+	// MatchSourceApprover: non-UTC RFC 3339 rejected as missing/invalid (not retryable via step-up).
 	_, failure, ok = MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
 		"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {nonUTCTS},
 	}), "cluster-admin", "agent-a", testTime)
-	if ok || failure == nil || len(failure.Failures) != 1 || failure.Failures[0].Kind != FailureMaxAgeMissing {
+	if ok || failure == nil || failure.CanFixWithFreshSignIn() || failure.NeedsStepUpParams() ||
+		len(failure.Failures) != 1 || failure.Failures[0].Kind != FailureMaxAgeMissing {
 		t.Fatalf("non-UTC auth_time: ok=%v failure=%+v", ok, failure)
 	}
 
