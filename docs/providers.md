@@ -396,6 +396,8 @@ The controller releases a dispatch fence automatically **only** in two cases:
 - the operation completes normally and reaches `Succeeded` after passing all post-operation checks; or
 - the mutating RPC is **known not to have been sent** (for example, live authorization failed or a read-only `UpgradeK8s` preflight — including node discovery, Talos version compatibility, or Kubernetes compatibility checks — failed before any mutating call was armed or dispatched), in which case the controller clears that unsent node's `dispatchedAt` and removes the finalizer even if the `TalosUpgrade` was concurrently marked `Failed` or `Cancelled`.
 
+For a known-unsent `UpgradeOS` or `Rollback`, the controller restores boot lineage independently of clearing `dispatchedAt`. If the status write fails, the dispatch fence can still require `ClearFence`, but it does not prevent lineage restoration.
+
 Every other fence — including a `Failed`, `Cancelled`, expired, revoked, or deleted `TalosUpgrade` with an ambiguous or in-flight dispatched RPC — stays held indefinitely, and the `jita.axolotl.cloud/talos-upgrade-fence` finalizer prevents garbage collection from dropping the fence. The `jita-talosupgrade` `ValidatingAdmissionPolicy` guards only `jita.axolotl.cloud/talos-upgrade-fence` (allowing Kubernetes garbage collection to manage unrelated finalizers such as `foregroundDeletion`).
 
 `EtcdSnapshot` is read-only and never holds a dispatch fence or requires `ClearFence`. It records `dispatchedAt` to prevent replay and uses the same protected finalizer only around the stream and file write. Deletion cannot drop mutual exclusion before that work stops; the controller removes the finalizer when the attempt exits or on reconciliation after a restart.

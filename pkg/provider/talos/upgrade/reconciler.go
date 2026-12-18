@@ -4122,7 +4122,23 @@ func upgradePhaseRank(p v1alpha1.TalosUpgradePhase) int {
 //     clears only that unsent node fence while preserving the terminal phase
 //     and metadata, removes the finalizer if no active fences remain, and
 //     returns errAlreadyTerminal.
-func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int, msg string) error {
+func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int, msg string) (result error) {
+	// The RPC is known unsent even if the status clear fails. If the lineage
+	// write fails instead, still try to clear the marker so recovery can retry.
+	restoreErr := r.restoreUnsentBootLineage(ctx, u, idx)
+	retryLineage := func() error {
+		if restoreErr == nil {
+			return nil
+		}
+		restoreErr = nil
+		return r.restoreUnsentBootLineage(ctx, u, idx)
+	}
+	defer func() {
+		if restoreErr != nil && result != nil {
+			result = fmt.Errorf("%w; clear unsent dispatch status: %v", restoreErr, result)
+		}
+	}()
+
 	if !u.DeletionTimestamp.IsZero() && len(u.Finalizers) == 0 {
 		return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
 	}
@@ -4152,14 +4168,12 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 		if candidate.ResourceVersion != "" {
 			err := r.Status().Update(writeCtx, candidate)
 			if err == nil {
+				if err := retryLineage(); err != nil {
+					return err
+				}
 				u.Status = candidate.Status
 				u.ResourceVersion = candidate.ResourceVersion
 				u.Finalizers = slices.Clone(candidate.Finalizers)
-				if changesBootLineage(u.Spec.Operation) {
-					if err := r.settleBootLineage(ctx); err != nil {
-						return err
-					}
-				}
 				if clearingTerminal {
 					if !talos.HasActiveFence(candidate) {
 						if fErr := r.removeFinalizer(ctx, candidate); fErr != nil {
@@ -4194,10 +4208,8 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 				clearingTerminal = true
 				continue
 			}
-			if changesBootLineage(u.Spec.Operation) {
-				if err := r.settleBootLineage(ctx); err != nil {
-					return err
-				}
+			if err := retryLineage(); err != nil {
+				return err
 			}
 			if !talos.HasActiveFence(&latest) && controllerutil.ContainsFinalizer(&latest, TalosUpgradeFinalizer) {
 				if fErr := r.removeFinalizer(ctx, &latest); fErr != nil {

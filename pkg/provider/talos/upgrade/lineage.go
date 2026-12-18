@@ -105,6 +105,21 @@ func (r *Reconciler) recordBootLineage(ctx context.Context, u, target *v1alpha1.
 // restores its predecessor if the marker was never written or was cleared as
 // known unsent. An unreadable owner is not evidence that dispatch was unsent.
 func (r *Reconciler) settleBootLineage(ctx context.Context) error {
+	return r.resolveBootLineage(ctx, nil)
+}
+
+func (r *Reconciler) restoreUnsentBootLineage(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int) error {
+	if !changesBootLineage(u.Spec.Operation) || idx < 0 || idx >= len(u.Status.Nodes) {
+		return nil
+	}
+	return r.resolveBootLineage(ctx, func(p pendingBootLineage) bool {
+		return p.Namespace == u.Namespace && p.Upgrade == u.Name &&
+			p.Entry.TalosUpgradeUID == u.UID && p.Entry.Operation == u.Spec.Operation &&
+			p.matchesDispatch(u.Status.Nodes[idx])
+	})
+}
+
+func (r *Reconciler) resolveBootLineage(ctx context.Context, knownUnsent func(pendingBootLineage) bool) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
 	defer cancel()
 
@@ -129,14 +144,25 @@ func (r *Reconciler) settleBootLineage(ctx context.Context) error {
 			return fmt.Errorf("%w: invalid pending boot lineage: %w", errStatusPersist, err)
 		}
 
-		var owner v1alpha1.TalosUpgrade
-		err := r.reader().Get(writeCtx, client.ObjectKey{Namespace: pending.Namespace, Name: pending.Upgrade}, &owner)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("%w: read pending boot lineage owner: %w", errStatusPersist, err)
+		var restore bool
+		if knownUnsent != nil {
+			if !knownUnsent(pending) {
+				return nil
+			}
+			restore = true
+		} else {
+			var owner v1alpha1.TalosUpgrade
+			err := r.reader().Get(writeCtx, client.ObjectKey{Namespace: pending.Namespace, Name: pending.Upgrade}, &owner)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("%w: read pending boot lineage owner: %w", errStatusPersist, err)
+			}
+			if err != nil || owner.UID != pending.Entry.TalosUpgradeUID {
+				log.FromContext(ctx).Info("retaining boot lineage because dispatch owner no longer exists", "upgrade", pending.Upgrade, "uid", pending.Entry.TalosUpgradeUID)
+			} else {
+				restore = !pending.wasDispatched(&owner)
+			}
 		}
-		if err != nil || owner.UID != pending.Entry.TalosUpgradeUID {
-			log.FromContext(ctx).Info("retaining boot lineage because dispatch owner no longer exists", "upgrade", pending.Upgrade, "uid", pending.Entry.TalosUpgradeUID)
-		} else if !pending.wasDispatched(&owner) {
+		if restore {
 			dataKey := talos.BootLineageDataKey(pending.Entry.HardwareUUID)
 			current, found, err := talos.GetBootLineageEntry(&cm, pending.Entry.HardwareUUID)
 			if err != nil {
@@ -166,13 +192,17 @@ func (r *Reconciler) settleBootLineage(ctx context.Context) error {
 
 func (p pendingBootLineage) wasDispatched(u *v1alpha1.TalosUpgrade) bool {
 	for _, n := range u.Status.Nodes {
-		// metav1.Time is stored with second precision in Kubernetes status.
-		if n.Name == p.Node && n.HardwareUUID == p.Entry.HardwareUUID && n.DispatchedAt != nil &&
-			n.DispatchedAt.Time.Truncate(time.Second).Equal(p.Entry.DispatchedAt.Truncate(time.Second)) {
+		if p.matchesDispatch(n) {
 			return true
 		}
 	}
 	return false
+}
+
+func (p pendingBootLineage) matchesDispatch(n v1alpha1.TalosUpgradeNodeStatus) bool {
+	// metav1.Time is stored with second precision in Kubernetes status.
+	return n.Name == p.Node && n.HardwareUUID == p.Entry.HardwareUUID && n.DispatchedAt != nil &&
+		n.DispatchedAt.Time.Truncate(time.Second).Equal(p.Entry.DispatchedAt.Truncate(time.Second))
 }
 
 func (r *Reconciler) persistBootDispatch(ctx context.Context, u *v1alpha1.TalosUpgrade) error {

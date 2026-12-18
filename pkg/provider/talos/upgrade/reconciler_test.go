@@ -6562,7 +6562,7 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 
 	t.Run("boot lineage recovers across dispatch status writes", func(t *testing.T) {
 		for _, operation := range []v1alpha1.TalosUpgradeOperation{v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationRollback} {
-			for _, outcome := range []string{"write-error", "crash", "lost-ack"} {
+			for _, outcome := range []string{"write-error", "crash", "lost-ack", "clear-error"} {
 				t.Run(string(operation)+"/"+outcome, func(t *testing.T) {
 					fc, sa, ac, cluster, rec := setupLineageEnv(t, []v1alpha1.CatalogGrant{osGrant, rbGrant},
 						readyNodeWithIP("cp-1", "10.0.0.1"), readyNodeWithIP("cp-2", "10.0.0.2"), readyNodeWithIP("cp-3", "10.0.0.3"))
@@ -6625,10 +6625,38 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 					}
 					authorize(t, fc, ac, grant, tu, ar)
 					injected := errors.New("interrupted dispatch status write")
+					release := func() {
+						t.Helper()
+						if err := fc.Get(ctx, client.ObjectKeyFromObject(ar), ar); err != nil {
+							t.Fatal(err)
+						}
+						ar.Status.Phase = v1alpha1.PhaseReleased
+						if err := fc.Status().Update(ctx, ar); err != nil {
+							t.Fatal(err)
+						}
+					}
+					rejectClear := false
+					if outcome == "clear-error" {
+						rec.ClientFactory = &hookClientFactory{
+							inner: cluster,
+							onForRole: func(role string) {
+								if role == talos.RoleAdmin {
+									release()
+									rejectClear = true
+								}
+							},
+						}
+					}
 					rec.Client = &beforeStatusUpdateClient{
 						Client: fc,
 						rejectUpdate: func(candidate *v1alpha1.TalosUpgrade) error {
-							if candidate.UID != tu.UID || len(candidate.Status.Nodes) == 0 || candidate.Status.Nodes[0].DispatchedAt == nil {
+							if candidate.UID != tu.UID || len(candidate.Status.Nodes) == 0 {
+								return nil
+							}
+							if candidate.Status.Nodes[0].DispatchedAt == nil {
+								if rejectClear {
+									return injected
+								}
 								return nil
 							}
 							if got := readEntry(); got.TalosUpgradeUID != tu.UID {
@@ -6641,6 +6669,8 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 								if err := fc.Status().Update(ctx, candidate); err != nil {
 									t.Fatal(err)
 								}
+							case "clear-error":
+								return nil
 							}
 							return injected
 						},
@@ -6661,17 +6691,13 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 					} else if _, err := rec.Reconcile(ctx, req); !errors.Is(err, injected) {
 						t.Fatalf("expected interrupted status write, got %v", err)
 					}
-					if outcome == "write-error" {
+					if outcome == "write-error" || outcome == "clear-error" {
 						if got := readEntry(); got != previous {
 							t.Fatalf("expected immediate restoration to %+v, got %+v", previous, got)
 						}
 					}
-					if err := fc.Get(ctx, client.ObjectKeyFromObject(ar), ar); err != nil {
-						t.Fatal(err)
-					}
-					ar.Status.Phase = v1alpha1.PhaseReleased
-					if err := fc.Status().Update(ctx, ar); err != nil {
-						t.Fatal(err)
+					if outcome != "clear-error" {
+						release()
 					}
 					restarted := &Reconciler{Client: fc, APIReader: fc, UpgradeNamespace: "jita", ClientFactory: cluster, Clock: rec.Clock}
 					if _, err := restarted.Reconcile(ctx, req); err != nil {
@@ -6684,12 +6710,19 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 						t.Fatalf("expected cancellation without RPC, got %s (%s), events %v", tu.Status.Phase, tu.Status.Message, cluster.events[eventsBefore:])
 					}
 					got := readEntry()
-					if outcome == "lost-ack" {
+					switch outcome {
+					case "lost-ack":
 						if got.TalosUpgradeUID != tu.UID || !talos.HasActiveFence(tu) {
 							t.Fatalf("expected durable dispatch fence and lineage preserved, got %+v, status %+v", got, tu.Status)
 						}
-					} else if got != previous || talos.HasActiveFence(tu) {
-						t.Fatalf("expected prior lineage %+v and no fence, got %+v, status %+v", previous, got, tu.Status)
+					case "clear-error":
+						if got != previous || !talos.HasActiveFence(tu) {
+							t.Fatalf("expected prior lineage %+v despite the retained fence, got %+v, status %+v", previous, got, tu.Status)
+						}
+					default:
+						if got != previous || talos.HasActiveFence(tu) {
+							t.Fatalf("expected prior lineage %+v and no fence, got %+v, status %+v", previous, got, tu.Status)
+						}
 					}
 				})
 			}
