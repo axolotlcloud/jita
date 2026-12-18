@@ -883,8 +883,9 @@ func TestTalosUpgradeK8sRealSDKEnvtest(t *testing.T) {
 	// EVERY non-GET/HEAD/OPTIONS Kubernetes HTTP request, including
 	// SelfSubjectAccessReview POSTs, so the test explicitly verifies both
 	// that SSAR POSTs occur and that zero persisting writes are ever sent.
-	var k8sNonReadMu sync.Mutex
+	var k8sReqMu sync.Mutex
 	var k8sNonReadReqs []string
+	var workerKubeletRestarted, polledAfterWorkerRestart bool
 	talosSACfg := rest.CopyConfig(cfg)
 	talosSACfg.Impersonate = rest.ImpersonationConfig{
 		UserName: "system:serviceaccount:jita-system:jita-talos-provider",
@@ -895,18 +896,24 @@ func TestTalosUpgradeK8sRealSDKEnvtest(t *testing.T) {
 		return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			m := strings.ToUpper(r.Method)
 			if m != http.MethodGet && m != http.MethodHead && m != http.MethodOptions {
-				k8sNonReadMu.Lock()
+				k8sReqMu.Lock()
 				k8sNonReadReqs = append(k8sNonReadReqs, m+" "+r.URL.Path)
-				k8sNonReadMu.Unlock()
+				k8sReqMu.Unlock()
 			}
-			return rt.RoundTrip(r)
+			res, err := rt.RoundTrip(r)
+			if err == nil && res.StatusCode == http.StatusOK && m == http.MethodGet && r.URL.Path == "/api/v1/nodes" {
+				k8sReqMu.Lock()
+				polledAfterWorkerRestart = polledAfterWorkerRestart || workerKubeletRestarted
+				k8sReqMu.Unlock()
+			}
+			return res, err
 		})
 	})
 	assertOnlySSARNonReads := func(phase string) {
 		t.Helper()
-		k8sNonReadMu.Lock()
+		k8sReqMu.Lock()
 		got := append([]string(nil), k8sNonReadReqs...)
-		k8sNonReadMu.Unlock()
+		k8sReqMu.Unlock()
 		var ssarCount int
 		var unexpected []string
 		for _, reqLine := range got {
@@ -1276,6 +1283,10 @@ cluster:
 					applyMu.Unlock()
 					if !deferWorker {
 						updateNodeKubelet("worker-1", "v1.34.0")
+					} else {
+						k8sReqMu.Lock()
+						workerKubeletRestarted = true
+						k8sReqMu.Unlock()
 					}
 				}
 			}
@@ -1445,11 +1456,30 @@ cluster:
 	// Step 5: Convergence deadline expiry when worker-1 kubelet never reaches v1.34.0.
 	updateNodeKubelet("cp-1", "v1.33.1")
 	updateNodeKubelet("worker-1", "v1.33.1")
+	k8sReqMu.Lock()
+	workerKubeletRestarted, polledAfterWorkerRestart = false, false
+	k8sReqMu.Unlock()
 	shortCtx, shortCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer shortCancel()
 	_, _, err = cli.UpgradeK8s(shortCtx, fullReq)
-	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+	// client-go can reject a poll whose rate-limit wait would cross the deadline.
+	const rateLimitDeadline = "client rate limiter Wait returned an error: rate: Wait(n=1) would exceed context deadline"
+	if err == nil || !strings.Contains(err.Error(), `failed upgrading kubelet: error updating node "127.0.0.2": `) ||
+		(!errors.Is(err, context.DeadlineExceeded) && !strings.HasSuffix(err.Error(), rateLimitDeadline)) {
 		t.Fatalf("expected UpgradeK8s deadline failure when worker-1 kubelet never converges, got %v", err)
+	}
+	k8sReqMu.Lock()
+	polled := polledAfterWorkerRestart
+	k8sReqMu.Unlock()
+	if !polled {
+		t.Fatal("UpgradeK8s failed before polling kubelet convergence after the worker-1 restart")
+	}
+	var worker corev1.Node
+	if err := admin.Get(ctx, types.NamespacedName{Name: "worker-1"}, &worker); err != nil {
+		t.Fatal(err)
+	}
+	if got := worker.Status.NodeInfo.KubeletVersion; got != "v1.33.1" {
+		t.Fatalf("expected worker-1 kubelet to stay on v1.33.1, got %s", got)
 	}
 
 	assertOnlySSARNonReads("across entire test")
