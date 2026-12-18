@@ -758,7 +758,7 @@ func (a *App) newApproveCmd() *cobra.Command {
 			if ar.Status.Phase != "" && ar.Status.Phase != v1alpha1.PhasePending {
 				return fmt.Errorf("request %s is in phase %s and cannot be approved", safe(ar.Name), safe(string(ar.Status.Phase)))
 			}
-			if len(ar.Status.BreakGlassNodes) != 0 {
+			if ar.Status.IsBreakGlass() {
 				return fmt.Errorf("BREAK-GLASS request %s requires fresh sign-in and confirmation through jita-web", safe(ar.Name))
 			}
 

@@ -217,6 +217,10 @@ func parseConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return GrantConfig{}, fmt.Errorf("grant %q has trailing data in talos config", grant.Name)
 	}
+	// The catalog admission policy recognizes the exact JSON spelling.
+	if cfg.BreakGlass != configHasBreakGlass(grant.Config.Raw) {
+		return GrantConfig{}, fmt.Errorf("grant %q must use the exact config.breakGlass key", grant.Name)
+	}
 
 	if err := validateEndpoints(grant.Name, cfg.Endpoints); err != nil {
 		return GrantConfig{}, err

@@ -167,7 +167,7 @@ The built-in `talos` provider mints short-lived Ed25519 Talos Linux client certi
 
 ### Target modes
 
-The `talos` provider supports both `Required` and `None` target modes and sets `displayName: Default node (cluster-wide)`. Every `talos` grant in the `AccessCatalog` must set `target` explicitly:
+The `talos` provider supports both `Required` and `None` target modes and sets `displayName: Default node (cluster-wide)`. Set `target` explicitly when the `AccessProvider` advertises both modes, as it does by default. When it advertises only one mode, an omitted `target` uses that mode:
 
 - `target: Required`: issues a `talosconfig` whose default `endpoints` and `nodes` point to the single node named by `spec.target` (looked up in `config.endpoints`). Requests naming a node outside `config.endpoints` are rejected. **This sets client defaults only — it is not a single-node security boundary**, because Talos `apid` forwards RPCs to other nodes in the cluster using the same client certificate.
 - `target: None`: issues a `talosconfig` containing all endpoints listed in `config.endpoints`; requests must omit `spec.target`.

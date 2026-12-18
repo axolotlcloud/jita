@@ -1303,7 +1303,7 @@ func TestNotificationsFromEvents(t *testing.T) {
 func TestTalosBreakGlassConfirmationAndNotifications(t *testing.T) {
 	ac := testCatalog()
 	grant := v1alpha1.CatalogGrant{
-		Name: "talos-break-glass", Provider: talos.ProviderName, Target: v1alpha1.TargetRequired,
+		Name: "talos-break-glass", Provider: talos.ProviderName,
 		DefaultDuration: metav1.Duration{Duration: 10 * time.Minute},
 		MaxDuration:     metav1.Duration{Duration: 30 * time.Minute},
 		Config:          &apiextensionsv1.JSON{Raw: []byte(`{"breakGlass":true,"roles":["os:admin"],"endpoints":{"cp-1":"10.0.0.1:50000"}}`)},
@@ -1318,13 +1318,17 @@ func TestTalosBreakGlassConfirmationAndNotifications(t *testing.T) {
 	})
 	ap := testAccessProvider(grant.Name)
 	ap.Name = talos.ProviderName
+	ap.Spec.Target.Modes = []v1alpha1.TargetMode{v1alpha1.TargetRequired}
 	ar := testRequest("talos-emergency", grant.Name, "cp-1", v1alpha1.PhasePending, "recover incident node")
-	plan, err := talos.ResolveBreakGlass(ar, grant)
+	effective := grant
+	effective.Target = v1alpha1.TargetRequired
+	plan, err := talos.ResolveBreakGlass(ar, effective)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ar.Status.BreakGlassNodes = plan.Endpoints
-	e := newTestEnv(t, ac, ap, ar)
+	invalid := testRequest("talos-invalid", grant.Name, "unknown-node", v1alpha1.PhasePending, "recover incident node")
+	e := newTestEnv(t, ac, ap, ar, invalid)
 	detailURL := "/requests/" + ar.Name
 	fresh := e.session("sub-erin", time.Minute)
 	detail := e.get(detailURL, fresh).Body.String()
@@ -1343,6 +1347,18 @@ func TestTalosBreakGlassConfirmationAndNotifications(t *testing.T) {
 	}
 	if rr := e.post(detailURL+"/approve", fresh, form); rr.Code != http.StatusSeeOther {
 		t.Fatalf("fresh approval: %d %s", rr.Code, rr.Body.String())
+	}
+	invalidURL := "/requests/" + invalid.Name
+	if detail := e.get(invalidURL, fresh).Body.String(); !strings.Contains(detail, "BREAK-GLASS") || !strings.Contains(detail, "unknown-node") {
+		t.Fatalf("unresolved plan lost its warning: %s", detail)
+	}
+	if rr := e.post(invalidURL+"/approve", e.session("sub-erin", 6*time.Minute), form); rr.Code != http.StatusForbidden ||
+		!strings.Contains(rr.Body.String(), "BREAK-GLASS") {
+		t.Fatalf("unresolved plan did not require fresh sign-in: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := e.post(invalidURL+"/approve", fresh, form); rr.Code != http.StatusConflict ||
+		!strings.Contains(rr.Body.String(), "BREAK-GLASS") || len(e.request(t, invalid.Name).Status.Approvals) != 0 {
+		t.Fatalf("unresolved plan was not blocked: %d %s", rr.Code, rr.Body.String())
 	}
 
 	created := ar.DeepCopy()
@@ -1369,11 +1385,12 @@ func TestTalosBreakGlassConfirmationAndNotifications(t *testing.T) {
 		ended.Status.Phase = phase
 		e.srv.OnRequestEvent(issued, ended, false)
 	}
+	e.srv.OnRequestEvent(nil, invalid, false)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	e.srv.StopNotifications(ctx)
 	e.disp.Close(ctx)
-	want := []notify.EventKind{notify.EventCreated, notify.EventDecided, notify.EventIssued, notify.EventReleased, notify.EventExpired}
+	want := []notify.EventKind{notify.EventCreated, notify.EventDecided, notify.EventIssued, notify.EventReleased, notify.EventExpired, notify.EventCreated}
 	if len(e.rec.events) != len(want) {
 		t.Fatalf("got events %+v, want %v", e.rec.events, want)
 	}
@@ -1383,9 +1400,17 @@ func TestTalosBreakGlassConfirmationAndNotifications(t *testing.T) {
 		var payload notify.WebhookPayload
 		if discordErr != nil || webhookErr != nil || json.Unmarshal(body, &payload) != nil ||
 			ev.Kind != want[i] || !strings.Contains(string(discord), "BREAK-GLASS: ") ||
-			payload.Event != want[i] || !payload.Request.BreakGlass ||
-			len(payload.Request.Nodes) != 1 || payload.Request.Nodes[0] != "10.0.0.1:50000" {
+			payload.Event != want[i] || !payload.Request.BreakGlass {
 			t.Fatalf("unexpected %s notification: discord=%s webhook=%s", want[i], discord, body)
+		}
+		if ev.Name == invalid.Name {
+			if len(payload.Request.Nodes) != 0 {
+				t.Fatalf("invalid plan reported resolved endpoints: %s", body)
+			}
+			continue
+		}
+		if len(payload.Request.Nodes) != 1 || payload.Request.Nodes[0] != "10.0.0.1:50000" {
+			t.Fatalf("notification omitted resolved endpoint: %s", body)
 		}
 		if i >= 2 && (payload.Request.Approver != "sso:sub-erin" ||
 			payload.Request.ExpiresAt == nil || !payload.Request.ExpiresAt.Equal(expires.Time)) {

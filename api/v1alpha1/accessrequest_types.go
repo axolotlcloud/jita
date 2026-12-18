@@ -147,6 +147,10 @@ type AccessRequestStatus struct {
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 
+	// BreakGlass marks a break-glass request even when its plan is invalid.
+	// +optional
+	BreakGlass bool `json:"breakGlass,omitempty"`
+
 	// BreakGlassNodes records the configured client endpoints for a
 	// break-glass request. The provider controller sets it before approval
 	// and retains it even if the catalog grant is removed.
@@ -158,6 +162,11 @@ type AccessRequestStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// IsBreakGlass also recognizes requests recorded before the separate marker.
+func (s AccessRequestStatus) IsBreakGlass() bool {
+	return s.BreakGlass || len(s.BreakGlassNodes) != 0
 }
 
 // SecretReference identifies a Kubernetes Secret by namespace and name.

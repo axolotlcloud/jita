@@ -69,7 +69,7 @@ type Options struct {
 	Clock func() time.Time
 }
 
-// Provider mints short-lived Ed25519 Talos client certificates for os:reader
+// Provider mints short-lived Ed25519 Talos client certificates
 // (mode "cert") and authorizes bounded in-cluster TalosUpgrade objects (mode
 // "controller").
 type Provider struct {
@@ -89,6 +89,7 @@ var (
 	_ provider.Provider             = (*Provider)(nil)
 	_ provider.GrantConfigValidator = (*Provider)(nil)
 	_ provider.CredentialProvider   = (*Provider)(nil)
+	_ provider.BreakGlassProvider   = (*Provider)(nil)
 	_ provider.CredentialPublisher  = (*Provider)(nil)
 	_ provider.OrphanCleaner        = (*Provider)(nil)
 	_ provider.CacheConfigurer      = (*Provider)(nil)
@@ -215,7 +216,7 @@ func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, gr
 	if err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
-	if !cfg.BreakGlass && len(req.Status.BreakGlassNodes) != 0 {
+	if !cfg.BreakGlass && req.Status.IsBreakGlass() {
 		return fmt.Errorf("%w: grant is no longer marked BREAK-GLASS", provider.ErrRejected)
 	}
 	if cfg.EffectiveMode() == ModeController {
@@ -461,7 +462,7 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 	if gctx.ExpiresAt.IsZero() {
 		return fmt.Errorf("%w: grant expiry is zero", provider.ErrPermanent)
 	}
-	if !cfg.BreakGlass && len(gctx.Request.Status.BreakGlassNodes) != 0 {
+	if !cfg.BreakGlass && gctx.Request.Status.IsBreakGlass() {
 		return fmt.Errorf("%w: grant is no longer marked BREAK-GLASS", provider.ErrPermanent)
 	}
 	if cfg.EffectiveMode() == ModeController {

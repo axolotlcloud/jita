@@ -327,6 +327,10 @@ spec:
                   writer-supplied approval times or provider retry markers.
                 format: date-time
                 type: string
+              breakGlass:
+                description: BreakGlass marks a break-glass request even when its
+                  plan is invalid.
+                type: boolean
               breakGlassNodes:
                 description: |-
                   BreakGlassNodes records the configured client endpoints for a

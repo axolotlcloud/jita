@@ -294,13 +294,9 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		return
 	}
 	nowTime := s.now().UTC().Truncate(time.Second)
-	breakGlass := len(ar.Status.BreakGlassNodes) != 0
-	if !breakGlass && action == "approve" {
-		grant, _ := catalog.FindGrant(v.catalog, ar.Spec.Grant)
-		plan, _ := talos.ResolveBreakGlass(&ar, grant)
-		breakGlass = plan != nil
-	}
-	match, failure, canAct := matchRequestApprover(v, &ar, v.catalog, nowTime, action == "approve" && breakGlass)
+	grant, found := catalog.FindGrant(v.catalog, ar.Spec.Grant)
+	breakGlass := action == "approve" && (ar.Status.IsBreakGlass() || talos.IsBreakGlass(grant))
+	match, failure, canAct := matchRequestApprover(v, &ar, v.catalog, nowTime, breakGlass)
 	if !canAct {
 		if failure != nil && failure.CanFixWithFreshSignIn() {
 			s.metrics.decisions.WithLabelValues(action, "step_up").Inc()
@@ -308,11 +304,14 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 			s.metrics.decisions.WithLabelValues(action, "forbidden").Inc()
 		}
 		title, msg, actionURL, actionLabel := s.explainApproverFailure(v.catalog, v.sess.Source, ar.Spec.Grant, ar.Spec.Subject.Entry, failure, "/requests/"+url.PathEscape(ar.Name))
+		if breakGlass {
+			title = "BREAK-GLASS: " + title
+		}
 		s.renderErrorWithAction(w, r, http.StatusForbidden, title, msg, actionURL, actionLabel)
 		return
 	}
 	var providers map[string]*v1alpha1.AccessProvider
-	if grant, found := catalog.FindGrant(v.catalog, ar.Spec.Grant); found && grant.Provider != "" {
+	if found && grant.Provider != "" {
 		ap, err := s.accessProviderAPI(r.Context(), grant.Provider)
 		if err != nil && !apierrors.IsNotFound(err) {
 			s.log.Error("read AccessProvider", "provider", grant.Provider, "error", err.Error())
@@ -337,7 +336,11 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		}
 		if rv.GrantUnavailable {
 			s.metrics.decisions.WithLabelValues(action, "unavailable").Inc()
-			s.renderError(w, r, http.StatusConflict, "Grant unavailable", rv.GrantUnavailableReason)
+			title := "Grant unavailable"
+			if rv.BreakGlass {
+				title = "BREAK-GLASS: " + title
+			}
+			s.renderError(w, r, http.StatusConflict, title, rv.GrantUnavailableReason)
 			return
 		}
 	case "deny":

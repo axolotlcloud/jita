@@ -166,13 +166,13 @@ func (s *Server) OnRequestEvent(old, cur *v1alpha1.AccessRequest, initialList bo
 	case old != nil && oldPhase != newPhase &&
 		(newPhase == v1alpha1.PhaseApproved || newPhase == v1alpha1.PhaseDenied || newPhase == v1alpha1.PhaseRevoked):
 		kind = notify.EventDecided
-	case len(cur.Status.BreakGlassNodes) > 0 && newPhase == v1alpha1.PhaseGranted &&
+	case cur.Status.IsBreakGlass() && newPhase == v1alpha1.PhaseGranted &&
 		meta.IsStatusConditionTrue(cur.Status.Conditions, v1alpha1.ConditionCredentialPublished) &&
 		(old == nil || !meta.IsStatusConditionTrue(old.Status.Conditions, v1alpha1.ConditionCredentialPublished)):
 		kind = notify.EventIssued
-	case len(cur.Status.BreakGlassNodes) > 0 && oldPhase != newPhase && newPhase == v1alpha1.PhaseReleased:
+	case cur.Status.IsBreakGlass() && oldPhase != newPhase && newPhase == v1alpha1.PhaseReleased:
 		kind = notify.EventReleased
-	case len(cur.Status.BreakGlassNodes) > 0 && oldPhase != newPhase && newPhase == v1alpha1.PhaseExpired:
+	case cur.Status.IsBreakGlass() && oldPhase != newPhase && newPhase == v1alpha1.PhaseExpired:
 		kind = notify.EventExpired
 	default:
 		return
@@ -229,12 +229,14 @@ func (s *Server) event(ctx context.Context, kind notify.EventKind, ar *v1alpha1.
 		s.log.Warn("read AccessCatalog for notification", "request", ar.Name, "error", err.Error())
 	}
 	ev.Nodes = ar.Status.BreakGlassNodes
-	if kind == notify.EventCreated && len(ev.Nodes) == 0 {
-		if plan, err := talos.ResolveBreakGlass(ar, grant); err == nil && plan != nil {
+	ev.BreakGlass = ar.Status.IsBreakGlass() || talos.IsBreakGlass(grant)
+	if ev.BreakGlass && len(ev.Nodes) == 0 {
+		effective := grant
+		effective.Target, _ = catalog.EffectiveTargetMode(grant, ap, ac)
+		if plan, err := talos.ResolveBreakGlass(ar, effective); err == nil && plan != nil {
 			ev.Nodes = plan.Endpoints
 		}
 	}
-	ev.BreakGlass = len(ev.Nodes) > 0
 	ev.Duration = grant.DefaultDuration.Duration
 	if ar.Spec.Duration != nil {
 		ev.Duration = ar.Spec.Duration.Duration

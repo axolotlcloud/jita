@@ -152,16 +152,18 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 	rv.ReasonTruncated = len([]rune(ar.Spec.Reason)) > reasonRunes
 
 	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
-	plan, planErr := talos.ResolveBreakGlass(ar, grant)
-	rv.BreakGlass = plan != nil || len(ar.Status.BreakGlassNodes) != 0
-	if len(ar.Status.BreakGlassNodes) != 0 {
-		rv.TargetDetails = []detailFact{{Label: "Talos endpoints (client defaults)", Value: formatEndpointList(ar.Status.BreakGlassNodes), Mono: true}}
-	}
+	rv.BreakGlass = ar.Status.IsBreakGlass() || talos.IsBreakGlass(grant)
 	rv.GrantMissing = !found
 	rv.Provider = grant.Provider
 	var ap *v1alpha1.AccessProvider
 	if found && providers != nil {
 		ap = providers[grant.Provider]
+	}
+	effective := grant
+	effective.Target, _ = catalog.EffectiveTargetMode(grant, ap, ac)
+	plan, planErr := talos.ResolveBreakGlass(ar, effective)
+	if len(ar.Status.BreakGlassNodes) != 0 {
+		rv.TargetDetails = []detailFact{{Label: "Talos endpoints (client defaults)", Value: formatEndpointList(ar.Status.BreakGlassNodes), Mono: true}}
 	}
 	rv.TargetLabel = notify.Clean(catalog.TargetDisplayName(ap), 64)
 	if !found {

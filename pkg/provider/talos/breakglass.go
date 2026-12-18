@@ -22,14 +22,25 @@ type BreakGlassPlan struct {
 	Digest    string
 }
 
+// IsBreakGlass recognizes the explicit catalog flag without requiring the
+// rest of the provider config or the request's plan to be valid.
+func IsBreakGlass(grant v1alpha1.CatalogGrant) bool {
+	return grant.Provider == ProviderName && grant.Config != nil && configHasBreakGlass(grant.Config.Raw)
+}
+
+func configHasBreakGlass(raw []byte) bool {
+	var fields map[string]json.RawMessage
+	return json.Unmarshal(raw, &fields) == nil && string(fields["breakGlass"]) == "true"
+}
+
 // ResolveBreakGlass returns the plan for a valid break-glass request, or nil
 // for a grant that does not request break-glass access.
 func ResolveBreakGlass(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) (*BreakGlassPlan, error) {
-	if grant.Provider != ProviderName {
+	if !IsBreakGlass(grant) {
 		return nil, nil
 	}
 	cfg, err := parseConfig(grant)
-	if err != nil || !cfg.BreakGlass {
+	if err != nil {
 		return nil, err
 	}
 	return resolveBreakGlass(req, grant, cfg)
@@ -59,14 +70,12 @@ func resolveBreakGlass(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant,
 	return &BreakGlassPlan{Endpoints: endpoints, Duration: d, Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(encoded))}, nil
 }
 
-// BreakGlassNodes supplies lifecycle metadata to the request controller. Invalid
-// grants and requests are handled separately by provider validation.
-func (p *Provider) BreakGlassNodes(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) []string {
+func (p *Provider) BreakGlassNodes(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) (bool, []string, error) {
 	plan, err := ResolveBreakGlass(req, grant)
 	if err != nil || plan == nil {
-		return nil
+		return IsBreakGlass(grant), nil, err
 	}
-	return plan.Endpoints
+	return true, plan.Endpoints, nil
 }
 
 func (plan *BreakGlassPlan) validateApprovals(req *v1alpha1.AccessRequest, now time.Time) error {
