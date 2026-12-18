@@ -93,6 +93,12 @@ type UpgradeK8sRequest struct {
 	// and reconnects during UpgradeK8s. When nil during a live UpgradeK8s,
 	// AuthorizeMutation is used so certificate refresh is always gated.
 	AuthorizeCertRefresh func(ctx context.Context) error
+	// BeginManifestSync is invoked strictly during the live UpgradeK8s
+	// bootstrap manifest-sync phase (after all control-plane static pods and
+	// kubelets have converged) to request transient manifest-sync RBAC
+	// bindings from jita-controller and return a release callback that removes
+	// them before post-rollout convergence runs.
+	BeginManifestSync func(ctx context.Context) (release func(syncErr error) error, err error)
 }
 
 // NodeBootProof proves both node identity (hardware UUID and hostname) and
@@ -472,29 +478,32 @@ func (s *ephemeralCertSource) Close() {
 type rpcOperation string
 
 const (
-	rpcOpNone             rpcOperation = "none"
-	rpcOpRead             rpcOperation = "read"
-	rpcOpUpgradeOS        rpcOperation = "UpgradeOS"
-	rpcOpRollback         rpcOperation = "Rollback"
-	rpcOpReboot           rpcOperation = "Reboot"
-	rpcOpEtcdSnapshot     rpcOperation = "EtcdSnapshot"
-	rpcOpUpgradeK8sDryRun rpcOperation = "UpgradeK8s(dry-run)"
-	rpcOpUpgradeK8s       rpcOperation = "UpgradeK8s"
+	rpcOpNone                   rpcOperation = "none"
+	rpcOpRead                   rpcOperation = "read"
+	rpcOpUpgradeOS              rpcOperation = "UpgradeOS"
+	rpcOpRollback               rpcOperation = "Rollback"
+	rpcOpReboot                 rpcOperation = "Reboot"
+	rpcOpEtcdSnapshot           rpcOperation = "EtcdSnapshot"
+	rpcOpUpgradeK8sDryRun       rpcOperation = "UpgradeK8s(dry-run)"
+	rpcOpUpgradeK8s             rpcOperation = "UpgradeK8s"
+	rpcOpUpgradeK8sManifestSync rpcOperation = "UpgradeK8s(manifest-sync)"
 )
 
 // allowedMethodsByOperation defines the exact per-operation gRPC method
 // allowlist enforced by rpcGuard. Any method not explicitly listed for the
 // active operation is refused fail-closed.
 //
-// The UpgradeK8s set is the exact set invoked by liveClient.UpgradeK8s to
-// upgrade control-plane static pods (kube-apiserver, kube-controller-manager,
-// kube-scheduler) and kubelets — bootstrap manifests are never read or synced,
-// so /cosi.resource.State/List is intentionally absent:
+// The UpgradeK8s static-pod/kubelet phase allowlist contains only the exact
+// methods needed to upgrade control-plane static pods and kubelets:
 //   - /machine.MachineService/Version (VerifyVersionCompatibility)
 //   - /machine.MachineService/ImagePull (prePullUpgradeK8sImages)
 //   - /machine.MachineService/ApplyConfiguration (patchTalosNodeConfig)
 //   - /cosi.resource.State/Get (checks, KubeletSpec, MachineConfig)
 //   - /cosi.resource.State/Watch (control-plane config & kubelet service watch)
+//
+// Listing rendered bootstrap manifests (/cosi.resource.State/List on
+// controlplane/Manifests.kubernetes.talos.dev) is permitted ONLY during
+// rpcOpUpgradeK8sManifestSync (never in dry-run or static-pod/kubelet steps).
 var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
 	rpcOpRead: {
 		"/machine.MachineService/Version":        {},
@@ -527,6 +536,9 @@ var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
 		"/machine.MachineService/ApplyConfiguration": {},
 		"/cosi.resource.State/Get":                   {},
 		"/cosi.resource.State/Watch":                 {},
+	},
+	rpcOpUpgradeK8sManifestSync: {
+		"/cosi.resource.State/List": {},
 	},
 }
 
@@ -575,6 +587,11 @@ var allowedCOSIResources = map[rpcOperation]map[string]map[cosiResourceKey]struc
 			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.APIServerConfigType}:         {},
 			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.ControllerManagerConfigType}: {},
 			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.SchedulerConfigType}:         {},
+		},
+	},
+	rpcOpUpgradeK8sManifestSync: {
+		"/cosi.resource.State/List": {
+			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.ManifestType}: {},
 		},
 	},
 }
@@ -701,6 +718,23 @@ func checkRPCPayload(ctx context.Context, op rpcOperation, method string, req an
 			return fmt.Errorf("talos RPC %s resource %s/%s is forbidden by controller guardrails (not in allowlist for operation %s)",
 				method, key.namespace, key.resourceType, op)
 		}
+	case "/cosi.resource.State/List":
+		listReq, ok := req.(*cosiapi.ListRequest)
+		if !ok || listReq == nil {
+			return fmt.Errorf("talos RPC %s requires *cosi.ListRequest", method)
+		}
+		key := cosiResourceKey{namespace: listReq.GetNamespace(), resourceType: listReq.GetType()}
+		if _, allowed := allowedCOSIResources[op][method][key]; !allowed {
+			return fmt.Errorf("talos RPC %s resource %s/%s is forbidden by controller guardrails (not in allowlist for operation %s)",
+				method, key.namespace, key.resourceType, op)
+		}
+		targetHost, err := singleTargetNodeHost(ctx, method)
+		if err != nil {
+			return err
+		}
+		if upgradeK8sPolicy == nil || !upgradeK8sPolicy.allowsControlPlaneHost(targetHost) {
+			return fmt.Errorf("talos RPC %s targets non-control-plane node %q (blocked by controller guardrails)", method, targetHost)
+		}
 	}
 	return nil
 }
@@ -728,7 +762,7 @@ func roleAllowsOperation(role string, op rpcOperation) bool {
 	case talos.RoleEtcdBackup:
 		return op == rpcOpRead || op == rpcOpEtcdSnapshot
 	case talos.RoleAdmin:
-		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpRollback || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s
+		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpRollback || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s || op == rpcOpUpgradeK8sManifestSync
 	default:
 		return false
 	}
@@ -910,7 +944,10 @@ func (g *rpcGuard) streamInterceptor(
 	if err != nil {
 		return nil, err
 	}
-	if method == "/cosi.resource.State/Watch" {
+	if method == "/cosi.resource.State/Watch" || method == "/cosi.resource.State/List" {
+		g.mu.Lock()
+		policy := g.upgradeK8sPolicy
+		g.mu.Unlock()
 		streamCtx, cancel := context.WithCancel(ctx)
 		cs, err := streamer(streamCtx, desc, cc, method, opts...)
 		if err != nil {
@@ -922,6 +959,7 @@ func (g *rpcGuard) streamInterceptor(
 			ctx:          ctx,
 			op:           op,
 			method:       method,
+			policy:       policy,
 			cancel:       cancel,
 		}, nil
 	}
@@ -933,11 +971,12 @@ type guardedClientStream struct {
 	ctx    context.Context
 	op     rpcOperation
 	method string
+	policy *upgradeK8sPayloadPolicy
 	cancel context.CancelFunc
 }
 
 func (s *guardedClientStream) SendMsg(m any) error {
-	if err := checkRPCPayload(s.ctx, s.op, s.method, m, nil); err != nil {
+	if err := checkRPCPayload(s.ctx, s.op, s.method, m, s.policy); err != nil {
 		s.cancel()
 		return err
 	}
@@ -1643,9 +1682,10 @@ func markNotDispatched(err error) error {
 // read-only Kubernetes RBAC, and Talos/Kubernetes version compatibility before
 // executing either a strictly read-only dry run or a live rollout of
 // control-plane static pods (kube-apiserver, kube-controller-manager,
-// kube-scheduler) and kubelets through the Talos API, followed by strict
-// post-rollout convergence verification. It never syncs CoreDNS or other
-// Talos bootstrap manifests and never writes to the Kubernetes API.
+// kube-scheduler), kubelets, and Talos-rendered bootstrap manifests (using
+// transient Kubernetes RBAC bindings acquired strictly for the manifest-sync
+// phase and never writing Secrets), followed by strict post-rollout
+// convergence verification.
 func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (string, string, error) {
 	targetVer, err := talos.ParseSemver(req.ToVersion)
 	if err != nil {
@@ -1766,7 +1806,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 
 	// Since UpgradeK8s does not upgrade kube-proxy, refuse when deployed
 	// kube-proxy pods would be left outside supported Kubernetes version skew
-	// or an unsupported talosctl upgrade-k8s manifest-sync path.
+	// or an unsupported follow-up upgrade path.
 	for _, pv := range kubeProxyVersions {
 		if err := validateKubeProxySkew(pv, targetVer, req.MaxVersion); err != nil {
 			return minVer.String(), "", markNotDispatched(fmt.Errorf(
@@ -1774,13 +1814,6 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 				pv, targetVer, err, targetVer,
 			))
 		}
-	}
-
-	if allVersionsAtTarget && componentsConverged {
-		return minVer.String(), fmt.Sprintf(
-			"control-plane static pods and kubelets are already at Kubernetes %s; CoreDNS and other bootstrap manifests were not synced (run `talosctl upgrade-k8s --to %s` separately to sync them)",
-			targetVer, targetVer,
-		), nil
 	}
 
 	upgradePath, err := k8supgrade.NewPath(strings.TrimPrefix(minVer.String(), "v"), strings.TrimPrefix(targetVer.String(), "v"))
@@ -1831,7 +1864,8 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	}
 
 	allNodeIPs := slices.Concat(controlPlaneNodes, workerNodes)
-	if _, err := talosk8s.VerifyVersionCompatibility(ctx, cpRaw, allNodeIPs, upgradePath.ToVersion(), logf); err != nil {
+	minTalosVersion, err := talosk8s.VerifyVersionCompatibility(ctx, cpRaw, allNodeIPs, upgradePath.ToVersion(), logf)
+	if err != nil {
 		return minVer.String(), "", markNotDispatched(fmt.Errorf("verify Talos compatibility for Kubernetes %s: %w", targetVer, err))
 	}
 
@@ -1840,51 +1874,76 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	}
 
 	if req.DryRun {
+		if allVersionsAtTarget && componentsConverged {
+			return minVer.String(), fmt.Sprintf(
+				"dry-run verified control-plane static pods and kubelets are already at Kubernetes %s (%d control-plane, %d worker nodes); bootstrap manifest sync is checked and run live only",
+				targetVer, len(pinned.cpIPs), len(pinned.workerIPs),
+			), nil
+		}
 		return minVer.String(), fmt.Sprintf(
-			"dry-run verified control-plane static pods and kubelets %s -> %s (%d control-plane, %d worker nodes); CoreDNS and other bootstrap manifests are not synced (run `talosctl upgrade-k8s --to %s` separately to sync them)",
-			minVer, targetVer, len(pinned.cpIPs), len(pinned.workerIPs), targetVer,
+			"dry-run verified control-plane static pods and kubelets %s -> %s (%d control-plane, %d worker nodes); bootstrap manifest sync is checked and run live only",
+			minVer, targetVer, len(pinned.cpIPs), len(pinned.workerIPs),
 		), nil
 	}
 
-	// 5. Before making any mutating RPC, verify rollout config and run the SDK
-	// compatibility checks, which also read sensitive KubeletSpec on some paths.
+	// 5. Live rollout: upgrade control-plane static pods and kubelets first
+	// (skipped when all control-plane static pods and kubelets are already at
+	// targetVer, allowing a live same-version run to sync bootstrap manifests
+	// after a Talos OS upgrade).
 	payloadPolicy, err := newUpgradeK8sPayloadPolicy(upgradePath.ToVersion(), controlPlaneNodes)
 	if err != nil {
 		return minVer.String(), "", markNotDispatched(err)
 	}
-	if c.guard != nil {
-		defer c.guard.withUpgradeK8sOperation(payloadPolicy, req.AuthorizeMutation)()
-	}
-	if err := preflightUpgradeK8sRolloutConfigs(ctx, cpRaw, controlPlaneNodes, workerNodes); err != nil {
-		return minVer.String(), "", markNotDispatched(fmt.Errorf("upgrade rollout config preflight failed before any mutation: %w", err))
-	}
-	restCfg, err := provider.K8sRestConfig(ctx)
-	if err != nil {
-		return minVer.String(), "", markNotDispatched(err)
-	}
-	checks, err := k8supgrade.NewChecks(upgradePath, cpRaw.COSI, restCfg, controlPlaneNodes, workerNodes, logf)
-	if err != nil {
-		return minVer.String(), "", markNotDispatched(fmt.Errorf("initialize Kubernetes upgrade compatibility checks: %w", err))
-	}
-	if err := checks.Run(ctx); err != nil {
-		return minVer.String(), "", markNotDispatched(fmt.Errorf("kubernetes compatibility checks %s -> %s failed: %w", minVer, targetVer, err))
-	}
+	priorMutated := false
+	if !allVersionsAtTarget || !componentsConverged {
+		if err := func() error {
+			if c.guard != nil {
+				defer c.guard.withUpgradeK8sOperation(payloadPolicy, req.AuthorizeMutation)()
+			}
+			if err := preflightUpgradeK8sRolloutConfigs(ctx, cpRaw, controlPlaneNodes, workerNodes); err != nil {
+				return markNotDispatched(fmt.Errorf("upgrade rollout config preflight failed before any mutation: %w", err))
+			}
+			restCfg, err := provider.K8sRestConfig(ctx)
+			if err != nil {
+				return markNotDispatched(err)
+			}
+			checks, err := k8supgrade.NewChecks(upgradePath, cpRaw.COSI, restCfg, controlPlaneNodes, workerNodes, logf)
+			if err != nil {
+				return markNotDispatched(fmt.Errorf("initialize Kubernetes upgrade compatibility checks: %w", err))
+			}
+			if err := checks.Run(ctx); err != nil {
+				return markNotDispatched(fmt.Errorf("kubernetes compatibility checks %s -> %s failed: %w", minVer, targetVer, err))
+			}
 
-	if err := prePullUpgradeK8sImages(ctx, cpRaw, controlPlaneNodes, workerNodes, upgradePath.ToVersion(), logf); err != nil {
-		return minVer.String(), "", fmt.Errorf("upgrade Kubernetes %s -> %s: failed pre-pulling images: %w", minVer, targetVer, err)
-	}
+			priorMutated = true
+			if err := prePullUpgradeK8sImages(ctx, cpRaw, controlPlaneNodes, workerNodes, upgradePath.ToVersion(), logf); err != nil {
+				return fmt.Errorf("upgrade Kubernetes %s -> %s: failed pre-pulling images: %w", minVer, targetVer, err)
+			}
 
-	for _, service := range requiredControlPlaneComponents {
-		if err := upgradeControlPlaneStaticPod(ctx, k8sClient, cpRaw, service, controlPlaneNodes, upgradePath.FromVersion(), payloadPolicy, logf); err != nil {
-			return minVer.String(), "", fmt.Errorf("upgrade Kubernetes %s -> %s: failed updating service %q: %w", minVer, targetVer, service, err)
+			for _, service := range requiredControlPlaneComponents {
+				if err := upgradeControlPlaneStaticPod(ctx, k8sClient, cpRaw, service, controlPlaneNodes, upgradePath.FromVersion(), payloadPolicy, logf); err != nil {
+					return fmt.Errorf("upgrade Kubernetes %s -> %s: failed updating service %q: %w", minVer, targetVer, service, err)
+				}
+			}
+
+			if err := upgradeKubelets(ctx, k8sClient, cpRaw, allNodeIPs, upgradePath.FromVersion(), payloadPolicy, c.convergencePollInterval, logf); err != nil {
+				return fmt.Errorf("upgrade Kubernetes %s -> %s: failed upgrading kubelet: %w", minVer, targetVer, err)
+			}
+			return nil
+		}(); err != nil {
+			return minVer.String(), "", err
 		}
 	}
 
-	if err := upgradeKubelets(ctx, k8sClient, cpRaw, allNodeIPs, upgradePath.FromVersion(), payloadPolicy, c.convergencePollInterval, logf); err != nil {
-		return minVer.String(), "", fmt.Errorf("upgrade Kubernetes %s -> %s: failed upgrading kubelet: %w", minVer, targetVer, err)
+	// 6. Bootstrap manifest sync: runs strictly after all control-plane static
+	// pods and kubelets succeed, acquiring transient RBAC bindings only for
+	// this phase and releasing them before post-rollout convergence.
+	useSSA := minTalosVersion != nil && minTalosVersion.SupportsSSAManifestSync()
+	if err := c.syncBootstrapManifests(ctx, req, inspectCS, cpRaw, pinned, payloadPolicy, controlPlaneNodes[0], useSSA, priorMutated, logf); err != nil {
+		return minVer.String(), "", err
 	}
 
-	// 6. Post-rollout convergence verification: poll under the grant deadline
+	// 7. Post-rollout convergence verification: poll under the grant deadline
 	// until the controller's checks converge (exact pinned node set Ready with
 	// every kubelet at targetVer and every control-plane static pod on every
 	// control-plane node Running+Ready at targetVer).
@@ -1892,9 +1951,19 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 		return minVer.String(), "", fmt.Errorf("post-rollout Kubernetes convergence check failed: %w", err)
 	}
 
+	syncMode := "legacy"
+	if useSSA {
+		syncMode = "SSA"
+	}
+	if allVersionsAtTarget && componentsConverged {
+		return minVer.String(), fmt.Sprintf(
+			"control-plane static pods and kubelets already at Kubernetes %s; synced Talos bootstrap manifests (%s) across %d control-plane and %d worker nodes",
+			targetVer, syncMode, len(pinned.cpIPs), len(pinned.workerIPs),
+		), nil
+	}
 	return minVer.String(), fmt.Sprintf(
-		"upgraded control-plane static pods and kubelets %s -> %s (%d control-plane, %d worker nodes); CoreDNS and other bootstrap manifests were not synced (run `talosctl upgrade-k8s --to %s` separately to sync them)",
-		minVer, targetVer, len(pinned.cpIPs), len(pinned.workerIPs), targetVer,
+		"upgraded control-plane static pods, kubelets, and Talos bootstrap manifests (%s) %s -> %s (%d control-plane, %d worker nodes)",
+		syncMode, minVer, targetVer, len(pinned.cpIPs), len(pinned.workerIPs),
 	), nil
 }
 

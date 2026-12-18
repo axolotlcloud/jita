@@ -36,14 +36,17 @@ import (
 const TalosUpgradeFinalizer = "jita.axolotl.cloud/talos-upgrade-fence"
 
 const (
-	defaultPollInterval          = 5 * time.Second
-	defaultNodeWaitTimeout       = 10 * time.Minute
-	defaultValidationWaitTimeout = 15 * time.Second
-	statusPersistTimeout         = 10 * time.Second
-	clearFenceEvidenceTimeout    = 30 * time.Second
-	validationRetryDelay         = 200 * time.Millisecond
-	cancelledTombstoneTTL        = 10 * time.Minute
-	maxCancelledEntries          = 1024
+	defaultPollInterval               = 5 * time.Second
+	defaultNodeWaitTimeout            = 10 * time.Minute
+	defaultValidationWaitTimeout      = 15 * time.Second
+	defaultManifestSyncBindTimeout    = 30 * time.Second
+	defaultManifestSyncReleaseTimeout = 20 * time.Second
+	manifestSyncPollInterval          = 200 * time.Millisecond
+	statusPersistTimeout              = 10 * time.Second
+	clearFenceEvidenceTimeout         = 30 * time.Second
+	validationRetryDelay              = 200 * time.Millisecond
+	cancelledTombstoneTTL             = 10 * time.Minute
+	maxCancelledEntries               = 1024
 )
 
 var (
@@ -106,16 +109,18 @@ type authorizedContext struct {
 // short-lived, least-privilege ephemeral certificates and hardcoded guardrails.
 type Reconciler struct {
 	client.Client
-	APIReader             client.Reader
-	UpgradeNamespace      string
-	EtcdSnapshotDir       string
-	ClientFactory         ClientFactory
-	GrantVerifier         LiveGrantVerifier
-	TalosProvider         *talos.Provider
-	Clock                 func() time.Time
-	PollInterval          time.Duration
-	NodeWaitTimeout       time.Duration
-	ValidationWaitTimeout time.Duration
+	APIReader                  client.Reader
+	UpgradeNamespace           string
+	EtcdSnapshotDir            string
+	ClientFactory              ClientFactory
+	GrantVerifier              LiveGrantVerifier
+	TalosProvider              *talos.Provider
+	Clock                      func() time.Time
+	PollInterval               time.Duration
+	NodeWaitTimeout            time.Duration
+	ValidationWaitTimeout      time.Duration
+	ManifestSyncBindTimeout    time.Duration
+	ManifestSyncReleaseTimeout time.Duration
 	// CheckK8sNodes controls whether Kubernetes Node Ready checks run during
 	// pre-flight and post-node health gates. Defaults to true when nil.
 	CheckK8sNodes *bool
@@ -152,6 +157,20 @@ func (r *Reconciler) validationWaitTimeout() time.Duration {
 		return r.ValidationWaitTimeout
 	}
 	return defaultValidationWaitTimeout
+}
+
+func (r *Reconciler) manifestSyncBindTimeout() time.Duration {
+	if r.ManifestSyncBindTimeout > 0 {
+		return r.ManifestSyncBindTimeout
+	}
+	return defaultManifestSyncBindTimeout
+}
+
+func (r *Reconciler) manifestSyncReleaseTimeout() time.Duration {
+	if r.ManifestSyncReleaseTimeout > 0 {
+		return r.ManifestSyncReleaseTimeout
+	}
+	return defaultManifestSyncReleaseTimeout
 }
 
 // verifyLiveAuthorizationWithWait retries transient errAwaitingValidation for
@@ -1747,6 +1766,12 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 			u.Status.Nodes[0].DispatchedAt.UTC().Format(time.RFC3339))
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = msg
+		if u.Status.ManifestSync != nil && u.Status.ManifestSync.Phase == v1alpha1.TalosManifestSyncPhaseActive {
+			done := metav1.NewTime(r.now())
+			u.Status.ManifestSync.Phase = v1alpha1.TalosManifestSyncPhaseFailed
+			u.Status.ManifestSync.CompletedAt = &done
+			u.Status.ManifestSync.Message = truncateMessage(msg)
+		}
 		return r.persistFailure(ctx, u, errors.New(msg))
 	}
 
@@ -1788,7 +1813,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 	}
 
 	u.Status.CurrentNode = nodeName
-	u.Status.Message = fmt.Sprintf("upgrading Kubernetes control-plane static pods and kubelets to %s", targetVer)
+	u.Status.Message = fmt.Sprintf("upgrading Kubernetes control-plane static pods, kubelets, and bootstrap manifests to %s", targetVer)
 	if u.Spec.UpgradeK8s.DryRun {
 		u.Status.Message = fmt.Sprintf("dry-run verifying Kubernetes control-plane static pods and kubelets upgrade to %s", targetVer)
 	}
@@ -3887,6 +3912,7 @@ func (r *Reconciler) callUpgradeK8s(
 	}
 
 	var authorizeMutation func(context.Context) error
+	var beginManifestSync func(context.Context) (func(error) error, error)
 	if !dryRun {
 		authorizeMutation = func(mutCtx context.Context) error {
 			liveAuth, vErr := r.verifyLiveAuthorizationWithWait(mutCtx, u, auth.expiresAt)
@@ -3897,6 +3923,9 @@ func (r *Reconciler) callUpgradeK8s(
 				return fmt.Errorf("%w: grant expired before UpgradeK8s mutation", errRequestCancelled)
 			}
 			return r.checkClusterHealth(mutCtx, u, liveAuth)
+		}
+		beginManifestSync = func(syncCtx context.Context) (func(error) error, error) {
+			return r.beginManifestSync(syncCtx, u, auth.expiresAt)
 		}
 	}
 
@@ -3909,11 +3938,193 @@ func (r *Reconciler) callUpgradeK8s(
 		MaxVersion:           maxVersion,
 		AuthorizeMutation:    authorizeMutation,
 		AuthorizeCertRefresh: authorizeCertRefresh,
+		BeginManifestSync:    beginManifestSync,
 	})
 	if err != nil && errors.Is(err, errNotDispatched) {
 		return false, fromVer, summary, err
 	}
 	return true, fromVer, summary, err
+}
+
+func (r *Reconciler) beginManifestSync(
+	ctx context.Context,
+	u *v1alpha1.TalosUpgrade,
+	grantExpiresAt time.Time,
+) (func(error) error, error) {
+	liveAuth, err := r.verifyLiveAuthorizationWithWait(ctx, u, grantExpiresAt)
+	if err != nil {
+		return nil, err
+	}
+	if !r.now().Before(liveAuth.expiresAt) {
+		return nil, fmt.Errorf("%w: grant expired before UpgradeK8s manifest sync", errRequestCancelled)
+	}
+
+	started := metav1.NewTime(r.now().Truncate(time.Second))
+	activeStatus := &v1alpha1.TalosManifestSyncStatus{
+		Phase:     v1alpha1.TalosManifestSyncPhaseActive,
+		StartedAt: &started,
+		Message:   "waiting for jita-controller to provision transient manifest-sync RBAC bindings",
+	}
+	if err := r.patchManifestSyncStatus(ctx, u, activeStatus); err != nil {
+		return nil, fmt.Errorf("enter manifest-sync phase: %w", err)
+	}
+
+	release := func(syncErr error) error {
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.manifestSyncReleaseTimeout())
+		defer cancel()
+
+		done := metav1.NewTime(r.now().Truncate(time.Second))
+		phase := v1alpha1.TalosManifestSyncPhaseSucceeded
+		msg := "bootstrap manifests synced"
+		if syncErr != nil {
+			phase = v1alpha1.TalosManifestSyncPhaseFailed
+			msg = truncateMessage(syncErr.Error())
+		}
+		if pErr := r.patchManifestSyncStatus(relCtx, u, &v1alpha1.TalosManifestSyncStatus{
+			Phase:       phase,
+			StartedAt:   &started,
+			CompletedAt: &done,
+			Message:     msg,
+		}); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) && !errors.Is(pErr, errUpgradeReplaced) && !apierrors.IsNotFound(pErr) {
+			return pErr
+		}
+
+		// Wait until jita-controller confirms the transient bindings are gone
+		// (or none were ever created).
+		pollEvery := manifestSyncPollInterval
+		if p := r.pollInterval(); p > 0 && p < pollEvery {
+			pollEvery = p
+		}
+		for {
+			var latest v1alpha1.TalosUpgrade
+			getErr := r.reader().Get(relCtx, client.ObjectKeyFromObject(u), &latest)
+			if apierrors.IsNotFound(getErr) {
+				return nil
+			}
+			if getErr == nil {
+				if latest.UID != u.UID {
+					return nil
+				}
+				u.ResourceVersion = latest.ResourceVersion
+				u.Status.ManifestSyncBinding = latest.Status.ManifestSyncBinding.DeepCopy()
+				if latest.Status.ManifestSyncBinding == nil ||
+					latest.Status.ManifestSyncBinding.State != v1alpha1.TalosManifestSyncBindingBound {
+					return nil
+				}
+			}
+			timer := time.NewTimer(pollEvery)
+			select {
+			case <-relCtx.Done():
+				timer.Stop()
+				return fmt.Errorf("timed out waiting for jita-controller to revoke manifest-sync RBAC bindings: %w", relCtx.Err())
+			case <-timer.C:
+			}
+		}
+	}
+
+	waitTimeout := r.manifestSyncBindTimeout()
+	if rem := liveAuth.expiresAt.Sub(r.now()); rem < waitTimeout {
+		waitTimeout = rem
+	}
+	if waitTimeout <= 0 {
+		cancelErr := fmt.Errorf("%w: grant expired while waiting for manifest-sync RBAC bindings", errRequestCancelled)
+		_ = release(cancelErr)
+		return nil, cancelErr
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+	defer cancel()
+
+	pollEvery := manifestSyncPollInterval
+	if p := r.pollInterval(); p > 0 && p < pollEvery {
+		pollEvery = p
+	}
+	for {
+		var latest v1alpha1.TalosUpgrade
+		if err := r.reader().Get(waitCtx, client.ObjectKeyFromObject(u), &latest); err != nil {
+			if apierrors.IsNotFound(err) {
+				_ = release(errUpgradeReplaced)
+				return nil, fmt.Errorf("%w: %w", errRequestCancelled, errUpgradeReplaced)
+			}
+			if waitCtx.Err() != nil {
+				waitErr := fmt.Errorf("timed out waiting for jita-controller to provision manifest-sync RBAC bindings: %w", waitCtx.Err())
+				_ = release(waitErr)
+				return nil, waitErr
+			}
+		} else {
+			if latest.UID != u.UID || !latest.DeletionTimestamp.IsZero() {
+				_ = release(errUpgradeReplaced)
+				return nil, fmt.Errorf("%w: %w", errRequestCancelled, errUpgradeReplaced)
+			}
+			u.ResourceVersion = latest.ResourceVersion
+			u.Status.ManifestSyncBinding = latest.Status.ManifestSyncBinding.DeepCopy()
+			if b := latest.Status.ManifestSyncBinding; b != nil {
+				switch b.State {
+				case v1alpha1.TalosManifestSyncBindingBound:
+					return release, nil
+				case v1alpha1.TalosManifestSyncBindingRefused:
+					refuseErr := fmt.Errorf("manifest-sync RBAC bindings refused (%s): %s", b.Reason, b.Message)
+					_ = release(refuseErr)
+					return nil, refuseErr
+				case v1alpha1.TalosManifestSyncBindingRevoked:
+					// Ignore a stale Revoked state from a previous step only if
+					// it wasn't for this active attempt; once an active attempt
+					// is revoked (e.g. Expired), fail closed.
+					if b.Reason != "" && b.Reason != "ManifestSyncEnded" {
+						revErr := fmt.Errorf("manifest-sync RBAC bindings revoked (%s): %s", b.Reason, b.Message)
+						_ = release(revErr)
+						return nil, revErr
+					}
+				}
+			}
+		}
+
+		timer := time.NewTimer(pollEvery)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			waitErr := fmt.Errorf("timed out waiting for jita-controller to provision manifest-sync RBAC bindings: %w", waitCtx.Err())
+			_ = release(waitErr)
+			return nil, waitErr
+		case <-timer.C:
+		}
+	}
+}
+
+func (r *Reconciler) patchManifestSyncStatus(
+	ctx context.Context,
+	u *v1alpha1.TalosUpgrade,
+	desired *v1alpha1.TalosManifestSyncStatus,
+) error {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	defer cancel()
+
+	var latest v1alpha1.TalosUpgrade
+	if err := r.reader().Get(writeCtx, client.ObjectKeyFromObject(u), &latest); err != nil {
+		if apierrors.IsNotFound(err) {
+			return errUpgradeReplaced
+		}
+		return fmt.Errorf("%w: %w", errStatusPersist, err)
+	}
+	if latest.UID != u.UID || !latest.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("%w: %w", errRequestCancelled, errUpgradeReplaced)
+	}
+	if latest.Status.Phase.IsTerminal() {
+		u.Status = latest.Status
+		u.ResourceVersion = latest.ResourceVersion
+		return errAlreadyTerminal
+	}
+	base := latest.DeepCopy()
+	latest.Status.ManifestSync = desired.DeepCopy()
+	if err := r.Status().Patch(writeCtx, &latest, client.MergeFrom(base)); err != nil {
+		if apierrors.IsNotFound(err) {
+			return errUpgradeReplaced
+		}
+		return fmt.Errorf("%w: %w", errStatusPersist, err)
+	}
+	u.Status.ManifestSync = latest.Status.ManifestSync.DeepCopy()
+	u.Status.ManifestSyncBinding = latest.Status.ManifestSyncBinding.DeepCopy()
+	u.ResourceVersion = latest.ResourceVersion
+	return nil
 }
 
 func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, nodeIdx int, nodeName string, auth *authorizedContext, endpoint string, mode v1alpha1.TalosRebootMode) (bool, error) {
@@ -4218,6 +4429,12 @@ func (r *Reconciler) finishTerminal(ctx context.Context, u *v1alpha1.TalosUpgrad
 				u.Status.Nodes[i].Message = "skipped: authorization ended"
 			}
 		}
+	}
+
+	if u.Status.ManifestSync != nil && u.Status.ManifestSync.Phase == v1alpha1.TalosManifestSyncPhaseActive {
+		u.Status.ManifestSync.Phase = v1alpha1.TalosManifestSyncPhaseFailed
+		u.Status.ManifestSync.CompletedAt = &now
+		u.Status.ManifestSync.Message = truncateMessage(msg)
 	}
 
 	condStatus := metav1.ConditionFalse
@@ -4598,6 +4815,23 @@ func (r *Reconciler) persistFailure(ctx context.Context, u *v1alpha1.TalosUpgrad
 	return origErr
 }
 
+func equalManifestSyncBindingStatus(a, b *v1alpha1.TalosManifestSyncBindingStatus) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.State != b.State ||
+		a.Reason != b.Reason ||
+		a.Message != b.Message ||
+		a.ClusterRoleBinding != b.ClusterRoleBinding ||
+		a.RoleBinding != b.RoleBinding {
+		return false
+	}
+	if a.ExpiresAt == nil || b.ExpiresAt == nil {
+		return a.ExpiresAt == b.ExpiresAt
+	}
+	return a.ExpiresAt.Equal(b.ExpiresAt)
+}
+
 func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
 	if !u.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
@@ -4655,13 +4889,24 @@ func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade
 			return errStaleStatusWrite
 		}
 
+		// jita-controller owns status.manifestSyncBinding; always preserve the
+		// live value across retries so jita-talos-provider never modifies it.
+		bindingChanged := !equalManifestSyncBindingStatus(latest.Status.ManifestSyncBinding, desiredStatus.ManifestSyncBinding)
+		desiredStatus.ManifestSyncBinding = latest.Status.ManifestSyncBinding.DeepCopy()
+
 		// On a same-Running conflict, never rebase a stale whole status over
 		// potentially fresher child node phases or dispatch fences; requeue
-		// from a fresh read instead.
+		// from a fresh read instead — unless the only concurrent writer was
+		// jita-controller updating status.manifestSyncBinding.
 		if latest.Status.Phase == v1alpha1.TalosUpgradePhaseRunning && !desiredStatus.Phase.IsTerminal() {
-			u.Status = latest.Status
-			u.ResourceVersion = latest.ResourceVersion
-			return errStaleStatusWrite
+			if !bindingChanged {
+				u.Status = latest.Status
+				u.ResourceVersion = latest.ResourceVersion
+				return errStaleStatusWrite
+			}
+			latest.Status = *desiredStatus
+			candidate = &latest
+			continue
 		}
 
 		// Never overwrite durable child completion with Cancelled or Failed.
@@ -4690,6 +4935,16 @@ func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade
 			}
 			if latest.Status.CurrentVersion != "" && merged.CurrentVersion == "" {
 				merged.CurrentVersion = latest.Status.CurrentVersion
+			}
+			if latest.Status.ManifestSync != nil && latest.Status.ManifestSync.Phase == v1alpha1.TalosManifestSyncPhaseActive {
+				done := metav1.NewTime(r.now())
+				ms := latest.Status.ManifestSync.DeepCopy()
+				ms.Phase = v1alpha1.TalosManifestSyncPhaseFailed
+				ms.CompletedAt = &done
+				ms.Message = "cancelled: authorization ended"
+				merged.ManifestSync = ms
+			} else if latest.Status.ManifestSync != nil {
+				merged.ManifestSync = latest.Status.ManifestSync.DeepCopy()
 			}
 			latest.Status = merged
 			candidate = &latest

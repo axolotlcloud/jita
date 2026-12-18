@@ -25,8 +25,12 @@ spec:
       expression: "request.operation == 'UPDATE' && !variables.isStatus"
     - name: controllerUsername
       expression: "'system:serviceaccount:jita-system:jita-talos-provider'"
+    - name: jitaControllerUsername
+      expression: "'system:serviceaccount:jita-system:jita-controller'"
     - name: isController
       expression: "request.userInfo.username == variables.controllerUsername"
+    - name: isJitaController
+      expression: "request.userInfo.username == variables.jitaControllerUsername"
     - name: fenceFinalizer
       expression: "'jita.axolotl.cloud/talos-upgrade-fence'"
     - name: requesterUsername
@@ -34,6 +38,30 @@ spec:
         has(object.spec.requester)
           ? 'system:serviceaccount:' + object.spec.requester['namespace'] + ':' + object.spec.requester.name
           : ''
+    - name: onlyManifestSyncBindingChanged
+      expression: >-
+        object.?status.?phase == oldObject.?status.?phase &&
+        object.?status.?accessRequestName == oldObject.?status.?accessRequestName &&
+        object.?status.?accessRequestUID == oldObject.?status.?accessRequestUID &&
+        object.?status.?grant == oldObject.?status.?grant &&
+        object.?status.?approvedPlanDigest == oldObject.?status.?approvedPlanDigest &&
+        object.?status.?approvedEndpoints == oldObject.?status.?approvedEndpoints &&
+        object.?status.?approvedEtcdEndpoints == oldObject.?status.?approvedEtcdEndpoints &&
+        object.?status.?authorizedAt == oldObject.?status.?authorizedAt &&
+        object.?status.?expiresAt == oldObject.?status.?expiresAt &&
+        object.?status.?startedAt == oldObject.?status.?startedAt &&
+        object.?status.?completedAt == oldObject.?status.?completedAt &&
+        object.?status.?currentNode == oldObject.?status.?currentNode &&
+        object.?status.?currentVersion == oldObject.?status.?currentVersion &&
+        object.?status.?targetVersion == oldObject.?status.?targetVersion &&
+        object.?status.?nodes == oldObject.?status.?nodes &&
+        object.?status.?etcdSnapshot == oldObject.?status.?etcdSnapshot &&
+        object.?status.?clearFence == oldObject.?status.?clearFence &&
+        object.?status.?rollback == oldObject.?status.?rollback &&
+        object.?status.?fenceCleared == oldObject.?status.?fenceCleared &&
+        object.?status.?manifestSync == oldObject.?status.?manifestSync &&
+        object.?status.?message == oldObject.?status.?message &&
+        object.?status.?conditions == oldObject.?status.?conditions
   validations:
     - expression: "!variables.isCreate || request.userInfo.username == variables.requesterUsername"
       message: "spec.requester must match the ServiceAccount creating the TalosUpgrade"
@@ -47,8 +75,10 @@ spec:
       message: "non-controller callers may not add or remove the jita fence finalizer on TalosUpgrade"
     - expression: "variables.isStatus || variables.isController || !has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0"
       message: "non-controller callers may not set ownerReferences on TalosUpgrade"
-    - expression: "!variables.isStatus || variables.isController"
-      message: "only jita-talos-provider may update TalosUpgrade status"
+    - expression: "!variables.isStatus || variables.isController || (variables.isJitaController && variables.onlyManifestSyncBindingChanged)"
+      message: "only jita-talos-provider may update TalosUpgrade status, and jita-controller may update only status.manifestSyncBinding"
+    - expression: "!variables.isStatus || !variables.isController || object.?status.?manifestSyncBinding == oldObject.?status.?manifestSyncBinding"
+      message: "only jita-controller may update TalosUpgrade status.manifestSyncBinding"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -56,5 +86,230 @@ metadata:
   name: jita-talosupgrade
 spec:
   policyName: jita-talosupgrade
+  validationActions:
+    - Deny
+---
+# Constrains Kubernetes writes by jita-talos-provider during the transient
+# UpgradeK8s bootstrap manifest-sync window. Enforced inside kube-apiserver
+# independently of jita-talos-provider; jita-controller verifies this exact
+# policy spec and Deny binding before creating the transient RBAC bindings.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jita-talos-provider-manifest-sync
+spec:
+  failurePolicy: Fail
+  matchConditions:
+    - name: is-talos-provider
+      expression: "request.userInfo.username == 'system:serviceaccount:jita-system:jita-talos-provider'"
+    - name: manifest-sync-scope
+      expression: "request.?namespace.orValue('') == '' || request.?namespace.orValue('') == 'kube-system'"
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+          - DELETE
+        resources:
+          - configmaps
+          - serviceaccounts
+          - services
+          - secrets
+      - apiGroups:
+          - apps
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+          - DELETE
+        resources:
+          - deployments
+          - daemonsets
+      - apiGroups:
+          - rbac.authorization.k8s.io
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+          - DELETE
+        resources:
+          - clusterroles
+          - clusterrolebindings
+  variables:
+    - name: isDelete
+      expression: "request.operation == 'DELETE'"
+    - name: group
+      expression: "request.resource.group"
+    - name: resource
+      expression: "request.resource.resource"
+    - name: isConfigMap
+      expression: "variables.group == '' && variables.resource == 'configmaps'"
+    - name: isServiceAccount
+      expression: "variables.group == '' && variables.resource == 'serviceaccounts'"
+    - name: isService
+      expression: "variables.group == '' && variables.resource == 'services'"
+    - name: isSecret
+      expression: "variables.group == '' && variables.resource == 'secrets'"
+    - name: isDeployment
+      expression: "variables.group == 'apps' && variables.resource == 'deployments'"
+    - name: isDaemonSet
+      expression: "variables.group == 'apps' && variables.resource == 'daemonsets'"
+    - name: isClusterRole
+      expression: "variables.group == 'rbac.authorization.k8s.io' && variables.resource == 'clusterroles'"
+    - name: isClusterRoleBinding
+      expression: "variables.group == 'rbac.authorization.k8s.io' && variables.resource == 'clusterrolebindings'"
+  validations:
+    - expression: "!variables.isDelete"
+      message: "jita-talos-provider may not delete cluster RBAC or kube-system manifest objects"
+    - expression: "!variables.isSecret"
+      message: "jita-talos-provider may not write Secrets in kube-system"
+    - expression: "!variables.isDaemonSet"
+      message: "jita-talos-provider may not write DaemonSets in kube-system"
+    - expression: >-
+        variables.isDelete || !variables.isConfigMap ||
+        (request.namespace == 'kube-system' &&
+         object.metadata.name in ['coredns', 'kubeconfig-in-cluster', 'talos-bootstrap-manifests-inventory'])
+      message: "jita-talos-provider may write only the Talos bootstrap ConfigMaps in kube-system"
+    - expression: >-
+        variables.isDelete || !variables.isServiceAccount ||
+        (request.namespace == 'kube-system' && object.metadata.name == 'coredns')
+      message: "jita-talos-provider may write only ServiceAccount kube-system/coredns"
+    - expression: >-
+        variables.isDelete || !variables.isService ||
+        (request.namespace == 'kube-system' && object.metadata.name == 'kube-dns')
+      message: "jita-talos-provider may write only Service kube-system/kube-dns"
+    - expression: >-
+        variables.isDelete || !variables.isDeployment ||
+        (request.namespace == 'kube-system' && object.metadata.name == 'coredns')
+      message: "jita-talos-provider may write only Deployment kube-system/coredns"
+    - expression: >-
+        variables.isDelete || !variables.isDeployment || (
+          has(object.spec) &&
+          has(object.spec.template) &&
+          has(object.spec.template.spec) &&
+          object.spec.template.spec.?serviceAccountName.orValue('') == 'coredns' &&
+          object.spec.template.spec.?serviceAccount.orValue('') in ['', 'coredns'] &&
+          !object.spec.template.spec.?hostNetwork.orValue(false) &&
+          !object.spec.template.spec.?hostPID.orValue(false) &&
+          !object.spec.template.spec.?hostIPC.orValue(false) &&
+          size(object.spec.template.spec.?initContainers.orValue([])) == 0 &&
+          size(object.spec.template.spec.?ephemeralContainers.orValue([])) == 0 &&
+          size(object.spec.template.spec.?securityContext.?sysctls.orValue([])) == 0 &&
+          object.spec.template.spec.?volumes.orValue([]).all(v,
+            !has(v.hostPath) &&
+            !has(v.secret) &&
+            !has(v.projected) &&
+            !has(v.downwardAPI) &&
+            !has(v.csi) &&
+            ((has(v.configMap) && v.configMap.?name.orValue('') == 'coredns') || has(v.emptyDir)))
+        )
+      message: "Deployment kube-system/coredns must use ServiceAccount coredns with no host namespaces, no init/ephemeral containers, no sysctls, and only coredns ConfigMap or emptyDir volumes"
+    - expression: >-
+        variables.isDelete || !variables.isDeployment || (
+          has(object.spec) &&
+          has(object.spec.template) &&
+          has(object.spec.template.spec) &&
+          has(object.spec.template.spec.containers) &&
+          size(object.spec.template.spec.containers) == 1 &&
+          object.spec.template.spec.containers.all(c,
+            c.name == 'coredns' &&
+            c.image.matches('^registry\\.k8s\\.io/coredns/[a-zA-Z0-9._-]+(:[a-zA-Z0-9._-]+)?(@sha256:[0-9a-f]{64})?$') &&
+            !c.?securityContext.?privileged.orValue(false) &&
+            c.?securityContext.?allowPrivilegeEscalation.orValue(true) == false &&
+            c.?securityContext.?readOnlyRootFilesystem.orValue(false) == true &&
+            'ALL' in c.?securityContext.?capabilities.?drop.orValue([]) &&
+            c.?securityContext.?capabilities.?add.orValue([]).all(cap, cap == 'NET_BIND_SERVICE') &&
+            c.?securityContext.?procMount.orValue('Default') == 'Default' &&
+            size(c.?envFrom.orValue([])) == 0 &&
+            c.?env.orValue([]).all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)))
+        )
+      message: "Deployment kube-system/coredns container must run a registry.k8s.io/coredns image without privileged mode, privilege escalation, secret env references, or added capabilities beyond NET_BIND_SERVICE"
+    - expression: >-
+        variables.isDelete || !variables.isClusterRole || (
+          object.metadata.name in ['system:coredns', 'system:talos-nodes'] &&
+          !has(object.aggregationRule) &&
+          size(object.?rules.orValue([])) > 0 &&
+          object.rules.all(r,
+            !('*' in r.?apiGroups.orValue([])) &&
+            !('*' in r.?resources.orValue([])) &&
+            !('*' in r.?verbs.orValue([])) &&
+            size(r.?nonResourceURLs.orValue([])) == 0) &&
+          (object.metadata.name == 'system:coredns'
+            ? object.rules.all(r,
+                (r.?apiGroups.orValue([]) == [''] &&
+                 size(r.?resources.orValue([])) > 0 &&
+                 r.resources.all(res, res in ['endpoints', 'services', 'pods', 'namespaces']) &&
+                 size(r.?verbs.orValue([])) > 0 &&
+                 r.verbs.all(v, v in ['list', 'watch'])) ||
+                (r.?apiGroups.orValue([]) == ['discovery.k8s.io'] &&
+                 r.?resources.orValue([]) == ['endpointslices'] &&
+                 size(r.?verbs.orValue([])) > 0 &&
+                 r.verbs.all(v, v in ['list', 'watch'])))
+            : object.rules.all(r,
+                r.?apiGroups.orValue([]) == ['discovery.k8s.io'] &&
+                r.?resources.orValue([]) == ['endpointslices'] &&
+                size(r.?verbs.orValue([])) > 0 &&
+                r.verbs.all(v, v in ['get', 'list', 'watch'])))
+        )
+      message: "ClusterRole must match Talos's system:coredns or system:talos-nodes read-only rules without wildcards"
+    - expression: >-
+        variables.isDelete || !variables.isClusterRoleBinding || (
+          has(object.roleRef) &&
+          object.roleRef.apiGroup == 'rbac.authorization.k8s.io' &&
+          object.roleRef.kind == 'ClusterRole' &&
+          has(object.subjects) &&
+          (
+            (object.metadata.name == 'system:coredns' &&
+             object.roleRef.name == 'system:coredns' &&
+             size(object.subjects) == 1 &&
+             object.subjects.all(s,
+               s.kind == 'ServiceAccount' &&
+               s.name == 'coredns' &&
+               s.?namespace.orValue('') == 'kube-system' &&
+               s.?apiGroup.orValue('') == '')) ||
+            (object.metadata.name == 'system-bootstrap-node-bootstrapper' &&
+             object.roleRef.name == 'system:node-bootstrapper' &&
+             size(object.subjects) >= 1 && size(object.subjects) <= 2 &&
+             object.subjects.all(s,
+               s.kind == 'Group' &&
+               s.?apiGroup.orValue('') == 'rbac.authorization.k8s.io' &&
+               s.name in ['system:bootstrappers:nodes', 'system:nodes'])) ||
+            (object.metadata.name == 'system-bootstrap-approve-node-client-csr' &&
+             object.roleRef.name == 'system:certificates.k8s.io:certificatesigningrequests:nodeclient' &&
+             size(object.subjects) == 1 &&
+             object.subjects.all(s,
+               s.kind == 'Group' &&
+               s.?apiGroup.orValue('') == 'rbac.authorization.k8s.io' &&
+               s.name == 'system:bootstrappers:nodes')) ||
+            (object.metadata.name == 'system-bootstrap-node-renewal' &&
+             object.roleRef.name == 'system:certificates.k8s.io:certificatesigningrequests:selfnodeclient' &&
+             size(object.subjects) == 1 &&
+             object.subjects.all(s,
+               s.kind == 'Group' &&
+               s.?apiGroup.orValue('') == 'rbac.authorization.k8s.io' &&
+               s.name == 'system:nodes')) ||
+            (object.metadata.name == 'system:talos-nodes' &&
+             object.roleRef.name == 'system:talos-nodes' &&
+             size(object.subjects) == 1 &&
+             object.subjects.all(s,
+               s.kind == 'Group' &&
+               s.?apiGroup.orValue('') == 'rbac.authorization.k8s.io' &&
+               s.name == 'system:nodes'))
+          )
+        )
+      message: "ClusterRoleBinding must match an exact Talos bootstrap binding name, roleRef, and subjects"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jita-talos-provider-manifest-sync
+spec:
+  policyName: jita-talos-provider-manifest-sync
   validationActions:
     - Deny

@@ -260,10 +260,11 @@ subjects:
 # Read-only Pod access in kube-system for UpgradeK8s control-plane static pod
 # inspection and rollout watches using the controller's own bound projected
 # ServiceAccount token (never a Talos-minted system:masters kubeconfig).
-# UpgradeK8s upgrades only control-plane static pods and kubelets through the
-# Talos API and never syncs bootstrap manifests, so no Kubernetes object-write
-# RBAC is required (only create on selfsubjectaccessreviews above for
-# non-persisting preflight authorization checks).
+# Standing Kubernetes RBAC for jita-talos-provider remains strictly read-only
+# (only create on selfsubjectaccessreviews above for non-persisting preflight
+# authorization checks). Write permissions for bootstrap manifest sync are
+# granted only transiently during the manifest-sync phase of an approved live
+# UpgradeK8s via bindings managed by jita-controller.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -291,6 +292,248 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: jita-talos-provider
+    namespace: jita-system
+---
+# Unbound cluster-scoped manifest-sync ClusterRole for jita-talos-provider.
+# NEVER statically bind this role: jita-controller binds it transiently to
+# jita-talos-provider only during the manifest-sync phase of an approved live
+# UpgradeK8s after verifying the jita-talos-provider-manifest-sync
+# ValidatingAdmissionPolicy is installed and enforcing.
+# No delete, no secrets, and no escalate verb (read-only rules matching
+# system:coredns and system:talos-nodes satisfy Kubernetes RBAC escalation
+# prevention; bind is pinned by resourceNames to the five Talos-rendered
+# bootstrap ClusterRoles).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-talos-provider-manifest-sync-cluster
+rules:
+  # SSA manifest sync verifies the inventory namespace exists.
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    resourceNames:
+      - kube-system
+    verbs:
+      - get
+  # Collection create required when creating missing bootstrap RBAC objects
+  # (Kubernetes RBAC cannot scope create by resourceNames; exact names and
+  # contents are enforced by the jita-talos-provider-manifest-sync VAP).
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+      - clusterrolebindings
+    verbs:
+      - create
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+    resourceNames:
+      - system:coredns
+      - system:talos-nodes
+    verbs:
+      - get
+      - patch
+      - update
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterrolebindings
+    resourceNames:
+      - system:coredns
+      - system-bootstrap-node-bootstrapper
+      - system-bootstrap-approve-node-client-csr
+      - system-bootstrap-node-renewal
+      - system:talos-nodes
+    verbs:
+      - get
+      - patch
+      - update
+  # Read-only rules inside ClusterRole/system:coredns and
+  # ClusterRole/system:talos-nodes to satisfy Kubernetes RBAC escalation
+  # prevention without granting the escalate verb.
+  - apiGroups:
+      - ""
+    resources:
+      - endpoints
+      - services
+      - pods
+      - namespaces
+    verbs:
+      - list
+      - watch
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - get
+      - list
+      - watch
+  # Named bind on the five ClusterRoles referenced by Talos bootstrap
+  # ClusterRoleBindings (without granting escalate or CSR-approval permissions).
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+    resourceNames:
+      - system:coredns
+      - system:node-bootstrapper
+      - system:certificates.k8s.io:certificatesigningrequests:nodeclient
+      - system:certificates.k8s.io:certificatesigningrequests:selfnodeclient
+      - system:talos-nodes
+    verbs:
+      - bind
+---
+# Unbound kube-system manifest-sync ClusterRole for jita-talos-provider.
+# NEVER statically bind this role: jita-controller binds it transiently via a
+# kube-system RoleBinding only during the manifest-sync phase of an approved
+# live UpgradeK8s. No delete and no secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-talos-provider-manifest-sync-kube-system
+rules:
+  # Collection create required for missing bootstrap objects and the SSA
+  # inventory ConfigMap (exact names and pod specs are enforced by the
+  # jita-talos-provider-manifest-sync ValidatingAdmissionPolicy).
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+      - serviceaccounts
+      - services
+    verbs:
+      - create
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - create
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - coredns
+      - kubeconfig-in-cluster
+      - talos-bootstrap-manifests-inventory
+    verbs:
+      - get
+      - patch
+      - update
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts
+    resourceNames:
+      - coredns
+    verbs:
+      - get
+      - patch
+      - update
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    resourceNames:
+      - kube-dns
+    verbs:
+      - get
+      - patch
+      - update
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - coredns
+    verbs:
+      - get
+      - patch
+      - update
+  # Read-only ReplicaSet list for kstatus Deployment rollout convergence waits
+  # during SSA manifest sync.
+  - apiGroups:
+      - apps
+    resources:
+      - replicasets
+    verbs:
+      - list
+---
+# Additive permissions for jita-controller (when the Talos provider overlay is
+# installed) to verify the jita-talos-provider-manifest-sync admission policy
+# and bind ONLY the two transient manifest-sync ClusterRoles during an approved
+# live UpgradeK8s manifest-sync phase.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-controller-talos-manifest-sync
+rules:
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+    resourceNames:
+      - jita-talos-provider-manifest-sync-cluster
+      - jita-talos-provider-manifest-sync-kube-system
+    verbs:
+      - bind
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    resourceNames:
+      - jita-talos-provider-manifest-sync
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jita-controller-talos-manifest-sync
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jita-controller-talos-manifest-sync
+subjects:
+  - kind: ServiceAccount
+    name: jita-controller
+    namespace: jita-system
+---
+# Allows jita-controller to update ONLY status.manifestSyncBinding on
+# TalosUpgrade objects in jita (enforced by the jita-talosupgrade VAP).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-controller-talos-manifest-sync
+  namespace: jita
+rules:
+  - apiGroups:
+      - jita.axolotl.cloud
+    resources:
+      - talosupgrades/status
+    verbs:
+      - update
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-controller-talos-manifest-sync
+  namespace: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-controller-talos-manifest-sync
+subjects:
+  - kind: ServiceAccount
+    name: jita-controller
     namespace: jita-system
 ---
 # Optional Role for requesters allowed to create and watch TalosUpgrade

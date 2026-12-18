@@ -242,6 +242,11 @@ func CacheOptions(namespace string, providers ...provider.Provider) cache.Option
 					namespace: {},
 				},
 			},
+			&v1alpha1.TalosUpgrade{}: {
+				Namespaces: map[string]cache.Config{
+					namespace: {},
+				},
+			},
 			&v1alpha1.AccessCatalog{}: {
 				Field: fields.OneTermEqualSelector("metadata.name", v1alpha1.DefaultAccessCatalogName),
 			},
