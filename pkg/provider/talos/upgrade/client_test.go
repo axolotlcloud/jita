@@ -941,16 +941,18 @@ cluster:
 		if pErr != nil {
 			t.Fatal(pErr)
 		}
-		policy, pErr := newUpgradeK8sComponentPolicy("1.34.0", kubeAPIServer, "registry.k8s.io/kube-apiserver:v1.34.0", []string{talos.EndpointHost(addr)})
+		policy, pErr := newUpgradeK8sPayloadPolicy("1.34.0", []string{talos.EndpointHost(addr)})
 		if pErr != nil {
 			t.Fatal(pErr)
 		}
 		hookCalled := false
-		defer lc.guard.withOperation(rpcOpUpgradeK8s, func(context.Context) error {
+		defer lc.guard.withUpgradeK8sOperation(policy, func(context.Context) error {
 			hookCalled = true
 			return errors.New("revoked before mutation")
 		})()
-		applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{talos.EndpointHost(addr), policy, taloscfg.NewMachineConfig(baseProvider)})
+		applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{
+			host: talos.EndpointHost(addr), component: kubeAPIServer, exactImage: policy.apiServerImage, baseline: taloscfg.NewMachineConfig(baseProvider),
+		})
 		if _, err := lc.raw.ApplyConfiguration(applyCtx, &machine.ApplyConfigurationRequest{
 			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
 			Data: []byte(patchedCfgYAML),
@@ -2762,21 +2764,23 @@ cluster:
 	addr := startFakeTalosServerWithCOSI(t, pki, srv, cosipbserver.NewState(coreState))
 
 	factory := newLiveFactory(t, pki, nil)
-	cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:rr5-admin", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	const workerHost = "127.0.0.2"
+	cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:rr5-admin", time.Now().Add(time.Minute), []string{addr, workerHost + ":50000"}, pki.caCertPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
 	lc := cli.(*liveClient)
-	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(addr))
-	policy, err := newUpgradeK8sComponentPolicy("1.34.0", kubeAPIServer, "registry.k8s.io/kube-apiserver:v1.34.0", []string{talos.EndpointHost(addr)})
+	host := talos.EndpointHost(addr)
+	nodeCtx := talosclient.WithNode(ctx, host)
+	policy, err := newUpgradeK8sPayloadPolicy("1.34.0", []string{host})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	t.Run("ApplyConfiguration enforces NO_REBOOT mode and machine config diff", func(t *testing.T) {
 		var mutateCalls int
-		defer lc.guard.withOperation(rpcOpUpgradeK8s, func(context.Context) error {
+		defer lc.guard.withUpgradeK8sOperation(policy, func(context.Context) error {
 			mutateCalls++
 			return nil
 		})()
@@ -2806,7 +2810,8 @@ cluster:
 		if err != nil {
 			t.Fatalf("COSI Get MachineConfig: %v", err)
 		}
-		applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{talos.EndpointHost(addr), policy, baseline})
+		apiStep := upgradeK8sApply{host: host, component: kubeAPIServer, exactImage: policy.apiServerImage, baseline: baseline}
+		applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, apiStep)
 
 		// Extra field (inlineManifests) must be rejected at the gRPC interceptor boundary before onMutate.
 		if _, err := lc.raw.ApplyConfiguration(applyCtx, &machine.ApplyConfigurationRequest{
@@ -2824,18 +2829,66 @@ cluster:
 			t.Fatalf("expected second component to be rejected at interceptor, got %v", err)
 		}
 
-		kubeletPolicy, err := newUpgradeK8sComponentPolicy("1.34.0", kubeletServiceID, "ghcr.io/siderolabs/kubelet:v1.34.0-fat", nil)
-		if err != nil {
-			t.Fatal(err)
+		for _, tc := range []struct {
+			name  string
+			host  string
+			image string
+			err   string
+		}{
+			{"wrong version", host, "registry.k8s.io/kube-apiserver:v1.35.0", "unexpected kube-apiserver target image"},
+			{"noncanonical image", host, "example.invalid/kube-apiserver:v1.34.0", "unexpected kube-apiserver target image"},
+			{"control-plane image on worker", workerHost, policy.apiServerImage, "targets non-control-plane node"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				step := upgradeK8sApply{host: tc.host, component: kubeAPIServer, exactImage: tc.image, baseline: baseline}
+				stepCtx := context.WithValue(talosclient.WithNode(ctx, tc.host), upgradeK8sApplyKey{}, step)
+				candidate := strings.Replace(validPatchedYAML, policy.apiServerImage, tc.image, 1)
+				if _, err := lc.raw.ApplyConfiguration(stepCtx, &machine.ApplyConfigurationRequest{
+					Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+					Data: []byte(candidate),
+				}); err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("expected upgrade policy rejection despite matching expectation, got %v", err)
+				}
+			})
 		}
-		kubeletCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{talos.EndpointHost(addr), kubeletPolicy, baseline})
-		wrongFlavor := strings.Replace(baseMachineYAML, "kubelet:v1.33.1", "kubelet:v1.34.0-slim", 1)
-		if _, err := lc.raw.ApplyConfiguration(kubeletCtx, &machine.ApplyConfigurationRequest{
-			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
-			Data: []byte(wrongFlavor),
-		}); err == nil || !strings.Contains(err.Error(), "machine.kubelet.image") {
-			t.Fatalf("expected wrong kubelet flavor to be rejected at interceptor, got %v", err)
-		}
+
+		t.Run("empty control-plane set", func(t *testing.T) {
+			emptyPolicy, err := newUpgradeK8sPayloadPolicy("1.34.0", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lc.guard.withUpgradeK8sOperation(emptyPolicy, nil)()
+			if _, err := lc.raw.ApplyConfiguration(applyCtx, &machine.ApplyConfigurationRequest{
+				Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+				Data: []byte(validPatchedYAML),
+			}); err == nil || !strings.Contains(err.Error(), "targets non-control-plane node") {
+				t.Fatalf("expected empty control-plane set to fail closed, got %v", err)
+			}
+		})
+
+		t.Run("two kubelet flavors", func(t *testing.T) {
+			const kubeletDoc = `---
+apiVersion: v1alpha1
+kind: KubeletConfig
+image: ghcr.io/siderolabs/kubelet:v1.33.1
+`
+			provider, err := configloader.NewFromBytes([]byte(baseMachineYAML + kubeletDoc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			const fatImage = "ghcr.io/siderolabs/kubelet:v1.34.0-fat"
+			const slimImage = "ghcr.io/siderolabs/kubelet:v1.34.0-slim"
+			step := upgradeK8sApply{host: host, component: kubeletServiceID, exactImage: fatImage, baseline: taloscfg.NewMachineConfig(provider)}
+			kubeletCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, step)
+			candidate := strings.Replace(baseMachineYAML, "ghcr.io/siderolabs/kubelet:v1.33.1", fatImage, 1) +
+				strings.Replace(kubeletDoc, "ghcr.io/siderolabs/kubelet:v1.33.1", slimImage, 1)
+			if _, err := lc.raw.ApplyConfiguration(kubeletCtx, &machine.ApplyConfigurationRequest{
+				Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+				Data: []byte(candidate),
+			}); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("kubelet image %q is not an approved target image", slimImage)) {
+				t.Fatalf("expected the second kubelet flavor to be rejected at interceptor, got %v", err)
+			}
+		})
 		if mutateCalls != 0 {
 			t.Fatalf("expected onMutate not to run for forbidden ApplyConfiguration payloads, got %d calls", mutateCalls)
 		}
@@ -2857,7 +2910,7 @@ cluster:
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer lc.guard.withOperation(rpcOpUpgradeK8s, func(ctx context.Context) error {
+		defer lc.guard.withUpgradeK8sOperation(policy, func(ctx context.Context) error {
 			current, err := coreState.Get(ctx, taloscfg.NewMachineConfig(nil).Metadata())
 			if err != nil {
 				return err
@@ -2870,7 +2923,7 @@ cluster:
 		if err != nil {
 			t.Fatal(err)
 		}
-		applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{talos.EndpointHost(addr), policy, baseline})
+		applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{host: host, component: kubeAPIServer, exactImage: policy.apiServerImage, baseline: baseline})
 		srv.mu.Lock()
 		before := len(srv.calledMethods)
 		srv.mu.Unlock()
@@ -2888,7 +2941,7 @@ cluster:
 	})
 
 	t.Run("admin UpgradeK8s COSI Get/List/Watch allowlist rejects unapproved resources", func(t *testing.T) {
-		defer lc.guard.withOperation(rpcOpUpgradeK8s, nil)()
+		defer lc.guard.withUpgradeK8sOperation(policy, nil)()
 
 		cosiClient := cosiapi.NewStateClient(lc.raw.Conn())
 

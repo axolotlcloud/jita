@@ -121,12 +121,12 @@ func upgradeControlPlaneStaticPod(
 	service string,
 	controlPlaneNodes []string,
 	fromVersion string,
-	toVersion string,
+	policy *upgradeK8sPayloadPolicy,
 	logf func(string, ...any),
 ) error {
-	logf("updating %q to version %q", service, toVersion)
+	logf("updating %q to version %q", service, policy.toVersion)
 	for _, node := range controlPlaneNodes {
-		if err := upgradeStaticPodOnNode(ctx, k8sClient, cpRaw, service, node, fromVersion, toVersion, logf); err != nil {
+		if err := upgradeStaticPodOnNode(ctx, k8sClient, cpRaw, service, node, fromVersion, policy, logf); err != nil {
 			return fmt.Errorf("error updating node %q: %w", node, err)
 		}
 	}
@@ -342,17 +342,13 @@ func upgradeStaticPodOnNode(
 	service string,
 	node string,
 	fromVersion string,
-	toVersion string,
+	policy *upgradeK8sPayloadPolicy,
 	logf func(string, ...any),
 ) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	expectedImage, err := controlPlaneComponentImage(service, toVersion)
-	if err != nil {
-		return err
-	}
-	patchPolicy, err := newUpgradeK8sComponentPolicy(toVersion, service, expectedImage, []string{node})
+	expectedImage, err := controlPlaneComponentImage(service, policy.toVersion)
 	if err != nil {
 		return err
 	}
@@ -369,7 +365,8 @@ func upgradeStaticPodOnNode(
 	expectedConfigVersion := initialConfig.Metadata().Version()
 	skipConfigWait := false
 
-	err = patchTalosNodeConfig(nodeCtx, cpRaw, node, patchPolicy, upgradeStaticPodPatcher(service, initialConfig, fromVersion, toVersion, logf))
+	step := upgradeK8sApply{host: talos.EndpointHost(node), component: service, exactImage: expectedImage}
+	err = patchTalosNodeConfig(nodeCtx, cpRaw, policy, step, upgradeStaticPodPatcher(service, initialConfig, fromVersion, policy.toVersion, logf))
 	if err != nil {
 		if errors.Is(err, errUpdateSkipped) {
 			skipConfigWait = true
@@ -572,13 +569,13 @@ func upgradeKubelets(
 	cpRaw *talosclient.Client,
 	nodes []string,
 	fromVersion string,
-	toVersion string,
+	policy *upgradeK8sPayloadPolicy,
 	pollInterval time.Duration,
 	logf func(string, ...any),
 ) error {
-	logf("updating kubelet to version %q", toVersion)
+	logf("updating kubelet to version %q", policy.toVersion)
 	for _, node := range nodes {
-		if err := upgradeKubeletOnNode(ctx, k8sClient, cpRaw, node, fromVersion, toVersion, pollInterval, logf); err != nil {
+		if err := upgradeKubeletOnNode(ctx, k8sClient, cpRaw, node, fromVersion, policy, pollInterval, logf); err != nil {
 			return fmt.Errorf("error updating node %q: %w", node, err)
 		}
 	}
@@ -591,7 +588,7 @@ func upgradeKubeletOnNode(
 	cpRaw *talosclient.Client,
 	node string,
 	fromVersion string,
-	toVersion string,
+	policy *upgradeK8sPayloadPolicy,
 	pollInterval time.Duration,
 	logf func(string, ...any),
 ) error {
@@ -639,14 +636,11 @@ func upgradeKubeletOnNode(
 		return fmt.Errorf("error fetching kubelet spec: %w", err)
 	}
 
-	expectedKubeletImg := targetKubeletImage(kubeletSpec.TypedSpec().Image, toVersion)
-	patchPolicy, err := newUpgradeK8sComponentPolicy(toVersion, kubeletServiceID, expectedKubeletImg, nil)
-	if err != nil {
-		return err
-	}
+	expectedKubeletImg := targetKubeletImage(kubeletSpec.TypedSpec().Image, policy.toVersion)
+	step := upgradeK8sApply{host: talos.EndpointHost(node), component: kubeletServiceID, exactImage: expectedKubeletImg}
 
 	skipWait := false
-	err = patchTalosNodeConfig(nodeCtx, cpRaw, node, patchPolicy, upgradeKubeletPatcher(kubeletSpec, fromVersion, toVersion, logf))
+	err = patchTalosNodeConfig(nodeCtx, cpRaw, policy, step, upgradeKubeletPatcher(kubeletSpec, fromVersion, policy.toVersion, logf))
 	if err != nil {
 		if errors.Is(err, errUpdateSkipped) {
 			skipWait = true
@@ -695,7 +689,7 @@ func upgradeKubeletOnNode(
 	}
 
 	logf(" > %q: waiting for node update", node)
-	if err := waitForNodeKubeletVersion(ctx, k8sClient, node, "v"+toVersion, pollInterval); err != nil {
+	if err := waitForNodeKubeletVersion(ctx, k8sClient, node, "v"+policy.toVersion, pollInterval); err != nil {
 		return err
 	}
 
@@ -825,10 +819,14 @@ func checkNodeKubeletVersion(
 func patchTalosNodeConfig(
 	nodeCtx context.Context,
 	cpRaw *talosclient.Client,
-	node string,
 	policy *upgradeK8sPayloadPolicy,
+	step upgradeK8sApply,
 	patchFunc func(talosconfig.Container) (configpatcher.Patch, error),
 ) error {
+	componentPolicy, err := policy.forComponent(step.host, step.component, step.exactImage)
+	if err != nil {
+		return err
+	}
 	mc, err := safe.StateGetByID[*taloscfg.MachineConfig](nodeCtx, cpRaw.COSI, taloscfg.ActiveID)
 	if err != nil {
 		return fmt.Errorf("error fetching config resource: %w", err)
@@ -855,11 +853,12 @@ func patchTalosNodeConfig(
 		return fmt.Errorf("error serializing config: %w", err)
 	}
 
-	if err := verifyUpgradeK8sMachineConfigDiff(provider, cfgBytes, policy, talos.EndpointHost(node)); err != nil {
+	if err := verifyUpgradeK8sMachineConfigDiff(provider, cfgBytes, componentPolicy, step.host); err != nil {
 		return fmt.Errorf("machine configuration diff rejected before ApplyConfiguration: %w", err)
 	}
 
-	applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{talos.EndpointHost(node), policy, mc})
+	step.baseline = mc
+	applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, step)
 	if _, err := cpRaw.ApplyConfiguration(applyCtx, &machineapi.ApplyConfigurationRequest{
 		Data: cfgBytes,
 		Mode: machineapi.ApplyConfigurationRequest_NO_REBOOT,
@@ -870,8 +869,8 @@ func patchTalosNodeConfig(
 	return nil
 }
 
-// upgradeK8sPayloadPolicy constrains the image fields and values allowed in
-// an UpgradeK8s machine config diff.
+// upgradeK8sPayloadPolicy constrains image pulls and machine config changes
+// to the approved target Kubernetes version and control-plane hosts.
 type upgradeK8sPayloadPolicy struct {
 	toVersion              string
 	apiServerImage         string
@@ -914,42 +913,61 @@ func newUpgradeK8sPayloadPolicy(toVersion string, controlPlaneNodes []string) (*
 	}, nil
 }
 
-func newUpgradeK8sComponentPolicy(toVersion, component, exactImage string, controlPlaneNodes []string) (*upgradeK8sPayloadPolicy, error) {
-	base, err := newUpgradeK8sPayloadPolicy(toVersion, controlPlaneNodes)
-	if err != nil {
-		return nil, err
+func (p *upgradeK8sPayloadPolicy) forComponent(host, component, exactImage string) (*upgradeK8sPayloadPolicy, error) {
+	if p == nil {
+		return nil, errors.New("no UpgradeK8s payload policy configured")
 	}
-	switch component {
-	case kubeAPIServer:
-		if exactImage != base.apiServerImage {
-			return nil, fmt.Errorf("unexpected %s target image %q (want %q)", component, exactImage, base.apiServerImage)
-		}
-	case kubeControllerManager:
-		if exactImage != base.controllerManagerImage {
-			return nil, fmt.Errorf("unexpected %s target image %q (want %q)", component, exactImage, base.controllerManagerImage)
-		}
-	case kubeScheduler:
-		if exactImage != base.schedulerImage {
-			return nil, fmt.Errorf("unexpected %s target image %q (want %q)", component, exactImage, base.schedulerImage)
-		}
-	case kubeletServiceID:
-		if _, ok := base.allowedKubeletImages[exactImage]; !ok {
-			return nil, fmt.Errorf("unexpected %s target image %q for target version v%s", component, exactImage, base.toVersion)
-		}
-		base.allowedKubeletImages = map[string]struct{}{exactImage: {}}
-	default:
+	if _, ok := p.allowedComponents[component]; !ok {
 		return nil, fmt.Errorf("unsupported UpgradeK8s component %q", component)
 	}
-	base.allowedComponents = map[string]struct{}{component: {}}
-	return base, nil
+	scoped := *p
+	if component == kubeletServiceID {
+		if _, ok := p.allowedKubeletImages[exactImage]; !ok {
+			return nil, fmt.Errorf("unexpected kubelet target image %q for target version v%s", exactImage, p.toVersion)
+		}
+		scoped.allowedKubeletImages = map[string]struct{}{exactImage: {}}
+	} else {
+		if !p.allowsControlPlaneHost(host) {
+			return nil, fmt.Errorf("component %s targets non-control-plane node %q", component, host)
+		}
+		expectedImage, err := controlPlaneComponentImage(component, p.toVersion)
+		if err != nil {
+			return nil, err
+		}
+		if exactImage != expectedImage {
+			return nil, fmt.Errorf("unexpected %s target image %q (want %q)", component, exactImage, expectedImage)
+		}
+	}
+	scoped.allowedComponents = map[string]struct{}{component: {}}
+	return &scoped, nil
 }
 
 func (p *upgradeK8sPayloadPolicy) allowsControlPlaneHost(targetHost string) bool {
-	if len(p.controlPlaneHosts) == 0 {
-		return true
-	}
-	_, ok := p.controlPlaneHosts[talos.EndpointHost(targetHost)]
+	_, ok := p.controlPlaneHosts[targetHost]
 	return ok
+}
+
+func (p *upgradeK8sPayloadPolicy) checkImagePull(host string, req *machineapi.ImagePullRequest) error {
+	if p == nil {
+		return errors.New("no UpgradeK8s payload policy configured")
+	}
+	image, ns := req.GetReference(), req.GetNamespace()
+	switch ns {
+	case common.ContainerdNamespace_NS_CRI:
+		if !p.allowsControlPlaneHost(host) {
+			return fmt.Errorf("image %q targets non-control-plane node %q", image, host)
+		}
+		if image == p.apiServerImage || image == p.controllerManagerImage || image == p.schedulerImage {
+			return nil
+		}
+	case common.ContainerdNamespace_NS_SYSTEM:
+		if _, ok := p.allowedKubeletImages[image]; ok {
+			return nil
+		}
+	default:
+		return fmt.Errorf("containerd namespace %s is not approved", ns)
+	}
+	return fmt.Errorf("image %q in containerd namespace %s is not approved for target version v%s", image, ns, p.toVersion)
 }
 
 type mapDiffEntry struct {

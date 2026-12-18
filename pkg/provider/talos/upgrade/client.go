@@ -623,12 +623,13 @@ type upgradeK8sImagePull struct {
 
 type upgradeK8sApplyKey struct{}
 type upgradeK8sApply struct {
-	host     string
-	policy   *upgradeK8sPayloadPolicy
-	baseline *taloscfg.MachineConfig
+	host       string
+	component  string
+	exactImage string
+	baseline   *taloscfg.MachineConfig
 }
 
-func checkRPCPayload(ctx context.Context, op rpcOperation, method string, req any) error {
+func checkRPCPayload(ctx context.Context, op rpcOperation, method string, req any, upgradeK8sPolicy *upgradeK8sPayloadPolicy) error {
 	switch method {
 	case "/machine.MachineService/ImagePull":
 		pullReq, ok := req.(*machineapi.ImagePullRequest)
@@ -642,6 +643,9 @@ func checkRPCPayload(ctx context.Context, op rpcOperation, method string, req an
 		want, ok := ctx.Value(upgradeK8sImagePullKey{}).(upgradeK8sImagePull)
 		if !ok || want.host != targetHost || want.namespace != pullReq.GetNamespace() || want.image != pullReq.GetReference() {
 			return fmt.Errorf("talos RPC %s on node %q does not match the per-call image pull expectation (blocked by controller guardrails)", method, targetHost)
+		}
+		if err := upgradeK8sPolicy.checkImagePull(targetHost, pullReq); err != nil {
+			return fmt.Errorf("talos RPC %s on node %q rejected by controller guardrails: %w", method, targetHost, err)
 		}
 	case "/machine.MachineService/ApplyConfiguration":
 		applyReq, ok := req.(*machineapi.ApplyConfigurationRequest)
@@ -657,11 +661,15 @@ func checkRPCPayload(ctx context.Context, op rpcOperation, method string, req an
 			return err
 		}
 		want, ok := ctx.Value(upgradeK8sApplyKey{}).(upgradeK8sApply)
-		if !ok || want.host != targetHost || want.baseline == nil || want.policy == nil || len(want.policy.allowedComponents) != 1 {
+		if !ok || want.host != targetHost || want.baseline == nil {
 			return fmt.Errorf("talos RPC %s on node %q is forbidden by controller guardrails (requires an active MachineConfig baseline and a single-component expectation for this node)",
 				method, targetHost)
 		}
-		if err := verifyUpgradeK8sMachineConfigDiff(want.baseline.Container(), applyReq.GetData(), want.policy, targetHost); err != nil {
+		componentPolicy, err := upgradeK8sPolicy.forComponent(targetHost, want.component, want.exactImage)
+		if err != nil {
+			return fmt.Errorf("talos RPC %s on node %q rejected by controller guardrails: %w", method, targetHost, err)
+		}
+		if err := verifyUpgradeK8sMachineConfigDiff(want.baseline.Container(), applyReq.GetData(), componentPolicy, targetHost); err != nil {
 			return fmt.Errorf("talos RPC %s on node %q rejected: %w", method, targetHost, err)
 		}
 	case "/cosi.resource.State/Get":
@@ -734,10 +742,11 @@ type rpcGuard struct {
 	role         string
 	allowedHosts map[string]struct{}
 
-	mu       sync.Mutex
-	op       rpcOperation
-	readOnly bool
-	onMutate func(context.Context) error
+	mu               sync.Mutex
+	op               rpcOperation
+	readOnly         bool
+	onMutate         func(context.Context) error
+	upgradeK8sPolicy *upgradeK8sPayloadPolicy
 }
 
 func newRPCGuard(role string, allowedHosts map[string]struct{}) *rpcGuard {
@@ -750,16 +759,27 @@ func newRPCGuard(role string, allowedHosts map[string]struct{}) *rpcGuard {
 }
 
 func (g *rpcGuard) withOperation(op rpcOperation, onMutate func(context.Context) error) func() {
+	return g.withOperationPolicy(op, nil, onMutate)
+}
+
+func (g *rpcGuard) withUpgradeK8sOperation(policy *upgradeK8sPayloadPolicy, onMutate func(context.Context) error) func() {
+	return g.withOperationPolicy(rpcOpUpgradeK8s, policy, onMutate)
+}
+
+func (g *rpcGuard) withOperationPolicy(op rpcOperation, policy *upgradeK8sPayloadPolicy, onMutate func(context.Context) error) func() {
 	g.mu.Lock()
 	prevOp := g.op
 	prevOnMutate := g.onMutate
+	prevPolicy := g.upgradeK8sPolicy
 	g.op = op
 	g.onMutate = onMutate
+	g.upgradeK8sPolicy = policy
 	g.mu.Unlock()
 	return func() {
 		g.mu.Lock()
 		g.op = prevOp
 		g.onMutate = prevOnMutate
+		g.upgradeK8sPolicy = prevPolicy
 		g.mu.Unlock()
 	}
 }
@@ -802,6 +822,7 @@ func (g *rpcGuard) checkAccess(ctx context.Context, method string, req any, veri
 	op := g.op
 	readOnly := g.readOnly
 	onMutate := g.onMutate
+	upgradeK8sPolicy := g.upgradeK8sPolicy
 	g.mu.Unlock()
 
 	mutating := isMutatingTalosMethod(method)
@@ -818,7 +839,7 @@ func (g *rpcGuard) checkAccess(ctx context.Context, method string, req any, veri
 	}
 
 	if verifyPayload {
-		if err := checkRPCPayload(ctx, op, method, req); err != nil {
+		if err := checkRPCPayload(ctx, op, method, req, upgradeK8sPolicy); err != nil {
 			return rpcOpNone, err
 		}
 	}
@@ -916,7 +937,7 @@ type guardedClientStream struct {
 }
 
 func (s *guardedClientStream) SendMsg(m any) error {
-	if err := checkRPCPayload(s.ctx, s.op, s.method, m); err != nil {
+	if err := checkRPCPayload(s.ctx, s.op, s.method, m, nil); err != nil {
 		s.cancel()
 		return err
 	}
@@ -1827,8 +1848,12 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 
 	// 5. Before making any mutating RPC, verify rollout config and run the SDK
 	// compatibility checks, which also read sensitive KubeletSpec on some paths.
+	payloadPolicy, err := newUpgradeK8sPayloadPolicy(upgradePath.ToVersion(), controlPlaneNodes)
+	if err != nil {
+		return minVer.String(), "", markNotDispatched(err)
+	}
 	if c.guard != nil {
-		defer c.guard.withOperation(rpcOpUpgradeK8s, req.AuthorizeMutation)()
+		defer c.guard.withUpgradeK8sOperation(payloadPolicy, req.AuthorizeMutation)()
 	}
 	if err := preflightUpgradeK8sRolloutConfigs(ctx, cpRaw, controlPlaneNodes, workerNodes); err != nil {
 		return minVer.String(), "", markNotDispatched(fmt.Errorf("upgrade rollout config preflight failed before any mutation: %w", err))
@@ -1850,12 +1875,12 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	}
 
 	for _, service := range requiredControlPlaneComponents {
-		if err := upgradeControlPlaneStaticPod(ctx, k8sClient, cpRaw, service, controlPlaneNodes, upgradePath.FromVersion(), upgradePath.ToVersion(), logf); err != nil {
+		if err := upgradeControlPlaneStaticPod(ctx, k8sClient, cpRaw, service, controlPlaneNodes, upgradePath.FromVersion(), payloadPolicy, logf); err != nil {
 			return minVer.String(), "", fmt.Errorf("upgrade Kubernetes %s -> %s: failed updating service %q: %w", minVer, targetVer, service, err)
 		}
 	}
 
-	if err := upgradeKubelets(ctx, k8sClient, cpRaw, allNodeIPs, upgradePath.FromVersion(), upgradePath.ToVersion(), c.convergencePollInterval, logf); err != nil {
+	if err := upgradeKubelets(ctx, k8sClient, cpRaw, allNodeIPs, upgradePath.FromVersion(), payloadPolicy, c.convergencePollInterval, logf); err != nil {
 		return minVer.String(), "", fmt.Errorf("upgrade Kubernetes %s -> %s: failed upgrading kubelet: %w", minVer, targetVer, err)
 	}
 

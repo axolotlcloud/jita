@@ -245,14 +245,15 @@ manifest: |
 		}
 		defer func() { _ = rawCli.Close() }()
 
-		compPolicy, err := newUpgradeK8sComponentPolicy("1.34.0", kubeAPIServer, "registry.k8s.io/kube-apiserver:v1.34.0", []string{"127.0.0.1"})
+		basePolicy, err := newUpgradeK8sPayloadPolicy("1.34.0", []string{"127.0.0.1"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		nodeCtx := talosclient.WithNode(ctx, "127.0.0.1")
+		step := upgradeK8sApply{host: "127.0.0.1", component: kubeAPIServer, exactImage: "registry.k8s.io/kube-apiserver:v1.34.0"}
 
 		// A buggy patcher that sneaks in an inlineManifest alongside the image change must be blocked before RPC.
-		err = patchTalosNodeConfig(nodeCtx, rawCli, "127.0.0.1", compPolicy, func(talosconfig.Container) (configpatcher.Patch, error) {
+		err = patchTalosNodeConfig(nodeCtx, rawCli, basePolicy, step, func(talosconfig.Container) (configpatcher.Patch, error) {
 			return configpatcher.LoadPatch([]byte(`cluster:
   apiServer:
     image: registry.k8s.io/kube-apiserver:v1.34.0
@@ -269,7 +270,7 @@ manifest: |
 		}
 
 		// A valid image-only patch passes and calls ApplyConfiguration once.
-		err = patchTalosNodeConfig(nodeCtx, rawCli, "127.0.0.1", compPolicy, func(talosconfig.Container) (configpatcher.Patch, error) {
+		err = patchTalosNodeConfig(nodeCtx, rawCli, basePolicy, step, func(talosconfig.Container) (configpatcher.Patch, error) {
 			return configpatcher.LoadPatch([]byte(`cluster:
   apiServer:
     image: registry.k8s.io/kube-apiserver:v1.34.0
@@ -307,8 +308,12 @@ func TestRPCGuardImagePull(t *testing.T) {
 	defer cleanup()
 	lc := cli.(*liveClient)
 
+	policy, err := newUpgradeK8sPayloadPolicy("1.34.0", []string{"127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var mutateCalls int
-	defer lc.guard.withOperation(rpcOpUpgradeK8s, func(context.Context) error {
+	defer lc.guard.withUpgradeK8sOperation(policy, func(context.Context) error {
 		mutateCalls++
 		return nil
 	})()
@@ -331,9 +336,7 @@ func TestRPCGuardImagePull(t *testing.T) {
 		ref  string
 	}{
 		{"missing expectation", cpCtx, common.ContainerdNamespace_NS_CRI, apiImage},
-		{"wrong version tag", cpPullCtx, common.ContainerdNamespace_NS_CRI, "registry.k8s.io/kube-apiserver:v1.35.0"},
 		{"wrong component", cpPullCtx, common.ContainerdNamespace_NS_CRI, "registry.k8s.io/kube-scheduler:v1.34.0"},
-		{"wrong namespace", cpPullCtx, common.ContainerdNamespace_NS_SYSTEM, apiImage},
 		{"wrong kubelet flavor for node", workerPullCtx, common.ContainerdNamespace_NS_SYSTEM, fatImage},
 		{"wrong node", context.WithValue(cpCtx, upgradeK8sImagePullKey{}, workerStep), common.ContainerdNamespace_NS_SYSTEM, slimImage},
 	} {
@@ -342,6 +345,30 @@ func TestRPCGuardImagePull(t *testing.T) {
 			err := lc.raw.ImagePull(tc.ctx, tc.ns, tc.ref)
 			if err == nil || !strings.Contains(err.Error(), "guardrails") {
 				t.Fatalf("expected %s to be blocked by guardrails, got %v", tc.name, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		host string
+		ns   common.ContainerdNamespace
+		ref  string
+	}{
+		{"wrong version tag", "127.0.0.1", common.ContainerdNamespace_NS_CRI, "registry.k8s.io/kube-apiserver:v1.35.0"},
+		{"kube-proxy image", "127.0.0.1", common.ContainerdNamespace_NS_CRI, "registry.k8s.io/kube-proxy:v1.34.0"},
+		{"noncanonical image", "127.0.0.1", common.ContainerdNamespace_NS_CRI, "example.invalid/kube-apiserver:v1.34.0"},
+		{"apiserver in NS_SYSTEM", "127.0.0.1", common.ContainerdNamespace_NS_SYSTEM, apiImage},
+		{"kubelet in NS_CRI", "127.0.0.1", common.ContainerdNamespace_NS_CRI, slimImage},
+		{"NS_UNKNOWN", "127.0.0.1", common.ContainerdNamespace_NS_UNKNOWN, apiImage},
+		{"control-plane image on worker", "127.0.0.2", common.ContainerdNamespace_NS_CRI, apiImage},
+	} {
+		t.Run("reject matching expectation for "+tc.name, func(t *testing.T) {
+			nodeCtx := talosclient.WithNode(ctx, tc.host)
+			pullCtx := context.WithValue(nodeCtx, upgradeK8sImagePullKey{}, upgradeK8sImagePull{tc.host, tc.ns, tc.ref})
+			//nolint:staticcheck // testing guarded MachineClient.ImagePull boundary
+			if err := lc.raw.ImagePull(pullCtx, tc.ns, tc.ref); err == nil || !strings.Contains(err.Error(), "rejected by controller guardrails") {
+				t.Fatalf("expected the upgrade policy to block the matching expectation, got %v", err)
 			}
 		})
 	}
@@ -660,9 +687,13 @@ cluster:
 	}
 	defer func() { _ = rawCli.Close() }()
 
+	policy, err := newUpgradeK8sPayloadPolicy("1.34.0", []string{"127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	doneCh := make(chan error, 1)
 	go func() {
-		doneCh <- upgradeStaticPodOnNode(ctx, k8sCli, rawCli, kubeAPIServer, "127.0.0.1", "1.33.1", "1.34.0", func(string, ...any) {})
+		doneCh <- upgradeStaticPodOnNode(ctx, k8sCli, rawCli, kubeAPIServer, "127.0.0.1", "1.33.1", policy, func(string, ...any) {})
 	}()
 
 	select {
