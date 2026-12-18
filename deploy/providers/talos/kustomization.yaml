@@ -13,4 +13,4 @@ resources:
   - deployment.yaml
 images:
   - name: ghcr.io/axolotlcloud/jita
-    newTag: 0.3.0 # x-release-please-version
+    newTag: 0.3.1 # x-release-please-version
