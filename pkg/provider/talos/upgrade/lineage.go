@@ -208,7 +208,7 @@ func (p pendingBootLineage) matchesDispatch(n v1alpha1.TalosUpgradeNodeStatus) b
 func (r *Reconciler) persistBootDispatch(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
 	if err := r.persistStatus(ctx, u); err != nil {
 		if settleErr := r.settleBootLineage(ctx); settleErr != nil {
-			return fmt.Errorf("after failed dispatch status write (%v): %w", err, settleErr)
+			return fmt.Errorf("after failed dispatch status write (%w): %w", err, settleErr)
 		}
 		return err
 	}

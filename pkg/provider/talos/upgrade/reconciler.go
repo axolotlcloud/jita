@@ -4135,7 +4135,7 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 	}
 	defer func() {
 		if restoreErr != nil && result != nil {
-			result = fmt.Errorf("%w; clear unsent dispatch status: %v", restoreErr, result)
+			result = fmt.Errorf("%w; clear unsent dispatch status: %w", restoreErr, result)
 		}
 	}()
 

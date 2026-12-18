@@ -6679,7 +6679,7 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 					if outcome == "crash" {
 						func() {
 							defer func() {
-								if got := recover(); got != injected {
+								if got, _ := recover().(error); !errors.Is(got, injected) {
 									t.Fatalf("expected simulated stop at dispatch status write, got %v", got)
 								}
 							}()
