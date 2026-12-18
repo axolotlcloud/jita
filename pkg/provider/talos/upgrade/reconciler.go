@@ -1747,9 +1747,9 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 	}
 
 	u.Status.CurrentNode = nodeName
-	u.Status.Message = fmt.Sprintf("upgrading Kubernetes to %s", targetVer)
+	u.Status.Message = fmt.Sprintf("upgrading Kubernetes control-plane static pods and kubelets to %s", targetVer)
 	if u.Spec.UpgradeK8s.DryRun {
-		u.Status.Message = fmt.Sprintf("dry-run verifying Kubernetes upgrade to %s", targetVer)
+		u.Status.Message = fmt.Sprintf("dry-run verifying Kubernetes control-plane static pods and kubelets upgrade to %s", targetVer)
 	}
 	if len(u.Status.Nodes) == 0 {
 		u.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{

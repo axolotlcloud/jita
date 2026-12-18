@@ -173,16 +173,7 @@ rules:
     verbs:
       - get
       - list
-  # Read-only kube-system Namespace check required by Talos SSA manifest sync.
-  - apiGroups:
-      - ""
-    resources:
-      - namespaces
-    resourceNames:
-      - kube-system
-    verbs:
-      - get
-  # Preflight RBAC checks before starting live UpgradeK8s mutations.
+  # Preflight read-only RBAC checks before starting UpgradeK8s.
   - apiGroups:
       - authorization.k8s.io
     resources:
@@ -219,11 +210,12 @@ subjects:
     name: jita-talos-provider
     namespace: jita-system
 ---
-# Read-only Pod access in kube-system for UpgradeK8s control-plane version
-# detection using the controller's own bound projected ServiceAccount token
-# (never a Talos-minted system:masters kubeconfig). Operators who enable live
-# UpgradeK8s manifest sync grant only the specific manifest verbs required for
-# their cluster rather than cluster-admin.
+# Read-only Pod access in kube-system for UpgradeK8s control-plane static pod
+# inspection and rollout watches using the controller's own bound projected
+# ServiceAccount token (never a Talos-minted system:masters kubeconfig).
+# UpgradeK8s upgrades only control-plane static pods and kubelets through the
+# Talos API and never syncs bootstrap manifests, so no Kubernetes write RBAC is
+# required.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -238,28 +230,6 @@ rules:
       - get
       - list
       - watch
-  - apiGroups:
-      - apps
-    resources:
-      - daemonsets
-    resourceNames:
-      - kube-proxy
-    verbs:
-      - get
-  - apiGroups:
-      - apps
-    resources:
-      - deployments
-    resourceNames:
-      - coredns
-    verbs:
-      - get
-  - apiGroups:
-      - apps
-    resources:
-      - replicasets
-    verbs:
-      - list
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

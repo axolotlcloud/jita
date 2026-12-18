@@ -156,14 +156,18 @@ spec:
                 type: string
               upgradeK8s:
                 description: |-
-                  UpgradeK8s configures a Kubernetes control-plane and kubelet upgrade.
-                  The controller pins official upstream image registries and never accepts
-                  arbitrary container images or machine config patches.
+                  UpgradeK8s configures a Kubernetes control-plane static pod
+                  (kube-apiserver, kube-controller-manager, kube-scheduler) and kubelet
+                  upgrade through the Talos API. It never syncs CoreDNS or other Talos
+                  bootstrap manifests; a maintainer runs `talosctl upgrade-k8s --to <version>`
+                  separately to sync them. The controller pins official upstream image
+                  registries and never accepts arbitrary container images or machine config
+                  patches.
                 properties:
                   dryRun:
                     description: |-
-                      DryRun runs the Kubernetes upgrade planner without modifying nodes or
-                      cluster manifests and records the summary in status.message.
+                      DryRun runs the Kubernetes upgrade compatibility and preflight checks
+                      without modifying nodes and records the summary in status.message.
                     type: boolean
                   toVersion:
                     description: |-
