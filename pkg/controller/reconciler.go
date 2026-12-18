@@ -296,6 +296,8 @@ func (r *AccessRequestReconciler) lookupProvider(name string) (provider.Provider
 	return nil, false
 }
 
+type orphanSweepKey struct{}
+
 func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if req.Namespace != r.namespace() {
 		return ctrl.Result{}, nil
@@ -317,6 +319,37 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
+	// Keep the phase-specific sweep ordering (notably revocation and
+	// unpublishing first), but also sweep when routing or reconciliation exits
+	// before reaching one of those sweeps.
+	var swept bool
+	res, err := r.reconcileExisting(context.WithValue(ctx, orphanSweepKey{}, &swept), &ar)
+	if swept {
+		return res, err
+	}
+
+	if p, owned := r.lookupProvider(ar.Status.Provider); owned && err == nil && !isTerminalPhase(ar.Status.Phase) && ar.Status.ExpiresAt != nil {
+		if sweepCtx, sweepCancel, active := r.steadyStateContext(ctx, ar.Status.ExpiresAt.Time); active {
+			started := r.now()
+			sweepErr := r.cleanupOrphansAll(sweepCtx, req.NamespacedName, ar.UID)
+			sweepCancel()
+			delay := res.RequeueAfter
+			if delay > 0 {
+				delay = max(time.Millisecond, delay-r.now().Sub(started))
+			}
+			if sweepErr != nil && (delay == 0 || delay > activeGrantRetryInterval) {
+				delay = activeGrantRetryInterval
+			}
+			return r.retryBeforeExpiry(ctx, &ar, p, sweepErr, delay, "orphan cleanup failed; retrying before expiry")
+		}
+		res, err = r.revokeAndTerminate(ctx, &ar, p, v1alpha1.PhaseExpired, "Expired", "grant expired")
+	}
+	sweepCtx, sweepCancel := context.WithTimeout(ctx, steadyStateVerifyTimeout)
+	defer sweepCancel()
+	return res, errors.Join(err, r.cleanupOrphansAll(sweepCtx, req.NamespacedName, ar.UID))
+}
+
+func (r *AccessRequestReconciler) reconcileExisting(ctx context.Context, ar *v1alpha1.AccessRequest) (ctrl.Result, error) {
 	// A grant the controller started provisioning belongs to the provider
 	// recorded in status, whatever the catalog says now.
 	if ar.Status.Provider != "" {
@@ -324,13 +357,13 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if !owned {
 			return ctrl.Result{}, nil
 		}
-		return r.reconcileProvisioned(ctx, &ar, p)
+		return r.reconcileProvisioned(ctx, ar, p)
 	}
 	if ar.Status.Phase == v1alpha1.PhaseGranted {
-		if err := r.revokeAll(ctx, &ar); err != nil {
+		if err := r.revokeAll(ctx, ar); err != nil {
 			return ctrl.Result{}, err
 		}
-		return r.setPhase(ctx, &ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantMissing", "status.provider is empty")
+		return r.setPhase(ctx, ar, v1alpha1.PhaseExpired, metav1.ConditionFalse, "GrantMissing", "status.provider is empty")
 	}
 
 	ac, err := r.readCatalog(ctx)
@@ -339,12 +372,12 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: catalogRetryInterval}, nil
 	}
 	if ac == nil {
-		return r.reconcileWithoutOwner(ctx, &ar, nil)
+		return r.reconcileWithoutOwner(ctx, ar, nil)
 	}
 
 	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
 	if !found {
-		return r.reconcileWithoutOwner(ctx, &ar, ac)
+		return r.reconcileWithoutOwner(ctx, ar, ac)
 	}
 
 	p, owned := r.lookupProvider(grant.Provider)
@@ -381,13 +414,13 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	switch ar.Status.Phase {
 	case "":
-		return r.reconcileNew(ctx, &ar, ac, grant, p)
+		return r.reconcileNew(ctx, ar, ac, grant, p)
 	case v1alpha1.PhasePending:
-		return r.reconcilePending(ctx, &ar, ac, grant, p)
+		return r.reconcilePending(ctx, ar, ac, grant, p)
 	case v1alpha1.PhaseApproved:
-		return r.reconcileApproved(ctx, &ar, ac, p)
+		return r.reconcileApproved(ctx, ar, ac, p)
 	default:
-		return r.reconcileTerminal(ctx, &ar, p)
+		return r.reconcileTerminal(ctx, ar, p)
 	}
 }
 
@@ -501,6 +534,9 @@ func (r *AccessRequestReconciler) checkRequesterUID(ctx context.Context, ar *v1a
 func (r *AccessRequestReconciler) reconcileProvisioned(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider) (ctrl.Result, error) {
 	switch ar.Status.Phase {
 	case v1alpha1.PhaseApproved, v1alpha1.PhaseGranted:
+		if !ar.DeletionTimestamp.IsZero() {
+			return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseRevoked, "RequestDeleted", "the AccessRequest is being deleted")
+		}
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseReleased, v1alpha1.PhaseRevoked, v1alpha1.PhaseExpired:
 		return r.reconcileTerminal(ctx, ar, p)
 	default:
@@ -2048,14 +2084,18 @@ func (r *AccessRequestReconciler) revokeAll(ctx context.Context, ar *v1alpha1.Ac
 }
 
 func (r *AccessRequestReconciler) cleanupOrphansAll(ctx context.Context, request types.NamespacedName, keep types.UID) error {
+	if swept, ok := ctx.Value(orphanSweepKey{}).(*bool); ok {
+		*swept = true
+	}
+	var errs []error
 	for _, p := range r.Providers {
 		if oc, ok := p.(provider.OrphanCleaner); ok {
 			if err := oc.CleanupOrphans(ctx, request, keep); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("clean up %s orphans: %w", p.Name(), err))
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *AccessRequestReconciler) setPhase(

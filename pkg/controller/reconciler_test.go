@@ -758,6 +758,27 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		}
 	})
 
+	t.Run("requests must be created unreleased without lifecycle metadata", func(t *testing.T) {
+		for _, tc := range []struct {
+			field string
+			set   func(*v1alpha1.AccessRequest)
+		}{
+			{"spec.released", func(ar *v1alpha1.AccessRequest) { ar.Spec.Released = true }},
+			{"finalizers", func(ar *v1alpha1.AccessRequest) { ar.Finalizers = []string{"test.example/hold"} }},
+			{"ownerReferences", func(ar *v1alpha1.AccessRequest) {
+				ar.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "owner-uid"}}
+			}},
+		} {
+			t.Run(tc.field, func(t *testing.T) {
+				ar := podExecRequest("create-fields-", testRequester, reqUID)
+				tc.set(ar)
+				if err := requesterClient.Create(ctx, ar, client.DryRunAll); err == nil || !strings.Contains(err.Error(), tc.field) {
+					t.Fatalf("expected CREATE to reject %s, got %v", tc.field, err)
+				}
+			})
+		}
+	})
+
 	t.Run("subjects may only create and release their own requests", func(t *testing.T) {
 		defaultSubj := saSubjectEntry("jita-requester", testRequester)
 		setSubjects(t, ctx, adminClient,
@@ -844,6 +865,19 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		relPatch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":true}}`))
 		if err := aClient.Patch(ctx, bReq.DeepCopy(), relPatch); err == nil || !strings.Contains(err.Error(), "only update its own") {
 			t.Fatalf("expected agent-a releasing agent-b's request to be rejected, got %v", err)
+		}
+		for _, tc := range []struct {
+			field string
+			patch client.Patch
+		}{
+			{"spec", relPatch},
+			{"metadata", client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"example.com/category":"test"}}}`))},
+		} {
+			t.Run("non-subject cannot update "+tc.field, func(t *testing.T) {
+				if err := intruderClient.Patch(ctx, bReq.DeepCopy(), tc.patch, client.DryRunAll); err == nil || !strings.Contains(err.Error(), "only update its own") {
+					t.Fatalf("expected non-requester update to be rejected, got %v", err)
+				}
+			})
 		}
 
 		for _, tc := range []struct {

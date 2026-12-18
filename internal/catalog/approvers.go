@@ -162,11 +162,37 @@ type ConditionFailure struct {
 	Age           time.Duration
 }
 
+// IsAuthContext reports whether the condition concerns how or when the user signed in.
+func (f ConditionFailure) IsAuthContext() bool {
+	return isAuthContextClaim(f.Claim)
+}
+
+func isAuthContextClaim(claim string) bool {
+	return claim == "amr" || claim == "acr" || claim == "auth_time"
+}
+
+func (f ConditionFailure) canFixWithStepUp() bool {
+	if !f.IsAuthContext() {
+		return false
+	}
+	switch f.Kind {
+	case FailureMaxAgeStale, FailureMaxAgeFuture, FailureMissingValue:
+		return true
+	default:
+		return false
+	}
+}
+
+func (f ConditionFailure) needsClaimRefresh() bool {
+	return f.Kind == FailureClaimUnknown && f.UnknownReason == ClaimUnknownStale
+}
+
 // EntryFailure describes why a covering approver entry didn't match.
 type EntryFailure struct {
-	Entry    string
-	Matched  int
-	Failures []ConditionFailure
+	Entry           string
+	Matched         int
+	IdentityMatched bool
+	Failures        []ConditionFailure
 }
 
 // CanFixWithFreshSignIn reports whether every failing condition on this entry
@@ -176,24 +202,7 @@ func (ef *EntryFailure) CanFixWithFreshSignIn() bool {
 		return false
 	}
 	for _, f := range ef.Failures {
-		switch f.Kind {
-		case FailureMaxAgeStale, FailureMaxAgeFuture:
-			continue
-		case FailureClaimUnknown:
-			if f.UnknownReason != ClaimUnknownStale {
-				return false
-			}
-		case FailureMissingValue:
-			if f.Claim == "amr" || f.Claim == "acr" {
-				continue
-			}
-			// A custom authentication-context claim can be re-evaluated on
-			// step-up once the user already satisfies an identity condition.
-			if ef.Matched > 0 && f.Claim != "sub" && f.Claim != "email" && f.Claim != "groups" {
-				continue
-			}
-			return false
-		default:
+		if !f.canFixWithStepUp() && !f.needsClaimRefresh() {
 			return false
 		}
 	}
@@ -207,12 +216,30 @@ func (ef *EntryFailure) NeedsStepUpParams() bool {
 		return false
 	}
 	for _, f := range ef.Failures {
-		switch f.Kind {
-		case FailureMaxAgeStale, FailureMaxAgeFuture, FailureMissingValue:
+		if f.canFixWithStepUp() {
 			return true
 		}
 	}
 	return false
+}
+
+// CanPreview reports whether identity is verified and only authentication
+// context blocks approval for this entry.
+func (ef *EntryFailure) CanPreview() bool {
+	if ef == nil || !ef.IdentityMatched || len(ef.Failures) == 0 {
+		return false
+	}
+	for _, f := range ef.Failures {
+		if !f.IsAuthContext() {
+			return false
+		}
+		if f.canFixWithStepUp() || f.needsClaimRefresh() ||
+			(f.Kind == FailureMaxAgeMissing && f.UnknownReason == ClaimUnknownMissing) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // TrackedClaim describes what a source needs to snapshot at sign-in for one
@@ -342,6 +369,7 @@ func matchConditions(entryName string, when []v1alpha1.ClaimCondition, claims ma
 	seen := make(map[string]bool, len(when))
 	var failures []ConditionFailure
 	matchedCount := 0
+	identityMatched := false
 
 	for _, w := range when {
 		if !validCondition(w) || seen[w.Claim] {
@@ -506,10 +534,11 @@ func matchConditions(entryName string, when []v1alpha1.ClaimCondition, claims ma
 		if !condFailed {
 			out[w.Claim] = rec
 			matchedCount++
+			identityMatched = identityMatched || (rec.Matched != "" && !isAuthContextClaim(w.Claim))
 		}
 	}
 	if len(failures) > 0 {
-		return nil, &EntryFailure{Entry: entryName, Matched: matchedCount, Failures: failures}, false
+		return nil, &EntryFailure{Entry: entryName, Matched: matchedCount, IdentityMatched: identityMatched, Failures: failures}, false
 	}
 	return out, nil, true
 }
@@ -577,6 +606,9 @@ func entryFailureScore(ef *EntryFailure) (tier, matched, negFailures int) {
 }
 
 func betterFailure(a, b *EntryFailure) bool {
+	if a.CanPreview() != b.CanPreview() {
+		return a.CanPreview()
+	}
 	ta, ma, fa := entryFailureScore(a)
 	tb, mb, fb := entryFailureScore(b)
 	if ta != tb {

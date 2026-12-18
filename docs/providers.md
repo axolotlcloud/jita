@@ -24,7 +24,7 @@ In your cluster overlay, configure each requester `ServiceAccount` in two places
 - `spec.subjects` in your `AccessCatalog` (read by provider controllers and the admission policy).
 - A `RoleBinding` to the `jita-requester` `Role` and a `ClusterRoleBinding` to the `jita-requester` `ClusterRole` for each subject `ServiceAccount`, as in `examples/requester.yaml`.
 
-`examples/` adds a sample catalog and one sample subject (`ServiceAccount` `jita-requester` in namespace `jita`). The base runs one controller replica (`replicas: 1`). Leader election is enabled by default using a per-provider `Lease` (`jita-controller-<providers>`) in `jita-system` with release-on-cancel, so rolling updates and HA deployments (`replicas > 1`) run safely without separate provider deployments colliding on the same `Lease`. Customize the `default` `AccessCatalog` and the controller's `bind` `resourceNames` list in `deploy/rbac/controller_rbac.yaml` to match the exact `ClusterRole` objects you want grantable.
+`examples/` adds a sample catalog and one sample subject (`ServiceAccount` `jita-requester` in namespace `jita`). The base runs one controller replica (`replicas: 1`). Leader election is enabled by default using a per-provider `Lease` (`jita-controller-<providers>`) in `jita-system` with release-on-cancel, so rolling updates and HA deployments (`replicas > 1`) run safely without separate provider deployments colliding on the same `Lease`. Configure grantable roles in the `default` `AccessCatalog`. The controller's `bind` `resourceNames` in `deploy/rbac/controller_rbac.yaml` limit which roles it can bind beyond its own permissions, not which roles it can bind at all.
 
 ### Controller flags
 
@@ -148,7 +148,7 @@ Example `None` grant:
 
 | Config field | Required | Description |
 | --- | --- | --- |
-| `clusterRole` | Yes | Name of the `ClusterRole` to bind. Must also be listed in the controller's `bind` `resourceNames`. |
+| `clusterRole` | Yes | Name of the `ClusterRole` to bind. List it in the controller's `bind` `resourceNames` if the controller does not already hold all the role's permissions at the binding's scope. |
 | `namespaceSelector` | No | Standard Kubernetes `LabelSelector` filtering target namespaces. Valid only on `target: Required` grants; rejected on `target: None` grants. |
 
 Grant `config` is decoded strictly and unknown fields are rejected. `namespaceSelector` is the only namespace filter: the `kubernetes` provider enforces no built-in namespace floor.
@@ -425,7 +425,7 @@ The controller releases a dispatch fence automatically **only** in two cases:
 
 For a known-unsent `UpgradeOS` or `Rollback`, the controller restores boot lineage independently of clearing `dispatchedAt`. If the status write fails, the dispatch fence can still require `ClearFence`, but it does not prevent lineage restoration.
 
-Every other fence — including a `Failed`, `Cancelled`, expired, revoked, or deleted `TalosUpgrade` with an ambiguous or in-flight dispatched RPC — stays held indefinitely, and the `jita.axolotl.cloud/talos-upgrade-fence` finalizer prevents garbage collection from dropping the fence. The `jita-talosupgrade` `ValidatingAdmissionPolicy` guards only `jita.axolotl.cloud/talos-upgrade-fence` (allowing Kubernetes garbage collection to manage unrelated finalizers such as `foregroundDeletion`).
+Every other fence — including a `Failed`, `Cancelled`, expired, revoked, or deleted `TalosUpgrade` with an ambiguous or in-flight dispatched RPC — stays held indefinitely, and the `jita.axolotl.cloud/talos-upgrade-fence` finalizer prevents garbage collection from dropping the fence. The `jita-talosupgrade` `ValidatingAdmissionPolicy` rejects unrelated finalizers at creation. On update, it guards only `jita.axolotl.cloud/talos-upgrade-fence`, allowing Kubernetes garbage collection to manage finalizers such as `foregroundDeletion`.
 
 `EtcdSnapshot` is read-only and never holds a dispatch fence or requires `ClearFence`. It records `dispatchedAt` to prevent replay and uses the same protected finalizer only around the stream and file write. Deletion cannot drop mutual exclusion before that work stops; the controller removes the finalizer when the attempt exits or on reconciliation after a restart.
 

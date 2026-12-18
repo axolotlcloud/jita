@@ -11,7 +11,7 @@ This document describes what jita's components can do, how admission policies an
 - Validates the configuration of `kubernetes` grants and writes per-grant `Accepted` conditions to the `kubernetes` `AccessProvider.status` only (`resourceNames: [kubernetes]`).
 - Reads and watches the `default` `AccessCatalog`, re-reconciling every `AccessRequest` when it changes.
 - Reads and watches `ServiceAccount` objects to verify each requester's live UID against `spec.requesterUID` before provisioning and while active.
-- With the `kubernetes` provider, reads and watches `Namespace` objects, creates, reads, watches, and deletes `RoleBinding` and `ClusterRoleBinding` objects, and `bind`s only the exact `ClusterRole` objects listed by `resourceNames` in its `ClusterRole`.
+- With the `kubernetes` provider, reads and watches `Namespace` objects and creates, reads, watches, and deletes `RoleBinding` and `ClusterRoleBinding` objects. The controller's `bind` `resourceNames` limit which roles it can bind beyond its own permissions; Kubernetes also allows it to bind other roles if it already holds all their permissions at the binding's scope. The list is not an exact allowlist.
 - Re-validates every approved request against uncached API server state before provisioning and while active. It checks that:
   - `spec.subject` still satisfies the catalog;
   - `spec.requesterUID` matches the live `ServiceAccount`;

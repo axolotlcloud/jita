@@ -468,6 +468,12 @@ spec:
       message: "spec.requesterUID must match the authenticated ServiceAccount UID"
     - expression: "!variables.isCreate || variables.subjectClaimsMatchUserInfo"
       message: "spec.subject.claims must match the creating ServiceAccount's identity"
+    - expression: "!variables.isCreate || !object.spec.?released.orValue(false)"
+      message: "spec.released must be false on create"
+    - expression: "!variables.isCreate || size(object.metadata.?finalizers.orValue([])) == 0"
+      message: "metadata.finalizers are not allowed on AccessRequest create"
+    - expression: "!variables.isCreate || size(object.metadata.?ownerReferences.orValue([])) == 0"
+      message: "metadata.ownerReferences are not allowed on AccessRequest create"
     - expression: "!variables.checkCatalog || variables.subjectRecordSatisfiesCatalog"
       message: "spec.subject must satisfy a subject entry in the default AccessCatalog for this grant"
     - expression: "!variables.checkCatalog || variables.matchingGrants.size() == 1"
@@ -496,8 +502,8 @@ spec:
           variables.isRequester ||
           (!variables.isController && !variables.isOwnerlessEnd && !variables.isIdentitySource && variables.isSubjectForGrant)))
       message: "subjects for this grant and requesters cannot write AccessRequest status"
-    - expression: "variables.isRequester || !(variables.isSpecUpdate && !variables.isController && !variables.isIdentitySource && variables.isSubjectForGrant)"
-      message: "a subject may only update its own AccessRequests"
+    - expression: "variables.isRequester || !variables.isSpecUpdate || variables.isIdentitySource"
+      message: "a caller may only update its own AccessRequests"
     - expression: >-
         !(variables.isSpecUpdate && variables.isRequester) || (
           (!has(oldObject.spec.released) || !oldObject.spec.released) &&
