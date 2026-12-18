@@ -30,6 +30,7 @@ import (
 	"github.com/siderolabs/talos/pkg/machinery/api/common"
 	"github.com/siderolabs/talos/pkg/machinery/api/machine"
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
+	"github.com/siderolabs/talos/pkg/machinery/config/configloader"
 	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
 	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
 	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
@@ -645,14 +646,44 @@ func TestLiveClientUpgradeK8sScopeVersionsAndMutationGuard(t *testing.T) {
 		}
 		lc.guard.setReadOnly(false)
 
-		// Enable live UpgradeK8s guard with failing AuthorizeMutation -> blocks ApplyConfiguration before RPC reaches server.
+		// Enable live UpgradeK8s guard with failing AuthorizeMutation -> blocks valid ApplyConfiguration before RPC reaches server.
+		const baseCfgYAML = `version: v1alpha1
+machine:
+  type: controlplane
+cluster:
+  controlPlane:
+    endpoint: https://10.0.0.1:6443
+  apiServer:
+    image: registry.k8s.io/kube-apiserver:v1.33.1
+`
+		const patchedCfgYAML = `version: v1alpha1
+machine:
+  type: controlplane
+cluster:
+  controlPlane:
+    endpoint: https://10.0.0.1:6443
+  apiServer:
+    image: registry.k8s.io/kube-apiserver:v1.34.0
+`
+		baseProvider, pErr := configloader.NewFromBytes([]byte(baseCfgYAML))
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		policy, pErr := newUpgradeK8sPayloadPolicy("1.34.0", []string{talos.EndpointHost(addr)})
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
 		hookCalled := false
-		lc.guard.setUpgradeK8sMutation(true, func(context.Context) error {
+		lc.guard.setUpgradeK8sMutationWithPolicy(true, policy, func(context.Context) error {
 			hookCalled = true
 			return errors.New("revoked before mutation")
 		})
+		lc.guard.mu.Lock()
+		lc.guard.machineConfigs[talos.EndpointHost(addr)] = baseProvider
+		lc.guard.mu.Unlock()
 		if _, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{
 			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+			Data: []byte(patchedCfgYAML),
 		}); err == nil || !strings.Contains(err.Error(), "revoked before mutation") {
 			t.Fatalf("expected AuthorizeMutation denial, got %v", err)
 		}
@@ -1001,6 +1032,7 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 
 	t.Run("bootstrap-token Secret in COSI manifests does not block preflight and manifest sync is never called", func(t *testing.T) {
 		coreState := inmem.NewState()
+		seedHealthyCOSIRolloutResources(t, ctx, coreState, "v1.33.1")
 		st := cosistate.WrapCore(coreState)
 		// Seed Talos's unconditional 00-kubelet-bootstrapping-token Secret and a
 		// CoreDNS manifest in COSI; neither may block preflight or be listed.
@@ -1412,6 +1444,7 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 
 	t.Run("real UpgradeK8s dry-run executes strictly read-only and matches live compatibility checks", func(t *testing.T) {
 		coreState := inmem.NewState()
+		seedHealthyCOSIRolloutResources(t, ctx, coreState, "v1.33.1")
 		svc := &fakeMachineServer{version: "v1.11.5"}
 		addr := startFakeTalosServerWithCOSI(t, pki, svc, cosipbserver.NewState(coreState))
 
@@ -2087,7 +2120,7 @@ func TestUpgradeK8sDigestPinnedComponentsNotConverged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("inspectClusterNodes: %v", err)
 	}
-	versions, converged, err := inspectControlPlaneComponents(ctx, csDigestAll, pinned, false)
+	versions, _, converged, err := inspectControlPlaneComponents(ctx, csDigestAll, pinned, false)
 	if err != nil {
 		t.Fatalf("preflight inspectControlPlaneComponents rejected digest-pinned images: %v", err)
 	}
@@ -2241,13 +2274,105 @@ func TestEphemeralCertSourceRechecksAfterCALoad(t *testing.T) {
 	})
 }
 
+func seedHealthyCOSIRolloutResources(t *testing.T, ctx context.Context, coreState cosistate.CoreState, k8sVer string) {
+	t.Helper()
+	ver := strings.TrimPrefix(k8sVer, "v")
+	kubeletSvc := talosv1alpha1.NewService("kubelet")
+	kubeletSvc.TypedSpec().Running = true
+	kubeletSvc.TypedSpec().Healthy = true
+	if err := coreState.Create(ctx, kubeletSvc); err != nil {
+		t.Fatalf("seed kubelet service: %v", err)
+	}
+	kubeletSpec := talosk8sres.NewKubeletSpec(talosk8sres.NamespaceName, "kubelet")
+	kubeletSpec.TypedSpec().Image = "ghcr.io/siderolabs/kubelet:v" + ver
+	if err := coreState.Create(ctx, kubeletSpec); err != nil {
+		t.Fatalf("seed KubeletSpec: %v", err)
+	}
+	apiCfg := talosk8sres.NewAPIServerConfig(talosk8sres.FinalPrefix + "kube-apiserver")
+	apiCfg.TypedSpec().Image = "registry.k8s.io/kube-apiserver:v" + ver
+	if err := coreState.Create(ctx, apiCfg); err != nil {
+		t.Fatalf("seed APIServerConfig: %v", err)
+	}
+	cmCfg := talosk8sres.NewControllerManagerConfig(talosk8sres.FinalPrefix + "kube-controller-manager")
+	cmCfg.TypedSpec().Image = "registry.k8s.io/kube-controller-manager:v" + ver
+	if err := coreState.Create(ctx, cmCfg); err != nil {
+		t.Fatalf("seed ControllerManagerConfig: %v", err)
+	}
+	schedCfg := talosk8sres.NewSchedulerConfig(talosk8sres.FinalPrefix + "kube-scheduler")
+	schedCfg.TypedSpec().Image = "registry.k8s.io/kube-scheduler:v" + ver
+	if err := coreState.Create(ctx, schedCfg); err != nil {
+		t.Fatalf("seed SchedulerConfig: %v", err)
+	}
+}
+
 func TestRPCGuardApplyConfigurationNoRebootAndCOSIAllowlist(t *testing.T) {
 	pki := newTestPKI(t)
 	srv := &fakeMachineServer{
 		version: "v1.11.0",
 	}
-	addr := startFakeTalosServerWithCOSI(t, pki, srv, cosipbserver.NewState(inmem.NewState()))
+	coreState := inmem.NewState()
+	const baseMachineYAML = `version: v1alpha1
+machine:
+  type: controlplane
+  kubelet:
+    image: ghcr.io/siderolabs/kubelet:v1.33.1
+cluster:
+  controlPlane:
+    endpoint: https://10.0.0.1:6443
+  apiServer:
+    image: registry.k8s.io/kube-apiserver:v1.33.1
+  controllerManager:
+    image: registry.k8s.io/kube-controller-manager:v1.33.1
+  scheduler:
+    image: registry.k8s.io/kube-scheduler:v1.33.1
+`
+	const validPatchedYAML = `version: v1alpha1
+machine:
+  type: controlplane
+  kubelet:
+    image: ghcr.io/siderolabs/kubelet:v1.33.1
+cluster:
+  controlPlane:
+    endpoint: https://10.0.0.1:6443
+  apiServer:
+    image: registry.k8s.io/kube-apiserver:v1.34.0
+  controllerManager:
+    image: registry.k8s.io/kube-controller-manager:v1.33.1
+  scheduler:
+    image: registry.k8s.io/kube-scheduler:v1.33.1
+`
+	const extraFieldYAML = `version: v1alpha1
+machine:
+  type: controlplane
+  kubelet:
+    image: ghcr.io/siderolabs/kubelet:v1.33.1
+cluster:
+  controlPlane:
+    endpoint: https://10.0.0.1:6443
+  apiServer:
+    image: registry.k8s.io/kube-apiserver:v1.34.0
+  controllerManager:
+    image: registry.k8s.io/kube-controller-manager:v1.33.1
+  scheduler:
+    image: registry.k8s.io/kube-scheduler:v1.33.1
+  inlineManifests:
+    - name: rogue
+      contents: |
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: rogue
+          namespace: kube-system
+`
 	ctx := context.Background()
+	mcProvider, err := configloader.NewFromBytes([]byte(baseMachineYAML))
+	if err != nil {
+		t.Fatalf("parse base machine config: %v", err)
+	}
+	if err := coreState.Create(ctx, taloscfg.NewMachineConfig(mcProvider)); err != nil {
+		t.Fatalf("seed MachineConfig: %v", err)
+	}
+	addr := startFakeTalosServerWithCOSI(t, pki, srv, cosipbserver.NewState(coreState))
 
 	factory := newLiveFactory(t, pki, nil)
 	cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:rr5-admin", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
@@ -2257,10 +2382,14 @@ func TestRPCGuardApplyConfigurationNoRebootAndCOSIAllowlist(t *testing.T) {
 	defer cleanup()
 	lc := cli.(*liveClient)
 	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(addr))
+	policy, err := newUpgradeK8sPayloadPolicy("1.34.0", []string{talos.EndpointHost(addr)})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	t.Run("ApplyConfiguration enforces NO_REBOOT mode", func(t *testing.T) {
+	t.Run("ApplyConfiguration enforces NO_REBOOT mode and machine config diff", func(t *testing.T) {
 		var mutateCalls int
-		lc.guard.setUpgradeK8sMutation(true, func(context.Context) error {
+		lc.guard.setUpgradeK8sMutationWithPolicy(true, policy, func(context.Context) error {
 			mutateCalls++
 			return nil
 		})
@@ -2273,24 +2402,51 @@ func TestRPCGuardApplyConfigurationNoRebootAndCOSIAllowlist(t *testing.T) {
 			machine.ApplyConfigurationRequest_TRY,
 		}
 		for _, mode := range disallowedModes {
-			_, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{Mode: mode})
+			_, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{Mode: mode, Data: []byte(validPatchedYAML)})
 			if err == nil || !strings.Contains(err.Error(), "NO_REBOOT") {
 				t.Fatalf("expected mode %s to be rejected, got %v", mode, err)
 			}
 		}
-		if mutateCalls != 0 {
-			t.Fatalf("expected onMutate not to run for forbidden ApplyConfiguration modes, got %d calls", mutateCalls)
+
+		// Calling ApplyConfiguration before fetching the node's current active MachineConfig must fail closed.
+		if _, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{
+			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+			Data: []byte(validPatchedYAML),
+		}); err == nil || !strings.Contains(err.Error(), "active MachineConfig") {
+			t.Fatalf("expected ApplyConfiguration without prior MachineConfig fetch to be rejected, got %v", err)
 		}
 
-		// NO_REBOOT passes the guard (the fake server returns Unimplemented, not a guard error).
+		// Fetch current active MachineConfig via COSI Get so the interceptor records the baseline.
+		cosiClient := cosiapi.NewStateClient(lc.raw.Conn())
+		if _, err := cosiClient.Get(nodeCtx, &cosiapi.GetRequest{
+			Namespace: taloscfg.NamespaceName,
+			Type:      taloscfg.MachineConfigType,
+			Id:        taloscfg.ActiveID,
+		}); err != nil {
+			t.Fatalf("COSI Get MachineConfig: %v", err)
+		}
+
+		// Extra field (inlineManifests) must be rejected at the gRPC interceptor boundary before onMutate.
+		if _, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{
+			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+			Data: []byte(extraFieldYAML),
+		}); err == nil || !strings.Contains(err.Error(), "cluster.inlineManifests") {
+			t.Fatalf("expected extra inlineManifests field to be rejected at interceptor, got %v", err)
+		}
+		if mutateCalls != 0 {
+			t.Fatalf("expected onMutate not to run for forbidden ApplyConfiguration payloads, got %d calls", mutateCalls)
+		}
+
+		// Approved image-only NO_REBOOT diff passes the guard (the fake server returns Unimplemented, not a guard error).
 		_, err := lc.raw.ApplyConfiguration(nodeCtx, &machine.ApplyConfigurationRequest{
 			Mode: machine.ApplyConfigurationRequest_NO_REBOOT,
+			Data: []byte(validPatchedYAML),
 		})
 		if err != nil && strings.Contains(err.Error(), "guardrails") {
-			t.Fatalf("expected NO_REBOOT to pass rpcGuard, got %v", err)
+			t.Fatalf("expected valid image-only NO_REBOOT ApplyConfiguration to pass rpcGuard, got %v", err)
 		}
 		if mutateCalls != 1 {
-			t.Fatalf("expected onMutate to run once for NO_REBOOT, got %d calls", mutateCalls)
+			t.Fatalf("expected onMutate to run once for valid NO_REBOOT ApplyConfiguration, got %d calls", mutateCalls)
 		}
 	})
 

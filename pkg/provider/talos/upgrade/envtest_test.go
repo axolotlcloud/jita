@@ -876,11 +876,14 @@ func TestTalosUpgradeK8sRealSDKEnvtest(t *testing.T) {
 	}
 
 	// Stock client-go config (ContentType == "" -> protobuf!) impersonating
-	// the shipped read-only jita-talos-provider ServiceAccount (ZERO Kubernetes
-	// write RBAC for UpgradeK8s). Also attach a transport spy recording any
-	// non-read Kubernetes HTTP call outside SelfSubjectAccessReview.
-	var k8sWriteMu sync.Mutex
-	var k8sWriteReqs []string
+	// the shipped jita-talos-provider ServiceAccount (ZERO Kubernetes
+	// object-write RBAC for UpgradeK8s; only read-only nodes/pods plus
+	// create on selfsubjectaccessreviews). Attach a transport spy recording
+	// EVERY non-GET/HEAD/OPTIONS Kubernetes HTTP request, including
+	// SelfSubjectAccessReview POSTs, so the test explicitly verifies both
+	// that SSAR POSTs occur and that zero persisting writes are ever sent.
+	var k8sNonReadMu sync.Mutex
+	var k8sNonReadReqs []string
 	talosSACfg := rest.CopyConfig(cfg)
 	talosSACfg.Impersonate = rest.ImpersonationConfig{
 		UserName: "system:serviceaccount:jita-system:jita-talos-provider",
@@ -890,15 +893,35 @@ func TestTalosUpgradeK8sRealSDKEnvtest(t *testing.T) {
 	talosSACfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			m := strings.ToUpper(r.Method)
-			if m != http.MethodGet && m != http.MethodHead && m != http.MethodOptions &&
-				r.URL.Path != "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
-				k8sWriteMu.Lock()
-				k8sWriteReqs = append(k8sWriteReqs, m+" "+r.URL.Path)
-				k8sWriteMu.Unlock()
+			if m != http.MethodGet && m != http.MethodHead && m != http.MethodOptions {
+				k8sNonReadMu.Lock()
+				k8sNonReadReqs = append(k8sNonReadReqs, m+" "+r.URL.Path)
+				k8sNonReadMu.Unlock()
 			}
 			return rt.RoundTrip(r)
 		})
 	})
+	assertOnlySSARNonReads := func(phase string) {
+		t.Helper()
+		k8sNonReadMu.Lock()
+		got := append([]string(nil), k8sNonReadReqs...)
+		k8sNonReadMu.Unlock()
+		var ssarCount int
+		var unexpected []string
+		for _, reqLine := range got {
+			if reqLine == "POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+				ssarCount++
+			} else {
+				unexpected = append(unexpected, reqLine)
+			}
+		}
+		if ssarCount == 0 {
+			t.Fatalf("%s: expected preflight SelfSubjectAccessReview POST requests to be observed by HTTP spy, got %v", phase, got)
+		}
+		if len(unexpected) != 0 {
+			t.Fatalf("%s: UpgradeK8s must NEVER issue persisting Kubernetes write requests, got %v", phase, unexpected)
+		}
+	}
 
 	// Seed real Kubernetes nodes, static pods, stale kube-proxy DaemonSet+pods,
 	// stale CoreDNS Deployment+pod, and an unrelated ConfigMap. UpgradeK8s must
@@ -1351,12 +1374,7 @@ cluster:
 	if gotLists != 0 {
 		t.Fatalf("live UpgradeK8s must NEVER call COSI List (manifest sync), got %d calls", gotLists)
 	}
-	k8sWriteMu.Lock()
-	gotWrites := append([]string(nil), k8sWriteReqs...)
-	k8sWriteMu.Unlock()
-	if len(gotWrites) != 0 {
-		t.Fatalf("live UpgradeK8s must NEVER issue Kubernetes write requests, got %v", gotWrites)
-	}
+	assertOnlySSARNonReads("after live UpgradeK8s")
 	var invCM corev1.ConfigMap
 	if getErr := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: constants.KubernetesBootstrapManifestsInventoryName}, &invCM); !apierrors.IsNotFound(getErr) {
 		t.Fatalf("expected SSA inventory ConfigMap NOT created, got err=%v", getErr)
@@ -1432,12 +1450,7 @@ cluster:
 		t.Fatalf("expected UpgradeK8s deadline failure when worker-1 kubelet never converges, got %v", err)
 	}
 
-	k8sWriteMu.Lock()
-	finalWrites := append([]string(nil), k8sWriteReqs...)
-	k8sWriteMu.Unlock()
-	if len(finalWrites) != 0 {
-		t.Fatalf("expected ZERO Kubernetes write requests across entire test, got %v", finalWrites)
-	}
+	assertOnlySSARNonReads("across entire test")
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

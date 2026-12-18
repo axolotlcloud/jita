@@ -214,8 +214,9 @@ subjects:
 # inspection and rollout watches using the controller's own bound projected
 # ServiceAccount token (never a Talos-minted system:masters kubeconfig).
 # UpgradeK8s upgrades only control-plane static pods and kubelets through the
-# Talos API and never syncs bootstrap manifests, so no Kubernetes write RBAC is
-# required.
+# Talos API and never syncs bootstrap manifests, so no Kubernetes object-write
+# RBAC is required (only create on selfsubjectaccessreviews above for
+# non-persisting preflight authorization checks).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
