@@ -491,12 +491,18 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		t.Fatalf("extend AccessCatalog grants: %v", err)
 	}
 
+	reqUID := saUID(t, ctx, adminClient, testRequester)
+	legacy := podExecRequest("legacy-finalizers-", testRequester, reqUID)
+	legacy.Finalizers = []string{"test.example/first", "test.example/second"}
+	if err := adminClient.Create(ctx, legacy); err != nil {
+		t.Fatalf("seed request with legacy finalizers before admission is enabled: %v", err)
+	}
+
 	applyPolicies(t, ctx, adminClient)
 	waitForVAPActive(t, ctx, adminClient)
 
 	// Include system:masters so RBAC allows every call and every rejection
 	// comes directly from CRD CEL or the ValidatingAdmissionPolicy.
-	reqUID := saUID(t, ctx, adminClient, testRequester)
 	requesterClient := impersonatedClientWithUID(t, cfg, scheme, testRequesterUsername, reqUID, "system:masters")
 	aliceClient := impersonatedClient(t, cfg, scheme, "alice", "system:masters")
 	controllerClient := impersonatedClient(t, cfg, scheme, testControllerUsername, "system:masters")
@@ -755,6 +761,36 @@ func TestValidatingAdmissionPolicyAndCRDRules(t *testing.T) {
 		unrelPatch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"released":false}}`))
 		if err := requesterClient.Patch(ctx, ar.DeepCopy(), unrelPatch); err == nil {
 			t.Fatal("expected requester released true->false patch to be denied")
+		}
+	})
+
+	t.Run("non-requester finalizer removal cannot include other changes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*v1alpha1.AccessRequest)
+			want   string
+		}{
+			{"release", func(ar *v1alpha1.AccessRequest) { ar.Spec.Released = true }, "only update its own"},
+			{"reason", func(ar *v1alpha1.AccessRequest) { ar.Spec.Reason = "changed" }, "immutable"},
+			{"addition", func(ar *v1alpha1.AccessRequest) { ar.Finalizers = []string{"test.example/new"} }, "only update its own"},
+			{"labels", func(ar *v1alpha1.AccessRequest) { ar.Labels = map[string]string{"test": "label"} }, "only update its own"},
+			{"annotations", func(ar *v1alpha1.AccessRequest) { ar.Annotations = map[string]string{"test": "annotation"} }, "only update its own"},
+			{"generate name", func(ar *v1alpha1.AccessRequest) { ar.GenerateName = "changed-" }, "only update its own"},
+			{"owner references", func(ar *v1alpha1.AccessRequest) {
+				ar.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "owner-uid"}}
+			}, "only update its own"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ar := legacy.DeepCopy()
+				ar.Finalizers = ar.Finalizers[:1]
+				tc.mutate(ar)
+				wantRejected(t, aliceClient.Update(ctx, ar, client.DryRunAll), tc.want)
+			})
+		}
+		ar := legacy.DeepCopy()
+		ar.Finalizers = ar.Finalizers[:1]
+		if err := aliceClient.Update(ctx, ar); err != nil {
+			t.Fatalf("non-requester should be able to remove one legacy finalizer: %v", err)
 		}
 	})
 
