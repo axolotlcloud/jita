@@ -63,6 +63,7 @@ type fakeTalosCluster struct {
 	rebootHook      func(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
 	k8sHook         func(ctx context.Context, req UpgradeK8sRequest) (string, string, error)
 	rollbackVersion map[string]string
+	snapshotHook    func()
 	snapshotData    []byte
 }
 
@@ -255,6 +256,9 @@ func (c *fakeTalosClient) EtcdSnapshot(_ context.Context, endpoint string, dst i
 		return 0, errors.New("EtcdSnapshot called without os:etcd:backup")
 	}
 	c.cluster.recordEvent("snapshot:" + endpoint)
+	if c.cluster.snapshotHook != nil {
+		c.cluster.snapshotHook()
+	}
 	data := c.cluster.snapshotData
 	if int64(len(data)) > maxBytes {
 		return int64(len(data)), errors.New("exceeded maxBytes")
@@ -821,6 +825,57 @@ func TestReconcilerEtcdSnapshotUsesBackupRoleOnly(t *testing.T) {
 	}
 	if !slices.Contains(roles, talos.RoleEtcdBackup) {
 		t.Fatalf("expected os:etcd:backup to be used, got %v", roles)
+	}
+}
+
+func TestEtcdSnapshotDeletionRetainsMutualExclusionUntilStreamReturns(t *testing.T) {
+	ctx := context.Background()
+	fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+		operation:       v1alpha1.TalosOperationEtcdSnapshot,
+		nodes:           []string{"cp-1"},
+		snapshot:        &v1alpha1.TalosEtcdSnapshotSpec{},
+		etcdSnapshotDir: t.TempDir(),
+		grantCfg: map[string]any{
+			"mode":      "controller",
+			"operation": "EtcdSnapshot",
+			"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+		},
+	})
+	key := client.ObjectKeyFromObject(tu)
+	peer := &v1alpha1.TalosUpgrade{ObjectMeta: metav1.ObjectMeta{UID: "peer"}}
+	cluster.snapshotData = []byte("synthetic snapshot")
+	cluster.snapshotHook = func() {
+		var live v1alpha1.TalosUpgrade
+		if err := fc.Get(ctx, key, &live); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Delete(ctx, &live); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Get(ctx, key, &live); err != nil {
+			t.Fatalf("snapshot object disappeared before stream returned: %v", err)
+		}
+		if live.DeletionTimestamp.IsZero() || talos.HasActiveFence(&live) {
+			t.Fatalf("expected deletion pending without a dispatch fence, got %+v", live.Status)
+		}
+		// Revocation can terminalize the object separately from the stream.
+		live.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
+		if err := fc.Status().Update(ctx, &live); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.checkMutualExclusion(ctx, peer); !errors.Is(err, errAnotherUpgradeActive) {
+			t.Fatalf("expected mutual exclusion while the stream is open, got %v", err)
+		}
+	}
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	var live v1alpha1.TalosUpgrade
+	if err := fc.Get(ctx, key, &live); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected deletion after stream returned, got %v", err)
+	}
+	if err := rec.checkMutualExclusion(ctx, peer); err != nil {
+		t.Fatalf("expected mutual exclusion released after the stream returned: %v", err)
 	}
 }
 
@@ -3739,6 +3794,7 @@ func TestAwaitingValidationBoundedWait(t *testing.T) {
 type beforeStatusUpdateClient struct {
 	client.Client
 	beforeUpdate func(ctx context.Context, obj *v1alpha1.TalosUpgrade)
+	rejectUpdate func(obj *v1alpha1.TalosUpgrade) error
 }
 
 func (c *beforeStatusUpdateClient) Status() client.SubResourceWriter {
@@ -3751,8 +3807,15 @@ type beforeStatusUpdateWriter struct {
 }
 
 func (w *beforeStatusUpdateWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-	if tu, ok := obj.(*v1alpha1.TalosUpgrade); ok && w.parent.beforeUpdate != nil {
-		w.parent.beforeUpdate(ctx, tu)
+	if tu, ok := obj.(*v1alpha1.TalosUpgrade); ok {
+		if w.parent.beforeUpdate != nil {
+			w.parent.beforeUpdate(ctx, tu)
+		}
+		if w.parent.rejectUpdate != nil {
+			if err := w.parent.rejectUpdate(tu); err != nil {
+				return err
+			}
+		}
 	}
 	return w.SubResourceWriter.Update(ctx, obj, opts...)
 }
@@ -5092,15 +5155,14 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 	ctx := context.Background()
 	clk := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 
-	authorizeAndRun := func(
+	authorize := func(
 		t *testing.T,
 		fc client.Client,
-		rec *Reconciler,
 		ac *v1alpha1.AccessCatalog,
 		grantName string,
 		tu *v1alpha1.TalosUpgrade,
 		ar *v1alpha1.AccessRequest,
-	) *v1alpha1.TalosUpgrade {
+	) {
 		t.Helper()
 		var grant v1alpha1.CatalogGrant
 		found := false
@@ -5160,6 +5222,10 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 		if err := fc.Status().Update(ctx, &liveTU); err != nil {
 			t.Fatal(err)
 		}
+	}
+	authorizeAndRun := func(t *testing.T, fc client.Client, rec *Reconciler, ac *v1alpha1.AccessCatalog, grantName string, tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest) *v1alpha1.TalosUpgrade {
+		t.Helper()
+		authorize(t, fc, ac, grantName, tu, ar)
 		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
 			t.Fatalf("Reconcile(%s): %v", tu.Name, err)
 		}
@@ -6494,7 +6560,143 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 		}
 	})
 
-	t.Run("failed boot lineage CAS restore leaves lineage fail-closed and reports it in status", func(t *testing.T) {
+	t.Run("boot lineage recovers across dispatch status writes", func(t *testing.T) {
+		for _, operation := range []v1alpha1.TalosUpgradeOperation{v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationRollback} {
+			for _, outcome := range []string{"write-error", "crash", "lost-ack"} {
+				t.Run(string(operation)+"/"+outcome, func(t *testing.T) {
+					fc, sa, ac, cluster, rec := setupLineageEnv(t, []v1alpha1.CatalogGrant{osGrant, rbGrant},
+						readyNodeWithIP("cp-1", "10.0.0.1"), readyNodeWithIP("cp-2", "10.0.0.2"), readyNodeWithIP("cp-3", "10.0.0.3"))
+					prior := &v1alpha1.TalosUpgrade{
+						ObjectMeta: metav1.ObjectMeta{Name: "prior", Namespace: "jita", UID: "prior-uid"},
+						Spec: v1alpha1.TalosUpgradeSpec{
+							Requester:    v1alpha1.ServiceAccountReference{Namespace: sa.Namespace, Name: sa.Name},
+							RequesterUID: string(sa.UID),
+							Operation:    v1alpha1.TalosOperationUpgradeOS,
+							Nodes:        []string{"cp-1"},
+							UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+						},
+					}
+					priorAR := newAR("prior-ar", "talos-os", prior, sa)
+					for _, obj := range []client.Object{prior, priorAR} {
+						if err := fc.Create(ctx, obj); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if got := authorizeAndRun(t, fc, rec, ac, "talos-os", prior, priorAR); got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+						t.Fatalf("prior UpgradeOS did not succeed: %s", got.Status.Message)
+					}
+					readEntry := func() talos.BootLineageEntry {
+						t.Helper()
+						var cm corev1.ConfigMap
+						if err := fc.Get(ctx, talos.BootLineageKey(), &cm); err != nil {
+							t.Fatal(err)
+						}
+						entry, found, err := talos.GetBootLineageEntry(&cm, "uuid-10.0.0.1")
+						if err != nil || !found {
+							t.Fatalf("expected boot lineage entry, got found=%v err=%v", found, err)
+						}
+						return entry
+					}
+					previous := readEntry()
+					tu := &v1alpha1.TalosUpgrade{
+						ObjectMeta: metav1.ObjectMeta{Name: "next", Namespace: "jita", UID: "next-uid"},
+						Spec:       *prior.Spec.DeepCopy(),
+					}
+					grant := "talos-os"
+					if operation == v1alpha1.TalosOperationRollback {
+						grant = "talos-rollback"
+						tu.Spec.Operation = operation
+						tu.Spec.UpgradeOS = nil
+						tu.Spec.Rollback = &v1alpha1.TalosRollbackSpec{TargetUpgrade: prior.Name, ToVersion: "v1.10.9"}
+					} else {
+						tu.Spec.UpgradeOS.Image = "factory.talos.dev/installer/abc:v1.12.0"
+					}
+					ar := newAR("next-ar", grant, tu, sa)
+					for _, obj := range []client.Object{tu, ar} {
+						if err := fc.Create(ctx, obj); err != nil {
+							t.Fatal(err)
+						}
+					}
+					req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}
+					if operation == v1alpha1.TalosOperationRollback {
+						if _, err := rec.Reconcile(ctx, req); err != nil {
+							t.Fatalf("gather rollback evidence: %v", err)
+						}
+					}
+					authorize(t, fc, ac, grant, tu, ar)
+					injected := errors.New("interrupted dispatch status write")
+					rec.Client = &beforeStatusUpdateClient{
+						Client: fc,
+						rejectUpdate: func(candidate *v1alpha1.TalosUpgrade) error {
+							if candidate.UID != tu.UID || len(candidate.Status.Nodes) == 0 || candidate.Status.Nodes[0].DispatchedAt == nil {
+								return nil
+							}
+							if got := readEntry(); got.TalosUpgradeUID != tu.UID {
+								t.Fatalf("expected lineage already recorded before dispatch status, got %+v", got)
+							}
+							switch outcome {
+							case "crash":
+								panic(injected)
+							case "lost-ack":
+								if err := fc.Status().Update(ctx, candidate); err != nil {
+									t.Fatal(err)
+								}
+							}
+							return injected
+						},
+					}
+					eventsBefore := len(cluster.events)
+					if outcome == "crash" {
+						func() {
+							defer func() {
+								if got := recover(); got != injected {
+									t.Fatalf("expected simulated stop at dispatch status write, got %v", got)
+								}
+							}()
+							_, _ = rec.Reconcile(ctx, req)
+						}()
+						if got := readEntry(); got.TalosUpgradeUID != tu.UID {
+							t.Fatalf("expected attempted entry to survive crash, got %+v", got)
+						}
+					} else if _, err := rec.Reconcile(ctx, req); !errors.Is(err, injected) {
+						t.Fatalf("expected interrupted status write, got %v", err)
+					}
+					if outcome == "write-error" {
+						if got := readEntry(); got != previous {
+							t.Fatalf("expected immediate restoration to %+v, got %+v", previous, got)
+						}
+					}
+					if err := fc.Get(ctx, client.ObjectKeyFromObject(ar), ar); err != nil {
+						t.Fatal(err)
+					}
+					ar.Status.Phase = v1alpha1.PhaseReleased
+					if err := fc.Status().Update(ctx, ar); err != nil {
+						t.Fatal(err)
+					}
+					restarted := &Reconciler{Client: fc, APIReader: fc, UpgradeNamespace: "jita", ClientFactory: cluster, Clock: rec.Clock}
+					if _, err := restarted.Reconcile(ctx, req); err != nil {
+						t.Fatal(err)
+					}
+					if err := fc.Get(ctx, req.NamespacedName, tu); err != nil {
+						t.Fatal(err)
+					}
+					if len(cluster.events) != eventsBefore || tu.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+						t.Fatalf("expected cancellation without RPC, got %s (%s), events %v", tu.Status.Phase, tu.Status.Message, cluster.events[eventsBefore:])
+					}
+					got := readEntry()
+					if outcome == "lost-ack" {
+						if got.TalosUpgradeUID != tu.UID || !talos.HasActiveFence(tu) {
+							t.Fatalf("expected durable dispatch fence and lineage preserved, got %+v, status %+v", got, tu.Status)
+						}
+					} else if got != previous || talos.HasActiveFence(tu) {
+						t.Fatalf("expected prior lineage %+v and no fence, got %+v, status %+v", previous, got, tu.Status)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("boot lineage restoration retries errors and preserves concurrent changes", func(t *testing.T) {
 		for _, mode := range []string{"update-error", "concurrent-change"} {
 			t.Run(mode, func(t *testing.T) {
 				fc, sa, ac, cluster, rec := setupLineageEnv(t,
@@ -6584,19 +6786,29 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 						}
 					},
 				}
-				gotRB1 := authorizeAndRun(t, fc, rec, ac, "talos-rollback", rb1, arRB1)
+				authorize(t, fc, ac, "talos-rollback", rb1, arRB1)
+				req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rb1)}
+				_, err := rec.Reconcile(ctx, req)
+				if mode == "update-error" {
+					if !errors.Is(err, errStatusPersist) || !strings.Contains(err.Error(), "settle boot lineage") {
+						t.Fatalf("expected a retryable boot lineage restore error, got %v", err)
+					}
+					failCli.failWrites = false
+					if _, err := rec.Reconcile(ctx, req); err != nil {
+						t.Fatalf("Reconcile after restore error: %v", err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				var gotRB1 v1alpha1.TalosUpgrade
+				if err := fc.Get(ctx, req.NamespacedName, &gotRB1); err != nil {
+					t.Fatal(err)
+				}
 				if gotRB1.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
 					t.Fatalf("expected Cancelled, got %s (%s)", gotRB1.Status.Phase, gotRB1.Status.Message)
 				}
-				if talos.HasActiveFence(gotRB1) {
+				if talos.HasActiveFence(&gotRB1) {
 					t.Fatalf("expected fence cleared when RPC not sent, got %+v", gotRB1.Status.Nodes)
-				}
-				if !strings.Contains(gotRB1.Status.Message, "boot lineage restore failed (kept fail-closed)") {
-					t.Fatalf("expected status message to report boot lineage restore failure, got %q", gotRB1.Status.Message)
-				}
-				cond := meta.FindStatusCondition(gotRB1.Status.Conditions, v1alpha1.ConditionTalosUpgradeComplete)
-				if cond == nil || !strings.Contains(cond.Message, "boot lineage restore failed (kept fail-closed)") {
-					t.Fatalf("expected Complete condition to report boot lineage restore failure, got %+v", cond)
 				}
 
 				var cm corev1.ConfigMap
@@ -6607,12 +6819,12 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 				if err != nil || !ok {
 					t.Fatalf("expected boot lineage entry preserved, got ok=%v err=%v", ok, err)
 				}
-				wantUID := rb1.UID
+				wantUID := upgA.UID
 				if mode == "concurrent-change" {
 					wantUID = "uid-concurrent-other"
 				}
 				if entry.TalosUpgradeUID != wantUID {
-					t.Fatalf("expected boot lineage left fail-closed at %s, got %+v", wantUID, entry)
+					t.Fatalf("expected boot lineage to point to %s, got %+v", wantUID, entry)
 				}
 			})
 		}
@@ -6669,6 +6881,13 @@ func TestDispatchFenceClearedOnlyWhenNotDispatched(t *testing.T) {
 		}
 		if got.Status.Nodes[0].DispatchedAt != nil {
 			t.Fatalf("expected DispatchedAt cleared when RPC was not dispatched, got %v", got.Status.Nodes[0].DispatchedAt)
+		}
+		var cm corev1.ConfigMap
+		if err := fc.Get(context.Background(), talos.BootLineageKey(), &cm); err != nil {
+			t.Fatal(err)
+		}
+		if entry, found, err := talos.GetBootLineageEntry(&cm, "uuid-10.0.0.1"); err != nil || found {
+			t.Fatalf("expected no boot lineage after unsent RPC with no predecessor, got %+v (found=%v, err=%v)", entry, found, err)
 		}
 
 		// Peer TalosUpgrade on the still-unrebooted node must NOT be blocked.
