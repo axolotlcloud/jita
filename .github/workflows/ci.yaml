@@ -120,9 +120,29 @@ jobs:
           echo "checks: $CHECKS, envtest: $ENVTEST"
           [ "$CHECKS" = success ] && [ "$ENVTEST" = success ]
 
+  nix:
+    name: nix build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      # Fails when go.mod changes without updating the flake's vendorHash.
+      - name: Build the CLI
+        run: nix build .#jita
+
   request-release:
     name: Request release
-    needs: test
+    needs:
+      - test
+      - nix
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions: {}
     uses: axolotlcloud/workflows/.github/workflows/request-release.yaml@83c8d3451177e3516281b8e90645ebe8d8f32f33 # v1.0.1
