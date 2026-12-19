@@ -1,18 +1,16 @@
 package upgrade
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"mime"
 	"net/http"
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cosi-project/runtime/pkg/resource"
@@ -29,17 +27,21 @@ import (
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
 	talosk8sres "github.com/siderolabs/talos/pkg/machinery/resources/k8s"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authzv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
-	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -60,6 +62,11 @@ const (
 	// jita-talos-provider-manifest-sync ValidatingAdmissionPolicy.
 	ManifestSyncUsername = "system:serviceaccount:" + ManifestSyncServiceAccountNamespace + ":" + ManifestSyncServiceAccountName
 
+	// ManifestSyncPolicyName is the name of the shipped
+	// ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding guarding
+	// manifest sync writes.
+	ManifestSyncPolicyName = "jita-talos-provider-manifest-sync"
+
 	//nolint:gosec // Talos manifest ID and Kubernetes Secret type identifier, not a credential.
 	bootstrapTokenManifestID = "00-kubelet-bootstrapping-token"
 	//nolint:gosec // Kubernetes bootstrap-token Secret name prefix, not a credential.
@@ -67,13 +74,23 @@ const (
 	//nolint:gosec // Kubernetes Secret type identifier, not a credential.
 	bootstrapTokenSecretType = "bootstrap.kubernetes.io/token"
 
+	// Talos renders 02-kubeconfig-in-cluster for stock kube-proxy/Flannel;
+	// clusters using Cilium kube-proxy replacement do not consume it, so sync
+	// skips it under its exact COSI manifest ID and object identity.
+	kubeconfigInClusterManifestID = "02-kubeconfig-in-cluster"
+	kubeconfigInClusterName       = "kubeconfig-in-cluster"
+
+	// Minimum remaining grant lifetime required before dispatching a live
+	// UpgradeK8s so the rollout and manifest-sync token window have headroom.
+	minLiveUpgradeK8sDispatchRemaining = 15 * time.Minute
+
 	// Kubernetes TokenRequest enforces a minimum expirationSeconds of 600 (10m).
-	// Manifest-sync tokens are always requested for 10m and refused whenever the
-	// remaining grant lifetime is shorter than 10m so no token can outlive the
-	// approved grant.
+	// Clock skew and request latency are budgeted before issuing; tokens whose
+	// returned expirationTimestamp exceeds grantExpiresAt are always rejected
+	// with zero allowance.
 	manifestSyncTokenDuration          = 10 * time.Minute
 	manifestSyncTokenExpirationSeconds = int64(manifestSyncTokenDuration / time.Second)
-	manifestSyncTokenClockSkew         = 15 * time.Second
+	manifestSyncTokenSkewBudget        = 15 * time.Second
 
 	manifestSyncReconcileTimeout = 5 * time.Minute
 	defaultSSAWaitInterval       = 2 * time.Second
@@ -95,6 +112,13 @@ func (t k8sMutationTarget) String() string {
 		return fmt.Sprintf("%s %s/%s", gr, t.Namespace, t.Name)
 	}
 	return fmt.Sprintf("%s %s", gr, t.Name)
+}
+
+type resolvedManifestTarget struct {
+	obj        *unstructured.Unstructured
+	gvr        schema.GroupVersionResource
+	namespaced bool
+	target     k8sMutationTarget
 }
 
 func isForbiddenK8sMutation(group, res, subresource string) bool {
@@ -132,9 +156,28 @@ func isBootstrapTokenSecret(obj *unstructured.Unstructured) bool {
 	return secType == bootstrapTokenSecretType
 }
 
+// isKubeconfigInClusterConfigMap reports whether obj is Talos's
+// kube-system/kubeconfig-in-cluster ConfigMap, which is skipped because
+// supported clusters disable kube-proxy and nothing mounts it.
+func isKubeconfigInClusterConfigMap(obj *unstructured.Unstructured) bool {
+	if obj == nil {
+		return false
+	}
+	gvk := obj.GroupVersionKind()
+	return gvk.Group == "" &&
+		gvk.Version == "v1" &&
+		gvk.Kind == "ConfigMap" &&
+		obj.GetNamespace() == kubeSystemNamespace &&
+		obj.GetName() == kubeconfigInClusterName
+}
+
 // fetchFilteredBootstrapManifests lists Talos's rendered bootstrap manifests
-// from controlPlaneNode and filters out ONLY the static
-// 00-kubelet-bootstrapping-token bootstrap-token Secret. Any other Secret or
+// from controlPlaneNode and filters out ONLY:
+//   - 00-kubelet-bootstrapping-token (v1/Secret kube-system/bootstrap-token-* of
+//     type bootstrap.kubernetes.io/token), and
+//   - 02-kubeconfig-in-cluster (v1/ConfigMap kube-system/kubeconfig-in-cluster).
+//
+// Any other Secret, kubeconfig-in-cluster under another manifest ID, or
 // unexpected object is preserved so preflight fails closed on it.
 func fetchFilteredBootstrapManifests(
 	ctx context.Context,
@@ -167,6 +210,9 @@ func fetchFilteredBootstrapManifests(
 			if manifestID == bootstrapTokenManifestID && isBootstrapTokenSecret(obj) {
 				continue
 			}
+			if manifestID == kubeconfigInClusterManifestID && isKubeconfigInClusterConfigMap(obj) {
+				continue
+			}
 			objects = append(objects, obj)
 		}
 	}
@@ -188,7 +234,6 @@ type manifestSyncObjectKey struct {
 var allowedBootstrapManifestObjects = map[manifestSyncObjectKey]struct{}{
 	{GVK: schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ServiceAccount"}, Namespace: kubeSystemNamespace, Name: "coredns"}:                                              {},
 	{GVK: schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, Namespace: kubeSystemNamespace, Name: "coredns"}:                                                   {},
-	{GVK: schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, Namespace: kubeSystemNamespace, Name: "kubeconfig-in-cluster"}:                                     {},
 	{GVK: schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Service"}, Namespace: kubeSystemNamespace, Name: "kube-dns"}:                                                    {},
 	{GVK: schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}, Namespace: kubeSystemNamespace, Name: "coredns"}:                                              {},
 	{GVK: schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole"}, Namespace: "", Name: "system:coredns"}:                                  {},
@@ -222,31 +267,24 @@ func resolveGVKResourceStrict(cs kubernetes.Interface, gvk schema.GroupVersionKi
 	return "", false, fmt.Errorf("API version %s kind %s is not served by this cluster", gvk.GroupVersion().String(), gvk.Kind)
 }
 
-// preflightManifestSyncRBAC validates every rendered manifest against the
-// exact supported (GVK, namespace, name) allowlist independent of SSAR,
-// verifies via live discovery that every API version/kind is served by the
-// cluster, rejects any forbidden resource (including Secrets), derives the
-// exact allowed Kubernetes mutation target set (adding the SSA inventory
-// ConfigMap only when useSSA is true), and verifies every required RBAC verb
-// for the dedicated sync ServiceAccount via SelfSubjectAccessReview before any
-// manifest write occurs.
-func preflightManifestSyncRBAC(
-	ctx context.Context,
+// validateManifestSyncObjects validates every rendered object against the exact
+// hardcoded (GVK, namespace, name) allowlist and live cluster discovery without
+// requiring write credentials, so it can run both before UpgradeK8s dispatch
+// and again at the sync boundary.
+func validateManifestSyncObjects(
 	cs kubernetes.Interface,
 	objects []*unstructured.Unstructured,
-	useSSA bool,
-) (map[k8sMutationTarget]struct{}, error) {
+) ([]resolvedManifestTarget, map[k8sMutationTarget]struct{}, error) {
 	allowed := make(map[k8sMutationTarget]struct{}, len(objects)+1)
-	renderedTargets := make([]k8sMutationTarget, 0, len(objects))
-	deploymentNamespaces := map[string]struct{}{}
+	resolved := make([]resolvedManifestTarget, 0, len(objects))
 
 	for _, obj := range objects {
 		gvk := obj.GroupVersionKind()
 		if gvk.Version == "" || gvk.Kind == "" || strings.TrimSpace(obj.GetName()) == "" {
-			return nil, fmt.Errorf("bootstrap manifest %s has empty apiVersion, kind, or metadata.name", gvk)
+			return nil, nil, fmt.Errorf("bootstrap manifest %s has empty apiVersion, kind, or metadata.name", gvk)
 		}
 		if gvk.Group == "" && gvk.Kind == "Secret" {
-			return nil, fmt.Errorf("bootstrap manifest %s %s/%s targets a forbidden Kubernetes resource (/secrets)",
+			return nil, nil, fmt.Errorf("bootstrap manifest %s %s/%s targets a forbidden Kubernetes resource (/secrets)",
 				gvk, obj.GetNamespace(), obj.GetName())
 		}
 		key := manifestSyncObjectKey{
@@ -255,25 +293,25 @@ func preflightManifestSyncRBAC(
 			Name:      obj.GetName(),
 		}
 		if _, ok := allowedBootstrapManifestObjects[key]; !ok {
-			return nil, fmt.Errorf("rendered Talos bootstrap manifest %s %s/%s is outside the supported manifest-sync allowlist",
+			return nil, nil, fmt.Errorf("rendered Talos bootstrap manifest %s %s/%s is outside the supported manifest-sync allowlist",
 				gvk, obj.GetNamespace(), obj.GetName())
 		}
 
 		res, namespaced, err := resolveGVKResourceStrict(cs, gvk)
 		if err != nil {
-			return nil, fmt.Errorf("resolve bootstrap manifest %s %s/%s: %w", gvk, obj.GetNamespace(), obj.GetName(), err)
+			return nil, nil, fmt.Errorf("resolve bootstrap manifest %s %s/%s: %w", gvk, obj.GetNamespace(), obj.GetName(), err)
 		}
 		if isForbiddenK8sMutation(gvk.Group, res, "") {
-			return nil, fmt.Errorf("bootstrap manifest %s %s/%s targets a forbidden Kubernetes resource (%s/%s)",
+			return nil, nil, fmt.Errorf("bootstrap manifest %s %s/%s targets a forbidden Kubernetes resource (%s/%s)",
 				gvk, obj.GetNamespace(), obj.GetName(), gvk.Group, res)
 		}
 		ns := obj.GetNamespace()
 		if !namespaced {
 			if ns != "" {
-				return nil, fmt.Errorf("cluster-scoped bootstrap manifest %s %q unexpectedly sets namespace %q", gvk, obj.GetName(), ns)
+				return nil, nil, fmt.Errorf("cluster-scoped bootstrap manifest %s %q unexpectedly sets namespace %q", gvk, obj.GetName(), ns)
 			}
 		} else if ns == "" {
-			return nil, fmt.Errorf("namespaced bootstrap manifest %s %q is missing metadata.namespace", gvk, obj.GetName())
+			return nil, nil, fmt.Errorf("namespaced bootstrap manifest %s %q is missing metadata.namespace", gvk, obj.GetName())
 		}
 		target := k8sMutationTarget{
 			Group:     gvk.Group,
@@ -283,14 +321,38 @@ func preflightManifestSyncRBAC(
 		}
 		if _, dup := allowed[target]; !dup {
 			allowed[target] = struct{}{}
-			renderedTargets = append(renderedTargets, target)
 		}
-		if gvk.Group == "apps" && res == "deployments" && ns != "" {
-			deploymentNamespaces[ns] = struct{}{}
-		}
+		resolved = append(resolved, resolvedManifestTarget{
+			obj:        obj,
+			gvr:        schema.GroupVersionResource{Group: gvk.Group, Version: gvk.Version, Resource: res},
+			namespaced: namespaced,
+			target:     target,
+		})
+	}
+	return resolved, allowed, nil
+}
+
+// preflightManifestSyncRBAC validates every rendered manifest against the
+// exact supported (GVK, namespace, name) allowlist independent of SSAR,
+// verifies via live discovery that every API version/kind is served by the
+// cluster, rejects any forbidden resource (including Secrets), derives the
+// exact allowed Kubernetes mutation target set (adding the SSA inventory
+// ConfigMap only when useSSA is true), and verifies the exact named RBAC verbs
+// (get + update/patch only; zero collection create permissions) for the
+// dedicated sync ServiceAccount via SelfSubjectAccessReview before any
+// manifest write occurs.
+func preflightManifestSyncRBAC(
+	ctx context.Context,
+	cs kubernetes.Interface,
+	objects []*unstructured.Unstructured,
+	useSSA bool,
+) ([]resolvedManifestTarget, map[k8sMutationTarget]struct{}, error) {
+	resolved, allowed, err := validateManifestSyncObjects(cs, objects)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	checks := make([]authzv1.ResourceAttributes, 0, len(renderedTargets)*3+6)
+	checks := make([]authzv1.ResourceAttributes, 0, len(resolved)*2+4)
 	seenChecks := map[authzv1.ResourceAttributes]struct{}{}
 	addCheck := func(ra authzv1.ResourceAttributes) {
 		if _, dup := seenChecks[ra]; dup {
@@ -325,12 +387,6 @@ func preflightManifestSyncRBAC(
 			Group:     invTarget.Group,
 			Resource:  invTarget.Resource,
 			Namespace: invTarget.Namespace,
-			Verb:      "create",
-		})
-		addCheck(authzv1.ResourceAttributes{
-			Group:     invTarget.Group,
-			Resource:  invTarget.Resource,
-			Namespace: invTarget.Namespace,
 			Name:      invTarget.Name,
 			Verb:      "update",
 		})
@@ -340,74 +396,408 @@ func preflightManifestSyncRBAC(
 	if useSSA {
 		writeVerb = "patch"
 	}
-	for _, target := range renderedTargets {
+	for _, r := range resolved {
 		addCheck(authzv1.ResourceAttributes{
-			Group:     target.Group,
-			Resource:  target.Resource,
-			Namespace: target.Namespace,
-			Name:      target.Name,
+			Group:     r.target.Group,
+			Resource:  r.target.Resource,
+			Namespace: r.target.Namespace,
+			Name:      r.target.Name,
 			Verb:      "get",
 		})
 		addCheck(authzv1.ResourceAttributes{
-			Group:     target.Group,
-			Resource:  target.Resource,
-			Namespace: target.Namespace,
-			Verb:      "create",
-		})
-		addCheck(authzv1.ResourceAttributes{
-			Group:     target.Group,
-			Resource:  target.Resource,
-			Namespace: target.Namespace,
-			Name:      target.Name,
+			Group:     r.target.Group,
+			Resource:  r.target.Resource,
+			Namespace: r.target.Namespace,
+			Name:      r.target.Name,
 			Verb:      writeVerb,
 		})
 	}
 
-	if useSSA {
-		nsList := make([]string, 0, len(deploymentNamespaces))
-		for ns := range deploymentNamespaces {
-			nsList = append(nsList, ns)
+	for _, ra := range checks {
+		if err := requireSSAR(ctx, cs, ra); err != nil {
+			return nil, nil, fmt.Errorf("rendered Talos bootstrap manifest target not permitted by manifest-sync RBAC: %w", err)
 		}
-		slices.Sort(nsList)
-		for _, ns := range nsList {
-			addCheck(authzv1.ResourceAttributes{
-				Group:     "apps",
-				Resource:  "replicasets",
-				Namespace: ns,
-				Verb:      "list",
-			})
+	}
+	return resolved, allowed, nil
+}
+
+// verifyManifestSyncAdmissionPolicy checks that the shipped
+// ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding guarding
+// jita-talos-manifest-sync exist, are not terminating, fail closed
+// (failurePolicy: Fail), match the sync ServiceAccount, and enforce Deny
+// without binding-level narrowing.
+func verifyManifestSyncAdmissionPolicy(ctx context.Context, providerCfg *rest.Config) error {
+	if providerCfg == nil {
+		return errors.New("provider Kubernetes REST config is required to verify manifest-sync ValidatingAdmissionPolicy")
+	}
+	provCS, err := kubernetes.NewForConfig(providerCfg)
+	if err != nil {
+		return fmt.Errorf("create provider Kubernetes client for admission policy verification: %w", err)
+	}
+
+	policy, err := provCS.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, ManifestSyncPolicyName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("required ValidatingAdmissionPolicy %q is unavailable: %w", ManifestSyncPolicyName, err)
+	}
+	if policy.DeletionTimestamp != nil {
+		return fmt.Errorf("required ValidatingAdmissionPolicy %q is terminating", ManifestSyncPolicyName)
+	}
+	if policy.Spec.FailurePolicy == nil || *policy.Spec.FailurePolicy != admissionv1.Fail {
+		return fmt.Errorf("ValidatingAdmissionPolicy %q must set failurePolicy=Fail", ManifestSyncPolicyName)
+	}
+	if policy.Spec.MatchConstraints == nil || len(policy.Spec.MatchConstraints.ResourceRules) == 0 {
+		return fmt.Errorf("ValidatingAdmissionPolicy %q has no matchConstraints resourceRules", ManifestSyncPolicyName)
+	}
+	if len(policy.Spec.Validations) == 0 {
+		return fmt.Errorf("ValidatingAdmissionPolicy %q has no validation rules", ManifestSyncPolicyName)
+	}
+	var matchesSyncSA bool
+	for _, mc := range policy.Spec.MatchConditions {
+		if strings.Contains(mc.Expression, ManifestSyncUsername) {
+			matchesSyncSA = true
+			break
+		}
+	}
+	if !matchesSyncSA {
+		return fmt.Errorf("ValidatingAdmissionPolicy %q does not match %q in matchConditions", ManifestSyncPolicyName, ManifestSyncUsername)
+	}
+
+	binding, err := provCS.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, ManifestSyncPolicyName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("required ValidatingAdmissionPolicyBinding %q is unavailable: %w", ManifestSyncPolicyName, err)
+	}
+	if binding.DeletionTimestamp != nil {
+		return fmt.Errorf("required ValidatingAdmissionPolicyBinding %q is terminating", ManifestSyncPolicyName)
+	}
+	if binding.Spec.PolicyName != ManifestSyncPolicyName {
+		return fmt.Errorf("ValidatingAdmissionPolicyBinding %q references policy %q, expected %q",
+			ManifestSyncPolicyName, binding.Spec.PolicyName, ManifestSyncPolicyName)
+	}
+	if !slices.Contains(binding.Spec.ValidationActions, admissionv1.Deny) {
+		return fmt.Errorf("ValidatingAdmissionPolicyBinding %q must include Deny in validationActions", ManifestSyncPolicyName)
+	}
+	if binding.Spec.MatchResources != nil {
+		return fmt.Errorf("ValidatingAdmissionPolicyBinding %q must not narrow scope with matchResources", ManifestSyncPolicyName)
+	}
+	return nil
+}
+
+// checkForeignFieldOwnership inspects current's metadata.managedFields and
+// refuses field-ownership takeover if any non-subresource field manager other
+// than Talos's field manager (constants.KubernetesFieldManagerName) owns any
+// content field or label/annotation key set by desired.
+func checkForeignFieldOwnership(current, desired *unstructured.Unstructured) error {
+	if current == nil || desired == nil {
+		return nil
+	}
+	desiredLabels := desired.GetLabels()
+	desiredAnnotations := desired.GetAnnotations()
+	contentKeys := []string{
+		"data",
+		"binaryData",
+		"spec",
+		"rules",
+		"subjects",
+		"roleRef",
+		"automountServiceAccountToken",
+		"secrets",
+		"imagePullSecrets",
+	}
+
+	for _, mf := range current.GetManagedFields() {
+		if mf.Subresource != "" || mf.Manager == "" || mf.Manager == constants.KubernetesFieldManagerName {
+			continue
+		}
+		if mf.FieldsV1 == nil {
+			continue
+		}
+		rawFields := mf.FieldsV1.GetRawBytes()
+		if len(rawFields) == 0 {
+			continue
+		}
+		var root map[string]any
+		if err := json.Unmarshal(rawFields, &root); err != nil {
+			return fmt.Errorf("refusing field-ownership takeover on %s %s: unreadable managedFields for manager %q: %w",
+				desired.GetKind(), formatUnstructuredKey(desired), mf.Manager, err)
+		}
+		for _, k := range contentKeys {
+			desiredVal, exists := desired.Object[k]
+			if !exists {
+				continue
+			}
+			ownedField, owned := root["f:"+k]
+			if !owned {
+				continue
+			}
+			if k == "data" || k == "binaryData" {
+				if sub := overlappingOwnedMapKey(ownedField, desiredVal); sub != "" {
+					return fmt.Errorf("refusing field-ownership takeover on %s %s field %s.%s owned by manager %q (expected %q)",
+						desired.GetKind(), formatUnstructuredKey(desired), k, sub, mf.Manager, constants.KubernetesFieldManagerName)
+				}
+				continue
+			}
+			return fmt.Errorf("refusing field-ownership takeover on %s %s field %s owned by manager %q (expected %q)",
+				desired.GetKind(), formatUnstructuredKey(desired), k, mf.Manager, constants.KubernetesFieldManagerName)
+		}
+		if metaField, ok := root["f:metadata"].(map[string]any); ok {
+			if len(desiredLabels) > 0 {
+				if ownedLabels, ok := metaField["f:labels"]; ok {
+					if sub := overlappingOwnedStringMapKey(ownedLabels, desiredLabels); sub != "" {
+						return fmt.Errorf("refusing field-ownership takeover on %s %s label %q owned by manager %q (expected %q)",
+							desired.GetKind(), formatUnstructuredKey(desired), sub, mf.Manager, constants.KubernetesFieldManagerName)
+					}
+				}
+			}
+			if len(desiredAnnotations) > 0 {
+				if ownedAnns, ok := metaField["f:annotations"]; ok {
+					if sub := overlappingOwnedStringMapKey(ownedAnns, desiredAnnotations); sub != "" {
+						return fmt.Errorf("refusing field-ownership takeover on %s %s annotation %q owned by manager %q (expected %q)",
+							desired.GetKind(), formatUnstructuredKey(desired), sub, mf.Manager, constants.KubernetesFieldManagerName)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func overlappingOwnedMapKey(ownedField, desiredVal any) string {
+	desiredMap, ok := desiredVal.(map[string]any)
+	if !ok || len(desiredMap) == 0 {
+		return ""
+	}
+	ownedMap, ok := ownedField.(map[string]any)
+	if !ok {
+		return "*"
+	}
+	var hasSubkeys bool
+	keys := make([]string, 0, len(desiredMap))
+	for k := range desiredMap {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for ownedK := range ownedMap {
+		if strings.HasPrefix(ownedK, "f:") {
+			hasSubkeys = true
+			break
+		}
+	}
+	if !hasSubkeys {
+		// Whole map owned (e.g., {"f:data": {}}).
+		return keys[0]
+	}
+	for _, k := range keys {
+		if _, found := ownedMap["f:"+k]; found {
+			return k
+		}
+	}
+	return ""
+}
+
+func overlappingOwnedStringMapKey(ownedField any, desiredMap map[string]string) string {
+	ownedMap, ok := ownedField.(map[string]any)
+	if !ok {
+		return "*"
+	}
+	keys := make([]string, 0, len(desiredMap))
+	for k := range desiredMap {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var hasSubkeys bool
+	for ownedK := range ownedMap {
+		if strings.HasPrefix(ownedK, "f:") {
+			hasSubkeys = true
+			break
+		}
+	}
+	if !hasSubkeys {
+		return keys[0]
+	}
+	for _, k := range keys {
+		if _, found := ownedMap["f:"+k]; found {
+			return k
+		}
+	}
+	return ""
+}
+
+func formatUnstructuredKey(obj *unstructured.Unstructured) string {
+	if obj.GetNamespace() != "" {
+		return obj.GetNamespace() + "/" + obj.GetName()
+	}
+	return obj.GetName()
+}
+
+// preflightManifestSyncBatch verifies BEFORE the first live write that:
+//  1. every rendered object (and the SSA inventory ConfigMap when useSSA is
+//     true) already exists in the cluster — creating a brand-new bootstrap
+//     object requires a supervised manual step,
+//  2. no foreign field manager owns any field Talos would overwrite, and
+//  3. every object in the entire batch passes server-side dry-run validation
+//     (including schema, RBAC, ValidatingAdmissionPolicy, and non-forced SSA
+//     conflict checks).
+func preflightManifestSyncBatch(
+	ctx context.Context,
+	syncRestCfg *rest.Config,
+	syncCS kubernetes.Interface,
+	resolved []resolvedManifestTarget,
+	useSSA bool,
+) error {
+	if useSSA {
+		if _, err := syncCS.CoreV1().ConfigMaps(constants.KubernetesInventoryNamespace).Get(
+			ctx,
+			constants.KubernetesBootstrapManifestsInventoryName,
+			metav1.GetOptions{},
+		); err != nil {
+			if apierrors.IsNotFound(err) {
+				return fmt.Errorf("SSA inventory ConfigMap %s/%s does not exist; refusing to create missing bootstrap objects automatically (create it in a supervised manual step first)",
+					constants.KubernetesInventoryNamespace, constants.KubernetesBootstrapManifestsInventoryName)
+			}
+			return fmt.Errorf("get SSA inventory ConfigMap %s/%s: %w",
+				constants.KubernetesInventoryNamespace, constants.KubernetesBootstrapManifestsInventoryName, err)
 		}
 	}
 
-	for _, ra := range checks {
-		if err := requireSSAR(ctx, cs, ra); err != nil {
-			return nil, fmt.Errorf("rendered Talos bootstrap manifest target not permitted by manifest-sync RBAC: %w", err)
+	dynClient, err := dynamic.NewForConfig(syncRestCfg)
+	if err != nil {
+		return fmt.Errorf("create dynamic manifest-sync client for batch preflight: %w", err)
+	}
+
+	var missing []string
+	currents := make([]*unstructured.Unstructured, len(resolved))
+	for i, r := range resolved {
+		var dr dynamic.ResourceInterface
+		if r.namespaced {
+			dr = dynClient.Resource(r.gvr).Namespace(r.target.Namespace)
+		} else {
+			dr = dynClient.Resource(r.gvr)
+		}
+		cur, getErr := dr.Get(ctx, r.target.Name, metav1.GetOptions{})
+		if getErr != nil {
+			if apierrors.IsNotFound(getErr) {
+				missing = append(missing, r.target.String())
+				continue
+			}
+			return fmt.Errorf("preflight get %s: %w", r.target, getErr)
+		}
+		currents[i] = cur
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("rendered Talos bootstrap object(s) do not exist [%s]; refusing to create missing bootstrap objects automatically (provision them in a supervised manual step first)",
+			strings.Join(missing, ", "))
+	}
+
+	// checkForeignFieldOwnership has already verified that no non-Talos
+	// manager owns any rendered field; Force: true is required in SSA dry-run
+	// so objects originally created by Talos via legacy Update (manager
+	// "talos", operation Update) can migrate cleanly to SSA Apply (manager
+	// "talos", operation Apply) without self-conflicting.
+	forceTrue := true
+	for i, r := range resolved {
+		if err := checkForeignFieldOwnership(currents[i], r.obj); err != nil {
+			return err
+		}
+		var dr dynamic.ResourceInterface
+		if r.namespaced {
+			dr = dynClient.Resource(r.gvr).Namespace(r.target.Namespace)
+		} else {
+			dr = dynClient.Resource(r.gvr)
+		}
+		if useSSA {
+			dryObj := r.obj.DeepCopy()
+			anns := dryObj.GetAnnotations()
+			if anns == nil {
+				anns = map[string]string{}
+			}
+			anns[ssa.InventoryAnnotationKey] = constants.KubernetesBootstrapManifestsInventoryName
+			dryObj.SetAnnotations(anns)
+			payload, mErr := json.Marshal(dryObj.Object)
+			if mErr != nil {
+				return fmt.Errorf("marshal SSA dry-run payload for %s: %w", r.target, mErr)
+			}
+			if _, patchErr := dr.Patch(ctx, r.target.Name, types.ApplyPatchType, payload, metav1.PatchOptions{
+				FieldManager: constants.KubernetesFieldManagerName,
+				Force:        &forceTrue,
+				DryRun:       []string{metav1.DryRunAll},
+			}); patchErr != nil {
+				return fmt.Errorf("server-side dry-run SSA validation failed for %s: %w", r.target, patchErr)
+			}
+			continue
+		}
+
+		updateCopy := r.obj.DeepCopy()
+		updateCopy.SetResourceVersion(currents[i].GetResourceVersion())
+		if _, updErr := dr.Update(ctx, updateCopy, metav1.UpdateOptions{
+			FieldManager: constants.KubernetesFieldManagerName,
+			DryRun:       []string{metav1.DryRunAll},
+		}); updErr != nil {
+			return fmt.Errorf("server-side dry-run update validation failed for %s: %w", r.target, updErr)
 		}
 	}
-	return allowed, nil
+	return nil
 }
 
 // k8sMutationGuard wraps the controller's Kubernetes HTTP transport strictly
 // during the manifest-sync phase so:
-//   - DELETE is unconditionally refused (no delete, no prune),
+//   - DELETE and POST (create) are unconditionally refused (no delete, no
+//     prune, no collection create),
 //   - subresources and forbidden resources (Secrets, jita CRDs, admission
-//     policies, authentication APIs) are unconditionally refused,
-//   - every POST/PUT/PATCH target (including collection POST body metadata for
-//     both JSON and protobuf) must match the exact preflight-derived
+//     policies, authentication APIs) are unconditionally refused independently
+//     of allowedTargets,
+//   - every PUT/PATCH target must match the exact preflight-derived
 //     allowedTargets set,
 //   - every live (non-dryRun=All) write invokes onMutate to re-verify live
-//     authorization, grant expiry, and cluster health, and
-//   - GET /api/v1/nodes continues verifying the pinned cluster node set.
+//     authorization, grant expiry, and cluster health before sending the HTTP
+//     request, and
+//   - every committed live write (2xx response) is recorded so partial sync
+//     failures report the exact list of objects already applied.
+type appliedMutationLog struct {
+	mu      sync.Mutex
+	applied []k8sMutationTarget
+	seen    map[k8sMutationTarget]struct{}
+}
+
+func (l *appliedMutationLog) record(target k8sMutationTarget) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seen == nil {
+		l.seen = map[k8sMutationTarget]struct{}{}
+	}
+	if _, dup := l.seen[target]; dup {
+		return
+	}
+	l.seen[target] = struct{}{}
+	l.applied = append(l.applied, target)
+}
+
+func (l *appliedMutationLog) targets() []string {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, 0, len(l.applied))
+	for _, t := range l.applied {
+		out = append(out, t.String())
+	}
+	return out
+}
+
 type k8sMutationGuard struct {
 	base           http.RoundTripper
 	onMutate       func(context.Context) error
 	allowedTargets map[k8sMutationTarget]struct{}
-	pinnedNodes    *pinnedClusterNodes
+	appliedLog     *appliedMutationLog
 }
 
 func (g *k8sMutationGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	method := strings.ToUpper(req.Method)
 	isRead := method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+	var liveWriteTarget *k8sMutationTarget
 	if !isRead {
 		if method == http.MethodDelete {
 			return nil, fmt.Errorf("kubernetes DELETE %s is forbidden: manifest sync never deletes or prunes objects", req.URL.Path)
@@ -420,19 +810,11 @@ func (g *k8sMutationGuard) RoundTrip(req *http.Request) (*http.Response, error) 
 			return nil, fmt.Errorf("kubernetes %s %s is forbidden by controller guardrails (%s/%s subresource=%q)",
 				method, req.URL.Path, group, res, subres)
 		}
-		if method == http.MethodPost && name == "" {
-			objName, objNS, err := extractRequestObjectIdentity(req)
-			if err != nil {
-				return nil, fmt.Errorf("kubernetes POST %s rejected: %w", req.URL.Path, err)
-			}
-			if objName == "" {
-				return nil, fmt.Errorf("kubernetes POST %s rejected: missing metadata.name", req.URL.Path)
-			}
-			if ns != "" && objNS != "" && objNS != ns {
-				return nil, fmt.Errorf("kubernetes POST %s rejected: body metadata.namespace %q does not match path namespace %q",
-					req.URL.Path, objNS, ns)
-			}
-			name = objName
+		if method == http.MethodPost {
+			return nil, fmt.Errorf("kubernetes POST %s is forbidden: manifest sync updates existing named objects only and never creates new objects", req.URL.Path)
+		}
+		if name == "" {
+			return nil, fmt.Errorf("kubernetes %s %s is forbidden: missing target object name", method, req.URL.Path)
 		}
 		target := k8sMutationTarget{
 			Group:     group,
@@ -444,10 +826,13 @@ func (g *k8sMutationGuard) RoundTrip(req *http.Request) (*http.Response, error) 
 			return nil, fmt.Errorf("kubernetes %s %s targets unlisted object %s (outside preflight-verified Talos bootstrap manifests)",
 				method, req.URL.Path, target)
 		}
-		if req.URL.Query().Get("dryRun") != "All" && g.onMutate != nil {
-			if err := g.onMutate(req.Context()); err != nil {
-				return nil, fmt.Errorf("mutation-boundary check failed before kubernetes %s %s: %w", method, req.URL.Path, err)
+		if req.URL.Query().Get("dryRun") != metav1.DryRunAll {
+			if g.onMutate != nil {
+				if err := g.onMutate(req.Context()); err != nil {
+					return nil, fmt.Errorf("mutation-boundary check failed before kubernetes %s %s: %w", method, req.URL.Path, err)
+				}
 			}
+			liveWriteTarget = &target
 		}
 	}
 
@@ -455,28 +840,8 @@ func (g *k8sMutationGuard) RoundTrip(req *http.Request) (*http.Response, error) 
 	if err != nil {
 		return nil, err
 	}
-
-	watchParam := strings.ToLower(req.URL.Query().Get("watch"))
-	isNonWatchNodeList := path.Clean(req.URL.Path) == "/api/v1/nodes" &&
-		(watchParam == "" || watchParam == "false" || watchParam == "0")
-	if method == http.MethodGet &&
-		isNonWatchNodeList &&
-		g.pinnedNodes != nil &&
-		resp.StatusCode == http.StatusOK &&
-		resp.Body != nil {
-		bodyBytes, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, fmt.Errorf("read Kubernetes node list for scope verification: %w", readErr)
-		}
-		list, decErr := decodeK8sNodeList(resp.Header.Get("Content-Type"), bodyBytes)
-		if decErr != nil {
-			return nil, fmt.Errorf("decode Kubernetes node list for scope verification: %w", decErr)
-		}
-		if vErr := g.pinnedNodes.verifyNodeList(list, req.URL.Query().Get("labelSelector")); vErr != nil {
-			return nil, vErr
-		}
-		resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	if liveWriteTarget != nil && resp != nil && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		g.appliedLog.record(*liveWriteTarget)
 	}
 	return resp, nil
 }
@@ -518,63 +883,11 @@ func parseK8sAPIPath(rawPath string) (group, res, ns, name, subres string, ok bo
 	return group, res, ns, name, subres, true
 }
 
-func extractRequestObjectIdentity(req *http.Request) (name, namespace string, err error) {
-	if req.Body == nil {
-		return "", "", errors.New("empty request body")
-	}
-	bodyBytes, err := io.ReadAll(req.Body)
-	_ = req.Body.Close()
-	if err != nil {
-		return "", "", fmt.Errorf("read request body: %w", err)
-	}
-	req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(bodyBytes)), nil
-	}
-
-	mediaType := "application/json"
-	if ct := strings.TrimSpace(req.Header.Get("Content-Type")); ct != "" {
-		if mt, _, pErr := mime.ParseMediaType(ct); pErr == nil && mt != "" {
-			mediaType = mt
-		}
-	}
-
-	if mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") {
-		var metaObj struct {
-			Metadata struct {
-				Name      string `json:"name"`
-				Namespace string `json:"namespace"`
-			} `json:"metadata"`
-		}
-		if err := json.Unmarshal(bodyBytes, &metaObj); err != nil {
-			return "", "", fmt.Errorf("decode JSON object metadata: %w", err)
-		}
-		return metaObj.Metadata.Name, metaObj.Metadata.Namespace, nil
-	}
-
-	info, found := runtime.SerializerInfoForMediaType(k8sscheme.Codecs.SupportedMediaTypes(), mediaType)
-	if !found {
-		return "", "", fmt.Errorf("unsupported request Content-Type %q", req.Header.Get("Content-Type"))
-	}
-	obj, _, err := info.Serializer.Decode(bodyBytes, nil, nil)
-	if err != nil {
-		var partial metav1.PartialObjectMetadata
-		if _, _, pErr := info.Serializer.Decode(bodyBytes, nil, &partial); pErr == nil {
-			return partial.Name, partial.Namespace, nil
-		}
-		return "", "", fmt.Errorf("decode %s object metadata: %w", mediaType, err)
-	}
-	accessor, err := meta.Accessor(obj)
-	if err != nil {
-		return "", "", fmt.Errorf("extract metadata from decoded object: %w", err)
-	}
-	return accessor.GetName(), accessor.GetNamespace(), nil
-}
-
 // syncBootstrapManifestsSSA runs Talos >= 1.13 Server-Side Apply manifest sync
-// using DirectClusterReader for kstatus waits so StatusPoller uses named GETs
-// rather than cluster-wide LISTs on ClusterRoles, ClusterRoleBindings, and
-// ConfigMaps, while enforcing NoPrune: true.
+// using DirectClusterReader for staged ClusterRole waits so StatusPoller uses
+// named GETs rather than cluster-wide LISTs, while enforcing NoPrune: true.
+// CoreDNS Deployment readiness is verified unconditionally afterward by
+// waitCoreDNSReady.
 func syncBootstrapManifestsSSA(
 	ctx context.Context,
 	objects []*unstructured.Unstructured,
@@ -614,12 +927,79 @@ func syncBootstrapManifestsSSA(
 	}
 
 	ssacli.LogApplyResults(ctx, changes, mgr, logf)
+	return nil
+}
 
-	return ssacli.Wait(ctx, changes, logf, mgr, ssa.WaitOptions{
-		Interval: waitInterval,
-		Timeout:  manifestSyncReconcileTimeout,
-		FailFast: true,
-	})
+// waitCoreDNSReady polls Deployment kube-system/coredns until it is Available
+// with all updated replicas ready (even when manifest sync made no changes).
+func waitCoreDNSReady(ctx context.Context, syncCS kubernetes.Interface, pollInterval time.Duration) error {
+	waitInterval := defaultSSAWaitInterval
+	if pollInterval > 0 && pollInterval < waitInterval {
+		waitInterval = pollInterval
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, manifestSyncReconcileTimeout)
+	defer cancel()
+
+	var lastDiag string
+	check := func() (bool, error) {
+		dep, err := syncCS.AppsV1().Deployments(kubeSystemNamespace).Get(waitCtx, "coredns", metav1.GetOptions{})
+		if err != nil {
+			return false, fmt.Errorf("get Deployment %s/coredns for readiness check: %w", kubeSystemNamespace, err)
+		}
+		want := int32(1)
+		if dep.Spec.Replicas != nil {
+			want = *dep.Spec.Replicas
+		}
+		var availTrue bool
+		for _, cond := range dep.Status.Conditions {
+			if cond.Type == appsv1.DeploymentAvailable && cond.Status == corev1.ConditionTrue {
+				availTrue = true
+				break
+			}
+		}
+		if want >= 1 &&
+			dep.Status.ObservedGeneration >= dep.Generation &&
+			dep.Status.UpdatedReplicas >= want &&
+			dep.Status.ReadyReplicas >= want &&
+			dep.Status.AvailableReplicas >= want &&
+			availTrue {
+			return true, nil
+		}
+		lastDiag = fmt.Sprintf("observedGeneration=%d/%d updated=%d/%d ready=%d/%d available=%d/%d Available=%v",
+			dep.Status.ObservedGeneration, dep.Generation,
+			dep.Status.UpdatedReplicas, want,
+			dep.Status.ReadyReplicas, want,
+			dep.Status.AvailableReplicas, want,
+			availTrue)
+		return false, nil
+	}
+
+	if ok, err := check(); err != nil {
+		return err
+	} else if ok {
+		return nil
+	}
+
+	ticker := time.NewTicker(waitInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitCtx.Done():
+			if lastDiag != "" {
+				return fmt.Errorf("deployment %s/coredns did not become Available with updated replicas (%s): %w",
+					kubeSystemNamespace, lastDiag, waitCtx.Err())
+			}
+			return fmt.Errorf("deployment %s/coredns readiness check failed: %w", kubeSystemNamespace, waitCtx.Err())
+		case <-ticker.C:
+			ok, err := check()
+			if err != nil {
+				return err
+			}
+			if ok {
+				return nil
+			}
+		}
+	}
 }
 
 func newDirectSSAManager(
@@ -688,13 +1068,37 @@ func (r *directResourceManager) Get(ctx context.Context, objMeta object.ObjMetad
 	return obj, nil
 }
 
+// validateManifestSyncTokenResponse verifies that a returned TokenRequest
+// carries a non-empty token and expirationTimestamp that neither exceeds the
+// grant expiry (zero allowance) nor exceeds the 10-minute + skew budget cap.
+func validateManifestSyncTokenResponse(tr *authenticationv1.TokenRequest, now, grantExpiresAt time.Time) error {
+	if tr == nil || tr.Status.Token == "" {
+		return fmt.Errorf("TokenRequest for %s/%s returned empty token", ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName)
+	}
+	if tr.Status.ExpirationTimestamp.IsZero() {
+		return fmt.Errorf("TokenRequest for %s/%s returned zero expirationTimestamp", ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName)
+	}
+	if tr.Status.ExpirationTimestamp.After(grantExpiresAt) {
+		return fmt.Errorf("TokenRequest for %s/%s returned expiration %s past grant expiry %s",
+			ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName,
+			tr.Status.ExpirationTimestamp.UTC().Format(time.RFC3339), grantExpiresAt.UTC().Format(time.RFC3339))
+	}
+	maxAllowedExp := now.Add(manifestSyncTokenDuration + manifestSyncTokenSkewBudget)
+	if tr.Status.ExpirationTimestamp.After(maxAllowedExp) {
+		return fmt.Errorf("TokenRequest for %s/%s returned expiration %s exceeding %s cap",
+			ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName,
+			tr.Status.ExpirationTimestamp.UTC().Format(time.RFC3339), manifestSyncTokenDuration)
+	}
+	return nil
+}
+
 // mintManifestSyncRestConfig mints a short-lived bound ServiceAccount token
 // via TokenRequest strictly for the dedicated jita-system/jita-talos-manifest-sync
-// ServiceAccount. Expiration is capped at 10 minutes (Kubernetes's TokenRequest
-// minimum) and never allowed to extend past grantExpiresAt; if less than 10m
-// remain on the approved grant, minting fails closed. The returned *rest.Config
-// is built from rest.AnonymousClientConfig so none of jita-talos-provider's
-// own credentials or impersonation settings are carried over.
+// ServiceAccount. It requests exactly 600s (Kubernetes's minimum), budgets
+// clock skew before issuing (refusing if less than 10m15s remain on the grant),
+// and rejects any returned expiration past grantExpiresAt with zero allowance.
+// The returned *rest.Config is built from rest.AnonymousClientConfig so none of
+// jita-talos-provider's own credentials or impersonation settings carry over.
 func mintManifestSyncRestConfig(
 	ctx context.Context,
 	providerCfg *rest.Config,
@@ -711,9 +1115,10 @@ func mintManifestSyncRestConfig(
 	if rem <= 0 {
 		return nil, fmt.Errorf("%w: grant expired before minting manifest-sync token", errRequestCancelled)
 	}
-	if rem < manifestSyncTokenDuration {
-		return nil, fmt.Errorf("remaining grant lifetime (%s) is shorter than Kubernetes minimum %s TokenRequest expiration; refusing to mint a manifest-sync token that outlives the grant",
-			rem.Truncate(time.Second), manifestSyncTokenDuration)
+	minRequired := manifestSyncTokenDuration + manifestSyncTokenSkewBudget
+	if rem < minRequired {
+		return nil, fmt.Errorf("remaining grant lifetime (%s) is shorter than Kubernetes minimum %s TokenRequest expiration plus %s skew budget; refusing to mint a manifest-sync token that could outlive the grant",
+			rem.Truncate(time.Second), manifestSyncTokenDuration, manifestSyncTokenSkewBudget)
 	}
 
 	provCS, err := kubernetes.NewForConfig(providerCfg)
@@ -735,47 +1140,65 @@ func mintManifestSyncRestConfig(
 	if err != nil {
 		return nil, fmt.Errorf("mint TokenRequest for %s/%s: %w", ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName, err)
 	}
-	if tr.Status.Token == "" {
-		return nil, fmt.Errorf("TokenRequest for %s/%s returned empty token", ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName)
-	}
-	if tr.Status.ExpirationTimestamp.IsZero() {
-		return nil, fmt.Errorf("TokenRequest for %s/%s returned zero expirationTimestamp", ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName)
-	}
-	maxAllowedExp := now.Add(manifestSyncTokenDuration + manifestSyncTokenClockSkew)
-	if tr.Status.ExpirationTimestamp.After(maxAllowedExp) {
-		return nil, fmt.Errorf("TokenRequest for %s/%s returned expiration %s exceeding %s cap",
-			ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName,
-			tr.Status.ExpirationTimestamp.UTC().Format(time.RFC3339), manifestSyncTokenDuration)
-	}
-	if tr.Status.ExpirationTimestamp.After(grantExpiresAt.Add(manifestSyncTokenClockSkew)) {
-		return nil, fmt.Errorf("TokenRequest for %s/%s returned expiration %s past grant expiry %s",
-			ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName,
-			tr.Status.ExpirationTimestamp.UTC().Format(time.RFC3339), grantExpiresAt.UTC().Format(time.RFC3339))
+	if err := validateManifestSyncTokenResponse(tr, now, grantExpiresAt); err != nil {
+		return nil, err
 	}
 
 	syncCfg := rest.AnonymousClientConfig(providerCfg)
 	syncCfg.BearerToken = tr.Status.Token
+	syncCfg.UserAgent = constants.KubernetesFieldManagerName
 	return syncCfg, nil
+}
+
+// preflightManifestSyncBeforeDispatch lists COSI controlplane/Manifests from
+// the first pinned control-plane node and validates every rendered object
+// against the supported allowlist and live cluster discovery BEFORE any
+// control-plane or kubelet ApplyConfiguration mutation is dispatched.
+func (c *liveClient) preflightManifestSyncBeforeDispatch(
+	ctx context.Context,
+	kubeClient kubernetes.Interface,
+	cpRaw *talosclient.Client,
+	payloadPolicy *upgradeK8sPayloadPolicy,
+	controlPlaneNode string,
+) error {
+	var objects []*unstructured.Unstructured
+	if err := func() error {
+		if c.guard != nil {
+			defer c.guard.withOperationPolicy(rpcOpUpgradeK8sManifestSync, payloadPolicy, nil)()
+		}
+		var fetchErr error
+		objects, fetchErr = fetchFilteredBootstrapManifests(ctx, cpRaw, controlPlaneNode)
+		return fetchErr
+	}(); err != nil {
+		return err
+	}
+	_, _, err := validateManifestSyncObjects(kubeClient, objects)
+	return err
 }
 
 // syncBootstrapManifests executes the manifest-sync step strictly after all
 // control-plane static pods and kubelets have converged:
-//  1. re-verifies live authorization and mints a short-lived (<= 10m, never
-//     past grant expiry) TokenRequest *rest.Config for
-//     jita-system/jita-talos-manifest-sync via req.MintManifestSyncConfig,
+//  1. re-verifies live authorization and the manifest-sync
+//     ValidatingAdmissionPolicy, and mints a 600s TokenRequest *rest.Config
+//     for jita-system/jita-talos-manifest-sync via req.MintManifestSyncConfig,
 //  2. lists COSI controlplane/Manifests under rpcOpUpgradeK8sManifestSync,
-//     filtering out ONLY 00-kubelet-bootstrapping-token,
+//     filtering out ONLY 00-kubelet-bootstrapping-token and
+//     02-kubeconfig-in-cluster,
 //  3. validates the exact supported (GVK, namespace, name) allowlist, strict
-//     live discovery, and SSAR as the sync SA (failing closed on any Secret,
-//     unserved API version, or unlisted/new Talos manifest),
-//  4. executes legacy or SSA sync (NoPrune: true) through k8sMutationGuard
-//     using ONLY the dedicated sync SA's *rest.Config.
+//     live discovery, and named SSAR as the sync SA (failing closed on any
+//     Secret, unserved API version, or unlisted/new Talos manifest),
+//  4. verifies before the first live write that every target object (and SSA
+//     inventory when useSSA) already exists, that no foreign field manager
+//     owns rendered fields, and that the whole batch passes server-side
+//     dry-run validation,
+//  5. executes legacy or SSA sync (NoPrune: true) through k8sMutationGuard
+//     (reporting all already-applied targets on any post-first-write failure),
+//  6. waits unconditionally for Deployment kube-system/coredns to be Available
+//     with updated replicas, even when nothing changed.
 func (c *liveClient) syncBootstrapManifests(
 	ctx context.Context,
 	req UpgradeK8sRequest,
-	_ kubernetes.Interface,
 	cpRaw *talosclient.Client,
-	pinned *pinnedClusterNodes,
 	payloadPolicy *upgradeK8sPayloadPolicy,
 	controlPlaneNode string,
 	useSSA bool,
@@ -820,11 +1243,16 @@ func (c *liveClient) syncBootstrapManifests(
 		return notDispatched(fmt.Errorf("create manifest-sync Kubernetes client: %w", err))
 	}
 
-	allowedTargets, err := preflightManifestSyncRBAC(ctx, syncCS, objects, useSSA)
+	resolved, allowedTargets, err := preflightManifestSyncRBAC(ctx, syncCS, objects, useSSA)
 	if err != nil {
 		return notDispatched(err)
 	}
 
+	if err := preflightManifestSyncBatch(ctx, syncRestCfg, syncCS, resolved, useSSA); err != nil {
+		return notDispatched(err)
+	}
+
+	appliedLog := &appliedMutationLog{}
 	guardedCfg := rest.CopyConfig(syncRestCfg)
 	defer func() {
 		guardedCfg.BearerToken = ""
@@ -834,12 +1262,39 @@ func (c *liveClient) syncBootstrapManifests(
 			base:           rt,
 			onMutate:       req.AuthorizeMutation,
 			allowedTargets: allowedTargets,
-			pinnedNodes:    pinned,
+			appliedLog:     appliedLog,
 		}
 	})
 
+	var syncErr error
 	if useSSA {
-		return syncBootstrapManifestsSSA(ctx, objects, guardedCfg, c.convergencePollInterval, logf)
+		syncErr = syncBootstrapManifestsSSA(ctx, objects, guardedCfg, c.convergencePollInterval, logf)
+	} else {
+		syncErr = manifests.SyncWithLog(ctx, objects, guardedCfg, false, logf)
 	}
-	return manifests.SyncWithLog(ctx, objects, guardedCfg, false, logf)
+	if syncErr != nil {
+		applied := appliedLog.targets()
+		if len(applied) > 0 {
+			return fmt.Errorf("manifest sync failed after applying [%s]: %w", strings.Join(applied, ", "), syncErr)
+		}
+		return notDispatched(syncErr)
+	}
+
+	hasCoreDNSDep := false
+	for _, r := range resolved {
+		if r.target.Group == "apps" && r.target.Resource == "deployments" && r.target.Namespace == kubeSystemNamespace && r.target.Name == "coredns" {
+			hasCoreDNSDep = true
+			break
+		}
+	}
+	if hasCoreDNSDep {
+		if err := waitCoreDNSReady(ctx, syncCS, c.convergencePollInterval); err != nil {
+			applied := appliedLog.targets()
+			if len(applied) > 0 {
+				return fmt.Errorf("manifest sync applied [%s] but CoreDNS readiness check failed: %w", strings.Join(applied, ", "), err)
+			}
+			return err
+		}
+	}
+	return nil
 }

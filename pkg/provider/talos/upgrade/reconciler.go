@@ -1798,6 +1798,19 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 	if err := r.checkMutualExclusion(ctx, u); err != nil {
 		return err
 	}
+	if !u.Spec.UpgradeK8s.DryRun {
+		rem := liveAuth.expiresAt.Sub(r.now())
+		if rem < minLiveUpgradeK8sDispatchRemaining {
+			return r.persistFailure(ctx, u, fmt.Errorf(
+				"remaining grant lifetime (%s) is shorter than the %s minimum required before dispatching live UpgradeK8s (control-plane rollout plus manifest sync)",
+				rem.Truncate(time.Second), minLiveUpgradeK8sDispatchRemaining))
+		}
+		if cfg := r.kubeConfig(); cfg != nil {
+			if err := verifyManifestSyncAdmissionPolicy(ctx, cfg); err != nil {
+				return r.persistFailure(ctx, u, fmt.Errorf("manifest-sync admission policy preflight failed before UpgradeK8s dispatch: %w", err))
+			}
+		}
+	}
 
 	u.Status.CurrentNode = nodeName
 	u.Status.Message = fmt.Sprintf("upgrading Kubernetes control-plane static pods, kubelets, and bootstrap manifests to %s", targetVer)
@@ -3960,6 +3973,9 @@ func (r *Reconciler) mintManifestSyncConfig(ctx context.Context, u *v1alpha1.Tal
 	now := r.now()
 	if !now.Before(liveAuth.expiresAt) {
 		return nil, fmt.Errorf("%w: grant expired before minting manifest-sync token", errRequestCancelled)
+	}
+	if err := verifyManifestSyncAdmissionPolicy(ctx, r.kubeConfig()); err != nil {
+		return nil, err
 	}
 	return mintManifestSyncRestConfig(ctx, r.kubeConfig(), now, liveAuth.expiresAt)
 }

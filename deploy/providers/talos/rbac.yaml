@@ -237,6 +237,17 @@ rules:
       - selfsubjectaccessreviews
     verbs:
       - create
+  # Verify the manifest-sync ValidatingAdmissionPolicy and its binding exist
+  # with Deny/Fail enforcement before dispatching UpgradeK8s or minting tokens.
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    resourceNames:
+      - jita-talos-provider-manifest-sync
+    verbs:
+      - get
   - apiGroups:
       - jita.axolotl.cloud
     resources:
@@ -309,10 +320,13 @@ subjects:
 ---
 # Cluster-scoped narrow manifest-sync RBAC for the dedicated
 # jita-system/jita-talos-manifest-sync ServiceAccount.
-# Exact object names, ClusterRole rules, ClusterRoleBinding subjects/roleRef,
-# and ownerReference immutability are additionally enforced inside
-# kube-apiserver by ValidatingAdmissionPolicy jita-talos-provider-manifest-sync.
-# No delete, no secrets, no writes in jita-system, and no escalate verb
+# Exact object names, ClusterRole rules and labels, ClusterRoleBinding
+# subjects/roleRef, and ownerReference immutability are additionally enforced
+# inside kube-apiserver by ValidatingAdmissionPolicy
+# jita-talos-provider-manifest-sync.
+# Zero collection create permissions: all synced bootstrap objects must already
+# exist (creating a brand-new bootstrap object requires a supervised manual
+# step). No delete, no secrets, no writes in jita-system, and no escalate verb
 # (read-only rules matching system:coredns and system:talos-nodes satisfy
 # Kubernetes RBAC escalation prevention; bind is pinned by resourceNames to the
 # five Talos-rendered bootstrap ClusterRoles).
@@ -330,16 +344,6 @@ rules:
       - kube-system
     verbs:
       - get
-  # Collection create required when creating missing bootstrap RBAC objects
-  # (Kubernetes RBAC cannot scope create by resourceNames; exact names and
-  # contents are enforced by the jita-talos-provider-manifest-sync VAP).
-  - apiGroups:
-      - rbac.authorization.k8s.io
-    resources:
-      - clusterroles
-      - clusterrolebindings
-    verbs:
-      - create
   - apiGroups:
       - rbac.authorization.k8s.io
     resources:
@@ -416,39 +420,23 @@ subjects:
 ---
 # kube-system narrow manifest-sync RBAC for the dedicated
 # jita-system/jita-talos-manifest-sync ServiceAccount.
-# Bound strictly inside kube-system; grants nothing in jita-system, no delete,
-# and no secrets. Exact object names, CoreDNS pod-spec constraints, and
-# ownerReference immutability are additionally enforced by
+# Bound strictly inside kube-system; every rule is pinned by resourceNames with
+# zero collection create permissions (missing objects require a supervised
+# manual step), nothing in jita-system, no kubeconfig-in-cluster access, no
+# delete, and no secrets. Exact object contents, CoreDNS pod-spec and Service
+# constraints, and ownerReference immutability are additionally enforced by
 # ValidatingAdmissionPolicy jita-talos-provider-manifest-sync.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: jita-talos-provider-manifest-sync-kube-system
 rules:
-  # Collection create required for missing bootstrap objects and the SSA
-  # inventory ConfigMap (exact names and pod specs are enforced by the
-  # jita-talos-provider-manifest-sync ValidatingAdmissionPolicy).
-  - apiGroups:
-      - ""
-    resources:
-      - configmaps
-      - serviceaccounts
-      - services
-    verbs:
-      - create
-  - apiGroups:
-      - apps
-    resources:
-      - deployments
-    verbs:
-      - create
   - apiGroups:
       - ""
     resources:
       - configmaps
     resourceNames:
       - coredns
-      - kubeconfig-in-cluster
       - talos-bootstrap-manifests-inventory
     verbs:
       - get
@@ -484,21 +472,6 @@ rules:
       - get
       - patch
       - update
-  # Read-only Pod and ReplicaSet access for kstatus Deployment rollout
-  # convergence waits during SSA manifest sync.
-  - apiGroups:
-      - ""
-    resources:
-      - pods
-    verbs:
-      - get
-  - apiGroups:
-      - apps
-    resources:
-      - replicasets
-    verbs:
-      - get
-      - list
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

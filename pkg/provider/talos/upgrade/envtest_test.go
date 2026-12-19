@@ -1346,14 +1346,29 @@ cluster:
 	}
 	assertOnlySSARNonReads("after aborted pre-kubelet rollout")
 
-	// Ensure the dedicated jita-system/jita-talos-manifest-sync ServiceAccount
-	// exists; deploy/providers/talos/rbac.yaml statically binds its narrow
-	// manifest-sync roles, bounded by the manifest-sync ValidatingAdmissionPolicy.
+	// Pre-seed the existing Talos-managed coredns and SSA inventory ConfigMaps
+	// (zero collection create permissions; missing objects require a manual step).
+	if err := admin.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
+		Data:       map[string]string{"Corefile": ".:53 {\n    errors\n}\n"},
+	}, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
+		t.Fatalf("seed coredns ConfigMap: %v", err)
+	}
+	if err := admin.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      constants.KubernetesBootstrapManifestsInventoryName,
+			Namespace: constants.KubernetesInventoryNamespace,
+		},
+	}, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
+		t.Fatalf("seed SSA inventory ConfigMap: %v", err)
+	}
+
 	syncSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: ManifestSyncServiceAccountName, Namespace: ManifestSyncServiceAccountNamespace}}
 	if err := admin.Create(ctx, syncSA); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatalf("create manifest-sync SA: %v", err)
 	}
 	syncSACfg := rest.CopyConfig(cfg)
+	syncSACfg.UserAgent = constants.KubernetesFieldManagerName
 	syncSACfg.Impersonate = rest.ImpersonationConfig{
 		UserName: ManifestSyncUsername,
 		Groups:   []string{"system:authenticated", "system:serviceaccounts", "system:serviceaccounts:jita-system"},
@@ -1369,6 +1384,9 @@ cluster:
 	// manifest-sync step, filters out 00-kubelet-bootstrapping-token Secret,
 	// syncs coredns ConfigMap + SSA inventory ConfigMap with NoPrune: true,
 	// and leaves unrelated objects intact.
+	listMu.Lock()
+	listsBeforeStep3 := cosiListCalls
+	listMu.Unlock()
 	var authMu sync.Mutex
 	var fullAuthCalls int
 	fullReq := req
@@ -1396,10 +1414,10 @@ cluster:
 		t.Fatalf("expected manifest-sync token minted once, got %d", syncTokenMints)
 	}
 	listMu.Lock()
-	gotLists := cosiListCalls
+	gotLists := cosiListCalls - listsBeforeStep3
 	listMu.Unlock()
-	if gotLists != 1 {
-		t.Fatalf("expected exactly 1 COSI List call during SSA manifest sync, got %d", gotLists)
+	if gotLists != 2 {
+		t.Fatalf("expected 2 COSI List calls during SSA UpgradeK8s (pre-dispatch + sync boundary), got %d", gotLists)
 	}
 	var bootSec corev1.Secret
 	if getErr := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "bootstrap-token-abcdef"}, &bootSec); !apierrors.IsNotFound(getErr) {

@@ -15,6 +15,10 @@
     "namespace": "kube-system"
   },
   "spec": {
+    "clusterIP": "10.96.0.10",
+    "clusterIPs": [
+      "10.96.0.10"
+    ],
     "internalTrafficPolicy": "Cluster",
     "ipFamilies": [
       "IPv4"

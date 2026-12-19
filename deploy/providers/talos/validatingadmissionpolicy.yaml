@@ -153,8 +153,8 @@ spec:
     - expression: >-
         variables.isDelete || !variables.isConfigMap ||
         (request.?namespace.orValue('') == 'kube-system' &&
-         object.metadata.name in ['coredns', 'kubeconfig-in-cluster', 'talos-bootstrap-manifests-inventory'])
-      message: "jita-talos-manifest-sync may write only the Talos bootstrap ConfigMaps in kube-system"
+         object.metadata.name in ['coredns', 'talos-bootstrap-manifests-inventory'])
+      message: "jita-talos-manifest-sync may write only the Talos bootstrap ConfigMaps (coredns, talos-bootstrap-manifests-inventory) in kube-system"
     - expression: >-
         variables.isDelete || !variables.isServiceAccount ||
         (request.?namespace.orValue('') == 'kube-system' && object.metadata.name == 'coredns')
@@ -164,9 +164,40 @@ spec:
         (request.?namespace.orValue('') == 'kube-system' && object.metadata.name == 'kube-dns')
       message: "jita-talos-manifest-sync may write only Service kube-system/kube-dns"
     - expression: >-
+        variables.isDelete || !variables.isService || (
+          has(object.spec) &&
+          object.spec.?type.orValue('ClusterIP') == 'ClusterIP' &&
+          object.spec.?selector.orValue({}) == {'k8s-app': 'kube-dns'} &&
+          size(object.spec.?externalIPs.orValue([])) == 0 &&
+          object.spec.?externalName.orValue('') == '' &&
+          size(object.spec.?ports.orValue([])) >= 2 &&
+          size(object.spec.?ports.orValue([])) <= 3 &&
+          object.spec.ports.all(p,
+            p.?nodePort.orValue(0) == 0 &&
+            (
+              (p.port == 53 && p.?protocol.orValue('TCP') == 'UDP' && string(p.?targetPort.orValue(53)) in ['53', 'dns']) ||
+              (p.port == 53 && p.?protocol.orValue('TCP') == 'TCP' && string(p.?targetPort.orValue(53)) in ['53', 'dns-tcp']) ||
+              (p.port == 9153 && p.?protocol.orValue('TCP') == 'TCP' && string(p.?targetPort.orValue(9153)) in ['9153', 'metrics'])
+            )) &&
+          object.spec.ports.exists(p, p.port == 53 && p.?protocol.orValue('TCP') == 'UDP') &&
+          object.spec.ports.exists(p, p.port == 53 && p.?protocol.orValue('TCP') == 'TCP')
+        )
+      message: "Service kube-system/kube-dns must be ClusterIP selecting k8s-app=kube-dns with only ports 53/UDP, 53/TCP, and optional 9153/TCP"
+    - expression: >-
         variables.isDelete || !variables.isDeployment ||
         (request.?namespace.orValue('') == 'kube-system' && object.metadata.name == 'coredns')
       message: "jita-talos-manifest-sync may write only Deployment kube-system/coredns"
+    - expression: >-
+        variables.isDelete || !variables.isDeployment || (
+          has(object.spec) &&
+          object.spec.?replicas.orValue(1) >= 1 &&
+          has(object.spec.selector) &&
+          size(object.spec.selector.?matchExpressions.orValue([])) == 0 &&
+          object.spec.selector.?matchLabels.orValue({}) == {'k8s-app': 'kube-dns'} &&
+          has(object.spec.template) &&
+          object.spec.template.?metadata.?labels.orValue({}) == object.spec.selector.matchLabels
+        )
+      message: "Deployment kube-system/coredns must set replicas >= 1 and match Pod template labels exactly to selector k8s-app=kube-dns"
     - expression: >-
         variables.isDelete || !variables.isDeployment || (
           has(object.spec) &&
@@ -207,9 +238,22 @@ spec:
             c.name == 'coredns' &&
             c.image.matches('^registry\\.k8s\\.io/coredns/[a-zA-Z0-9._-]+(:[a-zA-Z0-9._-]+)?(@sha256:[0-9a-f]{64})?$') &&
             size(c.?envFrom.orValue([])) == 0 &&
-            c.?env.orValue([]).all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)))
+            c.?env.orValue([]).all(e,
+              !has(e.valueFrom) || (
+                !has(e.valueFrom.secretKeyRef) &&
+                !has(e.valueFrom.fieldRef) &&
+                !has(e.valueFrom.resourceFieldRef) &&
+                has(e.valueFrom.configMapKeyRef) &&
+                e.valueFrom.configMapKeyRef.?name.orValue('') == 'coredns'
+              )) &&
+            c.?livenessProbe.?httpGet.?host.orValue('') == '' &&
+            c.?livenessProbe.?tcpSocket.?host.orValue('') == '' &&
+            c.?readinessProbe.?httpGet.?host.orValue('') == '' &&
+            c.?readinessProbe.?tcpSocket.?host.orValue('') == '' &&
+            c.?startupProbe.?httpGet.?host.orValue('') == '' &&
+            c.?startupProbe.?tcpSocket.?host.orValue('') == '')
         )
-      message: "Deployment kube-system/coredns must have a single coredns container running a registry.k8s.io/coredns image without envFrom or secretKeyRef"
+      message: "Deployment kube-system/coredns must have a single coredns container running a registry.k8s.io/coredns image with no probe host, no envFrom, and valueFrom limited to ConfigMap coredns"
     - expression: >-
         variables.isDelete || !variables.isDeployment || (
           has(object.spec) &&
@@ -237,6 +281,9 @@ spec:
         variables.isDelete || !variables.isClusterRole || (
           object.metadata.name in ['system:coredns', 'system:talos-nodes'] &&
           !has(object.aggregationRule) &&
+          object.metadata.?labels.orValue({}).all(k,
+            k == 'kubernetes.io/bootstrapping' &&
+            object.metadata.labels[k] == 'rbac-defaults') &&
           object.?rules.orValue([]).all(r,
             size(r.?resourceNames.orValue([])) == 0 &&
             size(r.?nonResourceURLs.orValue([])) == 0) &&
