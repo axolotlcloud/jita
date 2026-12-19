@@ -3970,12 +3970,14 @@ func (r *Reconciler) mintManifestSyncConfig(ctx context.Context, u *v1alpha1.Tal
 	if err != nil {
 		return nil, err
 	}
+	if err := verifyManifestSyncAdmissionPolicy(ctx, r.kubeConfig()); err != nil {
+		return nil, err
+	}
+	// Sample the clock immediately before issuance (after policy GETs) so
+	// admission-policy round-trip latency cannot eat into the skew budget.
 	now := r.now()
 	if !now.Before(liveAuth.expiresAt) {
 		return nil, fmt.Errorf("%w: grant expired before minting manifest-sync token", errRequestCancelled)
-	}
-	if err := verifyManifestSyncAdmissionPolicy(ctx, r.kubeConfig()); err != nil {
-		return nil, err
 	}
 	return mintManifestSyncRestConfig(ctx, r.kubeConfig(), now, liveAuth.expiresAt)
 }

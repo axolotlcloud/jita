@@ -237,6 +237,7 @@ spec:
           object.spec.template.spec.containers.all(c,
             c.name == 'coredns' &&
             c.image.matches('^registry\\.k8s\\.io/coredns/[a-zA-Z0-9._-]+(:[a-zA-Z0-9._-]+)?(@sha256:[0-9a-f]{64})?$') &&
+            !has(c.lifecycle) &&
             size(c.?envFrom.orValue([])) == 0 &&
             c.?env.orValue([]).all(e,
               !has(e.valueFrom) || (
@@ -253,7 +254,7 @@ spec:
             c.?startupProbe.?httpGet.?host.orValue('') == '' &&
             c.?startupProbe.?tcpSocket.?host.orValue('') == '')
         )
-      message: "Deployment kube-system/coredns must have a single coredns container running a registry.k8s.io/coredns image with no probe host, no envFrom, and valueFrom limited to ConfigMap coredns"
+      message: "Deployment kube-system/coredns must have a single coredns container running a registry.k8s.io/coredns image with no lifecycle hooks, no probe host, no envFrom, and valueFrom limited to ConfigMap coredns"
     - expression: >-
         variables.isDelete || !variables.isDeployment || (
           has(object.spec) &&
@@ -281,9 +282,7 @@ spec:
         variables.isDelete || !variables.isClusterRole || (
           object.metadata.name in ['system:coredns', 'system:talos-nodes'] &&
           !has(object.aggregationRule) &&
-          object.metadata.?labels.orValue({}).all(k,
-            k == 'kubernetes.io/bootstrapping' &&
-            object.metadata.labels[k] == 'rbac-defaults') &&
+          object.metadata.?labels.orValue({}) == {'kubernetes.io/bootstrapping': 'rbac-defaults'} &&
           object.?rules.orValue([]).all(r,
             size(r.?resourceNames.orValue([])) == 0 &&
             size(r.?nonResourceURLs.orValue([])) == 0) &&

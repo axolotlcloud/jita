@@ -148,12 +148,13 @@ type ClientFactory interface {
 // Kubernetes API operations during UpgradeK8s use KubeConfig (the controller's
 // own bound ServiceAccount credentials) instead of Talos's Kubeconfig RPC.
 type LiveClientFactory struct {
-	APIReader               k8sclient.Reader
-	CASecret                types.NamespacedName
-	KubeConfig              *rest.Config
-	Clock                   func() time.Time
-	DialOptions             []grpc.DialOption
-	ConvergencePollInterval time.Duration
+	APIReader                    k8sclient.Reader
+	CASecret                     types.NamespacedName
+	KubeConfig                   *rest.Config
+	Clock                        func() time.Time
+	DialOptions                  []grpc.DialOption
+	ConvergencePollInterval      time.Duration
+	ManifestSyncReadinessTimeout time.Duration
 }
 
 func (f *LiveClientFactory) now() time.Time {
@@ -251,19 +252,20 @@ func (f *LiveClientFactory) ForRole(
 	}
 
 	lc := &liveClient{
-		raw:                     rawClient,
-		tlsCfg:                  tlsCfg,
-		privKey:                 privKey,
-		factory:                 f,
-		role:                    role,
-		commonName:              commonName,
-		expiresAt:               expiresAt,
-		serverCAPEM:             append([]byte(nil), caBundle...),
-		allowedHosts:            allowedHosts,
-		guard:                   guard,
-		dialOpts:                dialOpts,
-		kubeConfig:              f.KubeConfig,
-		convergencePollInterval: f.ConvergencePollInterval,
+		raw:                          rawClient,
+		tlsCfg:                       tlsCfg,
+		privKey:                      privKey,
+		factory:                      f,
+		role:                         role,
+		commonName:                   commonName,
+		expiresAt:                    expiresAt,
+		serverCAPEM:                  append([]byte(nil), caBundle...),
+		allowedHosts:                 allowedHosts,
+		guard:                        guard,
+		dialOpts:                     dialOpts,
+		kubeConfig:                   f.KubeConfig,
+		convergencePollInterval:      f.ConvergencePollInterval,
+		manifestSyncReadinessTimeout: f.ManifestSyncReadinessTimeout,
 	}
 	cleanup := func() {
 		_ = lc.Close()
@@ -996,19 +998,20 @@ func (s *guardedClientStream) RecvMsg(m any) error {
 }
 
 type liveClient struct {
-	raw                     *talosclient.Client
-	tlsCfg                  *tls.Config
-	privKey                 ed25519.PrivateKey
-	factory                 *LiveClientFactory
-	role                    string
-	commonName              string
-	expiresAt               time.Time
-	serverCAPEM             []byte
-	allowedHosts            map[string]struct{}
-	guard                   *rpcGuard
-	dialOpts                []grpc.DialOption
-	kubeConfig              *rest.Config
-	convergencePollInterval time.Duration
+	raw                          *talosclient.Client
+	tlsCfg                       *tls.Config
+	privKey                      ed25519.PrivateKey
+	factory                      *LiveClientFactory
+	role                         string
+	commonName                   string
+	expiresAt                    time.Time
+	serverCAPEM                  []byte
+	allowedHosts                 map[string]struct{}
+	guard                        *rpcGuard
+	dialOpts                     []grpc.DialOption
+	kubeConfig                   *rest.Config
+	convergencePollInterval      time.Duration
+	manifestSyncReadinessTimeout time.Duration
 }
 
 func (c *liveClient) Close() error {
