@@ -995,16 +995,7 @@ func hasIdentityOrDisallowedFailure(failure *catalog.EntryFailure) bool {
 		return false
 	}
 	for _, f := range failure.Failures {
-		switch f.Kind {
-		case catalog.FailureDisallowedValue:
-			return true
-		case catalog.FailureMissingValue:
-			if f.Claim == "amr" || f.Claim == "acr" {
-				continue
-			}
-			if failure.Matched > 0 && f.Claim != "sub" && f.Claim != "email" && f.Claim != "groups" {
-				continue
-			}
+		if !f.IsAuthContext() || f.Kind == catalog.FailureDisallowedValue {
 			return true
 		}
 	}

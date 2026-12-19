@@ -380,6 +380,13 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 	if err := agentClient.Create(ctx, withOwnerRef); !isVAPDenied(err) {
 		t.Fatalf("expected VAP to reject ownerReferences on create, got %v", err)
 	}
+	withFinalizer := badUID.DeepCopy()
+	withFinalizer.Name = "with-finalizer"
+	withFinalizer.Spec.RequesterUID = string(agentSA.UID)
+	withFinalizer.Finalizers = []string{"test.example/hold"}
+	if err := agentClient.Create(ctx, withFinalizer, client.DryRunAll); !isVAPDenied(err) {
+		t.Fatalf("expected VAP to reject an unrelated finalizer on create, got %v", err)
+	}
 
 	// Requester creates valid TalosUpgrade using shipped jita-talos-upgrade-requester RBAC.
 	tu := &v1alpha1.TalosUpgrade{

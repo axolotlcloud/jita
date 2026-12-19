@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -166,6 +167,40 @@ func wantRejected(t *testing.T, err error, substr string) {
 
 func TestStatusIntegrity(t *testing.T) {
 	e := startPolicyEnv(t, time.Hour)
+
+	t.Run("foreground deletion revokes the grant and completes", func(t *testing.T) {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, key, v1alpha1.PhasePending)
+		if err := e.writeStatus(t, e.alice, key, approveAs("kubernetes:alice")); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		ar := e.waitPhase(t, key, v1alpha1.PhaseGranted)
+		binding := types.NamespacedName{Namespace: ar.Spec.Target, Name: ar.Status.GrantRef}
+		if err := e.admin.Get(e.ctx, binding, &rbacv1.RoleBinding{}); err != nil {
+			t.Fatalf("get active binding: %v", err)
+		}
+		if err := e.admin.Delete(e.ctx, &ar, client.PropagationPolicy(metav1.DeletePropagationForeground)); err != nil {
+			t.Fatalf("foreground delete: %v", err)
+		}
+		ar = e.waitPhase(t, key, v1alpha1.PhaseRevoked)
+		if ar.DeletionTimestamp.IsZero() || len(ar.Finalizers) != 1 || ar.Finalizers[0] != metav1.FinalizerDeleteDependents {
+			t.Fatalf("expected foreground deletion to be waiting on its finalizer, got %v", ar.Finalizers)
+		}
+		if err := e.admin.Get(e.ctx, binding, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("grant binding should be revoked before finalization, got %v", err)
+		}
+
+		// envtest has no garbage collector; send its finalizer patch through admission.
+		gc := impersonatedClient(t, e.cfg, e.scheme, "system:serviceaccount:kube-system:generic-garbage-collector", "system:masters")
+		patch := client.MergeFrom(ar.DeepCopy())
+		ar.Finalizers = nil
+		if err := gc.Patch(e.ctx, &ar, patch); err != nil {
+			t.Fatalf("garbage collector removes foregroundDeletion: %v", err)
+		}
+		waitUntil(t, 10*time.Second, "foreground deletion completes", func() bool {
+			return apierrors.IsNotFound(e.admin.Get(e.ctx, key, &v1alpha1.AccessRequest{}))
+		})
+	})
 
 	t.Run("only a registered AccessProvider controller sets grantRef, grantedAt, expiresAt, and conditions", func(t *testing.T) {
 		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "cluster-admin"})

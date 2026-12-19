@@ -43,6 +43,8 @@ spec:
       message: "TalosUpgrade spec is immutable"
     - expression: "!variables.isCreate || variables.isController || !(has(object.metadata.finalizers) && variables.fenceFinalizer in object.metadata.finalizers)"
       message: "non-controller callers may not set the jita fence finalizer on TalosUpgrade"
+    - expression: "!variables.isCreate || object.metadata.?finalizers.orValue([]).all(f, f == variables.fenceFinalizer)"
+      message: "only the jita fence finalizer is allowed on TalosUpgrade create"
     - expression: "!variables.isUpdate || variables.isController || (has(object.metadata.finalizers) && variables.fenceFinalizer in object.metadata.finalizers) == (has(oldObject.metadata.finalizers) && variables.fenceFinalizer in oldObject.metadata.finalizers)"
       message: "non-controller callers may not add or remove the jita fence finalizer on TalosUpgrade"
     - expression: "variables.isStatus || variables.isController || !has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0"

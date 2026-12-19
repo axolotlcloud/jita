@@ -539,6 +539,53 @@ func TestApproveDenyRevoke(t *testing.T) {
 	}
 }
 
+func TestScopedPreviewRequiresVerifiedIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		when []v1alpha1.ClaimCondition
+		want int
+	}{
+		{
+			name: "unmatched identity claim",
+			when: []v1alpha1.ClaimCondition{
+				{Claim: "amr", Values: []string{"pwd"}},
+				{Claim: "department", Values: []string{"operations"}},
+			},
+			want: http.StatusNotFound,
+		},
+		{
+			name: "auth context alone",
+			when: []v1alpha1.ClaimCondition{{Claim: "amr", Values: []string{"mfa"}}},
+			want: http.StatusNotFound,
+		},
+		{
+			name: "identity match awaiting step-up",
+			when: []v1alpha1.ClaimCondition{
+				{Claim: "sub", Values: []string{"sub-viewer"}},
+				{Claim: "amr", Values: []string{"mfa"}},
+			},
+			want: http.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ac := testCatalog()
+			ac.Spec.Approvers = []v1alpha1.Approver{
+				{Name: "other-grant", Source: testSource, When: []v1alpha1.ClaimCondition{{Claim: "sub", Values: []string{"sub-viewer"}}}, Grants: []string{"pod-exec"}, Subjects: []string{"*"}},
+				{Name: "scoped", Source: testSource, When: tc.when, Grants: []string{"cluster-admin"}, Subjects: []string{"*"}},
+			}
+			e := newTestEnv(t, ac, testAccessProvider(), testRequest("scoped-request", "cluster-admin", "", v1alpha1.PhasePending, "test"))
+			sess := e.session("sub-viewer", 0)
+			sess.Claims = map[string]catalog.ClaimData{
+				"amr":        {Values: []string{"pwd"}, Complete: true},
+				"department": {Values: []string{"engineering"}, Complete: true},
+			}
+			if rr := e.get("/requests/scoped-request", sess); rr.Code != tc.want {
+				t.Errorf("request detail = %d, want %d", rr.Code, tc.want)
+			}
+		})
+	}
+}
+
 func TestStepUp(t *testing.T) {
 	fiveMin := &metav1.Duration{Duration: 5 * time.Minute}
 	ac := testCatalog()
