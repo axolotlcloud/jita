@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.0](https://github.com/axolotlcloud/jita/compare/v0.3.1...v0.4.0) (2026-12-19)
+
+
+### Features
+
+* **talos:** add break-glass admin grants ([#29](https://github.com/axolotlcloud/jita/issues/29)) ([ce28675](https://github.com/axolotlcloud/jita/commit/ce28675b48ab83b395a0b620a6b95c4fbf5e2a35))
+* **talos:** add rollback operation to talos upgrade controller ([#22](https://github.com/axolotlcloud/jita/issues/22)) ([4f6f6d1](https://github.com/axolotlcloud/jita/commit/4f6f6d18376dbb8dd28f506c4b1505dc0bb98e71))
+* **talos:** skip bootstrap manifest sync during upgrade-k8s ([#25](https://github.com/axolotlcloud/jita/issues/25)) ([5575319](https://github.com/axolotlcloud/jita/commit/557531959a72a8171758f192bad87f6f2299335e))
+* **talos:** sync bootstrap manifests during live upgrade-k8s ([#30](https://github.com/axolotlcloud/jita/issues/30)) ([5db4781](https://github.com/axolotlcloud/jita/commit/5db478163fc3945327992bca9c5f15e9869fa455))
+
+
+### Bug Fixes
+
+* enforce access request lifecycle and approval scope ([#31](https://github.com/axolotlcloud/jita/issues/31)) ([da07fa5](https://github.com/axolotlcloud/jita/commit/da07fa520134346710d02a2dde55237879e6fa0b))
+* **talos:** preserve boot lineage and snapshot exclusion ([#32](https://github.com/axolotlcloud/jita/issues/32)) ([f44eb56](https://github.com/axolotlcloud/jita/commit/f44eb5637855a02b8534280fe89fc1cfe4d2c60c))
+* **web:** elect a single notification sender via Lease ([#26](https://github.com/axolotlcloud/jita/issues/26)) ([f13d891](https://github.com/axolotlcloud/jita/commit/f13d891c4911707a7c4fb3f68fe5226a80b2dd92))
+* **web:** omit max_age=0 on step-up sign-in ([#28](https://github.com/axolotlcloud/jita/issues/28)) ([980d732](https://github.com/axolotlcloud/jita/commit/980d732bc8ca1749b70451924352d66e4e9bc435))
+
 ## [0.3.1](https://github.com/axolotlcloud/jita/compare/v0.3.0...v0.3.1) (2026-12-18)
 
 
