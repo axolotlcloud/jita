@@ -394,19 +394,19 @@ func (r *AccessRequestReconciler) reconcileExisting(ctx context.Context, ar *v1a
 			}
 			effective := grant
 			effective.Target, _ = catalog.EffectiveTargetMode(grant, ap, ac)
-			if marked, nodes, planErr := bg.BreakGlassNodes(&ar, effective); marked {
+			if marked, nodes, planErr := bg.BreakGlassNodes(ar, effective); marked {
 				ar.Status.BreakGlass = true
 				// Do not backfill the snapshot for approvals recorded before the
 				// request was classified as break-glass.
 				if len(ar.Status.Approvals) == 0 {
 					ar.Status.BreakGlassNodes = nodes
 				}
-				if err := r.Status().Update(ctx, &ar); err != nil {
+				if err := r.Status().Update(ctx, ar); err != nil {
 					return ctrl.Result{}, err
 				}
-				auditBreakGlass(ctx, &ar, "request.created")
+				auditBreakGlass(ctx, ar, "request.created")
 				if planErr != nil {
-					log.FromContext(ctx).Info("could not resolve BREAK-GLASS plan", "request", client.ObjectKeyFromObject(&ar), "reason", planErr.Error())
+					log.FromContext(ctx).Info("could not resolve BREAK-GLASS plan", "request", client.ObjectKeyFromObject(ar), "reason", planErr.Error())
 				}
 			}
 		}
