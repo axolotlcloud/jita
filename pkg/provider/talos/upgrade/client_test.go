@@ -1745,7 +1745,7 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		if fromVer != "v1.33.1" {
 			t.Fatalf("fromVer = %q, want v1.33.1", fromVer)
 		}
-		for _, want := range []string{"CoreDNS", "bootstrap manifests", "talosctl upgrade-k8s --to v1.34.0"} {
+		for _, want := range []string{"dry-run verified", "bootstrap manifest sync is checked and run live only"} {
 			if !strings.Contains(summary, want) {
 				t.Fatalf("summary %q missing %q", summary, want)
 			}
@@ -2107,7 +2107,7 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dry-run failed: %v", err)
 		}
-		if fromVer != "v1.33.1" || !strings.Contains(summary, "talosctl upgrade-k8s --to v1.34.0") {
+		if fromVer != "v1.33.1" || !strings.Contains(summary, "bootstrap manifest sync is checked and run live only") {
 			t.Fatalf("unexpected dry-run result: fromVer=%q summary=%q", fromVer, summary)
 		}
 		for _, forbidden := range []string{"ImagePull", "ApplyConfiguration", "Kubeconfig", "Reset", "Upgrade", "Reboot"} {
@@ -2222,10 +2222,10 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 		}
 	})
 
-	t.Run("allAtTarget fast path succeeds without reading bootstrap manifests and reports CoreDNS not synced", func(t *testing.T) {
+	t.Run("allAtTarget dry-run succeeds without reading bootstrap manifests and reports live-only sync", func(t *testing.T) {
 		coreState := inmem.NewState()
-		// Seed a bootstrap-token Secret and a CoreDNS manifest in COSI; neither
-		// should ever be listed or block the fast path.
+		seedHealthyCOSIRolloutResources(t, ctx, coreState, "1.34.0")
+		// Seed a bootstrap-token Secret in COSI; dry-run must never list it.
 		tokenMF := talosk8sres.NewManifest(talosk8sres.ControlPlaneNamespaceName, "00-kubelet-bootstrapping-token")
 		tokenMF.TypedSpec().Items = []talosk8sres.SingleManifest{{
 			Object: map[string]any{
@@ -2258,7 +2258,7 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 			nil,
 		)
 		factory := newLiveFactory(t, pki, kubeCfg)
-		cli, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:k8s-all-at-target", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:k8s-all-at-target", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2268,22 +2268,22 @@ func TestLiveClientUpgradeK8sRBACGuardDryRunAndConvergence(t *testing.T) {
 			ControlPlaneEndpoint: addr,
 			AllowedEndpoints:     map[string]string{"cp-1": addr},
 			ToVersion:            "v1.34.0",
-			DryRun:               false,
+			DryRun:               true,
 			MaxMinorStep:         1,
 		})
 		if err != nil {
-			t.Fatalf("expected allAtTarget fast path to succeed, got %v", err)
+			t.Fatalf("expected allAtTarget dry-run to succeed, got %v", err)
 		}
 		if fromVer != "v1.34.0" {
 			t.Fatalf("fromVer = %q, want v1.34.0", fromVer)
 		}
-		for _, want := range []string{"already at Kubernetes v1.34.0", "CoreDNS", "talosctl upgrade-k8s --to v1.34.0"} {
+		for _, want := range []string{"already at Kubernetes v1.34.0", "bootstrap manifest sync is checked and run live only"} {
 			if !strings.Contains(summary, want) {
 				t.Fatalf("summary %q missing %q", summary, want)
 			}
 		}
 		if listCalls != 0 {
-			t.Fatalf("expected zero COSI List calls on allAtTarget fast path, got %d", listCalls)
+			t.Fatalf("expected zero COSI List calls on allAtTarget dry-run, got %d", listCalls)
 		}
 		if len(*mutatingReqs) != 0 {
 			t.Fatalf("expected zero mutating K8s HTTP requests, got %v", *mutatingReqs)

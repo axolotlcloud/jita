@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -108,6 +109,7 @@ type authorizedContext struct {
 type Reconciler struct {
 	client.Client
 	APIReader             client.Reader
+	KubeConfig            *rest.Config
 	UpgradeNamespace      string
 	EtcdSnapshotDir       string
 	ClientFactory         ClientFactory
@@ -132,6 +134,16 @@ func (r *Reconciler) now() time.Time {
 		return r.Clock().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (r *Reconciler) kubeConfig() *rest.Config {
+	if r.KubeConfig != nil {
+		return r.KubeConfig
+	}
+	if lf, ok := r.ClientFactory.(*LiveClientFactory); ok && lf != nil {
+		return lf.KubeConfig
+	}
+	return nil
 }
 
 func (r *Reconciler) pollInterval() time.Duration {
@@ -1141,7 +1153,7 @@ func (r *Reconciler) classifyDeadlineErr(u *v1alpha1.TalosUpgrade, expiresAt tim
 		return fmt.Errorf("%w: %w", errRequestCancelled, err)
 	}
 	if errors.Is(err, context.DeadlineExceeded) && !r.now().Before(expiresAt) {
-		return fmt.Errorf("%w: grant expired during Talos operation", errRequestCancelled)
+		return fmt.Errorf("%w: grant expired during Talos operation: %w", errRequestCancelled, err)
 	}
 	return err
 }
@@ -1811,9 +1823,22 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 	if err := r.checkMutualExclusion(ctx, u); err != nil {
 		return err
 	}
+	if !u.Spec.UpgradeK8s.DryRun {
+		rem := liveAuth.expiresAt.Sub(r.now())
+		if rem < minLiveUpgradeK8sDispatchRemaining {
+			return r.persistFailure(ctx, u, fmt.Errorf(
+				"remaining grant lifetime (%s) is shorter than the %s minimum required before dispatching live UpgradeK8s (control-plane rollout plus manifest sync)",
+				rem.Truncate(time.Second), minLiveUpgradeK8sDispatchRemaining))
+		}
+		if cfg := r.kubeConfig(); cfg != nil {
+			if err := verifyManifestSyncAdmissionPolicy(ctx, cfg); err != nil {
+				return r.persistFailure(ctx, u, fmt.Errorf("manifest-sync admission policy preflight failed before UpgradeK8s dispatch: %w", err))
+			}
+		}
+	}
 
 	u.Status.CurrentNode = nodeName
-	u.Status.Message = fmt.Sprintf("upgrading Kubernetes control-plane static pods and kubelets to %s", targetVer)
+	u.Status.Message = fmt.Sprintf("upgrading Kubernetes control-plane static pods, kubelets, and bootstrap manifests to %s", targetVer)
 	if u.Spec.UpgradeK8s.DryRun {
 		u.Status.Message = fmt.Sprintf("dry-run verifying Kubernetes control-plane static pods and kubelets upgrade to %s", targetVer)
 	}
@@ -3698,6 +3723,7 @@ func (r *Reconciler) callUpgradeK8s(
 	}
 
 	var authorizeMutation func(context.Context) error
+	var mintManifestSyncConfig func(context.Context) (*rest.Config, error)
 	if !dryRun {
 		authorizeMutation = func(mutCtx context.Context) error {
 			liveAuth, vErr := r.verifyLiveAuthorizationWithWait(mutCtx, u, auth.expiresAt)
@@ -3709,22 +3735,62 @@ func (r *Reconciler) callUpgradeK8s(
 			}
 			return r.checkClusterHealth(mutCtx, u, liveAuth)
 		}
+		mintManifestSyncConfig = func(syncCtx context.Context) (*rest.Config, error) {
+			return r.mintManifestSyncConfig(syncCtx, u, auth.expiresAt)
+		}
 	}
 
 	fromVer, summary, err := cli.UpgradeK8s(rpcCtx, UpgradeK8sRequest{
-		ControlPlaneEndpoint: endpoint,
-		AllowedEndpoints:     auth.approvedEndpoints,
-		ToVersion:            toVersion,
-		DryRun:               dryRun,
-		MaxMinorStep:         maxMinorStep,
-		MaxVersion:           maxVersion,
-		AuthorizeMutation:    authorizeMutation,
-		AuthorizeCertRefresh: authorizeCertRefresh,
+		ControlPlaneEndpoint:   endpoint,
+		AllowedEndpoints:       auth.approvedEndpoints,
+		ToVersion:              toVersion,
+		DryRun:                 dryRun,
+		MaxMinorStep:           maxMinorStep,
+		MaxVersion:             maxVersion,
+		AuthorizeMutation:      authorizeMutation,
+		AuthorizeCertRefresh:   authorizeCertRefresh,
+		MintManifestSyncConfig: mintManifestSyncConfig,
 	})
 	if err != nil && errors.Is(err, errNotDispatched) {
 		return false, fromVer, summary, err
 	}
 	return true, fromVer, summary, err
+}
+
+// mintManifestSyncConfig verifies that u is an active, live, approved,
+// unexpired UpgradeK8s in its dispatched execution phase and mints a
+// short-lived (<= 10m, never past the grant expiry) TokenRequest *rest.Config
+// for the dedicated jita-system/jita-talos-manifest-sync ServiceAccount.
+func (r *Reconciler) mintManifestSyncConfig(ctx context.Context, u *v1alpha1.TalosUpgrade, grantExpiresAt time.Time) (*rest.Config, error) {
+	if u == nil {
+		return nil, errors.New("refusing to mint manifest-sync token without a TalosUpgrade")
+	}
+	if u.Spec.Operation != v1alpha1.TalosOperationUpgradeK8s || u.Spec.UpgradeK8s == nil {
+		return nil, fmt.Errorf("refusing to mint manifest-sync token for operation %q", u.Spec.Operation)
+	}
+	if u.Spec.UpgradeK8s.DryRun {
+		return nil, errors.New("refusing to mint manifest-sync token for dry-run UpgradeK8s")
+	}
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+		return nil, fmt.Errorf("refusing to mint manifest-sync token while TalosUpgrade phase is %q", u.Status.Phase)
+	}
+	if len(u.Status.Nodes) == 0 || u.Status.Nodes[0].DispatchedAt == nil {
+		return nil, errors.New("refusing to mint manifest-sync token before UpgradeK8s dispatch")
+	}
+	liveAuth, err := r.verifyLiveAuthorizationWithWait(ctx, u, grantExpiresAt)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyManifestSyncAdmissionPolicy(ctx, r.kubeConfig()); err != nil {
+		return nil, err
+	}
+	// Sample the clock immediately before issuance (after policy GETs) so
+	// admission-policy round-trip latency cannot eat into the skew budget.
+	now := r.now()
+	if !now.Before(liveAuth.expiresAt) {
+		return nil, fmt.Errorf("%w: grant expired before minting manifest-sync token", errRequestCancelled)
+	}
+	return mintManifestSyncRestConfig(ctx, r.kubeConfig(), now, liveAuth.expiresAt)
 }
 
 func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, nodeIdx int, nodeName string, auth *authorizedContext, endpoint string, mode v1alpha1.TalosRebootMode) (bool, error) {
