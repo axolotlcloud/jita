@@ -392,6 +392,11 @@ func (in *AccessRequestStatus) DeepCopyInto(out *AccessRequestStatus) {
 		in, out := &in.ExpiresAt, &out.ExpiresAt
 		*out = (*in).DeepCopy()
 	}
+	if in.BreakGlassNodes != nil {
+		in, out := &in.BreakGlassNodes, &out.BreakGlassNodes
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]metav1.Condition, len(*in))

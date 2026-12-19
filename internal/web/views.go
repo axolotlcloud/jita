@@ -106,6 +106,7 @@ type requestView struct {
 	PhaseLabel             string
 	PhaseClass             string
 	NoTarget               bool
+	BreakGlass             bool
 	Created                time.Time
 	ApprovedAt             *time.Time
 	ExpiresAt              *time.Time
@@ -133,6 +134,8 @@ type requestView struct {
 	BlockedActionLabel string
 }
 
+func (rv requestView) NeedsAck() bool { return rv.NoTarget || rv.BreakGlass }
+
 func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, providers map[string]*v1alpha1.AccessProvider, v *viewer, reasonRunes int) requestView {
 	rv := requestView{
 		Name:        ar.Name,
@@ -149,11 +152,18 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 	rv.ReasonTruncated = len([]rune(ar.Spec.Reason)) > reasonRunes
 
 	grant, found := catalog.FindGrant(ac, ar.Spec.Grant)
+	rv.BreakGlass = ar.Status.IsBreakGlass() || talos.IsBreakGlass(grant)
 	rv.GrantMissing = !found
 	rv.Provider = grant.Provider
 	var ap *v1alpha1.AccessProvider
 	if found && providers != nil {
 		ap = providers[grant.Provider]
+	}
+	effective := grant
+	effective.Target, _ = catalog.EffectiveTargetMode(grant, ap, ac)
+	plan, planErr := talos.ResolveBreakGlass(ar, effective)
+	if len(ar.Status.BreakGlassNodes) != 0 {
+		rv.TargetDetails = []detailFact{{Label: "Talos endpoints (client defaults)", Value: formatEndpointList(ar.Status.BreakGlassNodes), Mono: true}}
 	}
 	rv.TargetLabel = notify.Clean(catalog.TargetDisplayName(ap), 64)
 	if !found {
@@ -163,9 +173,23 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 		if accepted, acceptReason, acceptMsg := catalog.GrantAccepted(ap, grant, ac); !accepted {
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = formatGrantUnavailableReason(grant.Provider, acceptReason, acceptMsg)
+		} else if plan != nil {
+			rv.TargetDetails = []detailFact{{Label: "Talos endpoints (client defaults)", Value: formatEndpointList(plan.Endpoints), Mono: true}}
+			rv.PlanDigest = plan.Digest
+			if !slices.Equal(plan.Endpoints, ar.Status.BreakGlassNodes) {
+				rv.GrantUnavailable = true
+				rv.GrantUnavailableReason = "The controller has not recorded these break-glass endpoints. If the endpoints changed, create a new request."
+			}
+		} else if rv.BreakGlass {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = "This break-glass grant is no longer available."
 		} else {
 			s.populateTalosUpgradeDetails(ctx, ar, grant, &rv)
 		}
+	}
+	if rv.BreakGlass && planErr != nil {
+		rv.GrantUnavailable = true
+		rv.GrantUnavailableReason = notify.Clean(planErr.Error(), 300)
 	}
 	d := grant.DefaultDuration.Duration
 	if ar.Spec.Duration != nil {
@@ -236,19 +260,43 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 	if c := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); c != nil {
 		rv.Message = notify.Clean(c.Message, 300)
 	}
-	canAct := false
+	var canAct, canApprove bool
 	if v != nil {
-		if m, failure, ok := catalog.MatchSourceApprover(ac, v.sess.Source, v.sess.claimData(ac), ar.Spec.Grant, ar.Spec.Subject.Entry, s.now().UTC().Truncate(time.Second)); ok {
-			canAct = true
+		now := s.now().UTC().Truncate(time.Second)
+		m, failure, ok := matchRequestApprover(v, ar, ac, now, false)
+		canAct, canApprove = ok, ok
+		if rv.BreakGlass && ar.Status.Phase == v1alpha1.PhasePending {
+			m, failure, canApprove = matchRequestApprover(v, ar, ac, now, true)
+		}
+		if canApprove {
 			rv.MatchedClaims = notify.Clean(catalog.FormatClaims(m.Claims), 300)
-		} else if ar.Status.Phase == v1alpha1.PhasePending || ar.Status.Phase == v1alpha1.PhaseApproved || ar.Status.Phase == v1alpha1.PhaseGranted {
+		} else if (!rv.BreakGlass || failure != nil) && (ar.Status.Phase == v1alpha1.PhasePending || ar.Status.Phase == v1alpha1.PhaseApproved || ar.Status.Phase == v1alpha1.PhaseGranted) {
 			_, rv.BlockedReason, rv.BlockedActionURL, rv.BlockedActionLabel = s.explainApproverFailure(ac, v.sess.Source, ar.Spec.Grant, ar.Spec.Subject.Entry, failure, "/requests/"+url.PathEscape(ar.Name))
+		} else if rv.BreakGlass && ar.Status.Phase == v1alpha1.PhasePending && canAct {
+			rv.BlockedReason = "BREAK-GLASS approval requires an approver rule with auth_time maxAge of 5 minutes or less."
 		}
 	}
 	rv.CanDeny = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canAct
-	rv.CanApprove = rv.CanDeny && !rv.GrantUnavailable && !rv.AlreadyApproved
+	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canApprove && !rv.GrantUnavailable && !rv.AlreadyApproved
 	rv.CanRevoke = (ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved) && canAct
 	return rv
+}
+
+func matchRequestApprover(v *viewer, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, now time.Time, breakGlass bool) (catalog.ApproverMatch, *catalog.EntryFailure, bool) {
+	claims := v.sess.claimData(ac)
+	if breakGlass && ac != nil {
+		scoped := *ac
+		scoped.Spec.Approvers = nil
+		for _, a := range ac.Spec.Approvers {
+			if slices.ContainsFunc(a.When, func(c v1alpha1.ClaimCondition) bool {
+				return c.Claim == "auth_time" && c.MaxAge != nil && c.MaxAge.Duration <= talos.BreakGlassSignInAge
+			}) {
+				scoped.Spec.Approvers = append(scoped.Spec.Approvers, a)
+			}
+		}
+		ac = &scoped
+	}
+	return catalog.MatchSourceApprover(ac, v.sess.Source, claims, ar.Spec.Grant, ar.Spec.Subject.Entry, now)
 }
 
 func formatGrantUnavailableReason(provider, reason, message string) string {

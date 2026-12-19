@@ -352,6 +352,33 @@ func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	if (ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending ||
+		ar.Status.Phase == v1alpha1.PhaseApproved || ar.Status.Phase == v1alpha1.PhaseDenied) && !ar.Status.IsBreakGlass() {
+		if bg, ok := p.(provider.BreakGlassProvider); ok {
+			ap, err := r.readAccessProvider(ctx, grant.Provider)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			effective := grant
+			effective.Target, _ = catalog.EffectiveTargetMode(grant, ap, ac)
+			if marked, nodes, planErr := bg.BreakGlassNodes(&ar, effective); marked {
+				ar.Status.BreakGlass = true
+				// Do not backfill the snapshot for approvals recorded before the
+				// request was classified as break-glass.
+				if len(ar.Status.Approvals) == 0 {
+					ar.Status.BreakGlassNodes = nodes
+				}
+				if err := r.Status().Update(ctx, &ar); err != nil {
+					return ctrl.Result{}, err
+				}
+				auditBreakGlass(ctx, &ar, "request.created")
+				if planErr != nil {
+					log.FromContext(ctx).Info("could not resolve BREAK-GLASS plan", "request", client.ObjectKeyFromObject(&ar), "reason", planErr.Error())
+				}
+			}
+		}
+	}
+
 	switch ar.Status.Phase {
 	case "":
 		return r.reconcileNew(ctx, &ar, ac, grant, p)
@@ -1907,6 +1934,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 		return r.retryBeforeExpiry(ctx, post.live, p, err, activeGrantRetryInterval, "persist credential published status failed; retrying before expiry")
 	}
 
+	auditBreakGlass(ctx, post.live, "request.issued")
 	return requeueBefore(post.live.Status.ExpiresAt.Time, r.now(), 0), nil
 }
 
@@ -2042,10 +2070,44 @@ func (r *AccessRequestReconciler) setPhase(
 	if err := r.Status().Update(ctx, ar); err != nil {
 		return ctrl.Result{}, err
 	}
+	switch phase {
+	case v1alpha1.PhaseApproved:
+		auditBreakGlass(ctx, ar, "request.approved")
+	case v1alpha1.PhaseDenied:
+		auditBreakGlass(ctx, ar, "request.denied")
+	case v1alpha1.PhaseReleased:
+		auditBreakGlass(ctx, ar, "request.released")
+	case v1alpha1.PhaseExpired:
+		auditBreakGlass(ctx, ar, "request.expired")
+	case v1alpha1.PhaseRevoked:
+		auditBreakGlass(ctx, ar, "request.revoked")
+	}
 	if isTerminalPhase(phase) {
 		r.clearGrantIntent(ar.UID)
 	}
 	return ctrl.Result{}, nil
+}
+
+func auditBreakGlass(ctx context.Context, ar *v1alpha1.AccessRequest, event string) {
+	if !ar.Status.IsBreakGlass() {
+		return
+	}
+	var approver string
+	if n := len(ar.Status.Approvals); n > 0 && event != "request.created" {
+		approver = ar.Status.Approvals[n-1].By
+	}
+	attrs := []any{"breakGlass", true, "event", event,
+		"request", client.ObjectKeyFromObject(ar).String(), "grant", ar.Spec.Grant,
+		"requester", ar.Spec.Requester.Namespace + "/" + ar.Spec.Requester.Name, "approver", approver,
+		"reason", ar.Spec.Reason, "nodes", ar.Status.BreakGlassNodes, "expiresAt", ar.Status.ExpiresAt}
+	if event == "request.denied" {
+		if ar.Status.Decision != nil {
+			attrs = append(attrs, "deniedBy", ar.Status.Decision.By, "denialReason", ar.Status.Decision.Reason)
+		} else if c := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); c != nil {
+			attrs = append(attrs, "deniedBy", "jita controller", "denialReason", c.Reason, "denialMessage", c.Message)
+		}
+	}
+	log.FromContext(ctx).Info("BREAK-GLASS", attrs...)
 }
 
 func setGrantedCondition(ar *v1alpha1.AccessRequest, status metav1.ConditionStatus, reason, message string) {

@@ -3371,16 +3371,28 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	seedCOSIBootstrapManifests(t, ctx, cosiState, realTalosCoreDNSManifestObjects("registry.k8s.io/coredns/coredns:v1.12.2", true))
 
 	// === Scenario E3 (SSA): Extra foreign-owned key on atomic CoreDNS Deployment nodeSelector is refused ===
-	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
-		t.Fatal(err)
+	updateCoreDNSNodeSelector := func(sel map[string]string, owner string) {
+		t.Helper()
+		for range 10 {
+			if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
+				t.Fatal(err)
+			}
+			dep.Spec.Template.Spec.NodeSelector = sel
+			err := admin.Update(ctx, &dep, client.FieldOwner(owner))
+			if err == nil {
+				return
+			}
+			if !apierrors.IsConflict(err) {
+				t.Fatal(err)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("timed out retrying Deployment/coredns nodeSelector update on conflict")
 	}
-	dep.Spec.Template.Spec.NodeSelector = map[string]string{
+	updateCoreDNSNodeSelector(map[string]string{
 		"kubernetes.io/os": "linux",
 		"node-pool":        "dns",
-	}
-	if err := admin.Update(ctx, &dep, client.FieldOwner("kubectl-edit")); err != nil {
-		t.Fatal(err)
-	}
+	}, "kubectl-edit")
 	resE3 := runApprovedUpgradeK8s("e2e-ssa-nodeselector-extra", "v1.33.1", false, 30*time.Minute)
 	if resE3.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resE3.Status.Message, "kubectl-edit") || !strings.Contains(resE3.Status.Message, "nodeSelector") {
 		t.Fatalf("Scenario E3 (SSA foreign nodeSelector extra key): expected refusal naming kubectl-edit and nodeSelector, got %s (%s)", resE3.Status.Phase, resE3.Status.Message)
@@ -3392,30 +3404,34 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatalf("Scenario E3: foreign-owned node-pool selector must remain untouched, got %v", dep.Spec.Template.Spec.NodeSelector)
 	}
 	// Restore Deployment/coredns nodeSelector cleanly under talos ownership for Scenarios F/G1-G4.
-	dep.Spec.Template.Spec.NodeSelector = map[string]string{"kubernetes.io/os": "linux"}
-	if err := admin.Update(ctx, &dep, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
-		t.Fatal(err)
-	}
+	updateCoreDNSNodeSelector(map[string]string{"kubernetes.io/os": "linux"}, constants.KubernetesFieldManagerName)
 
 	// === Scenario F: Unchanged-but-unready CoreDNS fails with explicit readiness error ===
 	// Re-run the exact same SSA render (no-op diff) while CoreDNS is NOT Available.
 	pauseCoreDNSMirror.Store(true)
-	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
-		t.Fatal(err)
-	}
-	dep.Status = appsv1.DeploymentStatus{
-		ObservedGeneration:  dep.Generation,
-		Replicas:            2,
-		UpdatedReplicas:     2,
-		ReadyReplicas:       0,
-		AvailableReplicas:   0,
-		UnavailableReplicas: 2,
-		Conditions: []appsv1.DeploymentCondition{
-			{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionFalse, Reason: "MinimumReplicasUnavailable"},
-		},
-	}
-	if err := admin.Status().Update(ctx, &dep); err != nil {
-		t.Fatal(err)
+	for attempt := range 10 {
+		if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
+			t.Fatal(err)
+		}
+		dep.Status = appsv1.DeploymentStatus{
+			ObservedGeneration:  dep.Generation,
+			Replicas:            2,
+			UpdatedReplicas:     2,
+			ReadyReplicas:       0,
+			AvailableReplicas:   0,
+			UnavailableReplicas: 2,
+			Conditions: []appsv1.DeploymentCondition{
+				{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionFalse, Reason: "MinimumReplicasUnavailable"},
+			},
+		}
+		err := admin.Status().Update(ctx, &dep)
+		if err == nil {
+			break
+		}
+		if !apierrors.IsConflict(err) || attempt == 9 {
+			t.Fatal(err)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	liveFactory.ManifestSyncReadinessTimeout = 350 * time.Millisecond
 	resF := runApprovedUpgradeK8s("e2e-unchanged-unready", "v1.33.1", false, 30*time.Minute)

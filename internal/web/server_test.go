@@ -1300,6 +1300,125 @@ func TestNotificationsFromEvents(t *testing.T) {
 	}
 }
 
+func TestTalosBreakGlassConfirmationAndNotifications(t *testing.T) {
+	ac := testCatalog()
+	grant := v1alpha1.CatalogGrant{
+		Name: "talos-break-glass", Provider: talos.ProviderName,
+		DefaultDuration: metav1.Duration{Duration: 10 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: 30 * time.Minute},
+		Config:          &apiextensionsv1.JSON{Raw: []byte(`{"breakGlass":true,"roles":["os:admin"],"endpoints":{"cp-1":"10.0.0.1:50000"}}`)},
+	}
+	ac.Spec.Grants = append(ac.Spec.Grants, grant)
+	ac.Spec.Approvers = append(ac.Spec.Approvers, v1alpha1.Approver{
+		Name: "sso-emergency", Source: testSource, Grants: []string{grant.Name}, Subjects: []string{"build-agent"},
+		When: []v1alpha1.ClaimCondition{
+			{Claim: "sub", Values: []string{"sub-erin"}},
+			{Claim: "auth_time", MaxAge: &metav1.Duration{Duration: 5 * time.Minute}},
+		},
+	})
+	ap := testAccessProvider(grant.Name)
+	ap.Name = talos.ProviderName
+	ap.Spec.Target.Modes = []v1alpha1.TargetMode{v1alpha1.TargetRequired}
+	ar := testRequest("talos-emergency", grant.Name, "cp-1", v1alpha1.PhasePending, "recover incident node")
+	effective := grant
+	effective.Target = v1alpha1.TargetRequired
+	plan, err := talos.ResolveBreakGlass(ar, effective)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ar.Status.BreakGlassNodes = plan.Endpoints
+	invalid := testRequest("talos-invalid", grant.Name, "unknown-node", v1alpha1.PhasePending, "recover incident node")
+	e := newTestEnv(t, ac, ap, ar, invalid)
+	detailURL := "/requests/" + ar.Name
+	fresh := e.session("sub-erin", time.Minute)
+	detail := e.get(detailURL, fresh).Body.String()
+	for _, want := range []string{"BREAK-GLASS", "os:admin", "10.0.0.1:50000", `name="ack"`, plan.Digest} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("detail is missing %q:\n%s", want, detail)
+		}
+	}
+	form := url.Values{"confirm": {"1"}, "planDigest": {plan.Digest}, "csrf": {fresh.CSRF}}
+	if rr := e.post(detailURL+"/approve", fresh, form); rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("approval with no acknowledgement: %d %s", rr.Code, rr.Body.String())
+	}
+	form.Set("ack", "1")
+	if rr := e.post(detailURL+"/approve", e.session("sub-erin", 6*time.Minute), form); rr.Code != http.StatusForbidden {
+		t.Fatalf("approval with stale sign-in: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := e.post(detailURL+"/approve", fresh, form); rr.Code != http.StatusSeeOther {
+		t.Fatalf("fresh approval: %d %s", rr.Code, rr.Body.String())
+	}
+	invalidURL := "/requests/" + invalid.Name
+	if detail := e.get(invalidURL, fresh).Body.String(); !strings.Contains(detail, "BREAK-GLASS") || !strings.Contains(detail, "unknown-node") {
+		t.Fatalf("unresolved plan lost its warning: %s", detail)
+	}
+	if rr := e.post(invalidURL+"/approve", e.session("sub-erin", 6*time.Minute), form); rr.Code != http.StatusForbidden ||
+		!strings.Contains(rr.Body.String(), "BREAK-GLASS") {
+		t.Fatalf("unresolved plan did not require fresh sign-in: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := e.post(invalidURL+"/approve", fresh, form); rr.Code != http.StatusConflict ||
+		!strings.Contains(rr.Body.String(), "BREAK-GLASS") || len(e.request(t, invalid.Name).Status.Approvals) != 0 {
+		t.Fatalf("unresolved plan was not blocked: %d %s", rr.Code, rr.Body.String())
+	}
+
+	created := ar.DeepCopy()
+	created.Status.BreakGlassNodes = nil
+	e.srv.OnRequestEvent(nil, created, false)
+	approved := e.request(t, ar.Name)
+	if approvals := approved.Status.Approvals; len(approvals) != 1 || approvals[0].PlanDigest != plan.Digest ||
+		approvals[0].Claims["auth_time"].Matched == "" {
+		t.Fatalf("approval is not bound to plan and fresh sign-in: %+v", approvals)
+	}
+	approved.Status.Phase = v1alpha1.PhaseApproved
+	e.srv.OnRequestEvent(ar, approved, false)
+	staged := approved.DeepCopy()
+	staged.Status.Phase = v1alpha1.PhaseGranted
+	expires := metav1.NewTime(testNow.Add(plan.Duration))
+	staged.Status.ExpiresAt = &expires
+	e.srv.OnRequestEvent(approved, staged, false) // not yet issued
+	issued := staged.DeepCopy()
+	issued.Status.Conditions = []metav1.Condition{{Type: v1alpha1.ConditionCredentialPublished, Status: metav1.ConditionTrue}}
+	e.srv.OnRequestEvent(staged, issued, false)
+	e.srv.OnRequestEvent(issued, issued.DeepCopy(), false)
+	for _, phase := range []v1alpha1.Phase{v1alpha1.PhaseReleased, v1alpha1.PhaseExpired} {
+		ended := issued.DeepCopy()
+		ended.Status.Phase = phase
+		e.srv.OnRequestEvent(issued, ended, false)
+	}
+	e.srv.OnRequestEvent(nil, invalid, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	e.srv.StopNotifications(ctx)
+	e.disp.Close(ctx)
+	want := []notify.EventKind{notify.EventCreated, notify.EventDecided, notify.EventIssued, notify.EventReleased, notify.EventExpired, notify.EventCreated}
+	if len(e.rec.events) != len(want) {
+		t.Fatalf("got events %+v, want %v", e.rec.events, want)
+	}
+	for i, ev := range e.rec.events {
+		discord, discordErr := notify.DiscordPayload(ev)
+		body, webhookErr := notify.WebhookBody(ev)
+		var payload notify.WebhookPayload
+		if discordErr != nil || webhookErr != nil || json.Unmarshal(body, &payload) != nil ||
+			ev.Kind != want[i] || !strings.Contains(string(discord), "BREAK-GLASS: ") ||
+			payload.Event != want[i] || !payload.Request.BreakGlass {
+			t.Fatalf("unexpected %s notification: discord=%s webhook=%s", want[i], discord, body)
+		}
+		if ev.Name == invalid.Name {
+			if len(payload.Request.Nodes) != 0 {
+				t.Fatalf("invalid plan reported resolved endpoints: %s", body)
+			}
+			continue
+		}
+		if len(payload.Request.Nodes) != 1 || payload.Request.Nodes[0] != "10.0.0.1:50000" {
+			t.Fatalf("notification omitted resolved endpoint: %s", body)
+		}
+		if i >= 2 && (payload.Request.Approver != "sso:sub-erin" ||
+			payload.Request.ExpiresAt == nil || !payload.Request.ExpiresAt.Equal(expires.Time)) {
+			t.Fatalf("missing issuance details in %s", body)
+		}
+	}
+}
+
 func TestSealerRotationAndBinding(t *testing.T) {
 	old, err := newSealer([]byte("old-key-0123456789abcdef0123456789"), "session")
 	if err != nil {

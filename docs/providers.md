@@ -167,27 +167,20 @@ The built-in `talos` provider mints short-lived Ed25519 Talos Linux client certi
 
 ### Target modes
 
-The `talos` provider supports both `Required` and `None` target modes and sets `displayName: Default node (cluster-wide)`. Every `talos` grant in the `AccessCatalog` must set `target` explicitly:
+The `talos` provider supports both `Required` and `None` target modes and sets `displayName: Default node (cluster-wide)`. Set `target` explicitly when the `AccessProvider` advertises both modes, as it does by default. When it advertises only one mode, an omitted `target` uses that mode:
 
 - `target: Required`: issues a `talosconfig` whose default `endpoints` and `nodes` point to the single node named by `spec.target` (looked up in `config.endpoints`). Requests naming a node outside `config.endpoints` are rejected. **This sets client defaults only — it is not a single-node security boundary**, because Talos `apid` forwards RPCs to other nodes in the cluster using the same client certificate.
 - `target: None`: issues a `talosconfig` containing all endpoints listed in `config.endpoints`; requests must omit `spec.target`.
 
 ### Allowed roles
 
-Only read-only Talos access is allowed in `config.roles`:
+Ordinary grants can issue only `os:reader`. `os:admin` is allowed only as the sole role of an explicitly marked [break-glass grant](#break-glass-talos-administration). Grant validation and provisioning always reject `os:impersonator`, `os:etcd:backup`, and `os:operator`. The last two authorize `EtcdSnapshot`, which streams the raw etcd database containing every Kubernetes `Secret` (including `jita-system/jita-talos-ca`).
 
-- `os:reader`
-
-`os:admin`, `os:impersonator`, `os:etcd:backup`, and `os:operator` are unconditionally rejected during grant validation and provisioning:
-
-- `os:admin` and `os:impersonator` grant full node administration or impersonation and are never handed to requesters.
-- `os:etcd:backup` and `os:operator` both authorize `EtcdSnapshot`, which streams the raw etcd database containing every Kubernetes `Secret` (including `jita-system/jita-talos-ca`). Neither role may be issued to a requester.
-
-Reboots (including `--mode powercycle`), etcd snapshots, and OS or Kubernetes upgrades are handled by the in-cluster Tier 2 controller using its own short-lived certificates rather than certificates handed to requesters.
+Use the in-cluster Tier 2 controller for routine reboots (including `--mode powercycle`), etcd snapshots, and OS or Kubernetes upgrades. It uses its own short-lived certificates rather than handing them to requesters.
 
 > **Mandatory cluster prerequisite (Talos RBAC):** Before enrolling the jita signing CA or issuing any credentials, verify that `machine.features.rbac: true` is enabled on **every** Talos node that trusts the jita CA **and every reachable `apid` forwarding destination** in the cluster. When Talos RBAC is disabled on a node, `apid` grants every role (including `os:admin`) to any accepted client certificate; moreover, when an ingress control-plane `apid` forwards a request to another node, it authenticates with its own TLS identity, so an RBAC-disabled destination injects all roles even if that destination never trusted the jita CA directly.
 
-Each minted certificate uses a fresh Ed25519 key pair, sets `Subject.Organization` to `config.roles` (`[os:reader]`), sets `ExtKeyUsage` strictly to `[ExtKeyUsageClientAuth]`, and sets `NotAfter` to the grant's `status.expiresAt`.
+Each minted certificate uses a fresh Ed25519 key pair, sets `Subject.Organization` to `config.roles`, sets `ExtKeyUsage` strictly to `[ExtKeyUsageClientAuth]`, and sets `NotAfter` to the grant's `status.expiresAt`.
 
 ### Grant configuration
 
@@ -228,12 +221,46 @@ Example cluster-wide read-only grant:
 
 | Config field | Required | Description |
 | --- | --- | --- |
-| `roles` | Yes | Non-empty list of unique Talos roles (`os:reader` only). |
+| `roles` | Yes | `[os:reader]`, or `[os:admin]` when `breakGlass: true`. |
+| `breakGlass` | No | Explicitly enables emergency `os:admin` certificate delivery. Defaults to `false`; not valid in `mode: controller`. |
 | `endpoints` | Yes | Map of logical node name to Talos `apid` address (`IP`, `IP:port`, `hostname`, or `hostname:port`). When a port is present, `talosconfig` keeps it in `endpoints` and strips it for `nodes`. Keep this list restricted to intended endpoints/nodes. |
 | `contextName` | No | Context name written into `talosconfig`. Defaults to `jita-<grant>`. |
 | `serverCA` | No | PEM-encoded `CERTIFICATE`-only CA bundle embedded as `ca` in `talosconfig` to verify `apid`'s server certificate. Overrides the signing Secret's `ca.crt` / `tls.crt`. Non-certificate PEM blocks are rejected and parsed certificates are re-encoded cleanly. |
 
 Grant `config` is decoded strictly and unknown fields are rejected.
+
+### Break-glass Talos administration
+
+Use a dedicated grant for incident recovery when narrow access or the in-cluster controller cannot do the job. Restrict its subjects and approvers explicitly; do not include it in routine wildcard access. Example `AccessCatalog.spec` excerpt (adjust the subject, group, and source to match your catalog and registered identity source):
+
+```yaml
+grants:
+  - name: talos-break-glass
+    provider: talos
+    target: None
+    defaultDuration: 10m
+    maxDuration: 30m
+    config:
+      breakGlass: true
+      roles: [os:admin]
+      endpoints:
+        cp-1: 10.0.0.11
+        cp-2: 10.0.0.12
+approvers:
+  - name: talos-incident-approvers
+    source: sso
+    grants: [talos-break-glass]
+    subjects: [incident-responders]
+    when:
+      - claim: groups
+        values: [incident-approvers]
+      - claim: auth_time
+        maxAge: 5m
+```
+
+For example, `jita request talos-break-glass 10m "recover cp-2 during INC-123"` requests a 10-minute credential. Approve in `jita-web` after a fresh external sign-in. Direct Kubernetes CLI approvals do not carry the required sign-in evidence. The controller checks the recorded `auth_time` against the approval time and verifies the digest of the endpoints and duration shown at confirmation. The certificate expires at the original request deadline (at most 30 minutes); retries do not renew it.
+
+The endpoints in `talosconfig` are client defaults, **not an authorization boundary**. Talos forwards requests between nodes, so the certificate can administer any reachable Talos node in the cluster. See [the security model](security.md#talos-break-glass) before enabling this grant.
 
 ### Signing CA, deployment, and revocation
 
@@ -389,14 +416,18 @@ Controller flags for Tier 2:
 
 #### Dispatch fences and clearing a fence (`ClearFence`)
 
-Before sending any mutating RPC for `UpgradeOS`, `Rollback`, `Reboot`, or live `UpgradeK8s` (and before streaming `EtcdSnapshot`), the controller attaches the `jita.axolotl.cloud/talos-upgrade-fence` finalizer and records a dispatch fence (`status.nodes[].dispatchedAt`, plus `preBootID`, `nodeIdentity`, and `hardwareUUID` for per-node operations). While a fence is active, cluster-wide mutual exclusion blocks any subsequent `UpgradeOS`, `Rollback`, `UpgradeK8s`, `Reboot`, or `EtcdSnapshot` from starting or dispatching.
+Before sending any mutating RPC for `UpgradeOS`, `Rollback`, `Reboot`, or live `UpgradeK8s`, the controller attaches the `jita.axolotl.cloud/talos-upgrade-fence` finalizer and records a dispatch fence (`status.nodes[].dispatchedAt`, plus `preBootID`, `nodeIdentity`, and `hardwareUUID` for per-node operations). While a fence is active, cluster-wide mutual exclusion blocks any subsequent `UpgradeOS`, `Rollback`, `UpgradeK8s`, `Reboot`, or `EtcdSnapshot` from starting or dispatching.
 
 The controller releases a dispatch fence automatically **only** in two cases:
 
 - the operation completes normally and reaches `Succeeded` after passing all post-operation checks; or
 - the mutating RPC is **known not to have been sent** (for example, live authorization failed or a read-only `UpgradeK8s` preflight — including node discovery, Talos version compatibility, or Kubernetes compatibility checks — failed before any mutating call was armed or dispatched), in which case the controller clears that unsent node's `dispatchedAt` and removes the finalizer even if the `TalosUpgrade` was concurrently marked `Failed` or `Cancelled`.
 
+For a known-unsent `UpgradeOS` or `Rollback`, the controller restores boot lineage independently of clearing `dispatchedAt`. If the status write fails, the dispatch fence can still require `ClearFence`, but it does not prevent lineage restoration.
+
 Every other fence — including a `Failed`, `Cancelled`, expired, revoked, or deleted `TalosUpgrade` with an ambiguous or in-flight dispatched RPC — stays held indefinitely, and the `jita.axolotl.cloud/talos-upgrade-fence` finalizer prevents garbage collection from dropping the fence. The `jita-talosupgrade` `ValidatingAdmissionPolicy` guards only `jita.axolotl.cloud/talos-upgrade-fence` (allowing Kubernetes garbage collection to manage unrelated finalizers such as `foregroundDeletion`).
+
+`EtcdSnapshot` is read-only and never holds a dispatch fence or requires `ClearFence`. It records `dispatchedAt` to prevent replay and uses the same protected finalizer only around the stream and file write. Deletion cannot drop mutual exclusion before that work stops; the controller removes the finalizer when the attempt exits or on reconciliation after a restart.
 
 To clear a held fence after inspecting the cluster, run a human-approved `ClearFence` operation:
 
@@ -415,7 +446,7 @@ To clear a held fence after inspecting the cluster, run a human-approved `ClearF
 
 - **Target binding and preconditions:** `spec.nodes` must name exactly one node and `spec.rollback` names `targetUpgrade` (bound by name and UID in the approved `planDigest`) and `toVersion` (which must equal the target `UpgradeOS` object's recorded `fromVersion` for that node). If a `Failed` `UpgradeOS` still holds an active dispatch fence, clear its fence with `ClearFence` first. Both during pre-approval evidence gathering and immediately before writing the dispatch fence, the controller verifies:
   - the target node is currently running the `UpgradeOS` target version and reports both the exact SMBIOS `hardwareUUID` (read via `os:reader` from COSI `hardware.SystemInformation`, failing closed if unreadable or empty) and the `nodeIdentity` (hostname) recorded on the target `UpgradeOS` for that node;
-  - per-node boot lineage from the controller-owned `ConfigMap` `jita-system/jita-talos-boot-lineage` (writable only by `jita-talos-provider`; requesters have no RBAC on it): before writing the dispatch fence for any `UpgradeOS` or `Rollback`, the controller durably records that node's latest boot-entry-changing dispatch (`hardwareUUID`, `nodeIdentity` for display, `talosUpgradeUID`, `operation`, and `dispatchedAt`) keyed by the node's verified SMBIOS `hardwareUUID` (never by hostname, grant-local endpoint name, or address), and refuses to dispatch if that write fails. A `Rollback` is allowed only when the lineage entry for the verified `hardwareUUID` is the target `UpgradeOS` UID — or, during that `Rollback`'s own lineage-write window before `dispatchedAt` is persisted, that `Rollback`'s own UID (and only for it, never for another `Rollback`) — so renaming a node between operations cannot bypass lineage, any later `UpgradeOS` or `Rollback` on that machine blocks it even after superseding `TalosUpgrade` objects are deleted, a second rollback of the same target is refused because the first replaced the entry, and separate grants reusing the same endpoint name for different machines do not block each other. When a `Rollback` ends with the RPC known not sent and its fence is released, the controller compare-and-swaps the lineage entry back to the target `UpgradeOS` UID so a fresh attempt remains eligible; if the restore fails, it leaves lineage fail-closed and reports the failure in `status`. A missing lineage `ConfigMap` or missing node entry fails closed, so `UpgradeOS` runs from before this release cannot be rolled back through `jita`. Because Talos has no read-only RPC exposing `LoaderEntryDefault`, out-of-band OS upgrades or rollbacks performed outside `jita` are not detected;
+  - per-node boot lineage from the controller-owned `ConfigMap` `jita-system/jita-talos-boot-lineage` (writable only by `jita-talos-provider`; requesters have no RBAC on it): before writing the dispatch fence for any `UpgradeOS` or `Rollback`, the controller records the candidate dispatch (`hardwareUUID`, `nodeIdentity` for display, `talosUpgradeUID`, `operation`, and `dispatchedAt`) keyed by the node's verified SMBIOS `hardwareUUID` (never by hostname, grant-local endpoint name, or address). It saves the previous entry in the same write and refuses to dispatch if that write fails. Without a durable dispatch timestamp, or when the controller clears the timestamp because the RPC was known not sent, it compare-and-swaps the previous entry back (or removes the candidate if there was no previous entry). Recovery retries on API errors and does not overwrite newer lineage. A `Rollback` is allowed only when the lineage entry matches its target `UpgradeOS` UID; its own UID is also accepted during live checks once that `Rollback` has written its candidate. Renaming a node cannot bypass lineage, later dispatches supersede the target even if their `TalosUpgrade` objects are deleted, and the same endpoint name can refer to different machines without making their lineage overlap. A missing lineage `ConfigMap` or missing node entry fails closed. Because Talos has no read-only RPC exposing `LoaderEntryDefault`, out-of-band OS upgrades or rollbacks performed outside `jita` are not detected;
   - every other node in the cluster has healthy Talos services and is Kubernetes `Ready` (the precheck exempts only the single Kubernetes node matching the verified rollback target by IP or verified Talos identity, never by grant-local endpoint name alone; any other `NotReady` node fails the precheck);
   - etcd maintains voting quorum strictly without the target node (excluded by node name, canonical address, and reported etcd member hostname): when `requireFullQuorum` is `true` (the default), every non-target voting member must be healthy; when `false`, a strict voting majority without the target is required (the target node itself may be unhealthy or `NotReady`).
 - **Pre-approval evidence:** While the `AccessRequest` is `Pending`, `jita-talos-provider` gathers read-only evidence using an ephemeral `os:reader` certificate and Kubernetes Node reads and persists it to `status.rollback`. `jita-web` blocks approval until `status.rollback` is populated and renders the target node, its verified `nodeIdentity` and `hardwareUUID`, `current -> rollback` version, reason, no-drain warning, target node state, cluster etcd quorum status, and peer node health on the approval page, all bound into `planDigest`.

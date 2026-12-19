@@ -1,5 +1,5 @@
 // Package talos implements the built-in jita AccessProvider that mints
-// short-lived Ed25519 Talos client certificates for non-admin roles.
+// short-lived Ed25519 Talos client certificates.
 package talos
 
 import (
@@ -49,7 +49,7 @@ const (
 	RoleAdmin        = "os:admin"
 	RoleImpersonator = "os:impersonator"
 
-	// ModeCert issues short-lived os:reader talosconfig credentials (default).
+	// ModeCert issues short-lived talosconfig credentials (default).
 	ModeCert = "cert"
 	// ModeController authorizes one bounded TalosUpgrade executed in-cluster
 	// without delivering any client certificate to the requester.
@@ -80,10 +80,11 @@ type GrantConfig struct {
 	Mode string `json:"mode,omitempty"`
 
 	// Roles are the Talos RBAC roles written to the minted certificate's
-	// Subject.Organization (mode "cert" only). Only os:reader is permitted for
-	// requester-held certificates; os:admin, os:impersonator, os:etcd:backup,
-	// and os:operator are rejected.
+	// Subject.Organization (mode "cert" only). Defaults to allowing only
+	// os:reader; a break-glass grant requires os:admin alone.
 	Roles []string `json:"roles,omitempty"`
+
+	BreakGlass bool `json:"breakGlass,omitempty"`
 
 	// Endpoints maps logical node names to Talos apid addresses (IP, IP:port,
 	// hostname, or hostname:port).
@@ -216,6 +217,10 @@ func parseConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return GrantConfig{}, fmt.Errorf("grant %q has trailing data in talos config", grant.Name)
 	}
+	// The catalog admission policy recognizes the exact JSON spelling.
+	if cfg.BreakGlass != configHasBreakGlass(grant.Config.Raw) {
+		return GrantConfig{}, fmt.Errorf("grant %q must use the exact config.breakGlass key", grant.Name)
+	}
 
 	if err := validateEndpoints(grant.Name, cfg.Endpoints); err != nil {
 		return GrantConfig{}, err
@@ -230,7 +235,7 @@ func parseConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
 
 	switch cfg.EffectiveMode() {
 	case ModeCert:
-		if err := validateCertModeConfig(grant.Name, &cfg); err != nil {
+		if err := validateCertModeConfig(grant, &cfg); err != nil {
 			return GrantConfig{}, err
 		}
 	case ModeController:
@@ -244,15 +249,26 @@ func parseConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
 	return cfg, nil
 }
 
-func validateCertModeConfig(grantName string, cfg *GrantConfig) error {
+func validateCertModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig) error {
+	grantName := grant.Name
 	if cfg.Operation != "" || cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil ||
 		cfg.MaxVersion != "" || cfg.AllowPowercycle || cfg.RequireFullQuorum != nil ||
 		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 {
 		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes, etcdEndpoints)",
 			grantName, ModeCert)
 	}
-	if err := validateRoles(grantName, cfg.Roles); err != nil {
-		return err
+	switch {
+	case cfg.BreakGlass:
+		if !slices.Equal(cfg.Roles, []string{RoleAdmin}) {
+			return fmt.Errorf("grant %q with config.breakGlass requires config.roles to be exactly [%s]", grantName, RoleAdmin)
+		}
+		if grant.MaxDuration.Duration <= 0 || grant.MaxDuration.Duration > BreakGlassMaxDuration {
+			return fmt.Errorf("grant %q with config.breakGlass requires maxDuration to be positive and at most %s", grantName, BreakGlassMaxDuration)
+		}
+	default:
+		if err := validateRoles(grantName, cfg.Roles); err != nil {
+			return err
+		}
 	}
 	if cfg.ContextName != "" && !validContextNameRe.MatchString(cfg.ContextName) {
 		return fmt.Errorf("grant %q has invalid config.contextName %q", grantName, cfg.ContextName)
@@ -261,6 +277,9 @@ func validateCertModeConfig(grantName string, cfg *GrantConfig) error {
 }
 
 func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig) error {
+	if cfg.BreakGlass {
+		return fmt.Errorf("grant %q in mode %q forbids config.breakGlass", grant.Name, ModeController)
+	}
 	if grant.Target != v1alpha1.TargetRequired {
 		return fmt.Errorf("grant %q in mode %q must set target: Required (target pins \"<name>@<uid>\" of the TalosUpgrade object)",
 			grant.Name, ModeController)

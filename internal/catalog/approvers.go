@@ -263,6 +263,17 @@ func checkMaxAge(recorded string, at time.Time, maxAge time.Duration) (age time.
 	return age, true, false
 }
 
+// ApprovalHasFreshSignIn checks auth_time evidence from an external identity
+// source against the recorded approval time, not the current time.
+func ApprovalHasFreshSignIn(ap v1alpha1.Approval, maxAge time.Duration) bool {
+	source, _, ok := ParseApprovedBy(ap.By)
+	if !ok || source == KubernetesSource {
+		return false
+	}
+	_, fresh, _ := checkMaxAge(ap.Claims["auth_time"].Matched, ap.At.Time, maxAge)
+	return fresh
+}
+
 // ApproverMatch is the approver entry an identity matched and the minimal
 // matched and verified-absent claim values to record in status.approver.claims.
 type ApproverMatch struct {
