@@ -155,7 +155,7 @@ Signing out revokes the session in the replica's memory, which does not survive 
 
 ## Notifications and webhook signatures
 
-`jita-web` can send notifications when a request arrives (`request.created`) and when it is approved, denied, or revoked (`request.decided`).
+`jita-web` can send notifications when a request arrives (`request.created`) and when it is approved, denied, or revoked (`request.decided`). Talos break-glass requests also notify when the credential is published (`request.issued`), released (`request.released`), or expires (`request.expired`). Discord titles are prefixed with `BREAK-GLASS`; JSON includes `request.breakGlass: true`, `request.nodes`, and, once known, `request.approver` and `request.expiresAt`.
 
 When notifications are configured and `--leader-elect` is enabled (the default), replicas coordinate through the pre-created `jita-web-notifications` `Lease` in `jita-system` (`deploy/web/lease.yaml`). Every replica serves the UI and SSE streams, while only the replica holding the `Lease` queues and sends notifications.
 
@@ -210,7 +210,7 @@ Webhook requests include these headers:
 
 | Header | Description |
 | --- | --- |
-| `X-Jita-Event` | Event name (`request.created` or `request.decided`). |
+| `X-Jita-Event` | Event name, such as `request.created`, `request.decided`, or `request.issued`. |
 | `X-Jita-Delivery` | Random 16-byte hex delivery ID, reused across retries of the same event for deduplication. |
 | `X-Jita-Timestamp` | Unix timestamp in seconds when the delivery was sent. |
 | `X-Jita-Signature-256` | Present when `secretFile` is set: `sha256=` followed by the hex HMAC-SHA256 of `<timestamp>.<body>`. |

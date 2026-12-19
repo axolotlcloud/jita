@@ -6,9 +6,12 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
 const notifyQueueSize = 256
@@ -163,6 +166,14 @@ func (s *Server) OnRequestEvent(old, cur *v1alpha1.AccessRequest, initialList bo
 	case old != nil && oldPhase != newPhase &&
 		(newPhase == v1alpha1.PhaseApproved || newPhase == v1alpha1.PhaseDenied || newPhase == v1alpha1.PhaseRevoked):
 		kind = notify.EventDecided
+	case cur.Status.IsBreakGlass() && newPhase == v1alpha1.PhaseGranted &&
+		meta.IsStatusConditionTrue(cur.Status.Conditions, v1alpha1.ConditionCredentialPublished) &&
+		(old == nil || !meta.IsStatusConditionTrue(old.Status.Conditions, v1alpha1.ConditionCredentialPublished)):
+		kind = notify.EventIssued
+	case cur.Status.IsBreakGlass() && oldPhase != newPhase && newPhase == v1alpha1.PhaseReleased:
+		kind = notify.EventReleased
+	case cur.Status.IsBreakGlass() && oldPhase != newPhase && newPhase == v1alpha1.PhaseExpired:
+		kind = notify.EventExpired
 	default:
 		return
 	}
@@ -214,12 +225,34 @@ func (s *Server) event(ctx context.Context, kind notify.EventKind, ar *v1alpha1.
 				ap = s.accessProviders(ctx)[g.Provider]
 			}
 		}
+	} else {
+		s.log.Warn("read AccessCatalog for notification", "request", ar.Name, "error", err.Error())
+	}
+	ev.Nodes = ar.Status.BreakGlassNodes
+	ev.BreakGlass = ar.Status.IsBreakGlass() || talos.IsBreakGlass(grant)
+	if ev.BreakGlass && len(ev.Nodes) == 0 {
+		effective := grant
+		effective.Target, _ = catalog.EffectiveTargetMode(grant, ap, ac)
+		if plan, err := talos.ResolveBreakGlass(ar, effective); err == nil && plan != nil {
+			ev.Nodes = plan.Endpoints
+		}
 	}
 	ev.Duration = grant.DefaultDuration.Duration
 	if ar.Spec.Duration != nil {
 		ev.Duration = ar.Spec.Duration.Duration
 	}
-	ev.HighImpact = noTarget(ar, grant, ap, ac)
+	ev.HighImpact = ev.BreakGlass || noTarget(ar, grant, ap, ac)
+	if ev.BreakGlass {
+		if n := len(ar.Status.Approvals); n > 0 {
+			ev.Approver = ar.Status.Approvals[n-1].By
+		}
+		if ar.Status.ExpiresAt != nil {
+			ev.ExpiresAt = &ar.Status.ExpiresAt.Time
+			if ar.Status.GrantedAt != nil {
+				ev.Duration = ar.Status.ExpiresAt.Sub(ar.Status.GrantedAt.Time)
+			}
+		}
+	}
 	switch ar.Status.Phase {
 	case v1alpha1.PhaseApproved:
 		if n := len(ar.Status.Approvals); n > 0 {

@@ -59,6 +59,13 @@ spec:
           s != 'kubernetes' && params.status.sources[s] == request.userInfo.username)
     - name: isIdentitySource
       expression: "variables.callerSources.size() > 0"
+    # Read the raw provider config so an invalid plan, a newly created request,
+    # or a catalog change cannot bypass the break-glass approval restriction.
+    - name: catalogBreakGlass
+      expression: >-
+        variables.matchingGrants.size() == 1 &&
+        variables.matchingGrants[0].provider == 'talos' &&
+        dyn(variables.matchingGrants[0]).?config.?breakGlass.orValue(false) == true
     # Keep this equal to the controller's --pending-timeout.
     - name: pendingTimeout
       expression: "duration('1h')"
@@ -200,6 +207,8 @@ spec:
         object.?status.?credential != oldObject.?status.?credential ||
         object.?status.?grantedAt != oldObject.?status.?grantedAt ||
         object.?status.?expiresAt != oldObject.?status.?expiresAt ||
+        object.?status.?breakGlass != oldObject.?status.?breakGlass ||
+        object.?status.?breakGlassNodes != oldObject.?status.?breakGlassNodes ||
         object.?status.?conditions != oldObject.?status.?conditions
     - name: oldApprovals
       expression: "request.operation == 'UPDATE' ? oldObject.?status.?approvals.orValue([]) : []"
@@ -236,6 +245,8 @@ spec:
         object.?status.?credential == oldObject.?status.?credential &&
         object.?status.?grantedAt == oldObject.?status.?grantedAt &&
         object.?status.?expiresAt == oldObject.?status.?expiresAt &&
+        object.?status.?breakGlass == oldObject.?status.?breakGlass &&
+        object.?status.?breakGlassNodes == oldObject.?status.?breakGlassNodes &&
         !variables.approvalsChanged &&
         !variables.decisionFieldsChanged
     - name: isDecision
@@ -521,6 +532,12 @@ spec:
         variables.addedApprovals[0].recordedBy == request.userInfo.username
       message: "status.approvals[].recordedBy must match the authenticated user writing the approval"
     - expression: >-
+        !variables.isApprovalAppend || variables.isIdentitySource ||
+        (!variables.catalogBreakGlass &&
+         !oldObject.?status.?breakGlass.orValue(false) &&
+         !oldObject.?status.?breakGlassNodes.hasValue())
+      message: "BREAK-GLASS approvals must come from an external identity source"
+    - expression: >-
         !variables.isApprovalAppend || variables.isRegisteredProvider || variables.isIdentitySource ||
         variables.addedApprovalBy == 'kubernetes:' + request.userInfo.username
       message: "status.approvals[].by must be kubernetes:<username> for the approving user"
@@ -558,7 +575,16 @@ spec:
       message: "status.provider is immutable once set and may only be set to the catalog grant's provider by that provider's controller"
     - expression: >-
         !variables.isStatus || variables.isController || variables.isOwnerlessEnd || !variables.controllerFieldsChanged
-      message: "only a registered AccessProvider controller for this request can set status.approvedAt, status.provider, status.grantRef, status.credential, status.grantedAt, status.expiresAt, and status.conditions"
+      message: "only a registered AccessProvider controller for this request can set status.approvedAt, status.provider, status.grantRef, status.credential, status.grantedAt, status.expiresAt, status.breakGlass, status.breakGlassNodes, and status.conditions"
+    - expression: >-
+        !variables.isStatus || !oldObject.?status.?breakGlass.orValue(false) ||
+        object.?status.?breakGlass.orValue(false)
+      message: "status.breakGlass cannot be cleared once set"
+    - expression: >-
+        !variables.isStatus ||
+        !oldObject.?status.?breakGlassNodes.hasValue() ||
+        object.?status.?breakGlassNodes == oldObject.?status.?breakGlassNodes
+      message: "status.breakGlassNodes is immutable once set"
     - expression: >-
         !variables.isStatus ||
         !has(object.status) ||

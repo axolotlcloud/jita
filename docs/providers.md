@@ -167,27 +167,20 @@ The built-in `talos` provider mints short-lived Ed25519 Talos Linux client certi
 
 ### Target modes
 
-The `talos` provider supports both `Required` and `None` target modes and sets `displayName: Default node (cluster-wide)`. Every `talos` grant in the `AccessCatalog` must set `target` explicitly:
+The `talos` provider supports both `Required` and `None` target modes and sets `displayName: Default node (cluster-wide)`. Set `target` explicitly when the `AccessProvider` advertises both modes, as it does by default. When it advertises only one mode, an omitted `target` uses that mode:
 
 - `target: Required`: issues a `talosconfig` whose default `endpoints` and `nodes` point to the single node named by `spec.target` (looked up in `config.endpoints`). Requests naming a node outside `config.endpoints` are rejected. **This sets client defaults only — it is not a single-node security boundary**, because Talos `apid` forwards RPCs to other nodes in the cluster using the same client certificate.
 - `target: None`: issues a `talosconfig` containing all endpoints listed in `config.endpoints`; requests must omit `spec.target`.
 
 ### Allowed roles
 
-Only read-only Talos access is allowed in `config.roles`:
+Ordinary grants can issue only `os:reader`. `os:admin` is allowed only as the sole role of an explicitly marked [break-glass grant](#break-glass-talos-administration). Grant validation and provisioning always reject `os:impersonator`, `os:etcd:backup`, and `os:operator`. The last two authorize `EtcdSnapshot`, which streams the raw etcd database containing every Kubernetes `Secret` (including `jita-system/jita-talos-ca`).
 
-- `os:reader`
-
-`os:admin`, `os:impersonator`, `os:etcd:backup`, and `os:operator` are unconditionally rejected during grant validation and provisioning:
-
-- `os:admin` and `os:impersonator` grant full node administration or impersonation and are never handed to requesters.
-- `os:etcd:backup` and `os:operator` both authorize `EtcdSnapshot`, which streams the raw etcd database containing every Kubernetes `Secret` (including `jita-system/jita-talos-ca`). Neither role may be issued to a requester.
-
-Reboots (including `--mode powercycle`), etcd snapshots, and OS or Kubernetes upgrades are handled by the in-cluster Tier 2 controller using its own short-lived certificates rather than certificates handed to requesters.
+Use the in-cluster Tier 2 controller for routine reboots (including `--mode powercycle`), etcd snapshots, and OS or Kubernetes upgrades. It uses its own short-lived certificates rather than handing them to requesters.
 
 > **Mandatory cluster prerequisite (Talos RBAC):** Before enrolling the jita signing CA or issuing any credentials, verify that `machine.features.rbac: true` is enabled on **every** Talos node that trusts the jita CA **and every reachable `apid` forwarding destination** in the cluster. When Talos RBAC is disabled on a node, `apid` grants every role (including `os:admin`) to any accepted client certificate; moreover, when an ingress control-plane `apid` forwards a request to another node, it authenticates with its own TLS identity, so an RBAC-disabled destination injects all roles even if that destination never trusted the jita CA directly.
 
-Each minted certificate uses a fresh Ed25519 key pair, sets `Subject.Organization` to `config.roles` (`[os:reader]`), sets `ExtKeyUsage` strictly to `[ExtKeyUsageClientAuth]`, and sets `NotAfter` to the grant's `status.expiresAt`.
+Each minted certificate uses a fresh Ed25519 key pair, sets `Subject.Organization` to `config.roles`, sets `ExtKeyUsage` strictly to `[ExtKeyUsageClientAuth]`, and sets `NotAfter` to the grant's `status.expiresAt`.
 
 ### Grant configuration
 
@@ -228,12 +221,46 @@ Example cluster-wide read-only grant:
 
 | Config field | Required | Description |
 | --- | --- | --- |
-| `roles` | Yes | Non-empty list of unique Talos roles (`os:reader` only). |
+| `roles` | Yes | `[os:reader]`, or `[os:admin]` when `breakGlass: true`. |
+| `breakGlass` | No | Explicitly enables emergency `os:admin` certificate delivery. Defaults to `false`; not valid in `mode: controller`. |
 | `endpoints` | Yes | Map of logical node name to Talos `apid` address (`IP`, `IP:port`, `hostname`, or `hostname:port`). When a port is present, `talosconfig` keeps it in `endpoints` and strips it for `nodes`. Keep this list restricted to intended endpoints/nodes. |
 | `contextName` | No | Context name written into `talosconfig`. Defaults to `jita-<grant>`. |
 | `serverCA` | No | PEM-encoded `CERTIFICATE`-only CA bundle embedded as `ca` in `talosconfig` to verify `apid`'s server certificate. Overrides the signing Secret's `ca.crt` / `tls.crt`. Non-certificate PEM blocks are rejected and parsed certificates are re-encoded cleanly. |
 
 Grant `config` is decoded strictly and unknown fields are rejected.
+
+### Break-glass Talos administration
+
+Use a dedicated grant for incident recovery when narrow access or the in-cluster controller cannot do the job. Restrict its subjects and approvers explicitly; do not include it in routine wildcard access. Example `AccessCatalog.spec` excerpt (adjust the subject, group, and source to match your catalog and registered identity source):
+
+```yaml
+grants:
+  - name: talos-break-glass
+    provider: talos
+    target: None
+    defaultDuration: 10m
+    maxDuration: 30m
+    config:
+      breakGlass: true
+      roles: [os:admin]
+      endpoints:
+        cp-1: 10.0.0.11
+        cp-2: 10.0.0.12
+approvers:
+  - name: talos-incident-approvers
+    source: sso
+    grants: [talos-break-glass]
+    subjects: [incident-responders]
+    when:
+      - claim: groups
+        values: [incident-approvers]
+      - claim: auth_time
+        maxAge: 5m
+```
+
+For example, `jita request talos-break-glass 10m "recover cp-2 during INC-123"` requests a 10-minute credential. Approve in `jita-web` after a fresh external sign-in. Direct Kubernetes CLI approvals do not carry the required sign-in evidence. The controller checks the recorded `auth_time` against the approval time and verifies the digest of the endpoints and duration shown at confirmation. The certificate expires at the original request deadline (at most 30 minutes); retries do not renew it.
+
+The endpoints in `talosconfig` are client defaults, **not an authorization boundary**. Talos forwards requests between nodes, so the certificate can administer any reachable Talos node in the cluster. See [the security model](security.md#talos-break-glass) before enabling this grant.
 
 ### Signing CA, deployment, and revocation
 

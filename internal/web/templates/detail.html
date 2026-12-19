@@ -2,8 +2,8 @@
 <p class="back">{{if or (eq $r.PhaseClass "pending") (eq $r.Phase "")}}<a href="/">{{template "i-back"}}<span>Pending</span></a>{{else if or (eq $r.Phase "Granted") (eq $r.Phase "Approved")}}<a href="/active">{{template "i-back"}}<span>Active</span></a>{{else}}<a href="/history">{{template "i-back"}}<span>History</span></a>{{end}}</p>
 {{template "flash" .}}
 <div id="live" data-live>
-<article class="card detail{{if $r.NoTarget}} card-high{{end}}" aria-labelledby="detail-title">
-  {{if $r.NoTarget}}<p class="impact">{{template "i-alert"}}<span>Grant without a target: approving it reaches the whole cluster</span></p>{{end}}
+<article class="card detail{{if $r.NeedsAck}} card-high{{end}}" aria-labelledby="detail-title">
+  {{if $r.BreakGlass}}{{template "breakglass-warning"}}{{else if $r.NoTarget}}<p class="impact">{{template "i-alert"}}<span>Grant without a target: approving it reaches the whole cluster</span></p>{{end}}
   <header class="card-head">
     <div class="card-heading">
       <h1 class="card-title" id="detail-title">{{$r.Grant}}</h1>

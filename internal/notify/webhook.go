@@ -43,14 +43,18 @@ type WebhookPayload struct {
 
 // WebhookRequest describes the request in a webhook payload.
 type WebhookRequest struct {
-	Name            string `json:"name"`
-	Requester       string `json:"requester"`
-	Grant           string `json:"grant"`
-	Target          string `json:"target"`
-	DurationSeconds int64  `json:"durationSeconds"`
-	Reason          string `json:"reason"`
-	HighImpact      bool   `json:"highImpact"`
-	URL             string `json:"url"`
+	Name            string     `json:"name"`
+	Requester       string     `json:"requester"`
+	Grant           string     `json:"grant"`
+	Target          string     `json:"target"`
+	DurationSeconds int64      `json:"durationSeconds"`
+	Reason          string     `json:"reason"`
+	HighImpact      bool       `json:"highImpact"`
+	BreakGlass      bool       `json:"breakGlass,omitempty"`
+	Nodes           []string   `json:"nodes,omitempty"`
+	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
+	Approver        string     `json:"approver,omitempty"`
+	URL             string     `json:"url"`
 }
 
 // WebhookDecision describes a decision in a webhook payload.
@@ -73,6 +77,10 @@ func WebhookBody(ev Event) ([]byte, error) {
 			DurationSeconds: int64(ev.Duration / time.Second),
 			Reason:          Clean(ev.Reason, 1024),
 			HighImpact:      ev.HighImpact,
+			BreakGlass:      ev.BreakGlass,
+			Nodes:           ev.Nodes,
+			ExpiresAt:       ev.ExpiresAt,
+			Approver:        ev.Approver,
 			URL:             ev.URL,
 		},
 	}
