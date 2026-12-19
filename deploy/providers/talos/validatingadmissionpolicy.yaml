@@ -30,7 +30,7 @@ spec:
     - name: fenceFinalizer
       expression: "'jita.axolotl.cloud/talos-upgrade-fence'"
     - name: requesterUsername
-      expression: >-
+      expression: |-
         has(object.spec.requester)
           ? 'system:serviceaccount:' + object.spec.requester['namespace'] + ':' + object.spec.requester.name
           : ''
@@ -146,26 +146,26 @@ spec:
       message: "jita-talos-manifest-sync may not write DaemonSets"
     - expression: "!variables.isNamespacedRBAC"
       message: "jita-talos-manifest-sync may not write Roles or RoleBindings"
-    - expression: >-
+    - expression: |-
         variables.isDelete ||
         (request.operation == 'CREATE'
           ? size(object.metadata.?ownerReferences.orValue([])) == 0
           : object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]))
       message: "jita-talos-manifest-sync may not add or modify metadata.ownerReferences"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isConfigMap ||
         (request.?namespace.orValue('') == 'kube-system' &&
          object.metadata.name in ['coredns', 'talos-bootstrap-manifests-inventory'])
       message: "jita-talos-manifest-sync may write only the Talos bootstrap ConfigMaps (coredns, talos-bootstrap-manifests-inventory) in kube-system"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isServiceAccount ||
         (request.?namespace.orValue('') == 'kube-system' && object.metadata.name == 'coredns')
       message: "jita-talos-manifest-sync may write only ServiceAccount kube-system/coredns"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isService ||
         (request.?namespace.orValue('') == 'kube-system' && object.metadata.name == 'kube-dns')
       message: "jita-talos-manifest-sync may write only Service kube-system/kube-dns"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isService || (
           has(object.spec) &&
           object.spec.?type.orValue('ClusterIP') == 'ClusterIP' &&
@@ -185,11 +185,11 @@ spec:
           object.spec.ports.exists(p, p.port == 53 && p.?protocol.orValue('TCP') == 'TCP')
         )
       message: "Service kube-system/kube-dns must be ClusterIP selecting k8s-app=kube-dns with only ports 53/UDP, 53/TCP, and optional 9153/TCP"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isDeployment ||
         (request.?namespace.orValue('') == 'kube-system' && object.metadata.name == 'coredns')
       message: "jita-talos-manifest-sync may write only Deployment kube-system/coredns"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isDeployment || (
           has(object.spec) &&
           object.spec.?replicas.orValue(1) >= 1 &&
@@ -200,7 +200,7 @@ spec:
           object.spec.template.?metadata.?labels.orValue({}) == object.spec.selector.matchLabels
         )
       message: "Deployment kube-system/coredns must set replicas >= 1 and match Pod template labels exactly to selector k8s-app=kube-dns"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isDeployment || (
           has(object.spec) &&
           has(object.spec.template) &&
@@ -215,7 +215,7 @@ spec:
           size(object.spec.template.spec.?securityContext.?sysctls.orValue([])) == 0
         )
       message: "Deployment kube-system/coredns must use ServiceAccount coredns with no host namespaces, no init/ephemeral containers, and no sysctls"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isDeployment || (
           has(object.spec) &&
           has(object.spec.template) &&
@@ -229,7 +229,7 @@ spec:
             ((has(v.configMap) && v.configMap.?name.orValue('') == 'coredns') || has(v.emptyDir)))
         )
       message: "Deployment kube-system/coredns volumes must use only the coredns ConfigMap or emptyDir without hostPath or secret volumes"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isDeployment || (
           has(object.spec) &&
           has(object.spec.template) &&
@@ -257,7 +257,7 @@ spec:
             c.?startupProbe.?tcpSocket.?host.orValue('') == '')
         )
       message: "Deployment kube-system/coredns must have a single coredns container running a registry.k8s.io/coredns image with no lifecycle hooks, no probe host, no envFrom, and valueFrom limited to ConfigMap coredns"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isDeployment || (
           has(object.spec) &&
           has(object.spec.template) &&
@@ -266,7 +266,7 @@ spec:
           object.spec.template.spec.containers.all(c, !c.?securityContext.?privileged.orValue(false))
         )
       message: "Deployment kube-system/coredns container must not run privileged"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isDeployment || (
           has(object.spec) &&
           has(object.spec.template) &&
@@ -280,7 +280,7 @@ spec:
             c.?securityContext.?procMount.orValue('Default') == 'Default')
         )
       message: "Deployment kube-system/coredns container must disable privilege escalation, use a read-only root filesystem, drop ALL capabilities, and add at most NET_BIND_SERVICE"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isClusterRole || (
           object.metadata.name in ['system:coredns', 'system:talos-nodes'] &&
           !has(object.aggregationRule) &&
@@ -320,7 +320,7 @@ spec:
                 r.verbs.all(v, v in ['get', 'list', 'watch'])))
         )
       message: "ClusterRole must match the exact Talos system:coredns or system:talos-nodes rule set"
-    - expression: >-
+    - expression: |-
         variables.isDelete || !variables.isClusterRoleBinding || (
           has(object.roleRef) &&
           object.roleRef.apiGroup == 'rbac.authorization.k8s.io' &&
