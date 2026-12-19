@@ -1174,6 +1174,100 @@ func TestClassifyDeadlineErrPreservesMutationOutcomes(t *testing.T) {
 	}
 }
 
+func TestCheckForeignFieldOwnershipSSA(t *testing.T) {
+	// 1. Atomic map leaf (Deployment.spec.template.spec.nodeSelector):
+	// an extra foreign-owned key alongside a matching desired key must be refused
+	// in SSA mode because forced SSA replaces atomic maps wholesale.
+	curDep := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      "coredns",
+				"namespace": "kube-system",
+			},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": map[string]any{
+						"nodeSelector": map[string]any{
+							"kubernetes.io/os": "linux",
+							"node-pool":        "dns",
+						},
+					},
+				},
+			},
+		},
+	}
+	curDep.SetManagedFields([]metav1.ManagedFieldsEntry{{
+		Manager:    "kubectl-edit",
+		Operation:  metav1.ManagedFieldsOperationUpdate,
+		APIVersion: "apps/v1",
+		FieldsType: "FieldsV1",
+		FieldsV1:   metav1.NewFieldsV1(`{"f:spec":{"f:template":{"f:spec":{"f:nodeSelector":{}}}}}`),
+	}})
+	desDep := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      "coredns",
+				"namespace": "kube-system",
+			},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": map[string]any{
+						"nodeSelector": map[string]any{
+							"kubernetes.io/os": "linux",
+						},
+					},
+				},
+			},
+		},
+	}
+	if err := checkForeignFieldOwnership(curDep, desDep, false); err == nil || !strings.Contains(err.Error(), "nodeSelector") || !strings.Contains(err.Error(), "kubectl-edit") {
+		t.Fatalf("expected SSA refusal on extra foreign-owned nodeSelector key, got %v", err)
+	}
+
+	// 2. Co-owned field (talos Apply + foreign Update): identical value proceeds,
+	// differing value is refused while the foreign manager still co-owns it.
+	curCM := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":      "coredns",
+				"namespace": "kube-system",
+			},
+			"data": map[string]any{"Corefile": ".:53 {\n    errors\n}\n"},
+		},
+	}
+	curCM.SetManagedFields([]metav1.ManagedFieldsEntry{
+		{
+			Manager:    "kubectl-edit",
+			Operation:  metav1.ManagedFieldsOperationUpdate,
+			APIVersion: "v1",
+			FieldsType: "FieldsV1",
+			FieldsV1:   metav1.NewFieldsV1(`{"f:data":{"f:Corefile":{}}}`),
+		},
+		{
+			Manager:    constants.KubernetesFieldManagerName,
+			Operation:  metav1.ManagedFieldsOperationApply,
+			APIVersion: "v1",
+			FieldsType: "FieldsV1",
+			FieldsV1:   metav1.NewFieldsV1(`{"f:data":{"f:Corefile":{}}}`),
+		},
+	})
+	sameCM := curCM.DeepCopy()
+	if err := checkForeignFieldOwnership(curCM, sameCM, false); err != nil {
+		t.Fatalf("expected co-owned identical Corefile to proceed, got %v", err)
+	}
+	diffCM := curCM.DeepCopy()
+	diffCM.Object["data"] = map[string]any{"Corefile": ".:53 {\n    errors\n    health\n}\n"}
+	if err := checkForeignFieldOwnership(curCM, diffCM, false); err == nil || !strings.Contains(err.Error(), "kubectl-edit") || !strings.Contains(err.Error(), "data.Corefile") {
+		t.Fatalf("expected co-owned differing Corefile to be refused, got %v", err)
+	}
+}
+
 func TestWaitCoreDNSReadySurge(t *testing.T) {
 	ctx := context.Background()
 	replicas := int32(2)
@@ -1401,6 +1495,7 @@ func realTalosCoreDNSManifestObjects(image string, includeTalosNodes bool) map[s
 							"serviceAccountName": "coredns",
 							"priorityClassName":  "system-cluster-critical",
 							"dnsPolicy":          "Default",
+							"nodeSelector":       map[string]any{"kubernetes.io/os": "linux"},
 							"containers": []any{map[string]any{
 								"name":  "coredns",
 								"image": image,
@@ -3239,6 +3334,67 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	var keepCM corev1.ConfigMap
 	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "keep-me-no-prune"}, &keepCM); err != nil {
 		t.Fatalf("Scenario E (NoPrune): expected keep-me-no-prune preserved: %v", err)
+	}
+
+	// === Scenario E2 (SSA): Changed render is refused while foreign manager still co-owns Corefile ===
+	// Scenario E succeeded with kubectl-edit owning an identical Corefile, so
+	// talos (Apply) and kubectl-edit (Update) now co-own data.Corefile. A
+	// subsequent SSA run with a different Corefile must fail closed instead of
+	// overwriting the co-owned field.
+	changedCoOwnedRender := realTalosCoreDNSManifestObjects("registry.k8s.io/coredns/coredns:v1.12.2", true)
+	for _, obj := range changedCoOwnedRender["11-coredns"] {
+		if obj["kind"] == "ConfigMap" {
+			obj["data"] = map[string]any{"Corefile": ".:53 {\n    errors\n    health\n    ready\n}\n"}
+		}
+	}
+	seedCOSIBootstrapManifests(t, ctx, cosiState, changedCoOwnedRender)
+	resE2 := runApprovedUpgradeK8s("e2e-ssa-coowned-diff", "v1.33.1", false, 30*time.Minute)
+	if resE2.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resE2.Status.Message, "kubectl-edit") || !strings.Contains(resE2.Status.Message, "data.Corefile") {
+		t.Fatalf("Scenario E2 (SSA co-owned differing Corefile): expected refusal naming kubectl-edit and data.Corefile, got %s (%s)", resE2.Status.Phase, resE2.Status.Message)
+	}
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &cmAfterE); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cmAfterE.Data["Corefile"], "ready") {
+		t.Fatalf("Scenario E2: co-owned Corefile must remain untouched, got %q", cmAfterE.Data["Corefile"])
+	}
+	// Restore ConfigMap/coredns cleanly to talos-only ownership and reset render.
+	if err := admin.Delete(ctx, &cmAfterE); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
+		Data:       map[string]string{"Corefile": ".:53 {\n    errors\n    health\n}\n"},
+	}, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
+		t.Fatal(err)
+	}
+	seedCOSIBootstrapManifests(t, ctx, cosiState, realTalosCoreDNSManifestObjects("registry.k8s.io/coredns/coredns:v1.12.2", true))
+
+	// === Scenario E3 (SSA): Extra foreign-owned key on atomic CoreDNS Deployment nodeSelector is refused ===
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
+		t.Fatal(err)
+	}
+	dep.Spec.Template.Spec.NodeSelector = map[string]string{
+		"kubernetes.io/os": "linux",
+		"node-pool":        "dns",
+	}
+	if err := admin.Update(ctx, &dep, client.FieldOwner("kubectl-edit")); err != nil {
+		t.Fatal(err)
+	}
+	resE3 := runApprovedUpgradeK8s("e2e-ssa-nodeselector-extra", "v1.33.1", false, 30*time.Minute)
+	if resE3.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resE3.Status.Message, "kubectl-edit") || !strings.Contains(resE3.Status.Message, "nodeSelector") {
+		t.Fatalf("Scenario E3 (SSA foreign nodeSelector extra key): expected refusal naming kubectl-edit and nodeSelector, got %s (%s)", resE3.Status.Phase, resE3.Status.Message)
+	}
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
+		t.Fatal(err)
+	}
+	if dep.Spec.Template.Spec.NodeSelector["node-pool"] != "dns" {
+		t.Fatalf("Scenario E3: foreign-owned node-pool selector must remain untouched, got %v", dep.Spec.Template.Spec.NodeSelector)
+	}
+	// Restore Deployment/coredns nodeSelector cleanly under talos ownership for Scenarios F/G1-G4.
+	dep.Spec.Template.Spec.NodeSelector = map[string]string{"kubernetes.io/os": "linux"}
+	if err := admin.Update(ctx, &dep, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
+		t.Fatal(err)
 	}
 
 	// === Scenario F: Unchanged-but-unready CoreDNS fails with explicit readiness error ===

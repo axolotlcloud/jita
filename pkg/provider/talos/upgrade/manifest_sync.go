@@ -630,30 +630,6 @@ func checkManagedFieldsOwnership(
 	curMeta, _ := currentObj["metadata"].(map[string]any)
 	desMeta, _ := desiredObj["metadata"].(map[string]any)
 
-	// Collect Talos's own SSA Apply field trees. In Kubernetes
-	// structured-merge-diff, when Talos SSA-applies a value identical to an
-	// older foreign Update manager's value, Kubernetes grants Talos Apply
-	// ownership while leaving the older Update entry intact until the value
-	// changes; any subsequent modifying foreign Update strips the field from
-	// Talos's Apply set. Therefore, in SSA mode, a field still owned by Talos
-	// via Operation=Apply has not been modified by a foreign Update manager
-	// since Talos took ownership.
-	var talosApplyRoots []any
-	if !isLegacy {
-		for _, mf := range managedFields {
-			if mf.Subresource != "" || mf.Manager != constants.KubernetesFieldManagerName || mf.Operation != metav1.ManagedFieldsOperationApply {
-				continue
-			}
-			if mf.FieldsV1 == nil || len(mf.FieldsV1.GetRawBytes()) == 0 {
-				continue
-			}
-			var tRoot map[string]any
-			if err := json.Unmarshal(mf.FieldsV1.GetRawBytes(), &tRoot); err == nil {
-				talosApplyRoots = append(talosApplyRoots, tRoot)
-			}
-		}
-	}
-
 	for _, mf := range managedFields {
 		if mf.Subresource != "" || mf.Manager == "" || mf.Manager == constants.KubernetesFieldManagerName {
 			continue
@@ -670,10 +646,6 @@ func checkManagedFieldsOwnership(
 			return fmt.Errorf("refusing field-ownership takeover on %s %s: unreadable managedFields for manager %q: %w",
 				kind, objKey, mf.Manager, err)
 		}
-		var sharedTalosRoots []any
-		if !isLegacy && mf.Operation == metav1.ManagedFieldsOperationUpdate {
-			sharedTalosRoots = talosApplyRoots
-		}
 		for _, k := range contentKeys {
 			ownedField, owned := root["f:"+k]
 			if !owned {
@@ -681,7 +653,7 @@ func checkManagedFieldsOwnership(
 			}
 			curVal, curExists := currentObj[k]
 			desVal, desExists := desiredObj[k]
-			if diffPath := findDifferingForeignField(k, ownedField, stepFieldsV1Nodes(sharedTalosRoots, "f:"+k), curVal, curExists, desVal, desExists, isLegacy, kind, mf.Manager); diffPath != "" {
+			if diffPath := findDifferingForeignField(k, ownedField, curVal, curExists, desVal, desExists, isLegacy, kind, mf.Manager); diffPath != "" {
 				if isLegacy {
 					return fmt.Errorf("refusing legacy replacement on %s %s: field %s owned by foreign manager %q differs from desired render (expected owner %q)",
 						kind, objKey, diffPath, mf.Manager, constants.KubernetesFieldManagerName)
@@ -691,7 +663,6 @@ func checkManagedFieldsOwnership(
 			}
 		}
 		if metaField, ok := root["f:metadata"].(map[string]any); ok {
-			talosMetaNodes := stepFieldsV1Nodes(sharedTalosRoots, "f:metadata")
 			for _, mk := range []string{"labels", "annotations"} {
 				ownedMap, ok := metaField["f:"+mk]
 				if !ok {
@@ -705,7 +676,7 @@ func checkManagedFieldsOwnership(
 				if desMeta != nil {
 					desVal, desExists = desMeta[mk]
 				}
-				if diffPath := findDifferingForeignField("metadata."+mk, ownedMap, stepFieldsV1Nodes(talosMetaNodes, "f:"+mk), curVal, curExists, desVal, desExists, isLegacy, kind, mf.Manager); diffPath != "" {
+				if diffPath := findDifferingForeignField("metadata."+mk, ownedMap, curVal, curExists, desVal, desExists, isLegacy, kind, mf.Manager); diffPath != "" {
 					if isLegacy {
 						return fmt.Errorf("refusing legacy replacement on %s %s: %s owned by foreign manager %q differs from desired render (expected owner %q)",
 							kind, objKey, diffPath, mf.Manager, constants.KubernetesFieldManagerName)
@@ -719,47 +690,6 @@ func checkManagedFieldsOwnership(
 	return nil
 }
 
-func stepFieldsV1Nodes(nodes []any, key string) []any {
-	if len(nodes) == 0 {
-		return nil
-	}
-	var next []any
-	for _, n := range nodes {
-		m, ok := n.(map[string]any)
-		if !ok {
-			continue
-		}
-		if child, found := m[key]; found {
-			next = append(next, child)
-			continue
-		}
-		// A leaf node ({} or {".": {}}) owns the entire subtree.
-		if isFieldsV1Leaf(m) {
-			next = append(next, m)
-		}
-	}
-	return next
-}
-
-func isFieldsV1Leaf(m map[string]any) bool {
-	for k := range m {
-		if k != "." {
-			return false
-		}
-	}
-	return true
-}
-
-func hasFieldsV1LeafOwnership(nodes []any) bool {
-	for _, n := range nodes {
-		m, ok := n.(map[string]any)
-		if ok && isFieldsV1Leaf(m) {
-			return true
-		}
-	}
-	return false
-}
-
 func isExemptForeignField(kind, manager, fieldPath string) bool {
 	return kind == "Deployment" &&
 		manager == "kube-controller-manager" &&
@@ -768,11 +698,13 @@ func isExemptForeignField(kind, manager, fieldPath string) bool {
 
 // findDifferingForeignField walks a Kubernetes FieldsV1 tree and returns the
 // first field path owned by a foreign manager whose live value would be changed
-// (or dropped in legacy full-object PUT mode) by applying desired.
+// (or dropped in legacy full-object PUT mode) by applying desired. Leaf nodes
+// (including atomic maps and lists such as PodSpec.nodeSelector) are compared
+// atomically against the full desired value so forced SSA cannot drop extra
+// foreign-owned entries.
 func findDifferingForeignField(
 	prefix string,
 	ownedNode any,
-	talosApplyNodes []any,
 	curVal any,
 	curExists bool,
 	desVal any,
@@ -796,43 +728,11 @@ func findDifferingForeignField(
 		slices.Sort(childKeys)
 	}
 	if len(childKeys) == 0 {
-		if !isLegacy && hasFieldsV1LeafOwnership(talosApplyNodes) {
-			return ""
-		}
-		// Leaf ownership: the foreign manager owns this exact field (or whole map/slice).
+		// Leaf ownership (scalar, atomic map/list, or whole-field entry):
+		// conservatively compare the entire live value against the entire
+		// desired value whenever desired sets this field.
 		if desExists {
-			if !curExists {
-				return prefix
-			}
-			if !isLegacy {
-				// In SSA mode, owning a whole map (e.g. {"f:data":{}}) only conflicts
-				// on keys that desired actually sets with a differing value; extra
-				// keys in current are left untouched by SSA.
-				if curMap, cOK := curVal.(map[string]any); cOK {
-					if desMap, dOK := desVal.(map[string]any); dOK {
-						dKeys := make([]string, 0, len(desMap))
-						for dk := range desMap {
-							dKeys = append(dKeys, dk)
-						}
-						slices.Sort(dKeys)
-						for _, dk := range dKeys {
-							childPath := prefix + "." + dk
-							if isExemptForeignField(kind, manager, childPath) {
-								continue
-							}
-							if hasFieldsV1LeafOwnership(stepFieldsV1Nodes(talosApplyNodes, "f:"+dk)) {
-								continue
-							}
-							cv, cvOK := curMap[dk]
-							if !cvOK || !jsonValuesEqual(cv, desMap[dk]) {
-								return childPath
-							}
-						}
-						return ""
-					}
-				}
-			}
-			if !jsonValuesEqual(curVal, desVal) {
+			if !curExists || !jsonValuesEqual(curVal, desVal) {
 				return prefix
 			}
 			return ""
@@ -846,7 +746,6 @@ func findDifferingForeignField(
 	}
 
 	for _, ck := range childKeys {
-		nextTalos := stepFieldsV1Nodes(talosApplyNodes, ck)
 		switch {
 		case strings.HasPrefix(ck, "f:"):
 			name := strings.TrimPrefix(ck, "f:")
@@ -862,7 +761,7 @@ func findDifferingForeignField(
 			if desMap, ok := desVal.(map[string]any); ok {
 				dChild, dOK = desMap[name]
 			}
-			if diff := findDifferingForeignField(childPath, ownedMap[ck], nextTalos, cChild, cOK, dChild, dOK, isLegacy, kind, manager); diff != "" {
+			if diff := findDifferingForeignField(childPath, ownedMap[ck], cChild, cOK, dChild, dOK, isLegacy, kind, manager); diff != "" {
 				return diff
 			}
 		case strings.HasPrefix(ck, "k:"):
@@ -880,13 +779,10 @@ func findDifferingForeignField(
 			cItem, cOK := findAssociativeListItem(curVal, sel)
 			dItem, dOK := findAssociativeListItem(desVal, sel)
 			childPath := prefix + "[" + rawSel + "]"
-			if diff := findDifferingForeignField(childPath, ownedMap[ck], nextTalos, cItem, cOK, dItem, dOK, isLegacy, kind, manager); diff != "" {
+			if diff := findDifferingForeignField(childPath, ownedMap[ck], cItem, cOK, dItem, dOK, isLegacy, kind, manager); diff != "" {
 				return diff
 			}
 		default:
-			if !isLegacy && hasFieldsV1LeafOwnership(nextTalos) {
-				continue
-			}
 			// Set item (v:) or positional index (i:) — compare container conservatively.
 			if desExists && (!curExists || !jsonValuesEqual(curVal, desVal)) {
 				return prefix
