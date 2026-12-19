@@ -586,6 +586,71 @@ func TestScopedPreviewRequiresVerifiedIdentity(t *testing.T) {
 	}
 }
 
+func TestMissingCustomClaimStepUpRequiresMatchedIdentityCondition(t *testing.T) {
+	ac := testCatalog()
+	all := []string{v1alpha1.WildcardAll}
+	ac.Spec.Approvers = []v1alpha1.Approver{
+		{
+			Name:   "sso-upn-approvers",
+			Source: testSource,
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "groups", Values: []string{"approvers"}},
+				{Claim: "upn", Values: []string{"erin@example.com"}},
+			},
+			Grants: []string{"pod-exec"}, Subjects: all,
+		},
+		{
+			Name:   "sso-namespace-admins",
+			Source: testSource,
+			When:   []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}},
+			Grants: []string{"namespace-admin"}, Subjects: all,
+		},
+	}
+	req := testRequest("pod-exec-upn", "pod-exec", "app", v1alpha1.PhasePending, "needs upn")
+	e := newTestEnv(t, ac, testAccessProvider(), req)
+	sess := e.session("sub-erin", time.Minute)
+	sess.Claims = map[string]catalog.ClaimData{
+		"groups": {Values: []string{"approvers"}, Complete: true},
+		"upn":    {Complete: true},
+	}
+	_, failure, ok := catalog.MatchSourceApprover(ac, testSource, sess.claimData(ac), "pod-exec", req.Spec.Subject.Entry, testNow)
+	if ok || failure == nil {
+		t.Fatalf("expected request to fail on missing upn claim, got ok=%v failure=%+v", ok, failure)
+	}
+	if failure.CanFixWithFreshSignIn() {
+		t.Fatalf("missing custom claim upn must not be step-up-fixable when only groups matched")
+	}
+
+	for _, path := range []string{"/", "/history", "/requests/" + req.Name} {
+		rr := e.get(path, sess)
+		wantCode := http.StatusOK
+		if path == "/requests/"+req.Name {
+			wantCode = http.StatusNotFound
+		}
+		if rr.Code != wantCode {
+			t.Fatalf("GET %s = %d, want %d", path, rr.Code, wantCode)
+		}
+		body := rr.Body.String()
+		if strings.Contains(body, req.Name) || strings.Contains(body, "needs upn") {
+			t.Fatalf("GET %s showed a request that requires a missing upn claim", path)
+		}
+		if link := stepUpLink(body); link != "" || strings.Contains(body, "stepup=1") {
+			t.Fatalf("GET %s offered step-up link %q for a non-fixable missing claim", path, link)
+		}
+	}
+
+	rr := e.post("/requests/"+req.Name+"/approve", sess, confirmed(sess))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("POST approve = %d, want 403", rr.Code)
+	}
+	if link := stepUpLink(rr.Body.String()); link != "" || strings.Contains(rr.Body.String(), "stepup=1") {
+		t.Fatalf("POST approve offered step-up link %q for a non-fixable missing claim", link)
+	}
+	if got := e.request(t, req.Name); len(got.Status.Approvals) != 0 {
+		t.Fatalf("missing custom claim recorded approvals %+v", got.Status.Approvals)
+	}
+}
+
 func TestStepUp(t *testing.T) {
 	fiveMin := &metav1.Duration{Duration: 5 * time.Minute}
 	ac := testCatalog()
