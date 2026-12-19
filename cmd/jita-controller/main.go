@@ -180,6 +180,7 @@ func main() {
 			upgradeReconciler := &talosupgrade.Reconciler{
 				Client:           mgr.GetClient(),
 				APIReader:        mgr.GetAPIReader(),
+				KubeConfig:       mgr.GetConfig(),
 				UpgradeNamespace: namespace,
 				EtcdSnapshotDir:  talosEtcdSnapshotDir,
 				GrantVerifier:    reconciler,

@@ -143,6 +143,16 @@ rules:
     verbs:
       - get
       - update
+  # Mint short-lived bound tokens ONLY for the dedicated manifest-sync
+  # ServiceAccount during the manifest-sync step of an approved live UpgradeK8s.
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts/token
+    resourceNames:
+      - jita-talos-manifest-sync
+    verbs:
+      - create
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -227,6 +237,41 @@ rules:
       - selfsubjectaccessreviews
     verbs:
       - create
+  # Verify the manifest-sync ValidatingAdmissionPolicy and its binding exist
+  # with Deny/Fail enforcement before dispatching UpgradeK8s or minting tokens.
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    resourceNames:
+      - jita-talos-provider-manifest-sync
+    verbs:
+      - get
+  # Read-only named GET on Talos bootstrap ClusterRoles and ClusterRoleBindings
+  # for pre-dispatch existence and foreign-field-ownership checks before any
+  # Talos mutation or sync token minting.
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+    resourceNames:
+      - system:coredns
+      - system:talos-nodes
+    verbs:
+      - get
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterrolebindings
+    resourceNames:
+      - system:coredns
+      - system-bootstrap-node-bootstrapper
+      - system-bootstrap-approve-node-client-csr
+      - system-bootstrap-node-renewal
+      - system:talos-nodes
+    verbs:
+      - get
   - apiGroups:
       - jita.axolotl.cloud
     resources:
@@ -260,10 +305,14 @@ subjects:
 # Read-only Pod access in kube-system for UpgradeK8s control-plane static pod
 # inspection and rollout watches using the controller's own bound projected
 # ServiceAccount token (never a Talos-minted system:masters kubeconfig).
-# UpgradeK8s upgrades only control-plane static pods and kubelets through the
-# Talos API and never syncs bootstrap manifests, so no Kubernetes object-write
-# RBAC is required (only create on selfsubjectaccessreviews above for
-# non-persisting preflight authorization checks).
+# Standing Kubernetes RBAC for jita-talos-provider grants zero bootstrap
+# workload writes directly (only create on selfsubjectaccessreviews for
+# non-persisting preflight checks, serviceaccounts/token create scoped to
+# jita-system/jita-talos-manifest-sync, plus existing standing writes for
+# credential delivery, leader election leases, events, boot lineage, and CRD
+# status). Bootstrap manifest writes run under the dedicated
+# jita-system/jita-talos-manifest-sync ServiceAccount bounded by narrow RBAC
+# and the jita-talos-provider-manifest-sync ValidatingAdmissionPolicy.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -278,6 +327,34 @@ rules:
       - get
       - list
       - watch
+  # Read-only named GET on kube-system Talos bootstrap objects for pre-dispatch
+  # existence and foreign-field-ownership checks before any Talos mutation or
+  # sync token minting (no writes, no secrets, no kubeconfig-in-cluster).
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - coredns
+      - talos-bootstrap-manifests-inventory
+    verbs:
+      - get
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    resourceNames:
+      - kube-dns
+    verbs:
+      - get
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - coredns
+    verbs:
+      - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -291,6 +368,175 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: jita-talos-provider
+    namespace: jita-system
+---
+# Cluster-scoped narrow manifest-sync RBAC for the dedicated
+# jita-system/jita-talos-manifest-sync ServiceAccount.
+# Exact object names, ClusterRole rules and labels, ClusterRoleBinding
+# subjects/roleRef, and ownerReference immutability are additionally enforced
+# inside kube-apiserver by ValidatingAdmissionPolicy
+# jita-talos-provider-manifest-sync.
+# Zero collection create permissions: all synced bootstrap objects must already
+# exist (creating a brand-new bootstrap object requires a supervised manual
+# step). No delete, no secrets, no writes in jita-system, and no escalate verb
+# (read-only rules matching system:coredns and system:talos-nodes satisfy
+# Kubernetes RBAC escalation prevention; bind is pinned by resourceNames to the
+# five Talos-rendered bootstrap ClusterRoles).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-talos-provider-manifest-sync-cluster
+rules:
+  # SSA manifest sync verifies the inventory namespace exists.
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    resourceNames:
+      - kube-system
+    verbs:
+      - get
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+    resourceNames:
+      - system:coredns
+      - system:talos-nodes
+    verbs:
+      - get
+      - patch
+      - update
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterrolebindings
+    resourceNames:
+      - system:coredns
+      - system-bootstrap-node-bootstrapper
+      - system-bootstrap-approve-node-client-csr
+      - system-bootstrap-node-renewal
+      - system:talos-nodes
+    verbs:
+      - get
+      - patch
+      - update
+  # Read-only rules inside ClusterRole/system:coredns and
+  # ClusterRole/system:talos-nodes to satisfy Kubernetes RBAC escalation
+  # prevention without granting the escalate verb.
+  - apiGroups:
+      - ""
+    resources:
+      - endpoints
+      - services
+      - pods
+      - namespaces
+    verbs:
+      - list
+      - watch
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - get
+      - list
+      - watch
+  # Named bind on the five ClusterRoles referenced by Talos bootstrap
+  # ClusterRoleBindings (without granting escalate or CSR-approval permissions).
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+    resourceNames:
+      - system:coredns
+      - system:node-bootstrapper
+      - system:certificates.k8s.io:certificatesigningrequests:nodeclient
+      - system:certificates.k8s.io:certificatesigningrequests:selfnodeclient
+      - system:talos-nodes
+    verbs:
+      - bind
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jita-talos-provider-manifest-sync-cluster
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jita-talos-provider-manifest-sync-cluster
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-manifest-sync
+    namespace: jita-system
+---
+# kube-system narrow manifest-sync RBAC for the dedicated
+# jita-system/jita-talos-manifest-sync ServiceAccount.
+# Bound strictly inside kube-system; every rule is pinned by resourceNames with
+# zero collection create permissions (missing objects require a supervised
+# manual step), nothing in jita-system, no kubeconfig-in-cluster access, no
+# delete, and no secrets. Exact object contents, CoreDNS pod-spec and Service
+# constraints, and ownerReference immutability are additionally enforced by
+# ValidatingAdmissionPolicy jita-talos-provider-manifest-sync.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-talos-provider-manifest-sync-kube-system
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - coredns
+      - talos-bootstrap-manifests-inventory
+    verbs:
+      - get
+      - patch
+      - update
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts
+    resourceNames:
+      - coredns
+    verbs:
+      - get
+      - patch
+      - update
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    resourceNames:
+      - kube-dns
+    verbs:
+      - get
+      - patch
+      - update
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - coredns
+    verbs:
+      - get
+      - patch
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-talos-provider-manifest-sync-kube-system
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jita-talos-provider-manifest-sync-kube-system
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-manifest-sync
     namespace: jita-system
 ---
 # Optional Role for requesters allowed to create and watch TalosUpgrade
