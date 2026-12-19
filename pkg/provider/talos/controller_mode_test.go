@@ -410,6 +410,38 @@ func TestValidateUpgradeBindingAndGuardrails(t *testing.T) {
 		}
 	})
 
+	t.Run("UpgradeK8s maxVersion, invalid version, and nil spec", func(t *testing.T) {
+		k8sCfg := makeGrant(map[string]any{
+			"mode":       "controller",
+			"operation":  "UpgradeK8s",
+			"endpoints":  endpoints,
+			"maxVersion": "v1.34.5",
+		})
+		upgradeK8s := func(to string) *v1alpha1.TalosUpgrade {
+			tu := baseTU()
+			tu.Spec.Operation = v1alpha1.TalosOperationUpgradeK8s
+			tu.Spec.UpgradeOS = nil
+			tu.Spec.UpgradeK8s = &v1alpha1.TalosUpgradeK8sSpec{ToVersion: to}
+			return tu
+		}
+		if err := ValidateUpgradeAgainstConfig(upgradeK8s("v1.35.0"), k8sCfg, ""); err == nil || !strings.Contains(err.Error(), "exceeds grant maxVersion") {
+			t.Fatalf("expected UpgradeK8s target above maxVersion rejected, got %v", err)
+		}
+		if err := ValidateUpgradeAgainstConfig(upgradeK8s("v1.34.5"), k8sCfg, ""); err != nil {
+			t.Fatalf("expected UpgradeK8s target at maxVersion accepted, got %v", err)
+		}
+		if err := ValidateUpgradeAgainstConfig(upgradeK8s("not-a-version"), k8sCfg, ""); err == nil || !strings.Contains(err.Error(), "MAJOR.MINOR.PATCH") {
+			t.Fatalf("expected invalid UpgradeK8s target version rejected, got %v", err)
+		}
+		nilSpec := baseTU()
+		nilSpec.Spec.Operation = v1alpha1.TalosOperationUpgradeK8s
+		nilSpec.Spec.UpgradeOS = nil
+		nilSpec.Spec.UpgradeK8s = nil
+		if err := ValidateUpgradeAgainstConfig(nilSpec, k8sCfg, ""); err == nil || !strings.Contains(err.Error(), "requires spec.upgradeK8s") {
+			t.Fatalf("expected UpgradeK8s without spec.upgradeK8s rejected, got %v", err)
+		}
+	})
+
 	t.Run("powercycle rejected unless allowed", func(t *testing.T) {
 		tu := baseTU()
 		tu.Spec.UpgradeOS.RebootMode = v1alpha1.TalosRebootModePowercycle
@@ -686,6 +718,366 @@ func TestProviderControllerModeLifecycle(t *testing.T) {
 	if err := p.Validate(context.Background(), wrongUIDAR, ctrlGrant); !errors.Is(err, provider.ErrRejected) {
 		t.Fatalf("expected ErrRejected for UID mismatch, got %v", err)
 	}
+}
+
+func TestProviderControllerModeIsActiveDrift(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	reqSA := v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"}
+	grant := v1alpha1.CatalogGrant{
+		Name:     "talos-reboot",
+		Provider: ProviderName,
+		Target:   v1alpha1.TargetRequired,
+		Config: rawJSON(t, map[string]any{
+			"mode":      "controller",
+			"operation": "Reboot",
+			"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+		}),
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "ar-reboot",
+			Namespace:         "jita",
+			UID:               "ar-uid-1",
+			CreationTimestamp: metav1.NewTime(baseTime.Add(time.Second)),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        grant.Name,
+			Target:       FormatControllerTarget("reboot-cp1", "tu-uid-1"),
+			Requester:    reqSA,
+			RequesterUID: "sa-uid-1",
+		},
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "reboot-cp1",
+			Namespace:         "jita",
+			UID:               "tu-uid-1",
+			CreationTimestamp: metav1.NewTime(baseTime),
+		},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    reqSA,
+			RequesterUID: "sa-uid-1",
+			Operation:    v1alpha1.TalosOperationReboot,
+			Nodes:        []string{"cp-1"},
+			Reboot:       &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+		},
+	}
+	ar.Status.GrantRef = ControllerGrantRef(tu.Namespace, tu.Name, tu.UID)
+	tu.Status = v1alpha1.TalosUpgradeStatus{
+		Phase:             v1alpha1.TalosUpgradePhaseAuthorized,
+		AccessRequestName: ar.Name,
+		AccessRequestUID:  ar.UID,
+		Grant:             grant.Name,
+	}
+	parsedCfg, err := ParseConfig(grant)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	plan, err := ComputeUpgradePlan(tu, parsedCfg)
+	if err != nil {
+		t.Fatalf("ComputeUpgradePlan: %v", err)
+	}
+	tu.Status.ApprovedPlanDigest = plan.Digest
+	tu.Status.ApprovedEndpoints = plan.Endpoints
+	tu.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+	ar.Status.Approvals = []v1alpha1.Approval{{
+		By:         "kubernetes:alice",
+		RecordedBy: "alice",
+		Entry:      "alice",
+		At:         metav1.NewTime(baseTime),
+		Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+		PlanDigest: plan.Digest,
+	}}
+	driftedGrant := grant.DeepCopy()
+	driftedGrant.Config = rawJSON(t, map[string]any{
+		"mode":      "controller",
+		"operation": "Reboot",
+		"endpoints": map[string]string{"cp-1": "10.0.0.99:50000"},
+	})
+
+	baseGctx := func(arCopy *v1alpha1.AccessRequest, grantCopy *v1alpha1.CatalogGrant) provider.GrantContext {
+		return provider.GrantContext{
+			Request:   arCopy,
+			Grant:     *grantCopy,
+			Requester: reqSA,
+			GrantRef:  arCopy.Status.GrantRef,
+			ExpiresAt: baseTime.Add(15 * time.Minute),
+		}
+	}
+	providerFor := func(objs ...client.Object) *Provider {
+		fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&v1alpha1.TalosUpgrade{}, &v1alpha1.AccessRequest{}).Build()
+		return &Provider{Client: fc, APIReader: fc, Clock: func() time.Time { return baseTime }}
+	}
+	{
+		arCopy := ar.DeepCopy()
+		grantCopy := grant.DeepCopy()
+		active, err := providerFor(tu.DeepCopy(), arCopy).IsActive(context.Background(), baseGctx(arCopy, grantCopy))
+		if err != nil || !active {
+			t.Fatalf("baseline IsActive = (%v, %v), want (true, nil)", active, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		mutate       func(*v1alpha1.AccessRequest, *v1alpha1.TalosUpgrade, *provider.GrantContext, *v1alpha1.CatalogGrant)
+		wantErr      string
+		wantGrantErr bool
+		wantErrIsNil bool
+	}{
+		{
+			name: "wrong grantRef",
+			mutate: func(_ *v1alpha1.AccessRequest, _ *v1alpha1.TalosUpgrade, gctx *provider.GrantContext, _ *v1alpha1.CatalogGrant) {
+				gctx.GrantRef = "talosupgrade/jita/reboot-cp1@tu-uid-other"
+			},
+			wantErr:      "grantRef",
+			wantGrantErr: true,
+		},
+		{
+			name: "replaced TalosUpgrade UID",
+			mutate: func(_ *v1alpha1.AccessRequest, tu *v1alpha1.TalosUpgrade, _ *provider.GrantContext, _ *v1alpha1.CatalogGrant) {
+				tu.UID = "tu-uid-replaced"
+			},
+			wantErrIsNil: true,
+		},
+		{
+			name: "AccessRequestUID mismatch",
+			mutate: func(_ *v1alpha1.AccessRequest, tu *v1alpha1.TalosUpgrade, _ *provider.GrantContext, _ *v1alpha1.CatalogGrant) {
+				tu.Status.AccessRequestUID = "ar-uid-other"
+			},
+			wantErrIsNil: true,
+		},
+		{
+			name: "approval plan digest change",
+			mutate: func(ar *v1alpha1.AccessRequest, _ *v1alpha1.TalosUpgrade, _ *provider.GrantContext, _ *v1alpha1.CatalogGrant) {
+				ar.Status.Approvals[0].PlanDigest = "sha256:stale"
+			},
+			wantErr:      "plan changed since approval",
+			wantGrantErr: true,
+		},
+		{
+			name: "authorized plan digest change",
+			mutate: func(_ *v1alpha1.AccessRequest, tu *v1alpha1.TalosUpgrade, _ *provider.GrantContext, _ *v1alpha1.CatalogGrant) {
+				tu.Status.ApprovedPlanDigest = "sha256:stale"
+			},
+			wantErr:      "drifted from authorized plan",
+			wantGrantErr: true,
+		},
+		{
+			name: "authorized endpoint change",
+			mutate: func(_ *v1alpha1.AccessRequest, tu *v1alpha1.TalosUpgrade, _ *provider.GrantContext, _ *v1alpha1.CatalogGrant) {
+				tu.Status.ApprovedEndpoints = map[string]string{"cp-1": "10.0.0.99:50000"}
+			},
+			wantErr:      "endpoints drifted",
+			wantGrantErr: true,
+		},
+		{
+			name: "grant endpoint change",
+			mutate: func(_ *v1alpha1.AccessRequest, _ *v1alpha1.TalosUpgrade, gctx *provider.GrantContext, _ *v1alpha1.CatalogGrant) {
+				gctx.Grant.Config = driftedGrant.Config
+			},
+			wantErr:      "plan changed since approval",
+			wantGrantErr: true,
+		},
+		{
+			name: "requester subject change",
+			mutate: func(ar *v1alpha1.AccessRequest, _ *v1alpha1.TalosUpgrade, _ *provider.GrantContext, _ *v1alpha1.CatalogGrant) {
+				ar.Spec.Requester.Name = "other-upgrader"
+			},
+			wantErr:      "belongs to requester",
+			wantGrantErr: true,
+		},
+		{
+			name: "requester UID change",
+			mutate: func(ar *v1alpha1.AccessRequest, _ *v1alpha1.TalosUpgrade, _ *provider.GrantContext, _ *v1alpha1.CatalogGrant) {
+				ar.Spec.RequesterUID = "sa-uid-other"
+			},
+			wantErr:      "requesterUID",
+			wantGrantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			arCopy := ar.DeepCopy()
+			tuCopy := tu.DeepCopy()
+			grantCopy := grant.DeepCopy()
+			gctx := baseGctx(arCopy, grantCopy)
+			tc.mutate(arCopy, tuCopy, &gctx, grantCopy)
+			active, err := providerFor(tuCopy, arCopy).IsActive(context.Background(), gctx)
+			if active {
+				t.Fatalf("IsActive = true, want drift rejected")
+			}
+			if tc.wantErrIsNil {
+				if err != nil {
+					t.Fatalf("IsActive error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("IsActive error = %v, want containing %q", err, tc.wantErr)
+			}
+			if tc.wantGrantErr && !errors.Is(err, provider.ErrGrantChanged) {
+				t.Fatalf("IsActive error = %v, want errors.Is(ErrGrantChanged)", err)
+			}
+		})
+	}
+
+	t.Run("rollback lineage drift", func(t *testing.T) {
+		rbGrant := v1alpha1.CatalogGrant{
+			Name:     "talos-rollback",
+			Provider: ProviderName,
+			Target:   v1alpha1.TargetRequired,
+			Config: rawJSON(t, map[string]any{
+				"mode":      "controller",
+				"operation": "Rollback",
+				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+			}),
+		}
+		dispatched := metav1.NewTime(baseTime)
+		target := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-os-1", Namespace: "jita", UID: "tu-uid-upg-1", CreationTimestamp: metav1.NewTime(baseTime)},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"cp-1"},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+			},
+			Status: v1alpha1.TalosUpgradeStatus{
+				Phase:         v1alpha1.TalosUpgradePhaseSucceeded,
+				TargetVersion: "v1.11.0",
+				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+					Name:         "cp-1",
+					Endpoint:     "10.0.0.1:50000",
+					Phase:        v1alpha1.TalosNodePhaseSucceeded,
+					FromVersion:  "v1.10.9",
+					ToVersion:    "v1.11.0",
+					NodeIdentity: "cp-1",
+					HardwareUUID: "uuid-cp-1",
+					DispatchedAt: &dispatched,
+				}},
+			},
+		}
+		rbAR := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ar-rb-1", Namespace: "jita", UID: "ar-uid-rb-1", CreationTimestamp: metav1.NewTime(baseTime.Add(time.Second))},
+			Spec: v1alpha1.AccessRequestSpec{
+				Grant:        rbGrant.Name,
+				Target:       FormatControllerTarget("rb-cp-1", "tu-uid-rb-1"),
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+			},
+		}
+		rb := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "rb-cp-1", Namespace: "jita", UID: "tu-uid-rb-1", CreationTimestamp: metav1.NewTime(baseTime)},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    reqSA,
+				RequesterUID: "sa-uid-1",
+				Operation:    v1alpha1.TalosOperationRollback,
+				Nodes:        []string{"cp-1"},
+				Rollback: &v1alpha1.TalosRollbackSpec{
+					TargetUpgrade: target.Name,
+					ToVersion:     "v1.10.9",
+					Reason:        "test rollback",
+				},
+			},
+			Status: v1alpha1.TalosUpgradeStatus{
+				Phase:             v1alpha1.TalosUpgradePhaseAuthorized,
+				AccessRequestName: rbAR.Name,
+				AccessRequestUID:  rbAR.UID,
+				Grant:             rbGrant.Name,
+				Rollback: &v1alpha1.TalosRollbackEvidence{
+					TargetUpgrade:    target.Name,
+					TargetUpgradeUID: target.UID,
+					TargetPhase:      v1alpha1.TalosUpgradePhaseSucceeded,
+					Node:             "cp-1",
+					Endpoint:         "10.0.0.1:50000",
+					CurrentVersion:   "v1.11.0",
+					RollbackVersion:  "v1.10.9",
+					GatheredAt:       metav1.NewTime(baseTime),
+					NodeIdentity:     "cp-1",
+					HardwareUUID:     "uuid-cp-1",
+				},
+			},
+		}
+		rbAR.Status.GrantRef = ControllerGrantRef(rb.Namespace, rb.Name, rb.UID)
+		parsedRbCfg, err := ParseConfig(rbGrant)
+		if err != nil {
+			t.Fatalf("ParseConfig rollback: %v", err)
+		}
+		rbPlan, err := ComputeUpgradePlan(rb, parsedRbCfg)
+		if err != nil {
+			t.Fatalf("ComputeUpgradePlan rollback: %v", err)
+		}
+		rb.Status.ApprovedPlanDigest = rbPlan.Digest
+		rb.Status.ApprovedEndpoints = rbPlan.Endpoints
+		rb.Status.ApprovedEtcdEndpoints = rbPlan.EtcdEndpoints
+		rbAR.Status.Approvals = []v1alpha1.Approval{{
+			By:         "kubernetes:alice",
+			RecordedBy: "alice",
+			Entry:      "alice",
+			At:         metav1.NewTime(baseTime),
+			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+			PlanDigest: rbPlan.Digest,
+		}}
+		validLineage := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: BootLineageKey().Namespace, Name: BootLineageKey().Name}}
+		if err := SetBootLineageEntry(validLineage, BootLineageEntry{
+			HardwareUUID:    "uuid-cp-1",
+			NodeIdentity:    "cp-1",
+			TalosUpgradeUID: target.UID,
+			Operation:       v1alpha1.TalosOperationUpgradeOS,
+			DispatchedAt:    baseTime,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rbGctx := func() provider.GrantContext {
+			return provider.GrantContext{
+				Request:   rbAR.DeepCopy(),
+				Grant:     rbGrant,
+				Requester: reqSA,
+				GrantRef:  rbAR.Status.GrantRef,
+				ExpiresAt: baseTime.Add(15 * time.Minute),
+			}
+		}
+		active, err := providerFor(rb.DeepCopy(), target.DeepCopy(), rbAR.DeepCopy(), validLineage.DeepCopy()).IsActive(context.Background(), rbGctx())
+		if err != nil || !active {
+			t.Fatalf("baseline rollback IsActive = (%v, %v), want (true, nil)", active, err)
+		}
+		for _, tc := range []struct {
+			name    string
+			lineage *corev1.ConfigMap
+			wantErr string
+		}{
+			{name: "missing boot lineage", lineage: nil, wantErr: "boot lineage record"},
+			{name: "wrong boot lineage UID", lineage: func() *corev1.ConfigMap {
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: BootLineageKey().Namespace, Name: BootLineageKey().Name}}
+				if err := SetBootLineageEntry(cm, BootLineageEntry{
+					HardwareUUID:    "uuid-cp-1",
+					NodeIdentity:    "cp-1",
+					TalosUpgradeUID: "tu-uid-upg-other",
+					Operation:       v1alpha1.TalosOperationUpgradeOS,
+					DispatchedAt:    baseTime.Add(time.Minute),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return cm
+			}(), wantErr: "latest boot-entry dispatch"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				objs := []client.Object{rb.DeepCopy(), target.DeepCopy(), rbAR.DeepCopy()}
+				if tc.lineage != nil {
+					objs = append(objs, tc.lineage)
+				}
+				active, err := providerFor(objs...).IsActive(context.Background(), rbGctx())
+				if active || err == nil || !errors.Is(err, provider.ErrGrantChanged) || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("IsActive = (%v, %v), want false ErrGrantChanged containing %q", active, err, tc.wantErr)
+				}
+			})
+		}
+	})
 }
 
 func TestRevokeControllerMonotonicDurableSuccessAndTerminalSkip(t *testing.T) {
@@ -1197,6 +1589,30 @@ func TestRollbackConfigValidationAndTargetBinding(t *testing.T) {
 	}
 	if _, err := ValidateRollbackTarget(rbTU, succeededUpgrade, cfgRemapped); err == nil || !strings.Contains(err.Error(), "does not match UpgradeOS") {
 		t.Fatalf("expected endpoint mismatch rejected, got %v", err)
+	}
+
+	// Reject recorded-version inconsistencies in the target UpgradeOS and its node status.
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*v1alpha1.TalosUpgrade)
+		wantErr string
+	}{
+		{"invalid status.targetVersion", func(tu *v1alpha1.TalosUpgrade) { tu.Status.TargetVersion = "not-semver" }, "status.targetVersion"},
+		{"status.targetVersion mismatches image tag", func(tu *v1alpha1.TalosUpgrade) { tu.Status.TargetVersion = "v1.11.1" }, "does not match installer image version"},
+		{"invalid node toVersion", func(tu *v1alpha1.TalosUpgrade) { tu.Status.Nodes[0].ToVersion = "not-semver" }, `toVersion "not-semver"`},
+		{"node toVersion mismatches image tag", func(tu *v1alpha1.TalosUpgrade) { tu.Status.Nodes[0].ToVersion = "v1.11.1" }, "does not match installer target"},
+		{"empty fromVersion", func(tu *v1alpha1.TalosUpgrade) { tu.Status.Nodes[0].FromVersion = "" }, "no recorded fromVersion"},
+		{"non-semver fromVersion", func(tu *v1alpha1.TalosUpgrade) { tu.Status.Nodes[0].FromVersion = "not-semver" }, `fromVersion "not-semver"`},
+		{"equal fromVersion", func(tu *v1alpha1.TalosUpgrade) { tu.Status.Nodes[0].FromVersion = "v1.11.0" }, "did not upgrade node"},
+		{"newer fromVersion", func(tu *v1alpha1.TalosUpgrade) { tu.Status.Nodes[0].FromVersion = "v1.12.0" }, "did not upgrade node"},
+	} {
+		t.Run("recorded versions/"+tc.name, func(t *testing.T) {
+			target := succeededUpgrade.DeepCopy()
+			tc.mutate(target)
+			if _, err := ValidateRollbackTarget(rbTU, target, cfg); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
 	}
 
 	// Reject target UpgradeOS missing recorded NodeIdentity or HardwareUUID.

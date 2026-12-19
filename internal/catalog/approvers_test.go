@@ -538,6 +538,35 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 	}
 }
 
+func TestMissingCustomClaimStepUpRequiresMatchedIdentityCondition(t *testing.T) {
+	ac := &v1alpha1.AccessCatalog{
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects: []v1alpha1.Subject{{Name: "agent-a", Grants: allScope}},
+			Grants:   []v1alpha1.CatalogGrant{{Name: "pod-exec", Provider: "kubernetes", Target: v1alpha1.TargetRequired}},
+			Approvers: []v1alpha1.Approver{{
+				Name:   "sso-upn-approvers",
+				Source: "sso",
+				When: []v1alpha1.ClaimCondition{
+					{Claim: "groups", Values: []string{"approvers"}},
+					{Claim: "upn", Values: []string{"erin@example.com"}},
+				},
+				Grants: allScope, Subjects: allScope,
+			}},
+		},
+	}
+	_, failure, ok := MatchSourceApprover(ac, "sso", map[string]ClaimData{
+		"groups": {Values: []string{"approvers"}, Complete: true},
+		"upn":    {Complete: true},
+	}, "pod-exec", "agent-a", testTime)
+	if ok || failure == nil || len(failure.Failures) != 1 ||
+		failure.Failures[0].Claim != "upn" || failure.Failures[0].Kind != FailureMissingValue {
+		t.Fatalf("expected failure only on missing upn value, got ok=%v failure=%+v", ok, failure)
+	}
+	if failure.CanFixWithFreshSignIn() {
+		t.Fatalf("missing custom claim upn must not be step-up-fixable when only groups matched")
+	}
+}
+
 func TestTimestampOnlyClaimEvidenceNotCompleteForValuesOrNotValues(t *testing.T) {
 	ac := &v1alpha1.AccessCatalog{
 		Spec: v1alpha1.AccessCatalogSpec{
