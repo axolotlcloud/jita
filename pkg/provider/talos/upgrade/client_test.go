@@ -54,9 +54,11 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
@@ -133,10 +135,11 @@ func newTestPKI(t *testing.T) testPKI {
 }
 
 type fakeNodeEtcd struct {
-	members []*machine.EtcdMember
-	member  uint64
-	leader  uint64
-	learner bool
+	members     []*machine.EtcdMember
+	member      uint64
+	leader      uint64
+	learner     bool
+	emptyStatus bool
 }
 
 type fakeMachineServer struct {
@@ -157,6 +160,8 @@ type fakeMachineServer struct {
 	serviceListResp *machine.ServiceListResponse
 	calledMethods   []string
 	lastClientOrg   []string
+	lastUpgrade     *machine.UpgradeRequest
+	lastReboot      *machine.RebootRequest
 	onApplyConfig   func(context.Context, *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error)
 	onRollback      func(context.Context) error
 }
@@ -252,6 +257,9 @@ func (s *fakeMachineServer) EtcdStatus(ctx context.Context, req *emptypb.Empty) 
 	}
 	s.record(ctx, "EtcdStatus")
 	cfg := s.etcdFor(ctx)
+	if cfg.emptyStatus {
+		return &machine.EtcdStatusResponse{}, nil
+	}
 	return &machine.EtcdStatusResponse{
 		Messages: []*machine.EtcdStatus{{
 			MemberStatus: &machine.EtcdMemberStatus{
@@ -281,13 +289,25 @@ func (s *fakeMachineServer) Rollback(ctx context.Context, req *machine.RollbackR
 	return &machine.RollbackResponse{}, nil
 }
 
-func (s *fakeMachineServer) Upgrade(ctx context.Context, _ *machine.UpgradeRequest) (*machine.UpgradeResponse, error) {
+func (s *fakeMachineServer) Upgrade(ctx context.Context, req *machine.UpgradeRequest) (*machine.UpgradeResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.Upgrade(ctx, req)
+	}
 	s.record(ctx, "Upgrade")
+	s.mu.Lock()
+	s.lastUpgrade = req
+	s.mu.Unlock()
 	return &machine.UpgradeResponse{}, nil
 }
 
-func (s *fakeMachineServer) Reboot(ctx context.Context, _ *machine.RebootRequest) (*machine.RebootResponse, error) {
+func (s *fakeMachineServer) Reboot(ctx context.Context, req *machine.RebootRequest) (*machine.RebootResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.Reboot(ctx, req)
+	}
 	s.record(ctx, "Reboot")
+	s.mu.Lock()
+	s.lastReboot = req
+	s.mu.Unlock()
 	return &machine.RebootResponse{}, nil
 }
 
@@ -652,6 +672,98 @@ func TestLiveClientRollbackRPCAllowlist(t *testing.T) {
 	}
 }
 
+func TestLiveClientUpgradeOSAndRebootRequests(t *testing.T) {
+	pki := newTestPKI(t)
+	svc := &fakeMachineServer{version: "v1.14.8"}
+	addr := startFakeTalosServer(t, pki, svc)
+	factory := newLiveFactory(t, pki, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	admin, adminCleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:upgrade-os", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	if err != nil {
+		t.Fatalf("ForRole(RoleAdmin): %v", err)
+	}
+	defer adminCleanup()
+	operator, operatorCleanup, err := factory.ForRole(ctx, talos.RoleOperator, "jita:reboot", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	if err != nil {
+		t.Fatalf("ForRole(RoleOperator): %v", err)
+	}
+	defer operatorCleanup()
+
+	const image = "factory.talos.dev/installer/abc:v1.12.0"
+	for _, tc := range []struct {
+		name string
+		mode v1alpha1.TalosRebootMode
+		want machine.UpgradeRequest_RebootMode
+	}{
+		{"default", v1alpha1.TalosRebootModeDefault, machine.UpgradeRequest_DEFAULT},
+		{"powercycle", v1alpha1.TalosRebootModePowercycle, machine.UpgradeRequest_POWERCYCLE},
+	} {
+		t.Run("UpgradeOS/"+tc.name, func(t *testing.T) {
+			if err := admin.UpgradeOS(ctx, addr, image, tc.mode); err != nil {
+				t.Fatalf("UpgradeOS: %v", err)
+			}
+			svc.mu.Lock()
+			got := svc.lastUpgrade
+			svc.mu.Unlock()
+			if got == nil {
+				t.Fatal("fake Talos server did not receive UpgradeRequest")
+			}
+			if got.Image != image || !got.Preserve || got.Stage || got.Force || got.RebootMode != tc.want {
+				t.Fatalf("UpgradeRequest = %+v, want image=%q preserve=true stage=false force=false rebootMode=%v",
+					got, image, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		mode v1alpha1.TalosRebootMode
+		want machine.RebootRequest_Mode
+	}{
+		{"default", v1alpha1.TalosRebootModeDefault, machine.RebootRequest_DEFAULT},
+		{"powercycle", v1alpha1.TalosRebootModePowercycle, machine.RebootRequest_POWERCYCLE},
+	} {
+		t.Run("Reboot/"+tc.name, func(t *testing.T) {
+			if err := operator.Reboot(ctx, addr, tc.mode); err != nil {
+				t.Fatalf("Reboot: %v", err)
+			}
+			svc.mu.Lock()
+			got := svc.lastReboot
+			svc.mu.Unlock()
+			if got == nil {
+				t.Fatal("fake Talos server did not receive RebootRequest")
+			}
+			if got.Mode != tc.want {
+				t.Fatalf("RebootRequest.Mode = %v, want %v", got.Mode, tc.want)
+			}
+		})
+	}
+
+	// Unapproved endpoints are refused by the RPC guard before any request reaches the server.
+	if err := admin.UpgradeOS(ctx, "10.99.99.99:50000", image, v1alpha1.TalosRebootModeDefault); err == nil || !strings.Contains(err.Error(), "unapproved node") {
+		t.Fatalf("UpgradeOS to unapproved endpoint = %v, want unapproved node rejection", err)
+	}
+	if err := operator.Reboot(ctx, "10.99.99.99:50000", v1alpha1.TalosRebootModeDefault); err == nil || !strings.Contains(err.Error(), "unapproved node") {
+		t.Fatalf("Reboot to unapproved endpoint = %v, want unapproved node rejection", err)
+	}
+
+	// Wrong roles are refused even on an approved endpoint.
+	if err := operator.UpgradeOS(ctx, addr, image, v1alpha1.TalosRebootModeDefault); err == nil || !strings.Contains(err.Error(), "cannot run operation UpgradeOS") {
+		t.Fatalf("operator UpgradeOS = %v, want wrong-role rejection", err)
+	}
+	if err := admin.Reboot(ctx, addr, v1alpha1.TalosRebootModeDefault); err == nil || !strings.Contains(err.Error(), "cannot run operation Reboot") {
+		t.Fatalf("admin Reboot = %v, want wrong-role rejection", err)
+	}
+
+	svc.mu.Lock()
+	called := append([]string(nil), svc.calledMethods...)
+	svc.mu.Unlock()
+	if !slices.Equal(called, []string{"Upgrade", "Upgrade", "Reboot", "Reboot"}) {
+		t.Fatalf("unexpected Talos RPCs reaching server: %v", called)
+	}
+}
+
 func TestLiveClientEtcdHealthDistinctVoters(t *testing.T) {
 	pki := newTestPKI(t)
 	factory := newLiveFactory(t, pki, nil)
@@ -751,6 +863,154 @@ func TestLiveClientEtcdHealthDistinctVoters(t *testing.T) {
 			t.Fatalf("expected 2/2 distinct healthy voters, got %+v", health)
 		}
 	})
+
+	for _, tc := range []struct {
+		name       string
+		bad        fakeNodeEtcd
+		wantStatus string
+	}{
+		{
+			name:       "member id zero is not healthy",
+			bad:        fakeNodeEtcd{members: twoVoters, member: 0, leader: 1},
+			wantStatus: "non-voting or leaderless etcd member",
+		},
+		{
+			name:       "leaderless member is not healthy",
+			bad:        fakeNodeEtcd{members: twoVoters, member: 2, leader: 0},
+			wantStatus: "non-voting or leaderless etcd member",
+		},
+		{
+			name:       "learner member is not healthy",
+			bad:        fakeNodeEtcd{members: twoVoters, member: 2, leader: 1, learner: true},
+			wantStatus: "non-voting or leaderless etcd member",
+		},
+		{
+			name:       "unknown member ID is not healthy",
+			bad:        fakeNodeEtcd{members: twoVoters, member: 3, leader: 1},
+			wantStatus: "unexpected etcd member ID 3 not in cluster member list",
+		},
+		{
+			name:       "empty EtcdStatus response is not healthy",
+			bad:        fakeNodeEtcd{members: twoVoters, emptyStatus: true},
+			wantStatus: "empty EtcdStatus response",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &fakeMachineServer{perNode: map[string]fakeNodeEtcd{
+				"127.0.0.1": {members: twoVoters, member: 1, leader: 1},
+				"127.0.0.2": tc.bad,
+			}}
+			a := startFakeTalosServer(t, pki, srv)
+
+			cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:etcd", time.Now().Add(time.Minute), []string{a, "127.0.0.2:50000"}, pki.caCertPEM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+
+			health, err := cli.EtcdHealth(ctx, []string{"127.0.0.1:50000", "127.0.0.2:50000"})
+			if err != nil {
+				t.Fatalf("EtcdHealth: %v", err)
+			}
+			if health.Members != 2 || health.HealthyMembers != 1 {
+				t.Fatalf("expected 1/2 distinct healthy voters, got %+v", health)
+			}
+			if status := health.EndpointStatus["127.0.0.2:50000"]; !strings.Contains(status, tc.wantStatus) {
+				t.Fatalf("endpoint status = %q, want containing %q", status, tc.wantStatus)
+			}
+			if !slices.ContainsFunc(health.Errors, func(e string) bool { return strings.Contains(e, tc.wantStatus) }) {
+				t.Fatalf("EtcdHealth errors = %v, want containing %q", health.Errors, tc.wantStatus)
+			}
+		})
+
+		t.Run(tc.name+"/upgrade health preflight fails closed", func(t *testing.T) {
+			srv := &fakeMachineServer{perNode: map[string]fakeNodeEtcd{
+				"127.0.0.1": {members: twoVoters, member: 1, leader: 1},
+				"127.0.0.2": tc.bad,
+			}}
+			a := startFakeTalosServer(t, pki, srv)
+			checkK8sNodes := false
+			rec := &Reconciler{ClientFactory: factory, CheckK8sNodes: &checkK8sNodes}
+			u := &v1alpha1.TalosUpgrade{ObjectMeta: metav1.ObjectMeta{Name: "op-1"}}
+			auth := &authorizedContext{
+				request:       &v1alpha1.AccessRequest{ObjectMeta: metav1.ObjectMeta{UID: "ar-uid-1"}},
+				cfg:           talos.GrantConfig{},
+				expiresAt:     time.Now().Add(time.Minute),
+				etcdEndpoints: []string{a, "127.0.0.2:50000"},
+			}
+			if err := rec.checkClusterHealth(ctx, u, auth); err == nil || !strings.Contains(err.Error(), "etcd quorum degraded") {
+				t.Fatalf("checkClusterHealth = %v, want etcd quorum degraded rejection", err)
+			}
+		})
+	}
+}
+
+func TestInspectClusterNodesForUpgradeK8sFailsClosed(t *testing.T) {
+	goodCP := k8sNodeWithIP("cp-1", "127.0.0.1", "v1.34.0", true)
+	noAddress := k8sNodeWithIP("cp-1", "127.0.0.1", "v1.34.0", true)
+	noAddress.Status.Addresses = nil
+	dupNameA := k8sNodeWithIP("cp-1", "127.0.0.1", "v1.34.0", true)
+	dupNameB := k8sNodeWithIP("cp-1", "10.0.0.2", "v1.34.0", false)
+	dupIPA := k8sNodeWithIP("cp-1", "127.0.0.1", "v1.34.0", true)
+	dupIPB := k8sNodeWithIP("worker-1", "127.0.0.1", "v1.34.0", false)
+	workerOnly := k8sNodeWithIP("worker-1", "10.0.0.2", "v1.34.0", false)
+
+	for _, tc := range []struct {
+		name    string
+		nodes   []corev1.Node
+		allowed map[string]string
+		wantErr string
+	}{
+		{
+			name:    "single control-plane node is accepted",
+			nodes:   []corev1.Node{goodCP},
+			allowed: map[string]string{"cp-1": "127.0.0.1:50000"},
+		},
+		{
+			name:    "node with no address",
+			nodes:   []corev1.Node{noAddress},
+			allowed: map[string]string{"cp-1": "127.0.0.1:50000"},
+			wantErr: "has no usable InternalIP or ExternalIP",
+		},
+		{
+			name:    "duplicate node name",
+			nodes:   []corev1.Node{dupNameA, dupNameB},
+			allowed: map[string]string{"cp-1": "127.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+			wantErr: `duplicate cluster node name "cp-1"`,
+		},
+		{
+			name:    "duplicate node IP",
+			nodes:   []corev1.Node{dupIPA, dupIPB},
+			allowed: map[string]string{"cp-1": "127.0.0.1:50000"},
+			wantErr: "duplicate cluster node IP 127.0.0.1",
+		},
+		{
+			name:    "no control-plane node",
+			nodes:   []corev1.Node{workerOnly},
+			allowed: map[string]string{"worker-1": "10.0.0.2:50000"},
+			wantErr: "no control-plane Kubernetes nodes found",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := k8sfake.NewClientset()
+			cs.PrependReactor("list", "nodes", func(_ k8stesting.Action) (bool, k8sruntime.Object, error) {
+				return true, &corev1.NodeList{Items: tc.nodes}, nil
+			})
+			pinned, versions, err := inspectClusterNodesForUpgradeK8s(context.Background(), cs, tc.allowed)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("inspectClusterNodesForUpgradeK8s: %v", err)
+				}
+				if pinned == nil || len(versions) != 1 {
+					t.Fatalf("got pinned=%+v versions=%v, want accepted cluster with 1 kubelet version", pinned, versions)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("inspectClusterNodesForUpgradeK8s error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
 }
 
 func startFakeK8sAPIServer(t *testing.T, nodes []corev1.Node, pods []corev1.Pod) *rest.Config {
