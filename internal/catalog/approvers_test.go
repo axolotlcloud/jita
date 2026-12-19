@@ -450,6 +450,15 @@ func TestMaxAgeMatchingAndVerification(t *testing.T) {
 		t.Fatalf("stale auth_time: ok=%v failure=%+v", ok, failure)
 	}
 
+	custom := ac.DeepCopy()
+	custom.Spec.Approvers[0].When[2].Claim = "department_verified_at"
+	_, failure, ok = MatchSourceApprover(custom, "sso", completeClaims(map[string][]string{
+		"groups": {"admins"}, "amr": {"mfa"}, "department_verified_at": {staleTS},
+	}), "cluster-admin", "agent-a", testTime)
+	if ok || failure == nil || failure.CanFixWithFreshSignIn() || failure.NeedsStepUpParams() {
+		t.Fatalf("stale custom timestamp must not trigger authentication step-up: ok=%v failure=%+v", ok, failure)
+	}
+
 	// MatchSourceApprover: future beyond clock skew reports FailureMaxAgeFuture.
 	_, failure, ok = MatchSourceApprover(ac, "sso", completeClaims(map[string][]string{
 		"groups": {"admins"}, "amr": {"mfa"}, "auth_time": {futureTS},

@@ -21,64 +21,24 @@ import (
 
 const maxDecisionReasonRunes = 280
 
-// canViewFailure reports whether a non-matching covering entry failure still
-// allows viewing the request or grant: either fixable with a fresh sign-in, or
-// blocked only by a missing maxAge claim (such as auth_time) alongside
-// otherwise retryable conditions so the page can show why approval is blocked.
-func canViewFailure(failure *catalog.EntryFailure) bool {
-	if failure == nil || len(failure.Failures) == 0 {
-		return false
-	}
-	if failure.CanFixWithFreshSignIn() {
-		return true
-	}
-	for _, f := range failure.Failures {
-		switch f.Kind {
-		case catalog.FailureMaxAgeStale, catalog.FailureMaxAgeFuture:
-			continue
-		case catalog.FailureMaxAgeMissing:
-			if f.UnknownReason != catalog.ClaimUnknownMissing {
-				return false
-			}
-		case catalog.FailureClaimUnknown:
-			if f.UnknownReason != catalog.ClaimUnknownStale {
-				return false
-			}
-		case catalog.FailureMissingValue:
-			if f.Claim == "amr" || f.Claim == "acr" {
-				continue
-			}
-			if failure.Matched > 0 && f.Claim != "sub" && f.Claim != "email" && f.Claim != "groups" {
-				continue
-			}
-			return false
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// canViewRequest reports whether v has an approver entry covering ar (either
-// satisfied now, satisfiable with a fresh sign-in, or blocked only by a
-// missing maxAge claim).
+// canViewRequest reports whether an entry covering ar either matches v or
+// verifies v's identity and is blocked only by authentication context.
 func (s *Server) canViewRequest(v *viewer, ar *v1alpha1.AccessRequest, now time.Time) bool {
 	if v == nil || v.catalog == nil {
 		return false
 	}
 	_, failure, ok := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), ar.Spec.Grant, ar.Spec.Subject.Entry, now)
-	return ok || canViewFailure(failure)
+	return ok || failure.CanPreview()
 }
 
 // canViewGrant reports whether v has an approver entry covering grant (for any
-// subject), either satisfied now, satisfiable with a fresh sign-in, or blocked
-// only by a missing maxAge claim.
+// subject) under the same conditions as canViewRequest.
 func (s *Server) canViewGrant(v *viewer, grant string, now time.Time) bool {
 	if v == nil || v.catalog == nil {
 		return false
 	}
 	_, failure, ok := catalog.MatchSourceApprover(v.catalog, v.sess.Source, v.sess.claimData(v.catalog), grant, "", now)
-	return ok || canViewFailure(failure)
+	return ok || failure.CanPreview()
 }
 
 // listPage loads requests covered by v's approver entries and AccessProviders,

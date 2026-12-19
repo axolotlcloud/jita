@@ -80,6 +80,20 @@ spec:
       expression: "request.operation == 'CREATE' && !variables.isStatus"
     - name: isSpecUpdate
       expression: "request.operation == 'UPDATE' && !variables.isStatus"
+    - name: oldFinalizers
+      expression: "oldObject.metadata.?finalizers.orValue([])"
+    - name: newFinalizers
+      expression: "object.metadata.?finalizers.orValue([])"
+    # Ignore apiserver bookkeeping when comparing the rest of the metadata.
+    - name: finalizerUpdateExcludedFields
+      expression: "['finalizers', 'resourceVersion', 'managedFields']"
+    - name: isFinalizerRemoval
+      expression: >-
+        variables.newFinalizers.size() < variables.oldFinalizers.size() &&
+        variables.newFinalizers == variables.oldFinalizers.filter(f, f in variables.newFinalizers) &&
+        object.spec == oldObject.spec &&
+        dyn(object.metadata).transformMap(k, v, !(k in variables.finalizerUpdateExcludedFields), v) ==
+          dyn(oldObject.metadata).transformMap(k, v, !(k in variables.finalizerUpdateExcludedFields), v)
     - name: oldPhase
       expression: "request.operation == 'UPDATE' ? oldObject.?status.?phase.orValue('') : ''"
     - name: newPhase
@@ -468,6 +482,12 @@ spec:
       message: "spec.requesterUID must match the authenticated ServiceAccount UID"
     - expression: "!variables.isCreate || variables.subjectClaimsMatchUserInfo"
       message: "spec.subject.claims must match the creating ServiceAccount's identity"
+    - expression: "!variables.isCreate || !object.spec.?released.orValue(false)"
+      message: "spec.released must be false on create"
+    - expression: "!variables.isCreate || size(object.metadata.?finalizers.orValue([])) == 0"
+      message: "metadata.finalizers are not allowed on AccessRequest create"
+    - expression: "!variables.isCreate || size(object.metadata.?ownerReferences.orValue([])) == 0"
+      message: "metadata.ownerReferences are not allowed on AccessRequest create"
     - expression: "!variables.checkCatalog || variables.subjectRecordSatisfiesCatalog"
       message: "spec.subject must satisfy a subject entry in the default AccessCatalog for this grant"
     - expression: "!variables.checkCatalog || variables.matchingGrants.size() == 1"
@@ -496,8 +516,8 @@ spec:
           variables.isRequester ||
           (!variables.isController && !variables.isOwnerlessEnd && !variables.isIdentitySource && variables.isSubjectForGrant)))
       message: "subjects for this grant and requesters cannot write AccessRequest status"
-    - expression: "variables.isRequester || !(variables.isSpecUpdate && !variables.isController && !variables.isIdentitySource && variables.isSubjectForGrant)"
-      message: "a subject may only update its own AccessRequests"
+    - expression: "variables.isRequester || !variables.isSpecUpdate || variables.isIdentitySource || variables.isFinalizerRemoval"
+      message: "a caller may only update its own AccessRequests, except to remove finalizers without other changes"
     - expression: >-
         !(variables.isSpecUpdate && variables.isRequester) || (
           (!has(oldObject.spec.released) || !oldObject.spec.released) &&

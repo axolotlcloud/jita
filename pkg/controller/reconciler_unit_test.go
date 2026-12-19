@@ -37,6 +37,91 @@ func testRequesterSA() *corev1.ServiceAccount {
 	}
 }
 
+func TestReconcileSweepsPriorRequestUIDs(t *testing.T) {
+	for _, statusProvider := range []string{"", "other-provider"} {
+		t.Run("recorded-provider="+statusProvider, func(t *testing.T) {
+			ctx := context.Background()
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "request", Namespace: "jita", UID: "current-uid"},
+				Spec:       v1alpha1.AccessRequestSpec{Grant: "test-grant"},
+				Status:     v1alpha1.AccessRequestStatus{Provider: statusProvider},
+			}
+			ac := &v1alpha1.AccessCatalog{
+				ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
+				Spec: v1alpha1.AccessCatalogSpec{Grants: []v1alpha1.CatalogGrant{
+					{Name: ar.Spec.Grant, Provider: "other-provider"},
+				}},
+			}
+			binding := func(uid types.UID) *rbacv1.RoleBinding {
+				return &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{
+					Name:      "binding-" + string(uid),
+					Namespace: "app",
+					UID:       "binding-" + uid,
+					Labels: map[string]string{
+						k8sprovider.LabelManagedBy:        k8sprovider.ManagedByValue,
+						k8sprovider.LabelRequest:          ar.Name,
+						k8sprovider.LabelRequestNamespace: ar.Namespace,
+						k8sprovider.LabelRequestUID:       string(uid),
+					},
+				}}
+			}
+			old, current := binding("prior-uid"), binding(ar.UID)
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(ar, ac, old, current).Build()
+			p := &k8sprovider.Provider{Client: c, APIReader: c}
+			r := &AccessRequestReconciler{Client: c, Providers: []provider.Provider{p}}
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(old), &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+				t.Errorf("prior UID binding should be gone, got %v", err)
+			}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(current), &rbacv1.RoleBinding{}); err != nil {
+				t.Errorf("current UID binding should survive: %v", err)
+			}
+		})
+	}
+}
+
+func TestReconcileRevokesDeletingProvisionedRequest(t *testing.T) {
+	now := time.Now()
+	for _, phase := range []v1alpha1.Phase{v1alpha1.PhaseApproved, v1alpha1.PhaseGranted} {
+		t.Run(string(phase), func(t *testing.T) {
+			ctx := context.Background()
+			deleting, granted, expires := metav1.NewTime(now), metav1.NewTime(now.Add(-time.Minute)), metav1.NewTime(now.Add(15*time.Minute))
+			p := newMockProvider("mock")
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "request", Namespace: "jita", UID: "uid", DeletionTimestamp: &deleting, Finalizers: []string{"test.example/hold"},
+				},
+				Status: v1alpha1.AccessRequestStatus{Phase: phase, Provider: p.Name(), GrantRef: "test-ref", GrantedAt: &granted, ExpiresAt: &expires},
+			}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(ar).WithStatusSubresource(ar).
+				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*v1alpha1.AccessCatalog); ok {
+						t.Error("deleting request should revoke without reading the catalog")
+						return errors.New("catalog unavailable")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}}).Build()
+			r := &AccessRequestReconciler{Client: c, Providers: []provider.Provider{p}, Clock: func() time.Time { return now }}
+			key := client.ObjectKeyFromObject(ar)
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatal(err)
+			}
+			if _, granted, revoked := p.snapshot(); len(granted) != 0 || len(revoked) != 1 {
+				t.Errorf("expected only a revocation, got grants %v and revocations %v", granted, revoked)
+			}
+			var got v1alpha1.AccessRequest
+			if err := c.Get(ctx, key, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.Phase != v1alpha1.PhaseRevoked {
+				t.Errorf("phase = %s, want Revoked", got.Status.Phase)
+			}
+		})
+	}
+}
+
 func TestReconcileRefusesApprovalAfterPendingDeadline(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	ac := &v1alpha1.AccessCatalog{
