@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -970,8 +971,11 @@ func TestK8sMutationGuard(t *testing.T) {
 			allowedTarget: {},
 			secretTarget:  {},
 		},
-		expectedRVs: map[k8sMutationTarget]string{
-			allowedTarget: "42",
+		verifiedSnapshots: map[k8sMutationTarget]verifiedTargetSnapshot{
+			allowedTarget: {
+				target: allowedTarget,
+				rv:     "42",
+			},
 		},
 		appliedLog: appliedLog,
 		onMutate: func(context.Context) error {
@@ -1089,6 +1093,85 @@ func TestK8sMutationGuard(t *testing.T) {
 	if c, u := appliedLog.outcomes(); len(c) != 1 || c[0] != "configmaps kube-system/coredns" || len(u) != 0 {
 		t.Fatalf("expected confirmed=[configmaps kube-system/coredns] and unknown=[], got confirmed=%v unknown=%v", c, u)
 	}
+
+	// Re-verification before conditional write: status-only RV bump succeeds
+	// with the fresh RV, while non-status or ownership drift is refused before
+	// reaching base transport.
+	baseCM := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":            "coredns",
+				"namespace":       "kube-system",
+				"uid":             "uid-cm-1",
+				"generation":      int64(1),
+				"resourceVersion": "42",
+			},
+			"data": map[string]any{"Corefile": ".:53 {\n    errors\n}\n"},
+		},
+	}
+	desiredCM := baseCM.DeepCopy()
+	desiredCM.Object["data"] = map[string]any{"Corefile": ".:53 {\n    errors\n    health\n}\n"}
+	guard.verifiedSnapshots[allowedTarget] = verifiedTargetSnapshot{
+		target:     allowedTarget,
+		isLegacy:   true,
+		rv:         "42",
+		uid:        "uid-cm-1",
+		generation: 1,
+		normalized: normalizeObjectIgnoringStatus(baseCM),
+		desired:    desiredCM,
+	}
+	var liveObj *unstructured.Unstructured
+	guard.reverifyTarget = func(context.Context, verifiedTargetSnapshot) (*unstructured.Unstructured, error) {
+		return liveObj.DeepCopy(), nil
+	}
+
+	// Status-only bump (rv 42 -> 43): PUT and PATCH succeed with fresh RV 43.
+	liveObj = baseCM.DeepCopy()
+	liveObj.SetResourceVersion("43")
+	liveObj.Object["status"] = map[string]any{"observed": "status-bump"}
+	if err := doReq(http.MethodPut, "https://k8s/api/v1/namespaces/kube-system/configmaps/coredns", "application/json", `{"metadata":{"name":"coredns","resourceVersion":"42"}}`); err != nil {
+		t.Fatalf("status-only RV bump PUT should succeed with fresh RV, got %v", err)
+	}
+	if err := doReq(http.MethodPatch, "https://k8s/api/v1/namespaces/kube-system/configmaps/coredns", "application/apply-patch+yaml", `{"metadata":{"name":"coredns"}}`); err != nil {
+		t.Fatalf("status-only RV bump PATCH should succeed with fresh RV, got %v", err)
+	}
+	if !strings.Contains(string(lastPatchBody), `"resourceVersion":"43"`) {
+		t.Fatalf("expected SSA PATCH to stamp fresh resourceVersion=43, got %s", string(lastPatchBody))
+	}
+
+	// Non-status drift (data.Corefile changed): refused before calling base transport.
+	baseBeforeDrift := baseCalls
+	liveObj = baseCM.DeepCopy()
+	liveObj.SetResourceVersion("44")
+	liveObj.Object["data"] = map[string]any{"Corefile": ".:53 {\n    # drifted\n}\n"}
+	if err := doReq(http.MethodPut, "https://k8s/api/v1/namespaces/kube-system/configmaps/coredns", "application/json", `{"metadata":{"name":"coredns","resourceVersion":"44"}}`); err == nil || !strings.Contains(err.Error(), "changed outside status") {
+		t.Fatalf("expected non-status drift rejection on PUT, got %v", err)
+	}
+	if baseCalls != baseBeforeDrift {
+		t.Fatalf("drifted write must NEVER reach base transport, got %d calls", baseCalls-baseBeforeDrift)
+	}
+}
+
+func TestClassifyDeadlineErrPreservesMutationOutcomes(t *testing.T) {
+	now := time.Date(2026, 12, 18, 21, 0, 0, 0, time.UTC)
+	r := &Reconciler{
+		Clock: func() time.Time { return now },
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{UID: "tu-uid-1"},
+		Status:     v1alpha1.TalosUpgradeStatus{AccessRequestUID: "ar-uid-1"},
+	}
+	syncErr := fmt.Errorf("manifest sync failed (confirmed: [configmaps kube-system/coredns]; unknown outcome: [apps/deployments kube-system/coredns]): %w", context.DeadlineExceeded)
+	got := r.classifyDeadlineErr(tu, now.Add(-time.Second), syncErr)
+	if !errors.Is(got, errRequestCancelled) {
+		t.Fatalf("expected errRequestCancelled, got %v", got)
+	}
+	if !strings.Contains(got.Error(), "confirmed: [configmaps kube-system/coredns]") ||
+		!strings.Contains(got.Error(), "unknown outcome: [apps/deployments kube-system/coredns]") {
+		t.Fatalf("classifyDeadlineErr must preserve confirmed/unknown targets, got %q", got.Error())
+	}
 }
 
 func TestWaitCoreDNSReadySurge(t *testing.T) {
@@ -1103,7 +1186,7 @@ func TestWaitCoreDNSReadySurge(t *testing.T) {
 			UpdatedReplicas:     2,
 			ReadyReplicas:       2, // aggregate ready=2 (e.g. 1 old + 1 new)
 			AvailableReplicas:   2,
-			UnavailableReplicas: 1,
+			UnavailableReplicas: 0, // isolates Replicas == UpdatedReplicas (no old pods) check
 			Conditions: []appsv1.DeploymentCondition{{
 				Type:   appsv1.DeploymentAvailable,
 				Status: corev1.ConditionTrue,
@@ -1117,7 +1200,6 @@ func TestWaitCoreDNSReadySurge(t *testing.T) {
 
 	// Once old pods drain (replicas == updated == ready == available == 2, unavailable == 0), it succeeds.
 	dep.Status.Replicas = 2
-	dep.Status.UnavailableReplicas = 0
 	if _, err := cs.AppsV1().Deployments("kube-system").UpdateStatus(ctx, dep, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -2807,9 +2889,43 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	// === Scenario A5: Differing foreign-owned Corefile fails BEFORE the first Talos write on a version-changing run ===
+	var cmPreDispatch corev1.ConfigMap
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &cmPreDispatch); err != nil {
+		t.Fatal(err)
+	}
+	savedSeedCorefile := cmPreDispatch.Data["Corefile"]
+	cmPreDispatch.Data["Corefile"] = ".:53 {\n    # predispatch-kubectl-edit-diff\n    errors\n}\n"
+	if err := admin.Update(ctx, &cmPreDispatch, client.FieldOwner("kubectl-edit")); err != nil {
+		t.Fatal(err)
+	}
+	seedCOSIBootstrapManifests(t, ctx, cosiState, baseCapturedManifests())
+	resA5 := runApprovedUpgradeK8s("e2e-predispatch-foreign-diff", "v1.33.1", false, 30*time.Minute)
+	if resA5.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resA5.Status.Message, "kubectl-edit") {
+		t.Fatalf("Scenario A5: expected pre-dispatch foreign-owner refusal naming kubectl-edit, got %s (%s)", resA5.Status.Phase, resA5.Status.Message)
+	}
+	if talos.HasActiveFence(resA5) {
+		t.Fatalf("Scenario A5: pre-dispatch refusal must NOT hold an active dispatch fence")
+	}
+	mcMu.Lock()
+	if applyCfgCalls != 0 {
+		t.Fatalf("Scenario A5: expected 0 ApplyConfiguration calls before dispatch on differing foreign owner, got %d", applyCfgCalls)
+	}
+	mcMu.Unlock()
+	// Restore ConfigMap/coredns to talos ownership for Scenario B.
+	if err := admin.Delete(ctx, &cmPreDispatch); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
+		Data:       map[string]string{"Corefile": savedSeedCorefile},
+	}, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
+		t.Fatal(err)
+	}
 	tokenReqMu.Lock()
 	if tokenReqCount != 0 {
-		t.Fatalf("Scenarios A1-A4: expected 0 TokenRequests on pre-dispatch rejections, got %d", tokenReqCount)
+		t.Fatalf("Scenarios A1-A5: expected 0 TokenRequests on pre-dispatch rejections, got %d", tokenReqCount)
 	}
 	tokenReqMu.Unlock()
 
@@ -2851,12 +2967,100 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatalf("Scenario B (legacy): expected NO SSA inventory ConfigMap, got err=%v", err)
 	}
 
-	// === Scenario C: Foreign field manager on Corefile refuses takeover before any live write ===
+	// === Scenario B2: Status-only Deployment resourceVersion bump between Corefile and Deployment writes succeeds ===
+	var origLegacyCM corev1.ConfigMap
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &origLegacyCM); err != nil {
+		t.Fatal(err)
+	}
+	origCorefile := origLegacyCM.Data["Corefile"]
+	statusBumpRender := realTalosCoreDNSManifestObjects("registry.k8s.io/coredns/coredns:v1.12.2", false)
+	for _, obj := range statusBumpRender["11-coredns"] {
+		if obj["kind"] == "ConfigMap" {
+			obj["data"] = map[string]any{"Corefile": origCorefile + "# status-bump-sync\n"}
+		}
+	}
+	seedCOSIBootstrapManifests(t, ctx, cosiState, statusBumpRender)
+	var statusBumped atomic.Bool
+	hookMu.Lock()
+	syncCfgWrapHook = func(syncCfg *rest.Config) {
+		syncCfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				resp, err := rt.RoundTrip(r)
+				if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+					(r.Method == http.MethodPut || r.Method == http.MethodPatch) &&
+					r.URL.Path == "/api/v1/namespaces/kube-system/configmaps/coredns" &&
+					r.URL.Query().Get("dryRun") != metav1.DryRunAll &&
+					statusBumped.CompareAndSwap(false, true) {
+					var liveDep appsv1.Deployment
+					if getErr := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &liveDep); getErr == nil {
+						rvBefore := liveDep.ResourceVersion
+						liveDep.Status.Conditions = []appsv1.DeploymentCondition{{
+							Type:    appsv1.DeploymentAvailable,
+							Status:  corev1.ConditionTrue,
+							Reason:  "MinimumReplicasAvailable",
+							Message: "status bumped between Corefile and Deployment writes",
+						}}
+						if updErr := admin.Status().Update(ctx, &liveDep); updErr != nil || liveDep.ResourceVersion == rvBefore {
+							statusBumped.Store(false)
+						}
+					}
+				}
+				return resp, err
+			})
+		})
+	}
+	hookMu.Unlock()
+	resB2 := runApprovedUpgradeK8s("e2e-legacy-status-bump", "v1.33.1", false, 30*time.Minute)
+	hookMu.Lock()
+	syncCfgWrapHook = nil
+	hookMu.Unlock()
+	if resB2.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("Scenario B2 (legacy status-only RV bump): expected Succeeded, got %s (%s)", resB2.Status.Phase, resB2.Status.Message)
+	}
+	if !statusBumped.Load() {
+		t.Fatal("Scenario B2: expected Deployment /status RV bump to run between Corefile and Deployment writes")
+	}
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
+		t.Fatal(err)
+	}
+	if got := dep.Spec.Template.Spec.Containers[0].Image; got != "registry.k8s.io/coredns/coredns:v1.12.2" {
+		t.Fatalf("Scenario B2: expected CoreDNS Deployment updated to v1.12.2 after status bump, got %q", got)
+	}
+	// Restore baseCapturedManifests Corefile under talos for Scenarios C0/C/C2.
+	seedCOSIBootstrapManifests(t, ctx, cosiState, baseCapturedManifests())
+	if err := admin.Delete(ctx, &origLegacyCM); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
+		Data:       map[string]string{"Corefile": origCorefile},
+	}, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
+		t.Fatal(err)
+	}
+
+	// === Scenario C0: Foreign field manager owning byte-identical Corefile proceeds cleanly ===
+	// Simulate kubectl-edit owning data.Corefile with a value identical to
+	// Talos's render (delete + recreate under kubectl-edit so managedFields
+	// records kubectl-edit on data.Corefile).
+	if err := admin.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
+		Data:       map[string]string{"Corefile": origCorefile},
+	}, client.FieldOwner("kubectl-edit")); err != nil {
+		t.Fatal(err)
+	}
+	resC0 := runApprovedUpgradeK8s("e2e-foreign-owner-identical", "v1.33.1", false, 30*time.Minute)
+	if resC0.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("Scenario C0 (foreign owner with identical value): expected Succeeded, got %s (%s)", resC0.Status.Phase, resC0.Status.Message)
+	}
+
+	// === Scenario C: Foreign field manager with differing Corefile refuses takeover before any live write ===
 	var cmForeign corev1.ConfigMap
 	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &cmForeign); err != nil {
 		t.Fatal(err)
 	}
-	origCorefile := cmForeign.Data["Corefile"]
 	cmForeign.Data["Corefile"] = ".:53 {\n    # custom-kubectl-edit\n    errors\n}\n"
 	if err := admin.Update(ctx, &cmForeign, client.FieldOwner("kubectl-edit")); err != nil {
 		t.Fatal(err)
@@ -2969,7 +3173,19 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatalf("Scenario D2 (missing system:talos-nodes): expected refusal naming system:talos-nodes, got %s (%s)", resD2.Status.Phase, resD2.Status.Message)
 	}
 
-	// === Scenario E: Same-version SSA sync (Talos v1.14.8, pre-provisioned system:talos-nodes, REAL NoPrune) ===
+	// === Scenario E: Same-version SSA sync (Talos v1.14.8, pre-provisioned system:talos-nodes, identical foreign owner, REAL NoPrune) ===
+	// Seed ConfigMap/coredns under kubectl-edit with a Corefile byte-identical
+	// to the SSA render so Scenario E also verifies SSA takes ownership cleanly
+	// when a foreign manager's value already equals the render.
+	if err := admin.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
+		Data:       map[string]string{"Corefile": ".:53 {\n    errors\n    health\n}\n"},
+	}, client.FieldOwner("kubectl-edit")); err != nil {
+		t.Fatal(err)
+	}
 	for _, obj := range []client.Object{
 		&rbacv1.ClusterRole{
 			ObjectMeta: metav1.ObjectMeta{
@@ -3001,6 +3217,19 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}
 	mcMu.Unlock()
 	assertNoBootstrapTokenSecret("after Scenario E")
+	var cmAfterE corev1.ConfigMap
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &cmAfterE); err != nil {
+		t.Fatal(err)
+	}
+	talosOwnsAfterE := false
+	for _, mf := range cmAfterE.ManagedFields {
+		if mf.Manager == constants.KubernetesFieldManagerName && mf.Operation == metav1.ManagedFieldsOperationApply {
+			talosOwnsAfterE = true
+		}
+	}
+	if !talosOwnsAfterE {
+		t.Fatalf("Scenario E (SSA): expected talos to take SSA ownership of identical Corefile, got managedFields=%+v", cmAfterE.ManagedFields)
+	}
 	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
 		t.Fatal(err)
 	}
@@ -3152,8 +3381,8 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	if !strings.Contains(resG2.Status.Message, "confirmed: [") || !strings.Contains(resG2.Status.Message, "configmaps kube-system/coredns") {
 		t.Fatalf("Scenario G2: expected confirmed target in status message, got %q", resG2.Status.Message)
 	}
-	if !slices.Contains(resG2.Finalizers, TalosUpgradeFinalizer) {
-		t.Fatalf("Scenario G2: expected dispatch fence preserved after confirmed write, got finalizers=%v", resG2.Finalizers)
+	if !slices.Contains(resG2.Finalizers, TalosUpgradeFinalizer) || !talos.HasActiveFence(resG2) {
+		t.Fatalf("Scenario G2: expected active dispatch fence preserved after confirmed write, got finalizers=%v activeFence=%v", resG2.Finalizers, talos.HasActiveFence(resG2))
 	}
 	if err := talosProvClient.Get(ctx, client.ObjectKeyFromObject(resG2), resG2); err == nil {
 		resG2.Finalizers = nil
@@ -3165,13 +3394,12 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		}
 	}
 
-	// === Scenario G3 (reconciler-level): Lost live-write response preserves dispatch fence and reports unknown outcome ===
-	// Render a new Corefile so ConfigMap/coredns is live-written, then drop the
-	// transport connection on that first live write (and any subsequent live
-	// write such as SSA inventory) during a same-version run (priorMutated == false).
-	// Confirmed commits remain empty while unknown outcomes are non-empty:
-	// TalosUpgrade must transition to Failed with unknown outcome reported and
-	// the dispatch fence MUST stay held!
+	// === Scenario G3 (reconciler-level): Server-committed write with lost response preserves active fence and reports unknown outcome ===
+	// Render a new Corefile so ConfigMap/coredns is live-written; let envtest
+	// ACTUALLY COMMIT the write, then discard the response and return a
+	// transport disconnect error (and drop any subsequent live write such as
+	// inventory so confirmed stays empty). Both the persisted Corefile in
+	// envtest AND talos.HasActiveFence(resG3) must hold!
 	lostRender := realTalosCoreDNSManifestObjects("registry.k8s.io/coredns/coredns:v1.12.3", true)
 	for _, obj := range lostRender["11-coredns"] {
 		if obj["kind"] == "ConfigMap" {
@@ -3186,9 +3414,16 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 			return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 				if (r.Method == http.MethodPut || r.Method == http.MethodPatch) &&
 					r.URL.Query().Get("dryRun") != metav1.DryRunAll {
-					if r.URL.Path == "/api/v1/namespaces/kube-system/configmaps/coredns" || droppedLive.Load() {
-						droppedLive.Store(true)
-						return nil, errors.New("simulated transport disconnect after live write")
+					if r.URL.Path == "/api/v1/namespaces/kube-system/configmaps/coredns" && droppedLive.CompareAndSwap(false, true) {
+						resp, err := rt.RoundTrip(r)
+						if err == nil && resp != nil && resp.Body != nil {
+							_, _ = io.Copy(io.Discard, resp.Body)
+							_ = resp.Body.Close()
+						}
+						return nil, errors.New("simulated transport disconnect after server commit")
+					}
+					if droppedLive.Load() {
+						return nil, errors.New("simulated transport disconnect after server commit")
 					}
 				}
 				return rt.RoundTrip(r)
@@ -3209,8 +3444,15 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	if !strings.Contains(resG3.Status.Message, "unknown outcome: [") || !strings.Contains(resG3.Status.Message, "configmaps kube-system/coredns") {
 		t.Fatalf("Scenario G3: expected unknown outcome in status message, got %q", resG3.Status.Message)
 	}
-	if !slices.Contains(resG3.Finalizers, TalosUpgradeFinalizer) {
-		t.Fatalf("Scenario G3: dispatch fence MUST be preserved on unknown live-write outcome, got finalizers=%v", resG3.Finalizers)
+	var cmAfterG3 corev1.ConfigMap
+	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &cmAfterG3); err != nil {
+		t.Fatalf("Scenario G3: get ConfigMap/coredns: %v", err)
+	}
+	if !strings.Contains(cmAfterG3.Data["Corefile"], "reload") {
+		t.Fatalf("Scenario G3: expected server-committed Corefile to be persisted despite lost response, got %q", cmAfterG3.Data["Corefile"])
+	}
+	if !talos.HasActiveFence(resG3) || !slices.Contains(resG3.Finalizers, TalosUpgradeFinalizer) {
+		t.Fatalf("Scenario G3: active dispatch fence MUST be preserved on lost-response commit, got activeFence=%v finalizers=%v", talos.HasActiveFence(resG3), resG3.Finalizers)
 	}
 	if err := talosProvClient.Get(ctx, client.ObjectKeyFromObject(resG3), resG3); err == nil {
 		resG3.Finalizers = nil
@@ -3269,8 +3511,8 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	if resG4.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
 		t.Fatalf("Scenario G4 (mid-sync revocation): expected Cancelled, got %s (%q)", resG4.Status.Phase, resG4.Status.Message)
 	}
-	if !slices.Contains(resG4.Finalizers, TalosUpgradeFinalizer) {
-		t.Fatalf("Scenario G4: dispatch fence MUST be preserved on mid-sync revocation, got finalizers=%v", resG4.Finalizers)
+	if !talos.HasActiveFence(resG4) || !slices.Contains(resG4.Finalizers, TalosUpgradeFinalizer) {
+		t.Fatalf("Scenario G4: active dispatch fence MUST be preserved on mid-sync revocation, got activeFence=%v finalizers=%v", talos.HasActiveFence(resG4), resG4.Finalizers)
 	}
 	if err := talosProvClient.Get(ctx, client.ObjectKeyFromObject(resG4), resG4); err == nil {
 		resG4.Finalizers = nil

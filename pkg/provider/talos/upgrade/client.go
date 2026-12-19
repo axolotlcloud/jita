@@ -1892,15 +1892,17 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	}
 
 	// 5. Live rollout: validate rendered Talos bootstrap manifests against the
-	// supported allowlist and live cluster discovery BEFORE any control-plane
-	// or kubelet mutation is dispatched, then upgrade control-plane static pods
-	// and kubelets (skipped when already at targetVer, allowing a live
+	// supported allowlist, live cluster discovery, object existence, and
+	// differing-foreign-field-ownership BEFORE any control-plane or kubelet
+	// mutation is dispatched, then upgrade control-plane static pods and
+	// kubelets (skipped when already at targetVer, allowing a live
 	// same-version run to sync bootstrap manifests after a Talos OS upgrade).
+	useSSA := minTalosVersion != nil && minTalosVersion.SupportsSSAManifestSync()
 	payloadPolicy, err := newUpgradeK8sPayloadPolicy(upgradePath.ToVersion(), controlPlaneNodes)
 	if err != nil {
 		return minVer.String(), "", markNotDispatched(err)
 	}
-	if err := c.preflightManifestSyncBeforeDispatch(ctx, inspectCS, cpRaw, payloadPolicy, controlPlaneNodes[0]); err != nil {
+	if err := c.preflightManifestSyncBeforeDispatch(ctx, inspectCS, cpRaw, payloadPolicy, controlPlaneNodes[0], useSSA); err != nil {
 		return minVer.String(), "", markNotDispatched(fmt.Errorf("bootstrap manifest preflight failed before any mutation: %w", err))
 	}
 	priorMutated := false
@@ -1948,7 +1950,6 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 	// pods and kubelets succeed, re-verifying live authorization and the
 	// manifest-sync ValidatingAdmissionPolicy before minting a 600s
 	// TokenRequest token for jita-system/jita-talos-manifest-sync.
-	useSSA := minTalosVersion != nil && minTalosVersion.SupportsSSAManifestSync()
 	if err := c.syncBootstrapManifests(ctx, req, cpRaw, payloadPolicy, controlPlaneNodes[0], useSSA, priorMutated, logf); err != nil {
 		return minVer.String(), "", err
 	}

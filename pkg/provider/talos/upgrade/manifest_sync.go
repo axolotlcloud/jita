@@ -583,13 +583,16 @@ func verifyManifestSyncAdmissionPolicy(ctx context.Context, providerCfg *rest.Co
 }
 
 // checkForeignFieldOwnership inspects current's metadata.managedFields and
-// refuses field-ownership takeover if any non-subresource field manager other
-// than Talos's field manager (constants.KubernetesFieldManagerName) owns any
-// rendered field. In legacy full-object PUT mode (isLegacy == true), it also
-// refuses if a foreign manager owns ANY data/binaryData/label/annotation key
-// omitted from desired (exempting only kube-controller-manager's
-// deployment.kubernetes.io/revision annotation on Deployment), so legacy PUT
-// cannot silently drop foreign-managed keys.
+// refuses field-ownership takeover ONLY when a write would change a field owned
+// by a non-subresource manager other than Talos's field manager
+// (constants.KubernetesFieldManagerName) — i.e. when the foreign-owned live
+// value differs from the desired render, or (in legacy full-object PUT mode)
+// when a foreign manager owns a key present in current that is omitted from
+// desired and would be dropped by replacement (exempting only
+// kube-controller-manager's deployment.kubernetes.io/revision annotation on
+// Deployment). When a foreign-owned field already equals the desired render,
+// sync proceeds: legacy diff writes nothing for that field and SSA takes
+// ownership without altering the value.
 func checkForeignFieldOwnership(current, desired *unstructured.Unstructured, isLegacy bool) error {
 	if current == nil || desired == nil {
 		return nil
@@ -598,9 +601,8 @@ func checkForeignFieldOwnership(current, desired *unstructured.Unstructured, isL
 		current.GetKind(),
 		formatUnstructuredKey(current),
 		current.GetManagedFields(),
+		current.Object,
 		desired.Object,
-		desired.GetLabels(),
-		desired.GetAnnotations(),
 		isLegacy,
 	)
 }
@@ -609,9 +611,8 @@ func checkManagedFieldsOwnership(
 	kind string,
 	objKey string,
 	managedFields []metav1.ManagedFieldsEntry,
+	currentObj map[string]any,
 	desiredObj map[string]any,
-	desiredLabels map[string]string,
-	desiredAnnotations map[string]string,
 	isLegacy bool,
 ) error {
 	contentKeys := []string{
@@ -624,6 +625,33 @@ func checkManagedFieldsOwnership(
 		"automountServiceAccountToken",
 		"secrets",
 		"imagePullSecrets",
+	}
+
+	curMeta, _ := currentObj["metadata"].(map[string]any)
+	desMeta, _ := desiredObj["metadata"].(map[string]any)
+
+	// Collect Talos's own SSA Apply field trees. In Kubernetes
+	// structured-merge-diff, when Talos SSA-applies a value identical to an
+	// older foreign Update manager's value, Kubernetes grants Talos Apply
+	// ownership while leaving the older Update entry intact until the value
+	// changes; any subsequent modifying foreign Update strips the field from
+	// Talos's Apply set. Therefore, in SSA mode, a field still owned by Talos
+	// via Operation=Apply has not been modified by a foreign Update manager
+	// since Talos took ownership.
+	var talosApplyRoots []any
+	if !isLegacy {
+		for _, mf := range managedFields {
+			if mf.Subresource != "" || mf.Manager != constants.KubernetesFieldManagerName || mf.Operation != metav1.ManagedFieldsOperationApply {
+				continue
+			}
+			if mf.FieldsV1 == nil || len(mf.FieldsV1.GetRawBytes()) == 0 {
+				continue
+			}
+			var tRoot map[string]any
+			if err := json.Unmarshal(mf.FieldsV1.GetRawBytes(), &tRoot); err == nil {
+				talosApplyRoots = append(talosApplyRoots, tRoot)
+			}
+		}
 	}
 
 	for _, mf := range managedFields {
@@ -642,64 +670,48 @@ func checkManagedFieldsOwnership(
 			return fmt.Errorf("refusing field-ownership takeover on %s %s: unreadable managedFields for manager %q: %w",
 				kind, objKey, mf.Manager, err)
 		}
+		var sharedTalosRoots []any
+		if !isLegacy && mf.Operation == metav1.ManagedFieldsOperationUpdate {
+			sharedTalosRoots = talosApplyRoots
+		}
 		for _, k := range contentKeys {
 			ownedField, owned := root["f:"+k]
 			if !owned {
 				continue
 			}
-			desiredVal, exists := desiredObj[k]
-			if isLegacy {
-				// Legacy PUT replaces the entire object, so any foreign-owned
-				// content field (even keys omitted from desired) would be
-				// overwritten or dropped.
-				if k == "data" || k == "binaryData" {
-					if sub := anyOwnedMapKey(ownedField); sub != "" {
-						return fmt.Errorf("refusing legacy replacement on %s %s: field %s.%s is owned by foreign manager %q (expected %q)",
-							kind, objKey, k, sub, mf.Manager, constants.KubernetesFieldManagerName)
-					}
-					continue
+			curVal, curExists := currentObj[k]
+			desVal, desExists := desiredObj[k]
+			if diffPath := findDifferingForeignField(k, ownedField, stepFieldsV1Nodes(sharedTalosRoots, "f:"+k), curVal, curExists, desVal, desExists, isLegacy, kind, mf.Manager); diffPath != "" {
+				if isLegacy {
+					return fmt.Errorf("refusing legacy replacement on %s %s: field %s owned by foreign manager %q differs from desired render (expected owner %q)",
+						kind, objKey, diffPath, mf.Manager, constants.KubernetesFieldManagerName)
 				}
-				return fmt.Errorf("refusing legacy replacement on %s %s: field %s is owned by foreign manager %q (expected %q)",
-					kind, objKey, k, mf.Manager, constants.KubernetesFieldManagerName)
+				return fmt.Errorf("refusing field-ownership takeover on %s %s: field %s owned by foreign manager %q differs from desired render (expected owner %q)",
+					kind, objKey, diffPath, mf.Manager, constants.KubernetesFieldManagerName)
 			}
-			if !exists {
-				continue
-			}
-			if k == "data" || k == "binaryData" {
-				if sub := overlappingOwnedMapKey(ownedField, desiredVal); sub != "" {
-					return fmt.Errorf("refusing field-ownership takeover on %s %s field %s.%s owned by manager %q (expected %q)",
-						kind, objKey, k, sub, mf.Manager, constants.KubernetesFieldManagerName)
-				}
-				continue
-			}
-			return fmt.Errorf("refusing field-ownership takeover on %s %s field %s owned by manager %q (expected %q)",
-				kind, objKey, k, mf.Manager, constants.KubernetesFieldManagerName)
 		}
 		if metaField, ok := root["f:metadata"].(map[string]any); ok {
-			if ownedLabels, ok := metaField["f:labels"]; ok {
-				if isLegacy {
-					if sub := anyOwnedMapKey(ownedLabels); sub != "" {
-						return fmt.Errorf("refusing legacy replacement on %s %s: label %q is owned by foreign manager %q (expected %q)",
-							kind, objKey, sub, mf.Manager, constants.KubernetesFieldManagerName)
-					}
-				} else if len(desiredLabels) > 0 {
-					if sub := overlappingOwnedStringMapKey(ownedLabels, desiredLabels); sub != "" {
-						return fmt.Errorf("refusing field-ownership takeover on %s %s label %q owned by manager %q (expected %q)",
-							kind, objKey, sub, mf.Manager, constants.KubernetesFieldManagerName)
-					}
+			talosMetaNodes := stepFieldsV1Nodes(sharedTalosRoots, "f:metadata")
+			for _, mk := range []string{"labels", "annotations"} {
+				ownedMap, ok := metaField["f:"+mk]
+				if !ok {
+					continue
 				}
-			}
-			if ownedAnns, ok := metaField["f:annotations"]; ok {
-				if isLegacy {
-					if sub := anyOwnedAnnotationKey(ownedAnns, kind, mf.Manager); sub != "" {
-						return fmt.Errorf("refusing legacy replacement on %s %s: annotation %q is owned by foreign manager %q (expected %q)",
-							kind, objKey, sub, mf.Manager, constants.KubernetesFieldManagerName)
+				var curVal, desVal any
+				var curExists, desExists bool
+				if curMeta != nil {
+					curVal, curExists = curMeta[mk]
+				}
+				if desMeta != nil {
+					desVal, desExists = desMeta[mk]
+				}
+				if diffPath := findDifferingForeignField("metadata."+mk, ownedMap, stepFieldsV1Nodes(talosMetaNodes, "f:"+mk), curVal, curExists, desVal, desExists, isLegacy, kind, mf.Manager); diffPath != "" {
+					if isLegacy {
+						return fmt.Errorf("refusing legacy replacement on %s %s: %s owned by foreign manager %q differs from desired render (expected owner %q)",
+							kind, objKey, diffPath, mf.Manager, constants.KubernetesFieldManagerName)
 					}
-				} else if len(desiredAnnotations) > 0 {
-					if sub := overlappingOwnedStringMapKey(ownedAnns, desiredAnnotations); sub != "" {
-						return fmt.Errorf("refusing field-ownership takeover on %s %s annotation %q owned by manager %q (expected %q)",
-							kind, objKey, sub, mf.Manager, constants.KubernetesFieldManagerName)
-					}
+					return fmt.Errorf("refusing field-ownership takeover on %s %s: %s owned by foreign manager %q differs from desired render (expected owner %q)",
+						kind, objKey, diffPath, mf.Manager, constants.KubernetesFieldManagerName)
 				}
 			}
 		}
@@ -707,116 +719,237 @@ func checkManagedFieldsOwnership(
 	return nil
 }
 
-func anyOwnedMapKey(ownedField any) string {
-	ownedMap, ok := ownedField.(map[string]any)
-	if !ok {
-		return "*"
+func stepFieldsV1Nodes(nodes []any, key string) []any {
+	if len(nodes) == 0 {
+		return nil
 	}
-	var subkeys []string
-	for k := range ownedMap {
-		if strings.HasPrefix(k, "f:") {
-			subkeys = append(subkeys, strings.TrimPrefix(k, "f:"))
+	var next []any
+	for _, n := range nodes {
+		m, ok := n.(map[string]any)
+		if !ok {
+			continue
+		}
+		if child, found := m[key]; found {
+			next = append(next, child)
+			continue
+		}
+		// A leaf node ({} or {".": {}}) owns the entire subtree.
+		if isFieldsV1Leaf(m) {
+			next = append(next, m)
 		}
 	}
-	if len(subkeys) == 0 {
-		return "*"
-	}
-	slices.Sort(subkeys)
-	return subkeys[0]
+	return next
 }
 
-func anyOwnedAnnotationKey(ownedField any, kind, manager string) string {
-	ownedMap, ok := ownedField.(map[string]any)
-	if !ok {
-		return "*"
+func isFieldsV1Leaf(m map[string]any) bool {
+	for k := range m {
+		if k != "." {
+			return false
+		}
 	}
-	var subkeys []string
-	for k := range ownedMap {
-		if !strings.HasPrefix(k, "f:") {
-			continue
+	return true
+}
+
+func hasFieldsV1LeafOwnership(nodes []any) bool {
+	for _, n := range nodes {
+		m, ok := n.(map[string]any)
+		if ok && isFieldsV1Leaf(m) {
+			return true
 		}
-		name := strings.TrimPrefix(k, "f:")
-		// Exempt kube-controller-manager's revision annotation on Deployments.
-		if kind == "Deployment" && manager == "kube-controller-manager" && name == "deployment.kubernetes.io/revision" {
-			continue
-		}
-		subkeys = append(subkeys, name)
 	}
-	if len(subkeys) == 0 {
-		if len(ownedMap) == 0 {
-			return "*"
+	return false
+}
+
+func isExemptForeignField(kind, manager, fieldPath string) bool {
+	return kind == "Deployment" &&
+		manager == "kube-controller-manager" &&
+		fieldPath == "metadata.annotations.deployment.kubernetes.io/revision"
+}
+
+// findDifferingForeignField walks a Kubernetes FieldsV1 tree and returns the
+// first field path owned by a foreign manager whose live value would be changed
+// (or dropped in legacy full-object PUT mode) by applying desired.
+func findDifferingForeignField(
+	prefix string,
+	ownedNode any,
+	talosApplyNodes []any,
+	curVal any,
+	curExists bool,
+	desVal any,
+	desExists bool,
+	isLegacy bool,
+	kind string,
+	manager string,
+) string {
+	if isExemptForeignField(kind, manager, prefix) {
+		return ""
+	}
+	ownedMap, isMap := ownedNode.(map[string]any)
+	var childKeys []string
+	if isMap {
+		for ck := range ownedMap {
+			if ck == "." {
+				continue
+			}
+			childKeys = append(childKeys, ck)
 		}
-		// Only exempted annotation keys (and/or ".") were present.
-		for k := range ownedMap {
-			if k != "." && k != "f:deployment.kubernetes.io/revision" {
-				return "*"
+		slices.Sort(childKeys)
+	}
+	if len(childKeys) == 0 {
+		if !isLegacy && hasFieldsV1LeafOwnership(talosApplyNodes) {
+			return ""
+		}
+		// Leaf ownership: the foreign manager owns this exact field (or whole map/slice).
+		if desExists {
+			if !curExists {
+				return prefix
+			}
+			if !isLegacy {
+				// In SSA mode, owning a whole map (e.g. {"f:data":{}}) only conflicts
+				// on keys that desired actually sets with a differing value; extra
+				// keys in current are left untouched by SSA.
+				if curMap, cOK := curVal.(map[string]any); cOK {
+					if desMap, dOK := desVal.(map[string]any); dOK {
+						dKeys := make([]string, 0, len(desMap))
+						for dk := range desMap {
+							dKeys = append(dKeys, dk)
+						}
+						slices.Sort(dKeys)
+						for _, dk := range dKeys {
+							childPath := prefix + "." + dk
+							if isExemptForeignField(kind, manager, childPath) {
+								continue
+							}
+							if hasFieldsV1LeafOwnership(stepFieldsV1Nodes(talosApplyNodes, "f:"+dk)) {
+								continue
+							}
+							cv, cvOK := curMap[dk]
+							if !cvOK || !jsonValuesEqual(cv, desMap[dk]) {
+								return childPath
+							}
+						}
+						return ""
+					}
+				}
+			}
+			if !jsonValuesEqual(curVal, desVal) {
+				return prefix
+			}
+			return ""
+		}
+		// Field omitted from desired: in legacy PUT mode, replacing the object
+		// drops any field present in current; in SSA mode it is untouched.
+		if isLegacy && curExists {
+			return prefix
+		}
+		return ""
+	}
+
+	for _, ck := range childKeys {
+		nextTalos := stepFieldsV1Nodes(talosApplyNodes, ck)
+		switch {
+		case strings.HasPrefix(ck, "f:"):
+			name := strings.TrimPrefix(ck, "f:")
+			childPath := name
+			if prefix != "" {
+				childPath = prefix + "." + name
+			}
+			var cChild, dChild any
+			var cOK, dOK bool
+			if curMap, ok := curVal.(map[string]any); ok {
+				cChild, cOK = curMap[name]
+			}
+			if desMap, ok := desVal.(map[string]any); ok {
+				dChild, dOK = desMap[name]
+			}
+			if diff := findDifferingForeignField(childPath, ownedMap[ck], nextTalos, cChild, cOK, dChild, dOK, isLegacy, kind, manager); diff != "" {
+				return diff
+			}
+		case strings.HasPrefix(ck, "k:"):
+			rawSel := strings.TrimPrefix(ck, "k:")
+			var sel map[string]any
+			if err := json.Unmarshal([]byte(rawSel), &sel); err != nil {
+				if desExists && (!curExists || !jsonValuesEqual(curVal, desVal)) {
+					return prefix
+				}
+				if !desExists && isLegacy && curExists {
+					return prefix
+				}
+				continue
+			}
+			cItem, cOK := findAssociativeListItem(curVal, sel)
+			dItem, dOK := findAssociativeListItem(desVal, sel)
+			childPath := prefix + "[" + rawSel + "]"
+			if diff := findDifferingForeignField(childPath, ownedMap[ck], nextTalos, cItem, cOK, dItem, dOK, isLegacy, kind, manager); diff != "" {
+				return diff
+			}
+		default:
+			if !isLegacy && hasFieldsV1LeafOwnership(nextTalos) {
+				continue
+			}
+			// Set item (v:) or positional index (i:) — compare container conservatively.
+			if desExists && (!curExists || !jsonValuesEqual(curVal, desVal)) {
+				return prefix
+			}
+			if !desExists && isLegacy && curExists {
+				return prefix
 			}
 		}
-		return ""
-	}
-	slices.Sort(subkeys)
-	return subkeys[0]
-}
-
-func overlappingOwnedMapKey(ownedField, desiredVal any) string {
-	desiredMap, ok := desiredVal.(map[string]any)
-	if !ok || len(desiredMap) == 0 {
-		return ""
-	}
-	ownedMap, ok := ownedField.(map[string]any)
-	if !ok {
-		return "*"
-	}
-	var hasSubkeys bool
-	keys := make([]string, 0, len(desiredMap))
-	for k := range desiredMap {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for ownedK := range ownedMap {
-		if strings.HasPrefix(ownedK, "f:") {
-			hasSubkeys = true
-			break
-		}
-	}
-	if !hasSubkeys {
-		// Whole map owned (e.g., {"f:data": {}}).
-		return keys[0]
-	}
-	for _, k := range keys {
-		if _, found := ownedMap["f:"+k]; found {
-			return k
-		}
 	}
 	return ""
 }
 
-func overlappingOwnedStringMapKey(ownedField any, desiredMap map[string]string) string {
-	ownedMap, ok := ownedField.(map[string]any)
+func findAssociativeListItem(listVal any, sel map[string]any) (any, bool) {
+	items, ok := listVal.([]any)
 	if !ok {
-		return "*"
+		return nil, false
 	}
-	keys := make([]string, 0, len(desiredMap))
-	for k := range desiredMap {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	var hasSubkeys bool
-	for ownedK := range ownedMap {
-		if strings.HasPrefix(ownedK, "f:") {
-			hasSubkeys = true
-			break
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		matched := true
+		for k, want := range sel {
+			got, exists := m[k]
+			if !exists || !jsonValuesEqual(got, want) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return m, true
 		}
 	}
-	if !hasSubkeys {
-		return keys[0]
+	return nil, false
+}
+
+// jsonValuesEqual compares two unstructured JSON values canonically so numeric
+// representation differences (e.g. int64 vs float64) compare equal.
+func jsonValuesEqual(a, b any) bool {
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return reflect.DeepEqual(a, b)
 	}
-	for _, k := range keys {
-		if _, found := ownedMap["f:"+k]; found {
-			return k
-		}
+	return bytes.Equal(ab, bb)
+}
+
+// normalizeObjectIgnoringStatus returns a deep copy of obj.Object with status,
+// metadata.resourceVersion, and metadata.managedFields removed so callers can
+// verify that a refreshed live object has experienced only status-subresource
+// updates since preflight.
+func normalizeObjectIgnoringStatus(obj *unstructured.Unstructured) map[string]any {
+	if obj == nil {
+		return nil
 	}
-	return ""
+	cp := obj.DeepCopy().Object
+	delete(cp, "status")
+	if metaMap, ok := cp["metadata"].(map[string]any); ok {
+		delete(metaMap, "resourceVersion")
+		delete(metaMap, "managedFields")
+	}
+	return cp
 }
 
 func formatUnstructuredKey(obj *unstructured.Unstructured) string {
@@ -826,63 +959,172 @@ func formatUnstructuredKey(obj *unstructured.Unstructured) string {
 	return obj.GetName()
 }
 
-// preflightManifestSyncBatch verifies BEFORE the first live write that:
-//  1. every rendered object (and the SSA inventory ConfigMap when useSSA is
-//     true) already exists in the cluster — creating a brand-new bootstrap
-//     object requires a supervised manual step,
+type verifiedTargetSnapshot struct {
+	target     k8sMutationTarget
+	gvr        schema.GroupVersionResource
+	namespaced bool
+	isLegacy   bool
+	rv         string
+	uid        types.UID
+	generation int64
+	normalized map[string]any
+	desired    *unstructured.Unstructured
+}
+
+// preflightManifestSyncExistenceAndOwnership performs read-only verification of
+// live bootstrap objects (and SSA inventory when useSSA is true):
+//  1. every rendered object (and the SSA inventory ConfigMap in SSA mode)
+//     already exists in the cluster,
 //  2. when useSSA is true, the SSA inventory ConfigMap is mutable, has valid
-//     inventory entries, has no foreign owner on data, and passes a server-side
-//     dry-run Update with the merged inventory keys,
-//  3. no foreign field manager owns rendered fields (or omitted keys in legacy
-//     PUT mode), and
-//  4. every rendered object in the entire batch passes server-side dry-run
-//     validation.
+//     inventory entries, and has no foreign-owned fields that would be changed,
+//  3. no foreign field manager owns a field whose live value differs from the
+//     desired render (or an omitted key in legacy full-object PUT mode).
 //
-// It returns expectedRVs mapping each rendered target to the exact
-// resourceVersion whose managedFields were verified so k8sMutationGuard can
-// tie live writes to that snapshot via Kubernetes optimistic concurrency.
-func preflightManifestSyncBatch(
+// It uses only read-only GET requests so it can run both before dispatch (under
+// jita-talos-provider's read-only RBAC, before any Talos write or token mint)
+// and again at the sync boundary (under the sync ServiceAccount).
+func preflightManifestSyncExistenceAndOwnership(
 	ctx context.Context,
-	syncRestCfg *rest.Config,
-	syncCS kubernetes.Interface,
+	restCfg *rest.Config,
+	cs kubernetes.Interface,
 	resolved []resolvedManifestTarget,
 	useSSA bool,
-) (map[k8sMutationTarget]string, error) {
+) ([]*unstructured.Unstructured, *corev1.ConfigMap, error) {
+	var invCM *corev1.ConfigMap
 	if useSSA {
-		invCM, err := syncCS.CoreV1().ConfigMaps(constants.KubernetesInventoryNamespace).Get(
+		var err error
+		invCM, err = cs.CoreV1().ConfigMaps(constants.KubernetesInventoryNamespace).Get(
 			ctx,
 			constants.KubernetesBootstrapManifestsInventoryName,
 			metav1.GetOptions{},
 		)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil, fmt.Errorf("SSA inventory ConfigMap %s/%s does not exist; refusing to create missing bootstrap objects automatically (create it in a supervised manual step first)",
+				return nil, nil, fmt.Errorf("SSA inventory ConfigMap %s/%s does not exist; refusing to create missing bootstrap objects automatically (create it in a supervised manual step first)",
 					constants.KubernetesInventoryNamespace, constants.KubernetesBootstrapManifestsInventoryName)
 			}
-			return nil, fmt.Errorf("get SSA inventory ConfigMap %s/%s: %w",
+			return nil, nil, fmt.Errorf("get SSA inventory ConfigMap %s/%s: %w",
 				constants.KubernetesInventoryNamespace, constants.KubernetesBootstrapManifestsInventoryName, err)
 		}
 		if invCM.Immutable != nil && *invCM.Immutable {
-			return nil, fmt.Errorf("SSA inventory ConfigMap %s/%s is immutable; refusing to run SSA manifest sync before any live write",
+			return nil, nil, fmt.Errorf("SSA inventory ConfigMap %s/%s is immutable; refusing to run SSA manifest sync before any live write",
 				constants.KubernetesInventoryNamespace, constants.KubernetesBootstrapManifestsInventoryName)
 		}
 		for k := range invCM.Data {
 			if _, pErr := ssaobject.ParseObjMetadata(k); pErr != nil {
-				return nil, fmt.Errorf("SSA inventory ConfigMap %s/%s contains invalid inventory entry %q: %w",
+				return nil, nil, fmt.Errorf("SSA inventory ConfigMap %s/%s contains invalid inventory entry %q: %w",
 					constants.KubernetesInventoryNamespace, constants.KubernetesBootstrapManifestsInventoryName, k, pErr)
 			}
+		}
+		curInvData := make(map[string]any, len(invCM.Data))
+		desInvData := make(map[string]any, len(invCM.Data)+len(resolved))
+		for k, v := range invCM.Data {
+			curInvData[k] = v
+			desInvData[k] = v
+		}
+		for _, r := range resolved {
+			metaEntry := object.UnstructuredToObjMetadata(r.obj)
+			desInvData[metaEntry.String()] = ""
+		}
+		curInvObj := map[string]any{
+			"metadata": map[string]any{
+				"labels":      stringMapToAnyMap(invCM.Labels),
+				"annotations": stringMapToAnyMap(invCM.Annotations),
+			},
+			"data": curInvData,
+		}
+		desInvObj := map[string]any{
+			"metadata": map[string]any{},
+			"data":     desInvData,
 		}
 		if err := checkManagedFieldsOwnership(
 			"ConfigMap",
 			constants.KubernetesInventoryNamespace+"/"+constants.KubernetesBootstrapManifestsInventoryName,
 			invCM.ManagedFields,
-			map[string]any{"data": map[string]any{}},
-			nil,
-			nil,
+			curInvObj,
+			desInvObj,
 			true,
 		); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+	}
+
+	dynClient, err := dynamic.NewForConfig(restCfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create dynamic manifest-sync client for preflight: %w", err)
+	}
+
+	var missing []string
+	currents := make([]*unstructured.Unstructured, len(resolved))
+	for i, r := range resolved {
+		var dr dynamic.ResourceInterface
+		if r.namespaced {
+			dr = dynClient.Resource(r.gvr).Namespace(r.target.Namespace)
+		} else {
+			dr = dynClient.Resource(r.gvr)
+		}
+		cur, getErr := dr.Get(ctx, r.target.Name, metav1.GetOptions{})
+		if getErr != nil {
+			if apierrors.IsNotFound(getErr) {
+				missing = append(missing, r.target.String())
+				continue
+			}
+			return nil, nil, fmt.Errorf("preflight get %s: %w", r.target, getErr)
+		}
+		currents[i] = cur
+	}
+	if len(missing) > 0 {
+		return nil, nil, fmt.Errorf("rendered Talos bootstrap object(s) do not exist [%s]; refusing to create missing bootstrap objects automatically (provision them in a supervised manual step first)",
+			strings.Join(missing, ", "))
+	}
+
+	for i, r := range resolved {
+		if err := checkForeignFieldOwnership(currents[i], r.obj, !useSSA); err != nil {
+			return nil, nil, err
+		}
+	}
+	return currents, invCM, nil
+}
+
+func stringMapToAnyMap(m map[string]string) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// preflightManifestSyncBatch verifies BEFORE the first live write that:
+//  1. every rendered object (and the SSA inventory ConfigMap when useSSA is
+//     true) already exists in the cluster — creating a brand-new bootstrap
+//     object requires a supervised manual step,
+//  2. when useSSA is true, the SSA inventory ConfigMap is mutable, has valid
+//     inventory entries, has no foreign owner on differing fields, and passes a
+//     server-side dry-run Update with the merged inventory keys,
+//  3. no foreign field manager owns a field whose live value differs from the
+//     desired render (or an omitted key in legacy PUT mode), and
+//  4. every rendered object in the entire batch passes server-side dry-run
+//     validation.
+//
+// It returns verifiedSnapshots mapping each rendered target to the exact
+// preflight snapshot so k8sMutationGuard can re-GET, re-check spec/data and
+// ownership (ignoring status-only changes), and tie every live write to the
+// fresh verified resourceVersion via Kubernetes optimistic concurrency.
+func preflightManifestSyncBatch(
+	ctx context.Context,
+	syncRestCfg *rest.Config,
+	syncCS kubernetes.Interface,
+	resolved []resolvedManifestTarget,
+	useSSA bool,
+) (map[k8sMutationTarget]verifiedTargetSnapshot, error) {
+	currents, invCM, err := preflightManifestSyncExistenceAndOwnership(ctx, syncRestCfg, syncCS, resolved, useSSA)
+	if err != nil {
+		return nil, err
+	}
+	if useSSA {
 		dryInv := invCM.DeepCopy()
 		if dryInv.Data == nil {
 			dryInv.Data = map[string]string{}
@@ -909,41 +1151,24 @@ func preflightManifestSyncBatch(
 		return nil, fmt.Errorf("create dynamic manifest-sync client for batch preflight: %w", err)
 	}
 
-	var missing []string
-	currents := make([]*unstructured.Unstructured, len(resolved))
-	expectedRVs := make(map[k8sMutationTarget]string, len(resolved))
-	for i, r := range resolved {
-		var dr dynamic.ResourceInterface
-		if r.namespaced {
-			dr = dynClient.Resource(r.gvr).Namespace(r.target.Namespace)
-		} else {
-			dr = dynClient.Resource(r.gvr)
-		}
-		cur, getErr := dr.Get(ctx, r.target.Name, metav1.GetOptions{})
-		if getErr != nil {
-			if apierrors.IsNotFound(getErr) {
-				missing = append(missing, r.target.String())
-				continue
-			}
-			return nil, fmt.Errorf("preflight get %s: %w", r.target, getErr)
-		}
-		currents[i] = cur
-		expectedRVs[r.target] = cur.GetResourceVersion()
-	}
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("rendered Talos bootstrap object(s) do not exist [%s]; refusing to create missing bootstrap objects automatically (provision them in a supervised manual step first)",
-			strings.Join(missing, ", "))
-	}
-
+	snapshots := make(map[k8sMutationTarget]verifiedTargetSnapshot, len(resolved))
 	// checkForeignFieldOwnership verifies that no non-Talos manager owns any
-	// rendered field (or omitted keys in legacy PUT mode); Force: true is
-	// required in SSA dry-run so objects originally created by Talos via legacy
-	// Update (manager "talos", operation Update) can migrate cleanly to SSA
-	// Apply (manager "talos", operation Apply) without self-conflicting.
+	// differing rendered field (or omitted keys in legacy PUT mode); Force: true
+	// is required in SSA dry-run so objects originally created by Talos via
+	// legacy Update (manager "talos", operation Update) or matching foreign
+	// fields can migrate cleanly to SSA Apply without self-conflicting.
 	forceTrue := true
 	for i, r := range resolved {
-		if err := checkForeignFieldOwnership(currents[i], r.obj, !useSSA); err != nil {
-			return nil, err
+		snapshots[r.target] = verifiedTargetSnapshot{
+			target:     r.target,
+			gvr:        r.gvr,
+			namespaced: r.namespaced,
+			isLegacy:   !useSSA,
+			rv:         currents[i].GetResourceVersion(),
+			uid:        currents[i].GetUID(),
+			generation: currents[i].GetGeneration(),
+			normalized: normalizeObjectIgnoringStatus(currents[i]),
+			desired:    r.obj.DeepCopy(),
 		}
 		var dr dynamic.ResourceInterface
 		if r.namespaced {
@@ -983,7 +1208,7 @@ func preflightManifestSyncBatch(
 			return nil, fmt.Errorf("server-side dry-run update validation failed for %s: %w", r.target, updErr)
 		}
 	}
-	return expectedRVs, nil
+	return snapshots, nil
 }
 
 // k8sMutationGuard wraps the controller's Kubernetes HTTP transport strictly
@@ -1075,17 +1300,61 @@ func formatMutationOutcomeSummary(confirmed, unknown []string) string {
 }
 
 type k8sMutationGuard struct {
-	base           http.RoundTripper
-	onMutate       func(context.Context) error
-	allowedTargets map[k8sMutationTarget]struct{}
-	expectedRVs    map[k8sMutationTarget]string
-	appliedLog     *appliedMutationLog
+	base              http.RoundTripper
+	onMutate          func(context.Context) error
+	allowedTargets    map[k8sMutationTarget]struct{}
+	verifiedSnapshots map[k8sMutationTarget]verifiedTargetSnapshot
+	reverifyTarget    func(context.Context, verifiedTargetSnapshot) (*unstructured.Unstructured, error)
+	appliedLog        *appliedMutationLog
+}
+
+// reverifySnapshotForWrite re-GETs the live target right before a conditional
+// write, verifies that UID, generation, all non-status fields, and foreign
+// field ownership still match the preflight-verified snapshot, and returns the
+// fresh resourceVersion to bind to the write. Status-only resourceVersion bumps
+// (for example Deployment /status updates during rollout) are accepted; any
+// non-status drift is refused before the write is sent.
+func reverifySnapshotForWrite(
+	ctx context.Context,
+	method string,
+	snap verifiedTargetSnapshot,
+	getter func(context.Context, verifiedTargetSnapshot) (*unstructured.Unstructured, error),
+) (string, error) {
+	fresh, err := getter(ctx, snap)
+	if err != nil {
+		return "", fmt.Errorf("kubernetes %s %s rejected: re-GET live object before conditional write: %w", method, snap.target, err)
+	}
+	if fresh == nil {
+		return "", fmt.Errorf("kubernetes %s %s rejected: re-GET returned nil object", method, snap.target)
+	}
+	freshRV := fresh.GetResourceVersion()
+	if freshRV == "" {
+		return "", fmt.Errorf("kubernetes %s %s rejected: live object has empty resourceVersion", method, snap.target)
+	}
+	if snap.uid != "" && fresh.GetUID() != snap.uid {
+		return "", fmt.Errorf("kubernetes %s %s rejected: object UID changed from %q to %q since preflight (refusing unchecked write)",
+			method, snap.target, snap.uid, fresh.GetUID())
+	}
+	if fresh.GetGeneration() != snap.generation {
+		return "", fmt.Errorf("kubernetes %s %s rejected: object generation changed from %d to %d since preflight (refusing unchecked write)",
+			method, snap.target, snap.generation, fresh.GetGeneration())
+	}
+	if !jsonValuesEqual(normalizeObjectIgnoringStatus(fresh), snap.normalized) {
+		return "", fmt.Errorf("kubernetes %s %s rejected: live object changed outside status since preflight (refusing unchecked write)",
+			method, snap.target)
+	}
+	if err := checkForeignFieldOwnership(fresh, snap.desired, snap.isLegacy); err != nil {
+		return "", fmt.Errorf("kubernetes %s %s rejected after re-GET ownership check: %w", method, snap.target, err)
+	}
+	return freshRV, nil
 }
 
 // enforceRequestResourceVersion ties a live PUT or SSA PATCH request body to
-// expectedRV so Kubernetes rejects any concurrent ownership/content drift since
-// preflight with 409 Conflict.
-func enforceRequestResourceVersion(req *http.Request, method string, target k8sMutationTarget, expectedRV string) error {
+// expectedRV so Kubernetes rejects any concurrent ownership/content drift with
+// 409 Conflict. When allowRewritePutRV is true (after reverifySnapshotForWrite
+// verified that only status advanced since preflight), PUT's resourceVersion is
+// updated to the fresh verified expectedRV.
+func enforceRequestResourceVersion(req *http.Request, method string, target k8sMutationTarget, expectedRV string, allowRewritePutRV bool) error {
 	if req.Body == nil {
 		return fmt.Errorf("kubernetes %s %s rejected: empty request body for resourceVersion precondition", method, target)
 	}
@@ -1120,9 +1389,17 @@ func enforceRequestResourceVersion(req *http.Request, method string, target k8sM
 	bodyRV, _ := metaMap["resourceVersion"].(string)
 	switch method {
 	case http.MethodPut:
-		if bodyRV != expectedRV {
+		if !allowRewritePutRV && bodyRV != expectedRV {
 			return fmt.Errorf("kubernetes PUT %s rejected: resourceVersion %q drifted from ownership-verified snapshot %q",
 				target, bodyRV, expectedRV)
+		}
+		if bodyRV != expectedRV {
+			metaMap["resourceVersion"] = expectedRV
+			outBytes, mErr := json.Marshal(obj)
+			if mErr != nil {
+				return fmt.Errorf("kubernetes PUT %s rejected: encode fresh resourceVersion precondition: %w", target, mErr)
+			}
+			bodyBytes = outBytes
 		}
 		req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		req.ContentLength = int64(len(bodyBytes))
@@ -1131,7 +1408,7 @@ func enforceRequestResourceVersion(req *http.Request, method string, target k8sM
 		}
 		return nil
 	case http.MethodPatch:
-		if bodyRV != "" && bodyRV != expectedRV {
+		if bodyRV != "" && !allowRewritePutRV && bodyRV != expectedRV {
 			return fmt.Errorf("kubernetes PATCH %s rejected: resourceVersion %q drifted from ownership-verified snapshot %q",
 				target, bodyRV, expectedRV)
 		}
@@ -1184,14 +1461,24 @@ func (g *k8sMutationGuard) RoundTrip(req *http.Request) (*http.Response, error) 
 				method, req.URL.Path, target)
 		}
 		if req.URL.Query().Get("dryRun") != metav1.DryRunAll {
-			if expectedRV, pinned := g.expectedRVs[target]; pinned && expectedRV != "" {
-				if err := enforceRequestResourceVersion(req, method, target, expectedRV); err != nil {
-					return nil, err
-				}
-			}
 			if g.onMutate != nil {
 				if err := g.onMutate(req.Context()); err != nil {
 					return nil, fmt.Errorf("mutation-boundary check failed before kubernetes %s %s: %w", method, req.URL.Path, err)
+				}
+			}
+			if snap, pinned := g.verifiedSnapshots[target]; pinned {
+				if g.reverifyTarget != nil {
+					freshRV, err := reverifySnapshotForWrite(req.Context(), method, snap, g.reverifyTarget)
+					if err != nil {
+						return nil, err
+					}
+					if err := enforceRequestResourceVersion(req, method, target, freshRV, true); err != nil {
+						return nil, err
+					}
+				} else if snap.rv != "" {
+					if err := enforceRequestResourceVersion(req, method, target, snap.rv, false); err != nil {
+						return nil, err
+					}
 				}
 			}
 			liveWriteTarget = &target
@@ -1534,14 +1821,17 @@ func mintManifestSyncRestConfig(
 
 // preflightManifestSyncBeforeDispatch lists COSI controlplane/Manifests from
 // the first pinned control-plane node and validates every rendered object
-// against the supported allowlist and live cluster discovery BEFORE any
-// control-plane or kubelet ApplyConfiguration mutation is dispatched.
+// against the supported allowlist, live cluster discovery, object existence
+// (including SSA inventory when useSSA), and differing-foreign-field-ownership
+// BEFORE any control-plane or kubelet ApplyConfiguration mutation is dispatched
+// (using jita-talos-provider's read-only RBAC, without minting a sync token).
 func (c *liveClient) preflightManifestSyncBeforeDispatch(
 	ctx context.Context,
 	kubeClient kubernetes.Interface,
 	cpRaw *talosclient.Client,
 	payloadPolicy *upgradeK8sPayloadPolicy,
 	controlPlaneNode string,
+	useSSA bool,
 ) error {
 	var objects []*unstructured.Unstructured
 	if err := func() error {
@@ -1554,7 +1844,11 @@ func (c *liveClient) preflightManifestSyncBeforeDispatch(
 	}(); err != nil {
 		return err
 	}
-	_, _, err := validateManifestSyncObjects(kubeClient, objects)
+	resolved, _, err := validateManifestSyncObjects(kubeClient, objects)
+	if err != nil {
+		return err
+	}
+	_, _, err = preflightManifestSyncExistenceAndOwnership(ctx, c.kubeConfig, kubeClient, resolved, useSSA)
 	return err
 }
 
@@ -1571,12 +1865,13 @@ func (c *liveClient) preflightManifestSyncBeforeDispatch(
 //     Secret, unserved API version, or unlisted/new Talos manifest),
 //  4. verifies before the first live write that every target object (and SSA
 //     inventory when useSSA, including mutability/content/dry-run update)
-//     already exists, that no foreign field manager owns rendered fields (or
-//     omitted keys in legacy PUT mode), and that the whole batch passes
+//     already exists, that no foreign field manager owns a differing field (or
+//     omitted key in legacy PUT mode), and that the whole batch passes
 //     server-side dry-run validation,
 //  5. executes legacy or SSA sync (NoPrune: true) through k8sMutationGuard
-//     (enforcing resourceVersion preconditions tied to the ownership check and
-//     reporting confirmed vs unknown-outcome targets separately while
+//     (re-GETting and re-verifying spec/data and ownership ignoring status
+//     right before each conditional write to bind the fresh resourceVersion,
+//     and reporting confirmed vs unknown-outcome targets separately while
 //     preserving the dispatch fence on any confirmed or unknown outcome),
 //  6. waits unconditionally for Deployment kube-system/coredns to drain old
 //     replicas and reach full updated-ReplicaSet readiness, even when nothing
@@ -1634,9 +1929,14 @@ func (c *liveClient) syncBootstrapManifests(
 		return notDispatched(err)
 	}
 
-	expectedRVs, err := preflightManifestSyncBatch(ctx, syncRestCfg, syncCS, resolved, useSSA)
+	verifiedSnapshots, err := preflightManifestSyncBatch(ctx, syncRestCfg, syncCS, resolved, useSSA)
 	if err != nil {
 		return notDispatched(err)
+	}
+
+	reverifyDynClient, err := dynamic.NewForConfig(syncRestCfg)
+	if err != nil {
+		return notDispatched(fmt.Errorf("create dynamic manifest-sync client for write re-verification: %w", err))
 	}
 
 	appliedLog := &appliedMutationLog{}
@@ -1646,11 +1946,20 @@ func (c *liveClient) syncBootstrapManifests(
 	}()
 	guardedCfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return &k8sMutationGuard{
-			base:           rt,
-			onMutate:       req.AuthorizeMutation,
-			allowedTargets: allowedTargets,
-			expectedRVs:    expectedRVs,
-			appliedLog:     appliedLog,
+			base:              rt,
+			onMutate:          req.AuthorizeMutation,
+			allowedTargets:    allowedTargets,
+			verifiedSnapshots: verifiedSnapshots,
+			reverifyTarget: func(getCtx context.Context, snap verifiedTargetSnapshot) (*unstructured.Unstructured, error) {
+				var dr dynamic.ResourceInterface
+				if snap.namespaced {
+					dr = reverifyDynClient.Resource(snap.gvr).Namespace(snap.target.Namespace)
+				} else {
+					dr = reverifyDynClient.Resource(snap.gvr)
+				}
+				return dr.Get(getCtx, snap.target.Name, metav1.GetOptions{})
+			},
+			appliedLog: appliedLog,
 		}
 	})
 

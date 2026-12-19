@@ -248,6 +248,30 @@ rules:
       - jita-talos-provider-manifest-sync
     verbs:
       - get
+  # Read-only named GET on Talos bootstrap ClusterRoles and ClusterRoleBindings
+  # for pre-dispatch existence and foreign-field-ownership checks before any
+  # Talos mutation or sync token minting.
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+    resourceNames:
+      - system:coredns
+      - system:talos-nodes
+    verbs:
+      - get
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterrolebindings
+    resourceNames:
+      - system:coredns
+      - system-bootstrap-node-bootstrapper
+      - system-bootstrap-approve-node-client-csr
+      - system-bootstrap-node-renewal
+      - system:talos-nodes
+    verbs:
+      - get
   - apiGroups:
       - jita.axolotl.cloud
     resources:
@@ -303,6 +327,34 @@ rules:
       - get
       - list
       - watch
+  # Read-only named GET on kube-system Talos bootstrap objects for pre-dispatch
+  # existence and foreign-field-ownership checks before any Talos mutation or
+  # sync token minting (no writes, no secrets, no kubeconfig-in-cluster).
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - coredns
+      - talos-bootstrap-manifests-inventory
+    verbs:
+      - get
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    resourceNames:
+      - kube-dns
+    verbs:
+      - get
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - coredns
+    verbs:
+      - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

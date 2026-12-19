@@ -1133,7 +1133,7 @@ func (r *Reconciler) classifyDeadlineErr(u *v1alpha1.TalosUpgrade, expiresAt tim
 		return fmt.Errorf("%w: %w", errRequestCancelled, err)
 	}
 	if errors.Is(err, context.DeadlineExceeded) && !r.now().Before(expiresAt) {
-		return fmt.Errorf("%w: grant expired during Talos operation", errRequestCancelled)
+		return fmt.Errorf("%w: grant expired during Talos operation: %w", errRequestCancelled, err)
 	}
 	return err
 }

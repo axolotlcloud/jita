@@ -1320,6 +1320,24 @@ cluster:
 	}
 	assertOnlySSARNonReads("after dry-run")
 
+	// Pre-seed the existing Talos-managed coredns and SSA inventory ConfigMaps
+	// (zero collection create permissions; missing objects require a manual step,
+	// and pre-dispatch preflight checks existence and ownership before any Talos write).
+	if err := admin.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
+		Data:       map[string]string{"Corefile": ".:53 {\n    errors\n}\n"},
+	}, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
+		t.Fatalf("seed coredns ConfigMap: %v", err)
+	}
+	if err := admin.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      constants.KubernetesBootstrapManifestsInventoryName,
+			Namespace: constants.KubernetesInventoryNamespace,
+		},
+	}, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
+		t.Fatalf("seed SSA inventory ConfigMap: %v", err)
+	}
+
 	// Step 2: Verify AuthorizeMutation gates Talos mutations (aborting before
 	// kubelet ApplyConfiguration stops before any kubelet is upgraded and
 	// before manifest sync is entered).
@@ -1345,23 +1363,6 @@ cluster:
 		t.Fatalf("expected cp-1 kubelet unchanged after AuthorizeMutation abort, got %s", cpNodeAfterAbort.Status.NodeInfo.KubeletVersion)
 	}
 	assertOnlySSARNonReads("after aborted pre-kubelet rollout")
-
-	// Pre-seed the existing Talos-managed coredns and SSA inventory ConfigMaps
-	// (zero collection create permissions; missing objects require a manual step).
-	if err := admin.Create(ctx, &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
-		Data:       map[string]string{"Corefile": ".:53 {\n    errors\n}\n"},
-	}, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
-		t.Fatalf("seed coredns ConfigMap: %v", err)
-	}
-	if err := admin.Create(ctx, &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      constants.KubernetesBootstrapManifestsInventoryName,
-			Namespace: constants.KubernetesInventoryNamespace,
-		},
-	}, client.FieldOwner(constants.KubernetesFieldManagerName)); err != nil {
-		t.Fatalf("seed SSA inventory ConfigMap: %v", err)
-	}
 
 	syncSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: ManifestSyncServiceAccountName, Namespace: ManifestSyncServiceAccountNamespace}}
 	if err := admin.Create(ctx, syncSA); err != nil && !apierrors.IsAlreadyExists(err) {
