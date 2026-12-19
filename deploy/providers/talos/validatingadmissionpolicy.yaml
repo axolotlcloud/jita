@@ -25,12 +25,8 @@ spec:
       expression: "request.operation == 'UPDATE' && !variables.isStatus"
     - name: controllerUsername
       expression: "'system:serviceaccount:jita-system:jita-talos-provider'"
-    - name: jitaControllerUsername
-      expression: "'system:serviceaccount:jita-system:jita-controller'"
     - name: isController
       expression: "request.userInfo.username == variables.controllerUsername"
-    - name: isJitaController
-      expression: "request.userInfo.username == variables.jitaControllerUsername"
     - name: fenceFinalizer
       expression: "'jita.axolotl.cloud/talos-upgrade-fence'"
     - name: requesterUsername
@@ -38,34 +34,6 @@ spec:
         has(object.spec.requester)
           ? 'system:serviceaccount:' + object.spec.requester['namespace'] + ':' + object.spec.requester.name
           : ''
-    - name: oldPhaseIsTerminal
-      expression: >-
-        request.operation == 'UPDATE' &&
-        oldObject.?status.?phase.orValue('') in ['Succeeded', 'Failed', 'Cancelled']
-    - name: onlyManifestSyncBindingChanged
-      expression: >-
-        object.?status.?phase == oldObject.?status.?phase &&
-        object.?status.?accessRequestName == oldObject.?status.?accessRequestName &&
-        object.?status.?accessRequestUID == oldObject.?status.?accessRequestUID &&
-        object.?status.?grant == oldObject.?status.?grant &&
-        object.?status.?approvedPlanDigest == oldObject.?status.?approvedPlanDigest &&
-        object.?status.?approvedEndpoints == oldObject.?status.?approvedEndpoints &&
-        object.?status.?approvedEtcdEndpoints == oldObject.?status.?approvedEtcdEndpoints &&
-        object.?status.?authorizedAt == oldObject.?status.?authorizedAt &&
-        object.?status.?expiresAt == oldObject.?status.?expiresAt &&
-        object.?status.?startedAt == oldObject.?status.?startedAt &&
-        object.?status.?completedAt == oldObject.?status.?completedAt &&
-        object.?status.?currentNode == oldObject.?status.?currentNode &&
-        object.?status.?currentVersion == oldObject.?status.?currentVersion &&
-        object.?status.?targetVersion == oldObject.?status.?targetVersion &&
-        object.?status.?nodes == oldObject.?status.?nodes &&
-        object.?status.?etcdSnapshot == oldObject.?status.?etcdSnapshot &&
-        object.?status.?clearFence == oldObject.?status.?clearFence &&
-        object.?status.?rollback == oldObject.?status.?rollback &&
-        object.?status.?fenceCleared == oldObject.?status.?fenceCleared &&
-        object.?status.?manifestSync == oldObject.?status.?manifestSync &&
-        object.?status.?message == oldObject.?status.?message &&
-        object.?status.?conditions == oldObject.?status.?conditions
   validations:
     - expression: "!variables.isCreate || request.userInfo.username == variables.requesterUsername"
       message: "spec.requester must match the ServiceAccount creating the TalosUpgrade"
@@ -79,30 +47,8 @@ spec:
       message: "non-controller callers may not add or remove the jita fence finalizer on TalosUpgrade"
     - expression: "variables.isStatus || variables.isController || !has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0"
       message: "non-controller callers may not set ownerReferences on TalosUpgrade"
-    - expression: "!variables.isStatus || variables.isController || (variables.isJitaController && variables.onlyManifestSyncBindingChanged)"
-      message: "only jita-talos-provider may update TalosUpgrade status, and jita-controller may update only status.manifestSyncBinding"
-    - expression: "!variables.isStatus || !variables.isController || object.?status.?manifestSyncBinding == oldObject.?status.?manifestSyncBinding"
-      message: "only jita-controller may update TalosUpgrade status.manifestSyncBinding"
-    - expression: >-
-        !variables.isStatus || !variables.oldPhaseIsTerminal ||
-        (object.?status.?phase == oldObject.?status.?phase &&
-         object.?status.?manifestSync == oldObject.?status.?manifestSync)
-      message: "terminal TalosUpgrade status.phase and status.manifestSync are immutable"
-    - expression: >-
-        !variables.isStatus || !variables.isController || !has(oldObject.status) || !has(oldObject.status.manifestSync) ||
-        (has(object.status) && has(object.status.manifestSync) &&
-         object.status.manifestSync.?startedAt == oldObject.status.manifestSync.?startedAt &&
-         (oldObject.status.manifestSync.phase == 'Active' ||
-          object.status.manifestSync.phase == oldObject.status.manifestSync.phase))
-      message: "status.manifestSync allows at most one attempt per TalosUpgrade with an immutable startedAt and cannot be reopened once Succeeded or Failed"
-    - expression: >-
-        !variables.isStatus || !variables.isJitaController || !has(oldObject.status) || !has(oldObject.status.manifestSyncBinding) ||
-        (has(object.status) && has(object.status.manifestSyncBinding) &&
-         (!has(oldObject.status.manifestSyncBinding.expiresAt) ||
-          object.status.manifestSyncBinding.?expiresAt == oldObject.status.manifestSyncBinding.?expiresAt) &&
-         (oldObject.status.manifestSyncBinding.state != 'Revoked' ||
-          object.status.manifestSyncBinding.state == 'Revoked'))
-      message: "status.manifestSyncBinding.expiresAt is immutable once latched and a Revoked binding state cannot be reopened"
+    - expression: "!variables.isStatus || variables.isController"
+      message: "only jita-talos-provider may update TalosUpgrade status"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -114,10 +60,8 @@ spec:
     - Deny
 ---
 # Constrains Kubernetes writes by the dedicated jita-system/jita-talos-manifest-sync
-# ServiceAccount during the transient UpgradeK8s bootstrap manifest-sync window.
-# Enforced inside kube-apiserver independently of jita-talos-provider;
-# jita-controller verifies this exact policy spec, watches for changes, and
-# probes effective Deny enforcement before reporting bindings ready.
+# ServiceAccount used for Talos UpgradeK8s bootstrap manifest sync. Enforced
+# inside kube-apiserver independently of jita-talos-provider.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

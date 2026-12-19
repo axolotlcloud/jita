@@ -133,12 +133,10 @@ type TalosUpgradeSpec struct {
 	UpgradeOS *TalosUpgradeOSSpec `json:"upgradeOS,omitempty"`
 
 	// UpgradeK8s configures a Kubernetes control-plane static pod
-	// (kube-apiserver, kube-controller-manager, kube-scheduler), kubelet, and
-	// Talos bootstrap manifest upgrade. Control-plane static pods and kubelets
-	// upgrade through the Talos API, and live runs then sync Talos-rendered
-	// bootstrap manifests (excluding the bootstrap-token Secret) using
-	// transient Kubernetes RBAC bindings provisioned by jita-controller only
-	// for the manifest-sync phase. The controller pins official upstream image
+	// (kube-apiserver, kube-controller-manager, kube-scheduler) and kubelet
+	// upgrade through the Talos API. It never syncs CoreDNS or other Talos
+	// bootstrap manifests; a maintainer runs `talosctl upgrade-k8s --to <version>`
+	// separately to sync them. The controller pins official upstream image
 	// registries and never accepts arbitrary container images or machine config
 	// patches.
 	// +optional
@@ -194,8 +192,7 @@ type TalosUpgradeK8sSpec struct {
 	ToVersion string `json:"toVersion"`
 
 	// DryRun runs the shared read-only preflight with os:reader, without
-	// modifying nodes or creating transient manifest-sync bindings. Checks that
-	// need os:admin and bootstrap manifest sync run only during a live upgrade.
+	// modifying nodes. Checks that need os:admin run only during a live upgrade.
 	// The dry-run summary is recorded in status.message.
 	// +optional
 	DryRun bool `json:"dryRun,omitempty"`
@@ -372,55 +369,8 @@ type TalosUpgradeNodeStatus struct {
 	Message      string       `json:"message,omitempty"`
 }
 
-// TalosManifestSyncPhase tracks the lifecycle of the bootstrap manifest-sync
-// phase inside a live UpgradeK8s operation. Written only by jita-talos-provider.
-//
-// +kubebuilder:validation:Enum=Active;Succeeded;Failed
-type TalosManifestSyncPhase string
-
-const (
-	TalosManifestSyncPhaseActive    TalosManifestSyncPhase = "Active"
-	TalosManifestSyncPhaseSucceeded TalosManifestSyncPhase = "Succeeded"
-	TalosManifestSyncPhaseFailed    TalosManifestSyncPhase = "Failed"
-)
-
-// TalosManifestSyncStatus records the provider-owned state of the bootstrap
-// manifest-sync phase during a live UpgradeK8s operation.
-type TalosManifestSyncStatus struct {
-	Phase       TalosManifestSyncPhase `json:"phase"`
-	StartedAt   *metav1.Time           `json:"startedAt,omitempty"`
-	CompletedAt *metav1.Time           `json:"completedAt,omitempty"`
-	Message     string                 `json:"message,omitempty"`
-}
-
-// TalosManifestSyncBindingState tracks the jita-controller-managed transient
-// Kubernetes RBAC bindings for a live UpgradeK8s manifest-sync phase. Written
-// only by jita-controller.
-//
-// +kubebuilder:validation:Enum=Bound;Refused;Revoked
-type TalosManifestSyncBindingState string
-
-const (
-	TalosManifestSyncBindingBound   TalosManifestSyncBindingState = "Bound"
-	TalosManifestSyncBindingRefused TalosManifestSyncBindingState = "Refused"
-	TalosManifestSyncBindingRevoked TalosManifestSyncBindingState = "Revoked"
-)
-
-// TalosManifestSyncBindingStatus records the jita-controller-owned state of
-// the transient Kubernetes RBAC bindings provisioned for a live UpgradeK8s
-// manifest-sync phase.
-type TalosManifestSyncBindingStatus struct {
-	State              TalosManifestSyncBindingState `json:"state"`
-	Reason             string                        `json:"reason,omitempty"`
-	Message            string                        `json:"message,omitempty"`
-	ClusterRoleBinding string                        `json:"clusterRoleBinding,omitempty"`
-	RoleBinding        string                        `json:"roleBinding,omitempty"`
-	ExpiresAt          *metav1.Time                  `json:"expiresAt,omitempty"`
-}
-
 // TalosUpgradeStatus records authorization binding, per-node progress, and
-// final outcome. jita-talos-provider owns all fields except
-// manifestSyncBinding, which is owned exclusively by jita-controller.
+// final outcome. Only the upgrade controller updates status.
 type TalosUpgradeStatus struct {
 	// Phase is the overall lifecycle state of this upgrade.
 	// +optional
@@ -511,17 +461,6 @@ type TalosUpgradeStatus struct {
 	// ClearFence operation releases its dispatch fence.
 	// +optional
 	FenceCleared *TalosFenceClearedStatus `json:"fenceCleared,omitempty"`
-
-	// ManifestSync records the provider-owned bootstrap manifest-sync phase
-	// state during a live UpgradeK8s operation.
-	// +optional
-	ManifestSync *TalosManifestSyncStatus `json:"manifestSync,omitempty"`
-
-	// ManifestSyncBinding records the jita-controller-owned state of the
-	// transient Kubernetes RBAC bindings provisioned during a live UpgradeK8s
-	// manifest-sync phase.
-	// +optional
-	ManifestSyncBinding *TalosManifestSyncBindingStatus `json:"manifestSyncBinding,omitempty"`
 
 	// Message holds a bounded human-readable summary or error message. It never
 	// contains private keys, certificates, kubeconfigs, or machine configs.

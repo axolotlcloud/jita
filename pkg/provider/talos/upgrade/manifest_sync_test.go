@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -308,6 +312,358 @@ func TestPreflightManifestSyncRBAC(t *testing.T) {
 	})
 }
 
+func TestMintManifestSyncRestConfigBounds(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	var calls atomic.Int32
+	var lastExpSec atomic.Int64
+	var returnExp time.Time
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wantPath := "/api/v1/namespaces/" + ManifestSyncServiceAccountNamespace + "/serviceaccounts/" + ManifestSyncServiceAccountName + "/token"
+		if r.Method != http.MethodPost || r.URL.Path != wantPath {
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		var req authenticationv1.TokenRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Spec.ExpirationSeconds != nil {
+			lastExpSec.Store(*req.Spec.ExpirationSeconds)
+		}
+		mu.Lock()
+		exp := returnExp
+		mu.Unlock()
+		resp := authenticationv1.TokenRequest{
+			TypeMeta: metav1.TypeMeta{APIVersion: "authentication.k8s.io/v1", Kind: "TokenRequest"},
+			Status: authenticationv1.TokenRequestStatus{
+				Token:               "minted-sync-jwt",
+				ExpirationTimestamp: metav1.NewTime(exp),
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	providerCfg := &rest.Config{
+		Host:          srv.URL,
+		BearerToken:   "provider-token",
+		ContentConfig: rest.ContentConfig{ContentType: runtime.ContentTypeJSON},
+		Impersonate:   rest.ImpersonationConfig{UserName: "should-be-stripped"},
+	}
+
+	t.Run("refuses expired grant without calling API", func(t *testing.T) {
+		calls.Store(0)
+		_, err := mintManifestSyncRestConfig(ctx, providerCfg, now, now)
+		if !errors.Is(err, errRequestCancelled) {
+			t.Fatalf("expected errRequestCancelled, got %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 TokenRequest calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("refuses remaining grant shorter than 10m minimum without calling API", func(t *testing.T) {
+		calls.Store(0)
+		_, err := mintManifestSyncRestConfig(ctx, providerCfg, now, now.Add(9*time.Minute+59*time.Second))
+		if err == nil || !strings.Contains(err.Error(), "outlives the grant") {
+			t.Fatalf("expected grant-outlive refusal, got %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 TokenRequest calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("caps TokenRequest expirationSeconds at 600s and strips provider credentials", func(t *testing.T) {
+		calls.Store(0)
+		lastExpSec.Store(0)
+		mu.Lock()
+		returnExp = now.Add(10 * time.Minute)
+		mu.Unlock()
+
+		syncCfg, err := mintManifestSyncRestConfig(ctx, providerCfg, now, now.Add(45*time.Minute))
+		if err != nil {
+			t.Fatalf("mintManifestSyncRestConfig: %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 TokenRequest call, got %d", calls.Load())
+		}
+		if got := lastExpSec.Load(); got != 600 {
+			t.Fatalf("expected expirationSeconds=600, got %d", got)
+		}
+		if syncCfg.BearerToken != "minted-sync-jwt" {
+			t.Fatalf("unexpected sync BearerToken %q", syncCfg.BearerToken)
+		}
+		if syncCfg.Impersonate.UserName != "" {
+			t.Fatalf("expected impersonation stripped from sync config, got %q", syncCfg.Impersonate.UserName)
+		}
+	})
+
+	t.Run("rejects server-returned expiration exceeding 10m cap", func(t *testing.T) {
+		mu.Lock()
+		returnExp = now.Add(30 * time.Minute)
+		mu.Unlock()
+		_, err := mintManifestSyncRestConfig(ctx, providerCfg, now, now.Add(45*time.Minute))
+		if err == nil || !strings.Contains(err.Error(), "exceeding 10m0s cap") {
+			t.Fatalf("expected cap rejection, got %v", err)
+		}
+	})
+
+	t.Run("rejects server-returned expiration past grant expiry", func(t *testing.T) {
+		mu.Lock()
+		returnExp = now.Add(10*time.Minute + 30*time.Second)
+		mu.Unlock()
+		_, err := mintManifestSyncRestConfig(ctx, providerCfg, now, now.Add(10*time.Minute))
+		if err == nil {
+			t.Fatal("expected rejection when token expiration exceeds grant expiry")
+		}
+	})
+}
+
+type stubLiveGrantVerifier struct {
+	fn func(ctx context.Context, key client.ObjectKey, uid types.UID, p provider.Provider) (controller.LiveGrantVerification, error)
+}
+
+func (s stubLiveGrantVerifier) VerifyLiveGrant(ctx context.Context, key client.ObjectKey, uid types.UID, p provider.Provider) (controller.LiveGrantVerification, error) {
+	return s.fn(ctx, key, uid, p)
+}
+
+func TestReconcilerMintManifestSyncConfigGating(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	var tokenCalls atomic.Int32
+	var lastExpSec atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenCalls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		var req authenticationv1.TokenRequest
+		_ = json.Unmarshal(body, &req)
+		if req.Spec.ExpirationSeconds != nil {
+			lastExpSec.Store(*req.Spec.ExpirationSeconds)
+		}
+		resp := authenticationv1.TokenRequest{
+			TypeMeta: metav1.TypeMeta{APIVersion: "authentication.k8s.io/v1", Kind: "TokenRequest"},
+			Status: authenticationv1.TokenRequestStatus{
+				Token:               "valid-sync-jwt",
+				ExpirationTimestamp: metav1.NewTime(now.Add(10 * time.Minute)),
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	rawGrantCfg := makeRawJSON(t, map[string]any{
+		"mode":         "controller",
+		"operation":    "UpgradeK8s",
+		"endpoints":    map[string]string{"cp-1": "10.0.0.1:50000"},
+		"maxMinorStep": 1,
+	})
+	grant := v1alpha1.CatalogGrant{
+		Name:            "talos-upgrade-k8s",
+		Provider:        talos.ProviderName,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Target:          v1alpha1.TargetRequired,
+		Config:          rawGrantCfg,
+	}
+	parsedCfg, err := talos.ParseConfig(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeUpgrade := func() *v1alpha1.TalosUpgrade {
+		dispatched := metav1.NewTime(now.Add(-time.Minute))
+		return &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "up-1", Namespace: "jita", UID: "tu-uid-1"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: "sa-uid-1",
+				Operation:    v1alpha1.TalosOperationUpgradeK8s,
+				UpgradeK8s:   &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.33.1", DryRun: false},
+			},
+			Status: v1alpha1.TalosUpgradeStatus{
+				Phase:             v1alpha1.TalosUpgradePhaseRunning,
+				AccessRequestName: "ar-1",
+				AccessRequestUID:  "ar-uid-1",
+				Nodes:             []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Endpoint: "10.0.0.1:50000", DispatchedAt: &dispatched}},
+			},
+		}
+	}
+
+	baseTU := makeUpgrade()
+	plan, err := talos.ComputeUpgradePlan(baseTU, parsedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeAuthorizedUpgrade := func() *v1alpha1.TalosUpgrade {
+		tu := makeUpgrade()
+		tu.Status.ApprovedPlanDigest = plan.Digest
+		tu.Status.ApprovedEndpoints = map[string]string{"cp-1": "10.0.0.1:50000"}
+		tu.Status.ApprovedEtcdEndpoints = plan.EtcdEndpoints
+		return tu
+	}
+
+	makeValidVerification := func(exp time.Time) controller.LiveGrantVerification {
+		return controller.LiveGrantVerification{
+			Request: &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ar-1", Namespace: "jita", UID: "ar-uid-1"},
+				Spec: v1alpha1.AccessRequestSpec{
+					Grant:        "talos-upgrade-k8s",
+					Target:       talos.FormatControllerTarget(baseTU.Name, baseTU.UID),
+					Requester:    baseTU.Spec.Requester,
+					RequesterUID: baseTU.Spec.RequesterUID,
+				},
+				Status: v1alpha1.AccessRequestStatus{
+					Phase:     v1alpha1.PhaseGranted,
+					Provider:  talos.ProviderName,
+					GrantRef:  talos.ControllerGrantRef("jita", baseTU.Name, baseTU.UID),
+					ExpiresAt: &metav1.Time{Time: exp},
+					Approvals: []v1alpha1.Approval{{PlanDigest: plan.Digest}},
+				},
+			},
+			Grant: grant,
+		}
+	}
+
+	newRec := func(verifier LiveGrantVerifier) *Reconciler {
+		return &Reconciler{
+			KubeConfig: &rest.Config{
+				Host:          srv.URL,
+				ContentConfig: rest.ContentConfig{ContentType: runtime.ContentTypeJSON},
+			},
+			UpgradeNamespace:      "jita",
+			GrantVerifier:         verifier,
+			Clock:                 func() time.Time { return now },
+			ValidationWaitTimeout: 50 * time.Millisecond,
+		}
+	}
+
+	okVerifier := stubLiveGrantVerifier{
+		fn: func(context.Context, client.ObjectKey, types.UID, provider.Provider) (controller.LiveGrantVerification, error) {
+			return makeValidVerification(now.Add(25 * time.Minute)), nil
+		},
+	}
+
+	t.Run("refuses nil TalosUpgrade", func(t *testing.T) {
+		tokenCalls.Store(0)
+		if _, err := newRec(okVerifier).mintManifestSyncConfig(ctx, nil, now.Add(25*time.Minute)); err == nil {
+			t.Fatal("expected refusal for nil TalosUpgrade")
+		}
+		if tokenCalls.Load() != 0 {
+			t.Fatalf("expected 0 TokenRequest calls, got %d", tokenCalls.Load())
+		}
+	})
+
+	t.Run("refuses non-UpgradeK8s operation", func(t *testing.T) {
+		tokenCalls.Store(0)
+		tu := makeUpgrade()
+		tu.Spec.Operation = v1alpha1.TalosOperationUpgradeOS
+		if _, err := newRec(okVerifier).mintManifestSyncConfig(ctx, tu, now.Add(25*time.Minute)); err == nil {
+			t.Fatal("expected refusal for OS Upgrade operation")
+		}
+		if tokenCalls.Load() != 0 {
+			t.Fatalf("expected 0 TokenRequest calls, got %d", tokenCalls.Load())
+		}
+	})
+
+	t.Run("refuses dry-run UpgradeK8s", func(t *testing.T) {
+		tokenCalls.Store(0)
+		tu := makeUpgrade()
+		tu.Spec.UpgradeK8s.DryRun = true
+		if _, err := newRec(okVerifier).mintManifestSyncConfig(ctx, tu, now.Add(25*time.Minute)); err == nil {
+			t.Fatal("expected refusal for dry-run UpgradeK8s")
+		}
+		if tokenCalls.Load() != 0 {
+			t.Fatalf("expected 0 TokenRequest calls, got %d", tokenCalls.Load())
+		}
+	})
+
+	t.Run("refuses non-Running phase", func(t *testing.T) {
+		for _, phase := range []v1alpha1.TalosUpgradePhase{
+			v1alpha1.TalosUpgradePhaseWaitingForApproval,
+			v1alpha1.TalosUpgradePhaseAuthorized,
+			v1alpha1.TalosUpgradePhaseSucceeded,
+			v1alpha1.TalosUpgradePhaseFailed,
+		} {
+			tokenCalls.Store(0)
+			tu := makeUpgrade()
+			tu.Status.Phase = phase
+			if _, err := newRec(okVerifier).mintManifestSyncConfig(ctx, tu, now.Add(25*time.Minute)); err == nil {
+				t.Fatalf("expected refusal for phase %s", phase)
+			}
+			if tokenCalls.Load() != 0 {
+				t.Fatalf("phase %s: expected 0 TokenRequest calls, got %d", phase, tokenCalls.Load())
+			}
+		}
+	})
+
+	t.Run("refuses undispatched UpgradeK8s", func(t *testing.T) {
+		tokenCalls.Store(0)
+		tu := makeUpgrade()
+		tu.Status.Nodes[0].DispatchedAt = nil
+		if _, err := newRec(okVerifier).mintManifestSyncConfig(ctx, tu, now.Add(25*time.Minute)); err == nil {
+			t.Fatal("expected refusal before dispatch")
+		}
+		if tokenCalls.Load() != 0 {
+			t.Fatalf("expected 0 TokenRequest calls, got %d", tokenCalls.Load())
+		}
+	})
+
+	t.Run("refuses revoked or unapproved AccessRequest", func(t *testing.T) {
+		tokenCalls.Store(0)
+		revokedVerifier := stubLiveGrantVerifier{
+			fn: func(context.Context, client.ObjectKey, types.UID, provider.Provider) (controller.LiveGrantVerification, error) {
+				return controller.LiveGrantVerification{}, errors.New("access request revoked")
+			},
+		}
+		if _, err := newRec(revokedVerifier).mintManifestSyncConfig(ctx, makeUpgrade(), now.Add(25*time.Minute)); err == nil {
+			t.Fatal("expected refusal when live grant verification fails")
+		}
+		if tokenCalls.Load() != 0 {
+			t.Fatalf("expected 0 TokenRequest calls, got %d", tokenCalls.Load())
+		}
+	})
+
+	t.Run("refuses when remaining live grant lifetime is under 10m", func(t *testing.T) {
+		tokenCalls.Store(0)
+		shortVerifier := stubLiveGrantVerifier{
+			fn: func(context.Context, client.ObjectKey, types.UID, provider.Provider) (controller.LiveGrantVerification, error) {
+				return makeValidVerification(now.Add(5 * time.Minute)), nil
+			},
+		}
+		if _, err := newRec(shortVerifier).mintManifestSyncConfig(ctx, makeUpgrade(), now.Add(5*time.Minute)); err == nil {
+			t.Fatal("expected refusal when remaining grant < 10m")
+		}
+		if tokenCalls.Load() != 0 {
+			t.Fatalf("expected 0 TokenRequest calls, got %d", tokenCalls.Load())
+		}
+	})
+
+	t.Run("mints 10m token only for verified active live UpgradeK8s", func(t *testing.T) {
+		tokenCalls.Store(0)
+		lastExpSec.Store(0)
+		cfg, err := newRec(okVerifier).mintManifestSyncConfig(ctx, makeAuthorizedUpgrade(), now.Add(25*time.Minute))
+		if err != nil {
+			t.Fatalf("expected mint to succeed, got %v", err)
+		}
+		if cfg.BearerToken != "valid-sync-jwt" {
+			t.Fatalf("unexpected token %q", cfg.BearerToken)
+		}
+		if tokenCalls.Load() != 1 || lastExpSec.Load() != 600 {
+			t.Fatalf("expected 1 call with 600s exp, got calls=%d exp=%d", tokenCalls.Load(), lastExpSec.Load())
+		}
+	})
+}
+
 func TestK8sMutationGuard(t *testing.T) {
 	allowedTarget := k8sMutationTarget{
 		Group:     "",
@@ -342,50 +698,36 @@ func TestK8sMutationGuard(t *testing.T) {
 		return err
 	}
 
-	// Read-only always allowed without calling onMutate.
 	if err := doReq(http.MethodGet, "https://k8s/api/v1/namespaces/kube-system/configmaps/coredns", "", ""); err != nil {
 		t.Fatalf("GET denied: %v", err)
 	}
 	if mutated != 0 {
 		t.Fatalf("expected 0 mutations for GET, got %d", mutated)
 	}
-
-	// DELETE always denied even for allowlisted target.
 	if err := doReq(http.MethodDelete, "https://k8s/api/v1/namespaces/kube-system/configmaps/coredns", "", ""); err == nil {
 		t.Fatal("expected DELETE denied")
 	}
-
-	// Subresource writes always denied.
 	if err := doReq(http.MethodPatch, "https://k8s/api/v1/namespaces/kube-system/configmaps/coredns/status", "application/merge-patch+json", `{}`); err == nil {
 		t.Fatal("expected subresource PATCH denied")
 	}
-
-	// Secret always denied.
 	if err := doReq(http.MethodPost, "https://k8s/api/v1/namespaces/kube-system/secrets", "application/json", `{"metadata":{"name":"bootstrap-token-abcdef"}}`); err == nil {
 		t.Fatal("expected Secret POST denied")
 	}
-
-	// Unlisted object denied on PUT, PATCH, and POST.
 	if err := doReq(http.MethodPut, "https://k8s/api/v1/namespaces/kube-system/configmaps/other", "application/json", `{}`); err == nil {
 		t.Fatal("expected unlisted PUT denied")
 	}
 	if err := doReq(http.MethodPost, "https://k8s/api/v1/namespaces/kube-system/configmaps", "application/json", `{"metadata":{"name":"other"}}`); err == nil {
 		t.Fatal("expected unlisted POST denied")
 	}
-	// Undecodable non-JSON/non-protobuf POST fails closed.
 	if err := doReq(http.MethodPost, "https://k8s/api/v1/namespaces/kube-system/configmaps", "application/vnd.kubernetes.protobuf", "not-valid-protobuf"); err == nil {
 		t.Fatal("expected invalid protobuf POST denied")
 	}
-
-	// Dry-run POST to allowlisted object allowed without calling onMutate.
 	if err := doReq(http.MethodPost, "https://k8s/api/v1/namespaces/kube-system/configmaps?dryRun=All", "application/json", `{"metadata":{"name":"coredns"}}`); err != nil {
 		t.Fatalf("dry-run POST to allowlisted object denied: %v", err)
 	}
 	if mutated != 0 {
 		t.Fatalf("expected dryRun=All NOT to invoke onMutate, got %d", mutated)
 	}
-
-	// Live POST, PUT, PATCH to allowlisted object allowed and invoke onMutate.
 	if err := doReq(http.MethodPost, "https://k8s/api/v1/namespaces/kube-system/configmaps", "application/json", `{"metadata":{"name":"coredns"}}`); err != nil {
 		t.Fatalf("live POST to allowlisted object denied: %v", err)
 	}
@@ -399,7 +741,6 @@ func TestK8sMutationGuard(t *testing.T) {
 		t.Fatalf("expected 3 live mutations recorded, got %d", mutated)
 	}
 
-	// Ensure request body was preserved for downstream RoundTripper after POST inspection.
 	var seenBody []byte
 	guard.base = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		seenBody, _ = io.ReadAll(r.Body)
@@ -432,8 +773,6 @@ func TestRPCGuardManifestSyncListScoping(t *testing.T) {
 		t.Fatal("expected ApplyConfiguration denied during manifest sync op")
 	}
 
-	// Verify guardedClientStream.SendMsg enforces controlplane/Manifests scope
-	// and single control-plane host restriction.
 	noopStream := &stubClientStream{}
 	gs := &guardedClientStream{
 		ClientStream: noopStream,
@@ -691,7 +1030,6 @@ func realTalosCoreDNSManifestObjects(image string, includeTalosNodes bool) map[s
 
 func seedCOSIBootstrapManifests(t *testing.T, ctx context.Context, st *inmem.State, items map[string][]map[string]any) {
 	t.Helper()
-	// Remove any previously seeded manifests.
 	existing, err := st.List(ctx, cosires.NewMetadata(talosk8sres.ControlPlaneNamespaceName, talosk8sres.ManifestType, "", cosires.VersionUndefined))
 	if err != nil {
 		t.Fatal(err)
@@ -710,6 +1048,464 @@ func seedCOSIBootstrapManifests(t *testing.T, ctx context.Context, st *inmem.Sta
 		m.TypedSpec().Items = specItems
 		if err := st.Create(ctx, m); err != nil {
 			t.Fatalf("seed manifest %s: %v", id, err)
+		}
+	}
+}
+
+func loadCaptured1109Objects(t *testing.T) []*unstructured.Unstructured {
+	t.Helper()
+	fixtureDir := filepath.Join("testdata", "coredns-1.10.9")
+	entries, err := os.ReadDir(fixtureDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", fixtureDir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	if len(names) != 10 {
+		t.Fatalf("expected 10 captured 1.10.9 fixtures in %s, got %d", fixtureDir, len(names))
+	}
+	out := make([]*unstructured.Unstructured, 0, len(names))
+	for _, name := range names {
+		raw, err := os.ReadFile(filepath.Join(fixtureDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("unmarshal %s: %v", name, err)
+		}
+		out = append(out, &unstructured.Unstructured{Object: obj})
+	}
+	return out
+}
+
+func validCoreDNSDeployment() *appsv1.Deployment {
+	replicas := int32(2)
+	allowPrivEsc := false
+	readOnlyRoot := true
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "coredns",
+			Namespace: "kube-system",
+			Labels:    map[string]string{"k8s-app": "kube-dns"},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"k8s-app": "kube-dns"}},
+				Spec: corev1.PodSpec{
+					ServiceAccountName: "coredns",
+					PriorityClassName:  "system-cluster-critical",
+					DNSPolicy:          corev1.DNSDefault,
+					Containers: []corev1.Container{{
+						Name:  "coredns",
+						Image: "registry.k8s.io/coredns/coredns:v1.12.1",
+						Args:  []string{"-conf", "/etc/coredns/Corefile"},
+						SecurityContext: &corev1.SecurityContext{
+							AllowPrivilegeEscalation: &allowPrivEsc,
+							ReadOnlyRootFilesystem:   &readOnlyRoot,
+							Capabilities: &corev1.Capabilities{
+								Add:  []corev1.Capability{"NET_BIND_SERVICE"},
+								Drop: []corev1.Capability{"ALL"},
+							},
+						},
+						VolumeMounts: []corev1.VolumeMount{{
+							Name:      "config-volume",
+							MountPath: "/etc/coredns",
+							ReadOnly:  true,
+						}},
+					}},
+					Volumes: []corev1.Volume{{
+						Name: "config-volume",
+						VolumeSource: corev1.VolumeSource{
+							ConfigMap: &corev1.ConfigMapVolumeSource{
+								LocalObjectReference: corev1.LocalObjectReference{Name: "coredns"},
+							},
+						},
+					}},
+				},
+			},
+		},
+	}
+}
+
+func TestTalosManifestSyncPolicyAndRBACEnvtest(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		appsv1.AddToScheme,
+		rbacv1.AddToScheme,
+		admissionv1.AddToScheme,
+		v1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := &envtest.Environment{
+		CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "..", "deploy", "crd", "bases")},
+	}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatalf("start envtest: %v", err)
+	}
+	t.Cleanup(func() { _ = env.Stop() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminCS, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ns := range []string{"jita", "jita-system"} {
+		if err := admin.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deployRoot := filepath.Join("..", "..", "..", "..", "deploy")
+	applyYAMLManifests(t, ctx, admin,
+		filepath.Join(deployRoot, "rbac", "controller_rbac.yaml"),
+		filepath.Join(deployRoot, "providers", "talos", "rbac.yaml"),
+		filepath.Join(deployRoot, "providers", "talos", "validatingadmissionpolicy.yaml"),
+	)
+
+	for _, saName := range []string{"jita-controller", "jita-talos-provider", ManifestSyncServiceAccountName} {
+		if err := admin.Create(ctx, &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: saName, Namespace: ManifestSyncServiceAccountNamespace},
+		}); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+	}
+
+	mintAsAdmin := func(saName string) *rest.Config {
+		t.Helper()
+		exp := int64(600)
+		tr, tokErr := adminCS.CoreV1().ServiceAccounts(ManifestSyncServiceAccountNamespace).CreateToken(ctx, saName, &authenticationv1.TokenRequest{
+			Spec: authenticationv1.TokenRequestSpec{ExpirationSeconds: &exp},
+		}, metav1.CreateOptions{})
+		if tokErr != nil {
+			t.Fatalf("mint token for %s: %v", saName, tokErr)
+		}
+		c := rest.AnonymousClientConfig(cfg)
+		c.BearerToken = tr.Status.Token
+		return c
+	}
+
+	// 1. Verify token-minting and impersonation isolation across shipped roles.
+	provCfg := mintAsAdmin("jita-talos-provider")
+	provCS, err := kubernetes.NewForConfig(provCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provClient, err := client.New(provCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlCfg := mintAsAdmin("jita-controller")
+	ctrlCS, err := kubernetes.NewForConfig(ctrlCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exp := int64(600)
+	// jita-talos-provider MUST NOT mint tokens for any other ServiceAccount.
+	if _, err := provCS.CoreV1().ServiceAccounts("jita-system").CreateToken(ctx, "jita-controller", &authenticationv1.TokenRequest{
+		Spec: authenticationv1.TokenRequestSpec{ExpirationSeconds: &exp},
+	}, metav1.CreateOptions{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected jita-talos-provider TokenRequest for jita-controller Forbidden, got %v", err)
+	}
+	// jita-controller MUST NOT mint tokens for jita-talos-manifest-sync.
+	if _, err := ctrlCS.CoreV1().ServiceAccounts(ManifestSyncServiceAccountNamespace).CreateToken(ctx, ManifestSyncServiceAccountName, &authenticationv1.TokenRequest{
+		Spec: authenticationv1.TokenRequestSpec{ExpirationSeconds: &exp},
+	}, metav1.CreateOptions{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected jita-controller TokenRequest for jita-talos-manifest-sync Forbidden, got %v", err)
+	}
+	// jita-controller MUST NOT impersonate jita-talos-manifest-sync.
+	ctrlImpCfg := rest.CopyConfig(ctrlCfg)
+	ctrlImpCfg.Impersonate = rest.ImpersonationConfig{UserName: ManifestSyncUsername}
+	ctrlImpCS, err := kubernetes.NewForConfig(ctrlImpCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrlImpCS.CoreV1().ConfigMaps("kube-system").Get(ctx, "coredns", metav1.GetOptions{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected jita-controller impersonation of jita-talos-manifest-sync Forbidden, got %v", err)
+	}
+	// jita-talos-provider MUST NOT directly write kube-system objects.
+	if err := provClient.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
+	}); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected jita-talos-provider direct kube-system ConfigMap create Forbidden, got %v", err)
+	}
+
+	// 2. Mint a REAL short-lived TokenRequest JWT as jita-talos-provider for
+	// jita-system/jita-talos-manifest-sync and verify RBAC + VAP enforcement.
+	syncCfg, err := mintManifestSyncRestConfig(ctx, provCfg, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute))
+	if err != nil {
+		t.Fatalf("jita-talos-provider mintManifestSyncRestConfig: %v", err)
+	}
+	syncClient, err := client.New(syncCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertVAPDenied := func(desc string, err error, wantSubstr string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected VAP denial, got nil", desc)
+		}
+		if !strings.Contains(err.Error(), "jita-talos-provider-manifest-sync") {
+			t.Fatalf("%s: expected denial from jita-talos-provider-manifest-sync VAP, got %v", desc, err)
+		}
+		if wantSubstr != "" && !strings.Contains(err.Error(), wantSubstr) {
+			t.Fatalf("%s: expected denial containing %q, got %v", desc, wantSubstr, err)
+		}
+	}
+
+	// --- Independent RBAC negative probes ---
+	if err := syncClient.Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "evil-pod", Namespace: "kube-system"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "registry.k8s.io/coredns/coredns:v1.12.1"}}},
+	}); !apierrors.IsForbidden(err) {
+		t.Fatalf("sync SA creating Pod: expected Forbidden, got %v", err)
+	}
+	if err := syncClient.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "bootstrap-token-abcdef", Namespace: "kube-system"},
+		Type:       corev1.SecretTypeBootstrapToken,
+	}); !apierrors.IsForbidden(err) {
+		t.Fatalf("sync SA creating Secret: expected Forbidden, got %v", err)
+	}
+	if err := syncClient.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-boot-lineage", Namespace: "jita-system"},
+	}); !apierrors.IsForbidden(err) {
+		t.Fatalf("sync SA creating ConfigMap in jita-system: expected Forbidden, got %v", err)
+	}
+	if err := syncClient.Create(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rogue-rb", Namespace: "jita"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "system:coredns"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: ManifestSyncServiceAccountName, Namespace: ManifestSyncServiceAccountNamespace}},
+	}); !apierrors.IsForbidden(err) {
+		t.Fatalf("sync SA creating RoleBinding in jita: expected Forbidden, got %v", err)
+	}
+
+	// Wait until kube-apiserver's ValidatingAdmissionPolicy informer compiles
+	// and activates jita-talos-provider-manifest-sync before probing.
+	vapDeadline := time.Now().Add(5 * time.Second)
+	for {
+		probeErr := syncClient.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-warmup-probe", Namespace: "kube-system"},
+		}, client.DryRunAll)
+		if probeErr != nil && strings.Contains(probeErr.Error(), "jita-talos-provider-manifest-sync") {
+			break
+		}
+		if time.Now().After(vapDeadline) {
+			t.Fatalf("timed out waiting for jita-talos-provider-manifest-sync VAP to activate (last err=%v)", probeErr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// --- Independent VAP negative probes ---
+	assertVAPDenied("unlisted ConfigMap name",
+		syncClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "other-cm", Namespace: "kube-system"}}),
+		"ConfigMap",
+	)
+	unlistedDep := validCoreDNSDeployment()
+	unlistedDep.Name = "rogue-deploy"
+	assertVAPDenied("unlisted Deployment name", syncClient.Create(ctx, unlistedDep), "Deployment")
+
+	privTrue := true
+	privOnly := validCoreDNSDeployment()
+	privOnly.Spec.Template.Spec.Containers[0].SecurityContext.Privileged = &privTrue
+	privOnly.Spec.Template.Spec.Containers[0].SecurityContext.AllowPrivilegeEscalation = nil // K8s schema rejects privileged+allowPrivilegeEscalation=false before VAP
+	assertVAPDenied("privileged-only Deployment", syncClient.Create(ctx, privOnly), "privileged")
+
+	allowEscTrue := true
+	escOnly := validCoreDNSDeployment()
+	escOnly.Spec.Template.Spec.Containers[0].SecurityContext.AllowPrivilegeEscalation = &allowEscTrue
+	assertVAPDenied("allowPrivilegeEscalation-only Deployment", syncClient.Create(ctx, escOnly), "privilege escalation")
+
+	hostPathOnly := validCoreDNSDeployment()
+	hostPathOnly.Spec.Template.Spec.Volumes = []corev1.Volume{{
+		Name:         "config-volume",
+		VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc"}},
+	}}
+	assertVAPDenied("hostPath-only Deployment", syncClient.Create(ctx, hostPathOnly), "hostPath")
+
+	hostNetOnly := validCoreDNSDeployment()
+	hostNetOnly.Spec.Template.Spec.HostNetwork = true
+	assertVAPDenied("hostNetwork-only Deployment", syncClient.Create(ctx, hostNetOnly), "host namespaces")
+
+	wrongImgOnly := validCoreDNSDeployment()
+	wrongImgOnly.Spec.Template.Spec.Containers[0].Image = "docker.io/library/busybox:latest"
+	assertVAPDenied("wrong-image Deployment", syncClient.Create(ctx, wrongImgOnly), "registry.k8s.io/coredns")
+
+	wrongCapOnly := validCoreDNSDeployment()
+	wrongCapOnly.Spec.Template.Spec.Containers[0].SecurityContext.Capabilities.Add = []corev1.Capability{"NET_ADMIN"}
+	assertVAPDenied("NET_ADMIN Deployment", syncClient.Create(ctx, wrongCapOnly), "NET_BIND_SERVICE")
+
+	wrongSAOnly := validCoreDNSDeployment()
+	wrongSAOnly.Spec.Template.Spec.ServiceAccountName = "default"
+	assertVAPDenied("wrong-SA Deployment", syncClient.Create(ctx, wrongSAOnly), "ServiceAccount coredns")
+
+	cmWithOwner := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "coredns",
+			Namespace: "kube-system",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "v1",
+				Kind:       "ConfigMap",
+				Name:       "fake-owner",
+				UID:        "11111111-1111-1111-1111-111111111111",
+			}},
+		},
+	}
+	assertVAPDenied("ownerReferences on CREATE", syncClient.Create(ctx, cmWithOwner), "ownerReferences")
+
+	// ClusterRole pinning probes: wildcard is blocked by RBAC (no escalate);
+	// subset, cross-role rule widening, and resourceNames pass RBAC escalation
+	// checks and are blocked by the VAP.
+	if err := syncClient.Create(ctx, &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: "system:coredns"},
+		Rules:      []rbacv1.PolicyRule{{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}}},
+	}); !apierrors.IsForbidden(err) {
+		t.Fatalf("wildcard ClusterRole: expected RBAC Forbidden (no escalate), got %v", err)
+	}
+	assertVAPDenied("subset ClusterRole", syncClient.Create(ctx, &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: "system:coredns"},
+		Rules:      []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"endpoints", "services", "pods", "namespaces"}, Verbs: []string{"list", "watch"}}},
+	}), "system:coredns")
+	assertVAPDenied("widened ClusterRole (adds held get verb to system:coredns)", syncClient.Create(ctx, &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: "system:coredns"},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{""}, Resources: []string{"endpoints", "services", "pods", "namespaces"}, Verbs: []string{"list", "watch"}},
+			{APIGroups: []string{"discovery.k8s.io"}, Resources: []string{"endpointslices"}, Verbs: []string{"get", "list", "watch"}},
+		},
+	}), "system:coredns")
+	assertVAPDenied("resourceNames ClusterRole", syncClient.Create(ctx, &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: "system:coredns"},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{""}, Resources: []string{"endpoints", "services", "pods", "namespaces"}, Verbs: []string{"list", "watch"}, ResourceNames: []string{"foo"}},
+			{APIGroups: []string{"discovery.k8s.io"}, Resources: []string{"endpointslices"}, Verbs: []string{"list", "watch"}},
+		},
+	}), "system:coredns")
+
+	// ClusterRoleBinding pinning probes (missing second group, duplicate group, wrong subject, unlisted).
+	assertVAPDenied("1-group node-bootstrapper CRB", syncClient.Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "system-bootstrap-node-bootstrapper"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "system:node-bootstrapper"},
+		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.GroupKind, Name: "system:nodes"}},
+	}), "ClusterRoleBinding")
+	assertVAPDenied("duplicate-group node-bootstrapper CRB", syncClient.Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "system-bootstrap-node-bootstrapper"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "system:node-bootstrapper"},
+		Subjects: []rbacv1.Subject{
+			{APIGroup: rbacv1.GroupName, Kind: rbacv1.GroupKind, Name: "system:nodes"},
+			{APIGroup: rbacv1.GroupName, Kind: rbacv1.GroupKind, Name: "system:nodes"},
+		},
+	}), "ClusterRoleBinding")
+	assertVAPDenied("wrong-subject system:coredns CRB", syncClient.Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "system:coredns"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "system:coredns"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "other", Namespace: "kube-system"}},
+	}), "ClusterRoleBinding")
+	assertVAPDenied("unlisted CRB", syncClient.Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rogue-crb"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "system:coredns"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "coredns", Namespace: "kube-system"}},
+	}), "ClusterRoleBinding")
+
+	// --- Positive admission of ALL 10 real captured Talos 1.10.9 fixtures ---
+	for _, obj := range loadCaptured1109Objects(t) {
+		if err := syncClient.Create(ctx, obj.DeepCopy()); err != nil {
+			t.Fatalf("captured 1.10.9 %s %s/%s must be admitted, got %v",
+				obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
+		}
+	}
+
+	// Order-independent update of ClusterRole/system:coredns and ClusterRoleBinding/system-bootstrap-node-bootstrapper.
+	var cr rbacv1.ClusterRole
+	if err := syncClient.Get(ctx, types.NamespacedName{Name: "system:coredns"}, &cr); err != nil {
+		t.Fatal(err)
+	}
+	slices.Reverse(cr.Rules)
+	if err := syncClient.Update(ctx, &cr); err != nil {
+		t.Fatalf("order-independent ClusterRole/system:coredns update must be admitted, got %v", err)
+	}
+	var crb rbacv1.ClusterRoleBinding
+	if err := syncClient.Get(ctx, types.NamespacedName{Name: "system-bootstrap-node-bootstrapper"}, &crb); err != nil {
+		t.Fatal(err)
+	}
+	slices.Reverse(crb.Subjects)
+	if err := syncClient.Update(ctx, &crb); err != nil {
+		t.Fatalf("order-independent CRB update must be admitted, got %v", err)
+	}
+
+	// Negative: ownerReferences added on UPDATE rejected by VAP.
+	var cm corev1.ConfigMap
+	if err := syncClient.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &cm); err != nil {
+		t.Fatal(err)
+	}
+	cm.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "v1",
+		Kind:       "ConfigMap",
+		Name:       "fake-owner",
+		UID:        "11111111-1111-1111-1111-111111111111",
+	}}
+	assertVAPDenied("ownerReferences on UPDATE", syncClient.Update(ctx, &cm), "ownerReferences")
+
+	// Negative: DELETE denied by RBAC (no delete verb).
+	if err := syncClient.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"}}); !apierrors.IsForbidden(err) {
+		t.Fatalf("sync SA DELETE ConfigMap: expected Forbidden, got %v", err)
+	}
+	if err := syncClient.Delete(ctx, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"}}); !apierrors.IsForbidden(err) {
+		t.Fatalf("sync SA DELETE Deployment: expected Forbidden, got %v", err)
+	}
+
+	// Positive: Talos 1.14 system:talos-nodes + SSA inventory ConfigMap admitted.
+	if err := syncClient.Create(ctx, &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: "system:talos-nodes"},
+		Rules:      []rbacv1.PolicyRule{{APIGroups: []string{"discovery.k8s.io"}, Resources: []string{"endpointslices"}, Verbs: []string{"get", "list", "watch"}}},
+	}); err != nil {
+		t.Fatalf("ClusterRole/system:talos-nodes must be admitted, got %v", err)
+	}
+	if err := syncClient.Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "system:talos-nodes"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "system:talos-nodes"},
+		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.GroupKind, Name: "system:nodes"}},
+	}); err != nil {
+		t.Fatalf("ClusterRoleBinding/system:talos-nodes must be admitted, got %v", err)
+	}
+	if err := syncClient.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      constants.KubernetesBootstrapManifestsInventoryName,
+			Namespace: constants.KubernetesInventoryNamespace,
+		},
+	}); err != nil {
+		t.Fatalf("SSA inventory ConfigMap must be admitted, got %v", err)
+	}
+
+	// Verify jita-talos-provider (with its full shipped RBAC, including
+	// RoleBinding create in credential namespace jita) CANNOT escalate by
+	// binding the now-existing system:coredns or system:talos-nodes ClusterRoles.
+	for _, crName := range []string{"system:coredns", "system:talos-nodes"} {
+		if err := provClient.Create(ctx, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "escalate-" + strings.ReplaceAll(crName, ":", "-"), Namespace: "jita"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: crName},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "jita-talos-provider", Namespace: "jita-system"}},
+		}); !apierrors.IsForbidden(err) {
+			t.Fatalf("expected jita-talos-provider bind %s in jita Forbidden, got %v", crName, err)
 		}
 	}
 }
@@ -767,7 +1563,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	agentSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "upgrader", Namespace: "agents"}}
 	jitaCtrlSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-controller", Namespace: "jita-system"}}
 	talosProvSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-provider", Namespace: "jita-system"}}
-	manifestSyncSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: controller.TalosManifestSyncServiceAccountName, Namespace: controller.TalosManifestSyncServiceAccountNamespace}}
+	manifestSyncSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: ManifestSyncServiceAccountName, Namespace: ManifestSyncServiceAccountNamespace}}
 	for _, sa := range []*corev1.ServiceAccount{agentSA, jitaCtrlSA, talosProvSA, manifestSyncSA} {
 		if err := admin.Create(ctx, sa); apierrors.IsAlreadyExists(err) {
 			if err := admin.Get(ctx, client.ObjectKeyFromObject(sa), sa); err != nil {
@@ -778,7 +1574,6 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		}
 	}
 
-	// Bind shipped requester and approver roles.
 	for _, obj := range []client.Object{
 		&rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "upgrader-requester", Namespace: "jita"},
@@ -811,9 +1606,6 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		}
 	}
 
-	// Authenticate jita-controller and jita-talos-provider via REAL TokenRequest
-	// JWTs so jita-controller exercises real impersonation dryRun probes and
-	// jita-talos-provider mints real TokenRequest tokens for jita-talos-manifest-sync!
 	mintSA := func(ns, name string) *rest.Config {
 		t.Helper()
 		exp := int64(900)
@@ -834,13 +1626,40 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// Spy on TokenRequest calls issued by jita-talos-provider so every scenario
+	// proves exact token minting count and <= 600s expiration.
+	var tokenReqMu sync.Mutex
+	var tokenReqCount int
+	var tokenReqExpirations []int64
 	talosProvRestCfg := mintSA("jita-system", "jita-talos-provider")
+	talosProvRestCfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/serviceaccounts/"+ManifestSyncServiceAccountName+"/token") {
+				var bodyBytes []byte
+				if r.Body != nil {
+					bodyBytes, _ = io.ReadAll(r.Body)
+					r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				}
+				if obj, _, decErr := k8sscheme.Codecs.UniversalDeserializer().Decode(bodyBytes, nil, nil); decErr == nil {
+					if tr, ok := obj.(*authenticationv1.TokenRequest); ok && tr.Spec.ExpirationSeconds != nil {
+						tokenReqMu.Lock()
+						tokenReqExpirations = append(tokenReqExpirations, *tr.Spec.ExpirationSeconds)
+						tokenReqMu.Unlock()
+					}
+				}
+				tokenReqMu.Lock()
+				tokenReqCount++
+				tokenReqMu.Unlock()
+			}
+			return rt.RoundTrip(r)
+		})
+	})
 	talosProvClient, err := client.New(talosProvRestCfg, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Build fake TLS 1.3 Talos control-plane server with COSI state + Talos CA Secret.
 	pki := newTestPKI(t)
 	if err := admin.Create(ctx, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-ca", Namespace: "jita-system"},
@@ -901,7 +1720,6 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}
 	seedCOSIStaticPods(t, ctx, cosiState)
 
-	// Seed real Kubernetes Node + static pods for cp-1.
 	cpNode := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "cp-1",
@@ -980,7 +1798,6 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}
 	updateNodeAndPods(curK8sVer, "1")
 
-	// Start Deployment status mirror goroutine so SSA ssacli.Wait converges in envtest.
 	go func() {
 		ticker := time.NewTicker(40 * time.Millisecond)
 		defer ticker.Stop()
@@ -1047,7 +1864,6 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 			mcMu.Unlock()
 
 			seedMachineConfig(v)
-			// Update COSI static pod configs & mirror their version onto envtest pods.
 			var latestCfgVer string
 			if strings.Contains(data, "kube-apiserver:") {
 				if cur, err := cosiState.Get(ctx, apiCfg.Metadata()); err == nil {
@@ -1098,7 +1914,6 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	cosiSrv := cosipbserver.NewState(cosiState)
 	cpAddr := startFakeTalosServerWithCOSI(t, pki, fakeSrv, cosiSrv)
 
-	// Configure AccessCatalog & AccessProvider for UpgradeK8s.
 	rawGrantCfg := makeRawJSON(t, map[string]any{
 		"mode":         "controller",
 		"operation":    "UpgradeK8s",
@@ -1176,51 +1991,6 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Wire REAL jita-controller (TalosManifestSyncReconciler) + REAL jita-talos-provider!
-	jitaARRec := &controller.AccessRequestReconciler{
-		Client:    jitaCtrlClient,
-		APIReader: jitaCtrlClient,
-		Namespace: "jita",
-	}
-	binder := &controller.TalosManifestSyncReconciler{
-		Client:          jitaCtrlClient,
-		APIReader:       jitaCtrlClient,
-		RestConfig:      jitaCtrlRestCfg,
-		Namespace:       "jita",
-		GrantVerifier:   jitaARRec,
-		MaxSyncDuration: 15 * time.Minute,
-	}
-
-	// Background binder loop reacting to TalosUpgrade status changes (emulates manager watch).
-	var sawBindingsActiveMu sync.Mutex
-	sawBindingsActive := map[string]bool{}
-	go func() {
-		ticker := time.NewTicker(25 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				var list v1alpha1.TalosUpgradeList
-				if err := admin.List(ctx, &list, client.InNamespace("jita")); err != nil {
-					continue
-				}
-				for i := range list.Items {
-					item := &list.Items[i]
-					_, _ = binder.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(item)})
-					bName := controller.ManifestSyncBindingName(item.UID)
-					var crb rbacv1.ClusterRoleBinding
-					if err := admin.Get(ctx, types.NamespacedName{Name: bName}, &crb); err == nil {
-						sawBindingsActiveMu.Lock()
-						sawBindingsActive[item.Name] = true
-						sawBindingsActiveMu.Unlock()
-					}
-				}
-			}
-		}
-	}()
-
 	prov := talos.New(talos.Options{
 		CredentialNamespaces: []string{"jita"},
 		UpgradeNamespace:     "jita",
@@ -1240,45 +2010,19 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		ConvergencePollInterval: 25 * time.Millisecond,
 	}
 	checkNodes := true
-	newReconciler := func() *Reconciler {
-		r := &Reconciler{
-			Client:                     talosProvClient,
-			APIReader:                  talosProvClient,
-			KubeConfig:                 talosProvRestCfg,
-			UpgradeNamespace:           "jita",
-			GrantVerifier:              provARRec,
-			TalosProvider:              prov,
-			ClientFactory:              liveFactory,
-			CheckK8sNodes:              &checkNodes,
-			PollInterval:               20 * time.Millisecond,
-			NodeWaitTimeout:            10 * time.Second,
-			ManifestSyncBindTimeout:    5 * time.Second,
-			ManifestSyncReleaseTimeout: 5 * time.Second,
-		}
-		prov.OnRevokeUpgrade = r.Cancel
-		return r
+	upgradeRec := &Reconciler{
+		Client:           talosProvClient,
+		APIReader:        talosProvClient,
+		KubeConfig:       talosProvRestCfg,
+		UpgradeNamespace: "jita",
+		GrantVerifier:    provARRec,
+		TalosProvider:    prov,
+		ClientFactory:    liveFactory,
+		CheckK8sNodes:    &checkNodes,
+		PollInterval:     20 * time.Millisecond,
+		NodeWaitTimeout:  10 * time.Second,
 	}
-	upgradeRec := newReconciler()
-
-	assertNoTransientBindings := func(stage string) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			var crbs rbacv1.ClusterRoleBindingList
-			if err := admin.List(ctx, &crbs, client.MatchingLabels{controller.LabelTalosManifestSync: "true"}); err != nil {
-				t.Fatal(err)
-			}
-			var rbs rbacv1.RoleBindingList
-			if err := admin.List(ctx, &rbs, client.InNamespace("kube-system"), client.MatchingLabels{controller.LabelTalosManifestSync: "true"}); err != nil {
-				t.Fatal(err)
-			}
-			if len(crbs.Items) == 0 && len(rbs.Items) == 0 {
-				return
-			}
-			time.Sleep(30 * time.Millisecond)
-		}
-		t.Fatalf("%s: expected zero transient manifest-sync bindings, some still exist", stage)
-	}
+	prov.OnRevokeUpgrade = upgradeRec.Cancel
 
 	assertNoBootstrapTokenSecret := func(stage string) {
 		t.Helper()
@@ -1288,7 +2032,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		}
 	}
 
-	runApprovedLiveUpgradeK8s := func(name, toVer string) *v1alpha1.TalosUpgrade {
+	runApprovedUpgradeK8s := func(name, toVer string, dryRun bool, duration time.Duration) *v1alpha1.TalosUpgrade {
 		t.Helper()
 		tu := &v1alpha1.TalosUpgrade{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "jita"},
@@ -1296,7 +2040,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
 				RequesterUID: string(agentSA.UID),
 				Operation:    v1alpha1.TalosOperationUpgradeK8s,
-				UpgradeK8s:   &v1alpha1.TalosUpgradeK8sSpec{ToVersion: toVer, DryRun: false},
+				UpgradeK8s:   &v1alpha1.TalosUpgradeK8sSpec{ToVersion: toVer, DryRun: dryRun},
 			},
 		}
 		if err := agentClient.Create(ctx, tu); err != nil {
@@ -1321,7 +2065,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 					Entry:  "upgrader-sub",
 					Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
 				},
-				Duration: &metav1.Duration{Duration: 30 * time.Minute},
+				Duration: &metav1.Duration{Duration: duration},
 				Reason:   "e2e manifest sync test " + name,
 			},
 		}
@@ -1361,65 +2105,32 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		return &out
 	}
 
-	// Ensure no standing transient bindings exist before any run.
-	assertNoTransientBindings("before runs")
-
 	// === Scenario A: Legacy sync using REAL captured Talos 1.10.9 fixtures ===
-	loadCaptured1109Manifests := func() map[string][]map[string]any {
-		t.Helper()
-		fixtureDir := filepath.Join("..", "..", "..", "controller", "testdata", "coredns-1.10.9")
-		entries, err := os.ReadDir(fixtureDir)
-		if err != nil {
-			t.Fatalf("read %s: %v", fixtureDir, err)
-		}
-		var names []string
-		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
-				names = append(names, e.Name())
-			}
-		}
-		sort.Strings(names)
-		out := map[string][]map[string]any{
-			"00-kubelet-bootstrapping-token": {{
-				"apiVersion": "v1",
-				"kind":       "Secret",
-				"metadata":   map[string]any{"name": "bootstrap-token-abcdef", "namespace": "kube-system"},
-				"type":       "bootstrap.kubernetes.io/token",
-				"data":       map[string]any{"token-id": "YWJjZGVm", "token-secret": "MDEyMzQ1Njc4OWFiY2RlZg=="},
-			}},
-		}
-		var captured []map[string]any
-		for _, name := range names {
-			raw, err := os.ReadFile(filepath.Join(fixtureDir, name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var obj map[string]any
-			if err := json.Unmarshal(raw, &obj); err != nil {
-				t.Fatalf("unmarshal %s: %v", name, err)
-			}
-			captured = append(captured, obj)
-		}
-		out["11-captured-1109"] = captured
-		return out
+	capturedObjs := loadCaptured1109Objects(t)
+	capturedMaps := make([]map[string]any, 0, len(capturedObjs))
+	for _, o := range capturedObjs {
+		capturedMaps = append(capturedMaps, o.Object)
 	}
-	seedCOSIBootstrapManifests(t, ctx, cosiState, loadCaptured1109Manifests())
-	resA := runApprovedLiveUpgradeK8s("e2e-legacy", "v1.33.1")
+	seedCOSIBootstrapManifests(t, ctx, cosiState, map[string][]map[string]any{
+		"00-kubelet-bootstrapping-token": {{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata":   map[string]any{"name": "bootstrap-token-abcdef", "namespace": "kube-system"},
+			"type":       "bootstrap.kubernetes.io/token",
+			"data":       map[string]any{"token-id": "YWJjZGVm", "token-secret": "MDEyMzQ1Njc4OWFiY2RlZg=="},
+		}},
+		"11-captured-1109": capturedMaps,
+	})
+	resA := runApprovedUpgradeK8s("e2e-legacy", "v1.33.1", false, 30*time.Minute)
 	if resA.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
 		t.Fatalf("Scenario A (legacy): expected Succeeded, got %s (%s)", resA.Status.Phase, resA.Status.Message)
 	}
-	if resA.Status.ManifestSync == nil || resA.Status.ManifestSync.Phase != v1alpha1.TalosManifestSyncPhaseSucceeded {
-		t.Fatalf("Scenario A (legacy): expected manifestSync Succeeded, got %+v", resA.Status.ManifestSync)
-	}
-	assertNoTransientBindings("after Scenario A")
 	assertNoBootstrapTokenSecret("after Scenario A")
-	sawBindingsActiveMu.Lock()
-	sawA := sawBindingsActive["e2e-legacy"]
-	sawBindingsActiveMu.Unlock()
-	if !sawA {
-		t.Fatal("Scenario A: expected transient bindings to be observed during manifest sync")
+	tokenReqMu.Lock()
+	if tokenReqCount != 1 || len(tokenReqExpirations) != 1 || tokenReqExpirations[0] != 600 {
+		t.Fatalf("Scenario A: expected 1 TokenRequest with 600s exp, got count=%d exps=%v", tokenReqCount, tokenReqExpirations)
 	}
-	// Verify CoreDNS Deployment and kubeconfig-in-cluster were created, and NO SSA inventory ConfigMap.
+	tokenReqMu.Unlock()
 	var dep appsv1.Deployment
 	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
 		t.Fatalf("Scenario A: expected Deployment/coredns created: %v", err)
@@ -1433,8 +2144,6 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}
 
 	// === Scenario B: Same-version SSA sync (Talos v1.14.8, system:talos-nodes, REAL NoPrune) ===
-	// Seed a stale ConfigMap TRACKED IN the SSA inventory ConfigMap so that
-	// disabling NoPrune would attempt to delete it, proving NoPrune: true works!
 	fakeSrv.mu.Lock()
 	fakeSrv.version = "v1.14.8"
 	fakeSrv.mu.Unlock()
@@ -1465,12 +2174,9 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedCOSIBootstrapManifests(t, ctx, cosiState, realTalosCoreDNSManifestObjects("registry.k8s.io/coredns/coredns:v1.12.2", true))
-	resB := runApprovedLiveUpgradeK8s("e2e-ssa-samever", "v1.33.1")
+	resB := runApprovedUpgradeK8s("e2e-ssa-samever", "v1.33.1", false, 30*time.Minute)
 	if resB.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
 		t.Fatalf("Scenario B (SSA same-version): expected Succeeded, got %s (%s)", resB.Status.Phase, resB.Status.Message)
-	}
-	if resB.Status.ManifestSync == nil || resB.Status.ManifestSync.Phase != v1alpha1.TalosManifestSyncPhaseSucceeded {
-		t.Fatalf("Scenario B (SSA): expected manifestSync Succeeded, got %+v", resB.Status.ManifestSync)
 	}
 	mcMu.Lock()
 	applyDelta := applyCfgCalls - applyBefore
@@ -1478,7 +2184,6 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	if applyDelta != 0 {
 		t.Fatalf("Scenario B (same-version): expected 0 Talos ApplyConfiguration calls, got %d", applyDelta)
 	}
-	assertNoTransientBindings("after Scenario B")
 	assertNoBootstrapTokenSecret("after Scenario B")
 	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
 		t.Fatal(err)
@@ -1498,7 +2203,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatalf("Scenario B (NoPrune): expected keep-me-no-prune preserved: %v", err)
 	}
 
-	// === Scenario C: Unlisted / new Talos manifest fails closed & cleans up bindings ===
+	// === Scenario C: Unlisted / new Talos manifest fails closed ===
 	withExtra := realTalosCoreDNSManifestObjects("registry.k8s.io/coredns/coredns:v1.12.2", true)
 	withExtra["99-future-talos"] = []map[string]any{{
 		"apiVersion": "v1",
@@ -1507,167 +2212,51 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		"data":       map[string]any{"v": "1"},
 	}}
 	seedCOSIBootstrapManifests(t, ctx, cosiState, withExtra)
-	resC := runApprovedLiveUpgradeK8s("e2e-unlisted", "v1.33.1")
+	resC := runApprovedUpgradeK8s("e2e-unlisted", "v1.33.1", false, 30*time.Minute)
 	if resC.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
 		t.Fatalf("Scenario C (unlisted manifest): expected Failed, got %s (%s)", resC.Status.Phase, resC.Status.Message)
 	}
 	if !strings.Contains(resC.Status.Message, "talos-future-feature") {
 		t.Fatalf("Scenario C: expected failure message to name talos-future-feature, got %q", resC.Status.Message)
 	}
-	if resC.Status.ManifestSync == nil || resC.Status.ManifestSync.Phase != v1alpha1.TalosManifestSyncPhaseFailed {
-		t.Fatalf("Scenario C: expected manifestSync Failed, got %+v", resC.Status.ManifestSync)
-	}
-	assertNoTransientBindings("after Scenario C failure")
 
-	// === Scenario D: Missing ValidatingAdmissionPolicy refuses binding & fails closed ===
+	// === Scenario D: Live UpgradeK8s with < 10m remaining grant refuses to mint token ===
 	seedCOSIBootstrapManifests(t, ctx, cosiState, realTalosCoreDNSManifestObjects("registry.k8s.io/coredns/coredns:v1.12.2", true))
-	var savedVAP admissionv1.ValidatingAdmissionPolicy
-	if err := admin.Get(ctx, types.NamespacedName{Name: controller.TalosManifestSyncPolicyName}, &savedVAP); err != nil {
-		t.Fatal(err)
-	}
-	if err := admin.Delete(ctx, &savedVAP); err != nil {
-		t.Fatal(err)
-	}
-	resD := runApprovedLiveUpgradeK8s("e2e-missing-vap", "v1.33.1")
+	tokenReqMu.Lock()
+	tokenCountBeforeD := tokenReqCount
+	tokenReqMu.Unlock()
+	resD := runApprovedUpgradeK8s("e2e-short-grant", "v1.33.1", false, 5*time.Minute)
 	if resD.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
-		t.Fatalf("Scenario D (missing VAP): expected Failed, got %s (%s)", resD.Status.Phase, resD.Status.Message)
+		t.Fatalf("Scenario D (short grant): expected Failed, got %s (%s)", resD.Status.Phase, resD.Status.Message)
 	}
-	if !strings.Contains(resD.Status.Message, controller.ReasonManifestSyncPolicyMissing) {
-		t.Fatalf("Scenario D: expected failure message mentioning %s, got %q", controller.ReasonManifestSyncPolicyMissing, resD.Status.Message)
+	if !strings.Contains(resD.Status.Message, "outlives the grant") {
+		t.Fatalf("Scenario D: expected grant-outlive error, got %q", resD.Status.Message)
 	}
-	assertNoTransientBindings("after Scenario D missing VAP")
+	tokenReqMu.Lock()
+	if tokenReqCount != tokenCountBeforeD {
+		t.Fatalf("Scenario D: expected 0 TokenRequests for short grant, got %d", tokenReqCount-tokenCountBeforeD)
+	}
+	tokenReqMu.Unlock()
 
-	// Restore VAP for Scenario E.
-	restoreVAP := &admissionv1.ValidatingAdmissionPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: savedVAP.Name},
-		Spec:       savedVAP.Spec,
+	// === Scenario E: Dry-run UpgradeK8s reports live-only and mints 0 tokens ===
+	tokenReqMu.Lock()
+	tokenCountBeforeE := tokenReqCount
+	tokenReqMu.Unlock()
+	resE := runApprovedUpgradeK8s("e2e-dryrun", "v1.33.1", true, 30*time.Minute)
+	if resE.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("Scenario E (dry-run): expected Succeeded, got %s (%s)", resE.Status.Phase, resE.Status.Message)
 	}
-	if err := admin.Create(ctx, restoreVAP); err != nil {
-		t.Fatal(err)
+	if !strings.Contains(resE.Status.Message, "checked and run live only") {
+		t.Fatalf("Scenario E (dry-run): expected live-only manifest sync note, got %q", resE.Status.Message)
 	}
+	tokenReqMu.Lock()
+	if tokenReqCount != tokenCountBeforeE {
+		t.Fatalf("Scenario E (dry-run): expected 0 TokenRequests, got %d", tokenReqCount-tokenCountBeforeE)
+	}
+	tokenReqMu.Unlock()
 
-	// === Scenario E: Crash/restart cleanup during active manifest sync ===
-	crashedTU := &v1alpha1.TalosUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "e2e-crashed", Namespace: "jita"},
-		Spec: v1alpha1.TalosUpgradeSpec{
-			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
-			RequesterUID: string(agentSA.UID),
-			Operation:    v1alpha1.TalosOperationUpgradeK8s,
-			UpgradeK8s:   &v1alpha1.TalosUpgradeK8sSpec{ToVersion: "v1.33.1", DryRun: false},
-		},
-	}
-	if err := agentClient.Create(ctx, crashedTU); err != nil {
-		t.Fatal(err)
-	}
-	parsedCfg, err := talos.ParseConfig(ac.Spec.Grants[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	crashPlan, err := talos.ComputeUpgradePlan(crashedTU, parsedCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	crashAR := &v1alpha1.AccessRequest{
-		ObjectMeta: metav1.ObjectMeta{Name: "ar-e2e-crashed", Namespace: "jita"},
-		Spec: v1alpha1.AccessRequestSpec{
-			Grant:        "talos-upgrade-k8s",
-			Target:       talos.FormatControllerTarget(crashedTU.Name, crashedTU.UID),
-			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
-			RequesterUID: string(agentSA.UID),
-			Subject: v1alpha1.SubjectDetails{
-				Entry:  "upgrader-sub",
-				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
-			},
-			Duration: &metav1.Duration{Duration: 30 * time.Minute},
-			Reason:   "crash recovery test",
-		},
-	}
-	if err := agentClient.Create(ctx, crashAR); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := provARRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(crashAR)}); err != nil {
-		t.Fatal(err)
-	}
-	if err := approverClient.Get(ctx, client.ObjectKeyFromObject(crashAR), crashAR); err != nil {
-		t.Fatal(err)
-	}
-	crashAR.Status.Approvals = []v1alpha1.Approval{{
-		By:         "kubernetes:alice",
-		RecordedBy: "alice",
-		Entry:      "alice",
-		At:         metav1.Now(),
-		Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
-		PlanDigest: crashPlan.Digest,
-	}}
-	if err := approverClient.Status().Update(ctx, crashAR); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := provARRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(crashAR)}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := provARRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(crashAR)}); err != nil {
-		t.Fatal(err)
-	}
-	if err := admin.Get(ctx, client.ObjectKeyFromObject(crashAR), crashAR); err != nil {
-		t.Fatal(err)
-	}
-	// Put crashedTU into Running + DispatchedAt + Active manifestSync (as if crashed mid-sync).
-	now := metav1.Now()
-	if err := talosProvClient.Get(ctx, client.ObjectKeyFromObject(crashedTU), crashedTU); err != nil {
-		t.Fatal(err)
-	}
-	crashedTU.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
-	crashedTU.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
-		Name:         "cp-1",
-		Endpoint:     cpAddr,
-		Phase:        v1alpha1.TalosNodePhaseUpgrading,
-		DispatchedAt: &now,
-	}}
-	crashedTU.Status.ManifestSync = &v1alpha1.TalosManifestSyncStatus{
-		Phase:     v1alpha1.TalosManifestSyncPhaseActive,
-		StartedAt: &now,
-	}
-	if err := talosProvClient.Status().Update(ctx, crashedTU); err != nil {
-		t.Fatal(err)
-	}
-	// Wait until background binder creates the transient bindings for crashedTU.
-	bindDeadline := time.Now().Add(5 * time.Second)
-	for {
-		var cur v1alpha1.TalosUpgrade
-		if err := admin.Get(ctx, client.ObjectKeyFromObject(crashedTU), &cur); err == nil &&
-			cur.Status.ManifestSyncBinding != nil &&
-			cur.Status.ManifestSyncBinding.State == v1alpha1.TalosManifestSyncBindingBound {
-			break
-		}
-		if time.Now().After(bindDeadline) {
-			t.Fatalf("Scenario E: timed out waiting for binder to bind crashedTU (binding=%+v, phase=%s)", cur.Status.ManifestSyncBinding, cur.Status.Phase)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-
-	// Simulate fresh jita-talos-provider process restart reconciling crashedTU.
-	restartedRec := newReconciler()
-	if _, err := restartedRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(crashedTU)}); err != nil {
-		t.Fatalf("Scenario E: restarted reconciler error: %v", err)
-	}
-	var afterCrash v1alpha1.TalosUpgrade
-	if err := admin.Get(ctx, client.ObjectKeyFromObject(crashedTU), &afterCrash); err != nil {
-		t.Fatal(err)
-	}
-	if afterCrash.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
-		t.Fatalf("Scenario E: expected Failed after restart, got %s (%s)", afterCrash.Status.Phase, afterCrash.Status.Message)
-	}
-	if afterCrash.Status.ManifestSync == nil || afterCrash.Status.ManifestSync.Phase != v1alpha1.TalosManifestSyncPhaseFailed {
-		t.Fatalf("Scenario E: expected manifestSync Failed after restart, got %+v", afterCrash.Status.ManifestSync)
-	}
-	assertNoTransientBindings("after Scenario E restart cleanup")
-
-	// Confirm zero standing write access remains for jita-talos-provider.
+	// Confirm jita-talos-provider itself still has zero direct write access to kube-system.
 	if err := talosProvClient.Update(ctx, &keepCM); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected standing kube-system ConfigMap write Forbidden, got %v", err)
+		t.Fatalf("expected direct kube-system ConfigMap write by jita-talos-provider Forbidden, got %v", err)
 	}
 }
-
-// Keep unused imports check clean if metadata is needed in helper extensions.
-var _ = metadata.NewIncomingContext
-var _ = json.Marshal

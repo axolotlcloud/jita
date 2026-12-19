@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -139,16 +137,8 @@ func main() {
 		setupLog.Error(err, "add corev1 to scheme")
 		os.Exit(1)
 	}
-	if err := appsv1.AddToScheme(scheme); err != nil {
-		setupLog.Error(err, "add appsv1 to scheme")
-		os.Exit(1)
-	}
 	if err := rbacv1.AddToScheme(scheme); err != nil {
 		setupLog.Error(err, "add rbacv1 to scheme")
-		os.Exit(1)
-	}
-	if err := admissionregistrationv1.AddToScheme(scheme); err != nil {
-		setupLog.Error(err, "add admissionregistrationv1 to scheme")
 		os.Exit(1)
 	}
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
@@ -186,19 +176,6 @@ func main() {
 	}
 
 	for _, p := range providers {
-		if _, ok := p.(*k8sprovider.Provider); ok {
-			manifestSyncBinder := &controller.TalosManifestSyncReconciler{
-				Client:        mgr.GetClient(),
-				APIReader:     mgr.GetAPIReader(),
-				RestConfig:    mgr.GetConfig(),
-				GrantVerifier: reconciler,
-				Namespace:     namespace,
-			}
-			if err := manifestSyncBinder.SetupWithManager(mgr); err != nil {
-				setupLog.Error(err, "register Talos manifest-sync binding controller")
-				os.Exit(1)
-			}
-		}
 		if tp, ok := p.(*talosprovider.Provider); ok {
 			upgradeReconciler := &talosupgrade.Reconciler{
 				Client:           mgr.GetClient(),

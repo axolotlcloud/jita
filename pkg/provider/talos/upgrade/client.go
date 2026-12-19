@@ -93,15 +93,12 @@ type UpgradeK8sRequest struct {
 	// and reconnects during UpgradeK8s. When nil during a live UpgradeK8s,
 	// AuthorizeMutation is used so certificate refresh is always gated.
 	AuthorizeCertRefresh func(ctx context.Context) error
-	// BeginManifestSync is invoked strictly during the live UpgradeK8s
-	// bootstrap manifest-sync phase (after all control-plane static pods and
-	// kubelets have converged) to request transient manifest-sync RBAC
-	// bindings from jita-controller for the dedicated
-	// jita-system/jita-talos-manifest-sync ServiceAccount, return a
-	// TokenRequest-backed *rest.Config for that identity once SSAR confirms
-	// acquisition, and return a release callback that waits until SSAR confirms
-	// revocation before post-rollout convergence runs.
-	BeginManifestSync func(ctx context.Context) (syncRestCfg *rest.Config, release func(syncErr error) error, err error)
+	// MintManifestSyncConfig is invoked strictly during the live UpgradeK8s
+	// bootstrap manifest-sync step (after all control-plane static pods and
+	// kubelets have converged) to re-verify live authorization and mint a
+	// short-lived (<= 10m, never past grant expiry) TokenRequest *rest.Config
+	// for the dedicated jita-system/jita-talos-manifest-sync ServiceAccount.
+	MintManifestSyncConfig func(ctx context.Context) (*rest.Config, error)
 }
 
 // NodeBootProof proves both node identity (hardware UUID and hostname) and
@@ -1997,6 +1994,10 @@ func requireSSAR(ctx context.Context, cs kubernetes.Interface, attrs authzv1.Res
 	if err != nil {
 		return fmt.Errorf("SelfSubjectAccessReview for %s %s/%s (ns=%q name=%q): %w",
 			attrs.Verb, attrs.Group, attrs.Resource, attrs.Namespace, attrs.Name, err)
+	}
+	if resp.Status.EvaluationError != "" {
+		return fmt.Errorf("SelfSubjectAccessReview for %s %s/%s (ns=%q name=%q) returned evaluation error: %s",
+			attrs.Verb, attrs.Group, attrs.Resource, attrs.Namespace, attrs.Name, resp.Status.EvaluationError)
 	}
 	if !resp.Status.Allowed {
 		reason := resp.Status.Reason

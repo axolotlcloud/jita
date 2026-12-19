@@ -10,8 +10,6 @@ RUN go mod download
 
 COPY api/ api/
 COPY cmd/ cmd/
-COPY deploy/embed.go deploy/embed.go
-COPY deploy/providers/talos/validatingadmissionpolicy.yaml deploy/providers/talos/validatingadmissionpolicy.yaml
 COPY internal/ internal/
 COPY pkg/ pkg/
 

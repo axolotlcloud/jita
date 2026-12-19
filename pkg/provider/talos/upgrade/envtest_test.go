@@ -1346,52 +1346,29 @@ cluster:
 	}
 	assertOnlySSARNonReads("after aborted pre-kubelet rollout")
 
-	// Helper simulating jita-controller transiently binding and revoking the
-	// shipped manifest-sync ClusterRoles for the dedicated
-	// jita-system/jita-talos-manifest-sync ServiceAccount strictly during the
-	// manifest-sync phase.
-	syncSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: controller.TalosManifestSyncServiceAccountName, Namespace: controller.TalosManifestSyncServiceAccountNamespace}}
+	// Ensure the dedicated jita-system/jita-talos-manifest-sync ServiceAccount
+	// exists; deploy/providers/talos/rbac.yaml statically binds its narrow
+	// manifest-sync roles, bounded by the manifest-sync ValidatingAdmissionPolicy.
+	syncSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: ManifestSyncServiceAccountName, Namespace: ManifestSyncServiceAccountNamespace}}
 	if err := admin.Create(ctx, syncSA); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatalf("create manifest-sync SA: %v", err)
 	}
 	syncSACfg := rest.CopyConfig(cfg)
 	syncSACfg.Impersonate = rest.ImpersonationConfig{
-		UserName: controller.TalosManifestSyncUsername,
+		UserName: ManifestSyncUsername,
 		Groups:   []string{"system:authenticated", "system:serviceaccounts", "system:serviceaccounts:jita-system"},
 	}
-	var syncPhaseBindingsCreated, syncPhaseBindingsRemoved int
-	transientSyncHook := func(syncCtx context.Context) (*rest.Config, func(error) error, error) {
-		crb := &rbacv1.ClusterRoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-sync-test"},
-			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: controller.TalosManifestSyncClusterRoleName},
-			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: controller.TalosManifestSyncServiceAccountName, Namespace: controller.TalosManifestSyncServiceAccountNamespace}},
-		}
-		rb := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: "jita-talos-sync-test", Namespace: "kube-system"},
-			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: controller.TalosManifestSyncKubeSystemRoleName},
-			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: controller.TalosManifestSyncServiceAccountName, Namespace: controller.TalosManifestSyncServiceAccountNamespace}},
-		}
-		if err := admin.Create(syncCtx, crb); err != nil {
-			return nil, nil, err
-		}
-		if err := admin.Create(syncCtx, rb); err != nil {
-			_ = admin.Delete(syncCtx, crb)
-			return nil, nil, err
-		}
-		syncPhaseBindingsCreated++
-		return syncSACfg, func(error) error {
-			_ = admin.Delete(context.WithoutCancel(syncCtx), rb)
-			_ = admin.Delete(context.WithoutCancel(syncCtx), crb)
-			syncPhaseBindingsRemoved++
-			return nil
-		}, nil
+	var syncTokenMints int
+	mintSyncHook := func(context.Context) (*rest.Config, error) {
+		syncTokenMints++
+		return rest.CopyConfig(syncSACfg), nil
 	}
 
 	// Step 3: Live UpgradeK8s on Talos v1.13.5 (SSA) upgrades all control-plane
-	// static pods and kubelets, acquires transient manifest-sync bindings ONLY
-	// for manifest sync, filters out 00-kubelet-bootstrapping-token Secret,
+	// static pods and kubelets, mints the manifest-sync client ONLY for the
+	// manifest-sync step, filters out 00-kubelet-bootstrapping-token Secret,
 	// syncs coredns ConfigMap + SSA inventory ConfigMap with NoPrune: true,
-	// removes bindings before convergence, and leaves unrelated objects intact.
+	// and leaves unrelated objects intact.
 	var authMu sync.Mutex
 	var fullAuthCalls int
 	fullReq := req
@@ -1401,7 +1378,7 @@ cluster:
 		authMu.Unlock()
 		return nil
 	}
-	fullReq.BeginManifestSync = transientSyncHook
+	fullReq.MintManifestSyncConfig = mintSyncHook
 	fromVer, summary, err := cli.UpgradeK8s(ctx, fullReq)
 	if err != nil {
 		t.Fatalf("live UpgradeK8s (SSA) failed: %v", err)
@@ -1415,9 +1392,8 @@ cluster:
 	if appliedKubeProxy {
 		t.Fatal("live UpgradeK8s must NEVER patch kube-proxy in machine config")
 	}
-	if syncPhaseBindingsCreated != 1 || syncPhaseBindingsRemoved != 1 {
-		t.Fatalf("expected transient bindings created/removed once, got created=%d removed=%d",
-			syncPhaseBindingsCreated, syncPhaseBindingsRemoved)
+	if syncTokenMints != 1 {
+		t.Fatalf("expected manifest-sync token minted once, got %d", syncTokenMints)
 	}
 	listMu.Lock()
 	gotLists := cosiListCalls

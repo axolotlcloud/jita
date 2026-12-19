@@ -44,11 +44,22 @@ import (
 	"k8s.io/client-go/restmapper"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
-
-	"github.com/axolotlcloud/jita/pkg/controller"
 )
 
 const (
+	// ManifestSyncServiceAccountNamespace is the fixed namespace of the
+	// dedicated manifest-sync ServiceAccount.
+	ManifestSyncServiceAccountNamespace = "jita-system"
+
+	// ManifestSyncServiceAccountName is the fixed name of the dedicated
+	// manifest-sync ServiceAccount holding standing narrow RBAC bounded by the
+	// jita-talos-provider-manifest-sync ValidatingAdmissionPolicy.
+	ManifestSyncServiceAccountName = "jita-talos-manifest-sync"
+
+	// ManifestSyncUsername is the exact Kubernetes username matched by the
+	// jita-talos-provider-manifest-sync ValidatingAdmissionPolicy.
+	ManifestSyncUsername = "system:serviceaccount:" + ManifestSyncServiceAccountNamespace + ":" + ManifestSyncServiceAccountName
+
 	//nolint:gosec // Talos manifest ID and Kubernetes Secret type identifier, not a credential.
 	bootstrapTokenManifestID = "00-kubelet-bootstrapping-token"
 	//nolint:gosec // Kubernetes bootstrap-token Secret name prefix, not a credential.
@@ -57,8 +68,12 @@ const (
 	bootstrapTokenSecretType = "bootstrap.kubernetes.io/token"
 
 	// Kubernetes TokenRequest enforces a minimum expirationSeconds of 600 (10m).
-	minTokenRequestExpirationSeconds int64 = 600
-	maxTokenRequestExpirationSeconds int64 = int64(controller.DefaultMaxManifestSyncDuration / time.Second)
+	// Manifest-sync tokens are always requested for 10m and refused whenever the
+	// remaining grant lifetime is shorter than 10m so no token can outlive the
+	// approved grant.
+	manifestSyncTokenDuration          = 10 * time.Minute
+	manifestSyncTokenExpirationSeconds = int64(manifestSyncTokenDuration / time.Second)
+	manifestSyncTokenClockSkew         = 15 * time.Second
 
 	manifestSyncReconcileTimeout = 5 * time.Minute
 	defaultSSAWaitInterval       = 2 * time.Second
@@ -675,41 +690,41 @@ func (r *directResourceManager) Get(ctx context.Context, objMeta object.ObjMetad
 
 // mintManifestSyncRestConfig mints a short-lived bound ServiceAccount token
 // via TokenRequest strictly for the dedicated jita-system/jita-talos-manifest-sync
-// ServiceAccount (which holds zero standing RBAC). The returned *rest.Config
+// ServiceAccount. Expiration is capped at 10 minutes (Kubernetes's TokenRequest
+// minimum) and never allowed to extend past grantExpiresAt; if less than 10m
+// remain on the approved grant, minting fails closed. The returned *rest.Config
 // is built from rest.AnonymousClientConfig so none of jita-talos-provider's
 // own credentials or impersonation settings are carried over.
 func mintManifestSyncRestConfig(
 	ctx context.Context,
 	providerCfg *rest.Config,
 	now time.Time,
-	deadline time.Time,
-) (*rest.Config, kubernetes.Interface, error) {
+	grantExpiresAt time.Time,
+) (*rest.Config, error) {
 	if providerCfg == nil {
-		return nil, nil, errors.New("provider Kubernetes REST config is required to mint manifest-sync token")
+		return nil, errors.New("provider Kubernetes REST config is required to mint manifest-sync token")
 	}
+	if grantExpiresAt.IsZero() {
+		return nil, errors.New("grant expiry is required before minting manifest-sync token")
+	}
+	rem := grantExpiresAt.Sub(now)
+	if rem <= 0 {
+		return nil, fmt.Errorf("%w: grant expired before minting manifest-sync token", errRequestCancelled)
+	}
+	if rem < manifestSyncTokenDuration {
+		return nil, fmt.Errorf("remaining grant lifetime (%s) is shorter than Kubernetes minimum %s TokenRequest expiration; refusing to mint a manifest-sync token that outlives the grant",
+			rem.Truncate(time.Second), manifestSyncTokenDuration)
+	}
+
 	provCS, err := kubernetes.NewForConfig(providerCfg)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create provider Kubernetes client for TokenRequest: %w", err)
+		return nil, fmt.Errorf("create provider Kubernetes client for TokenRequest: %w", err)
 	}
 
-	expSec := maxTokenRequestExpirationSeconds
-	if !deadline.IsZero() {
-		rem := int64(deadline.Sub(now).Seconds())
-		if rem < expSec {
-			expSec = rem
-		}
-	}
-	if expSec < minTokenRequestExpirationSeconds {
-		// Kubernetes TokenRequest rejects expirationSeconds < 600; jita-controller
-		// still revokes the transient bindings at the exact latched deadline,
-		// leaving the token with zero RBAC permissions afterward.
-		expSec = minTokenRequestExpirationSeconds
-	}
-
-	syncSA := controller.TalosManifestSyncServiceAccount()
-	tr, err := provCS.CoreV1().ServiceAccounts(syncSA.Namespace).CreateToken(
+	expSec := manifestSyncTokenExpirationSeconds
+	tr, err := provCS.CoreV1().ServiceAccounts(ManifestSyncServiceAccountNamespace).CreateToken(
 		ctx,
-		syncSA.Name,
+		ManifestSyncServiceAccountName,
 		&authenticationv1.TokenRequest{
 			Spec: authenticationv1.TokenRequestSpec{
 				ExpirationSeconds: &expSec,
@@ -718,62 +733,40 @@ func mintManifestSyncRestConfig(
 		metav1.CreateOptions{},
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("mint TokenRequest for %s/%s: %w", syncSA.Namespace, syncSA.Name, err)
+		return nil, fmt.Errorf("mint TokenRequest for %s/%s: %w", ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName, err)
 	}
 	if tr.Status.Token == "" {
-		return nil, nil, fmt.Errorf("TokenRequest for %s/%s returned empty token", syncSA.Namespace, syncSA.Name)
+		return nil, fmt.Errorf("TokenRequest for %s/%s returned empty token", ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName)
+	}
+	if tr.Status.ExpirationTimestamp.IsZero() {
+		return nil, fmt.Errorf("TokenRequest for %s/%s returned zero expirationTimestamp", ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName)
+	}
+	maxAllowedExp := now.Add(manifestSyncTokenDuration + manifestSyncTokenClockSkew)
+	if tr.Status.ExpirationTimestamp.After(maxAllowedExp) {
+		return nil, fmt.Errorf("TokenRequest for %s/%s returned expiration %s exceeding %s cap",
+			ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName,
+			tr.Status.ExpirationTimestamp.UTC().Format(time.RFC3339), manifestSyncTokenDuration)
+	}
+	if tr.Status.ExpirationTimestamp.After(grantExpiresAt.Add(manifestSyncTokenClockSkew)) {
+		return nil, fmt.Errorf("TokenRequest for %s/%s returned expiration %s past grant expiry %s",
+			ManifestSyncServiceAccountNamespace, ManifestSyncServiceAccountName,
+			tr.Status.ExpirationTimestamp.UTC().Format(time.RFC3339), grantExpiresAt.UTC().Format(time.RFC3339))
 	}
 
 	syncCfg := rest.AnonymousClientConfig(providerCfg)
 	syncCfg.BearerToken = tr.Status.Token
-	syncCS, err := kubernetes.NewForConfig(syncCfg)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create manifest-sync Kubernetes client: %w", err)
-	}
-	return syncCfg, syncCS, nil
+	return syncCfg, nil
 }
 
-// manifestSyncSSARProbes returns representative cluster-scoped and kube-system
-// write ResourceAttributes polled via SelfSubjectAccessReview as
-// jita-system/jita-talos-manifest-sync to confirm both transient bindings are
-// live in kube-apiserver's RBAC authorizer before syncing and gone after
-// release.
-func manifestSyncSSARProbes() []authzv1.ResourceAttributes {
-	return []authzv1.ResourceAttributes{
-		{Group: "apps", Resource: "deployments", Namespace: kubeSystemNamespace, Name: "coredns", Verb: "patch"},
-		{Group: "", Resource: "configmaps", Namespace: kubeSystemNamespace, Name: "coredns", Verb: "update"},
-		{Group: "rbac.authorization.k8s.io", Resource: "clusterroles", Name: "system:coredns", Verb: "patch"},
-		{Group: "rbac.authorization.k8s.io", Resource: "clusterrolebindings", Name: "system:coredns", Verb: "update"},
-	}
-}
-
-// checkManifestSyncSSAR probes all representative manifest-sync write
-// permissions and reports whether every probe matches wantAllowed.
-func checkManifestSyncSSAR(ctx context.Context, syncCS kubernetes.Interface, wantAllowed bool) (bool, error) {
-	for _, ra := range manifestSyncSSARProbes() {
-		sar, err := syncCS.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authzv1.SelfSubjectAccessReview{
-			Spec: authzv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &ra},
-		}, metav1.CreateOptions{})
-		if err != nil {
-			return false, err
-		}
-		if sar.Status.Allowed != wantAllowed {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-// syncBootstrapManifests executes the manifest-sync phase strictly after all
+// syncBootstrapManifests executes the manifest-sync step strictly after all
 // control-plane static pods and kubelets have converged:
-//  1. acquires transient RBAC bindings and a TokenRequest-backed *rest.Config
-//     for jita-system/jita-talos-manifest-sync via req.BeginManifestSync (and
-//     always releases them in a defer before returning, waiting until SSAR
-//     confirms revocation),
+//  1. re-verifies live authorization and mints a short-lived (<= 10m, never
+//     past grant expiry) TokenRequest *rest.Config for
+//     jita-system/jita-talos-manifest-sync via req.MintManifestSyncConfig,
 //  2. lists COSI controlplane/Manifests under rpcOpUpgradeK8sManifestSync,
 //     filtering out ONLY 00-kubelet-bootstrapping-token,
 //  3. validates the exact supported (GVK, namespace, name) allowlist, strict
-//     discovery, and SSAR as the sync SA (failing closed on any Secret,
+//     live discovery, and SSAR as the sync SA (failing closed on any Secret,
 //     unserved API version, or unlisted/new Talos manifest),
 //  4. executes legacy or SSA sync (NoPrune: true) through k8sMutationGuard
 //     using ONLY the dedicated sync SA's *rest.Config.
@@ -788,36 +781,27 @@ func (c *liveClient) syncBootstrapManifests(
 	useSSA bool,
 	priorMutated bool,
 	logf func(string, ...any),
-) (retErr error) {
+) error {
 	notDispatched := func(err error) error {
 		if !priorMutated {
 			return markNotDispatched(err)
 		}
 		return err
 	}
-	if req.BeginManifestSync == nil {
-		return notDispatched(errors.New("live UpgradeK8s requires BeginManifestSync callback to provision transient RBAC bindings"))
+	if req.MintManifestSyncConfig == nil {
+		return notDispatched(errors.New("live UpgradeK8s requires MintManifestSyncConfig callback to mint manifest-sync token"))
 	}
 
-	syncRestCfg, release, err := req.BeginManifestSync(ctx)
+	syncRestCfg, err := req.MintManifestSyncConfig(ctx)
 	if err != nil {
-		return notDispatched(fmt.Errorf("acquire transient manifest-sync RBAC bindings: %w", err))
+		return notDispatched(fmt.Errorf("mint manifest-sync token: %w", err))
 	}
-	if release == nil {
-		return notDispatched(errors.New("BeginManifestSync returned nil release callback"))
+	if syncRestCfg == nil {
+		return notDispatched(errors.New("MintManifestSyncConfig returned nil sync Kubernetes REST config"))
 	}
 	defer func() {
-		if relErr := release(retErr); relErr != nil {
-			if retErr == nil {
-				retErr = fmt.Errorf("release transient manifest-sync RBAC bindings: %w", relErr)
-			} else {
-				retErr = fmt.Errorf("%w (also failed releasing manifest-sync bindings: %w)", retErr, relErr)
-			}
-		}
+		syncRestCfg.BearerToken = ""
 	}()
-	if syncRestCfg == nil {
-		return notDispatched(errors.New("BeginManifestSync returned nil sync Kubernetes REST config"))
-	}
 
 	var objects []*unstructured.Unstructured
 	if err := func() error {
@@ -842,6 +826,9 @@ func (c *liveClient) syncBootstrapManifests(
 	}
 
 	guardedCfg := rest.CopyConfig(syncRestCfg)
+	defer func() {
+		guardedCfg.BearerToken = ""
+	}()
 	guardedCfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return &k8sMutationGuard{
 			base:           rt,

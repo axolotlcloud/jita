@@ -878,27 +878,17 @@ func (p *Provider) CleanupOrphans(ctx context.Context, request types.NamespacedN
 	return p.store().CleanupOrphans(ctx, request, keep)
 }
 
-func setByObjectTalosUpgrade(m map[client.Object]cache.ByObject, val cache.ByObject) {
-	for existingKey := range m {
-		if _, ok := existingKey.(*v1alpha1.TalosUpgrade); ok {
-			m[existingKey] = val
-			return
-		}
-	}
-	m[&v1alpha1.TalosUpgrade{}] = val
-}
-
 func (p *Provider) ConfigureCache(opts *cache.Options) {
 	p.store().ConfigureCache(opts)
 	if opts.ByObject == nil {
 		opts.ByObject = make(map[client.Object]cache.ByObject)
 	}
 	if p.UpgradeNamespace != "" {
-		setByObjectTalosUpgrade(opts.ByObject, cache.ByObject{
+		opts.ByObject[&v1alpha1.TalosUpgrade{}] = cache.ByObject{
 			Namespaces: map[string]cache.Config{
 				p.UpgradeNamespace: {},
 			},
-		})
+		}
 		return
 	}
 	for obj, cfg := range opts.ByObject {
@@ -907,7 +897,7 @@ func (p *Provider) ConfigureCache(opts *cache.Options) {
 			for k, v := range cfg.Namespaces {
 				ns[k] = v
 			}
-			setByObjectTalosUpgrade(opts.ByObject, cache.ByObject{Namespaces: ns})
+			opts.ByObject[&v1alpha1.TalosUpgrade{}] = cache.ByObject{Namespaces: ns}
 			return
 		}
 	}
