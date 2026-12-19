@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"html"
 	"io"
 	"log/slog"
@@ -583,6 +584,71 @@ func TestScopedPreviewRequiresVerifiedIdentity(t *testing.T) {
 				t.Errorf("request detail = %d, want %d", rr.Code, tc.want)
 			}
 		})
+	}
+}
+
+func TestMissingCustomClaimStepUpRequiresMatchedIdentityCondition(t *testing.T) {
+	ac := testCatalog()
+	all := []string{v1alpha1.WildcardAll}
+	ac.Spec.Approvers = []v1alpha1.Approver{
+		{
+			Name:   "sso-upn-approvers",
+			Source: testSource,
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "groups", Values: []string{"approvers"}},
+				{Claim: "upn", Values: []string{"erin@example.com"}},
+			},
+			Grants: []string{"pod-exec"}, Subjects: all,
+		},
+		{
+			Name:   "sso-namespace-admins",
+			Source: testSource,
+			When:   []v1alpha1.ClaimCondition{{Claim: "groups", Values: []string{"approvers"}}},
+			Grants: []string{"namespace-admin"}, Subjects: all,
+		},
+	}
+	req := testRequest("pod-exec-upn", "pod-exec", "app", v1alpha1.PhasePending, "needs upn")
+	e := newTestEnv(t, ac, testAccessProvider(), req)
+	sess := e.session("sub-erin", time.Minute)
+	sess.Claims = map[string]catalog.ClaimData{
+		"groups": {Values: []string{"approvers"}, Complete: true},
+		"upn":    {Complete: true},
+	}
+	_, failure, ok := catalog.MatchSourceApprover(ac, testSource, sess.claimData(ac), "pod-exec", req.Spec.Subject.Entry, testNow)
+	if ok || failure == nil {
+		t.Fatalf("expected request to fail on missing upn claim, got ok=%v failure=%+v", ok, failure)
+	}
+	if failure.CanFixWithFreshSignIn() {
+		t.Fatalf("missing custom claim upn must not be step-up-fixable when only groups matched")
+	}
+
+	for _, path := range []string{"/", "/history", "/requests/" + req.Name} {
+		rr := e.get(path, sess)
+		wantCode := http.StatusOK
+		if path == "/requests/"+req.Name {
+			wantCode = http.StatusNotFound
+		}
+		if rr.Code != wantCode {
+			t.Fatalf("GET %s = %d, want %d", path, rr.Code, wantCode)
+		}
+		body := rr.Body.String()
+		if strings.Contains(body, req.Name) || strings.Contains(body, "needs upn") {
+			t.Fatalf("GET %s showed a request that requires a missing upn claim", path)
+		}
+		if link := stepUpLink(body); link != "" || strings.Contains(body, "stepup=1") {
+			t.Fatalf("GET %s offered step-up link %q for a non-fixable missing claim", path, link)
+		}
+	}
+
+	rr := e.post("/requests/"+req.Name+"/approve", sess, confirmed(sess))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("POST approve = %d, want 403", rr.Code)
+	}
+	if link := stepUpLink(rr.Body.String()); link != "" || strings.Contains(rr.Body.String(), "stepup=1") {
+		t.Fatalf("POST approve offered step-up link %q for a non-fixable missing claim", link)
+	}
+	if got := e.request(t, req.Name); len(got.Status.Approvals) != 0 {
+		t.Fatalf("missing custom claim recorded approvals %+v", got.Status.Approvals)
 	}
 }
 
@@ -2137,6 +2203,117 @@ func TestUncachedCatalogInActionAndCallback(t *testing.T) {
 	if !strings.Contains(strings.Join(sess.Claims["groups"].Values, ","), "contractors") ||
 		!strings.Contains(strings.Join(sess.Claims["groups"].Checked, ","), "contractors") {
 		t.Fatalf("handleCallback used stale cache: session groups = %+v, want contractors in Values and Checked", sess.Claims["groups"])
+	}
+}
+
+type accessRequestErrorReader struct {
+	client.Reader
+	err error
+}
+
+func (r accessRequestErrorReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.AccessRequest); ok {
+		return r.err
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestActionReadsAccessRequestFromAPI(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	newEnv := func(t *testing.T, cacheReq, apiReq *v1alpha1.AccessRequest, wrapAPI func(client.Reader) client.Reader) (*testEnv, client.Client) {
+		t.Helper()
+		cacheClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(testCatalog(), testAccessProvider(), cacheReq).
+			WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+			Build()
+		apiClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(testCatalog(), testAccessProvider(), apiReq).
+			WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+			Build()
+		var apiReader client.Reader = apiClient
+		if wrapAPI != nil {
+			apiReader = wrapAPI(apiReader)
+		}
+		cfg := &Config{
+			BaseURL: testBaseURL,
+			Sources: []SourceConfig{{
+				Name: testSource,
+				OIDC: &OIDCConfig{Issuer: testIssuer, ClientID: "jita"},
+			}},
+			Session: SessionConfig{KeyFile: "unused"},
+		}
+		if err := cfg.setDefaultsAndValidate(); err != nil {
+			t.Fatal(err)
+		}
+		auth := &fakeAuth{}
+		srv, err := New(Options{
+			Config:         cfg,
+			Store:          Store{Cache: cacheClient, API: apiReader, Writer: apiClient},
+			Authenticators: map[string]Authenticator{testSource: auth},
+			Notifier:       notify.NewDispatcher(slog.New(slog.DiscardHandler), nil),
+			SessionKeys:    []byte("0123456789abcdef0123456789abcdef-test-key"),
+			Now:            func() time.Time { return testNow },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &testEnv{srv: srv, h: srv.Handler(), c: apiClient, auth: auth}, apiClient
+	}
+
+	for _, phase := range []v1alpha1.Phase{v1alpha1.PhaseReleased, v1alpha1.PhaseExpired} {
+		for _, action := range []string{"approve", "deny", "revoke"} {
+			t.Run(string(phase)+"/"+action, func(t *testing.T) {
+				cacheReq := testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug")
+				apiReq := testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug")
+				apiReq.Status.Phase = phase
+				if phase == v1alpha1.PhaseReleased {
+					apiReq.Spec.Released = true
+				}
+				e, api := newEnv(t, cacheReq, apiReq, nil)
+				sess := e.session("sub-erin", time.Minute)
+				rr := e.post("/requests/pod-exec-a1/"+action, sess, confirmed(sess))
+				if rr.Code != http.StatusConflict {
+					t.Fatalf("POST %s with cache Pending and API %s = %d, want 409: %s", action, phase, rr.Code, rr.Body.String())
+				}
+				wantMsg := strings.ToLower(string(phase)) + " now."
+				if !strings.Contains(rr.Body.String(), wantMsg) {
+					t.Fatalf("conflict body doesn't reflect API phase %s: %s", phase, rr.Body.String())
+				}
+				var got v1alpha1.AccessRequest
+				if err := api.Get(context.Background(), types.NamespacedName{Namespace: "jita", Name: "pod-exec-a1"}, &got); err != nil {
+					t.Fatalf("get API request: %v", err)
+				}
+				if got.Status.Phase != phase || len(got.Status.Approvals) != 0 || got.Status.Decision != nil {
+					t.Fatalf("conflicting %s wrote to API request: %+v", action, got.Status)
+				}
+			})
+		}
+	}
+
+	for _, action := range []string{"approve", "deny", "revoke"} {
+		t.Run("API read error/"+action, func(t *testing.T) {
+			cacheReq := testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug")
+			apiReq := testRequest("pod-exec-a1", "pod-exec", "app", v1alpha1.PhasePending, "debug")
+			apiErr := errors.New("apiserver unavailable")
+			e, api := newEnv(t, cacheReq, apiReq, func(r client.Reader) client.Reader {
+				return accessRequestErrorReader{Reader: r, err: apiErr}
+			})
+			sess := e.session("sub-erin", time.Minute)
+			rr := e.post("/requests/pod-exec-a1/"+action, sess, confirmed(sess))
+			if rr.Code != http.StatusServiceUnavailable {
+				t.Fatalf("POST %s with API read error = %d, want 503: %s", action, rr.Code, rr.Body.String())
+			}
+			var got v1alpha1.AccessRequest
+			if err := api.Get(context.Background(), types.NamespacedName{Namespace: "jita", Name: "pod-exec-a1"}, &got); err != nil {
+				t.Fatalf("get API request: %v", err)
+			}
+			if got.Status.Phase != v1alpha1.PhasePending || len(got.Status.Approvals) != 0 || got.Status.Decision != nil {
+				t.Fatalf("failed API read %s wrote to request: %+v", action, got.Status)
+			}
+		})
 	}
 }
 

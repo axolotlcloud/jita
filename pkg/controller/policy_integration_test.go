@@ -211,6 +211,12 @@ func TestStatusIntegrity(t *testing.T) {
 			"expiresAt": func(ar *v1alpha1.AccessRequest) { ar.Status.ExpiresAt = &farFuture },
 			"grantedAt": func(ar *v1alpha1.AccessRequest) { ar.Status.GrantedAt = &farFuture },
 			"grantRef":  func(ar *v1alpha1.AccessRequest) { ar.Status.GrantRef = "system:kube-scheduler" },
+			"credential": func(ar *v1alpha1.AccessRequest) {
+				ar.Status.Credential = &v1alpha1.CredentialRef{
+					SecretRef: v1alpha1.SecretReference{Namespace: testRequester.Namespace, Name: "forged-credential"},
+					Key:       "talosconfig",
+				}
+			},
 			"conditions": func(ar *v1alpha1.AccessRequest) {
 				meta.SetStatusCondition(&ar.Status.Conditions, metav1.Condition{Type: v1alpha1.ConditionGranted, Status: metav1.ConditionTrue, Reason: "Granted"})
 			},
@@ -237,6 +243,26 @@ func TestStatusIntegrity(t *testing.T) {
 		if window := granted.Status.ExpiresAt.Sub(granted.Status.GrantedAt.Time); window != 15*time.Minute {
 			t.Fatalf("grant window = %s, want the default duration 15m", window)
 		}
+	})
+
+	t.Run("status.credential.secretRef.namespace must match spec.requester.namespace", func(t *testing.T) {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, key, v1alpha1.PhasePending)
+
+		if err := e.writeStatus(t, e.controller, key, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Credential = &v1alpha1.CredentialRef{
+				SecretRef: v1alpha1.SecretReference{Namespace: testRequester.Namespace, Name: "same-namespace-credential"},
+				Key:       "talosconfig",
+			}
+		}); err != nil {
+			t.Fatalf("registered controller writing a same-namespace credential should be accepted: %v", err)
+		}
+		wantRejected(t, e.writeStatus(t, e.controller, key, func(ar *v1alpha1.AccessRequest) {
+			ar.Status.Credential = &v1alpha1.CredentialRef{
+				SecretRef: v1alpha1.SecretReference{Namespace: "other", Name: "foreign-credential"},
+				Key:       "talosconfig",
+			}
+		}), "status.credential.secretRef.namespace must match spec.requester.namespace")
 	})
 
 	t.Run("approvers can't point a revoke at another binding", func(t *testing.T) {
@@ -310,6 +336,20 @@ func TestStatusIntegrity(t *testing.T) {
 			cond := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted)
 			return cond != nil && cond.Reason == "Revoked" && cond.Message == "revoked by kubernetes:alice"
 		})
+	})
+
+	t.Run("status.decision can only be set when denying or revoking", func(t *testing.T) {
+		key := e.create(t, v1alpha1.AccessRequestSpec{Grant: "pod-exec", Target: "app"})
+		e.waitPhase(t, key, v1alpha1.PhasePending)
+
+		wantRejected(t, e.writeStatus(t, e.alice, key, func(ar *v1alpha1.AccessRequest) {
+			approveAs("kubernetes:alice")(ar)
+			ar.Status.Decision = &v1alpha1.Decision{
+				By:    "kubernetes:alice",
+				At:    metav1.NewTime(time.Now()),
+				Entry: "alice",
+			}
+		}), "status.decision can only be set when denying or revoking")
 	})
 
 	t.Run("terminal phases are final", func(t *testing.T) {
