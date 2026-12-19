@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/axolotlcloud/jita/compare/v0.4.0...v0.4.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **talos:** use literal block scalars for validating admission policy expressions ([#35](https://github.com/axolotlcloud/jita/issues/35)) ([3fd4a94](https://github.com/axolotlcloud/jita/commit/3fd4a94d9bc5d2b0f492579b1173a85c26fdce01))
+
 ## [0.4.0](https://github.com/axolotlcloud/jita/compare/v0.3.1...v0.4.0) (2026-12-19)
 
 
