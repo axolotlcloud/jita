@@ -172,6 +172,52 @@ func TestCephCoverageIsRequired(t *testing.T) {
 		f.prom.samples[cq("ceph_osd_up")] = kept
 		expectGate(t, f.run(t), pre, "ceph-osds", v1alpha1.TalosGateUnknown, "not the ceph_health_status exporter")
 	})
+	t.Run("configured non-block pool missing from telemetry", func(t *testing.T) {
+		f := newFixture()
+		var kept []Sample
+		for _, s := range f.prom.samples[cq("ceph_pool_metadata")] {
+			if s.Labels["name"] != "pool2" {
+				kept = append(kept, s)
+			}
+		}
+		f.prom.samples[cq("ceph_pool_metadata")] = kept
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-pools", v1alpha1.TalosGateUnknown, "missing [pool2]")
+		expectGate(t, st, pre, "ceph-pgs-clean", v1alpha1.TalosGateUnknown, "missing [pool2]")
+	})
+	t.Run("wholesale source replacement", func(t *testing.T) {
+		f := newFixture()
+		for q, samples := range f.prom.samples {
+			if !strings.Contains(q, "ceph_") {
+				continue
+			}
+			for i := range samples {
+				samples[i].Labels["instance"] = "10.244.0.10:9283"
+			}
+			f.prom.samples[q] = samples
+		}
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-health", v1alpha1.TalosGateUnknown, "ceph.metricSelector")
+		expectGate(t, st, pre, "ceph-capacity", v1alpha1.TalosGateUnknown, "ceph.metricSelector")
+	})
+	t.Run("foreign-only capacity pair", func(t *testing.T) {
+		f := newFixture()
+		for _, metric := range []string{"ceph_cluster_total_used_bytes", "ceph_cluster_total_bytes"} {
+			for i := range f.prom.samples[cq(metric)] {
+				f.prom.samples[cq(metric)][i].Labels["instance"] = "10.244.0.10:9283"
+			}
+		}
+		expectGate(t, f.run(t), pre, "ceph-capacity", v1alpha1.TalosGateUnknown, "not the ceph_health_status exporter")
+	})
+	t.Run("inactive-only detail vector contradicting the CephCluster", func(t *testing.T) {
+		f := newFixture()
+		// The scrape says HEALTH_OK with only an inactive detail row, while the
+		// named CephCluster CR reports active warning checks.
+		setCephClusterHealth(f, "HEALTH_WARN", "OSD_FLAGS")
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-flags", v1alpha1.TalosGateUnknown, "CephCluster reports HEALTH_WARN")
+		expectGate(t, st, window, "ceph-health-checks", v1alpha1.TalosGateUnknown, "CephCluster reports HEALTH_WARN")
+	})
 }
 
 // Omitted config blocks are manual, so passed always means full coverage.
@@ -243,7 +289,9 @@ func TestEndpointSlicesMustBelongToTheLiveService(t *testing.T) {
 	})
 }
 
-// An OSD Pod skips only Rook's own budgets; any other matching budget applies.
+// An OSD Pod counts every matching budget (including Rook's), skips only a
+// sole budget Rook verifiably owns by the live CephCluster UID, and treats
+// that as a handoff prerequisite rather than current evictability.
 func TestOSDPodsHonourIndependentBudgets(t *testing.T) {
 	osdBudget := func(name string, allowed int32, owned bool) *policyv1.PodDisruptionBudget {
 		b := &policyv1.PodDisruptionBudget{
@@ -252,19 +300,35 @@ func TestOSDPodsHonourIndependentBudgets(t *testing.T) {
 			Status:     policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: allowed},
 		}
 		if owned {
-			b.OwnerReferences = []metav1.OwnerReference{{APIVersion: "ceph.rook.io/v1", Kind: "CephCluster", Name: "rook-ceph", UID: "cephcluster-uid"}}
+			controller := true
+			b.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: "ceph.rook.io/v1", Kind: "CephCluster", Name: "rook-ceph",
+				UID: "cephcluster-uid", Controller: &controller,
+			}}
 		}
 		return b
 	}
-	t.Run("Rook budget alone is handed off", func(t *testing.T) {
+	t.Run("sole verified Rook budget is a handoff prerequisite", func(t *testing.T) {
 		f := newFixture()
 		f.objs = append(f.objs, osdBudget("rook-ceph-osd-host-cp-1", 0, true))
-		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGatePass, "")
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGatePass, "Rook OSD budget handoff")
 	})
 	t.Run("second zero budget blocks", func(t *testing.T) {
 		f := newFixture()
-		f.objs = append(f.objs, osdBudget("storage-guard", 0, false))
-		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "rook-ceph-osd-2-x blocked by PDB storage-guard")
+		f.objs = append(f.objs, osdBudget("rook-ceph-osd-host-cp-1", 0, true), osdBudget("storage-guard", 0, false))
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "overlapping PDBs")
+	})
+	t.Run("second budget with slack still overlaps", func(t *testing.T) {
+		f := newFixture()
+		f.objs = append(f.objs, osdBudget("rook-ceph-osd-host-cp-1", 0, true), osdBudget("storage-guard", 3, false))
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "overlapping PDBs")
+	})
+	t.Run("stale CephCluster owner UID is not exempt", func(t *testing.T) {
+		f := newFixture()
+		b := osdBudget("rook-ceph-osd-host-cp-1", 0, true)
+		b.OwnerReferences[0].UID = "previous-cephcluster-uid"
+		f.objs = append(f.objs, b)
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "blocked by PDB rook-ceph-osd-host-cp-1")
 	})
 	t.Run("lookalike name without Rook ownership still applies", func(t *testing.T) {
 		f := newFixture()

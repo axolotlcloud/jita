@@ -56,6 +56,7 @@ func TestConfigValidateRejects(t *testing.T) {
 		"no pools":            {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}}}, "ceph.pools"},
 		"bad proxy name":      {Config{Prometheus: &PrometheusSource{Service: "http://prom"}}, "prometheus.service"},
 		"bad node label":      {Config{Prometheus: &PrometheusSource{NodeLabel: "bad-label"}}, "prometheus.nodeLabel"},
+		"no metric selector":  {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}, Pools: []string{"p"}}}, "metricSelector"},
 		"bad metric selector": {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}, Pools: []string{"p"}, MetricSelector: map[string]string{"bad-key": "x"}}}, "metricSelector"},
 		"empty selector val":  {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}, Pools: []string{"p"}, MetricSelector: map[string]string{"cluster": ""}}}, "metricSelector"},
 		"zero window min":     {Config{Workloads: []Workload{{Namespace: "a", Kind: WorkloadDeployment, Name: "b"}}}, "minAvailableDuringWindow >= 1"},

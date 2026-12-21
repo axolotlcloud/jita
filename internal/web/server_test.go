@@ -3215,6 +3215,7 @@ func TestTalosMaintenanceCheckApprovalUIAndDrift(t *testing.T) {
 			"ceph":{
 				"namespace":"rook-ceph",
 				"cluster":"rook-ceph",
+				"metricSelector":{"instance":"10.0.0.9:9283"},
 				"osds":{"cp-1":[0,1],"cp-2":[2,3],"cp-3":[4,5]},
 				"mons":{"a":"cp-1","b":"cp-2","c":"cp-3"},
 				"pools":["replicapool"],
@@ -3329,6 +3330,7 @@ func TestTalosMaintenanceCheckApprovalUIAndDrift(t *testing.T) {
 			"ceph":{
 				"namespace":"rook-ceph",
 				"cluster":"rook-ceph",
+				"metricSelector":{"instance":"10.0.0.9:9283"},
 				"osds":{"cp-1":[0,1],"cp-2":[2,3],"cp-3":[4,5]},
 				"mons":{"a":"cp-1","b":"cp-2","c":"cp-3"},
 				"pools":["replicapool"],
@@ -3359,6 +3361,7 @@ func TestTalosMaintenanceCheckApprovalUIAndDrift(t *testing.T) {
 			"ceph":{
 				"namespace":"rook-ceph",
 				"cluster":"rook-ceph",
+				"metricSelector":{"instance":"10.0.0.9:9283"},
 				"osds":{"cp-1":[0,1],"cp-2":[2,3],"cp-3":[4,5]},
 				"mons":{"a":"cp-1","b":"cp-2","c":"cp-3"},
 				"pools":["replicapool"],

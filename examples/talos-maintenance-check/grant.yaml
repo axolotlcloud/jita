@@ -20,6 +20,9 @@
       ceph:
         namespace: rook-ceph
         cluster: rook-ceph
+        # Exact matchers that bind Ceph metrics to this cluster/exporter.
+        metricSelector:
+          instance: 10.0.0.21:9283
         osds:
           cp-1: [0, 1, 2]
           cp-2: [3, 4, 5]

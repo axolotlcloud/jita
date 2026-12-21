@@ -112,10 +112,12 @@ type CephConfig struct {
 	// Pools lists every Ceph pool by name. ceph_pool_metadata must list
 	// exactly these pools, and every PG vector must cover each of them.
 	Pools []string `json:"pools"`
-	// MetricSelector adds extra exact-match PromQL label matchers (in addition
-	// to namespace="<ceph.namespace>") to every Ceph Prometheus query so
-	// telemetry is scoped to a single cluster/exporter in shared Prometheus.
-	MetricSelector map[string]string `json:"metricSelector,omitempty"`
+	// MetricSelector adds exact-match PromQL label matchers (in addition to
+	// namespace="<ceph.namespace>") to every Ceph Prometheus query so telemetry
+	// is bound to one explicitly configured cluster/exporter identity. It is
+	// required: without it a replacement exporter in the same namespace could
+	// silently stand in for the configured cluster.
+	MetricSelector map[string]string `json:"metricSelector"`
 }
 
 // CNPGConfig enables the CloudNativePG gates for every Cluster in the cluster.
@@ -378,6 +380,9 @@ func (c *CephConfig) validate(hasPrometheus bool) error {
 	sortedPools := slices.Clone(c.Pools)
 	slices.Sort(sortedPools)
 	c.Pools = sortedPools
+	if len(c.MetricSelector) == 0 {
+		return errors.New("ceph.metricSelector must select the single configured Ceph cluster/exporter (at least one exact label matcher is required)")
+	}
 	if len(c.MetricSelector) > maxListEntries {
 		return fmt.Errorf("ceph.metricSelector is limited to %d entries", maxListEntries)
 	}

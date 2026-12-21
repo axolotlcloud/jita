@@ -164,6 +164,7 @@ func testConfig() Config {
 			OSDs:           map[string][]int{"cp-1": {0, 1}, "cp-2": {2, 3}, "cp-3": {4, 5}},
 			Mons:           map[string]string{"a": "cp-1", "b": "cp-2", "c": "cp-3"},
 			Pools:          []string{"replicapool", "pool2"},
+			MetricSelector: map[string]string{"instance": "10.244.0.9:9283"},
 			MaxUsedPercent: 70,
 		},
 		CNPG:   &CNPGConfig{},
@@ -184,7 +185,7 @@ func testConfig() Config {
 	return c
 }
 
-const defaultCephSel = `{namespace="rook-ceph"}`
+const defaultCephSel = `{instance="10.244.0.9:9283",namespace="rook-ceph"}`
 
 func cq(metric string) string { return metric + defaultCephSel }
 
@@ -444,9 +445,13 @@ func healthyObjects() []client.Object {
 		pgPod,
 		service("db", "postgres-rw"),
 		endpointSliceForPod("db", "postgres-rw", pgPod, true),
-		uobj(gvkCephCluster, "rook-ceph", "rook-ceph", map[string]any{"status": map[string]any{"ceph": map[string]any{
-			"health": "HEALTH_OK", "lastChecked": testNow.Add(-time.Minute).Format(time.RFC3339),
-		}}}),
+		func() *unstructured.Unstructured {
+			u := uobj(gvkCephCluster, "rook-ceph", "rook-ceph", map[string]any{"status": map[string]any{"ceph": map[string]any{
+				"health": "HEALTH_OK", "lastChecked": testNow.Add(-time.Minute).Format(time.RFC3339),
+			}}})
+			u.SetUID(types.UID("cephcluster-uid"))
+			return u
+		}(),
 		uobj(gvkCephBlockPool, "rook-ceph", "replicapool", map[string]any{"spec": map[string]any{
 			"failureDomain": "host", "replicated": map[string]any{"size": int64(3)},
 		}}),
@@ -833,6 +838,11 @@ func TestEvaluatePrometheusFreshnessAndErrorsAreUnknown(t *testing.T) {
 		sel := `{cluster="prod",namespace="rook-ceph"}`
 		rekey := map[string][]Sample{}
 		for k, v := range f.prom.samples {
+			if strings.Contains(k, "ceph_") {
+				for i := range v {
+					v[i].Labels["cluster"] = "prod"
+				}
+			}
 			rekey[strings.ReplaceAll(k, defaultCephSel, sel)] = v
 		}
 		f.prom.samples = rekey
@@ -1039,6 +1049,7 @@ func TestEvaluateCephTopologyAndPools(t *testing.T) {
 		f := newFixture()
 		f.prom.samples[cq("ceph_pool_metadata")] = []Sample{
 			{Labels: cephSrcLabels("pool_id", "1", "name", "replicapool", "type", "replicated"), Value: 1},
+			{Labels: cephSrcLabels("pool_id", "2", "name", "pool2", "type", "replicated"), Value: 1},
 		}
 		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateUnknown, "desired specs only")
 	})
@@ -1046,6 +1057,7 @@ func TestEvaluateCephTopologyAndPools(t *testing.T) {
 		f := newFixture()
 		f.prom.samples[cq("ceph_pool_metadata")] = []Sample{
 			{Labels: cephSrcLabels("pool_id", "1", "name", "replicapool", "type", "replicated", "size", "2", "min_size", "1", "failure_domain", "osd"), Value: 1},
+			{Labels: cephSrcLabels("pool_id", "2", "name", "pool2", "type", "replicated", "size", "3", "min_size", "2", "failure_domain", "host"), Value: 1},
 		}
 		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateFail, "effective size=2")
 	})
@@ -1363,6 +1375,33 @@ func TestEvaluateClusterGates(t *testing.T) {
 		p.CreationTimestamp = metav1.NewTime(testNow.Add(-time.Minute))
 		f.objs = append(f.objs, p)
 		expectGate(t, f.run(t), restore, "pending-pods", v1alpha1.TalosGatePass, "")
+	})
+	t.Run("recently bound pending pod without statuses is Unknown", func(t *testing.T) {
+		f := newFixture()
+		p := readyPod("app", "unreported", "cp-1", nil, ctrlOwner("ReplicaSet", "x"))
+		p.Status.Phase = corev1.PodPending
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+		p.Status.ContainerStatuses = nil
+		p.Status.InitContainerStatuses = nil
+		p.CreationTimestamp = metav1.NewTime(testNow.Add(-time.Minute))
+		f.objs = append(f.objs, p)
+		expectGate(t, f.run(t), restore, "pending-pods", v1alpha1.TalosGateUnknown, "no container startup status")
+	})
+	t.Run("grace deadline caps validUntil", func(t *testing.T) {
+		f := newFixture()
+		p := readyPod("app", "starting", "cp-1", nil, ctrlOwner("ReplicaSet", "x"))
+		p.Status.Phase = corev1.PodPending
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}}
+		created := testNow.Add(-pendingGracePeriod + 30*time.Second)
+		p.CreationTimestamp = metav1.NewTime(created)
+		f.objs = append(f.objs, p)
+		st := f.run(t)
+		expectGate(t, st, restore, "pending-pods", v1alpha1.TalosGatePass, "")
+		if want := created.Add(pendingGracePeriod); st.ValidUntil == nil || !st.ValidUntil.Time.Equal(want) {
+			t.Fatalf("validUntil = %v, want grace deadline %v", st.ValidUntil, want)
+		}
 	})
 	t.Run("new unscheduled pending pod gets no grace", func(t *testing.T) {
 		f := newFixture()

@@ -519,11 +519,40 @@ func gateCSRs(targetOnly bool) func(*snapshot) outcome {
 
 var errCephClusterNotFound = errors.New("CephCluster not found")
 
+func cephRequireSelector(cfg *CephConfig) error {
+	if cfg == nil || len(cfg.MetricSelector) == 0 {
+		return errors.New("ceph.metricSelector is required to bind Ceph metrics to one configured cluster/exporter")
+	}
+	return nil
+}
+
+func cephSampleMatchesSelector(smp Sample, cfg *CephConfig) error {
+	ns := cfg.Namespace
+	if ns == "" {
+		ns = DefaultCephNamespace
+	}
+	if got := smp.Labels["namespace"]; got != ns {
+		return fmt.Errorf("namespace label %q disagrees with ceph.namespace %q", got, ns)
+	}
+	for k, v := range cfg.MetricSelector {
+		if got := smp.Labels[k]; got != v {
+			return fmt.Errorf("label %s=%q does not match ceph.metricSelector %s=%q", k, got, k, v)
+		}
+	}
+	return nil
+}
+
 func cephHealthStatus(s *snapshot) (Sample, int, error) {
+	if err := cephRequireSelector(s.cfg.Ceph); err != nil {
+		return Sample{}, 0, err
+	}
 	expr := cephMetricExpr("ceph_health_status", s.cfg.Ceph)
 	smp, err := s.FreshSingle(expr)
 	if err != nil {
 		return Sample{}, 0, err
+	}
+	if err := cephSampleMatchesSelector(smp, s.cfg.Ceph); err != nil {
+		return Sample{}, 0, fmt.Errorf("%s exporter identity: %w", expr, err)
 	}
 	if smp.Value != 0 && smp.Value != 1 && smp.Value != 2 {
 		return Sample{}, 0, fmt.Errorf("%s=%v out of domain {0,1,2}", expr, smp.Value)
@@ -532,8 +561,9 @@ func cephHealthStatus(s *snapshot) (Sample, int, error) {
 }
 
 // cephFreshVector reads a fresh Ceph metric and requires every sample to come
-// from the single exporter that reports ceph_health_status, so rows from a
-// second scrape job or another cluster can never fill gaps in coverage.
+// from the single exporter that reports ceph_health_status and to match the
+// explicitly configured ceph.metricSelector identity, so rows from a second
+// scrape job or another cluster can never fill gaps in coverage.
 func cephFreshVector(s *snapshot, expr string, allowEmpty bool) ([]Sample, error) {
 	ref, _, err := cephHealthStatus(s)
 	if err != nil {
@@ -548,17 +578,33 @@ func cephFreshVector(s *snapshot, expr string, allowEmpty bool) ([]Sample, error
 		if got := sourceIdentity(smp.Labels); got != want {
 			return nil, fmt.Errorf("%s has a series from exporter %s, not the ceph_health_status exporter %s", expr, got, want)
 		}
+		if err := cephSampleMatchesSelector(smp, s.cfg.Ceph); err != nil {
+			return nil, fmt.Errorf("%s exporter identity: %w", expr, err)
+		}
 	}
 	return samples, nil
 }
 
-// cephPoolInventory returns pool_id -> name from ceph_pool_metadata and
-// requires it to list exactly the configured pools.
-func cephPoolInventory(s *snapshot) (map[string]string, error) {
+func cephFreshSingle(s *snapshot, metric string) (Sample, error) {
+	expr := cephMetricExpr(metric, s.cfg.Ceph)
+	samples, err := cephFreshVector(s, expr, false)
+	if err != nil {
+		return Sample{}, err
+	}
+	if len(samples) != 1 {
+		return Sample{}, fmt.Errorf("%s returned %d samples, want 1", expr, len(samples))
+	}
+	return samples[0], nil
+}
+
+// cephPoolInventorySamples returns pool_id -> name plus the verified metadata
+// samples from ceph_pool_metadata, requiring it to list exactly the configured
+// pools from the single bound exporter.
+func cephPoolInventorySamples(s *snapshot) (map[string]string, []Sample, error) {
 	expr := cephMetricExpr("ceph_pool_metadata", s.cfg.Ceph)
 	samples, err := cephFreshVector(s, expr, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	byID := make(map[string]string, len(samples))
 	names := make(map[string]bool, len(samples))
@@ -566,10 +612,10 @@ func cephPoolInventory(s *snapshot) (map[string]string, error) {
 		id := strings.TrimSpace(smp.Labels["pool_id"])
 		name := strings.TrimSpace(smp.Labels["name"])
 		if id == "" || name == "" {
-			return nil, fmt.Errorf("%s sample missing pool_id or name label", expr)
+			return nil, nil, fmt.Errorf("%s sample missing pool_id or name label", expr)
 		}
 		if _, dup := byID[id]; dup || names[name] {
-			return nil, fmt.Errorf("%s repeats pool %s (%s)", expr, name, id)
+			return nil, nil, fmt.Errorf("%s repeats pool %s (%s)", expr, name, id)
 		}
 		byID[id] = name
 		names[name] = true
@@ -586,41 +632,55 @@ func cephPoolInventory(s *snapshot) (map[string]string, error) {
 		}
 	}
 	if len(missing) > 0 || len(extra) > 0 {
-		return nil, fmt.Errorf("%s does not cover exactly the expected pools: missing %v, unexpected %v", expr, missing, extra)
+		return nil, nil, fmt.Errorf("%s does not cover exactly the expected pools: missing %v, unexpected %v", expr, missing, extra)
 	}
-	return byID, nil
+	return byID, samples, nil
+}
+
+// cephPoolInventory returns pool_id -> name from ceph_pool_metadata and
+// requires it to list exactly the configured pools.
+func cephPoolInventory(s *snapshot) (map[string]string, error) {
+	byID, _, err := cephPoolInventorySamples(s)
+	return byID, err
+}
+
+func liveCephCluster(s *snapshot) (*unstructured.Unstructured, error) {
+	items, served, err := s.List(gvkCephCluster, s.cfg.Ceph.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	if !served {
+		return nil, errors.New("CephCluster API is not served")
+	}
+	for i := range items {
+		if items[i].GetName() == s.cfg.Ceph.Cluster {
+			return &items[i], nil
+		}
+	}
+	return nil, fmt.Errorf("%w: %s/%s", errCephClusterNotFound, s.cfg.Ceph.Namespace, s.cfg.Ceph.Cluster)
 }
 
 func cephClusterHealthCR(s *snapshot) (health, checked string, details map[string]any, err error) {
-	items, served, err := s.List(gvkCephCluster, s.cfg.Ceph.Namespace)
+	it, err := liveCephCluster(s)
 	if err != nil {
 		return "", "", nil, err
 	}
-	if !served {
-		return "", "", nil, errors.New("CephCluster API is not served")
+	health, _, _ = nestedString(it.Object, "status", "ceph", "health")
+	checked, _, _ = nestedString(it.Object, "status", "ceph", "lastChecked")
+	ts, perr := time.Parse(time.RFC3339, checked)
+	if perr != nil {
+		return "", "", nil, fmt.Errorf("CephCluster status.ceph.lastChecked %q: %w", checked, perr)
 	}
-	for _, it := range items {
-		if it.GetName() != s.cfg.Ceph.Cluster {
-			continue
-		}
-		health, _, _ = nestedString(it.Object, "status", "ceph", "health")
-		checked, _, _ = nestedString(it.Object, "status", "ceph", "lastChecked")
-		ts, perr := time.Parse(time.RFC3339, checked)
-		if perr != nil {
-			return "", "", nil, fmt.Errorf("CephCluster status.ceph.lastChecked %q: %w", checked, perr)
-		}
-		age := s.evalTime.Sub(ts)
-		if age < 0 {
-			return "", "", nil, fmt.Errorf("CephCluster status.ceph.lastChecked %q is %s in the future", checked, (-age).Round(time.Second))
-		}
-		s.noteInput(ts, s.cfg.Ceph.StatusMaxAge.Duration)
-		if age > s.cfg.Ceph.StatusMaxAge.Duration {
-			return "", "", nil, fmt.Errorf("CephCluster status is %s old", age.Round(time.Second))
-		}
-		details, _, _ = unstructured.NestedMap(it.Object, "status", "ceph", "details")
-		return health, checked, details, nil
+	age := s.evalTime.Sub(ts)
+	if age < 0 {
+		return "", "", nil, fmt.Errorf("CephCluster status.ceph.lastChecked %q is %s in the future", checked, (-age).Round(time.Second))
 	}
-	return "", "", nil, fmt.Errorf("%w: %s/%s", errCephClusterNotFound, s.cfg.Ceph.Namespace, s.cfg.Ceph.Cluster)
+	s.noteInput(ts, s.cfg.Ceph.StatusMaxAge.Duration)
+	if age > s.cfg.Ceph.StatusMaxAge.Duration {
+		return "", "", nil, fmt.Errorf("CephCluster status is %s old", age.Round(time.Second))
+	}
+	details, _, _ = unstructured.NestedMap(it.Object, "status", "ceph", "details")
+	return health, checked, details, nil
 }
 
 func gateCephHealth(s *snapshot) outcome {
@@ -639,9 +699,9 @@ func gateCephHealth(s *snapshot) outcome {
 }
 
 // activeHealthChecks verifies fresh, single-source ceph_health_detail series
-// and cross-checks them against ceph_health_status and, when empty on
-// HEALTH_OK, positive corroboration from the fresh CephCluster CR so absent
-// health-detail telemetry is never misread as "no flags active".
+// and cross-checks the health and active set against the named CephCluster CR
+// even when every detail row is inactive, so absent or stale health-detail
+// telemetry is never misread as "no flags active".
 func activeHealthChecks(s *snapshot) ([]string, error) {
 	statusSmp, healthCode, err := cephHealthStatus(s)
 	if err != nil {
@@ -681,40 +741,25 @@ func activeHealthChecks(s *snapshot) ([]string, error) {
 	if healthCode == 0 && len(active) > 0 {
 		return nil, fmt.Errorf("ceph_health_status=0 (HEALTH_OK) contradicts active %s checks: %s", expr, summarize(active))
 	}
-	if len(active) > 0 {
-		// A partial ceph_health_detail vector could omit a disallowed check.
-		// Rook's CephCluster status.ceph.details is the complete list from
-		// `ceph health detail`; both sources must name the same checks.
-		crHealth, _, crDetails, err := cephClusterHealthCR(s)
-		if err != nil {
-			return nil, fmt.Errorf("cannot prove %s is complete: %w", expr, err)
-		}
-		if want := map[int]string{1: "HEALTH_WARN", 2: "HEALTH_ERR"}[healthCode]; crHealth != want {
-			return nil, fmt.Errorf("ceph_health_status=%d but CephCluster reports %s", healthCode, crHealth)
-		}
-		crChecks := make([]string, 0, len(crDetails))
-		for name := range crDetails {
-			crChecks = append(crChecks, name)
-		}
-		slices.Sort(crChecks)
-		if !slices.Equal(active, crChecks) {
-			return nil, fmt.Errorf("%s active checks %v disagree with CephCluster status.ceph.details %v", expr, active, crChecks)
-		}
-	}
-	if len(samples) == 0 {
-		// Standard Ceph mgr/prometheus emits 0 ceph_health_detail series when
-		// HEALTH_OK. Require positive corroboration from the fresh CephCluster
-		// CR so a dropped/unscraped detail exporter reports Unknown.
-		crHealth, _, crDetails, err := cephClusterHealthCR(s)
-		if err != nil {
+	// Always corroborate against the named CephCluster CR, including when
+	// ceph_health_detail is empty or contains only inactive rows.
+	crHealth, _, crDetails, err := cephClusterHealthCR(s)
+	if err != nil {
+		if len(samples) == 0 {
 			return nil, fmt.Errorf("%s returned no series and CephCluster CR cannot corroborate empty details: %w", expr, err)
 		}
-		if crHealth != "HEALTH_OK" {
-			return nil, fmt.Errorf("%s returned no series while CephCluster reports %s", expr, crHealth)
-		}
-		if len(crDetails) > 0 {
-			return nil, fmt.Errorf("%s returned no series while CephCluster status.ceph.details is non-empty", expr)
-		}
+		return nil, fmt.Errorf("cannot prove %s is complete: %w", expr, err)
+	}
+	if want := map[int]string{0: "HEALTH_OK", 1: "HEALTH_WARN", 2: "HEALTH_ERR"}[healthCode]; crHealth != want {
+		return nil, fmt.Errorf("ceph_health_status=%d but CephCluster reports %s", healthCode, crHealth)
+	}
+	crChecks := make([]string, 0, len(crDetails))
+	for name := range crDetails {
+		crChecks = append(crChecks, name)
+	}
+	slices.Sort(crChecks)
+	if !slices.Equal(active, crChecks) {
+		return nil, fmt.Errorf("%s active checks %v disagree with CephCluster status.ceph.details %v", expr, active, crChecks)
 	}
 	return active, nil
 }
@@ -1197,11 +1242,11 @@ func gateProviderPlacement(s *snapshot) outcome {
 }
 
 func gateCephCapacity(s *snapshot) outcome {
-	usedSmp, err := s.FreshSingle(cephMetricExpr("ceph_cluster_total_used_bytes", s.cfg.Ceph))
+	usedSmp, err := cephFreshSingle(s, "ceph_cluster_total_used_bytes")
 	if err != nil {
 		return unknown(err)
 	}
-	totSmp, err := s.FreshSingle(cephMetricExpr("ceph_cluster_total_bytes", s.cfg.Ceph))
+	totSmp, err := cephFreshSingle(s, "ceph_cluster_total_bytes")
 	if err != nil {
 		return unknown(err)
 	}
@@ -1312,34 +1357,24 @@ func gateCephPools(s *snapshot) outcome {
 		return fail("no Rook Ceph pools found in %s", ns)
 	}
 
-	// Cross-check live pool metadata from Prometheus. When effective size,
+	// Cross-check live pool metadata from Prometheus with the exact same
+	// inventory and exporter binding used by the PG gates. When effective size,
 	// min_size, and CRUSH failure_domain are exposed on ceph_pool_metadata,
 	// validate them and fail on drift; otherwise report desired-spec-only with
 	// operational readiness Unknown rather than overclaiming effective state.
 	metaExpr := cephMetricExpr("ceph_pool_metadata", s.cfg.Ceph)
-	livePools, err := cephFreshVector(s, metaExpr, false)
+	inventory, livePools, err := cephPoolInventorySamples(s)
 	if err != nil {
-		return unknown(fmt.Errorf("desired specs of %d Rook pools match size %d / host failure domain, but live %s is unavailable (operational readiness Unknown): %w",
+		return unknown(fmt.Errorf("desired specs of %d Rook pools match size %d / host failure domain, but live %s inventory is unavailable (operational readiness Unknown): %w",
 			count, size, metaExpr, err))
 	}
-	seenIDs := make(map[string]struct{}, len(livePools))
-	liveNames := make(map[string]struct{}, len(livePools))
+	liveNames := make(map[string]struct{}, len(inventory))
+	for _, name := range inventory {
+		liveNames[name] = struct{}{}
+	}
 	effectiveMissing := false
 	for _, smp := range livePools {
-		poolID := strings.TrimSpace(smp.Labels["pool_id"])
 		poolName := strings.TrimSpace(smp.Labels["name"])
-		if poolID == "" || poolName == "" {
-			return unknown(fmt.Errorf("%s sample missing pool_id or name label", metaExpr))
-		}
-		if _, dup := seenIDs[poolID]; dup {
-			return unknown(fmt.Errorf("%s has duplicate pool_id %q", metaExpr, poolID))
-		}
-		seenIDs[poolID] = struct{}{}
-		if _, dup := liveNames[poolName]; dup {
-			return unknown(fmt.Errorf("%s has duplicate pool name %q", metaExpr, poolName))
-		}
-		liveNames[poolName] = struct{}{}
-
 		if pType := strings.TrimSpace(smp.Labels["type"]); pType != "" && pType != "replicated" {
 			bad = append(bad, fmt.Sprintf("live pool %s has type %q, want replicated", poolName, pType))
 		}
@@ -2230,8 +2265,9 @@ func gateWebhooks(offTargetOnly bool) func(*snapshot) outcome {
 //   - Unready Pods obey UnhealthyPodEvictionPolicy (AlwaysAllow vs default IfHealthyBudget).
 //
 // isRookOSDBudget reports whether b is one of the OSD budgets Rook manages
-// (rook-ceph-osd and its per-failure-domain variants), owned by the
-// CephCluster.
+// (rook-ceph-osd and its per-failure-domain variants), identified by the
+// ceph.rook.io/v1 API, a controller owner reference, and the UID of the live
+// configured CephCluster.
 func isRookOSDBudget(s *snapshot, b *policyv1.PodDisruptionBudget) bool {
 	if s.cfg.Ceph == nil || b.Namespace != s.cfg.Ceph.Namespace {
 		return false
@@ -2239,8 +2275,23 @@ func isRookOSDBudget(s *snapshot, b *policyv1.PodDisruptionBudget) bool {
 	if b.Name != "rook-ceph-osd" && !strings.HasPrefix(b.Name, "rook-ceph-osd-") {
 		return false
 	}
+	cluster, err := liveCephCluster(s)
+	if err != nil {
+		return false
+	}
+	liveUID := cluster.GetUID()
+	if liveUID == "" {
+		return false
+	}
 	for _, o := range b.OwnerReferences {
-		if o.Kind == "CephCluster" && o.Name == s.cfg.Ceph.Cluster {
+		if o.Controller == nil || !*o.Controller {
+			continue
+		}
+		gv, err := schema.ParseGroupVersion(o.APIVersion)
+		if err != nil || gv.Group != "ceph.rook.io" || gv.Version != "v1" {
+			continue
+		}
+		if o.Kind == "CephCluster" && o.Name == s.cfg.Ceph.Cluster && o.UID != "" && o.UID == liveUID {
 			return true
 		}
 	}
@@ -2287,6 +2338,7 @@ func gateTargetPods(s *snapshot) outcome {
 
 	var bad []string
 	checked := 0
+	handoffs := 0
 	for _, p := range targetPods {
 		cls := podClassOf(s, p, singletons)
 		switch cls {
@@ -2320,11 +2372,8 @@ func gateTargetPods(s *snapshot) outcome {
 			if !sel.Matches(labels.Set(p.Labels)) {
 				continue
 			}
-			// Rook hands off its own OSD budgets during a drain. Any other
-			// budget covering an OSD Pod still applies.
-			if isOSD && isRookOSDBudget(s, b) {
-				continue
-			}
+			// Count every matching PDB, including Rook's OSD budget, so an
+			// independent budget overlapping it is still detected.
 			matching = append(matching, b)
 		}
 		if invalidSelector || len(matching) == 0 {
@@ -2342,6 +2391,12 @@ func gateTargetPods(s *snapshot) outcome {
 		}
 
 		b := matching[0]
+		// A sole verified Rook-managed OSD budget is a handoff, not current
+		// evictability: during a drain Rook hands its own OSD budget off.
+		if isOSD && isRookOSDBudget(s, b) {
+			handoffs++
+			continue
+		}
 		if b.Status.ObservedGeneration != b.Generation {
 			bad = append(bad, fmt.Sprintf("%s/%s blocked by stale PDB %s (observedGeneration %d != generation %d)",
 				p.Namespace, p.Name, b.Name, b.Status.ObservedGeneration, b.Generation))
@@ -2372,6 +2427,9 @@ func gateTargetPods(s *snapshot) outcome {
 	}
 	if len(bad) > 0 {
 		return fail("%s", summarize(bad))
+	}
+	if handoffs > 0 {
+		return pass("%d Pods on %s checked; %d OSD Pods rely on a prerequisite Rook OSD budget handoff (not current evictability)", checked, target.Name, handoffs)
 	}
 	return pass("%d Pods on %s can be evicted without breaching a PDB", checked, target.Name)
 }
@@ -2501,53 +2559,88 @@ func gateTargetTalos(s *snapshot) outcome {
 
 // --- cluster-wide recovery ---
 
-// isCreatingContainers reports whether a Pending Pod is bound to a node and
-// only waiting for its containers to start.
-func isCreatingContainers(p *corev1.Pod) bool {
+// podBoundAndScheduled reports whether a Pending Pod is bound to a node and
+// carries the PodScheduled=True condition.
+func podBoundAndScheduled(p *corev1.Pod) bool {
 	if p.Spec.NodeName == "" {
 		return false
 	}
-	scheduled := false
 	for _, c := range p.Status.Conditions {
 		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionTrue {
-			scheduled = true
+			return true
 		}
 	}
-	if !scheduled {
-		return false
+	return false
+}
+
+// pendingCreationState reports whether a bound Pending Pod has positive
+// evidence of container creation. evidence is false when the kubelet has not
+// reported any container startup status yet; creating requires at least one
+// Waiting ContainerCreating/PodInitializing state and no other waiting state.
+func pendingCreationState(p *corev1.Pod) (creating, evidence bool) {
+	statuses := slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses)
+	if len(statuses) == 0 {
+		return false, false
 	}
-	for _, cs := range slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses) {
+	for _, cs := range statuses {
 		if cs.State.Running != nil || cs.State.Terminated != nil {
 			continue
 		}
-		if w := cs.State.Waiting; w == nil || (w.Reason != "ContainerCreating" && w.Reason != "PodInitializing") {
-			return false
+		w := cs.State.Waiting
+		if w == nil || (w.Reason != "ContainerCreating" && w.Reason != "PodInitializing") {
+			return false, true
 		}
+		creating = true
 	}
-	return true
+	return creating, true
 }
 
-// gatePendingPods fails on every Pending Pod, except a bound Pod creating its
-// containers for less than the grace period.
+// gatePendingPods fails on every Pending Pod, except a bound Pod with positive
+// evidence of container creation for less than the grace period.
 func gatePendingPods(s *snapshot) outcome {
 	pods, err := s.Pods()
 	if err != nil {
 		return unknown(err)
 	}
 	now := s.evalTime
-	var bad []string
+	var bad, missingEvidence []string
 	for i := range pods {
 		p := &pods[i]
 		if p.Status.Phase != corev1.PodPending {
 			continue
 		}
-		if isCreatingContainers(p) && now.Sub(p.CreationTimestamp.Time) <= pendingGracePeriod {
+		id := p.Namespace + "/" + p.Name
+		if !podBoundAndScheduled(p) {
+			bad = append(bad, id)
 			continue
 		}
-		bad = append(bad, p.Namespace+"/"+p.Name)
+		created := p.CreationTimestamp.Time
+		if created.IsZero() || created.After(now) {
+			missingEvidence = append(missingEvidence, fmt.Sprintf("%s (invalid creationTimestamp)", id))
+			continue
+		}
+		deadline := created.Add(pendingGracePeriod)
+		if !now.Before(deadline) {
+			bad = append(bad, id)
+			continue
+		}
+		creating, evidence := pendingCreationState(p)
+		if !evidence {
+			missingEvidence = append(missingEvidence, fmt.Sprintf("%s (no container startup status)", id))
+			continue
+		}
+		if !creating {
+			bad = append(bad, id)
+			continue
+		}
+		// The result stops being valid when this Pod's grace period ends.
+		s.noteInput(created, pendingGracePeriod)
 	}
 	if len(bad) > 0 {
 		return fail("Pending Pods (only containers being created get %s of grace): %s", pendingGracePeriod, summarize(bad))
+	}
+	if len(missingEvidence) > 0 {
+		return unknown(fmt.Errorf("Pending Pods without startup evidence: %s", summarize(missingEvidence)))
 	}
 	return pass("no Pending Pods outside a %s container-creation grace", pendingGracePeriod)
 }
