@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"slices"
 	"strings"
+	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	certificatesv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -69,10 +73,12 @@ func (l *loaded[T]) get(load func() (T, error)) (T, error) {
 // snapshot memoizes every source read for one check so all predicates see the
 // same observations and no source is queried twice.
 type snapshot struct {
-	ctx context.Context
-	cfg Config
-	src Sources
-	t   Target
+	ctx      context.Context
+	cfg      Config
+	src      Sources
+	t        Target
+	evalTime time.Time
+	abortErr error
 
 	nodes      loaded[[]corev1.Node]
 	pods       loaded[[]corev1.Pod]
@@ -85,21 +91,55 @@ type snapshot struct {
 	alarms     loaded[[]string]
 	prom       map[string]*loaded[[]Sample]
 	lists      map[string]*loaded[[]unstructured.Unstructured]
+	rsByNS     map[string]*loaded[[]appsv1.ReplicaSet]
+	esByRef    map[ObjectRef]*loaded[[]discoveryv1.EndpointSlice]
 }
 
 func newSnapshot(ctx context.Context, cfg Config, src Sources, t Target) *snapshot {
 	return &snapshot{
-		ctx: ctx, cfg: cfg, src: src, t: t,
-		prom:  map[string]*loaded[[]Sample]{},
-		lists: map[string]*loaded[[]unstructured.Unstructured]{},
+		ctx:      ctx,
+		cfg:      cfg,
+		src:      src,
+		t:        t,
+		evalTime: src.now(),
+		prom:     map[string]*loaded[[]Sample]{},
+		lists:    map[string]*loaded[[]unstructured.Unstructured]{},
+		rsByNS:   map[string]*loaded[[]appsv1.ReplicaSet]{},
+		esByRef:  map[ObjectRef]*loaded[[]discoveryv1.EndpointSlice]{},
 	}
+}
+
+func (s *snapshot) recordErr(err error) error {
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		if s.abortErr == nil {
+			s.abortErr = err
+		}
+	}
+	if s.abortErr == nil && s.ctx.Err() != nil {
+		s.abortErr = s.ctx.Err()
+	}
+	return err
+}
+
+func (s *snapshot) ctxErr() error {
+	if s.abortErr != nil {
+		return s.abortErr
+	}
+	if err := s.ctx.Err(); err != nil {
+		s.abortErr = err
+		return err
+	}
+	return nil
 }
 
 func (s *snapshot) Nodes() ([]corev1.Node, error) {
 	return s.nodes.get(func() ([]corev1.Node, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
 		var l corev1.NodeList
 		if err := s.src.Kube.List(s.ctx, &l); err != nil {
-			return nil, fmt.Errorf("list nodes: %w", err)
+			return nil, s.recordErr(fmt.Errorf("list nodes: %w", err))
 		}
 		if len(l.Items) == 0 {
 			return nil, errors.New("list nodes: 0 nodes returned")
@@ -108,9 +148,9 @@ func (s *snapshot) Nodes() ([]corev1.Node, error) {
 	})
 }
 
-// TargetNode returns the Kubernetes Node whose InternalIP or ExternalIP equals
-// the target's Talos endpoint address.
-func (s *snapshot) TargetNode() (*corev1.Node, error) {
+// NodeByIP returns the unique Kubernetes Node whose InternalIP or ExternalIP
+// equals ip.
+func (s *snapshot) NodeByIP(ip string) (*corev1.Node, error) {
 	nodes, err := s.Nodes()
 	if err != nil {
 		return nil, err
@@ -118,25 +158,38 @@ func (s *snapshot) TargetNode() (*corev1.Node, error) {
 	var match *corev1.Node
 	for i := range nodes {
 		for _, a := range nodes[i].Status.Addresses {
-			if (a.Type == corev1.NodeInternalIP || a.Type == corev1.NodeExternalIP) && a.Address == s.t.IP {
+			if (a.Type == corev1.NodeInternalIP || a.Type == corev1.NodeExternalIP) && a.Address == ip {
 				if match != nil && match.Name != nodes[i].Name {
-					return nil, fmt.Errorf("nodes %q and %q both report address %s", match.Name, nodes[i].Name, s.t.IP)
+					return nil, fmt.Errorf("nodes %q and %q both report address %s", match.Name, nodes[i].Name, ip)
 				}
 				match = &nodes[i]
 			}
 		}
 	}
 	if match == nil {
-		return nil, fmt.Errorf("no Kubernetes node reports address %s for %s", s.t.IP, s.t.Name)
+		return nil, fmt.Errorf("no Kubernetes node reports address %s", ip)
 	}
 	return match, nil
 }
 
+// TargetNode returns the Kubernetes Node whose InternalIP or ExternalIP equals
+// the target's Talos endpoint address.
+func (s *snapshot) TargetNode() (*corev1.Node, error) {
+	n, err := s.NodeByIP(s.t.IP)
+	if err != nil {
+		return nil, fmt.Errorf("%w for %s", err, s.t.Name)
+	}
+	return n, nil
+}
+
 func (s *snapshot) Pods() ([]corev1.Pod, error) {
 	return s.pods.get(func() ([]corev1.Pod, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
 		var l corev1.PodList
 		if err := s.src.Kube.List(s.ctx, &l); err != nil {
-			return nil, fmt.Errorf("list pods: %w", err)
+			return nil, s.recordErr(fmt.Errorf("list pods: %w", err))
 		}
 		return l.Items, nil
 	})
@@ -144,9 +197,12 @@ func (s *snapshot) Pods() ([]corev1.Pod, error) {
 
 func (s *snapshot) PDBs() ([]policyv1.PodDisruptionBudget, error) {
 	return s.pdbs.get(func() ([]policyv1.PodDisruptionBudget, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
 		var l policyv1.PodDisruptionBudgetList
 		if err := s.src.Kube.List(s.ctx, &l); err != nil {
-			return nil, fmt.Errorf("list PodDisruptionBudgets: %w", err)
+			return nil, s.recordErr(fmt.Errorf("list PodDisruptionBudgets: %w", err))
 		}
 		return l.Items, nil
 	})
@@ -154,9 +210,12 @@ func (s *snapshot) PDBs() ([]policyv1.PodDisruptionBudget, error) {
 
 func (s *snapshot) CSRs() ([]certificatesv1.CertificateSigningRequest, error) {
 	return s.csrs.get(func() ([]certificatesv1.CertificateSigningRequest, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
 		var l certificatesv1.CertificateSigningRequestList
 		if err := s.src.Kube.List(s.ctx, &l); err != nil {
-			return nil, fmt.Errorf("list CertificateSigningRequests: %w", err)
+			return nil, s.recordErr(fmt.Errorf("list CertificateSigningRequests: %w", err))
 		}
 		return l.Items, nil
 	})
@@ -164,9 +223,12 @@ func (s *snapshot) CSRs() ([]certificatesv1.CertificateSigningRequest, error) {
 
 func (s *snapshot) Namespaces() ([]corev1.Namespace, error) {
 	return s.namespaces.get(func() ([]corev1.Namespace, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
 		var l corev1.NamespaceList
 		if err := s.src.Kube.List(s.ctx, &l); err != nil {
-			return nil, fmt.Errorf("list namespaces: %w", err)
+			return nil, s.recordErr(fmt.Errorf("list namespaces: %w", err))
 		}
 		return l.Items, nil
 	})
@@ -174,44 +236,163 @@ func (s *snapshot) Namespaces() ([]corev1.Namespace, error) {
 
 func (s *snapshot) VolumeAttachments() ([]storagev1.VolumeAttachment, error) {
 	return s.vas.get(func() ([]storagev1.VolumeAttachment, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
 		var l storagev1.VolumeAttachmentList
 		if err := s.src.Kube.List(s.ctx, &l); err != nil {
-			return nil, fmt.Errorf("list VolumeAttachments: %w", err)
+			return nil, s.recordErr(fmt.Errorf("list VolumeAttachments: %w", err))
 		}
 		return l.Items, nil
 	})
 }
 
-// ReadyEndpoints counts ready endpoints across the EndpointSlices of a Service.
-func (s *snapshot) ReadyEndpoints(ref ObjectRef) (int, error) {
-	var l discoveryv1.EndpointSliceList
-	if err := s.src.Kube.List(s.ctx, &l, client.InNamespace(ref.Namespace),
-		client.MatchingLabels{discoveryv1.LabelServiceName: ref.Name}); err != nil {
-		return 0, fmt.Errorf("list EndpointSlices for %s: %w", ref, err)
+func (s *snapshot) ReplicaSets(namespace string) ([]appsv1.ReplicaSet, error) {
+	l, ok := s.rsByNS[namespace]
+	if !ok {
+		l = &loaded[[]appsv1.ReplicaSet]{}
+		s.rsByNS[namespace] = l
 	}
-	n := 0
-	for _, sl := range l.Items {
+	return l.get(func() ([]appsv1.ReplicaSet, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
+		var rsl appsv1.ReplicaSetList
+		if err := s.src.Kube.List(s.ctx, &rsl, client.InNamespace(namespace)); err != nil {
+			return nil, s.recordErr(fmt.Errorf("list ReplicaSets in %s: %w", namespace, err))
+		}
+		return rsl.Items, nil
+	})
+}
+
+func (s *snapshot) EndpointSlices(ref ObjectRef) ([]discoveryv1.EndpointSlice, error) {
+	l, ok := s.esByRef[ref]
+	if !ok {
+		l = &loaded[[]discoveryv1.EndpointSlice]{}
+		s.esByRef[ref] = l
+	}
+	return l.get(func() ([]discoveryv1.EndpointSlice, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
+		var esl discoveryv1.EndpointSliceList
+		if err := s.src.Kube.List(s.ctx, &esl, client.InNamespace(ref.Namespace),
+			client.MatchingLabels{discoveryv1.LabelServiceName: ref.Name}); err != nil {
+			return nil, s.recordErr(fmt.Errorf("list EndpointSlices for %s: %w", ref, err))
+		}
+		return esl.Items, nil
+	})
+}
+
+type endpointSummary struct {
+	ReadyTotal          int
+	VerifiedOffTarget   int
+	VerifiedOnTarget    int
+	UnprovablePlacement int
+	UnprovableReasons   []string
+}
+
+// AnalyzeEndpoints classifies every Ready, non-terminating endpoint of ref
+// into verified off-target, verified on-target, or unprovable placement.
+func (s *snapshot) AnalyzeEndpoints(ref ObjectRef) (endpointSummary, error) {
+	target, err := s.TargetNode()
+	if err != nil {
+		return endpointSummary{}, err
+	}
+	slicesList, err := s.EndpointSlices(ref)
+	if err != nil {
+		return endpointSummary{}, err
+	}
+	pods, err := s.Pods()
+	if err != nil {
+		return endpointSummary{}, err
+	}
+	podByKey := make(map[ObjectRef]*corev1.Pod, len(pods))
+	for i := range pods {
+		p := &pods[i]
+		podByKey[ObjectRef{Namespace: p.Namespace, Name: p.Name}] = p
+	}
+
+	var sum endpointSummary
+	for _, sl := range slicesList {
 		for _, ep := range sl.Endpoints {
 			// A nil ready condition means ready (discovery.k8s.io/v1 API docs).
-			if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
-				n++
+			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
+				continue
+			}
+			if ep.Conditions.Terminating != nil && *ep.Conditions.Terminating {
+				continue
+			}
+
+			var epNode string
+			if ep.NodeName != nil {
+				epNode = strings.TrimSpace(*ep.NodeName)
+			}
+
+			var resolvedNode string
+			var unprovable string
+			if ep.TargetRef != nil && ep.TargetRef.Kind == "Pod" {
+				ns := ep.TargetRef.Namespace
+				if ns == "" {
+					ns = ref.Namespace
+				}
+				podRef := ObjectRef{Namespace: ns, Name: ep.TargetRef.Name}
+				pod, found := podByKey[podRef]
+				if !found {
+					unprovable = fmt.Sprintf("endpoint target Pod %s not found", podRef)
+				} else if ep.TargetRef.UID != "" && pod.UID != "" && ep.TargetRef.UID != pod.UID {
+					unprovable = fmt.Sprintf("endpoint target Pod %s UID mismatch", podRef)
+				} else if !pod.DeletionTimestamp.IsZero() || isTerminated(pod) || !isPodReady(pod) {
+					// Stale EndpointSlice referencing a terminating or unready Pod.
+					continue
+				} else if pod.Spec.NodeName == "" {
+					unprovable = fmt.Sprintf("endpoint target Pod %s has no nodeName", podRef)
+				} else if epNode != "" && epNode != pod.Spec.NodeName {
+					unprovable = fmt.Sprintf("endpoint nodeName %q disagrees with Pod %s nodeName %q", epNode, podRef, pod.Spec.NodeName)
+				} else if pod.Status.HostIP != "" && s.t.IP != "" && pod.Status.HostIP == s.t.IP && pod.Spec.NodeName != target.Name {
+					unprovable = fmt.Sprintf("endpoint Pod %s hostIP %s matches target IP on node %q", podRef, pod.Status.HostIP, pod.Spec.NodeName)
+				} else {
+					resolvedNode = pod.Spec.NodeName
+				}
+			} else if epNode != "" {
+				resolvedNode = epNode
+			} else {
+				unprovable = "endpoint has neither nodeName nor Pod targetRef"
+			}
+
+			sum.ReadyTotal++
+			switch {
+			case unprovable != "":
+				sum.UnprovablePlacement++
+				sum.UnprovableReasons = append(sum.UnprovableReasons, unprovable)
+			case resolvedNode == target.Name:
+				sum.VerifiedOnTarget++
+			default:
+				sum.VerifiedOffTarget++
 			}
 		}
 	}
-	return n, nil
+	return sum, nil
 }
 
 func (s *snapshot) EtcdAll() (EtcdObservation, error) {
 	return s.etcdAll.get(func() (EtcdObservation, error) {
+		if err := s.ctxErr(); err != nil {
+			return EtcdObservation{}, err
+		}
 		if s.src.Talos == nil {
 			return EtcdObservation{}, errors.New("no Talos reader configured")
 		}
-		return s.src.Talos.Etcd(s.ctx, s.t.etcdEndpointList(false))
+		obs, err := s.src.Talos.Etcd(s.ctx, s.t.etcdEndpointList(false))
+		return obs, s.recordErr(err)
 	})
 }
 
 func (s *snapshot) EtcdSurvivors() (EtcdObservation, error) {
 	return s.etcdSurv.get(func() (EtcdObservation, error) {
+		if err := s.ctxErr(); err != nil {
+			return EtcdObservation{}, err
+		}
 		if s.src.Talos == nil {
 			return EtcdObservation{}, errors.New("no Talos reader configured")
 		}
@@ -219,20 +400,25 @@ func (s *snapshot) EtcdSurvivors() (EtcdObservation, error) {
 		if len(eps) == 0 {
 			return EtcdObservation{}, errors.New("no etcd endpoints besides the target")
 		}
-		return s.src.Talos.Etcd(s.ctx, eps)
+		obs, err := s.src.Talos.Etcd(s.ctx, eps)
+		return obs, s.recordErr(err)
 	})
 }
 
 func (s *snapshot) EtcdAlarms() ([]string, error) {
 	return s.alarms.get(func() ([]string, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
 		if s.src.Talos == nil {
 			return nil, errors.New("no Talos reader configured")
 		}
-		return s.src.Talos.EtcdAlarms(s.ctx, s.t.etcdEndpointList(false))
+		alarms, err := s.src.Talos.EtcdAlarms(s.ctx, s.t.etcdEndpointList(false))
+		return alarms, s.recordErr(err)
 	})
 }
 
-// Query runs and memoizes a Prometheus instant query.
+// Query runs and memoizes a Prometheus instant query evaluated at s.evalTime.
 func (s *snapshot) Query(q string) ([]Sample, error) {
 	l, ok := s.prom[q]
 	if !ok {
@@ -240,40 +426,125 @@ func (s *snapshot) Query(q string) ([]Sample, error) {
 		s.prom[q] = l
 	}
 	return l.get(func() ([]Sample, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
 		if s.src.Prom == nil {
 			return nil, errors.New("no Prometheus source configured")
 		}
-		return s.src.Prom.Query(s.ctx, q)
+		samples, err := s.src.Prom.Query(s.ctx, q, s.evalTime)
+		return samples, s.recordErr(err)
 	})
 }
 
-// Scalar runs a query that must return exactly one sample.
-func (s *snapshot) Scalar(q string) (float64, error) {
-	samples, err := s.Query(q)
+// FreshVector evaluates expr and timestamp(expr) at s.evalTime, verifies a
+// 1-to-1 full-label-identity match with no duplicates, rejects NaN/Inf and
+// future or stale timestamps, and returns the verified samples.
+func (s *snapshot) FreshVector(expr string, allowEmpty bool) ([]Sample, error) {
+	vals, err := s.Query(expr)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if len(samples) != 1 {
-		return 0, fmt.Errorf("query %q returned %d samples, want 1", q, len(samples))
+	tsSamples, err := s.Query(fmt.Sprintf("timestamp(%s)", expr))
+	if err != nil {
+		return nil, fmt.Errorf("freshness of %s: %w", expr, err)
 	}
-	return samples[0].Value, nil
+	if len(vals) == 0 && len(tsSamples) == 0 {
+		if !allowEmpty {
+			return nil, fmt.Errorf("%s returned no samples", expr)
+		}
+		return nil, nil
+	}
+	if len(vals) != len(tsSamples) {
+		return nil, fmt.Errorf("%s returned %d value samples but %d timestamp samples", expr, len(vals), len(tsSamples))
+	}
+
+	tsByID := make(map[string]float64, len(tsSamples))
+	for _, ts := range tsSamples {
+		if math.IsNaN(ts.Value) || math.IsInf(ts.Value, 0) {
+			return nil, fmt.Errorf("%s has non-finite timestamp", expr)
+		}
+		id := seriesIdentity(ts.Labels)
+		if _, dup := tsByID[id]; dup {
+			return nil, fmt.Errorf("%s has duplicate timestamp series identity %s", expr, id)
+		}
+		tsByID[id] = ts.Value
+	}
+
+	evalUnix := float64(s.evalTime.UnixNano()) / 1e9
+	maxAge := s.cfg.MaxSampleAge.Seconds()
+	seen := make(map[string]struct{}, len(vals))
+	for _, v := range vals {
+		if math.IsNaN(v.Value) || math.IsInf(v.Value, 0) {
+			return nil, fmt.Errorf("%s has non-finite sample value", expr)
+		}
+		id := seriesIdentity(v.Labels)
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("%s has duplicate series identity %s", expr, id)
+		}
+		seen[id] = struct{}{}
+		tsVal, ok := tsByID[id]
+		if !ok {
+			return nil, fmt.Errorf("%s value series %s is missing matching timestamp sample", expr, id)
+		}
+		age := evalUnix - tsVal
+		if age < 0 {
+			return nil, fmt.Errorf("%s has future sample timestamp (%.1fs ahead of evaluation time)", expr, -age)
+		}
+		if age > maxAge {
+			return nil, fmt.Errorf("%s sample %s is %.0fs old (limit %.0fs)", expr, id, age, maxAge)
+		}
+	}
+	return vals, nil
 }
 
-// Fresh reports an error unless the newest scrape of metric is younger than
-// cfg.MaxSampleAge. A metric with no samples is never fresh.
-func (s *snapshot) Fresh(metric string) error {
-	age, err := s.Scalar(fmt.Sprintf("min(time() - timestamp(%s))", metric))
+// FreshSingle evaluates expr with FreshVector and requires exactly one sample.
+func (s *snapshot) FreshSingle(expr string) (Sample, error) {
+	samples, err := s.FreshVector(expr, false)
 	if err != nil {
-		return fmt.Errorf("freshness of %s: %w", metric, err)
+		return Sample{}, err
 	}
-	if limit := s.cfg.MaxSampleAge.Seconds(); age > limit {
-		return fmt.Errorf("%s is %.0fs old (limit %.0fs)", metric, age, limit)
+	if len(samples) != 1 {
+		return Sample{}, fmt.Errorf("%s returned %d samples, want 1", expr, len(samples))
 	}
-	return nil
+	return samples[0], nil
+}
+
+// seriesIdentity builds a canonical key from every label except __name__.
+func seriesIdentity(labels map[string]string) string {
+	if len(labels) == 0 {
+		return "{}"
+	}
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		if k == "__name__" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%q=%q", k, labels[k]))
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+// sourceIdentity extracts scrape-source labels used to verify companion
+// singleton series originate from the same exporter/target.
+func sourceIdentity(labels map[string]string) string {
+	sourceKeys := []string{"cluster", "endpoint", "instance", "job", "namespace", "pod", "service"}
+	var parts []string
+	for _, k := range sourceKeys {
+		if v, ok := labels[k]; ok {
+			parts = append(parts, fmt.Sprintf("%q=%q", k, v))
+		}
+	}
+	return "{" + strings.Join(parts, ",") + "}"
 }
 
 // List lists unstructured objects of gvk (Kind without the List suffix),
-// optionally in one namespace. ok is false when the API is not served.
+// optionally in one namespace. served is false when the API is not served.
 func (s *snapshot) List(gvk schema.GroupVersionKind, namespace string) (items []unstructured.Unstructured, served bool, err error) {
 	key := gvk.String() + "|" + namespace
 	l, ok := s.lists[key]
@@ -282,6 +553,9 @@ func (s *snapshot) List(gvk schema.GroupVersionKind, namespace string) (items []
 		s.lists[key] = l
 	}
 	items, err = l.get(func() ([]unstructured.Unstructured, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
 		var ul unstructured.UnstructuredList
 		ul.SetGroupVersionKind(schema.GroupVersionKind{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind + "List"})
 		var opts []client.ListOption
@@ -289,7 +563,7 @@ func (s *snapshot) List(gvk schema.GroupVersionKind, namespace string) (items []
 			opts = append(opts, client.InNamespace(namespace))
 		}
 		if err := s.src.Kube.List(s.ctx, &ul, opts...); err != nil {
-			return nil, err
+			return nil, s.recordErr(err)
 		}
 		return ul.Items, nil
 	})
@@ -300,6 +574,14 @@ func (s *snapshot) List(gvk schema.GroupVersionKind, namespace string) (items []
 		return nil, true, fmt.Errorf("list %s: %w", gvk.Kind, err)
 	}
 	return items, true, nil
+}
+
+func endpointHost(ep string) string {
+	host, _, err := net.SplitHostPort(ep)
+	if err == nil {
+		return host
+	}
+	return strings.Trim(ep, "[]")
 }
 
 func isPodReady(p *corev1.Pod) bool {

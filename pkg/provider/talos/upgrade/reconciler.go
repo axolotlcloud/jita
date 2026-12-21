@@ -18,10 +18,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
@@ -123,12 +126,11 @@ type Reconciler struct {
 	// CheckK8sNodes controls whether Kubernetes Node Ready checks run during
 	// pre-flight and post-node health gates. Defaults to true when nil.
 	CheckK8sNodes *bool
-	// PromQuerier, LogProber, and HTTPProber override the read-only sources
-	// of maintenance checks (tests). When nil, the Prometheus and log sources
-	// go through the API server with KubeConfig.
+	// PromQuerier and LogProber override the read-only sources of maintenance
+	// checks (tests). When nil, the Prometheus and log sources go through the
+	// API server with KubeConfig.
 	PromQuerier maintenance.PromQuerier
 	LogProber   maintenance.LogProber
-	HTTPProber  maintenance.HTTPProber
 
 	mu                 sync.Mutex
 	active             map[cancelKey]context.CancelFunc
@@ -585,14 +587,70 @@ func (r *Reconciler) registerActive(upgradeUID, accessRequestUID types.UID, pare
 	return opCtx, cleanup
 }
 
-// SetupWithManager registers the TalosUpgrade reconciler and maps AccessRequest
-// updates to their bound TalosUpgrade so approvals and revocations trigger
-// immediate reconciliation.
+// SetupWithManager registers two isolated controllers over TalosUpgrade:
+//   - "talosupgrade" runs with MaxConcurrentReconciles=1 and reconciles all
+//     fenced/mutating operations serially.
+//   - "talosupgrade-maintenance-check" runs read-only maintenance checks on a
+//     separate worker pool so a slow or blocked read-only source cannot starve
+//     fenced write reconciliations without raising write concurrency.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.TalosUpgrade{}).
+	isMaintObj := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		u, ok := obj.(*v1alpha1.TalosUpgrade)
+		return ok && isMaintenanceCheck(u)
+	})
+	isWriteObj := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		u, ok := obj.(*v1alpha1.TalosUpgrade)
+		return ok && !isMaintenanceCheck(u)
+	})
+
+	if err := ctrl.NewControllerManagedBy(mgr).
+		Named("talosupgrade").
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: 1}).
+		For(&v1alpha1.TalosUpgrade{}, builder.WithPredicates(isWriteObj)).
 		Watches(&v1alpha1.AccessRequest{}, handler.EnqueueRequestsFromMapFunc(r.mapAccessRequest)).
-		Complete(r)
+		Complete(reconcile.Func(r.reconcileWriteOnly)); err != nil {
+		return err
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("talosupgrade-maintenance-check").
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: 2}).
+		For(&v1alpha1.TalosUpgrade{}, builder.WithPredicates(isMaintObj)).
+		Watches(&v1alpha1.AccessRequest{}, handler.EnqueueRequestsFromMapFunc(r.mapAccessRequest)).
+		Complete(reconcile.Func(r.reconcileMaintenanceOnly))
+}
+
+func (r *Reconciler) reconcileWriteOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.UpgradeNamespace != "" && req.Namespace != r.UpgradeNamespace {
+		return ctrl.Result{}, nil
+	}
+	var u v1alpha1.TalosUpgrade
+	if err := r.reader().Get(ctx, req.NamespacedName, &u); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if isMaintenanceCheck(&u) {
+		return ctrl.Result{}, nil
+	}
+	return r.Reconcile(ctx, req)
+}
+
+func (r *Reconciler) reconcileMaintenanceOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.UpgradeNamespace != "" && req.Namespace != r.UpgradeNamespace {
+		return ctrl.Result{}, nil
+	}
+	var u v1alpha1.TalosUpgrade
+	if err := r.reader().Get(ctx, req.NamespacedName, &u); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if !isMaintenanceCheck(&u) {
+		return ctrl.Result{}, nil
+	}
+	return r.Reconcile(ctx, req)
 }
 
 func (r *Reconciler) mapAccessRequest(_ context.Context, obj client.Object) []reconcile.Request {

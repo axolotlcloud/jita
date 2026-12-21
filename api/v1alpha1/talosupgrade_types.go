@@ -420,8 +420,15 @@ type TalosMaintenanceStatus struct {
 	// +optional
 	KubeNodeUID types.UID `json:"kubeNodeUID,omitempty"`
 	// +optional
-	KubeNodeIP string      `json:"kubeNodeIP,omitempty"`
+	KubeNodeIP string `json:"kubeNodeIP,omitempty"`
+	// ObservedAt is when the check's observation interval began and the common
+	// evaluation timestamp used for Prometheus instant queries.
 	ObservedAt metav1.Time `json:"observedAt"`
+	// ObservedFinishedAt is when the last read-only source finished during
+	// this check, forming the observation interval [observedAt,
+	// observedFinishedAt].
+	// +optional
+	ObservedFinishedAt *metav1.Time `json:"observedFinishedAt,omitempty"`
 	// +optional
 	Pods *TalosMaintenancePodSummary `json:"pods,omitempty"`
 	// +optional

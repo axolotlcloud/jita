@@ -54,12 +54,17 @@ func advisory(name string, eval func(*snapshot) outcome) gate {
 }
 
 // Evaluate runs every predicate against the live cluster for target t and
-// returns the result. It only reads.
-func Evaluate(ctx context.Context, cfg Config, src Sources, t Target) *v1alpha1.TalosMaintenanceStatus {
+// returns the result. It only reads. If ctx is canceled or exceeds its
+// deadline during evaluation, Evaluate aborts immediately and returns that
+// context error instead of a partial status.
+func Evaluate(ctx context.Context, cfg Config, src Sources, t Target) (*v1alpha1.TalosMaintenanceStatus, error) {
 	s := newSnapshot(ctx, cfg, src, t)
+	if err := s.ctxErr(); err != nil {
+		return nil, err
+	}
 	st := &v1alpha1.TalosMaintenanceStatus{
 		Node:       t.Name,
-		ObservedAt: metav1.NewTime(src.now()),
+		ObservedAt: metav1.NewTime(s.evalTime),
 	}
 	if n, err := s.TargetNode(); err == nil {
 		st.KubeNodeName = n.Name
@@ -68,6 +73,9 @@ func Evaluate(ctx context.Context, cfg Config, src Sources, t Target) *v1alpha1.
 		if sum, err := podSummary(s, n.Name); err == nil {
 			st.Pods = sum
 		}
+	}
+	if err := s.ctxErr(); err != nil {
+		return nil, err
 	}
 	for _, p := range []struct {
 		name  v1alpha1.TalosMaintenancePredicateName
@@ -78,15 +86,30 @@ func Evaluate(ctx context.Context, cfg Config, src Sources, t Target) *v1alpha1.
 		{v1alpha1.TalosMaintenanceSafeToUncordon, safeToUncordonGates(cfg)},
 		{v1alpha1.TalosMaintenanceRestored, restoredGates(cfg)},
 	} {
-		st.Predicates = append(st.Predicates, runPredicate(s, p.name, p.gates))
+		pred, err := runPredicate(s, p.name, p.gates)
+		if err != nil {
+			return nil, err
+		}
+		st.Predicates = append(st.Predicates, pred)
 	}
-	return st
+	if err := s.ctxErr(); err != nil {
+		return nil, err
+	}
+	finished := metav1.NewTime(src.now())
+	st.ObservedFinishedAt = &finished
+	return st, nil
 }
 
-func runPredicate(s *snapshot, name v1alpha1.TalosMaintenancePredicateName, gates []gate) v1alpha1.TalosMaintenancePredicate {
+func runPredicate(s *snapshot, name v1alpha1.TalosMaintenancePredicateName, gates []gate) (v1alpha1.TalosMaintenancePredicate, error) {
 	pred := v1alpha1.TalosMaintenancePredicate{Name: name, Passed: true}
 	for _, g := range gates {
+		if err := s.ctxErr(); err != nil {
+			return v1alpha1.TalosMaintenancePredicate{}, err
+		}
 		o := g.eval(s)
+		if err := s.ctxErr(); err != nil {
+			return v1alpha1.TalosMaintenancePredicate{}, err
+		}
 		// A skipped gate never stands in for a blocking pass.
 		if g.blocking && o.result != v1alpha1.TalosGatePass {
 			pred.Passed = false
@@ -98,7 +121,7 @@ func runPredicate(s *snapshot, name v1alpha1.TalosMaintenancePredicateName, gate
 			Message:  truncate(o.msg),
 		})
 	}
-	return pred
+	return pred, nil
 }
 
 func truncate(msg string) string {
@@ -133,7 +156,7 @@ func Summary(st *v1alpha1.TalosMaintenanceStatus) string {
 
 func preDisruptionGates(cfg Config) []gate {
 	g := []gate{
-		blocking("etcd-members", gateEtcdMembers),
+		blocking("etcd-members", gateEtcdMembers(true)),
 		blocking("etcd-alarms", gateEtcdAlarms),
 		blocking("nodes", gateNodes),
 		blocking("apiservers", gateAPIServers),
@@ -155,7 +178,7 @@ func preDisruptionGates(cfg Config) []gate {
 		}
 		g = append(g, advisory("ceph-balancer", func(*snapshot) outcome {
 			return outcome{v1alpha1.TalosGateUnknown,
-				"no read-only source for the balancer state; confirm `ceph balancer status` reports active: false"}
+				"unverified (manual runbook check): no read-only source for the balancer state; confirm `ceph balancer status` reports active: false"}
 		}))
 	}
 	if cfg.CNPG != nil {
@@ -165,7 +188,13 @@ func preDisruptionGates(cfg Config) []gate {
 		g = append(g, blocking("argocd-sync", gateArgoSync), blocking("argocd-health", gateArgoHealth))
 	}
 	if cfg.Mesh != nil {
-		g = append(g, blocking("mesh-daemonsets", gateMeshDaemonSets), blocking("mesh-enrollment", gateMeshEnrollment))
+		g = append(g,
+			blocking("mesh-daemonsets", gateMeshDaemonSets),
+			blocking("mesh-enrollment", gateMeshEnrollment),
+			advisory("mesh-live-traffic", func(*snapshot) outcome {
+				return skipped("unverified (manual runbook check): ambient redirection annotation does not verify live mesh data-plane traffic")
+			}),
+		)
 	}
 	if cfg.BGP != nil {
 		g = append(g, blocking("bgp", gateBGP(false)))
@@ -177,11 +206,11 @@ func preDisruptionGates(cfg Config) []gate {
 		g = append(g, blocking("workloads", gateWorkloadsFull(false)), advisory("workloads-advisory", gateWorkloadsFull(true)))
 	}
 	if len(cfg.Webhooks) > 0 {
-		g = append(g, blocking("webhooks", gateWebhooks))
+		g = append(g, blocking("webhooks", gateWebhooks(false)))
 	}
 	g = append(g,
 		blocking("target-pods", gateTargetPods),
-		advisory("target-cnpg-handoff", gateCNPGHandOff),
+		blocking("target-cnpg-handoff", gateCNPGHandOff),
 		blocking("target-vmis", gateTargetVMIs),
 		blocking("recent-crashes", gateRecentCrashes),
 	)
@@ -205,13 +234,10 @@ func windowGates(cfg Config) []gate {
 		g = append(g, blocking("workloads-window", gateWorkloadsWindow))
 	}
 	if len(cfg.Webhooks) > 0 {
-		g = append(g, blocking("webhooks", gateWebhooks))
+		g = append(g, blocking("webhooks", gateWebhooks(true)))
 	}
 	if cfg.CNPG != nil {
 		g = append(g, blocking("cnpg-rw-endpoints", gateCNPGRWEndpoints))
-	}
-	if len(cfg.HTTPProbes) > 0 {
-		g = append(g, blocking("http-probes", gateHTTPProbes))
 	}
 	return g
 }
@@ -219,13 +245,13 @@ func windowGates(cfg Config) []gate {
 func safeToUncordonGates(cfg Config) []gate {
 	g := []gate{
 		advisory("boot-proof", func(*snapshot) outcome {
-			return skipped("check only: no reboot was dispatched, so there is no boot proof to compare")
+			return skipped("unverified (manual runbook check): read-only check dispatches no reboot, so boot proof rotation is not verified here")
 		}),
 		blocking("target-ready", gateTargetReady),
 		blocking("target-kubelet-tls", gateTargetKubeletTLS),
 		blocking("target-talos", gateTargetTalos),
 		blocking("target-apiserver", gateTargetAPIServer),
-		blocking("etcd-members", gateEtcdMembers),
+		blocking("etcd-members", gateEtcdMembers(false)),
 		blocking("target-csrs", gateCSRs(true)),
 	}
 	if len(cfg.NodeAgents) > 0 {
@@ -259,7 +285,13 @@ func restoredGates(cfg Config) []gate {
 		blocking("volume-attachments", gateVolumeAttachments),
 	)
 	if cfg.Mesh != nil {
-		g = append(g, blocking("mesh-daemonsets", gateMeshDaemonSets), blocking("mesh-enrollment", gateMeshEnrollment))
+		g = append(g,
+			blocking("mesh-daemonsets", gateMeshDaemonSets),
+			blocking("mesh-enrollment", gateMeshEnrollment),
+			advisory("mesh-live-traffic", func(*snapshot) outcome {
+				return skipped("unverified (manual runbook check): ambient redirection annotation does not verify live mesh data-plane traffic")
+			}),
+		)
 	}
 	if cfg.CNPG != nil {
 		g = append(g, blocking("cnpg", gateCNPG))
@@ -275,9 +307,6 @@ func restoredGates(cfg Config) []gate {
 	}
 	if len(cfg.LiveMigrateVMIs) > 0 {
 		g = append(g, blocking("vmis", gateVMIsFinal))
-	}
-	if len(cfg.HTTPProbes) > 0 {
-		g = append(g, blocking("http-probes", gateHTTPProbes))
 	}
 	g = append(g, blocking("recent-crashes", gateRecentCrashes))
 	return g

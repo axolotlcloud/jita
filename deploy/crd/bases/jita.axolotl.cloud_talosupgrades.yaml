@@ -583,6 +583,16 @@ spec:
                   node:
                     type: string
                   observedAt:
+                    description: |-
+                      ObservedAt is when the check's observation interval began and the common
+                      evaluation timestamp used for Prometheus instant queries.
+                    format: date-time
+                    type: string
+                  observedFinishedAt:
+                    description: |-
+                      ObservedFinishedAt is when the last read-only source finished during
+                      this check, forming the observation interval [observedAt,
+                      observedFinishedAt].
                     format: date-time
                     type: string
                   pods:

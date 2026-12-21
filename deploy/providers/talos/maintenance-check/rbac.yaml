@@ -50,6 +50,12 @@ rules:
       - daemonsets
     verbs:
       - get
+  - apiGroups:
+      - apps
+    resources:
+      - replicasets
+    verbs:
+      - list
   # Gate sources for the optional config.maintenance blocks. A missing API
   # turns its gates Unknown; these rules grant nothing if the CRD is absent.
   - apiGroups:
@@ -86,8 +92,31 @@ rules:
     verbs:
       - get
       - list
-  # Prometheus instant queries through the API server's service proxy. Change
-  # the name if config.maintenance.prometheus.service differs.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jita-talos-provider-maintenance-check
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jita-talos-provider-maintenance-check
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system
+---
+# Prometheus instant queries through the API server's service proxy, scoped to
+# the configured Prometheus namespace. Kubernetes RBAC cannot restrict the
+# proxied URL suffix beyond resourceNames, so this grants GET on any path of
+# the named Service in monitoring. Update namespace and resourceNames if
+# config.maintenance.prometheus differs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-provider-maintenance-check-prometheus
+  namespace: monitoring
+rules:
   - apiGroups:
       - ""
     resources:
@@ -98,13 +127,14 @@ rules:
       - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
-  name: jita-talos-provider-maintenance-check
+  name: jita-talos-provider-maintenance-check-prometheus
+  namespace: monitoring
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: jita-talos-provider-maintenance-check
+  kind: Role
+  name: jita-talos-provider-maintenance-check-prometheus
 subjects:
   - kind: ServiceAccount
     name: jita-talos-provider

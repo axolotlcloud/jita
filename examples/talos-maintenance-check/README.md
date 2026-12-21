@@ -11,5 +11,6 @@ These files are samples, not part of `examples/kustomization.yaml`. See
   alerts don't depend on jita's own processes. Give kube-state-metrics
   `list`/`watch` on `talosupgrades.jita.axolotl.cloud`.
 - `prometheusrule.yaml`: alerts for a stuck or failed check and for losing
-  kube-state-metrics. Route them to a channel that reaches you off-cluster,
-  and test that route before relying on it.
+  kube-state-metrics. Verify the exported kube-state-metrics label names and
+  `up{job=...}` selector against your cluster, route alerts to a channel that
+  reaches you off-cluster, and test that route before relying on it.

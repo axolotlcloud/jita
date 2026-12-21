@@ -942,6 +942,10 @@ func (in *TalosMaintenanceSpec) DeepCopy() *TalosMaintenanceSpec {
 func (in *TalosMaintenanceStatus) DeepCopyInto(out *TalosMaintenanceStatus) {
 	*out = *in
 	in.ObservedAt.DeepCopyInto(&out.ObservedAt)
+	if in.ObservedFinishedAt != nil {
+		in, out := &in.ObservedFinishedAt, &out.ObservedFinishedAt
+		*out = (*in).DeepCopy()
+	}
 	if in.Pods != nil {
 		in, out := &in.Pods, &out.Pods
 		*out = new(TalosMaintenancePodSummary)

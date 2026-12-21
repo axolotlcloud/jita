@@ -505,8 +505,14 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 	}
 	rv.PlanDigest = plan.Digest
 
+	opLabel := notify.Clean(string(tu.Spec.Operation), 32)
+	opMono := true
+	if tu.Spec.Operation == v1alpha1.TalosOperationReboot && tu.Spec.Maintenance != nil {
+		opLabel = "Read-only maintenance check (does not reboot; schema operation: Reboot)"
+		opMono = false
+	}
 	facts := []detailFact{
-		{Label: "Operation", Value: notify.Clean(string(tu.Spec.Operation), 32), Mono: true},
+		{Label: "Operation", Value: opLabel, Mono: opMono},
 	}
 	switch tu.Spec.Operation {
 	case v1alpha1.TalosOperationUpgradeOS:
@@ -548,25 +554,37 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			facts = append(facts, detailFact{Label: "Mode", Value: mode})
 		}
 	case v1alpha1.TalosOperationReboot:
-		facts = append(facts, detailFact{Label: "Nodes", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
-		if len(plan.EtcdEndpoints) > 0 {
-			facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
-		}
 		switch {
 		case tu.Spec.Maintenance != nil:
+			facts = append(facts, detailFact{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
+			if len(plan.EtcdMemberEndpoints) > 0 {
+				memberNames := talos.SortedEndpointNames(plan.EtcdMemberEndpoints)
+				facts = append(facts, detailFact{Label: "Etcd members", Value: formatResolvedNodes(memberNames, plan.EtcdMemberEndpoints), Mono: true})
+			} else if len(plan.EtcdEndpoints) > 0 {
+				facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
+			}
 			facts = append(facts, detailFact{
 				Label: "Mode",
-				Value: "Read-only maintenance check: evaluates the maintenance predicates and records them in status; does not reboot, cordon, drain, or change anything",
+				Value: "Read-only maintenance check: evaluates maintenance predicates and records them in status; does not reboot, cordon, drain, or change anything",
 			})
 			if cfg.Maintenance != nil {
 				facts = append(facts, detailFact{Label: "Check config", Value: formatMaintenanceConfig(cfg.Maintenance), Mono: true})
 			}
 		case tu.Spec.Reboot != nil:
+			facts = append(facts, detailFact{Label: "Nodes", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
+			if len(plan.EtcdEndpoints) > 0 {
+				facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
+			}
 			mode := tu.Spec.Reboot.Mode
 			if mode == "" {
 				mode = v1alpha1.TalosRebootModeDefault
 			}
 			facts = append(facts, detailFact{Label: "Reboot mode", Value: notify.Clean(string(mode), 32), Mono: true})
+		default:
+			facts = append(facts, detailFact{Label: "Nodes", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
+			if len(plan.EtcdEndpoints) > 0 {
+				facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
+			}
 		}
 	case v1alpha1.TalosOperationEtcdSnapshot:
 		facts = append(facts, detailFact{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
@@ -1170,7 +1188,7 @@ func formatMaintenanceConfig(c *maintenance.Config) string {
 	if c.MinMemAvailableGiB > 0 {
 		parts = append(parts, fmt.Sprintf("memory >= %d GiB", c.MinMemAvailableGiB))
 	}
-	parts = append(parts, fmt.Sprintf("%d workloads, %d webhooks, %d node agents, %d VMIs, %d HTTP probes",
-		len(c.Workloads), len(c.Webhooks), len(c.NodeAgents), len(c.LiveMigrateVMIs), len(c.HTTPProbes)))
+	parts = append(parts, fmt.Sprintf("%d workloads, %d webhooks, %d node agents, %d VMIs",
+		len(c.Workloads), len(c.Webhooks), len(c.NodeAgents), len(c.LiveMigrateVMIs)))
 	return strings.Join(parts, "; ")
 }

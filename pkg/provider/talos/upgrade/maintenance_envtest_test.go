@@ -6,9 +6,13 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	authzv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -19,10 +23,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
 func applyRenderedRBAC(t *testing.T, ctx context.Context, c client.Client, raw []byte) ([]rbacv1.ClusterRole, []rbacv1.Role) {
@@ -91,6 +100,7 @@ func TestTalosMaintenanceEnvtestCRDAndRBAC(t *testing.T) {
 		appsv1.AddToScheme,
 		rbacv1.AddToScheme,
 		authzv1.AddToScheme,
+		admissionv1.AddToScheme,
 		v1alpha1.AddToScheme,
 	} {
 		if err := add(scheme); err != nil {
@@ -112,7 +122,7 @@ func TestTalosMaintenanceEnvtestCRDAndRBAC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("admin client: %v", err)
 	}
-	for _, ns := range []string{"jita", "jita-system", "kube-system"} {
+	for _, ns := range []string{"jita", "jita-system", "kube-system", "monitoring", "agents"} {
 		if err := admin.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil && !apierrors.IsAlreadyExists(err) {
 			t.Fatalf("create namespace %s: %v", ns, err)
 		}
@@ -226,12 +236,32 @@ func TestTalosMaintenanceEnvtestCRDAndRBAC(t *testing.T) {
 		if len(clusterRoles) != 1 || clusterRoles[0].Name != "jita-talos-provider-maintenance-check" {
 			t.Fatalf("unexpected rendered ClusterRoles: %+v", clusterRoles)
 		}
-		if len(roles) != 1 || roles[0].Name != "jita-talos-provider-maintenance-check" || roles[0].Namespace != "kube-system" {
-			t.Fatalf("unexpected rendered Roles: %+v", roles)
+		if len(roles) != 2 {
+			t.Fatalf("expected 2 rendered Roles (kube-system and monitoring), got %d: %+v", len(roles), roles)
+		}
+		roleByNS := map[string]rbacv1.Role{}
+		for _, r := range roles {
+			roleByNS[r.Namespace] = r
+		}
+		if _, ok := roleByNS["kube-system"]; !ok {
+			t.Fatalf("missing kube-system Role in %+v", roles)
+		}
+		if _, ok := roleByNS["monitoring"]; !ok {
+			t.Fatalf("missing monitoring Role in %+v", roles)
+		}
+		// ClusterRole must never grant services/proxy (must stay namespace-scoped).
+		for _, rule := range clusterRoles[0].Rules {
+			if slices.Contains(rule.Resources, "services/proxy") {
+				t.Fatalf("ClusterRole must not grant services/proxy: %+v", rule)
+			}
 		}
 		// Every rule in the rendered kustomization must be read-only and must
 		// not grant Secrets, exec, or eviction access.
-		for _, rules := range [][]rbacv1.PolicyRule{clusterRoles[0].Rules, roles[0].Rules} {
+		ruleSets := [][]rbacv1.PolicyRule{clusterRoles[0].Rules}
+		for _, r := range roles {
+			ruleSets = append(ruleSets, r.Rules)
+		}
+		for _, rules := range ruleSets {
 			for _, rule := range rules {
 				for _, verb := range rule.Verbs {
 					if verb != "get" && verb != "list" {
@@ -354,8 +384,15 @@ func TestTalosMaintenanceEnvtestCRDAndRBAC(t *testing.T) {
 		if sar("get", "", "pods", "log", "default", "test-pod") {
 			t.Fatal("expected pods/log get outside kube-system denied")
 		}
+		// Negative exec checks for BOTH CONNECT verbs (create and WebSocket get).
 		if sar("create", "", "pods", "exec", "kube-system", "node-agent") {
 			t.Fatal("expected pods/exec create denied")
+		}
+		if sar("get", "", "pods", "exec", "kube-system", "node-agent") {
+			t.Fatal("expected pods/exec get (WebSocket CONNECT) denied")
+		}
+		if sar("get", "", "pods", "exec", "default", "test-pod") {
+			t.Fatal("expected pods/exec get in default namespace denied")
 		}
 		if sar("create", "", "pods", "eviction", "default", "test-pod") {
 			t.Fatal("expected pods/eviction create denied")
@@ -366,11 +403,667 @@ func TestTalosMaintenanceEnvtestCRDAndRBAC(t *testing.T) {
 		if sar("list", "apps", "deployments", "", "kube-system", "") {
 			t.Fatal("expected deployments list denied")
 		}
+		if !sar("list", "apps", "replicasets", "", "kube-system", "") {
+			t.Fatal("expected replicasets list allowed for Deployment Pod ownership resolution")
+		}
 		if !sar("get", "", "services", "proxy", "monitoring", "http:prometheus-k8s:web") {
-			t.Fatal("expected configured prometheus service proxy get allowed")
+			t.Fatal("expected configured prometheus service proxy get allowed in monitoring namespace")
+		}
+		if sar("get", "", "services", "proxy", "default", "http:prometheus-k8s:web") {
+			t.Fatal("expected same prometheus service proxy name denied in default namespace")
+		}
+		if sar("get", "", "services", "proxy", "kube-system", "http:prometheus-k8s:web") {
+			t.Fatal("expected same prometheus service proxy name denied in kube-system namespace")
 		}
 		if sar("get", "", "services", "proxy", "monitoring", "other-service") {
 			t.Fatal("expected unlisted service proxy get denied")
+		}
+	})
+
+	t.Run("VAP denies requester status.maintenance write and provider round-trips status.maintenance", func(t *testing.T) {
+		deployRoot := filepath.Join("..", "..", "..", "..", "deploy")
+		applyYAMLManifests(t, ctx, admin,
+			filepath.Join(deployRoot, "providers", "talos", "validatingadmissionpolicy.yaml"),
+		)
+
+		reqSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "upgrader", Namespace: "agents"}}
+		if err := admin.Create(ctx, reqSA); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+		var provSA corev1.ServiceAccount
+		if err := admin.Get(ctx, types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-provider"}, &provSA); err != nil {
+			t.Fatal(err)
+		}
+
+		// Populate AccessCatalog + status.providers["talos"] for the VAP paramKind.
+		maintGrantCfg := makeRawJSON(t, map[string]any{
+			"mode":        "controller",
+			"operation":   "Reboot",
+			"endpoints":   map[string]string{"cp-1": "10.0.0.1:50000"},
+			"maintenance": map[string]any{},
+		})
+		writeGrantCfg := makeRawJSON(t, map[string]any{
+			"mode":                "controller",
+			"operation":           "UpgradeOS",
+			"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+			"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+			"maxMinorStep":        1,
+			"maxVersion":          "v1.12.9",
+		})
+		ac := &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects: []v1alpha1.Subject{{
+					Name:   "upgrader-sub",
+					Source: "kubernetes",
+					When: []v1alpha1.ClaimCondition{{
+						Claim:  "username",
+						Values: []string{"system:serviceaccount:agents:upgrader"},
+					}},
+					Grants: []string{"talos-maintenance-check", "talos-upgrade-os"},
+				}},
+				Approvers: []v1alpha1.Approver{{
+					Name:     "alice",
+					Source:   "kubernetes",
+					When:     []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}},
+					Grants:   []string{"*"},
+					Subjects: []string{"*"},
+				}},
+				Grants: []v1alpha1.CatalogGrant{
+					{
+						Name:            "talos-maintenance-check",
+						Provider:        talos.ProviderName,
+						Target:          v1alpha1.TargetRequired,
+						DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+						MaxDuration:     metav1.Duration{Duration: time.Hour},
+						Config:          maintGrantCfg,
+					},
+					{
+						Name:            "talos-upgrade-os",
+						Provider:        talos.ProviderName,
+						Target:          v1alpha1.TargetRequired,
+						DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+						MaxDuration:     metav1.Duration{Duration: time.Hour},
+						Config:          writeGrantCfg,
+					},
+				},
+			},
+		}
+		if err := admin.Create(ctx, ac); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+		if err := admin.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, ac); err != nil {
+			t.Fatal(err)
+		}
+		ac.Status.Providers = map[string]v1alpha1.AccessProviderBinding{
+			talos.ProviderName: {
+				Username:    "system:serviceaccount:jita-system:jita-talos-provider",
+				TargetModes: []v1alpha1.TargetMode{v1alpha1.TargetRequired},
+			},
+		}
+		if err := admin.Status().Update(ctx, ac); err != nil {
+			t.Fatal(err)
+		}
+
+		// Grant BOTH requester and provider RBAC to write talosupgrades/status
+		// so that denial proves the real VAP (not RBAC) blocks requester writes.
+		role := &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Name: "talosupgrade-test-writer", Namespace: "jita"},
+			Rules: []rbacv1.PolicyRule{{
+				APIGroups: []string{v1alpha1.GroupVersion.Group},
+				Resources: []string{"talosupgrades", "talosupgrades/status"},
+				Verbs:     []string{"get", "list", "create", "update", "patch"},
+			}},
+		}
+		if err := admin.Create(ctx, role); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+		rb := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "talosupgrade-test-writer", Namespace: "jita"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: role.Name},
+			Subjects: []rbacv1.Subject{
+				{Kind: rbacv1.ServiceAccountKind, Name: "upgrader", Namespace: "agents"},
+				{Kind: rbacv1.ServiceAccountKind, Name: "jita-talos-provider", Namespace: "jita-system"},
+			},
+		}
+		if err := admin.Create(ctx, rb); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+
+		requester := clientAs(t, cfg, scheme, "system:serviceaccount:agents:upgrader", string(reqSA.UID), "system:authenticated", "system:serviceaccounts", "system:serviceaccounts:agents")
+		provider := clientAs(t, cfg, scheme, "system:serviceaccount:jita-system:jita-talos-provider", string(provSA.UID), "system:authenticated", "system:serviceaccounts", "system:serviceaccounts:jita-system")
+
+		// Wait until jita-talosupgrade VAP is active by attempting a forged create.
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			err := requester.Create(ctx, &v1alpha1.TalosUpgrade{
+				ObjectMeta: metav1.ObjectMeta{Name: "vap-probe", Namespace: "jita"},
+				Spec: v1alpha1.TalosUpgradeSpec{
+					Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "someone-else"},
+					RequesterUID: "forged-uid",
+					Operation:    v1alpha1.TalosOperationReboot,
+					Nodes:        []string{"cp-1"},
+					Reboot:       &v1alpha1.TalosRebootSpec{},
+					Maintenance:  &v1alpha1.TalosMaintenanceSpec{DryRun: true},
+				},
+			})
+			if err != nil && strings.Contains(err.Error(), "ValidatingAdmissionPolicy 'jita-talosupgrade'") {
+				break
+			}
+			if err == nil {
+				_ = admin.Delete(ctx, &v1alpha1.TalosUpgrade{ObjectMeta: metav1.ObjectMeta{Name: "vap-probe", Namespace: "jita"}})
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for jita-talosupgrade VAP enforcement (last err=%v)", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		mc := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "mc-vap-roundtrip", Namespace: "jita"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(reqSA.UID),
+				Operation:    v1alpha1.TalosOperationReboot,
+				Nodes:        []string{"cp-1"},
+				Reboot:       &v1alpha1.TalosRebootSpec{},
+				Maintenance:  &v1alpha1.TalosMaintenanceSpec{DryRun: true},
+			},
+		}
+		if err := requester.Create(ctx, mc); err != nil {
+			t.Fatalf("requester create maintenance TalosUpgrade: %v", err)
+		}
+
+		obsStart := metav1.NewTime(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
+		obsEnd := metav1.NewTime(time.Date(2026, 12, 21, 12, 0, 3, 0, time.UTC))
+		maintStatus := &v1alpha1.TalosMaintenanceStatus{
+			Node:               "cp-1",
+			ObservedAt:         obsStart,
+			ObservedFinishedAt: &obsEnd,
+			Predicates: []v1alpha1.TalosMaintenancePredicate{
+				{
+					Name:   v1alpha1.TalosMaintenancePreDisruption,
+					Passed: true,
+					Gates: []v1alpha1.TalosMaintenanceGate{
+						{Name: "etcd-members", Result: v1alpha1.TalosGatePass, Blocking: true, Message: "3/3 voting members healthy"},
+						{Name: "ceph-balancer", Result: v1alpha1.TalosGateUnknown, Blocking: false, Message: "unverified (manual runbook check)"},
+					},
+				},
+			},
+			Pods: &v1alpha1.TalosMaintenancePodSummary{
+				Workloads:  2,
+				Rook:       2,
+				DaemonSets: 3,
+				Mirror:     1,
+			},
+		}
+
+		// Requester MUST be denied writing status.maintenance by the VAP.
+		reqCopy := mc.DeepCopy()
+		reqCopy.Status.Phase = v1alpha1.TalosUpgradePhaseSucceeded
+		reqCopy.Status.Maintenance = maintStatus
+		if err := requester.Status().Update(ctx, reqCopy); err == nil ||
+			!strings.Contains(err.Error(), "ValidatingAdmissionPolicy 'jita-talosupgrade'") ||
+			!strings.Contains(err.Error(), "only jita-talos-provider may update TalosUpgrade status") {
+			t.Fatalf("expected VAP to deny requester status.maintenance write, got %v", err)
+		}
+
+		// Provider SA writes status.maintenance and it round-trips cleanly.
+		provCopy := mc.DeepCopy()
+		provCopy.Status.Phase = v1alpha1.TalosUpgradePhaseSucceeded
+		provCopy.Status.Maintenance = maintStatus
+		if err := provider.Status().Update(ctx, provCopy); err != nil {
+			t.Fatalf("provider status.maintenance update failed: %v", err)
+		}
+
+		var got v1alpha1.TalosUpgrade
+		if err := admin.Get(ctx, client.ObjectKeyFromObject(mc), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Maintenance == nil || got.Status.Maintenance.Node != "cp-1" {
+			t.Fatalf("unexpected round-tripped status.maintenance: %+v", got.Status.Maintenance)
+		}
+		if !got.Status.Maintenance.ObservedAt.Equal(&obsStart) {
+			t.Fatalf("observedAt = %v, want %v", got.Status.Maintenance.ObservedAt, obsStart)
+		}
+		if got.Status.Maintenance.ObservedFinishedAt == nil || !got.Status.Maintenance.ObservedFinishedAt.Equal(&obsEnd) {
+			t.Fatalf("observedFinishedAt = %v, want %v", got.Status.Maintenance.ObservedFinishedAt, obsEnd)
+		}
+		if len(got.Status.Maintenance.Predicates) != 1 || len(got.Status.Maintenance.Predicates[0].Gates) != 2 {
+			t.Fatalf("unexpected round-tripped predicates: %+v", got.Status.Maintenance.Predicates)
+		}
+		if got.Status.Maintenance.Pods == nil || got.Status.Maintenance.Pods.Workloads != 2 || got.Status.Maintenance.Pods.Mirror != 1 {
+			t.Fatalf("unexpected round-tripped pods summary: %+v", got.Status.Maintenance.Pods)
+		}
+	})
+
+	t.Run("isolated maintenance controller does not block concurrent fenced write", func(t *testing.T) {
+		deployRoot := filepath.Join("..", "..", "..", "..", "deploy")
+		applyYAMLManifests(t, ctx, admin, filepath.Join(deployRoot, "providers", "talos", "rbac.yaml"))
+
+		var provSA corev1.ServiceAccount
+		if err := admin.Get(ctx, types.NamespacedName{Namespace: "jita-system", Name: "jita-talos-provider"}, &provSA); err != nil {
+			t.Fatal(err)
+		}
+		var reqSA corev1.ServiceAccount
+		if err := admin.Get(ctx, types.NamespacedName{Namespace: "agents", Name: "upgrader"}, &reqSA); err != nil {
+			t.Fatal(err)
+		}
+		requester := clientAs(t, cfg, scheme, "system:serviceaccount:agents:upgrader", string(reqSA.UID), "system:authenticated", "system:serviceaccounts", "system:serviceaccounts:agents")
+
+		// Also allow jita-talos-provider to read ServiceAccounts for requester UID checks.
+		saReadRole := &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-provider-sa-reader"},
+			Rules: []rbacv1.PolicyRule{
+				{APIGroups: []string{""}, Resources: []string{"serviceaccounts", "configmaps"}, Verbs: []string{"get", "list", "watch", "create", "update", "patch"}},
+				{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"create", "patch"}},
+				{APIGroups: []string{"apps"}, Resources: []string{"deployments", "daemonsets", "statefulsets", "replicasets"}, Verbs: []string{"get", "list", "watch"}},
+				{APIGroups: []string{"discovery.k8s.io"}, Resources: []string{"endpointslices"}, Verbs: []string{"get", "list", "watch"}},
+				{APIGroups: []string{"policy"}, Resources: []string{"poddisruptionbudgets"}, Verbs: []string{"get", "list", "watch"}},
+				{APIGroups: []string{"certificates.k8s.io"}, Resources: []string{"certificatesigningrequests"}, Verbs: []string{"get", "list", "watch"}},
+				{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"volumeattachments"}, Verbs: []string{"get", "list", "watch"}},
+				{APIGroups: []string{""}, Resources: []string{"nodes", "pods", "namespaces"}, Verbs: []string{"get", "list", "watch"}},
+				{APIGroups: []string{v1alpha1.GroupVersion.Group}, Resources: []string{"accessrequests", "accesscatalogs", "accessproviders", "talosupgrades", "talosupgrades/status"}, Verbs: []string{"get", "list", "watch", "update", "patch"}},
+			},
+		}
+		if err := admin.Create(ctx, saReadRole); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+		saReadCRB := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-provider-sa-reader"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: saReadRole.Name},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "jita-talos-provider", Namespace: "jita-system"}},
+		}
+		if err := admin.Create(ctx, saReadCRB); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+
+		// Configure AccessCatalog with both a maintenance check grant and a
+		// fenced UpgradeOS grant, plus accepted AccessProvider status.
+		var ac v1alpha1.AccessCatalog
+		if err := admin.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+			t.Fatal(err)
+		}
+		maintGrantCfg := makeRawJSON(t, map[string]any{
+			"mode":        "controller",
+			"operation":   "Reboot",
+			"endpoints":   map[string]string{"cp-1": "10.0.0.1:50000"},
+			"maintenance": map[string]any{},
+		})
+		writeGrantCfg := makeRawJSON(t, map[string]any{
+			"mode":                "controller",
+			"operation":           "UpgradeOS",
+			"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+			"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+			"maxMinorStep":        1,
+			"maxVersion":          "v1.12.9",
+		})
+		ac.Spec.Subjects = []v1alpha1.Subject{{
+			Name:   "upgrader",
+			Source: "kubernetes",
+			When: []v1alpha1.ClaimCondition{{
+				Claim:  "username",
+				Values: []string{"system:serviceaccount:agents:upgrader"},
+			}},
+			Grants: []string{"talos-maintenance-check", "talos-upgrade-os"},
+		}}
+		ac.Spec.Approvers = []v1alpha1.Approver{{
+			Name:     "alice",
+			Source:   "kubernetes",
+			When:     []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}},
+			Grants:   []string{"*"},
+			Subjects: []string{"*"},
+		}}
+		ac.Spec.Grants = []v1alpha1.CatalogGrant{
+			{
+				Name:            "talos-maintenance-check",
+				Provider:        talos.ProviderName,
+				Target:          v1alpha1.TargetRequired,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+				Config:          maintGrantCfg,
+			},
+			{
+				Name:            "talos-upgrade-os",
+				Provider:        talos.ProviderName,
+				Target:          v1alpha1.TargetRequired,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+				Config:          writeGrantCfg,
+			},
+		}
+		if err := admin.Update(ctx, &ac); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+			t.Fatal(err)
+		}
+
+		ap := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: talos.ProviderName},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
+			},
+		}
+		if err := admin.Create(ctx, ap); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+		if err := admin.Get(ctx, types.NamespacedName{Name: talos.ProviderName}, ap); err != nil {
+			t.Fatal(err)
+		}
+		ap.Status = v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{
+				{
+					Name:               "talos-maintenance-check",
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{{
+						Type:               v1alpha1.ConditionAccepted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Accepted",
+						ObservedGeneration: ac.Generation,
+						LastTransitionTime: metav1.Now(),
+					}},
+				},
+				{
+					Name:               "talos-upgrade-os",
+					ObservedCatalogUID: string(ac.UID),
+					Conditions: []metav1.Condition{{
+						Type:               v1alpha1.ConditionAccepted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Accepted",
+						ObservedGeneration: ac.Generation,
+						LastTransitionTime: metav1.Now(),
+					}},
+				},
+			},
+		}
+		if err := admin.Status().Update(ctx, ap); err != nil {
+			t.Fatal(err)
+		}
+
+		// Ensure cp-1 node is Ready with matching InternalIP 10.0.0.1.
+		var node corev1.Node
+		if err := admin.Get(ctx, types.NamespacedName{Name: "cp-1"}, &node); err != nil {
+			t.Fatal(err)
+		}
+		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		node.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}
+		if err := admin.Status().Update(ctx, &node); err != nil {
+			t.Fatal(err)
+		}
+
+		// Start a real controller-runtime Manager impersonating jita-talos-provider
+		// with SetupWithManager, which registers the serialized write controller
+		// and the isolated read-only maintenance-check controller.
+		provCfg := rest.CopyConfig(cfg)
+		provCfg.Impersonate = rest.ImpersonationConfig{
+			UserName: "system:serviceaccount:jita-system:jita-talos-provider",
+			UID:      string(provSA.UID),
+			Groups:   []string{"system:authenticated", "system:serviceaccounts", "system:serviceaccounts:jita-system"},
+		}
+		mgr, err := ctrl.NewManager(provCfg, ctrl.Options{
+			Scheme:  scheme,
+			Metrics: metricsserver.Options{BindAddress: "0"},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		maintEntered := make(chan struct{})
+		releaseMaint := make(chan struct{})
+		var enterOnce sync.Once
+
+		cluster := &fakeTalosCluster{
+			versions:   map[string]string{"10.0.0.1:50000": "v1.11.5"},
+			bootIDs:    map[string]string{"10.0.0.1:50000": "boot-1-cp1"},
+			etcdHealth: EtcdHealth{Members: 3, HealthyMembers: 3},
+			serviceErr: map[string]error{},
+			etcdHealthHook: func(ctx context.Context, _ []string) (EtcdHealth, error) {
+				// Block ONLY when the maintenance check calls EtcdHealth (os:reader
+				// during maintenance check); the UpgradeOS path also calls EtcdHealth
+				// before dispatching, so gate blocking via LogProber instead!
+				return EtcdHealth{Members: 3, HealthyMembers: 3}, nil
+			},
+		}
+		// Ensure a Ready, DaemonSet-owned kube-system pod exists on cp-1 so
+		// gateTargetKubeletTLS invokes LogProber.
+		isController := true
+		dsPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kube-proxy-cp-1",
+				Namespace: "kube-system",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "DaemonSet",
+					Name:       "kube-proxy",
+					UID:        "ds-uid-kp",
+					Controller: &isController,
+				}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   "cp-1",
+				Containers: []corev1.Container{{Name: "kube-proxy", Image: "registry.k8s.io/kube-proxy:v1.33.0"}},
+			},
+		}
+		if err := admin.Create(ctx, dsPod); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+		if err := admin.Get(ctx, client.ObjectKeyFromObject(dsPod), dsPod); err != nil {
+			t.Fatal(err)
+		}
+		dsPod.Status.Phase = corev1.PodRunning
+		dsPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		if err := admin.Status().Update(ctx, dsPod); err != nil {
+			t.Fatal(err)
+		}
+
+		rec := &Reconciler{
+			Client:           mgr.GetClient(),
+			APIReader:        mgr.GetAPIReader(),
+			UpgradeNamespace: "jita",
+			ClientFactory:    cluster,
+			LogProber: maintenanceLogProber{fn: func(ctx context.Context, _, _, _ string) error {
+				enterOnce.Do(func() { close(maintEntered) })
+				select {
+				case <-releaseMaint:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}},
+			Clock:           time.Now,
+			PollInterval:    20 * time.Millisecond,
+			NodeWaitTimeout: 5 * time.Second,
+		}
+		if err := rec.SetupWithManager(mgr); err != nil {
+			t.Fatalf("SetupWithManager: %v", err)
+		}
+
+		mgrCtx, cancelMgr := context.WithCancel(ctx)
+		mgrDone := make(chan error, 1)
+		go func() { mgrDone <- mgr.Start(mgrCtx) }()
+		t.Cleanup(func() {
+			cancelMgr()
+			if err := <-mgrDone; err != nil {
+				t.Errorf("manager exited with error: %v", err)
+			}
+		})
+		if !mgr.GetCache().WaitForCacheSync(mgrCtx) {
+			t.Fatal("manager cache did not sync")
+		}
+
+		providerClient := clientAs(t, cfg, scheme, "system:serviceaccount:jita-system:jita-talos-provider", string(provSA.UID), "system:authenticated", "system:serviceaccounts", "system:serviceaccounts:jita-system")
+		talosProv := &talos.Provider{Client: providerClient, APIReader: providerClient, UpgradeNamespace: "jita"}
+
+		// Create the maintenance check + granted AccessRequest and wait until
+		// its worker is actively blocked inside LogProber.
+		tuMaint := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "mc-blocked", Namespace: "jita"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(reqSA.UID),
+				Operation:    v1alpha1.TalosOperationReboot,
+				Nodes:        []string{"cp-1"},
+				Reboot:       &v1alpha1.TalosRebootSpec{},
+				Maintenance:  &v1alpha1.TalosMaintenanceSpec{DryRun: true},
+			},
+		}
+		if err := requester.Create(ctx, tuMaint); err != nil {
+			t.Fatal(err)
+		}
+		parsedMaint, err := talos.ParseConfig(ac.Spec.Grants[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		maintPlan, err := talos.ComputeUpgradePlan(tuMaint, parsedMaint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := metav1.Now()
+		exp := metav1.NewTime(now.Add(15 * time.Minute))
+		arMaint := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ar-mc-blocked", Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(reqSA.UID),
+				Subject: v1alpha1.SubjectDetails{
+					Entry:  "upgrader",
+					Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+				},
+				Grant:    "talos-maintenance-check",
+				Target:   tuMaint.Name + "@" + string(tuMaint.UID),
+				Duration: &metav1.Duration{Duration: 15 * time.Minute},
+				Reason:   "blocked maintenance check",
+			},
+		}
+		if err := admin.Create(ctx, arMaint); err != nil {
+			t.Fatal(err)
+		}
+		arMaint.Status = v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseGranted,
+			Provider:  talos.ProviderName,
+			GrantRef:  talos.ControllerGrantRef(tuMaint.Namespace, tuMaint.Name, tuMaint.UID),
+			GrantedAt: &now,
+			ExpiresAt: &exp,
+			Approvals: []v1alpha1.Approval{{
+				By:         "kubernetes:alice",
+				RecordedBy: "alice",
+				Entry:      "alice",
+				At:         now,
+				Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+				PlanDigest: maintPlan.Digest,
+			}},
+		}
+		if err := admin.Status().Update(ctx, arMaint); err != nil {
+			t.Fatal(err)
+		}
+		if err := talosProv.Grant(ctx, provider.GrantContext{Request: arMaint, Grant: ac.Spec.Grants[0], ExpiresAt: exp.Time}); err != nil {
+			t.Fatalf("talosProv.Grant(maint): %v", err)
+		}
+
+		select {
+		case <-maintEntered:
+		case <-time.After(10 * time.Second):
+			var cur v1alpha1.TalosUpgrade
+			_ = admin.Get(ctx, client.ObjectKeyFromObject(tuMaint), &cur)
+			t.Fatalf("timed out waiting for maintenance check to enter blocked source; status=%+v", cur.Status)
+		}
+
+		// While the maintenance check is still blocked, create a fenced
+		// UpgradeOS + granted AccessRequest and verify it completes Succeeded!
+		tuWrite := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "write-concurrent", Namespace: "jita"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(reqSA.UID),
+				Operation:    v1alpha1.TalosOperationUpgradeOS,
+				Nodes:        []string{"cp-1"},
+				UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			},
+		}
+		if err := requester.Create(ctx, tuWrite); err != nil {
+			t.Fatal(err)
+		}
+		parsedWrite, err := talos.ParseConfig(ac.Spec.Grants[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		writePlan, err := talos.ComputeUpgradePlan(tuWrite, parsedWrite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		arWrite := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ar-write-concurrent", Namespace: "jita"},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+				RequesterUID: string(reqSA.UID),
+				Subject: v1alpha1.SubjectDetails{
+					Entry:  "upgrader",
+					Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+				},
+				Grant:    "talos-upgrade-os",
+				Target:   tuWrite.Name + "@" + string(tuWrite.UID),
+				Duration: &metav1.Duration{Duration: 15 * time.Minute},
+				Reason:   "concurrent fenced write",
+			},
+		}
+		if err := admin.Create(ctx, arWrite); err != nil {
+			t.Fatal(err)
+		}
+		arWrite.Status = v1alpha1.AccessRequestStatus{
+			Phase:     v1alpha1.PhaseGranted,
+			Provider:  talos.ProviderName,
+			GrantRef:  talos.ControllerGrantRef(tuWrite.Namespace, tuWrite.Name, tuWrite.UID),
+			GrantedAt: &now,
+			ExpiresAt: &exp,
+			Approvals: []v1alpha1.Approval{{
+				By:         "kubernetes:alice",
+				RecordedBy: "alice",
+				Entry:      "alice",
+				At:         now,
+				Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
+				PlanDigest: writePlan.Digest,
+			}},
+		}
+		if err := admin.Status().Update(ctx, arWrite); err != nil {
+			t.Fatal(err)
+		}
+		if err := talosProv.Grant(ctx, provider.GrantContext{Request: arWrite, Grant: ac.Spec.Grants[1], ExpiresAt: exp.Time}); err != nil {
+			t.Fatalf("talosProv.Grant(write): %v", err)
+		}
+
+		// Wait for the fenced write to reach Succeeded while maintenance is STILL blocked.
+		writeDeadline := time.Now().Add(10 * time.Second)
+		for {
+			var got v1alpha1.TalosUpgrade
+			if err := admin.Get(ctx, client.ObjectKeyFromObject(tuWrite), &got); err == nil && got.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded {
+				break
+			}
+			if time.Now().After(writeDeadline) {
+				var got v1alpha1.TalosUpgrade
+				_ = admin.Get(ctx, client.ObjectKeyFromObject(tuWrite), &got)
+				t.Fatalf("fenced write did not complete while maintenance check was blocked (phase=%s msg=%q)", got.Status.Phase, got.Status.Message)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		// Unblock the maintenance check and verify it also completes Succeeded.
+		close(releaseMaint)
+		maintDeadline := time.Now().Add(10 * time.Second)
+		for {
+			var got v1alpha1.TalosUpgrade
+			if err := admin.Get(ctx, client.ObjectKeyFromObject(tuMaint), &got); err == nil && got.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded {
+				break
+			}
+			if time.Now().After(maintDeadline) {
+				var got v1alpha1.TalosUpgrade
+				_ = admin.Get(ctx, client.ObjectKeyFromObject(tuMaint), &got)
+				t.Fatalf("maintenance check did not complete after unblock (phase=%s msg=%q)", got.Status.Phase, got.Status.Message)
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
 	})
 }

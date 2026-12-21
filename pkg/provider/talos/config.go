@@ -736,7 +736,8 @@ func IsFenceTargetEligible(target *v1alpha1.TalosUpgrade) bool {
 }
 
 // UpgradePlan captures the exact resolved Talos API endpoints, selected
-// control-plane endpoint (for UpgradeK8s), etcd health endpoints, and
+// control-plane endpoint (for UpgradeK8s), etcd health endpoints (both the
+// sorted address list and the verified member-name-to-endpoint map), and
 // canonical SHA-256 plan digest for a TalosUpgrade evaluated against a
 // GrantConfig.
 type UpgradePlan struct {
@@ -745,6 +746,7 @@ type UpgradePlan struct {
 	ControlPlaneNode     string
 	ControlPlaneEndpoint string
 	EtcdEndpoints        []string
+	EtcdMemberEndpoints  map[string]string
 }
 
 // HasDurableSuccess reports whether tu is still non-terminal (Running) but all
@@ -867,12 +869,14 @@ type canonicalUpgradePlan struct {
 	Maintenance         *canonicalMaintenance    `json:"maintenance,omitempty"`
 }
 
-// canonicalMaintenance binds a maintenance check's procedure and the complete
-// effective config.maintenance into the plan digest.
+// canonicalMaintenance binds a maintenance check's procedure, the sorted
+// effective (member name, endpoint) etcd bindings, and the complete effective
+// config.maintenance into the plan digest.
 type canonicalMaintenance struct {
-	Procedure string             `json:"procedure"`
-	DryRun    bool               `json:"dryRun"`
-	Config    maintenance.Config `json:"config"`
+	Procedure     string              `json:"procedure"`
+	DryRun        bool                `json:"dryRun"`
+	EtcdEndpoints []canonicalPlanNode `json:"etcdEndpoints"`
+	Config        maintenance.Config  `json:"config"`
 }
 
 // ComputeUpgradePlan resolves the exact target and etcd endpoints for tu under
@@ -934,9 +938,14 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 	}
 
 	etcdMap := cfg.EffectiveEtcdEndpoints()
+	etcdMemberEndpoints := make(map[string]string, len(etcdMap))
+	etcdNodes := make([]canonicalPlanNode, 0, len(etcdMap))
 	etcdEps := make([]string, 0, len(etcdMap))
 	for _, n := range SortedEndpointNames(etcdMap) {
-		etcdEps = append(etcdEps, etcdMap[n])
+		ep := etcdMap[n]
+		etcdMemberEndpoints[n] = ep
+		etcdNodes = append(etcdNodes, canonicalPlanNode{Name: n, Endpoint: ep})
+		etcdEps = append(etcdEps, ep)
 	}
 	slices.Sort(etcdEps)
 
@@ -956,9 +965,10 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 			return nil, errors.New("spec.maintenance and grant config.maintenance must both be set")
 		}
 		canon.Maintenance = &canonicalMaintenance{
-			Procedure: maintenance.Procedure,
-			DryRun:    tu.Spec.Maintenance.DryRun,
-			Config:    *cfg.Maintenance,
+			Procedure:     maintenance.Procedure,
+			DryRun:        tu.Spec.Maintenance.DryRun,
+			EtcdEndpoints: etcdNodes,
+			Config:        *cfg.Maintenance,
 		}
 	}
 	switch tu.Spec.Operation {
@@ -1153,6 +1163,7 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 		ControlPlaneNode:     cpNode,
 		ControlPlaneEndpoint: resolved[cpNode],
 		EtcdEndpoints:        etcdEps,
+		EtcdMemberEndpoints:  etcdMemberEndpoints,
 	}, nil
 }
 

@@ -140,6 +140,9 @@ type fakeNodeEtcd struct {
 	leader      uint64
 	learner     bool
 	emptyStatus bool
+	alarms      []*machine.EtcdMemberAlarm
+	alarmsErr   error
+	emptyAlarms bool
 }
 
 type fakeMachineServer struct {
@@ -269,6 +272,31 @@ func (s *fakeMachineServer) EtcdStatus(ctx context.Context, req *emptypb.Empty) 
 			},
 		}},
 	}, nil
+}
+
+func (s *fakeMachineServer) EtcdAlarmList(ctx context.Context, _ *emptypb.Empty) (*machine.EtcdAlarmListResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.EtcdAlarmList(ctx, &emptypb.Empty{})
+	}
+	s.record(ctx, "EtcdAlarmList")
+	cfg := s.etcdFor(ctx)
+	if cfg.alarmsErr != nil {
+		return nil, cfg.alarmsErr
+	}
+	if cfg.emptyAlarms {
+		return &machine.EtcdAlarmListResponse{}, nil
+	}
+	return &machine.EtcdAlarmListResponse{
+		Messages: []*machine.EtcdAlarm{{MemberAlarms: cfg.alarms}},
+	}, nil
+}
+
+func (s *fakeMachineServer) EtcdAlarmDisarm(ctx context.Context, _ *emptypb.Empty) (*machine.EtcdAlarmDisarmResponse, error) {
+	if target := s.route(ctx); target != s {
+		return target.EtcdAlarmDisarm(ctx, &emptypb.Empty{})
+	}
+	s.record(ctx, "EtcdAlarmDisarm")
+	return &machine.EtcdAlarmDisarmResponse{}, nil
 }
 
 func (s *fakeMachineServer) Reset(ctx context.Context, _ *machine.ResetRequest) (*machine.ResetResponse, error) {
@@ -3378,4 +3406,129 @@ func TestUpgradeK8sReadOnlyPreflightMarkedNotDispatched(t *testing.T) {
 	if err == nil || !errors.Is(err, errNotDispatched) {
 		t.Fatalf("expected RBAC preflight failure to match errNotDispatched, got %v", err)
 	}
+}
+
+func TestLiveClientEtcdAlarmList(t *testing.T) {
+	ctx := context.Background()
+	pki := newTestPKI(t)
+	factory := newLiveFactory(t, pki, nil)
+
+	t.Run("reader and pinned endpoint allowed", func(t *testing.T) {
+		srv := &fakeMachineServer{perNode: map[string]fakeNodeEtcd{
+			"127.0.0.1": {
+				alarms: []*machine.EtcdMemberAlarm{
+					{MemberId: 0x1, Alarm: machine.EtcdMemberAlarm_NONE},
+					{MemberId: 0x2, Alarm: machine.EtcdMemberAlarm_NOSPACE},
+				},
+			},
+			"127.0.0.2": {alarms: nil},
+		}}
+		addr := startFakeTalosServer(t, pki, srv)
+
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:etcd-alarms", time.Now().Add(time.Minute), []string{addr, "127.0.0.2:50000"}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		alarms, err := cli.EtcdAlarms(ctx, []string{addr, "127.0.0.2:50000"})
+		if err != nil {
+			t.Fatalf("EtcdAlarms: %v", err)
+		}
+		if len(alarms) != 1 || alarms[0] != addr+": member 2 NOSPACE" {
+			t.Fatalf("alarms = %v, want [%s: member 2 NOSPACE]", alarms, addr)
+		}
+
+		// Clean empty-alarm response (with a valid message) succeeds with 0 alarms.
+		clean, err := cli.EtcdAlarms(ctx, []string{"127.0.0.2:50000"})
+		if err != nil {
+			t.Fatalf("EtcdAlarms clean node: %v", err)
+		}
+		if len(clean) != 0 {
+			t.Fatalf("expected 0 alarms on clean node, got %v", clean)
+		}
+	})
+
+	t.Run("unpinned target rejected", func(t *testing.T) {
+		srv := &fakeMachineServer{perNode: map[string]fakeNodeEtcd{
+			"127.0.0.1": {},
+		}}
+		addr := startFakeTalosServer(t, pki, srv)
+
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:etcd-alarms-pin", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		if _, err := cli.EtcdAlarms(ctx, []string{"127.0.0.3:50000"}); err == nil {
+			t.Fatal("expected unpinned endpoint to be rejected by RPC guard")
+		}
+		srv.mu.Lock()
+		called := len(srv.calledMethods)
+		srv.mu.Unlock()
+		if called != 0 {
+			t.Fatalf("unpinned EtcdAlarms reached server: %v", srv.calledMethods)
+		}
+	})
+
+	t.Run("RPC error rejected", func(t *testing.T) {
+		srv := &fakeMachineServer{perNode: map[string]fakeNodeEtcd{
+			"127.0.0.1": {alarmsErr: errors.New("etcd unavailable")},
+		}}
+		addr := startFakeTalosServer(t, pki, srv)
+
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:etcd-alarms-err", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		if _, err := cli.EtcdAlarms(ctx, []string{addr}); err == nil || !strings.Contains(err.Error(), "etcd unavailable") {
+			t.Fatalf("expected RPC error, got %v", err)
+		}
+	})
+
+	t.Run("empty response messages rejected", func(t *testing.T) {
+		srv := &fakeMachineServer{perNode: map[string]fakeNodeEtcd{
+			"127.0.0.1": {emptyAlarms: true},
+		}}
+		addr := startFakeTalosServer(t, pki, srv)
+
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:etcd-alarms-empty", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		if _, err := cli.EtcdAlarms(ctx, []string{addr}); err == nil || !strings.Contains(err.Error(), "empty etcd alarm response") {
+			t.Fatalf("expected empty response rejection, got %v", err)
+		}
+		if _, err := cli.EtcdAlarms(ctx, nil); err == nil {
+			t.Fatal("expected empty endpoint list rejected")
+		}
+	})
+
+	t.Run("mutating EtcdAlarmDisarm rejected on os:reader", func(t *testing.T) {
+		srv := &fakeMachineServer{}
+		addr := startFakeTalosServer(t, pki, srv)
+
+		cli, cleanup, err := factory.ForRole(ctx, talos.RoleReader, "jita:etcd-alarms-mut", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		lc := cli.(*liveClient)
+		nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(addr))
+		if _, err := lc.raw.EtcdAlarmDisarm(nodeCtx); err == nil || !strings.Contains(err.Error(), "guardrails") {
+			t.Fatalf("expected mutating EtcdAlarmDisarm blocked by guardrails on os:reader, got %v", err)
+		}
+		srv.mu.Lock()
+		called := len(srv.calledMethods)
+		srv.mu.Unlock()
+		if called != 0 {
+			t.Fatalf("mutating EtcdAlarmDisarm reached server: %v", srv.calledMethods)
+		}
+	})
 }

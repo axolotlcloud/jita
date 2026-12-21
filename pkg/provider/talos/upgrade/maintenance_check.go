@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -51,12 +52,25 @@ func (r *Reconciler) reconcileMaintenanceCheck(ctx context.Context, u *v1alpha1.
 
 	st, err := r.evaluateMaintenance(opCtx, u, auth)
 	if err != nil {
-		err = r.classifyDeadlineErr(u, auth.expiresAt, err)
-		phase := v1alpha1.TalosUpgradePhaseFailed
-		if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, auth.request.UID) || errors.Is(err, context.Canceled) {
-			phase = v1alpha1.TalosUpgradePhaseCancelled
-		}
-		return r.finishOrRequeue(ctx, u, phase, err.Error())
+		return r.finishMaintenanceError(ctx, u, auth, err)
+	}
+
+	// Reverify live authorization before publishing successful results so a
+	// grant that expired, was released/revoked, or drifted while sources were
+	// running never finishes Succeeded.
+	if opCtx.Err() != nil {
+		return r.finishMaintenanceError(ctx, u, auth, opCtx.Err())
+	}
+	liveAuth, err := r.verifyLiveAuthorizationWithWait(opCtx, u, auth.expiresAt)
+	if err != nil {
+		return r.finishMaintenanceError(ctx, u, auth, err)
+	}
+	if liveAuth.request.UID != auth.request.UID ||
+		liveAuth.plan == nil || auth.plan == nil ||
+		liveAuth.plan.Digest != auth.plan.Digest ||
+		!r.now().Before(liveAuth.expiresAt) {
+		return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseCancelled,
+			fmt.Sprintf("%v: live authorization drifted or expired before publishing maintenance check result", errRequestCancelled))
 	}
 
 	u.Status.Maintenance = st
@@ -65,6 +79,15 @@ func (r *Reconciler) reconcileMaintenanceCheck(ctx context.Context, u *v1alpha1.
 		u.Status.Nodes[i].Message = "maintenance check only; no Talos operation was dispatched"
 	}
 	return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseSucceeded, maintenance.Summary(st))
+}
+
+func (r *Reconciler) finishMaintenanceError(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, err error) (ctrl.Result, error) {
+	err = r.classifyDeadlineErr(u, auth.expiresAt, err)
+	phase := v1alpha1.TalosUpgradePhaseFailed
+	if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, auth.request.UID) || errors.Is(err, context.Canceled) {
+		phase = v1alpha1.TalosUpgradePhaseCancelled
+	}
+	return r.finishOrRequeue(ctx, u, phase, err.Error())
 }
 
 func (r *Reconciler) finishOrRequeue(ctx context.Context, u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string) (ctrl.Result, error) {
@@ -86,8 +109,9 @@ func (r *Reconciler) statusWriteResult(u *v1alpha1.TalosUpgrade, err error) (ctr
 }
 
 // evaluateMaintenance builds the read-only sources and evaluates every
-// predicate. Errors returned here mean the check could not run at all; source
-// failures inside the check become Unknown gate results instead.
+// predicate. Errors returned here mean the check could not run or was
+// cancelled/expired; transient source failures inside the check become Unknown
+// gate results instead.
 func (r *Reconciler) evaluateMaintenance(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) (*v1alpha1.TalosMaintenanceStatus, error) {
 	if len(u.Spec.Nodes) != 1 {
 		return nil, fmt.Errorf("%w: maintenance check requires exactly one node", errValidationFailed)
@@ -97,9 +121,15 @@ func (r *Reconciler) evaluateMaintenance(ctx context.Context, u *v1alpha1.TalosU
 	if err != nil {
 		return nil, err
 	}
+	if auth.plan == nil {
+		return nil, fmt.Errorf("%w: maintenance check is missing approved plan", errRequestCancelled)
+	}
 	etcd := auth.cfg.EffectiveEtcdEndpoints()
-	approvedEtcd := map[string]string{}
-	for name, ep := range etcd {
+	if !maps.Equal(auth.plan.EtcdMemberEndpoints, etcd) {
+		return nil, fmt.Errorf("%w: effective etcd member endpoints drifted from the approved plan", errRequestCancelled)
+	}
+	approvedEtcd := make(map[string]string, len(auth.plan.EtcdMemberEndpoints))
+	for name, ep := range auth.plan.EtcdMemberEndpoints {
 		if !slices.Contains(auth.etcdEndpoints, ep) {
 			return nil, fmt.Errorf("%w: etcd endpoint %s for %s is not in the approved plan", errRequestCancelled, ep, name)
 		}
@@ -131,7 +161,7 @@ func (r *Reconciler) evaluateMaintenance(ctx context.Context, u *v1alpha1.TalosU
 		Endpoint:      endpoint,
 		IP:            talos.EndpointHost(endpoint),
 		EtcdEndpoints: approvedEtcd,
-	}), nil
+	})
 }
 
 func (r *Reconciler) maintenanceSources(cfg maintenance.Config, reader Client) (maintenance.Sources, error) {
@@ -140,7 +170,6 @@ func (r *Reconciler) maintenanceSources(cfg maintenance.Config, reader Client) (
 		Talos: talosObserver{cli: reader},
 		Prom:  r.PromQuerier,
 		Logs:  r.LogProber,
-		HTTP:  r.HTTPProber,
 		Now:   r.now,
 	}
 	needClientset := (src.Prom == nil && cfg.Prometheus != nil) || src.Logs == nil
@@ -164,9 +193,6 @@ func (r *Reconciler) maintenanceSources(cfg maintenance.Config, reader Client) (
 			src.Logs = &maintenance.ClientsetLogProber{Clientset: cs}
 		}
 	}
-	if src.HTTP == nil {
-		src.HTTP = maintenance.NewHTTPClientProber()
-	}
 	return src, nil
 }
 
@@ -181,18 +207,33 @@ func (o talosObserver) Etcd(ctx context.Context, endpoints []string) (maintenanc
 		return maintenance.EtcdObservation{}, err
 	}
 	obs := maintenance.EtcdObservation{
-		Members:        h.Members,
-		HealthyMembers: h.HealthyMembers,
-		Errors:         slices.Clone(h.Errors),
+		LeaderID: h.AgreedLeader,
+		Errors:   slices.Clone(h.Errors),
 	}
-	for n := range h.VoterHostnames {
-		obs.VoterHostnames = append(obs.VoterHostnames, n)
+	ids := make([]uint64, 0, len(h.VoterHostnamesByID))
+	for id := range h.VoterHostnamesByID {
+		ids = append(ids, id)
 	}
-	for n := range h.HealthyHostnames {
-		obs.HealthyHostnames = append(obs.HealthyHostnames, n)
+	slices.Sort(ids)
+	for _, id := range ids {
+		obs.Roster = append(obs.Roster, maintenance.EtcdMember{
+			ID:       id,
+			Hostname: h.VoterHostnamesByID[id],
+		})
 	}
-	slices.Sort(obs.VoterHostnames)
-	slices.Sort(obs.HealthyHostnames)
+	for _, ep := range endpoints {
+		memberID := h.EndpointMemberID[ep]
+		epObs := maintenance.EtcdEndpointObservation{
+			Endpoint:     ep,
+			MemberID:     memberID,
+			LeaderID:     h.EndpointLeaderID[ep],
+			MemberListOK: h.MemberListSucceeded[ep],
+			MemberError:  h.MemberListErrors[ep],
+			StatusOK:     memberID != 0 && h.StatusErrors[ep] == "",
+			StatusError:  h.StatusErrors[ep],
+		}
+		obs.Endpoints = append(obs.Endpoints, epObs)
+	}
 	return obs, nil
 }
 

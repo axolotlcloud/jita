@@ -11,13 +11,17 @@ package maintenance
 import (
 	"errors"
 	"fmt"
-	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
+
+var promLabelNameRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 // Defaults applied by Config.Validate.
 const (
@@ -34,7 +38,6 @@ const (
 	DefaultMeshNamespace       = "istio-system"
 	DefaultCNIDaemonSet        = "istio-cni-node"
 	DefaultZtunnelDaemonSet    = "ztunnel"
-	DefaultHTTPProbeStatus     = 200
 
 	maxListEntries = 64
 )
@@ -72,9 +75,6 @@ type Config struct {
 	// LiveMigrateVMIs are VirtualMachineInstances that must end Running,
 	// Ready, AgentConnected and LiveMigratable.
 	LiveMigrateVMIs []ObjectRef `json:"liveMigrateVMIs,omitempty"`
-	// HTTPProbes are fetched from the provider Pod during the window and after
-	// recovery to prove that real services answer.
-	HTTPProbes []HTTPProbe `json:"httpProbes,omitempty"`
 }
 
 // PrometheusSource names the Prometheus Service reached through the API
@@ -105,6 +105,10 @@ type CephConfig struct {
 	// StatusMaxAge bounds the age of CephCluster status.ceph.lastChecked.
 	// Defaults to 3m.
 	StatusMaxAge *metav1.Duration `json:"statusMaxAge,omitempty"`
+	// MetricSelector adds extra exact-match PromQL label matchers (in addition
+	// to namespace="<ceph.namespace>") to every Ceph Prometheus query so
+	// telemetry is scoped to a single cluster/exporter in shared Prometheus.
+	MetricSelector map[string]string `json:"metricSelector,omitempty"`
 }
 
 // CNPGConfig enables the CloudNativePG gates for every Cluster in the cluster.
@@ -162,13 +166,6 @@ type ObjectRef struct {
 
 func (r ObjectRef) String() string { return r.Namespace + "/" + r.Name }
 
-// HTTPProbe is a GET request that must return ExpectStatus.
-type HTTPProbe struct {
-	Name         string `json:"name"`
-	URL          string `json:"url"`
-	ExpectStatus int    `json:"expectStatus,omitempty"`
-}
-
 // Validate checks c and fills in defaults. It is called while parsing the
 // grant, so the digest always covers the effective values.
 func (c *Config) Validate() error {
@@ -188,8 +185,8 @@ func (c *Config) Validate() error {
 		if !validProxyName(c.Prometheus.Service) {
 			return fmt.Errorf("prometheus.service %q must be [scheme:]name[:port] with DNS-label parts", c.Prometheus.Service)
 		}
-		if len(validation.IsQualifiedName(c.Prometheus.NodeLabel)) > 0 {
-			return fmt.Errorf("prometheus.nodeLabel %q is not a valid label name", c.Prometheus.NodeLabel)
+		if !promLabelNameRe.MatchString(c.Prometheus.NodeLabel) {
+			return fmt.Errorf("prometheus.nodeLabel %q is not a valid Prometheus label name", c.Prometheus.NodeLabel)
 		}
 	}
 	if c.MaxSampleAge == nil {
@@ -248,7 +245,7 @@ func (c *Config) Validate() error {
 		return errors.New("bgp.advertisedRoutesPerNode must be positive")
 	}
 	if len(c.Workloads) > maxListEntries || len(c.Webhooks) > maxListEntries || len(c.NodeAgents) > maxListEntries ||
-		len(c.LiveMigrateVMIs) > maxListEntries || len(c.HTTPProbes) > maxListEntries {
+		len(c.LiveMigrateVMIs) > maxListEntries {
 		return fmt.Errorf("maintenance lists are limited to %d entries each", maxListEntries)
 	}
 	for i, w := range c.Workloads {
@@ -273,22 +270,6 @@ func (c *Config) Validate() error {
 			if err := validateRef(fmt.Sprintf("%s[%d]", field, i), r); err != nil {
 				return err
 			}
-		}
-	}
-	for i := range c.HTTPProbes {
-		p := &c.HTTPProbes[i]
-		if p.Name == "" || len(p.Name) > 63 {
-			return fmt.Errorf("httpProbes[%d] needs a name of at most 63 characters", i)
-		}
-		u, err := url.Parse(p.URL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-			return fmt.Errorf("httpProbes[%d] url must be an http(s) URL without credentials", i)
-		}
-		if p.ExpectStatus == 0 {
-			p.ExpectStatus = DefaultHTTPProbeStatus
-		}
-		if p.ExpectStatus < 100 || p.ExpectStatus > 599 {
-			return fmt.Errorf("httpProbes[%d] expectStatus must be an HTTP status code", i)
 		}
 	}
 	return nil
@@ -354,7 +335,42 @@ func (c *CephConfig) validate(hasPrometheus bool) error {
 			return fmt.Errorf("ceph.mons entry %q -> %q is invalid", mon, host)
 		}
 	}
+	if len(c.MetricSelector) > maxListEntries {
+		return fmt.Errorf("ceph.metricSelector is limited to %d entries", maxListEntries)
+	}
+	for k, v := range c.MetricSelector {
+		if !promLabelNameRe.MatchString(k) || k == "__name__" || k == "namespace" {
+			return fmt.Errorf("ceph.metricSelector label %q is invalid (must be a Prometheus label name other than __name__ or namespace)", k)
+		}
+		if v == "" {
+			return fmt.Errorf("ceph.metricSelector[%q] must not be empty", k)
+		}
+	}
 	return nil
+}
+
+// cephMetricExpr builds a deterministically scoped instant-vector selector for
+// metric using ceph.namespace and any configured ceph.metricSelector labels.
+func cephMetricExpr(metric string, cfg *CephConfig) string {
+	labels := make(map[string]string, len(cfg.MetricSelector)+1)
+	for k, v := range cfg.MetricSelector {
+		labels[k] = v
+	}
+	ns := cfg.Namespace
+	if ns == "" {
+		ns = DefaultCephNamespace
+	}
+	labels["namespace"] = ns
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%s", k, strconv.Quote(labels[k])))
+	}
+	return fmt.Sprintf("%s{%s}", metric, strings.Join(parts, ","))
 }
 
 func validateNamespace(field, ns string) error {

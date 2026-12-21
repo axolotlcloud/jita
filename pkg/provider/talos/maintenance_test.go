@@ -33,13 +33,14 @@ func maintenanceGrantConfig(t *testing.T) map[string]any {
 	return map[string]any{
 		"mode":      "controller",
 		"operation": "Reboot",
-		"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+		"endpoints": map[string]string{
+			"cp-1": "10.0.0.1:50000",
+			"cp-2": "10.0.0.2:50000",
+			"cp-3": "10.0.0.3:50000",
+		},
 		"maintenance": map[string]any{
 			"prometheus":         map[string]any{},
 			"minMemAvailableGiB": 15,
-			"httpProbes": []any{
-				map[string]any{"name": "rgw", "url": "http://rgw.example.test/healthz"},
-			},
 		},
 	}
 }
@@ -189,6 +190,13 @@ func TestMaintenanceGrantPairing(t *testing.T) {
 	if _, err := ParseConfig(maintenanceGrant(t, invalidMaint)); err == nil || !strings.Contains(err.Error(), "invalid config.maintenance") {
 		t.Fatalf("expected invalid config.maintenance rejected, got %v", err)
 	}
+	removedHTTP := maintenanceGrantConfig(t)
+	removedHTTP["maintenance"] = map[string]any{
+		"httpProbes": []any{map[string]any{"name": "rgw", "url": "http://rgw.example.test/healthz"}},
+	}
+	if _, err := ParseConfig(maintenanceGrant(t, removedHTTP)); err == nil || !strings.Contains(err.Error(), "httpProbes") {
+		t.Fatalf("expected removed config.maintenance.httpProbes rejected, got %v", err)
+	}
 	certWithMaint := &v1alpha1.CatalogGrant{
 		Name:   "talos-reader",
 		Target: v1alpha1.TargetRequired,
@@ -227,12 +235,6 @@ func TestMaintenancePlanDigestChangesWithConfig(t *testing.T) {
 		"memory threshold": func(m map[string]any) {
 			m["minMemAvailableGiB"] = 16
 		},
-		"http probe url": func(m map[string]any) {
-			m["httpProbes"] = []any{map[string]any{"name": "rgw", "url": "http://rgw.example.test/ready"}}
-		},
-		"http probe expected status": func(m map[string]any) {
-			m["httpProbes"] = []any{map[string]any{"name": "rgw", "url": "http://rgw.example.test/healthz", "expectStatus": 204}}
-		},
 		"cnpg backups": func(m map[string]any) {
 			m["cnpg"] = map[string]any{"maxBackupAge": "12h"}
 		},
@@ -254,4 +256,31 @@ func TestMaintenancePlanDigestChangesWithConfig(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("swapping etcd member addresses while preserving address set changes planDigest", func(t *testing.T) {
+		raw := maintenanceGrantConfig(t)
+		raw["etcdEndpoints"] = map[string]string{
+			"cp-1": "10.0.0.1:50000",
+			"cp-2": "10.0.0.3:50000",
+			"cp-3": "10.0.0.2:50000",
+		}
+		swappedCfg, err := ParseConfig(maintenanceGrant(t, raw))
+		if err != nil {
+			t.Fatalf("ParseConfig(swapped): %v", err)
+		}
+		swappedPlan, err := ComputeUpgradePlan(tu, swappedCfg)
+		if err != nil {
+			t.Fatalf("ComputeUpgradePlan(swapped): %v", err)
+		}
+		// The flat address set is identical, but the (member name, endpoint) binding changed.
+		if strings.Join(basePlan.EtcdEndpoints, ",") != strings.Join(swappedPlan.EtcdEndpoints, ",") {
+			t.Fatalf("expected same flat EtcdEndpoints set, got %v vs %v", basePlan.EtcdEndpoints, swappedPlan.EtcdEndpoints)
+		}
+		if swappedPlan.Digest == basePlan.Digest {
+			t.Fatalf("expected planDigest to change when etcd member bindings swap addresses while preserving address set")
+		}
+		if swappedPlan.EtcdMemberEndpoints["cp-2"] != "10.0.0.3:50000" || swappedPlan.EtcdMemberEndpoints["cp-3"] != "10.0.0.2:50000" {
+			t.Fatalf("unexpected EtcdMemberEndpoints: %+v", swappedPlan.EtcdMemberEndpoints)
+		}
+	})
 }

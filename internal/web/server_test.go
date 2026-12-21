@@ -3202,3 +3202,185 @@ func TestTalosRollbackApprovalIdentityAndLineageGuards(t *testing.T) {
 		t.Fatalf("approve Rollback with broken lineage = %d, want 409", rr.Code)
 	}
 }
+
+func TestTalosMaintenanceCheckApprovalUIAndDrift(t *testing.T) {
+	ac := testCatalog()
+	origMaintCfg := []byte(`{
+		"mode":"controller",
+		"operation":"Reboot",
+		"endpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.3:50000"},
+		"etcdEndpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.3:50000"},
+		"maintenance":{
+			"prometheus":{"namespace":"monitoring","service":"http:prometheus-k8s:web"},
+			"ceph":{
+				"namespace":"rook-ceph",
+				"cluster":"rook-ceph",
+				"osds":{"cp-1":[0,1],"cp-2":[2,3],"cp-3":[4,5]},
+				"mons":{"a":"cp-1","b":"cp-2","c":"cp-3"},
+				"poolSize":3
+			}
+		}
+	}`)
+	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-maintenance-check",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config:          &apiextensionsv1.JSON{Raw: origMaintCfg},
+	})
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "talos-maintenance-check",
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: ac.Generation,
+				}},
+			}},
+		},
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "maint-cp2", Namespace: "jita", UID: types.UID("uid-tu-maint")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationReboot,
+			Nodes:        []string{"cp-2"},
+			Reboot:       &v1alpha1.TalosRebootSpec{},
+			Maintenance:  &v1alpha1.TalosMaintenanceSpec{DryRun: true},
+		},
+	}
+	ar := testRequest("talos-req-maint", "talos-maintenance-check", "maint-cp2@uid-tu-maint", v1alpha1.PhasePending, "pre-maintenance check for cp-2")
+	ar.Spec.RequesterUID = "uid-agent-1"
+
+	e := newTestEnv(t, ac, testAccessProvider(), ap, tu, ar)
+	erin := e.session("sub-erin", time.Minute)
+
+	// Detail page and pending card lead with "Read-only maintenance check",
+	// show the single target node, bound etcd member pairs, maintenance config,
+	// and visible plan digest, and omit removed HTTP probes.
+	detailBody := e.get("/requests/talos-req-maint", erin).Body.String()
+	for _, want := range []string{
+		"Read-only maintenance check",
+		"cp-2 (10.0.0.2:50000)",
+		"Etcd members",
+		"cp-1 (10.0.0.1:50000), cp-2 (10.0.0.2:50000), cp-3 (10.0.0.3:50000)",
+		"monitoring/http:prometheus-k8s:web",
+		"rook-ceph",
+		"uid-tu-maint",
+		"Plan digest",
+	} {
+		if !strings.Contains(detailBody, want) {
+			t.Fatalf("maintenance detail page missing %q:\n%s", want, detailBody)
+		}
+	}
+	if strings.Contains(detailBody, "HTTP probe") {
+		t.Fatalf("maintenance detail page must not reference removed HTTP probes:\n%s", detailBody)
+	}
+	pendingBody := e.get("/", erin).Body.String()
+	if !strings.Contains(pendingBody, "Read-only maintenance check") || !strings.Contains(pendingBody, "cp-2 (10.0.0.2:50000)") {
+		t.Fatalf("pending card missing read-only maintenance check summary:\n%s", pendingBody)
+	}
+
+	planPrefix := `name="planDigest" value="`
+	idx := strings.Index(detailBody, planPrefix)
+	if idx < 0 {
+		t.Fatalf("maintenance detail page missing hidden planDigest input")
+	}
+	rest := detailBody[idx+len(planPrefix):]
+	endIdx := strings.IndexByte(rest, '"')
+	if endIdx <= 0 {
+		t.Fatalf("malformed planDigest attribute")
+	}
+	planDigest := rest[:endIdx]
+	if !strings.HasPrefix(planDigest, "sha256:") {
+		t.Fatalf("unexpected planDigest %q", planDigest)
+	}
+
+	// Missing planDigest -> 409 Conflict.
+	if rr := e.post("/requests/talos-req-maint/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
+		t.Fatalf("approve maintenance without planDigest = %d, want 409", rr.Code)
+	}
+
+	// Drift 1 (Finding 6): swap cp-1 and cp-3 addresses in etcdEndpoints while
+	// preserving the flat address set -> old planDigest rejected with 409!
+	var liveAC v1alpha1.AccessCatalog
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	liveAC.Spec.Grants[len(liveAC.Spec.Grants)-1].Config = &apiextensionsv1.JSON{Raw: []byte(`{
+		"mode":"controller",
+		"operation":"Reboot",
+		"endpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.3:50000"},
+		"etcdEndpoints":{"cp-1":"10.0.0.3:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.1:50000"},
+		"maintenance":{
+			"prometheus":{"namespace":"monitoring","service":"http:prometheus-k8s:web"},
+			"ceph":{
+				"namespace":"rook-ceph",
+				"cluster":"rook-ceph",
+				"osds":{"cp-1":[0,1],"cp-2":[2,3],"cp-3":[4,5]},
+				"mons":{"a":"cp-1","b":"cp-2","c":"cp-3"},
+				"poolSize":3
+			}
+		}
+	}`)}
+	if err := e.c.Update(context.Background(), &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	staleForm := confirmed(erin)
+	staleForm.Set("planDigest", planDigest)
+	if rr := e.post("/requests/talos-req-maint/approve", erin, staleForm); rr.Code != http.StatusConflict {
+		t.Fatalf("approve maintenance after etcd member-endpoint swap = %d, want 409", rr.Code)
+	}
+	if got := e.request(t, "talos-req-maint").Status.Approvals; len(got) != 0 {
+		t.Fatalf("swapped etcdEndpoints recorded approvals: %+v", got)
+	}
+
+	// Drift 2: change maintenance config threshold -> old planDigest rejected with 409!
+	liveAC.Spec.Grants[len(liveAC.Spec.Grants)-1].Config = &apiextensionsv1.JSON{Raw: []byte(`{
+		"mode":"controller",
+		"operation":"Reboot",
+		"endpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.3:50000"},
+		"etcdEndpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.3:50000"},
+		"maintenance":{
+			"prometheus":{"namespace":"monitoring","service":"http:prometheus-k8s:web"},
+			"ceph":{
+				"namespace":"rook-ceph",
+				"cluster":"rook-ceph",
+				"osds":{"cp-1":[0,1],"cp-2":[2,3],"cp-3":[4,5]},
+				"mons":{"a":"cp-1","b":"cp-2","c":"cp-3"},
+				"poolSize":2
+			}
+		}
+	}`)}
+	if err := e.c.Update(context.Background(), &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	if rr := e.post("/requests/talos-req-maint/approve", erin, staleForm); rr.Code != http.StatusConflict {
+		t.Fatalf("approve maintenance after maintenance config drift = %d, want 409", rr.Code)
+	}
+
+	// Restore original config and approve with matching planDigest -> 303 See Other.
+	liveAC.Spec.Grants[len(liveAC.Spec.Grants)-1].Config = &apiextensionsv1.JSON{Raw: origMaintCfg}
+	if err := e.c.Update(context.Background(), &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	validForm := confirmed(erin)
+	validForm.Set("planDigest", planDigest)
+	if rr := e.post("/requests/talos-req-maint/approve", erin, validForm); rr.Code != http.StatusSeeOther {
+		t.Fatalf("approve valid maintenance check = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if got := e.request(t, "talos-req-maint").Status.Approvals; len(got) != 1 || got[0].PlanDigest != planDigest {
+		t.Fatalf("recorded maintenance approval planDigest = %+v, want %q", got, planDigest)
+	}
+}

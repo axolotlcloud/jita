@@ -12,12 +12,16 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	certificatesv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
 
 var (
@@ -84,26 +88,136 @@ func conditionStatus(obj map[string]any, condType string) string {
 
 // --- etcd and Kubernetes control plane ---
 
-func gateEtcdMembers(s *snapshot) outcome {
-	obs, err := s.EtcdAll()
-	if err != nil {
-		return unknown(err)
-	}
-	want := s.t.etcdNames()
-	if obs.Members != len(want) {
-		return fail("%d voting etcd members, want %d (%s)", obs.Members, len(want), strings.Join(want, ", "))
-	}
-	if obs.HealthyMembers != obs.Members {
-		return fail("%d/%d voting etcd members healthy; errors: %s", obs.HealthyMembers, obs.Members, summarize(obs.Errors))
-	}
-	if len(obs.VoterHostnames) > 0 {
-		voters := slices.Sorted(slices.Values(obs.VoterHostnames))
-		healthy := slices.Sorted(slices.Values(obs.HealthyHostnames))
-		if !slices.Equal(voters, want) || !slices.Equal(healthy, want) {
-			return fail("etcd voters %v (healthy %v) do not match expected members %v", voters, healthy, want)
+// verifyEtcdObservation verifies that obs has a consistent voting roster with
+// non-empty unique hostnames, a single agreed leader in that roster, and that
+// every expected (member name, endpoint) pair succeeded on both local
+// EtcdMemberList and EtcdStatus, agreed on the leader, and mapped 1-to-1 to a
+// distinct voter ID whose hostname matches the approved member name.
+func verifyEtcdObservation(obs EtcdObservation, expected map[string]string) (verified map[string]EtcdMember, roster map[uint64]EtcdMember, bad []string) {
+	roster = make(map[uint64]EtcdMember, len(obs.Roster))
+	seenNames := make(map[string]uint64, len(obs.Roster))
+	for _, m := range obs.Roster {
+		if m.ID == 0 {
+			bad = append(bad, "etcd roster contains member with zero ID")
+			continue
 		}
+		if _, dup := roster[m.ID]; dup {
+			bad = append(bad, fmt.Sprintf("duplicate etcd voter ID %x in roster", m.ID))
+			continue
+		}
+		h := strings.TrimSpace(m.Hostname)
+		if h == "" {
+			bad = append(bad, fmt.Sprintf("etcd voter %x has empty hostname", m.ID))
+			continue
+		}
+		if prevID, dup := seenNames[h]; dup {
+			bad = append(bad, fmt.Sprintf("duplicate etcd voter hostname %q (ids %x and %x)", h, prevID, m.ID))
+			continue
+		}
+		seenNames[h] = m.ID
+		roster[m.ID] = EtcdMember{ID: m.ID, Hostname: h}
 	}
-	return pass("%d/%d voting members healthy with one agreed leader", obs.HealthyMembers, obs.Members)
+	if len(roster) == 0 {
+		bad = append(bad, "etcd observation reported 0 valid voting members")
+	}
+	if obs.LeaderID == 0 {
+		bad = append(bad, "etcd has no agreed leader")
+	} else if _, ok := roster[obs.LeaderID]; !ok {
+		bad = append(bad, fmt.Sprintf("agreed etcd leader %x is not in voting roster", obs.LeaderID))
+	}
+
+	epObs := make(map[string]EtcdEndpointObservation, len(obs.Endpoints))
+	for _, e := range obs.Endpoints {
+		if _, dup := epObs[e.Endpoint]; dup {
+			bad = append(bad, fmt.Sprintf("duplicate etcd observation for endpoint %s", e.Endpoint))
+			continue
+		}
+		epObs[e.Endpoint] = e
+	}
+
+	verified = make(map[string]EtcdMember, len(expected))
+	usedIDs := make(map[uint64]string, len(expected))
+	names := make([]string, 0, len(expected))
+	for n := range expected {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+
+	for _, name := range names {
+		ep := expected[name]
+		e, ok := epObs[ep]
+		if !ok {
+			bad = append(bad, fmt.Sprintf("%s (%s): missing etcd observation", name, ep))
+			continue
+		}
+		if !e.MemberListOK {
+			msg := e.MemberError
+			if msg == "" {
+				msg = "local EtcdMemberList failed"
+			}
+			bad = append(bad, fmt.Sprintf("%s (%s): member list failed: %s", name, ep, msg))
+			continue
+		}
+		if !e.StatusOK {
+			msg := e.StatusError
+			if msg == "" {
+				msg = "EtcdStatus failed"
+			}
+			bad = append(bad, fmt.Sprintf("%s (%s): status failed: %s", name, ep, msg))
+			continue
+		}
+		if e.LeaderID == 0 || e.LeaderID != obs.LeaderID {
+			bad = append(bad, fmt.Sprintf("%s (%s): leader %x disagrees with agreed leader %x", name, ep, e.LeaderID, obs.LeaderID))
+			continue
+		}
+		m, known := roster[e.MemberID]
+		if !known {
+			bad = append(bad, fmt.Sprintf("%s (%s): member ID %x not in voting roster", name, ep, e.MemberID))
+			continue
+		}
+		if m.Hostname != name {
+			bad = append(bad, fmt.Sprintf("%s (%s): endpoint answered as member %q (id=%x), want %q", name, ep, m.Hostname, m.ID, name))
+			continue
+		}
+		if prevName, dup := usedIDs[m.ID]; dup {
+			bad = append(bad, fmt.Sprintf("%s (%s): aliases voter ID %x already claimed by %s", name, ep, m.ID, prevName))
+			continue
+		}
+		usedIDs[m.ID] = name
+		verified[name] = m
+	}
+	return verified, roster, bad
+}
+
+func gateEtcdMembers(requireQuorumWithoutTarget bool) func(*snapshot) outcome {
+	return func(s *snapshot) outcome {
+		obs, err := s.EtcdAll()
+		if err != nil {
+			return unknown(err)
+		}
+		want := s.t.EtcdEndpoints
+		if len(want) == 0 {
+			return fail("no etcd endpoints configured")
+		}
+		verified, roster, bad := verifyEtcdObservation(obs, want)
+		if len(obs.Roster) != len(want) {
+			bad = append(bad, fmt.Sprintf("%d voting etcd members in roster, want %d (%s)", len(obs.Roster), len(want), strings.Join(s.t.etcdNames(), ", ")))
+		}
+		if len(bad) > 0 {
+			return fail("%s", summarize(bad))
+		}
+		if requireQuorumWithoutTarget {
+			remaining := len(roster)
+			if _, targetIsVoter := want[s.t.Name]; targetIsVoter {
+				remaining--
+			}
+			if remaining <= len(roster)/2 {
+				return fail("disrupting %s would leave %d/%d voting etcd members (strict majority >%d required)",
+					s.t.Name, remaining, len(roster), len(roster)/2)
+			}
+		}
+		return pass("%d/%d approved etcd members verified healthy with one agreed leader (%x)", len(verified), len(roster), obs.LeaderID)
+	}
 }
 
 func gateEtcdSurvivors(s *snapshot) outcome {
@@ -111,24 +225,44 @@ func gateEtcdSurvivors(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
-	var want []string
+	want := make(map[string]string, len(s.t.EtcdEndpoints))
+	var wantNames []string
 	for _, n := range s.t.etcdNames() {
-		if n != s.t.Name {
-			want = append(want, n)
+		if n == s.t.Name {
+			continue
+		}
+		want[n] = s.t.EtcdEndpoints[n]
+		wantNames = append(wantNames, n)
+	}
+	if len(want) == 0 {
+		return fail("no non-target etcd members configured")
+	}
+	verified, roster, bad := verifyEtcdObservation(obs, want)
+	if len(obs.Roster) != len(s.t.EtcdEndpoints) {
+		bad = append(bad, fmt.Sprintf("surviving etcd roster has %d voters, want %d", len(obs.Roster), len(s.t.EtcdEndpoints)))
+	}
+	// Ensure no surviving endpoint answered as the target's member name.
+	if _, targetIsVoter := s.t.EtcdEndpoints[s.t.Name]; targetIsVoter {
+		foundTargetInRoster := false
+		for _, m := range roster {
+			if m.Hostname == s.t.Name {
+				foundTargetInRoster = true
+				break
+			}
+		}
+		if !foundTargetInRoster {
+			bad = append(bad, fmt.Sprintf("target etcd member %q missing from surviving roster", s.t.Name))
 		}
 	}
-	healthy := slices.Sorted(slices.Values(obs.HealthyHostnames))
-	if len(obs.HealthyHostnames) == 0 {
-		if obs.HealthyMembers < len(want) {
-			return fail("%d of %d non-target etcd members healthy", obs.HealthyMembers, len(want))
-		}
-	} else if !slices.Equal(healthy, want) {
-		return fail("healthy non-target etcd members %v, want %v", healthy, want)
+	if len(bad) > 0 {
+		return fail("%s", summarize(bad))
 	}
-	if obs.HealthyMembers <= obs.Members/2 {
-		return fail("etcd quorum lost: %d/%d healthy", obs.HealthyMembers, obs.Members)
+	if len(verified) <= len(roster)/2 {
+		return fail("etcd quorum would be lost without %s: %d/%d verified survivors (strict majority >%d required)",
+			s.t.Name, len(verified), len(roster), len(roster)/2)
 	}
-	return pass("non-target members %v healthy and agreeing (%d/%d voters healthy)", want, obs.HealthyMembers, obs.Members)
+	return pass("non-target etcd members %v verified healthy and agreeing (%d/%d voters, leader %x)",
+		wantNames, len(verified), len(roster), obs.LeaderID)
 }
 
 func gateEtcdAlarms(s *snapshot) outcome {
@@ -210,50 +344,125 @@ func isAPIServerPod(p *corev1.Pod) bool {
 		(p.Labels["k8s-app"] == "kube-apiserver" || p.Labels["component"] == "kube-apiserver")
 }
 
+// expectedControlPlaneNodes maps each approved etcd member's endpoint IP to
+// its unique Kubernetes Node. Returns nodeName -> expectedIP, plus any
+// resolution errors.
+func expectedControlPlaneNodes(s *snapshot) (map[string]string, []string, error) {
+	if _, err := s.Nodes(); err != nil {
+		return nil, nil, err
+	}
+	expected := make(map[string]string, len(s.t.EtcdEndpoints))
+	var bad []string
+	for _, name := range s.t.etcdNames() {
+		ip := endpointHost(s.t.EtcdEndpoints[name])
+		n, err := s.NodeByIP(ip)
+		if err != nil {
+			bad = append(bad, fmt.Sprintf("control-plane %s (%s): %v", name, ip, err))
+			continue
+		}
+		if prevIP, dup := expected[n.Name]; dup && prevIP != ip {
+			bad = append(bad, fmt.Sprintf("control-plane node %s matched multiple IPs (%s, %s)", n.Name, prevIP, ip))
+			continue
+		}
+		expected[n.Name] = ip
+	}
+	return expected, bad, nil
+}
+
 func gateAPIServers(s *snapshot) outcome {
+	expected, bad, err := expectedControlPlaneNodes(s)
+	if err != nil {
+		return unknown(err)
+	}
 	pods, err := s.Pods()
 	if err != nil {
 		return unknown(err)
 	}
-	readyByNode := map[string]bool{}
-	var notReady []string
+	readyByNode := map[string]int{}
 	for i := range pods {
 		p := &pods[i]
 		if !isAPIServerPod(p) || isTerminated(p) {
 			continue
 		}
-		if isPodReady(p) {
-			readyByNode[p.Spec.NodeName] = true
-		} else {
-			notReady = append(notReady, p.Name)
+		if !isMirror(p) {
+			bad = append(bad, fmt.Sprintf("%s is not a static mirror Pod", p.Name))
+			continue
+		}
+		wantIP, ok := expected[p.Spec.NodeName]
+		if !ok {
+			bad = append(bad, fmt.Sprintf("%s runs on unexpected node %q", p.Name, p.Spec.NodeName))
+			continue
+		}
+		if p.Status.HostIP != "" && p.Status.HostIP != wantIP {
+			bad = append(bad, fmt.Sprintf("%s hostIP %s disagrees with node %s IP %s", p.Name, p.Status.HostIP, p.Spec.NodeName, wantIP))
+			continue
+		}
+		if !p.DeletionTimestamp.IsZero() || !isPodReady(p) {
+			bad = append(bad, fmt.Sprintf("%s on %s is not Ready", p.Name, p.Spec.NodeName))
+			continue
+		}
+		readyByNode[p.Spec.NodeName]++
+		if readyByNode[p.Spec.NodeName] > 1 {
+			bad = append(bad, fmt.Sprintf("multiple Ready kube-apiserver mirror Pods on %s", p.Spec.NodeName))
 		}
 	}
-	want := len(s.t.EtcdEndpoints)
-	if len(notReady) > 0 || len(readyByNode) != want {
-		return fail("%d kube-apiserver Pods Ready, want %d; not Ready: %s", len(readyByNode), want, summarize(notReady))
+	for nodeName := range expected {
+		if readyByNode[nodeName] != 1 {
+			bad = append(bad, fmt.Sprintf("no Ready kube-apiserver mirror Pod on %s", nodeName))
+		}
 	}
-	return pass("%d kube-apiserver Pods Ready", len(readyByNode))
+	if len(bad) > 0 {
+		return fail("%s", summarize(bad))
+	}
+	return pass("%d/%d expected control-plane static kube-apiserver Pods report PodReady (verified by node IP mapping; per-instance /readyz is observed via kubelet PodReady)",
+		len(readyByNode), len(expected))
 }
 
 func gateTargetAPIServer(s *snapshot) outcome {
-	if _, ok := s.t.EtcdEndpoints[s.t.Name]; !ok {
+	ep, ok := s.t.EtcdEndpoints[s.t.Name]
+	if !ok {
 		return pass("%s is not a control-plane node", s.t.Name)
 	}
 	target, err := s.TargetNode()
 	if err != nil {
 		return unknown(err)
 	}
+	wantIP := endpointHost(ep)
+	if wantIP != s.t.IP {
+		return fail("target %s IP %s disagrees with approved control-plane endpoint IP %s", s.t.Name, s.t.IP, wantIP)
+	}
 	pods, err := s.Pods()
 	if err != nil {
 		return unknown(err)
 	}
+	ready := 0
+	var bad []string
 	for i := range pods {
 		p := &pods[i]
-		if isAPIServerPod(p) && p.Spec.NodeName == target.Name && isPodReady(p) {
-			return pass("kube-apiserver Ready on %s", target.Name)
+		if !isAPIServerPod(p) || isTerminated(p) || p.Spec.NodeName != target.Name {
+			continue
 		}
+		if !isMirror(p) {
+			bad = append(bad, fmt.Sprintf("%s is not a static mirror Pod", p.Name))
+			continue
+		}
+		if p.Status.HostIP != "" && p.Status.HostIP != wantIP {
+			bad = append(bad, fmt.Sprintf("%s hostIP %s disagrees with target IP %s", p.Name, p.Status.HostIP, wantIP))
+			continue
+		}
+		if !p.DeletionTimestamp.IsZero() || !isPodReady(p) {
+			bad = append(bad, fmt.Sprintf("%s on %s is not Ready", p.Name, target.Name))
+			continue
+		}
+		ready++
 	}
-	return fail("no Ready kube-apiserver Pod on %s", target.Name)
+	if len(bad) > 0 {
+		return fail("%s", summarize(bad))
+	}
+	if ready != 1 {
+		return fail("expected 1 Ready static kube-apiserver Pod on %s, found %d", target.Name, ready)
+	}
+	return pass("static kube-apiserver Pod reports PodReady on %s (IP %s; per-instance /readyz is observed via kubelet PodReady)", target.Name, wantIP)
 }
 
 func csrPending(c *certificatesv1.CertificateSigningRequest) bool {
@@ -295,74 +504,177 @@ func gateCSRs(targetOnly bool) func(*snapshot) outcome {
 
 // --- Ceph (Prometheus via the API server proxy, plus Rook CRs) ---
 
-func cephFresh(s *snapshot) error { return s.Fresh("ceph_health_status") }
+var errCephClusterNotFound = errors.New("CephCluster not found")
+
+func cephHealthStatus(s *snapshot) (Sample, int, error) {
+	expr := cephMetricExpr("ceph_health_status", s.cfg.Ceph)
+	smp, err := s.FreshSingle(expr)
+	if err != nil {
+		return Sample{}, 0, err
+	}
+	if smp.Value != 0 && smp.Value != 1 && smp.Value != 2 {
+		return Sample{}, 0, fmt.Errorf("%s=%v out of domain {0,1,2}", expr, smp.Value)
+	}
+	return smp, int(smp.Value), nil
+}
+
+func cephClusterHealthCR(s *snapshot) (health, checked string, details map[string]any, err error) {
+	items, served, err := s.List(gvkCephCluster, s.cfg.Ceph.Namespace)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if !served {
+		return "", "", nil, errors.New("CephCluster API is not served")
+	}
+	for _, it := range items {
+		if it.GetName() != s.cfg.Ceph.Cluster {
+			continue
+		}
+		health, _, _ = nestedString(it.Object, "status", "ceph", "health")
+		checked, _, _ = nestedString(it.Object, "status", "ceph", "lastChecked")
+		ts, perr := time.Parse(time.RFC3339, checked)
+		if perr != nil {
+			return "", "", nil, fmt.Errorf("CephCluster status.ceph.lastChecked %q: %w", checked, perr)
+		}
+		age := s.evalTime.Sub(ts)
+		if age < 0 {
+			return "", "", nil, fmt.Errorf("CephCluster status.ceph.lastChecked %q is %s in the future", checked, (-age).Round(time.Second))
+		}
+		if age > s.cfg.Ceph.StatusMaxAge.Duration {
+			return "", "", nil, fmt.Errorf("CephCluster status is %s old", age.Round(time.Second))
+		}
+		details, _, _ = unstructured.NestedMap(it.Object, "status", "ceph", "details")
+		return health, checked, details, nil
+	}
+	return "", "", nil, fmt.Errorf("%w: %s/%s", errCephClusterNotFound, s.cfg.Ceph.Namespace, s.cfg.Ceph.Cluster)
+}
 
 func gateCephHealth(s *snapshot) outcome {
-	if err := cephFresh(s); err != nil {
-		return unknown(err)
-	}
-	v, err := s.Scalar("max(ceph_health_status)")
+	_, code, err := cephHealthStatus(s)
 	if err != nil {
 		return unknown(err)
 	}
-	if v != 0 {
-		checks, _ := activeHealthChecks(s)
-		return fail("ceph_health_status=%v (0 is HEALTH_OK); active checks: %s", v, summarize(checks))
+	if code != 0 {
+		checks, cerr := activeHealthChecks(s)
+		if cerr != nil {
+			return fail("ceph_health_status=%d (0 is HEALTH_OK); health-detail telemetry unavailable: %v", code, cerr)
+		}
+		return fail("ceph_health_status=%d (0 is HEALTH_OK); active checks: %s", code, summarize(checks))
 	}
 	return pass("HEALTH_OK")
 }
 
+// activeHealthChecks verifies fresh, single-source ceph_health_detail series
+// and cross-checks them against ceph_health_status and, when empty on
+// HEALTH_OK, positive corroboration from the fresh CephCluster CR so absent
+// health-detail telemetry is never misread as "no flags active".
 func activeHealthChecks(s *snapshot) ([]string, error) {
-	samples, err := s.Query("ceph_health_detail == 1")
+	statusSmp, healthCode, err := cephHealthStatus(s)
 	if err != nil {
 		return nil, err
 	}
-	var names []string
+	expr := cephMetricExpr("ceph_health_detail", s.cfg.Ceph)
+	samples, err := s.FreshVector(expr, true)
+	if err != nil {
+		return nil, err
+	}
+	wantSrc := sourceIdentity(statusSmp.Labels)
+	seen := make(map[string]struct{}, len(samples))
+	var active []string
 	for _, smp := range samples {
-		if n := smp.Labels["name"]; n != "" && !slices.Contains(names, n) {
-			names = append(names, n)
+		if gotSrc := sourceIdentity(smp.Labels); gotSrc != wantSrc {
+			return nil, fmt.Errorf("%s source identity %s disagrees with ceph_health_status source %s", expr, gotSrc, wantSrc)
+		}
+		name := strings.TrimSpace(smp.Labels["name"])
+		if name == "" {
+			return nil, fmt.Errorf("%s sample missing non-empty name label", expr)
+		}
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("%s has duplicate health check name %q", expr, name)
+		}
+		seen[name] = struct{}{}
+		if smp.Value != 0 && smp.Value != 1 {
+			return nil, fmt.Errorf("%s check %q has out-of-domain value %v (want 0 or 1)", expr, name, smp.Value)
+		}
+		if smp.Value == 1 {
+			active = append(active, name)
 		}
 	}
-	slices.Sort(names)
-	return names, nil
+	slices.Sort(active)
+	if healthCode != 0 && len(active) == 0 {
+		return nil, fmt.Errorf("ceph_health_status=%d but %s reported 0 active checks (missing or inconsistent health-detail telemetry)", healthCode, expr)
+	}
+	if healthCode == 0 && len(active) > 0 {
+		return nil, fmt.Errorf("ceph_health_status=0 (HEALTH_OK) contradicts active %s checks: %s", expr, summarize(active))
+	}
+	if len(samples) == 0 {
+		// Standard Ceph mgr/prometheus emits 0 ceph_health_detail series when
+		// HEALTH_OK. Require positive corroboration from the fresh CephCluster
+		// CR so a dropped/unscraped detail exporter reports Unknown.
+		crHealth, _, crDetails, err := cephClusterHealthCR(s)
+		if err != nil {
+			return nil, fmt.Errorf("%s returned no series and CephCluster CR cannot corroborate empty details: %w", expr, err)
+		}
+		if crHealth != "HEALTH_OK" {
+			return nil, fmt.Errorf("%s returned no series while CephCluster reports %s", expr, crHealth)
+		}
+		if len(crDetails) > 0 {
+			return nil, fmt.Errorf("%s returned no series while CephCluster status.ceph.details is non-empty", expr)
+		}
+	}
+	return active, nil
 }
 
-// osdStates returns up and in values keyed by OSD ID, plus the hostname from
-// ceph_osd_metadata.
+// osdStates returns fresh, duplicate-free up and in values keyed by OSD ID,
+// plus live hostnames from ceph_osd_metadata.
 func osdStates(s *snapshot) (up, in map[int]float64, host map[int]string, err error) {
-	if err := cephFresh(s); err != nil {
-		return nil, nil, nil, err
-	}
-	parse := func(q string) (map[int]float64, error) {
-		samples, err := s.Query(q)
+	parseBin := func(metric string) (map[int]float64, error) {
+		expr := cephMetricExpr(metric, s.cfg.Ceph)
+		samples, err := s.FreshVector(expr, false)
 		if err != nil {
 			return nil, err
 		}
-		out := map[int]float64{}
+		out := make(map[int]float64, len(samples))
 		for _, smp := range samples {
 			id, ok := osdID(smp.Labels["ceph_daemon"])
 			if !ok {
-				return nil, fmt.Errorf("%s: unexpected ceph_daemon %q", q, smp.Labels["ceph_daemon"])
+				return nil, fmt.Errorf("%s: unexpected ceph_daemon %q", expr, smp.Labels["ceph_daemon"])
+			}
+			if _, dup := out[id]; dup {
+				return nil, fmt.Errorf("%s: duplicate osd.%d sample", expr, id)
+			}
+			if smp.Value != 0 && smp.Value != 1 {
+				return nil, fmt.Errorf("%s: osd.%d has out-of-domain value %v (want 0 or 1)", expr, id, smp.Value)
 			}
 			out[id] = smp.Value
 		}
 		return out, nil
 	}
-	if up, err = parse("ceph_osd_up"); err != nil {
+	if up, err = parseBin("ceph_osd_up"); err != nil {
 		return nil, nil, nil, err
 	}
-	if in, err = parse("ceph_osd_in"); err != nil {
+	if in, err = parseBin("ceph_osd_in"); err != nil {
 		return nil, nil, nil, err
 	}
-	meta, err := s.Query("ceph_osd_metadata")
+	metaExpr := cephMetricExpr("ceph_osd_metadata", s.cfg.Ceph)
+	metaSamples, err := s.FreshVector(metaExpr, false)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	host = map[int]string{}
-	for _, smp := range meta {
-		if id, ok := osdID(smp.Labels["ceph_daemon"]); ok {
-			host[id] = smp.Labels["hostname"]
+	host = make(map[int]string, len(metaSamples))
+	for _, smp := range metaSamples {
+		id, ok := osdID(smp.Labels["ceph_daemon"])
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("%s: unexpected ceph_daemon %q", metaExpr, smp.Labels["ceph_daemon"])
 		}
+		if _, dup := host[id]; dup {
+			return nil, nil, nil, fmt.Errorf("%s: duplicate osd.%d sample", metaExpr, id)
+		}
+		h := strings.TrimSpace(smp.Labels["hostname"])
+		if h == "" {
+			return nil, nil, nil, fmt.Errorf("%s: osd.%d missing hostname label", metaExpr, id)
+		}
+		host[id] = h
 	}
 	return up, in, host, nil
 }
@@ -374,6 +686,11 @@ func osdID(daemon string) (int, bool) {
 	}
 	id, err := strconv.Atoi(rest)
 	return id, err == nil && id >= 0
+}
+
+func monName(daemon string) (string, bool) {
+	rest, ok := strings.CutPrefix(daemon, "mon.")
+	return rest, ok && strings.TrimSpace(rest) != "" && rest == strings.TrimSpace(rest)
 }
 
 // expectedOSDs maps each configured OSD ID to its host.
@@ -393,36 +710,76 @@ func checkOSDs(s *snapshot, allowDownHost string) outcome {
 		return unknown(err)
 	}
 	want := expectedOSDs(s.cfg.Ceph)
-	var bad []string
-	for id := range up {
-		if _, ok := want[id]; !ok {
-			bad = append(bad, fmt.Sprintf("unexpected osd.%d", id))
-		}
+	var bad, missing []string
+	extraSeen := map[int]bool{}
+	for _, src := range []struct {
+		name string
+		ids  func(func(int))
+	}{
+		{"ceph_osd_up", func(fn func(int)) {
+			for id := range up {
+				fn(id)
+			}
+		}},
+		{"ceph_osd_in", func(fn func(int)) {
+			for id := range in {
+				fn(id)
+			}
+		}},
+		{"ceph_osd_metadata", func(fn func(int)) {
+			for id := range host {
+				fn(id)
+			}
+		}},
+	} {
+		src.ids(func(id int) {
+			if _, ok := want[id]; !ok && !extraSeen[id] {
+				extraSeen[id] = true
+				bad = append(bad, fmt.Sprintf("unexpected osd.%d in %s", id, src.name))
+			}
+		})
 	}
 	downOnTarget := 0
-	for id, h := range want {
-		if mh, ok := host[id]; ok && mh != h {
-			bad = append(bad, fmt.Sprintf("osd.%d reports host %s, want %s", id, mh, h))
-		}
+	for id, wantHost := range want {
 		u, okU := up[id]
 		i, okI := in[id]
+		liveHost, okH := host[id]
+		if !okU || !okI || !okH {
+			var absent []string
+			if !okU {
+				absent = append(absent, "ceph_osd_up")
+			}
+			if !okI {
+				absent = append(absent, "ceph_osd_in")
+			}
+			if !okH {
+				absent = append(absent, "ceph_osd_metadata")
+			}
+			missing = append(missing, fmt.Sprintf("osd.%d missing from %s", id, strings.Join(absent, "/")))
+			continue
+		}
+		if liveHost != wantHost {
+			bad = append(bad, fmt.Sprintf("osd.%d reports host %s, want %s", id, liveHost, wantHost))
+			continue
+		}
 		switch {
-		case !okU || !okI:
-			bad = append(bad, fmt.Sprintf("osd.%d missing from metrics", id))
 		case u == 1 && i == 1:
-		case allowDownHost != "" && h == allowDownHost && i == 1:
+		case allowDownHost != "" && liveHost == allowDownHost && i == 1:
 			downOnTarget++
 		default:
-			bad = append(bad, fmt.Sprintf("osd.%d up=%v in=%v (host %s)", id, u, i, h))
+			bad = append(bad, fmt.Sprintf("osd.%d up=%v in=%v (host %s)", id, u, i, liveHost))
 		}
 	}
 	if len(bad) > 0 {
 		return fail("%s", summarize(bad))
 	}
-	if allowDownHost != "" {
-		return pass("only target-host OSDs may be down; %d of them down, all OSDs in", downOnTarget)
+	if len(missing) > 0 {
+		return unknown(fmt.Errorf("missing OSD evidence: %s", summarize(missing)))
 	}
-	return pass("all %d expected OSDs up and in", len(want))
+	if allowDownHost != "" {
+		return pass("only target-host OSDs may be down; %d of them down, all %d OSDs placed and in", downOnTarget, len(want))
+	}
+	return pass("all %d expected OSDs verified placed, up, and in", len(want))
 }
 
 func gateCephOSDsAll(s *snapshot) outcome { return checkOSDs(s, "") }
@@ -435,54 +792,134 @@ func gateCephOSDsWindow(s *snapshot) outcome {
 	return checkOSDs(s, target.Name)
 }
 
-func monQuorum(s *snapshot) (map[string]float64, error) {
-	if err := cephFresh(s); err != nil {
-		return nil, err
-	}
-	samples, err := s.Query("ceph_mon_quorum_status")
+func monStates(s *snapshot) (quorum map[string]float64, host map[string]string, err error) {
+	qExpr := cephMetricExpr("ceph_mon_quorum_status", s.cfg.Ceph)
+	qSamples, err := s.FreshVector(qExpr, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := map[string]float64{}
-	for _, smp := range samples {
-		if name, ok := strings.CutPrefix(smp.Labels["ceph_daemon"], "mon."); ok {
-			out[name] = smp.Value
+	quorum = make(map[string]float64, len(qSamples))
+	for _, smp := range qSamples {
+		name, ok := monName(smp.Labels["ceph_daemon"])
+		if !ok {
+			return nil, nil, fmt.Errorf("%s: unexpected ceph_daemon %q", qExpr, smp.Labels["ceph_daemon"])
 		}
+		if _, dup := quorum[name]; dup {
+			return nil, nil, fmt.Errorf("%s: duplicate mon.%s sample", qExpr, name)
+		}
+		if smp.Value != 0 && smp.Value != 1 {
+			return nil, nil, fmt.Errorf("%s: mon.%s has out-of-domain value %v (want 0 or 1)", qExpr, name, smp.Value)
+		}
+		quorum[name] = smp.Value
 	}
-	return out, nil
+
+	metaExpr := cephMetricExpr("ceph_mon_metadata", s.cfg.Ceph)
+	metaSamples, err := s.FreshVector(metaExpr, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	host = make(map[string]string, len(metaSamples))
+	for _, smp := range metaSamples {
+		name, ok := monName(smp.Labels["ceph_daemon"])
+		if !ok {
+			return nil, nil, fmt.Errorf("%s: unexpected ceph_daemon %q", metaExpr, smp.Labels["ceph_daemon"])
+		}
+		if _, dup := host[name]; dup {
+			return nil, nil, fmt.Errorf("%s: duplicate mon.%s sample", metaExpr, name)
+		}
+		h := strings.TrimSpace(smp.Labels["hostname"])
+		if h == "" {
+			return nil, nil, fmt.Errorf("%s: mon.%s missing hostname label", metaExpr, name)
+		}
+		host[name] = h
+	}
+	return quorum, host, nil
 }
 
 func checkMons(s *snapshot, allowOutHost string) outcome {
-	q, err := monQuorum(s)
+	q, host, err := monStates(s)
 	if err != nil {
 		return unknown(err)
 	}
-	var bad []string
-	inQuorum := 0
+	pods, err := s.Pods()
+	if err != nil {
+		return unknown(err)
+	}
+	var bad, missing []string
+	extraSeen := map[string]bool{}
 	for name := range q {
-		if _, ok := s.cfg.Ceph.Mons[name]; !ok {
-			bad = append(bad, "unexpected mon."+name)
+		if _, ok := s.cfg.Ceph.Mons[name]; !ok && !extraSeen[name] {
+			extraSeen[name] = true
+			bad = append(bad, "unexpected mon."+name+" in ceph_mon_quorum_status")
 		}
 	}
-	for name, host := range s.cfg.Ceph.Mons {
-		v, ok := q[name]
+	for name := range host {
+		if _, ok := s.cfg.Ceph.Mons[name]; !ok && !extraSeen[name] {
+			extraSeen[name] = true
+			bad = append(bad, "unexpected mon."+name+" in ceph_mon_metadata")
+		}
+	}
+	// Cross-check non-terminated rook-ceph-mon Pods if present so moved mons
+	// scheduled onto another node are caught even before metadata updates.
+	for i := range pods {
+		p := &pods[i]
+		if p.Namespace != s.cfg.Ceph.Namespace || isTerminated(p) || p.Labels["app"] != "rook-ceph-mon" {
+			continue
+		}
+		mName := p.Labels["mon"]
+		if mName == "" {
+			mName = p.Labels["ceph_daemon_id"]
+		}
+		if mName == "" {
+			continue
+		}
+		wantHost, ok := s.cfg.Ceph.Mons[mName]
+		if !ok {
+			bad = append(bad, fmt.Sprintf("unexpected rook-ceph-mon Pod %s for mon.%s", p.Name, mName))
+			continue
+		}
+		if p.Spec.NodeName != "" && p.Spec.NodeName != wantHost {
+			bad = append(bad, fmt.Sprintf("rook-ceph-mon Pod %s for mon.%s scheduled on %s, want %s", p.Name, mName, p.Spec.NodeName, wantHost))
+		}
+	}
+
+	inQuorum := 0
+	for name, wantHost := range s.cfg.Ceph.Mons {
+		v, okQ := q[name]
+		liveHost, okH := host[name]
+		if !okQ || !okH {
+			var absent []string
+			if !okQ {
+				absent = append(absent, "ceph_mon_quorum_status")
+			}
+			if !okH {
+				absent = append(absent, "ceph_mon_metadata")
+			}
+			missing = append(missing, fmt.Sprintf("mon.%s missing from %s", name, strings.Join(absent, "/")))
+			continue
+		}
+		if liveHost != wantHost {
+			bad = append(bad, fmt.Sprintf("mon.%s reports host %s, want %s", name, liveHost, wantHost))
+			continue
+		}
 		switch {
-		case ok && v == 1:
+		case v == 1:
 			inQuorum++
-		case allowOutHost != "" && host == allowOutHost:
-		case !ok:
-			bad = append(bad, "mon."+name+" missing from metrics")
+		case allowOutHost != "" && liveHost == allowOutHost:
 		default:
-			bad = append(bad, "mon."+name+" out of quorum")
+			bad = append(bad, fmt.Sprintf("mon.%s out of quorum on %s", name, liveHost))
 		}
 	}
 	if len(bad) > 0 {
 		return fail("%s", summarize(bad))
 	}
+	if len(missing) > 0 {
+		return unknown(fmt.Errorf("missing mon evidence: %s", summarize(missing)))
+	}
 	if inQuorum <= len(s.cfg.Ceph.Mons)/2 {
 		return fail("only %d of %d mons in quorum", inQuorum, len(s.cfg.Ceph.Mons))
 	}
-	return pass("%d of %d mons in quorum", inQuorum, len(s.cfg.Ceph.Mons))
+	return pass("%d of %d mons verified placed and in quorum", inQuorum, len(s.cfg.Ceph.Mons))
 }
 
 func gateCephMonsAll(s *snapshot) outcome { return checkMons(s, "") }
@@ -496,17 +933,59 @@ func gateCephMonsWindow(s *snapshot) outcome {
 }
 
 func pgCounts(s *snapshot) (total, active, clean float64, err error) {
-	if err := cephFresh(s); err != nil {
+	totExpr := cephMetricExpr("ceph_pg_total", s.cfg.Ceph)
+	actExpr := cephMetricExpr("ceph_pg_active", s.cfg.Ceph)
+	clnExpr := cephMetricExpr("ceph_pg_clean", s.cfg.Ceph)
+
+	tots, err := s.FreshVector(totExpr, false)
+	if err != nil {
 		return 0, 0, 0, err
 	}
-	if total, err = s.Scalar("sum(ceph_pg_total)"); err != nil {
-		return
+	acts, err := s.FreshVector(actExpr, false)
+	if err != nil {
+		return 0, 0, 0, err
 	}
-	if active, err = s.Scalar("sum(ceph_pg_active)"); err != nil {
-		return
+	clns, err := s.FreshVector(clnExpr, false)
+	if err != nil {
+		return 0, 0, 0, err
 	}
-	clean, err = s.Scalar("sum(ceph_pg_clean)")
-	return
+	if len(tots) != len(acts) || len(tots) != len(clns) {
+		return 0, 0, 0, fmt.Errorf("mismatched PG vector lengths: total=%d active=%d clean=%d", len(tots), len(acts), len(clns))
+	}
+	actByID := make(map[string]float64, len(acts))
+	for _, smp := range acts {
+		actByID[seriesIdentity(smp.Labels)] = smp.Value
+	}
+	clnByID := make(map[string]float64, len(clns))
+	for _, smp := range clns {
+		clnByID[seriesIdentity(smp.Labels)] = smp.Value
+	}
+	seenPool := map[string]struct{}{}
+	for _, smp := range tots {
+		id := seriesIdentity(smp.Labels)
+		if poolID := smp.Labels["pool_id"]; poolID != "" {
+			if _, dup := seenPool[poolID]; dup {
+				return 0, 0, 0, fmt.Errorf("%s has duplicate pool_id %q", totExpr, poolID)
+			}
+			seenPool[poolID] = struct{}{}
+		}
+		a, okA := actByID[id]
+		c, okC := clnByID[id]
+		if !okA || !okC {
+			return 0, 0, 0, fmt.Errorf("PG companion series mismatch for identity %s", id)
+		}
+		t := smp.Value
+		if t < 0 || a < 0 || c < 0 || t != math.Trunc(t) || a != math.Trunc(a) || c != math.Trunc(c) {
+			return 0, 0, 0, fmt.Errorf("non-integer or negative PG count for %s (total=%v active=%v clean=%v)", id, t, a, c)
+		}
+		if c > a || a > t {
+			return 0, 0, 0, fmt.Errorf("inconsistent PG counts for %s (clean=%v active=%v total=%v)", id, c, a, t)
+		}
+		total += t
+		active += a
+		clean += c
+	}
+	return total, active, clean, nil
 }
 
 func gateCephPGsClean(s *snapshot) outcome {
@@ -532,9 +1011,6 @@ func gateCephPGsActive(s *snapshot) outcome {
 }
 
 func gateCephFlags(s *snapshot) outcome {
-	if err := cephFresh(s); err != nil {
-		return unknown(err)
-	}
 	checks, err := activeHealthChecks(s)
 	if err != nil {
 		return unknown(err)
@@ -552,9 +1028,6 @@ func gateCephFlags(s *snapshot) outcome {
 }
 
 func gateCephWindowChecks(s *snapshot) outcome {
-	if err := cephFresh(s); err != nil {
-		return unknown(err)
-	}
 	checks, err := activeHealthChecks(s)
 	if err != nil {
 		return unknown(err)
@@ -572,46 +1045,40 @@ func gateCephWindowChecks(s *snapshot) outcome {
 }
 
 func gateCephCapacity(s *snapshot) outcome {
-	if err := cephFresh(s); err != nil {
-		return unknown(err)
-	}
-	used, err := s.Scalar("sum(ceph_cluster_total_used_bytes) / sum(ceph_cluster_total_bytes) * 100")
+	usedSmp, err := s.FreshSingle(cephMetricExpr("ceph_cluster_total_used_bytes", s.cfg.Ceph))
 	if err != nil {
 		return unknown(err)
 	}
-	if math.IsNaN(used) || used > float64(s.cfg.Ceph.MaxUsedPercent) {
+	totSmp, err := s.FreshSingle(cephMetricExpr("ceph_cluster_total_bytes", s.cfg.Ceph))
+	if err != nil {
+		return unknown(err)
+	}
+	if sourceIdentity(usedSmp.Labels) != sourceIdentity(totSmp.Labels) {
+		return unknown(fmt.Errorf("ceph capacity series source mismatch: %s vs %s",
+			sourceIdentity(usedSmp.Labels), sourceIdentity(totSmp.Labels)))
+	}
+	if totSmp.Value <= 0 || usedSmp.Value < 0 || usedSmp.Value > totSmp.Value {
+		return unknown(fmt.Errorf("ceph capacity values out of domain: used=%v total=%v", usedSmp.Value, totSmp.Value))
+	}
+	used := usedSmp.Value / totSmp.Value * 100
+	if used > float64(s.cfg.Ceph.MaxUsedPercent) {
 		return fail("raw capacity %.1f%% used, limit %d%%", used, s.cfg.Ceph.MaxUsedPercent)
 	}
 	return pass("raw capacity %.1f%% used", used)
 }
 
 func gateCephClusterStatus(s *snapshot) outcome {
-	items, served, err := s.List(gvkCephCluster, s.cfg.Ceph.Namespace)
+	health, checked, _, err := cephClusterHealthCR(s)
 	if err != nil {
+		if errors.Is(err, errCephClusterNotFound) {
+			return fail("CephCluster %s/%s not found", s.cfg.Ceph.Namespace, s.cfg.Ceph.Cluster)
+		}
 		return unknown(err)
 	}
-	if !served {
-		return unknown(errors.New("CephCluster API is not served"))
+	if health != "HEALTH_OK" {
+		return fail("CephCluster %s reports %s", s.cfg.Ceph.Cluster, health)
 	}
-	for _, it := range items {
-		if it.GetName() != s.cfg.Ceph.Cluster {
-			continue
-		}
-		health, _, _ := nestedString(it.Object, "status", "ceph", "health")
-		checked, _, _ := nestedString(it.Object, "status", "ceph", "lastChecked")
-		ts, perr := time.Parse(time.RFC3339, checked)
-		if perr != nil {
-			return unknown(fmt.Errorf("CephCluster status.ceph.lastChecked %q: %w", checked, perr))
-		}
-		if age := s.src.now().Sub(ts); age > s.cfg.Ceph.StatusMaxAge.Duration {
-			return unknown(fmt.Errorf("CephCluster status is %s old", age.Round(time.Second)))
-		}
-		if health != "HEALTH_OK" {
-			return fail("CephCluster %s reports %s", it.GetName(), health)
-		}
-		return pass("CephCluster %s HEALTH_OK (checked %s)", it.GetName(), checked)
-	}
-	return fail("CephCluster %s/%s not found", s.cfg.Ceph.Namespace, s.cfg.Ceph.Cluster)
+	return pass("CephCluster %s HEALTH_OK (checked %s)", s.cfg.Ceph.Cluster, checked)
 }
 
 func checkPoolSpec(name string, spec map[string]any, size int, defaultFailureDomain string) []string {
@@ -639,6 +1106,8 @@ func gateCephPools(s *snapshot) outcome {
 	ns, size := s.cfg.Ceph.Namespace, s.cfg.Ceph.PoolSize
 	var bad []string
 	count := 0
+	var blockPoolNames []string
+
 	pools, served, err := s.List(gvkCephBlockPool, ns)
 	if err != nil {
 		return unknown(err)
@@ -649,11 +1118,15 @@ func gateCephPools(s *snapshot) outcome {
 	for _, p := range pools {
 		spec, _, _ := unstructured.NestedMap(p.Object, "spec")
 		bad = append(bad, checkPoolSpec("CephBlockPool "+p.GetName(), spec, size, "host")...)
+		blockPoolNames = append(blockPoolNames, p.GetName())
 		count++
 	}
-	stores, _, err := s.List(gvkCephObjStore, ns)
+	stores, served, err := s.List(gvkCephObjStore, ns)
 	if err != nil {
 		return unknown(err)
+	}
+	if !served {
+		return unknown(errors.New("CephObjectStore API is not served"))
 	}
 	for _, o := range stores {
 		for _, f := range []string{"metadataPool", "dataPool"} {
@@ -662,9 +1135,12 @@ func gateCephPools(s *snapshot) outcome {
 			count++
 		}
 	}
-	filesystems, _, err := s.List(gvkCephFilesystem, ns)
+	filesystems, served, err := s.List(gvkCephFilesystem, ns)
 	if err != nil {
 		return unknown(err)
+	}
+	if !served {
+		return unknown(errors.New("CephFilesystem API is not served"))
 	}
 	for _, f := range filesystems {
 		spec, _, _ := unstructured.NestedMap(f.Object, "spec", "metadataPool")
@@ -680,7 +1156,75 @@ func gateCephPools(s *snapshot) outcome {
 	if len(bad) > 0 {
 		return fail("%s", summarize(bad))
 	}
-	return pass("%d Rook pools replicated size %d across hosts", count, size)
+	if count == 0 {
+		return fail("no Rook Ceph pools found in %s", ns)
+	}
+
+	// Cross-check live pool metadata from Prometheus. When effective size,
+	// min_size, and CRUSH failure_domain are exposed on ceph_pool_metadata,
+	// validate them and fail on drift; otherwise report desired-spec-only with
+	// operational readiness Unknown rather than overclaiming effective state.
+	metaExpr := cephMetricExpr("ceph_pool_metadata", s.cfg.Ceph)
+	livePools, err := s.FreshVector(metaExpr, false)
+	if err != nil {
+		return unknown(fmt.Errorf("desired specs of %d Rook pools match size %d / host failure domain, but live %s is unavailable (operational readiness Unknown): %w",
+			count, size, metaExpr, err))
+	}
+	seenIDs := make(map[string]struct{}, len(livePools))
+	liveNames := make(map[string]struct{}, len(livePools))
+	effectiveMissing := false
+	for _, smp := range livePools {
+		poolID := strings.TrimSpace(smp.Labels["pool_id"])
+		poolName := strings.TrimSpace(smp.Labels["name"])
+		if poolID == "" || poolName == "" {
+			return unknown(fmt.Errorf("%s sample missing pool_id or name label", metaExpr))
+		}
+		if _, dup := seenIDs[poolID]; dup {
+			return unknown(fmt.Errorf("%s has duplicate pool_id %q", metaExpr, poolID))
+		}
+		seenIDs[poolID] = struct{}{}
+		if _, dup := liveNames[poolName]; dup {
+			return unknown(fmt.Errorf("%s has duplicate pool name %q", metaExpr, poolName))
+		}
+		liveNames[poolName] = struct{}{}
+
+		if pType := strings.TrimSpace(smp.Labels["type"]); pType != "" && pType != "replicated" {
+			bad = append(bad, fmt.Sprintf("live pool %s has type %q, want replicated", poolName, pType))
+		}
+		sizeStr, hasSize := smp.Labels["size"]
+		minSizeStr, hasMinSize := smp.Labels["min_size"]
+		fdStr, hasFD := smp.Labels["failure_domain"]
+		if !hasSize || !hasMinSize || !hasFD || sizeStr == "" || minSizeStr == "" || fdStr == "" {
+			effectiveMissing = true
+			continue
+		}
+		effSize, sErr := strconv.Atoi(sizeStr)
+		effMinSize, mErr := strconv.Atoi(minSizeStr)
+		if sErr != nil || mErr != nil {
+			return unknown(fmt.Errorf("%s pool %s has unparseable size=%q min_size=%q", metaExpr, poolName, sizeStr, minSizeStr))
+		}
+		if effSize != size {
+			bad = append(bad, fmt.Sprintf("live pool %s effective size=%d, want %d", poolName, effSize, size))
+		}
+		if effMinSize < 1 || effMinSize >= effSize || (effSize >= 3 && effMinSize < 2) {
+			bad = append(bad, fmt.Sprintf("live pool %s effective min_size=%d invalid for size=%d", poolName, effMinSize, effSize))
+		}
+		if fdStr != "host" {
+			bad = append(bad, fmt.Sprintf("live pool %s effective CRUSH failure_domain=%q, want host", poolName, fdStr))
+		}
+	}
+	for _, bp := range blockPoolNames {
+		if _, ok := liveNames[bp]; !ok {
+			bad = append(bad, fmt.Sprintf("Rook CephBlockPool %s missing from live ceph_pool_metadata", bp))
+		}
+	}
+	if len(bad) > 0 {
+		return fail("%s", summarize(bad))
+	}
+	if effectiveMissing {
+		return unknown(fmt.Errorf("desired specs only: %d Rook pools match size %d / host failure domain, but effective live size, min_size, and CRUSH failure_domain are not exposed by read-only telemetry (operational readiness Unknown)", count, size))
+	}
+	return pass("%d Rook pools and %d live Ceph pools verified replicated size %d with valid min_size and host CRUSH failure domain", count, len(livePools), size)
 }
 
 func gateRookPDBs(s *snapshot) outcome {
@@ -700,6 +1244,9 @@ func gateRookPDBs(s *snapshot) outcome {
 		}
 		if p.Name == "rook-ceph-osd" {
 			found = true
+			if p.Status.ObservedGeneration != p.Generation {
+				return fail("PDB rook-ceph-osd status is stale (observedGeneration %d != generation %d)", p.Status.ObservedGeneration, p.Generation)
+			}
 			if p.Status.DisruptionsAllowed < 1 {
 				return fail("PDB rook-ceph-osd allows %d disruptions", p.Status.DisruptionsAllowed)
 			}
@@ -719,8 +1266,14 @@ func gateRookPDBs(s *snapshot) outcome {
 func singletonCNPGClusters(s *snapshot) (map[string]bool, error) {
 	out := map[string]bool{}
 	items, served, err := s.List(gvkCNPGCluster, "")
-	if err != nil || !served {
+	if err != nil {
 		return out, err
+	}
+	if !served {
+		if s.cfg.CNPG != nil {
+			return nil, errors.New("CloudNativePG Cluster API is not served")
+		}
+		return out, nil
 	}
 	for _, c := range items {
 		if n, ok := nestedInt(c.Object, "spec", "instances"); ok && n == 1 {
@@ -746,13 +1299,20 @@ func gateCNPG(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
+	if len(items) == 0 {
+		return fail("no CloudNativePG Clusters found")
+	}
 	var bad []string
 	for _, c := range items {
 		id := c.GetNamespace() + "/" + c.GetName()
 		phase, _, _ := nestedString(c.Object, "status", "phase")
-		want, _ := nestedInt(c.Object, "spec", "instances")
-		ready, _ := nestedInt(c.Object, "status", "readyInstances")
+		want, okWant := nestedInt(c.Object, "spec", "instances")
+		ready, okReady := nestedInt(c.Object, "status", "readyInstances")
 		switch {
+		case !okWant || want < 1:
+			bad = append(bad, fmt.Sprintf("%s has invalid spec.instances=%d", id, want))
+		case !okReady:
+			bad = append(bad, fmt.Sprintf("%s missing status.readyInstances", id))
 		case phase != "Cluster in healthy state":
 			bad = append(bad, fmt.Sprintf("%s phase %q", id, phase))
 		case ready != want:
@@ -772,6 +1332,9 @@ func gateCNPGBackups(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
+	if len(items) == 0 {
+		return fail("no CloudNativePG Clusters found")
+	}
 	limit := s.cfg.CNPG.MaxBackupAge.Duration
 	var bad []string
 	for _, c := range items {
@@ -782,7 +1345,11 @@ func gateCNPGBackups(s *snapshot) outcome {
 			bad = append(bad, id+" has no successful backup")
 			continue
 		}
-		if age := s.src.now().Sub(ts); age > limit {
+		age := s.evalTime.Sub(ts)
+		if age < 0 {
+			return unknown(fmt.Errorf("%s status.lastSuccessfulBackup %q is %s in the future", id, last, (-age).Round(time.Second)))
+		}
+		if age > limit {
 			bad = append(bad, fmt.Sprintf("%s last backup %s ago", id, age.Round(time.Minute)))
 		}
 	}
@@ -797,21 +1364,37 @@ func gateCNPGRWEndpoints(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
-	var bad []string
+	if len(items) == 0 {
+		return fail("no CloudNativePG Clusters found")
+	}
+	var bad, unprovable []string
 	for _, c := range items {
 		ref := ObjectRef{Namespace: c.GetNamespace(), Name: c.GetName() + "-rw"}
-		n, err := s.ReadyEndpoints(ref)
+		sum, err := s.AnalyzeEndpoints(ref)
 		if err != nil {
 			return unknown(err)
 		}
-		if n < 1 {
-			bad = append(bad, ref.String())
+		if sum.VerifiedOffTarget >= 1 {
+			continue
 		}
+		if sum.UnprovablePlacement >= 1 {
+			unprovable = append(unprovable, fmt.Sprintf("%s (%s)", ref, summarize(sum.UnprovableReasons)))
+			continue
+		}
+		n, ok := nestedInt(c.Object, "spec", "instances")
+		if ok && n == 1 && sum.VerifiedOnTarget >= 1 {
+			bad = append(bad, fmt.Sprintf("%s is a singleton primary on target; supervised hand-off or planned outage required", ref))
+			continue
+		}
+		bad = append(bad, fmt.Sprintf("%s (%d Ready on target, 0 verified off-target)", ref, sum.VerifiedOnTarget))
 	}
 	if len(bad) > 0 {
-		return fail("read-write Services without a ready endpoint: %s", summarize(bad))
+		return fail("read-write Services without a verified off-target Ready endpoint: %s", summarize(bad))
 	}
-	return pass("%d read-write Services have a ready endpoint", len(items))
+	if len(unprovable) > 0 {
+		return unknown(fmt.Errorf("read-write Services with unprovable endpoint placement: %s", summarize(unprovable)))
+	}
+	return pass("%d read-write Services have a verified off-target Ready endpoint", len(items))
 }
 
 func gateCNPGHandOff(s *snapshot) outcome {
@@ -824,7 +1407,7 @@ func gateCNPGHandOff(s *snapshot) outcome {
 		return unknown(err)
 	}
 	if len(sum.SingletonCNPGPrimaries) > 0 {
-		return fail("single-instance CloudNativePG primaries on %s need a supervised hand-off: %s",
+		return fail("single-instance CloudNativePG primaries on %s require a supervised hand-off or planned outage before draining: %s",
 			target.Name, summarize(slices.Clone(sum.SingletonCNPGPrimaries)))
 	}
 	return pass("no single-instance CloudNativePG primary on %s", target.Name)
@@ -847,6 +1430,9 @@ func gateArgoField(s *snapshot, want string, fields ...string) outcome {
 	apps, err := argoApps(s)
 	if err != nil {
 		return unknown(err)
+	}
+	if len(apps) == 0 {
+		return fail("no Argo CD Applications found in %s", s.cfg.ArgoCD.Namespace)
 	}
 	var bad []string
 	for _, a := range apps {
@@ -871,9 +1457,12 @@ func gateArgoHealth(s *snapshot) outcome {
 // --- Istio ambient mesh ---
 
 func getDaemonSet(s *snapshot, ref ObjectRef) (*appsv1.DaemonSet, error) {
+	if err := s.ctxErr(); err != nil {
+		return nil, err
+	}
 	var ds appsv1.DaemonSet
 	if err := s.src.Kube.Get(s.ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, &ds); err != nil {
-		return nil, fmt.Errorf("get DaemonSet %s: %w", ref, err)
+		return nil, s.recordErr(fmt.Errorf("get DaemonSet %s: %w", ref, err))
 	}
 	return &ds, nil
 }
@@ -916,6 +1505,9 @@ func gateMeshEnrollment(s *snapshot) outcome {
 			ambient[ns.Name] = true
 		}
 	}
+	if len(ambient) == 0 {
+		return fail("no namespaces labeled istio.io/dataplane-mode=ambient found")
+	}
 	pods, err := s.Pods()
 	if err != nil {
 		return unknown(err)
@@ -934,9 +1526,9 @@ func gateMeshEnrollment(s *snapshot) outcome {
 		}
 	}
 	if len(bad) > 0 {
-		return fail("Running ambient Pods without traffic redirection: %s", summarize(bad))
+		return fail("Running ambient Pods without traffic redirection annotation: %s", summarize(bad))
 	}
-	return pass("%d ambient Pods have traffic redirection enabled", checked)
+	return pass("%d ambient Pods across %d namespaces carry the istio-cni redirection annotation (annotation only; live mesh traffic is not verified)", checked, len(ambient))
 }
 
 func targetDaemonPodReady(s *snapshot, ref ObjectRef) outcome {
@@ -964,7 +1556,7 @@ func gateTargetAgents(s *snapshot) outcome {
 	var msgs []string
 	for _, ref := range s.cfg.NodeAgents {
 		o := targetDaemonPodReady(s, ref)
-		if o.result != "Pass" {
+		if o.result != v1alpha1.TalosGatePass {
 			return o
 		}
 		msgs = append(msgs, ref.String())
@@ -974,7 +1566,7 @@ func gateTargetAgents(s *snapshot) outcome {
 
 func gateTargetMeshAgents(s *snapshot) outcome {
 	for _, name := range []string{s.cfg.Mesh.CNIDaemonSet, s.cfg.Mesh.ZtunnelDaemonSet} {
-		if o := targetDaemonPodReady(s, ObjectRef{Namespace: s.cfg.Mesh.Namespace, Name: name}); o.result != "Pass" {
+		if o := targetDaemonPodReady(s, ObjectRef{Namespace: s.cfg.Mesh.Namespace, Name: name}); o.result != v1alpha1.TalosGatePass {
 			return o
 		}
 	}
@@ -1069,11 +1661,7 @@ func gateBGP(targetOnly bool) func(*snapshot) outcome {
 
 func gateMemory(s *snapshot) outcome {
 	label := s.cfg.Prometheus.NodeLabel
-	samples, err := s.Query("node_memory_MemAvailable_bytes")
-	if err != nil {
-		return unknown(err)
-	}
-	ages, err := s.Query("time() - timestamp(node_memory_MemAvailable_bytes)")
+	samples, err := s.FreshVector("node_memory_MemAvailable_bytes", false)
 	if err != nil {
 		return unknown(err)
 	}
@@ -1085,13 +1673,19 @@ func gateMemory(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
-	avail := map[string]float64{}
+	avail := make(map[string]float64, len(samples))
 	for _, smp := range samples {
-		avail[smp.Labels[label]] = smp.Value
-	}
-	age := map[string]float64{}
-	for _, smp := range ages {
-		age[smp.Labels[label]] = smp.Value
+		nodeName := strings.TrimSpace(smp.Labels[label])
+		if nodeName == "" {
+			return unknown(fmt.Errorf("node_memory_MemAvailable_bytes sample missing %s label", label))
+		}
+		if _, dup := avail[nodeName]; dup {
+			return unknown(fmt.Errorf("duplicate node_memory_MemAvailable_bytes sample for %s=%q", label, nodeName))
+		}
+		if smp.Value < 0 {
+			return unknown(fmt.Errorf("negative node_memory_MemAvailable_bytes for %s: %v", nodeName, smp.Value))
+		}
+		avail[nodeName] = smp.Value
 	}
 	minBytes := float64(s.cfg.MinMemAvailableGiB) * bytesPerGiB
 	var bad []string
@@ -1102,9 +1696,6 @@ func gateMemory(s *snapshot) outcome {
 		v, ok := avail[n.Name]
 		if !ok {
 			return unknown(fmt.Errorf("no node_memory_MemAvailable_bytes sample with %s=%q", label, n.Name))
-		}
-		if a, ok := age[n.Name]; !ok || a > s.cfg.MaxSampleAge.Seconds() {
-			return unknown(fmt.Errorf("node_memory_MemAvailable_bytes for %s is stale", n.Name))
 		}
 		if v < minBytes {
 			bad = append(bad, fmt.Sprintf("%s %.1f GiB", n.Name, v/bytesPerGiB))
@@ -1120,32 +1711,35 @@ func gateMemory(s *snapshot) outcome {
 
 // workloadReady returns ready and desired replicas for w.
 func workloadReady(s *snapshot, w Workload) (ready, desired int32, full bool, err error) {
+	if err := s.ctxErr(); err != nil {
+		return 0, 0, false, err
+	}
 	key := client.ObjectKey{Namespace: w.Namespace, Name: w.Name}
 	switch w.Kind {
 	case WorkloadDeployment:
 		var d appsv1.Deployment
 		if err := s.src.Kube.Get(s.ctx, key, &d); err != nil {
-			return 0, 0, false, err
+			return 0, 0, false, s.recordErr(err)
 		}
 		desired = 1
 		if d.Spec.Replicas != nil {
 			desired = *d.Spec.Replicas
 		}
 		st := d.Status
-		full = st.ObservedGeneration >= d.Generation && st.ReadyReplicas == desired &&
+		full = desired > 0 && st.ObservedGeneration >= d.Generation && st.ReadyReplicas == desired &&
 			st.UpdatedReplicas == desired && st.AvailableReplicas == desired && st.UnavailableReplicas == 0
 		return st.ReadyReplicas, desired, full, nil
 	case WorkloadStatefulSet:
 		var ss appsv1.StatefulSet
 		if err := s.src.Kube.Get(s.ctx, key, &ss); err != nil {
-			return 0, 0, false, err
+			return 0, 0, false, s.recordErr(err)
 		}
 		desired = 1
 		if ss.Spec.Replicas != nil {
 			desired = *ss.Spec.Replicas
 		}
 		st := ss.Status
-		full = st.ObservedGeneration >= ss.Generation && st.ReadyReplicas == desired && st.UpdatedReplicas == desired
+		full = desired > 0 && st.ObservedGeneration >= ss.Generation && st.ReadyReplicas == desired && st.UpdatedReplicas == desired
 		return st.ReadyReplicas, desired, full, nil
 	default:
 		ds, err := getDaemonSet(s, ObjectRef{Namespace: w.Namespace, Name: w.Name})
@@ -1187,13 +1781,117 @@ func gateWorkloadsFull(advisoryOnly bool) func(*snapshot) outcome {
 	}
 }
 
+func isControllerOwnedBy(owners []metav1.OwnerReference, kind, name string, uid string) bool {
+	for _, o := range owners {
+		if o.Kind == kind && o.Name == name && o.Controller != nil && *o.Controller {
+			if uid != "" && string(o.UID) != "" && string(o.UID) != uid {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// countOffTargetWorkloadPods counts Ready, non-terminated, non-terminating
+// Pods authoritatively owned by w whose placement is verified off target, plus
+// any Ready owned Pods whose placement cannot be proven.
+func countOffTargetWorkloadPods(s *snapshot, w Workload, target *corev1.Node, pods []corev1.Pod) (offTarget, unprovable int, desired int32, err error) {
+	if err := s.ctxErr(); err != nil {
+		return 0, 0, 0, err
+	}
+	key := client.ObjectKey{Namespace: w.Namespace, Name: w.Name}
+	var matchPod func(p *corev1.Pod) bool
+
+	switch w.Kind {
+	case WorkloadDeployment:
+		var d appsv1.Deployment
+		if err := s.src.Kube.Get(s.ctx, key, &d); err != nil {
+			return 0, 0, 0, s.recordErr(err)
+		}
+		desired = 1
+		if d.Spec.Replicas != nil {
+			desired = *d.Spec.Replicas
+		}
+		rss, err := s.ReplicaSets(w.Namespace)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		ownedRS := map[string]string{}
+		for i := range rss {
+			rs := &rss[i]
+			if isControllerOwnedBy(rs.OwnerReferences, "Deployment", d.Name, string(d.UID)) {
+				ownedRS[rs.Name] = string(rs.UID)
+			}
+		}
+		matchPod = func(p *corev1.Pod) bool {
+			for rsName, rsUID := range ownedRS {
+				if isControllerOwnedBy(p.OwnerReferences, "ReplicaSet", rsName, rsUID) {
+					return true
+				}
+			}
+			return false
+		}
+	case WorkloadStatefulSet:
+		var ss appsv1.StatefulSet
+		if err := s.src.Kube.Get(s.ctx, key, &ss); err != nil {
+			return 0, 0, 0, s.recordErr(err)
+		}
+		desired = 1
+		if ss.Spec.Replicas != nil {
+			desired = *ss.Spec.Replicas
+		}
+		matchPod = func(p *corev1.Pod) bool {
+			return isControllerOwnedBy(p.OwnerReferences, "StatefulSet", ss.Name, string(ss.UID))
+		}
+	default:
+		ds, err := getDaemonSet(s, ObjectRef{Namespace: w.Namespace, Name: w.Name})
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		desired = ds.Status.DesiredNumberScheduled
+		matchPod = func(p *corev1.Pod) bool {
+			return isControllerOwnedBy(p.OwnerReferences, "DaemonSet", ds.Name, string(ds.UID))
+		}
+	}
+
+	for i := range pods {
+		p := &pods[i]
+		if p.Namespace != w.Namespace || !matchPod(p) {
+			continue
+		}
+		if !p.DeletionTimestamp.IsZero() || isTerminated(p) || !isPodReady(p) {
+			continue
+		}
+		switch {
+		case p.Spec.NodeName == "":
+			unprovable++
+		case p.Spec.NodeName == target.Name:
+			// On-target Ready replica will be lost during maintenance.
+		case p.Status.HostIP != "" && s.t.IP != "" && p.Status.HostIP == s.t.IP:
+			unprovable++
+		default:
+			offTarget++
+		}
+	}
+	return offTarget, unprovable, desired, nil
+}
+
 func gateWorkloadsWindow(s *snapshot) outcome {
-	var bad []string
+	target, err := s.TargetNode()
+	if err != nil {
+		return unknown(err)
+	}
+	pods, err := s.Pods()
+	if err != nil {
+		return unknown(err)
+	}
+	var bad, unprovable []string
 	for _, w := range s.cfg.Workloads {
 		if w.Advisory {
 			continue
 		}
-		ready, desired, _, err := workloadReady(s, w)
+		offTarget, unknownPos, desired, err := countOffTargetWorkloadPods(s, w, target, pods)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				bad = append(bad, fmt.Sprintf("%s %s/%s not found", w.Kind, w.Namespace, w.Name))
@@ -1201,39 +1899,82 @@ func gateWorkloadsWindow(s *snapshot) outcome {
 			}
 			return unknown(err)
 		}
-		need := w.MinAvailableDuringWindow
+		need := int(w.MinAvailableDuringWindow)
 		if w.Kind == WorkloadDaemonSet {
-			need = max(desired-1, 1)
+			if desired < 1 {
+				bad = append(bad, fmt.Sprintf("%s/%s has 0 desired DaemonSet Pods", w.Namespace, w.Name))
+				continue
+			}
+			need = max(int(desired)-1, 1)
 		}
-		if ready < need {
-			bad = append(bad, fmt.Sprintf("%s/%s %d ready, need %d", w.Namespace, w.Name, ready, need))
+		if offTarget >= need {
+			continue
 		}
+		if offTarget+unknownPos >= need {
+			unprovable = append(unprovable, fmt.Sprintf("%s/%s %d verified off-target + %d unprovable, need %d",
+				w.Namespace, w.Name, offTarget, unknownPos, need))
+			continue
+		}
+		bad = append(bad, fmt.Sprintf("%s/%s %d verified off-target Ready, need %d", w.Namespace, w.Name, offTarget, need))
 	}
 	if len(bad) > 0 {
-		return fail("below window minimum: %s", summarize(bad))
+		return fail("below window off-target minimum: %s", summarize(bad))
 	}
-	return pass("every workload at or above its window minimum")
+	if len(unprovable) > 0 {
+		return unknown(fmt.Errorf("unprovable workload off-target placement: %s", summarize(unprovable)))
+	}
+	return pass("every workload meets its verified off-target window minimum")
 }
 
-func gateWebhooks(s *snapshot) outcome {
-	var bad []string
-	for _, ref := range s.cfg.Webhooks {
-		n, err := s.ReadyEndpoints(ref)
-		if err != nil {
-			return unknown(err)
+func gateWebhooks(offTargetOnly bool) func(*snapshot) outcome {
+	return func(s *snapshot) outcome {
+		var bad, unprovable []string
+		for _, ref := range s.cfg.Webhooks {
+			sum, err := s.AnalyzeEndpoints(ref)
+			if err != nil {
+				return unknown(err)
+			}
+			if !offTargetOnly {
+				if sum.ReadyTotal < 1 {
+					bad = append(bad, ref.String())
+				}
+				continue
+			}
+			if sum.VerifiedOffTarget >= 1 {
+				continue
+			}
+			if sum.UnprovablePlacement >= 1 {
+				unprovable = append(unprovable, fmt.Sprintf("%s (%s)", ref, summarize(sum.UnprovableReasons)))
+				continue
+			}
+			bad = append(bad, fmt.Sprintf("%s (%d Ready on target, 0 verified off-target)", ref, sum.VerifiedOnTarget))
 		}
-		if n < 1 {
-			bad = append(bad, ref.String())
+		if len(bad) > 0 {
+			if offTargetOnly {
+				return fail("webhook Services without a verified off-target Ready endpoint: %s", summarize(bad))
+			}
+			return fail("webhook Services without a ready endpoint: %s", summarize(bad))
 		}
+		if len(unprovable) > 0 {
+			return unknown(fmt.Errorf("webhook Services with unprovable endpoint placement: %s", summarize(unprovable)))
+		}
+		if offTargetOnly {
+			return pass("%d webhook Services have a verified off-target Ready endpoint", len(s.cfg.Webhooks))
+		}
+		return pass("%d webhook Services have a ready endpoint", len(s.cfg.Webhooks))
 	}
-	if len(bad) > 0 {
-		return fail("webhook Services without a ready endpoint: %s", summarize(bad))
-	}
-	return pass("%d webhook Services have a ready endpoint", len(s.cfg.Webhooks))
 }
 
 // --- target node ---
 
+// gateTargetPods checks whether every drainable Pod on the target node can be
+// evicted under Kubernetes v1.33 PodDisruptionBudget semantics without calling
+// the eviction subresource:
+//   - Selector == nil matches no Pods; non-nil empty {} matches every Pod in the namespace.
+//   - A Pod matched by more than one PDB is rejected (overlapping PDBs).
+//   - A matching PDB with ObservedGeneration != Generation is rejected as stale.
+//   - Healthy Pods conservatively consume shared DisruptionsAllowed across target Pods.
+//   - Unready Pods obey UnhealthyPodEvictionPolicy (AlwaysAllow vs default IfHealthyBudget).
 func gateTargetPods(s *snapshot) outcome {
 	target, err := s.TargetNode()
 	if err != nil {
@@ -1251,13 +1992,30 @@ func gateTargetPods(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
-	var bad []string
-	checked := 0
+
+	var targetPods []*corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if p.Spec.NodeName != target.Name || isTerminated(p) {
-			continue
+		if p.Spec.NodeName == target.Name && !isTerminated(p) {
+			targetPods = append(targetPods, p)
 		}
+	}
+	slices.SortFunc(targetPods, func(a, b *corev1.Pod) int {
+		if c := strings.Compare(a.Namespace, b.Namespace); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+
+	remaining := make(map[ObjectRef]int32, len(pdbs))
+	for i := range pdbs {
+		b := &pdbs[i]
+		remaining[ObjectRef{Namespace: b.Namespace, Name: b.Name}] = b.Status.DisruptionsAllowed
+	}
+
+	var bad []string
+	checked := 0
+	for _, p := range targetPods {
 		cls := podClassOf(s, p, singletons)
 		switch cls {
 		case classMirror, classDaemonSet, classCNPGSingleton:
@@ -1267,24 +2025,71 @@ func gateTargetPods(s *snapshot) outcome {
 			continue
 		}
 		// Rook hands off its own OSD budget during a drain; every other budget
-		// must allow a disruption now.
+		// must allow eviction under Kubernetes v1.33 PDB semantics.
 		if cls == classRook && p.Labels["app"] == "rook-ceph-osd" {
 			continue
 		}
 		checked++
+
+		var matching []*policyv1.PodDisruptionBudget
+		invalidSelector := false
 		for j := range pdbs {
 			b := &pdbs[j]
 			if b.Namespace != p.Namespace || b.Spec.Selector == nil {
 				continue
 			}
 			sel, err := metav1.LabelSelectorAsSelector(b.Spec.Selector)
-			if err != nil || sel.Empty() || !sel.Matches(labels.Set(p.Labels)) {
+			if err != nil {
+				bad = append(bad, fmt.Sprintf("%s/%s: PDB %s has invalid selector: %v", p.Namespace, p.Name, b.Name, err))
+				invalidSelector = true
 				continue
 			}
-			if b.Status.DisruptionsAllowed < 1 {
-				bad = append(bad, fmt.Sprintf("%s/%s blocked by PDB %s", p.Namespace, p.Name, b.Name))
+			if sel.Matches(labels.Set(p.Labels)) {
+				matching = append(matching, b)
 			}
 		}
+		if invalidSelector || len(matching) == 0 {
+			continue
+		}
+		if len(matching) > 1 {
+			names := make([]string, 0, len(matching))
+			for _, b := range matching {
+				names = append(names, b.Name)
+			}
+			slices.Sort(names)
+			bad = append(bad, fmt.Sprintf("%s/%s matched by overlapping PDBs (%s); eviction subresource rejects pods covered by multiple PDBs",
+				p.Namespace, p.Name, strings.Join(names, ", ")))
+			continue
+		}
+
+		b := matching[0]
+		if b.Status.ObservedGeneration != b.Generation {
+			bad = append(bad, fmt.Sprintf("%s/%s blocked by stale PDB %s (observedGeneration %d != generation %d)",
+				p.Namespace, p.Name, b.Name, b.Status.ObservedGeneration, b.Generation))
+			continue
+		}
+
+		key := ObjectRef{Namespace: b.Namespace, Name: b.Name}
+		if !isPodReady(p) {
+			if b.Spec.UnhealthyPodEvictionPolicy != nil && *b.Spec.UnhealthyPodEvictionPolicy == policyv1.AlwaysAllow {
+				continue
+			}
+			// Default IfHealthyBudget: unready Pod can be evicted without
+			// consuming disruptionsAllowed only when the PDB is healthy.
+			if b.Status.CurrentHealthy >= b.Status.DesiredHealthy && b.Status.DesiredHealthy > 0 {
+				continue
+			}
+			bad = append(bad, fmt.Sprintf("%s/%s is unready and blocked by PDB %s (IfHealthyBudget: currentHealthy=%d desiredHealthy=%d)",
+				p.Namespace, p.Name, b.Name, b.Status.CurrentHealthy, b.Status.DesiredHealthy))
+			continue
+		}
+
+		if remaining[key] < 1 {
+			bad = append(bad, fmt.Sprintf("%s/%s blocked by PDB %s (disruptionsAllowed exhausted across target Pods; replacement recovery required)",
+				p.Namespace, p.Name, b.Name))
+			continue
+		}
+		remaining[key]--
 	}
 	if len(bad) > 0 {
 		return fail("%s", summarize(bad))
@@ -1302,9 +2107,21 @@ func gateTargetVMIs(s *snapshot) outcome {
 		return unknown(err)
 	}
 	if !served {
-		return pass("KubeVirt is not installed")
+		if len(s.cfg.LiveMigrateVMIs) > 0 {
+			return unknown(errors.New("KubeVirt VirtualMachineInstance API is not served"))
+		}
+		return pass("KubeVirt is not installed and no liveMigrateVMIs are configured")
+	}
+	byRef := make(map[ObjectRef]unstructured.Unstructured, len(vmis))
+	for _, v := range vmis {
+		byRef[ObjectRef{Namespace: v.GetNamespace(), Name: v.GetName()}] = v
 	}
 	var bad []string
+	for _, ref := range s.cfg.LiveMigrateVMIs {
+		if _, ok := byRef[ref]; !ok {
+			bad = append(bad, ref.String()+" not found")
+		}
+	}
 	n := 0
 	for _, v := range vmis {
 		if node, _, _ := nestedString(v.Object, "status", "nodeName"); node != target.Name {
@@ -1328,9 +2145,16 @@ func gateTargetVMIs(s *snapshot) outcome {
 func gateVMIsFinal(s *snapshot) outcome {
 	var bad []string
 	for _, ref := range s.cfg.LiveMigrateVMIs {
+		if err := s.ctxErr(); err != nil {
+			return unknown(err)
+		}
 		var v unstructured.Unstructured
 		v.SetGroupVersionKind(gvkVMI)
 		if err := s.src.Kube.Get(s.ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, &v); err != nil {
+			_ = s.recordErr(err)
+			if meta.IsNoMatchError(err) {
+				return unknown(errors.New("KubeVirt VirtualMachineInstance API is not served"))
+			}
 			if apierrors.IsNotFound(err) {
 				bad = append(bad, ref.String()+" not found")
 				continue
@@ -1350,7 +2174,7 @@ func gateVMIsFinal(s *snapshot) outcome {
 	if len(bad) > 0 {
 		return fail("%s", summarize(bad))
 	}
-	return pass("%d VMIs Running, Ready, AgentConnected and LiveMigratable", len(s.cfg.LiveMigrateVMIs))
+	return pass("%d VMIs Running, Ready, AgentConnected, and LiveMigratable", len(s.cfg.LiveMigrateVMIs))
 }
 
 func gateTargetKubeletTLS(s *snapshot) outcome {
@@ -1373,6 +2197,7 @@ func gateTargetKubeletTLS(s *snapshot) outcome {
 			continue
 		}
 		if err := s.src.Logs.Probe(s.ctx, p.Namespace, p.Name, p.Spec.Containers[0].Name); err != nil {
+			_ = s.recordErr(err)
 			return fail("reading logs of %s/%s on %s failed: %v", p.Namespace, p.Name, target.Name, err)
 		}
 		return pass("API server read kubelet logs of %s/%s on %s", p.Namespace, p.Name, target.Name)
@@ -1386,9 +2211,10 @@ func gateTargetTalos(s *snapshot) outcome {
 	}
 	ver, err := s.src.Talos.NodeVersion(s.ctx, s.t.Endpoint)
 	if err != nil {
-		return unknown(err)
+		return unknown(s.recordErr(err))
 	}
 	if err := s.src.Talos.ServicesHealthy(s.ctx, s.t.Endpoint); err != nil {
+		_ = s.recordErr(err)
 		return fail("Talos %s on %s: %v", ver, s.t.Name, err)
 	}
 	return pass("Talos %s on %s with healthy services", ver, s.t.Name)
@@ -1401,7 +2227,7 @@ func gatePendingPods(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
-	now := s.src.now()
+	now := s.evalTime
 	var bad []string
 	for i := range pods {
 		p := &pods[i]
@@ -1420,7 +2246,7 @@ func gateVolumeAttachments(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
-	now := s.src.now()
+	now := s.evalTime
 	var bad []string
 	for i := range vas {
 		va := &vas[i]
@@ -1465,7 +2291,7 @@ func gateRecentCrashes(s *snapshot) outcome {
 		return unknown(err)
 	}
 	core := coreNamespaces(s.cfg)
-	now := s.src.now()
+	now := s.evalTime
 	var bad []string
 	for i := range pods {
 		p := &pods[i]
@@ -1485,26 +2311,6 @@ func gateRecentCrashes(s *snapshot) outcome {
 		return fail("%s", summarize(bad))
 	}
 	return pass("no crash loops or recent OOM kills in core namespaces")
-}
-
-func gateHTTPProbes(s *snapshot) outcome {
-	if s.src.HTTP == nil {
-		return unknown(errors.New("no HTTP prober configured"))
-	}
-	var bad []string
-	for _, p := range s.cfg.HTTPProbes {
-		code, err := s.src.HTTP.Get(s.ctx, p.URL)
-		switch {
-		case err != nil:
-			bad = append(bad, fmt.Sprintf("%s: %v", p.Name, err))
-		case code != p.ExpectStatus:
-			bad = append(bad, fmt.Sprintf("%s: HTTP %d, want %d", p.Name, code, p.ExpectStatus))
-		}
-	}
-	if len(bad) > 0 {
-		return fail("%s", summarize(bad))
-	}
-	return pass("%d HTTP probes answered as expected", len(s.cfg.HTTPProbes))
 }
 
 func keys(m map[string]bool) []string {

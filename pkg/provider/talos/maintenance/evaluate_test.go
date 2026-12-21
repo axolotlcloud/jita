@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -31,21 +32,49 @@ import (
 var testNow = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 
 type fakeProm struct {
-	samples map[string][]Sample
-	errs    map[string]error
-	queries []string
+	samples    map[string][]Sample
+	errs       map[string]error
+	queries    []string
+	queryTimes []time.Time
+	defaultAge time.Duration
 }
 
-func (f *fakeProm) Query(_ context.Context, q string) ([]Sample, error) {
+func (f *fakeProm) Query(ctx context.Context, q string, at time.Time) ([]Sample, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f.queries = append(f.queries, q)
+	f.queryTimes = append(f.queryTimes, at)
 	if err, ok := f.errs[q]; ok {
 		return nil, err
 	}
-	s, ok := f.samples[q]
-	if !ok {
-		return nil, fmt.Errorf("unexpected query %q", q)
+	if s, ok := f.samples[q]; ok {
+		return s, nil
 	}
-	return s, nil
+	// Automatic companion timestamp(expr) derivation unless explicitly overridden.
+	if strings.HasPrefix(q, "timestamp(") && strings.HasSuffix(q, ")") {
+		inner := strings.TrimSuffix(strings.TrimPrefix(q, "timestamp("), ")")
+		if err, ok := f.errs[inner]; ok {
+			return nil, err
+		}
+		if base, ok := f.samples[inner]; ok {
+			age := f.defaultAge
+			if age == 0 {
+				age = 10 * time.Second
+			}
+			ts := float64(at.Add(-age).Unix())
+			out := make([]Sample, 0, len(base))
+			for _, sm := range base {
+				lbls := make(map[string]string, len(sm.Labels))
+				for k, v := range sm.Labels {
+					lbls[k] = v
+				}
+				out = append(out, Sample{Labels: lbls, Value: ts})
+			}
+			return out, nil
+		}
+	}
+	return nil, fmt.Errorf("unexpected query %q", q)
 }
 
 type fakeTalos struct {
@@ -54,33 +83,54 @@ type fakeTalos struct {
 	alarmsErr      error
 	etcdErr        error
 	servicesErr    error
+	onEtcd         func(ctx context.Context, endpoints []string) (EtcdObservation, error)
 }
 
-func (f *fakeTalos) Etcd(_ context.Context, endpoints []string) (EtcdObservation, error) {
+func (f *fakeTalos) Etcd(ctx context.Context, endpoints []string) (EtcdObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return EtcdObservation{}, err
+	}
+	if f.onEtcd != nil {
+		return f.onEtcd(ctx, endpoints)
+	}
 	if f.etcdErr != nil {
 		return EtcdObservation{}, f.etcdErr
 	}
-	if len(endpoints) == 2 {
+	if len(endpoints) == 2 && len(f.survivors.Endpoints) > 0 {
 		return f.survivors, nil
 	}
 	return f.all, nil
 }
 
-func (f *fakeTalos) EtcdAlarms(context.Context, []string) ([]string, error) {
+func (f *fakeTalos) EtcdAlarms(ctx context.Context, _ []string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return f.alarms, f.alarmsErr
 }
 
-func (f *fakeTalos) NodeVersion(context.Context, string) (string, error) { return "v1.11.5", nil }
+func (f *fakeTalos) NodeVersion(ctx context.Context, _ string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return "v1.11.5", nil
+}
 
-func (f *fakeTalos) ServicesHealthy(context.Context, string) error { return f.servicesErr }
+func (f *fakeTalos) ServicesHealthy(ctx context.Context, _ string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return f.servicesErr
+}
 
 type fakeLogs struct{ err error }
 
-func (f *fakeLogs) Probe(context.Context, string, string, string) error { return f.err }
-
-type fakeHTTP struct{ code int }
-
-func (f *fakeHTTP) Get(context.Context, string) (int, error) { return f.code, nil }
+func (f *fakeLogs) Probe(ctx context.Context, _, _, _ string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return f.err
+}
 
 var crdKinds = []schema.GroupVersionKind{
 	gvkCephCluster, gvkCephBlockPool, gvkCephObjStore, gvkCephFilesystem, gvkCNPGCluster, gvkArgoApp, gvkVMI,
@@ -122,7 +172,6 @@ func testConfig() Config {
 		Webhooks:        []ObjectRef{{Namespace: "cert-manager", Name: "cert-manager-webhook"}},
 		NodeAgents:      []ObjectRef{{Namespace: "kube-system", Name: "cilium"}},
 		LiveMigrateVMIs: []ObjectRef{{Namespace: "devbox", Name: "devbox"}},
-		HTTPProbes:      []HTTPProbe{{Name: "rgw", URL: "http://rgw.rook-ceph.svc/"}},
 	}
 	if err := c.Validate(); err != nil {
 		panic(err)
@@ -130,39 +179,67 @@ func testConfig() Config {
 	return c
 }
 
-func healthyProm() *fakeProm {
-	osd := func(id int, v float64) Sample {
-		return Sample{Labels: map[string]string{"ceph_daemon": fmt.Sprintf("osd.%d", id)}, Value: v}
+const defaultCephSel = `{namespace="rook-ceph"}`
+
+func cq(metric string) string { return metric + defaultCephSel }
+
+func cephSrcLabels(extra ...string) map[string]string {
+	m := map[string]string{"namespace": "rook-ceph", "job": "rook-ceph-mgr", "instance": "10.244.0.9:9283"}
+	for i := 0; i+1 < len(extra); i += 2 {
+		m[extra[i]] = extra[i+1]
 	}
+	return m
+}
+
+func healthyProm() *fakeProm {
 	hosts := map[int]string{0: "cp-1", 1: "cp-1", 2: "cp-2", 3: "cp-2", 4: "cp-3", 5: "cp-3"}
 	var up, in, md []Sample
 	for id := 0; id < 6; id++ {
-		up = append(up, osd(id, 1))
-		in = append(in, osd(id, 1))
-		md = append(md, Sample{Labels: map[string]string{"ceph_daemon": fmt.Sprintf("osd.%d", id), "hostname": hosts[id]}, Value: 1})
+		d := fmt.Sprintf("osd.%d", id)
+		up = append(up, Sample{Labels: cephSrcLabels("ceph_daemon", d), Value: 1})
+		in = append(in, Sample{Labels: cephSrcLabels("ceph_daemon", d), Value: 1})
+		md = append(md, Sample{Labels: cephSrcLabels("ceph_daemon", d, "hostname", hosts[id]), Value: 1})
 	}
-	mon := func(n string, v float64) Sample {
-		return Sample{Labels: map[string]string{"ceph_daemon": "mon." + n}, Value: v}
+	monHosts := map[string]string{"a": "cp-1", "b": "cp-2", "c": "cp-3"}
+	var monQ, monMD []Sample
+	for _, n := range []string{"a", "b", "c"} {
+		monQ = append(monQ, Sample{Labels: cephSrcLabels("ceph_daemon", "mon."+n), Value: 1})
+		monMD = append(monMD, Sample{Labels: cephSrcLabels("ceph_daemon", "mon."+n, "hostname", monHosts[n]), Value: 1})
 	}
 	mem := func(n string, gib float64) Sample {
 		return Sample{Labels: map[string]string{"instance": n}, Value: gib * bytesPerGiB}
 	}
-	memAge := func(n string) Sample { return Sample{Labels: map[string]string{"instance": n}, Value: 10} }
-	return &fakeProm{samples: map[string][]Sample{
-		"min(time() - timestamp(ceph_health_status))": {{Value: 12}},
-		"max(ceph_health_status)":                     {{Value: 0}},
-		"ceph_health_detail == 1":                     nil,
-		"ceph_osd_up":                                 up,
-		"ceph_osd_in":                                 in,
-		"ceph_osd_metadata":                           md,
-		"ceph_mon_quorum_status":                      {mon("a", 1), mon("b", 1), mon("c", 1)},
-		"sum(ceph_pg_total)":                          {{Value: 129}},
-		"sum(ceph_pg_active)":                         {{Value: 129}},
-		"sum(ceph_pg_clean)":                          {{Value: 129}},
-		"sum(ceph_cluster_total_used_bytes) / sum(ceph_cluster_total_bytes) * 100": {{Value: 41}},
-		"node_memory_MemAvailable_bytes":                                           {mem("cp-1", 40), mem("cp-2", 40), mem("cp-3", 40)},
-		"time() - timestamp(node_memory_MemAvailable_bytes)":                       {memAge("cp-1"), memAge("cp-2"), memAge("cp-3")},
-	}, errs: map[string]error{}}
+	return &fakeProm{
+		defaultAge: 10 * time.Second,
+		samples: map[string][]Sample{
+			cq("ceph_health_status"):     {{Labels: cephSrcLabels(), Value: 0}},
+			cq("ceph_health_detail"):     {{Labels: cephSrcLabels("name", "PG_DEGRADED"), Value: 0}},
+			cq("ceph_osd_up"):            up,
+			cq("ceph_osd_in"):            in,
+			cq("ceph_osd_metadata"):      md,
+			cq("ceph_mon_quorum_status"): monQ,
+			cq("ceph_mon_metadata"):      monMD,
+			cq("ceph_pg_total"): {
+				{Labels: cephSrcLabels("pool_id", "1"), Value: 64},
+				{Labels: cephSrcLabels("pool_id", "2"), Value: 65},
+			},
+			cq("ceph_pg_active"): {
+				{Labels: cephSrcLabels("pool_id", "1"), Value: 64},
+				{Labels: cephSrcLabels("pool_id", "2"), Value: 65},
+			},
+			cq("ceph_pg_clean"): {
+				{Labels: cephSrcLabels("pool_id", "1"), Value: 64},
+				{Labels: cephSrcLabels("pool_id", "2"), Value: 65},
+			},
+			cq("ceph_pool_metadata"): {
+				{Labels: cephSrcLabels("pool_id", "1", "name", "replicapool", "type", "replicated", "size", "3", "min_size", "2", "failure_domain", "host"), Value: 1},
+			},
+			cq("ceph_cluster_total_used_bytes"): {{Labels: cephSrcLabels(), Value: 410}},
+			cq("ceph_cluster_total_bytes"):      {{Labels: cephSrcLabels(), Value: 1000}},
+			"node_memory_MemAvailable_bytes":    {mem("cp-1", 40), mem("cp-2", 40), mem("cp-3", 40)},
+		},
+		errs: map[string]error{},
+	}
 }
 
 func node(name, ip string) *corev1.Node {
@@ -176,13 +253,32 @@ func node(name, ip string) *corev1.Node {
 	}
 }
 
+func nodeIPFor(nodeName string) string {
+	switch nodeName {
+	case "cp-1":
+		return "10.0.0.1"
+	case "cp-2":
+		return "10.0.0.2"
+	case "cp-3":
+		return "10.0.0.3"
+	default:
+		return ""
+	}
+}
+
 func readyPod(ns, name, nodeName string, lbls map[string]string, owner *metav1.OwnerReference) *corev1.Pod {
 	p := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, Labels: lbls,
-			CreationTimestamp: metav1.NewTime(testNow.Add(-time.Hour))},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         ns,
+			Name:              name,
+			UID:               types.UID("pod-uid-" + ns + "-" + name),
+			Labels:            lbls,
+			CreationTimestamp: metav1.NewTime(testNow.Add(-time.Hour)),
+		},
 		Spec: corev1.PodSpec{NodeName: nodeName, Containers: []corev1.Container{{Name: "main"}}},
 		Status: corev1.PodStatus{
 			Phase:      corev1.PodRunning,
+			HostIP:     nodeIPFor(nodeName),
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 		},
 	}
@@ -194,12 +290,12 @@ func readyPod(ns, name, nodeName string, lbls map[string]string, owner *metav1.O
 
 func ctrlOwner(kind, name string) *metav1.OwnerReference {
 	yes := true
-	return &metav1.OwnerReference{APIVersion: "apps/v1", Kind: kind, Name: name, UID: types.UID(name), Controller: &yes}
+	return &metav1.OwnerReference{APIVersion: "apps/v1", Kind: kind, Name: name, UID: types.UID("uid-" + kind + "-" + name), Controller: &yes}
 }
 
 func readyDaemonSet(ns, name string) *appsv1.DaemonSet {
 	return &appsv1.DaemonSet{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: types.UID("uid-DaemonSet-" + name), Generation: 1},
 		Status: appsv1.DaemonSetStatus{ObservedGeneration: 1, DesiredNumberScheduled: 3, NumberReady: 3,
 			UpdatedNumberScheduled: 3},
 	}
@@ -224,12 +320,30 @@ func bgpConfig(name string) *unstructured.Unstructured {
 	})
 }
 
-func endpointSlice(ns, svc string, ready bool) *discoveryv1.EndpointSlice {
+func endpointSliceForPod(ns, svc string, pod *corev1.Pod, ready bool) *discoveryv1.EndpointSlice {
+	nodeName := pod.Spec.NodeName
+	notTerm := false
+	ep := discoveryv1.Endpoint{
+		Addresses:  []string{"10.1.0.1"},
+		Conditions: discoveryv1.EndpointConditions{Ready: &ready, Terminating: &notTerm},
+		TargetRef: &corev1.ObjectReference{
+			Kind:      "Pod",
+			Namespace: pod.Namespace,
+			Name:      pod.Name,
+			UID:       pod.UID,
+		},
+	}
+	if nodeName != "" {
+		ep.NodeName = &nodeName
+	}
 	return &discoveryv1.EndpointSlice{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: svc + "-abc",
-			Labels: map[string]string{discoveryv1.LabelServiceName: svc}},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      svc + "-abc",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: svc},
+		},
 		AddressType: discoveryv1.AddressTypeIPv4,
-		Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.1.0.1"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+		Endpoints:   []discoveryv1.Endpoint{ep},
 	}
 }
 
@@ -241,6 +355,17 @@ func healthyObjects() []client.Object {
 		p.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "x"}
 		return p
 	}
+	webhookPod := readyPod("cert-manager", "cert-manager-webhook-1", "cp-1", map[string]string{"app": "webhook"}, ctrlOwner("ReplicaSet", "cert-manager-webhook-rs"))
+	pgPod := readyPod("db", "postgres-1", "cp-1", map[string]string{"cnpg.io/cluster": "postgres", "cnpg.io/instanceRole": "primary"},
+		&metav1.OwnerReference{APIVersion: "postgresql.cnpg.io/v1", Kind: "Cluster", Name: "postgres", UID: "pg"})
+	corednsRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "kube-system",
+			Name:            "coredns-rs",
+			UID:             types.UID("uid-ReplicaSet-coredns-rs"),
+			OwnerReferences: []metav1.OwnerReference{*ctrlOwner("Deployment", "coredns")},
+		},
+	}
 	objs := []client.Object{
 		node("cp-1", "10.0.0.1"), node("cp-2", "10.0.0.2"), node("cp-3", "10.0.0.3"),
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "app", Labels: map[string]string{"istio.io/dataplane-mode": "ambient"}}},
@@ -249,18 +374,21 @@ func healthyObjects() []client.Object {
 		readyDaemonSet("istio-system", "istio-cni-node"),
 		readyDaemonSet("istio-system", "ztunnel"),
 		&appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "coredns", Generation: 1},
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "coredns", UID: types.UID("uid-Deployment-coredns"), Generation: 1},
 			Spec:       appsv1.DeploymentSpec{Replicas: &two},
 			Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, ReadyReplicas: 2, UpdatedReplicas: 2, AvailableReplicas: 2},
 		},
+		corednsRS,
+		readyPod("kube-system", "coredns-1", "cp-1", map[string]string{"k8s-app": "kube-dns"}, ctrlOwner("ReplicaSet", "coredns-rs")),
+		readyPod("kube-system", "coredns-2", "cp-2", map[string]string{"k8s-app": "kube-dns"}, ctrlOwner("ReplicaSet", "coredns-rs")),
 		&policyv1.PodDisruptionBudget{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "rook-ceph-osd"},
-			Status:     policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+			ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "rook-ceph-osd", Generation: 1},
+			Status:     policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1},
 		},
 		&policyv1.PodDisruptionBudget{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "web"},
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "web", Generation: 1},
 			Spec:       policyv1.PodDisruptionBudgetSpec{MaxUnavailable: &one, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}},
-			Status:     policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+			Status:     policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1, CurrentHealthy: 2, DesiredHealthy: 1},
 		},
 		&certificatesv1.CertificateSigningRequest{
 			ObjectMeta: metav1.ObjectMeta{Name: "csr-old"},
@@ -269,8 +397,10 @@ func healthyObjects() []client.Object {
 				{Type: certificatesv1.CertificateApproved, Status: corev1.ConditionTrue},
 			}},
 		},
-		endpointSlice("cert-manager", "cert-manager-webhook", true),
-		endpointSlice("db", "postgres-rw", true),
+		webhookPod,
+		endpointSliceForPod("cert-manager", "cert-manager-webhook", webhookPod, true),
+		pgPod,
+		endpointSliceForPod("db", "postgres-rw", pgPod, true),
 		uobj(gvkCephCluster, "rook-ceph", "rook-ceph", map[string]any{"status": map[string]any{"ceph": map[string]any{
 			"health": "HEALTH_OK", "lastChecked": testNow.Add(-time.Minute).Format(time.RFC3339),
 		}}}),
@@ -297,10 +427,10 @@ func healthyObjects() []client.Object {
 		bgpConfig("cp-1"), bgpConfig("cp-2"), bgpConfig("cp-3"),
 		// A workload on the target with a PDB that allows a disruption.
 		readyPod("app", "web-1", "cp-2", map[string]string{"app": "web"}, ctrlOwner("ReplicaSet", "web-abc")),
-		// The singleton CNPG primary lives on cp-1, not the target.
-		readyPod("db", "postgres-1", "cp-1", map[string]string{"cnpg.io/cluster": "postgres", "cnpg.io/instanceRole": "primary"},
-			&metav1.OwnerReference{APIVersion: "postgresql.cnpg.io/v1", Kind: "Cluster", Name: "postgres", UID: "pg"}),
 		readyPod("rook-ceph", "rook-ceph-osd-2-x", "cp-2", map[string]string{"app": "rook-ceph-osd"}, ctrlOwner("ReplicaSet", "osd-2")),
+		readyPod("rook-ceph", "rook-ceph-mon-a-x", "cp-1", map[string]string{"app": "rook-ceph-mon", "mon": "a"}, ctrlOwner("ReplicaSet", "mon-a")),
+		readyPod("rook-ceph", "rook-ceph-mon-b-x", "cp-2", map[string]string{"app": "rook-ceph-mon", "mon": "b"}, ctrlOwner("ReplicaSet", "mon-b")),
+		readyPod("rook-ceph", "rook-ceph-mon-c-x", "cp-3", map[string]string{"app": "rook-ceph-mon", "mon": "c"}, ctrlOwner("ReplicaSet", "mon-c")),
 	}
 	for _, n := range []string{"cp-1", "cp-2", "cp-3"} {
 		objs = append(objs,
@@ -318,33 +448,66 @@ func healthyObjects() []client.Object {
 	return objs
 }
 
+func healthyEtcdAll() EtcdObservation {
+	return EtcdObservation{
+		Roster: []EtcdMember{
+			{ID: 1, Hostname: "cp-1"},
+			{ID: 2, Hostname: "cp-2"},
+			{ID: 3, Hostname: "cp-3"},
+		},
+		LeaderID: 1,
+		Endpoints: []EtcdEndpointObservation{
+			{Endpoint: "10.0.0.1:50000", MemberListOK: true, StatusOK: true, MemberID: 1, LeaderID: 1},
+			{Endpoint: "10.0.0.2:50000", MemberListOK: true, StatusOK: true, MemberID: 2, LeaderID: 1},
+			{Endpoint: "10.0.0.3:50000", MemberListOK: true, StatusOK: true, MemberID: 3, LeaderID: 1},
+		},
+	}
+}
+
+func healthyEtcdSurvivors() EtcdObservation {
+	return EtcdObservation{
+		Roster: []EtcdMember{
+			{ID: 1, Hostname: "cp-1"},
+			{ID: 2, Hostname: "cp-2"},
+			{ID: 3, Hostname: "cp-3"},
+		},
+		LeaderID: 1,
+		Endpoints: []EtcdEndpointObservation{
+			{Endpoint: "10.0.0.1:50000", MemberListOK: true, StatusOK: true, MemberID: 1, LeaderID: 1},
+			{Endpoint: "10.0.0.3:50000", MemberListOK: true, StatusOK: true, MemberID: 3, LeaderID: 1},
+		},
+	}
+}
+
 type fixture struct {
 	cfg     Config
 	objs    []client.Object
 	prom    *fakeProm
 	talos   *fakeTalos
 	logs    *fakeLogs
-	http    *fakeHTTP
+	target  Target
 	listErr map[string]error // by unstructured list kind
 }
 
 func newFixture() *fixture {
-	all := []string{"cp-1", "cp-2", "cp-3"}
 	return &fixture{
 		cfg:  testConfig(),
 		objs: healthyObjects(),
 		prom: healthyProm(),
 		talos: &fakeTalos{
-			all:       EtcdObservation{Members: 3, HealthyMembers: 3, VoterHostnames: all, HealthyHostnames: all},
-			survivors: EtcdObservation{Members: 3, HealthyMembers: 2, VoterHostnames: all, HealthyHostnames: []string{"cp-1", "cp-3"}},
+			all:       healthyEtcdAll(),
+			survivors: healthyEtcdSurvivors(),
 		},
-		logs:    &fakeLogs{},
-		http:    &fakeHTTP{code: 200},
+		logs: &fakeLogs{},
+		target: Target{
+			Name: "cp-2", Endpoint: "10.0.0.2:50000", IP: "10.0.0.2",
+			EtcdEndpoints: map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"},
+		},
 		listErr: map[string]error{},
 	}
 }
 
-func (f *fixture) run(t *testing.T) *v1alpha1.TalosMaintenanceStatus {
+func (f *fixture) runErr(t *testing.T, ctx context.Context) (*v1alpha1.TalosMaintenanceStatus, error) {
 	t.Helper()
 	kube := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(f.objs...).
 		WithInterceptorFuncs(interceptor.Funcs{
@@ -357,13 +520,19 @@ func (f *fixture) run(t *testing.T) *v1alpha1.TalosMaintenanceStatus {
 				return c.List(ctx, list, opts...)
 			},
 		}).Build()
-	return Evaluate(context.Background(), f.cfg, Sources{
-		Kube: kube, Prom: f.prom, Talos: f.talos, Logs: f.logs, HTTP: f.http,
+	return Evaluate(ctx, f.cfg, Sources{
+		Kube: kube, Prom: f.prom, Talos: f.talos, Logs: f.logs,
 		Now: func() time.Time { return testNow },
-	}, Target{
-		Name: "cp-2", Endpoint: "10.0.0.2:50000", IP: "10.0.0.2",
-		EtcdEndpoints: map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"},
-	})
+	}, f.target)
+}
+
+func (f *fixture) run(t *testing.T) *v1alpha1.TalosMaintenanceStatus {
+	t.Helper()
+	st, err := f.runErr(t, context.Background())
+	if err != nil {
+		t.Fatalf("Evaluate unexpected error: %v", err)
+	}
+	return st
 }
 
 func predicate(t *testing.T, st *v1alpha1.TalosMaintenanceStatus, name v1alpha1.TalosMaintenancePredicateName) v1alpha1.TalosMaintenancePredicate {
@@ -428,17 +597,34 @@ func TestEvaluateHealthyClusterPassesEveryPredicate(t *testing.T) {
 	if st.KubeNodeName != "cp-2" || st.KubeNodeUID != "uid-cp-2" || st.KubeNodeIP != "10.0.0.2" {
 		t.Fatalf("target identity = %s %s %s", st.KubeNodeName, st.KubeNodeUID, st.KubeNodeIP)
 	}
-	if st.Pods == nil || st.Pods.Workloads != 1 || st.Pods.Rook != 1 || st.Pods.DaemonSets != 3 || st.Pods.Mirror != 1 {
+	if st.ObservedAt.IsZero() || st.ObservedFinishedAt == nil || st.ObservedFinishedAt.Time.Before(st.ObservedAt.Time) {
+		t.Fatalf("expected valid observation interval [observedAt, observedFinishedAt], got %v .. %v", st.ObservedAt, st.ObservedFinishedAt)
+	}
+	// All Prometheus queries must use the common evaluation timestamp.
+	if len(f.prom.queryTimes) == 0 {
+		t.Fatal("expected Prometheus queries")
+	}
+	for i, qt := range f.prom.queryTimes {
+		if !qt.Equal(testNow) {
+			t.Fatalf("query %d (%s) used time %v, want common evalTime %v", i, f.prom.queries[i], qt, testNow)
+		}
+	}
+	// Workloads on cp-2: coredns-2 + web-1 = 2; Rook: osd-2 + mon-b = 2; DaemonSets: cilium + istio-cni + ztunnel = 3; Mirror: kube-apiserver = 1.
+	if st.Pods == nil || st.Pods.Workloads != 2 || st.Pods.Rook != 2 || st.Pods.DaemonSets != 3 || st.Pods.Mirror != 1 {
 		t.Fatalf("pod summary = %+v", st.Pods)
 	}
 	// Gates without a read-only source or without a dispatch never pass.
-	expectGate(t, st, pre, "ceph-balancer", v1alpha1.TalosGateUnknown, "no read-only source")
+	expectGate(t, st, pre, "ceph-balancer", v1alpha1.TalosGateUnknown, "manual runbook check")
 	if g := gateOf(t, st, pre, "ceph-balancer"); g.Blocking {
 		t.Fatal("ceph-balancer must be advisory in phase 1a")
 	}
-	expectGate(t, st, safe, "boot-proof", v1alpha1.TalosGateSkipped, "no reboot was dispatched")
+	expectGate(t, st, safe, "boot-proof", v1alpha1.TalosGateSkipped, "manual runbook check")
 	if g := gateOf(t, st, safe, "boot-proof"); g.Blocking {
-		t.Fatal("a skipped gate must not be blocking")
+		t.Fatal("boot-proof must be advisory in phase 1a")
+	}
+	expectGate(t, st, restore, "mesh-live-traffic", v1alpha1.TalosGateSkipped, "manual runbook check")
+	if g := gateOf(t, st, restore, "mesh-live-traffic"); g.Blocking {
+		t.Fatal("mesh-live-traffic must be advisory in phase 1a")
 	}
 	if !strings.HasPrefix(Summary(st), "maintenance check for cp-2: PreDisruption=pass Window=pass SafeToUncordon=pass Restored=pass") {
 		t.Fatalf("summary = %q", Summary(st))
@@ -446,49 +632,212 @@ func TestEvaluateHealthyClusterPassesEveryPredicate(t *testing.T) {
 }
 
 func TestEvaluatePrometheusFreshnessAndErrorsAreUnknown(t *testing.T) {
-	t.Run("stale", func(t *testing.T) {
+	t.Run("stale ceph_health_status", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples["min(time() - timestamp(ceph_health_status))"] = []Sample{{Value: 300}}
-		st := f.run(t)
-		for _, g := range []string{"ceph-health", "ceph-osds", "ceph-mons", "ceph-pgs-clean", "ceph-flags"} {
-			expectGate(t, st, pre, g, v1alpha1.TalosGateUnknown, "300s old")
+		f.prom.samples["timestamp("+cq("ceph_health_status")+")"] = []Sample{
+			{Labels: cephSrcLabels(), Value: float64(testNow.Add(-300 * time.Second).Unix())},
 		}
-		expectGate(t, st, window, "ceph-pgs-active", v1alpha1.TalosGateUnknown, "300s old")
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-health", v1alpha1.TalosGateUnknown, "300s old")
+		expectGate(t, st, pre, "ceph-flags", v1alpha1.TalosGateUnknown, "300s old")
+	})
+	t.Run("mixed age series rejects stale sibling", func(t *testing.T) {
+		f := newFixture()
+		var ts []Sample
+		for id := 0; id < 6; id++ {
+			age := 10 * time.Second
+			if id == 5 {
+				age = 300 * time.Second
+			}
+			ts = append(ts, Sample{
+				Labels: cephSrcLabels("ceph_daemon", fmt.Sprintf("osd.%d", id)),
+				Value:  float64(testNow.Add(-age).Unix()),
+			})
+		}
+		f.prom.samples["timestamp("+cq("ceph_osd_up")+")"] = ts
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-osds", v1alpha1.TalosGateUnknown, "300s old")
+		expectGate(t, st, window, "ceph-osds-window", v1alpha1.TalosGateUnknown, "300s old")
+	})
+	t.Run("partial timestamp vector", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples["timestamp("+cq("ceph_osd_up")+")"] = []Sample{
+			{Labels: cephSrcLabels("ceph_daemon", "osd.0"), Value: float64(testNow.Add(-10 * time.Second).Unix())},
+		}
+		expectGate(t, f.run(t), pre, "ceph-osds", v1alpha1.TalosGateUnknown, "timestamp samples")
+	})
+	t.Run("partial PG vector", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_pg_active")] = []Sample{
+			{Labels: cephSrcLabels("pool_id", "1"), Value: 64},
+		}
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-pgs-clean", v1alpha1.TalosGateUnknown, "mismatched PG vector lengths")
+		expectGate(t, st, window, "ceph-pgs-active", v1alpha1.TalosGateUnknown, "mismatched PG vector lengths")
+	})
+	t.Run("duplicate series rejected", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_osd_up")] = append(f.prom.samples[cq("ceph_osd_up")],
+			Sample{Labels: cephSrcLabels("ceph_daemon", "osd.0"), Value: 1})
+		expectGate(t, f.run(t), pre, "ceph-osds", v1alpha1.TalosGateUnknown, "duplicate")
+	})
+	t.Run("duplicate PG pool_id across sources rejected", func(t *testing.T) {
+		f := newFixture()
+		other := cephSrcLabels("pool_id", "1")
+		other["instance"] = "10.244.0.10:9283"
+		f.prom.samples[cq("ceph_pg_total")] = append(f.prom.samples[cq("ceph_pg_total")], Sample{Labels: other, Value: 64})
+		f.prom.samples[cq("ceph_pg_active")] = append(f.prom.samples[cq("ceph_pg_active")], Sample{Labels: other, Value: 64})
+		f.prom.samples[cq("ceph_pg_clean")] = append(f.prom.samples[cq("ceph_pg_clean")], Sample{Labels: other, Value: 64})
+		expectGate(t, f.run(t), pre, "ceph-pgs-clean", v1alpha1.TalosGateUnknown, "duplicate pool_id")
+	})
+	t.Run("NaN and future timestamp rejected", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_health_status")] = []Sample{{Labels: cephSrcLabels(), Value: math.NaN()}}
+		expectGate(t, f.run(t), pre, "ceph-health", v1alpha1.TalosGateUnknown, "non-finite")
+
+		f2 := newFixture()
+		f2.prom.samples["timestamp("+cq("ceph_health_status")+")"] = []Sample{
+			{Labels: cephSrcLabels(), Value: float64(testNow.Add(30 * time.Second).Unix())},
+		}
+		expectGate(t, f2.run(t), pre, "ceph-health", v1alpha1.TalosGateUnknown, "future sample timestamp")
+	})
+	t.Run("out of domain health_status and osd_up rejected", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_health_status")] = []Sample{{Labels: cephSrcLabels(), Value: 5}}
+		expectGate(t, f.run(t), pre, "ceph-health", v1alpha1.TalosGateUnknown, "out of domain")
+
+		f2 := newFixture()
+		f2.prom.samples[cq("ceph_osd_up")][0].Value = 2
+		expectGate(t, f2.run(t), pre, "ceph-osds", v1alpha1.TalosGateUnknown, "out-of-domain")
+	})
+	t.Run("absent health detail source without fresh HEALTH_OK CephCluster", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_health_detail")] = nil
+		// Stale CephCluster CR cannot corroborate empty ceph_health_detail.
+		for _, o := range f.objs {
+			if u, ok := o.(*unstructured.Unstructured); ok && u.GroupVersionKind() == gvkCephCluster {
+				_ = unstructured.SetNestedField(u.Object, testNow.Add(-time.Hour).Format(time.RFC3339), "status", "ceph", "lastChecked")
+			}
+		}
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-flags", v1alpha1.TalosGateUnknown, "returned no series")
+		expectGate(t, st, window, "ceph-health-checks", v1alpha1.TalosGateUnknown, "returned no series")
+	})
+	t.Run("empty health detail corroborated by fresh HEALTH_OK CephCluster passes", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_health_detail")] = nil
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-flags", v1alpha1.TalosGatePass, "no global or per-host OSD flags")
+		expectGate(t, st, window, "ceph-health-checks", v1alpha1.TalosGatePass, "")
+	})
+	t.Run("unhealthy ceph_health_status with empty health_detail is Unknown", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_health_status")] = []Sample{{Labels: cephSrcLabels(), Value: 1}}
+		f.prom.samples[cq("ceph_health_detail")] = nil
+		expectGate(t, f.run(t), window, "ceph-health-checks", v1alpha1.TalosGateUnknown, "reported 0 active checks")
 	})
 	t.Run("no samples", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples["min(time() - timestamp(ceph_health_status))"] = nil
-		st := f.run(t)
-		expectGate(t, st, pre, "ceph-health", v1alpha1.TalosGateUnknown, "returned 0 samples")
+		f.prom.samples[cq("ceph_health_status")] = nil
+		expectGate(t, f.run(t), pre, "ceph-health", v1alpha1.TalosGateUnknown, "returned no samples")
 	})
 	t.Run("query error", func(t *testing.T) {
 		f := newFixture()
-		f.prom.errs["ceph_osd_up"] = errors.New("proxy: 503")
+		f.prom.errs[cq("ceph_osd_up")] = errors.New("proxy: 503")
 		st := f.run(t)
 		expectGate(t, st, pre, "ceph-osds", v1alpha1.TalosGateUnknown, "503")
 		expectGate(t, st, window, "ceph-osds-window", v1alpha1.TalosGateUnknown, "503")
 	})
 	t.Run("stale memory", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples["time() - timestamp(node_memory_MemAvailable_bytes)"] = []Sample{
-			{Labels: map[string]string{"instance": "cp-1"}, Value: 10},
-			{Labels: map[string]string{"instance": "cp-3"}, Value: 900},
+		f.prom.samples["timestamp(node_memory_MemAvailable_bytes)"] = []Sample{
+			{Labels: map[string]string{"instance": "cp-1"}, Value: float64(testNow.Add(-10 * time.Second).Unix())},
+			{Labels: map[string]string{"instance": "cp-2"}, Value: float64(testNow.Add(-10 * time.Second).Unix())},
+			{Labels: map[string]string{"instance": "cp-3"}, Value: float64(testNow.Add(-900 * time.Second).Unix())},
 		}
-		expectGate(t, f.run(t), pre, "memory", v1alpha1.TalosGateUnknown, "cp-3 is stale")
+		expectGate(t, f.run(t), pre, "memory", v1alpha1.TalosGateUnknown, "900s old")
+	})
+	t.Run("metricSelector scopes Ceph queries", func(t *testing.T) {
+		f := newFixture()
+		f.cfg.Ceph.MetricSelector = map[string]string{"cluster": "prod"}
+		sel := `{cluster="prod",namespace="rook-ceph"}`
+		rekey := map[string][]Sample{}
+		for k, v := range f.prom.samples {
+			rekey[strings.ReplaceAll(k, defaultCephSel, sel)] = v
+		}
+		f.prom.samples = rekey
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-health", v1alpha1.TalosGatePass, "HEALTH_OK")
+		foundScoped := false
+		for _, q := range f.prom.queries {
+			if q == "ceph_health_status"+sel {
+				foundScoped = true
+			}
+		}
+		if !foundScoped {
+			t.Fatalf("expected scoped query ceph_health_status%s, got %v", sel, f.prom.queries)
+		}
 	})
 }
 
-func TestEvaluateUnservedAPIsAreUnknownNotClear(t *testing.T) {
-	f := newFixture()
-	noMatch := &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "x", Kind: "y"}}
-	f.listErr["ClusterList"] = noMatch
-	f.listErr["ApplicationList"] = noMatch
-	f.listErr["CephClusterList"] = noMatch
-	st := f.run(t)
-	expectGate(t, st, pre, "cnpg", v1alpha1.TalosGateUnknown, "not served")
-	expectGate(t, st, pre, "argocd-health", v1alpha1.TalosGateUnknown, "not served")
-	expectGate(t, st, pre, "ceph-cluster-status", v1alpha1.TalosGateUnknown, "not served")
-	expectGate(t, st, window, "cnpg-rw-endpoints", v1alpha1.TalosGateUnknown, "not served")
+func TestEvaluateUnservedAPIsAndAbsentInventory(t *testing.T) {
+	t.Run("unserved APIs are Unknown", func(t *testing.T) {
+		f := newFixture()
+		noMatch := &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "x", Kind: "y"}}
+		f.listErr["ClusterList"] = noMatch
+		f.listErr["ApplicationList"] = noMatch
+		f.listErr["CephClusterList"] = noMatch
+		f.listErr["VirtualMachineInstanceList"] = noMatch
+		st := f.run(t)
+		expectGate(t, st, pre, "cnpg", v1alpha1.TalosGateUnknown, "not served")
+		expectGate(t, st, pre, "argocd-health", v1alpha1.TalosGateUnknown, "not served")
+		expectGate(t, st, pre, "ceph-cluster-status", v1alpha1.TalosGateUnknown, "not served")
+		expectGate(t, st, pre, "target-vmis", v1alpha1.TalosGateUnknown, "not served")
+		expectGate(t, st, window, "cnpg-rw-endpoints", v1alpha1.TalosGateUnknown, "not served")
+	})
+	t.Run("unserved KubeVirt passes when no liveMigrateVMIs configured", func(t *testing.T) {
+		f := newFixture()
+		f.cfg.LiveMigrateVMIs = nil
+		f.listErr["VirtualMachineInstanceList"] = &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "kubevirt.io", Kind: "VirtualMachineInstance"}}
+		expectGate(t, f.run(t), pre, "target-vmis", v1alpha1.TalosGatePass, "not installed")
+	})
+	t.Run("empty required inventories fail", func(t *testing.T) {
+		f := newFixture()
+		var filtered []client.Object
+		for _, o := range f.objs {
+			if u, ok := o.(*unstructured.Unstructured); ok {
+				switch u.GroupVersionKind() {
+				case gvkCephBlockPool, gvkCNPGCluster, gvkArgoApp:
+					continue
+				}
+			}
+			filtered = append(filtered, o)
+		}
+		f.objs = filtered
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-pools", v1alpha1.TalosGateFail, "no Rook Ceph pools found")
+		expectGate(t, st, pre, "cnpg", v1alpha1.TalosGateFail, "no CloudNativePG Clusters found")
+		expectGate(t, st, pre, "cnpg-backups", v1alpha1.TalosGateFail, "no CloudNativePG Clusters found")
+		expectGate(t, st, window, "cnpg-rw-endpoints", v1alpha1.TalosGateFail, "no CloudNativePG Clusters found")
+		expectGate(t, st, pre, "argocd-sync", v1alpha1.TalosGateFail, "no Argo CD Applications found")
+		expectGate(t, st, pre, "argocd-health", v1alpha1.TalosGateFail, "no Argo CD Applications found")
+	})
+	t.Run("future timestamps on CephCluster and CNPG backup are Unknown", func(t *testing.T) {
+		f := newFixture()
+		for _, o := range f.objs {
+			if u, ok := o.(*unstructured.Unstructured); ok {
+				switch u.GroupVersionKind() {
+				case gvkCephCluster:
+					_ = unstructured.SetNestedField(u.Object, testNow.Add(10*time.Minute).Format(time.RFC3339), "status", "ceph", "lastChecked")
+				case gvkCNPGCluster:
+					_ = unstructured.SetNestedField(u.Object, testNow.Add(10*time.Minute).Format(time.RFC3339), "status", "lastSuccessfulBackup")
+				}
+			}
+		}
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-cluster-status", v1alpha1.TalosGateUnknown, "in the future")
+		expectGate(t, st, pre, "cnpg-backups", v1alpha1.TalosGateUnknown, "in the future")
+	})
 }
 
 func setOSD(f *fixture, id int, up, in float64) {
@@ -499,11 +848,11 @@ func setOSD(f *fixture, id int, up, in float64) {
 			}
 		}
 	}
-	set("ceph_osd_up", up)
-	set("ceph_osd_in", in)
+	set(cq("ceph_osd_up"), up)
+	set(cq("ceph_osd_in"), in)
 }
 
-func TestEvaluateCephWindowUsesIdentities(t *testing.T) {
+func TestEvaluateCephTopologyAndPools(t *testing.T) {
 	t.Run("target host OSDs down", func(t *testing.T) {
 		f := newFixture()
 		setOSD(f, 2, 0, 1)
@@ -525,37 +874,82 @@ func TestEvaluateCephWindowUsesIdentities(t *testing.T) {
 	})
 	t.Run("OSD reports another host", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples["ceph_osd_metadata"][4].Labels["hostname"] = "cp-1"
+		f.prom.samples[cq("ceph_osd_metadata")][4].Labels["hostname"] = "cp-1"
 		expectGate(t, f.run(t), pre, "ceph-osds", v1alpha1.TalosGateFail, "osd.4 reports host cp-1")
 	})
-	t.Run("unexpected OSD", func(t *testing.T) {
+	t.Run("absent OSD metadata is Unknown even for target in Window", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples["ceph_osd_up"] = append(f.prom.samples["ceph_osd_up"],
-			Sample{Labels: map[string]string{"ceph_daemon": "osd.9"}, Value: 1})
+		// Drop osd.2 (on target cp-2) from ceph_osd_metadata.
+		var md []Sample
+		for _, s := range f.prom.samples[cq("ceph_osd_metadata")] {
+			if s.Labels["ceph_daemon"] != "osd.2" {
+				md = append(md, s)
+			}
+		}
+		f.prom.samples[cq("ceph_osd_metadata")] = md
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-osds", v1alpha1.TalosGateUnknown, "osd.2 missing from ceph_osd_metadata")
+		expectGate(t, st, window, "ceph-osds-window", v1alpha1.TalosGateUnknown, "osd.2 missing from ceph_osd_metadata")
+	})
+	t.Run("unexpected OSD in metadata or in", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_osd_in")] = append(f.prom.samples[cq("ceph_osd_in")],
+			Sample{Labels: cephSrcLabels("ceph_daemon", "osd.9"), Value: 1})
 		expectGate(t, f.run(t), pre, "ceph-osds", v1alpha1.TalosGateFail, "unexpected osd.9")
 	})
 	t.Run("target mon out", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples["ceph_mon_quorum_status"][1].Value = 0
+		f.prom.samples[cq("ceph_mon_quorum_status")][1].Value = 0
 		st := f.run(t)
 		expectGate(t, st, pre, "ceph-mons", v1alpha1.TalosGateFail, "mon.b out of quorum")
 		expectGate(t, st, window, "ceph-mons-window", v1alpha1.TalosGatePass, "2 of 3")
 	})
+	t.Run("moved mon fails via metadata or Pod placement", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_mon_metadata")][0].Labels["hostname"] = "cp-3"
+		expectGate(t, f.run(t), pre, "ceph-mons", v1alpha1.TalosGateFail, "mon.a reports host cp-3")
+
+		f2 := newFixture()
+		findPod(f2, "rook-ceph", "rook-ceph-mon-a-x").Spec.NodeName = "cp-3"
+		expectGate(t, f2.run(t), pre, "ceph-mons", v1alpha1.TalosGateFail, "rook-ceph-mon-a-x for mon.a scheduled on cp-3")
+	})
+	t.Run("absent mon placement is Unknown even for target in Window", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_mon_metadata")] = f.prom.samples[cq("ceph_mon_metadata")][:1]
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-mons", v1alpha1.TalosGateUnknown, "missing from ceph_mon_metadata")
+		expectGate(t, st, window, "ceph-mons-window", v1alpha1.TalosGateUnknown, "missing from ceph_mon_metadata")
+	})
+	t.Run("duplicate mon ID across series is Unknown", func(t *testing.T) {
+		f := newFixture()
+		extra := cephSrcLabels("ceph_daemon", "mon.a")
+		extra["instance"] = "10.244.0.10:9283"
+		f.prom.samples[cq("ceph_mon_quorum_status")] = append(f.prom.samples[cq("ceph_mon_quorum_status")], Sample{Labels: extra, Value: 1})
+		expectGate(t, f.run(t), pre, "ceph-mons", v1alpha1.TalosGateUnknown, "duplicate mon.a")
+	})
 	t.Run("survivor mon out", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples["ceph_mon_quorum_status"][0].Value = 0
+		f.prom.samples[cq("ceph_mon_quorum_status")][0].Value = 0
 		expectGate(t, f.run(t), window, "ceph-mons-window", v1alpha1.TalosGateFail, "mon.a out of quorum")
 	})
 	t.Run("inactive PGs", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples["sum(ceph_pg_active)"] = []Sample{{Value: 120}}
+		f.prom.samples[cq("ceph_pg_active")][0].Value = 55
+		f.prom.samples[cq("ceph_pg_clean")][0].Value = 55
 		expectGate(t, f.run(t), window, "ceph-pgs-active", v1alpha1.TalosGateFail, "9 of 129 PGs inactive")
+	})
+	t.Run("inconsistent PG counts clean > active is Unknown", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_pg_active")][0].Value = 55
+		expectGate(t, f.run(t), window, "ceph-pgs-active", v1alpha1.TalosGateUnknown, "inconsistent PG counts")
 	})
 	t.Run("degraded but active is a window pass", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples["sum(ceph_pg_clean)"] = []Sample{{Value: 80}}
-		f.prom.samples["ceph_health_detail == 1"] = []Sample{
-			{Labels: map[string]string{"name": "PG_DEGRADED"}}, {Labels: map[string]string{"name": "OSD_FLAGS"}},
+		f.prom.samples[cq("ceph_health_status")] = []Sample{{Labels: cephSrcLabels(), Value: 1}}
+		f.prom.samples[cq("ceph_pg_clean")][0].Value = 15
+		f.prom.samples[cq("ceph_health_detail")] = []Sample{
+			{Labels: cephSrcLabels("name", "PG_DEGRADED"), Value: 1},
+			{Labels: cephSrcLabels("name", "OSD_FLAGS"), Value: 1},
 		}
 		st := f.run(t)
 		expectGate(t, st, pre, "ceph-pgs-clean", v1alpha1.TalosGateFail, "80 clean")
@@ -565,31 +959,174 @@ func TestEvaluateCephWindowUsesIdentities(t *testing.T) {
 	})
 	t.Run("global noout fails the window", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples["ceph_health_detail == 1"] = []Sample{{Labels: map[string]string{"name": "OSDMAP_FLAGS"}}}
+		f.prom.samples[cq("ceph_health_status")] = []Sample{{Labels: cephSrcLabels(), Value: 1}}
+		f.prom.samples[cq("ceph_health_detail")] = []Sample{{Labels: cephSrcLabels("name", "OSDMAP_FLAGS"), Value: 1}}
 		expectGate(t, f.run(t), window, "ceph-health-checks", v1alpha1.TalosGateFail, "OSDMAP_FLAGS")
+	})
+	t.Run("ceph-pools desired-spec-only when effective labels absent is Unknown", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_pool_metadata")] = []Sample{
+			{Labels: cephSrcLabels("pool_id", "1", "name", "replicapool", "type", "replicated"), Value: 1},
+		}
+		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateUnknown, "desired specs only")
+	})
+	t.Run("ceph-pools live drift fails", func(t *testing.T) {
+		f := newFixture()
+		f.prom.samples[cq("ceph_pool_metadata")] = []Sample{
+			{Labels: cephSrcLabels("pool_id", "1", "name", "replicapool", "type", "replicated", "size", "2", "min_size", "1", "failure_domain", "osd"), Value: 1},
+		}
+		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateFail, "effective size=2")
 	})
 }
 
-func TestEvaluateEtcd(t *testing.T) {
+func TestEvaluateWindowOffTargetPlacement(t *testing.T) {
+	t.Run("healthy target hosting only Deployment backend fails Window", func(t *testing.T) {
+		f := newFixture()
+		// Move coredns-1 onto the target cp-2 so BOTH Ready replicas live on cp-2!
+		p := findPod(f, "kube-system", "coredns-1")
+		p.Spec.NodeName = "cp-2"
+		p.Status.HostIP = "10.0.0.2"
+		st := f.run(t)
+		expectGate(t, st, pre, "workloads", v1alpha1.TalosGatePass, "")
+		expectGate(t, st, window, "workloads-window", v1alpha1.TalosGateFail, "0 verified off-target Ready, need 1")
+	})
+	t.Run("unprovable Deployment Pod placement is Unknown in Window", func(t *testing.T) {
+		f := newFixture()
+		p := findPod(f, "kube-system", "coredns-1")
+		p.Spec.NodeName = ""
+		p.Status.HostIP = ""
+		expectGate(t, f.run(t), window, "workloads-window", v1alpha1.TalosGateUnknown, "unprovable")
+	})
+	t.Run("terminating off-target Pod does not count as survivor", func(t *testing.T) {
+		f := newFixture()
+		p := findPod(f, "kube-system", "coredns-1")
+		now := metav1.NewTime(testNow)
+		p.Finalizers = []string{"test/hold"}
+		p.DeletionTimestamp = &now
+		expectGate(t, f.run(t), window, "workloads-window", v1alpha1.TalosGateFail, "0 verified off-target Ready, need 1")
+	})
+	t.Run("healthy target hosting only webhook endpoint fails Window", func(t *testing.T) {
+		f := newFixture()
+		wp := findPod(f, "cert-manager", "cert-manager-webhook-1")
+		wp.Spec.NodeName = "cp-2"
+		wp.Status.HostIP = "10.0.0.2"
+		for _, o := range f.objs {
+			if es, ok := o.(*discoveryv1.EndpointSlice); ok && es.Namespace == "cert-manager" {
+				cp2 := "cp-2"
+				es.Endpoints[0].NodeName = &cp2
+			}
+		}
+		st := f.run(t)
+		expectGate(t, st, pre, "webhooks", v1alpha1.TalosGatePass, "")
+		expectGate(t, st, window, "webhooks", v1alpha1.TalosGateFail, "0 verified off-target")
+	})
+	t.Run("webhook endpoint with unprovable placement is Unknown in Window", func(t *testing.T) {
+		f := newFixture()
+		for _, o := range f.objs {
+			if es, ok := o.(*discoveryv1.EndpointSlice); ok && es.Namespace == "cert-manager" {
+				es.Endpoints[0].NodeName = nil
+				es.Endpoints[0].TargetRef = nil
+			}
+		}
+		expectGate(t, f.run(t), window, "webhooks", v1alpha1.TalosGateUnknown, "unprovable endpoint placement")
+	})
+	t.Run("healthy target hosting only CNPG rw endpoint fails PreDisruption and Window", func(t *testing.T) {
+		f := newFixture()
+		pg := findPod(f, "db", "postgres-1")
+		pg.Spec.NodeName = "cp-2"
+		pg.Status.HostIP = "10.0.0.2"
+		for _, o := range f.objs {
+			if es, ok := o.(*discoveryv1.EndpointSlice); ok && es.Namespace == "db" {
+				cp2 := "cp-2"
+				es.Endpoints[0].NodeName = &cp2
+			}
+		}
+		st := f.run(t)
+		expectGate(t, st, pre, "target-cnpg-handoff", v1alpha1.TalosGateFail, "db/postgres-1")
+		if !gateOf(t, st, pre, "target-cnpg-handoff").Blocking {
+			t.Fatal("target-cnpg-handoff must be blocking in PreDisruption")
+		}
+		expectGate(t, st, window, "cnpg-rw-endpoints", v1alpha1.TalosGateFail, "singleton primary on target")
+	})
+}
+
+func TestEvaluateEtcdAndAPIServerIdentity(t *testing.T) {
 	t.Run("target member unhealthy", func(t *testing.T) {
 		f := newFixture()
-		f.talos.all.HealthyMembers = 2
-		f.talos.all.HealthyHostnames = []string{"cp-1", "cp-3"}
+		f.talos.all.Endpoints[1].StatusOK = false
+		f.talos.all.Endpoints[1].StatusError = "connection refused"
 		st := f.run(t)
-		expectGate(t, st, pre, "etcd-members", v1alpha1.TalosGateFail, "2/3")
+		expectGate(t, st, pre, "etcd-members", v1alpha1.TalosGateFail, "status failed")
 		expectGate(t, st, window, "etcd-survivors", v1alpha1.TalosGatePass, "")
 	})
 	t.Run("survivor unhealthy", func(t *testing.T) {
 		f := newFixture()
-		f.talos.survivors.HealthyMembers = 1
-		f.talos.survivors.HealthyHostnames = []string{"cp-1"}
-		expectGate(t, f.run(t), window, "etcd-survivors", v1alpha1.TalosGateFail, "want [cp-1 cp-3]")
+		f.talos.survivors.Endpoints[1].StatusOK = false
+		f.talos.survivors.Endpoints[1].StatusError = "timeout"
+		expectGate(t, f.run(t), window, "etcd-survivors", v1alpha1.TalosGateFail, "status failed")
+	})
+	t.Run("2-voter cluster fails PreDisruption and Window", func(t *testing.T) {
+		f := newFixture()
+		f.target.EtcdEndpoints = map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"}
+		f.talos.all = EtcdObservation{
+			Roster:   []EtcdMember{{ID: 1, Hostname: "cp-1"}, {ID: 2, Hostname: "cp-2"}},
+			LeaderID: 1,
+			Endpoints: []EtcdEndpointObservation{
+				{Endpoint: "10.0.0.1:50000", MemberListOK: true, StatusOK: true, MemberID: 1, LeaderID: 1},
+				{Endpoint: "10.0.0.2:50000", MemberListOK: true, StatusOK: true, MemberID: 2, LeaderID: 1},
+			},
+		}
+		f.talos.survivors = EtcdObservation{
+			Roster:   []EtcdMember{{ID: 1, Hostname: "cp-1"}, {ID: 2, Hostname: "cp-2"}},
+			LeaderID: 1,
+			Endpoints: []EtcdEndpointObservation{
+				{Endpoint: "10.0.0.1:50000", MemberListOK: true, StatusOK: true, MemberID: 1, LeaderID: 1},
+			},
+		}
+		f.talos.onEtcd = func(_ context.Context, eps []string) (EtcdObservation, error) {
+			if len(eps) == 1 {
+				return f.talos.survivors, nil
+			}
+			return f.talos.all, nil
+		}
+		st := f.run(t)
+		expectGate(t, st, pre, "etcd-members", v1alpha1.TalosGateFail, "strict majority")
+		expectGate(t, st, window, "etcd-survivors", v1alpha1.TalosGateFail, "strict majority")
+	})
+	t.Run("missing member hostname fails", func(t *testing.T) {
+		f := newFixture()
+		f.talos.all.Roster[2].Hostname = ""
+		expectGate(t, f.run(t), pre, "etcd-members", v1alpha1.TalosGateFail, "empty hostname")
+	})
+	t.Run("partial local MemberList error fails", func(t *testing.T) {
+		f := newFixture()
+		f.talos.all.Endpoints[0].MemberListOK = false
+		f.talos.all.Endpoints[0].MemberError = "unavailable"
+		expectGate(t, f.run(t), pre, "etcd-members", v1alpha1.TalosGateFail, "member list failed")
+	})
+	t.Run("mismatched endpoint to member identity fails", func(t *testing.T) {
+		f := newFixture()
+		// Endpoint 10.0.0.1:50000 (approved as cp-1) answers with member ID 3 (cp-3).
+		f.talos.all.Endpoints[0].MemberID = 3
+		f.talos.all.Endpoints[2].MemberID = 1
+		expectGate(t, f.run(t), pre, "etcd-members", v1alpha1.TalosGateFail, `want "cp-1"`)
 	})
 	t.Run("wrong member set", func(t *testing.T) {
 		f := newFixture()
-		f.talos.all.VoterHostnames = []string{"cp-1", "cp-2", "old-node"}
-		f.talos.all.HealthyHostnames = f.talos.all.VoterHostnames
-		expectGate(t, f.run(t), pre, "etcd-members", v1alpha1.TalosGateFail, "do not match")
+		f.talos.all.Roster[2].Hostname = "old-node"
+		expectGate(t, f.run(t), pre, "etcd-members", v1alpha1.TalosGateFail, `want "cp-3"`)
+	})
+	t.Run("non-mirror or wrong-HostIP kube-apiserver rejected", func(t *testing.T) {
+		f := newFixture()
+		p := findPod(f, "kube-system", "kube-apiserver-cp-2")
+		p.Annotations = nil // no longer a static mirror Pod
+		st := f.run(t)
+		expectGate(t, st, pre, "apiservers", v1alpha1.TalosGateFail, "cp-2")
+		expectGate(t, st, safe, "target-apiserver", v1alpha1.TalosGateFail, "cp-2")
+
+		f2 := newFixture()
+		findPod(f2, "kube-system", "kube-apiserver-cp-2").Status.HostIP = "10.0.0.99"
+		expectGate(t, f2.run(t), pre, "apiservers", v1alpha1.TalosGateFail, "cp-2")
 	})
 	t.Run("alarms", func(t *testing.T) {
 		f := newFixture()
@@ -619,7 +1156,7 @@ func findPod(f *fixture, ns, name string) *corev1.Pod {
 	panic("pod not found")
 }
 
-func TestEvaluateTargetPods(t *testing.T) {
+func TestEvaluateTargetPodsAndPDBSemantics(t *testing.T) {
 	t.Run("PDB without slack", func(t *testing.T) {
 		f := newFixture()
 		for _, o := range f.objs {
@@ -629,6 +1166,77 @@ func TestEvaluateTargetPods(t *testing.T) {
 		}
 		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "app/web-1 blocked by PDB web")
 	})
+	t.Run("empty selector {} matches all Pods in namespace while nil selector matches none", func(t *testing.T) {
+		f := newFixture()
+		one := intstr.FromInt32(1)
+		// Replace web PDB with a nil-selector PDB (matches none) -> should Pass.
+		for _, o := range f.objs {
+			if b, ok := o.(*policyv1.PodDisruptionBudget); ok && b.Name == "web" {
+				b.Spec.Selector = nil
+				b.Status.DisruptionsAllowed = 0
+			}
+		}
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGatePass, "")
+
+		// Now add an empty selector {} PDB with 0 disruptionsAllowed -> must match app/web-1 and Fail!
+		f.objs = append(f.objs, &policyv1.PodDisruptionBudget{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "catch-all", Generation: 1},
+			Spec:       policyv1.PodDisruptionBudgetSpec{MaxUnavailable: &one, Selector: &metav1.LabelSelector{}},
+			Status:     policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 0},
+		})
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "app/web-1 blocked by PDB catch-all")
+	})
+	t.Run("overlapping PDBs reject healthy Pod", func(t *testing.T) {
+		f := newFixture()
+		one := intstr.FromInt32(1)
+		f.objs = append(f.objs, &policyv1.PodDisruptionBudget{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "web-overlap", Generation: 1},
+			Spec:       policyv1.PodDisruptionBudgetSpec{MaxUnavailable: &one, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}},
+			Status:     policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 2},
+		})
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "multiple PDBs")
+	})
+	t.Run("stale PDB observedGeneration fails", func(t *testing.T) {
+		f := newFixture()
+		for _, o := range f.objs {
+			if b, ok := o.(*policyv1.PodDisruptionBudget); ok && b.Name == "web" {
+				b.Generation = 3
+				b.Status.ObservedGeneration = 2
+			}
+		}
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "observedGeneration 2 != generation 3")
+	})
+	t.Run("shared disruptionsAllowed accounted conservatively across target Pods", func(t *testing.T) {
+		f := newFixture()
+		// Add a second healthy Pod matched by the same "web" PDB (DisruptionsAllowed == 1).
+		p2 := readyPod("app", "web-2", "cp-2", map[string]string{"app": "web"}, ctrlOwner("ReplicaSet", "web-abc"))
+		p2.Annotations = map[string]string{"ambient.istio.io/redirection": "enabled"}
+		f.objs = append(f.objs, p2)
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "app/web-2 blocked by PDB web")
+	})
+	t.Run("unready Pod with AlwaysAllow vs IfHealthyBudget", func(t *testing.T) {
+		f := newFixture()
+		p := findPod(f, "app", "web-1")
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+		for _, o := range f.objs {
+			if b, ok := o.(*policyv1.PodDisruptionBudget); ok && b.Name == "web" {
+				b.Status.DisruptionsAllowed = 0
+				b.Status.CurrentHealthy = 1
+				b.Status.DesiredHealthy = 2
+			}
+		}
+		// Default IfHealthyBudget with CurrentHealthy < DesiredHealthy -> Fail.
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "IfHealthyBudget")
+
+		// Switch to AlwaysAllow -> Pass even with DisruptionsAllowed == 0!
+		always := policyv1.AlwaysAllow
+		for _, o := range f.objs {
+			if b, ok := o.(*policyv1.PodDisruptionBudget); ok && b.Name == "web" {
+				b.Spec.UnhealthyPodEvictionPolicy = &always
+			}
+		}
+		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGatePass, "")
+	})
 	t.Run("bare pod", func(t *testing.T) {
 		f := newFixture()
 		f.objs = append(f.objs, readyPod("app", "debug", "cp-2", nil, nil))
@@ -636,19 +1244,6 @@ func TestEvaluateTargetPods(t *testing.T) {
 		expectGate(t, st, pre, "target-pods", v1alpha1.TalosGateFail, "app/debug has no controller")
 		if len(st.Pods.Bare) != 1 {
 			t.Fatalf("bare pods = %v", st.Pods.Bare)
-		}
-	})
-	t.Run("singleton CNPG primary needs a hand-off", func(t *testing.T) {
-		f := newFixture()
-		findPod(f, "db", "postgres-1").Spec.NodeName = "cp-2"
-		st := f.run(t)
-		expectGate(t, st, pre, "target-cnpg-handoff", v1alpha1.TalosGateFail, "db/postgres-1")
-		if gateOf(t, st, pre, "target-cnpg-handoff").Blocking {
-			t.Fatal("the hand-off notice is advisory")
-		}
-		expectGate(t, st, pre, "target-pods", v1alpha1.TalosGatePass, "")
-		if len(st.Pods.SingletonCNPGPrimaries) != 1 {
-			t.Fatalf("summary = %+v", st.Pods)
 		}
 	})
 	t.Run("VMI not live-migratable", func(t *testing.T) {
@@ -663,6 +1258,19 @@ func TestEvaluateTargetPods(t *testing.T) {
 			t.Fatalf("VMIs = %v", st.Pods.VMIs)
 		}
 	})
+}
+
+func TestEvaluatePropagatesContextCancellation(t *testing.T) {
+	f := newFixture()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	st, err := f.runErr(t, ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from Evaluate, got st=%+v err=%v", st, err)
+	}
+	if st != nil {
+		t.Fatalf("expected nil status on cancelled Evaluate, got %+v", st)
+	}
 }
 
 func TestEvaluateClusterGates(t *testing.T) {
@@ -730,8 +1338,10 @@ func TestEvaluateClusterGates(t *testing.T) {
 				d.Status.AvailableReplicas = 0
 			}
 		}
+		findPod(f, "kube-system", "coredns-1").Status.Conditions = nil
+		findPod(f, "kube-system", "coredns-2").Status.Conditions = nil
 		st := f.run(t)
-		expectGate(t, st, window, "workloads-window", v1alpha1.TalosGateFail, "0 ready, need 1")
+		expectGate(t, st, window, "workloads-window", v1alpha1.TalosGateFail, "0 verified off-target Ready, need 1")
 		expectGate(t, st, restore, "workloads", v1alpha1.TalosGateFail, "kube-system/coredns 0/2")
 	})
 	t.Run("webhook without endpoints", func(t *testing.T) {
@@ -761,11 +1371,6 @@ func TestEvaluateClusterGates(t *testing.T) {
 		}}}
 		expectGate(t, f.run(t), restore, "recent-crashes", v1alpha1.TalosGateFail, "cilium-cp-1 agent OOMKilled")
 	})
-	t.Run("http probe status", func(t *testing.T) {
-		f := newFixture()
-		f.http.code = 503
-		expectGate(t, f.run(t), window, "http-probes", v1alpha1.TalosGateFail, "rgw: HTTP 503")
-	})
 	t.Run("stale CephCluster status", func(t *testing.T) {
 		f := newFixture()
 		for _, o := range f.objs {
@@ -784,7 +1389,7 @@ func TestEvaluateClusterGates(t *testing.T) {
 	})
 	t.Run("rook per-host PDB", func(t *testing.T) {
 		f := newFixture()
-		f.objs = append(f.objs, &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "rook-ceph-osd-host-cp-1"}})
+		f.objs = append(f.objs, &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "rook-ceph-osd-host-cp-1", Generation: 1}, Status: policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1}})
 		expectGate(t, f.run(t), restore, "rook-pdbs", v1alpha1.TalosGateFail, "rook-ceph-osd-host-cp-1")
 	})
 	t.Run("target node missing", func(t *testing.T) {
@@ -827,11 +1432,10 @@ func TestEvaluateOnlyReads(t *testing.T) {
 				return nil
 			},
 		}).Build()
-	Evaluate(context.Background(), f.cfg, Sources{Kube: kube, Prom: f.prom, Talos: f.talos, Logs: f.logs, HTTP: f.http,
-		Now: func() time.Time { return testNow }}, Target{
-		Name: "cp-2", Endpoint: "10.0.0.2:50000", IP: "10.0.0.2",
-		EtcdEndpoints: map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"},
-	})
+	if _, err := Evaluate(context.Background(), f.cfg, Sources{Kube: kube, Prom: f.prom, Talos: f.talos, Logs: f.logs,
+		Now: func() time.Time { return testNow }}, f.target); err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
 	if writes != 0 {
 		t.Fatalf("Evaluate made %d Kubernetes writes", writes)
 	}

@@ -3,10 +3,9 @@ package maintenance
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"net/http"
+	"math"
 	"strconv"
 	"time"
 
@@ -22,18 +21,37 @@ type Sample struct {
 	Value  float64
 }
 
-// PromQuerier runs a Prometheus instant query.
+// PromQuerier runs a Prometheus instant query evaluated at the given common
+// evaluation timestamp.
 type PromQuerier interface {
-	Query(ctx context.Context, query string) ([]Sample, error)
+	Query(ctx context.Context, query string, at time.Time) ([]Sample, error)
 }
 
-// EtcdObservation is the per-member etcd state seen through Talos os:reader.
+// EtcdMember is one voting etcd member observed via Talos os:reader.
+type EtcdMember struct {
+	ID       uint64
+	Hostname string
+}
+
+// EtcdEndpointObservation is the local membership and status result observed
+// from one approved etcd endpoint.
+type EtcdEndpointObservation struct {
+	Endpoint     string
+	MemberListOK bool
+	MemberError  string
+	StatusOK     bool
+	StatusError  string
+	MemberID     uint64
+	LeaderID     uint64
+}
+
+// EtcdObservation is the agreed voting roster, leader, and per-endpoint local
+// etcd state seen through Talos os:reader.
 type EtcdObservation struct {
-	Members          int
-	HealthyMembers   int
-	VoterHostnames   []string
-	HealthyHostnames []string
-	Errors           []string
+	Roster    []EtcdMember
+	LeaderID  uint64
+	Endpoints []EtcdEndpointObservation
+	Errors    []string
 }
 
 // TalosObserver performs read-only Talos calls (os:reader).
@@ -50,11 +68,6 @@ type LogProber interface {
 	Probe(ctx context.Context, namespace, pod, container string) error
 }
 
-// HTTPProber performs a GET request and returns the status code.
-type HTTPProber interface {
-	Get(ctx context.Context, url string) (int, error)
-}
-
 // Sources are the read-only data sources a check uses. Kube should be an
 // uncached reader so every check observes live API state.
 type Sources struct {
@@ -62,7 +75,6 @@ type Sources struct {
 	Prom  PromQuerier
 	Talos TalosObserver
 	Logs  LogProber
-	HTTP  HTTPProber
 	Now   func() time.Time
 }
 
@@ -99,9 +111,13 @@ type promResponse struct {
 }
 
 // Query implements PromQuerier.
-func (q *ProxyPromQuerier) Query(ctx context.Context, query string) ([]Sample, error) {
+func (q *ProxyPromQuerier) Query(ctx context.Context, query string, at time.Time) ([]Sample, error) {
 	path := fmt.Sprintf("/api/v1/namespaces/%s/services/%s/proxy/api/v1/query", q.Namespace, q.Service)
-	stream, err := q.REST.Get().AbsPath(path).Param("query", query).Stream(ctx)
+	req := q.REST.Get().AbsPath(path).Param("query", query)
+	if !at.IsZero() {
+		req = req.Param("time", at.UTC().Format(time.RFC3339Nano))
+	}
+	stream, err := req.Stream(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("prometheus query %q: %w", query, err)
 	}
@@ -140,6 +156,9 @@ func parsePromResponse(query string, body []byte) ([]Sample, error) {
 		if err != nil {
 			return nil, fmt.Errorf("prometheus query %q: sample value %q: %w", query, str, err)
 		}
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, fmt.Errorf("prometheus query %q: non-finite sample value %q", query, str)
+		}
 		out = append(out, Sample{Labels: r.Metric, Value: v})
 	}
 	return out, nil
@@ -160,39 +179,4 @@ func (p *ClientsetLogProber) Probe(ctx context.Context, namespace, pod, containe
 		LimitBytes: &limit,
 	}).DoRaw(ctx)
 	return err
-}
-
-// HTTPClientProber implements HTTPProber. It never follows redirects and reads
-// at most a small part of the body.
-type HTTPClientProber struct {
-	Client *http.Client
-}
-
-// NewHTTPClientProber returns a prober with a 5s timeout that does not follow
-// redirects.
-func NewHTTPClientProber() *HTTPClientProber {
-	return &HTTPClientProber{Client: &http.Client{
-		Timeout: 5 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}}
-}
-
-// Get implements HTTPProber.
-func (p *HTTPClientProber) Get(ctx context.Context, url string) (int, error) {
-	if p.Client == nil {
-		return 0, errors.New("no HTTP client configured")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return 0, err
-	}
-	resp, err := p.Client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode, nil
 }
