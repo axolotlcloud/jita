@@ -262,6 +262,9 @@ func preflightUpgradeK8sReadiness(
 		if err != nil {
 			return fmt.Errorf("preflight kubelet service on node %q: %w", node, err)
 		}
+		// kubelet has a Talos health check, so Unknown (Healthy=false) here
+		// means its first check has not run yet, not "no health check";
+		// require Healthy like Talos's own upgrade-k8s does.
 		if !svc.TypedSpec().Running || !svc.TypedSpec().Healthy {
 			return fmt.Errorf("preflight kubelet service on node %q is not healthy (running=%v, healthy=%v)",
 				node, svc.TypedSpec().Running, svc.TypedSpec().Healthy)

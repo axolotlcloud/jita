@@ -1619,22 +1619,22 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		{Id: 2, Hostname: "cp-2"},
 		{Id: 3, Hostname: "cp-3"},
 	}
+	// Every Talos node runs dashboard, which has no health check and reports
+	// Unknown health; it must not count against node health.
 	healthySvcs := &machine.ServiceListResponse{
 		Messages: []*machine.ServiceList{{
-			Services: []*machine.ServiceInfo{{
-				Id:     "kubelet",
-				State:  "Running",
-				Health: &machine.ServiceHealth{Healthy: true},
-			}},
+			Services: []*machine.ServiceInfo{
+				{Id: "dashboard", State: "Running", Health: noCheckHealth()},
+				{Id: "kubelet", State: "Running", Health: checkedHealth(true, "")},
+			},
 		}},
 	}
 	unhealthySvcs := &machine.ServiceListResponse{
 		Messages: []*machine.ServiceList{{
-			Services: []*machine.ServiceInfo{{
-				Id:     "kubelet",
-				State:  "Running",
-				Health: &machine.ServiceHealth{Healthy: false, LastMessage: "crashlooping"},
-			}},
+			Services: []*machine.ServiceInfo{
+				{Id: "dashboard", State: "Running", Health: noCheckHealth()},
+				{Id: "kubelet", State: "Running", Health: checkedHealth(false, "crashlooping")},
+			},
 		}},
 	}
 

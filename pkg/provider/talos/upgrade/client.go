@@ -1346,13 +1346,8 @@ func (c *liveClient) ServicesHealthy(ctx context.Context, endpoint string) error
 	for _, msg := range resp.GetMessages() {
 		for _, svc := range msg.GetServices() {
 			totalServices++
-			state := svc.GetState()
-			if state != "Running" && state != "Finished" {
-				unhealthy = append(unhealthy, fmt.Sprintf("%s (%s)", svc.GetId(), state))
-				continue
-			}
-			if svc.GetHealth() != nil && !svc.GetHealth().GetHealthy() {
-				unhealthy = append(unhealthy, fmt.Sprintf("%s (%s)", svc.GetId(), state))
+			if problem := serviceHealthProblem(svc); problem != "" {
+				unhealthy = append(unhealthy, fmt.Sprintf("%s (%s)", svc.GetId(), problem))
 			}
 		}
 	}
@@ -1363,6 +1358,47 @@ func (c *liveClient) ServicesHealthy(ctx context.Context, endpoint string) error
 		return fmt.Errorf("unhealthy services on %s: %s", endpoint, strings.Join(unhealthy, ", "))
 	}
 	return nil
+}
+
+// maxServiceHealthMessageBytes bounds the Talos health message quoted per
+// service so a long check error cannot bloat status messages.
+const maxServiceHealthMessageBytes = 128
+
+// serviceHealthProblem returns why a Talos service counts as unhealthy, or ""
+// when it is healthy.
+//
+// Talos reports health as Unknown whenever its health state holds no result
+// (machined's health.Status.AsProto sets Unknown to Healthy == nil, and
+// Healthy to false). That covers two cases:
+//   - Services without a health check (such as dashboard and extension
+//     services) never initialize their health state, so LastChange stays the
+//     zero time. `talosctl services` shows them as HEALTH "?". These are
+//     healthy when Running.
+//   - Services with a health check initialize their state with
+//     LastChange = now and LastMessage "Unknown" until the first check runs.
+//     These are not healthy yet.
+func serviceHealthProblem(svc *machineapi.ServiceInfo) string {
+	state := svc.GetState()
+	if state != "Running" && state != "Finished" {
+		return state
+	}
+	health := svc.GetHealth()
+	if health == nil || health.GetHealthy() {
+		return ""
+	}
+	if health.GetUnknown() {
+		if lc := health.GetLastChange(); lc != nil && lc.AsTime().IsZero() {
+			return ""
+		}
+		return state + ", health check pending"
+	}
+	if msg := health.GetLastMessage(); msg != "" {
+		if len(msg) > maxServiceHealthMessageBytes {
+			msg = msg[:maxServiceHealthMessageBytes-3] + "..."
+		}
+		return state + ", unhealthy: " + msg
+	}
+	return state + ", unhealthy"
 }
 
 // UpgradeOS invokes Talos MachineClient.Upgrade on a single node with hardcoded

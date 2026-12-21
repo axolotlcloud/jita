@@ -780,6 +780,85 @@ func TestReconcilerRebootSequentialUsesOperatorOnly(t *testing.T) {
 	}
 }
 
+// Pre-flight must judge the target node's Talos services the same way the
+// post-operation check does, so a node that would fail verification after the
+// reboot is refused before dispatch instead of failing with the fence held.
+func TestReconcilerPreFlightChecksTargetServices(t *testing.T) {
+	cases := []struct {
+		name   string
+		opts   fixtureOpts
+		target string
+	}{
+		{
+			name: "Reboot",
+			opts: fixtureOpts{
+				operation: v1alpha1.TalosOperationReboot,
+				nodes:     []string{"cp-1", "cp-2"},
+				reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+				grantCfg: map[string]any{
+					"mode":      "controller",
+					"operation": "Reboot",
+					"endpoints": map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+				},
+			},
+			target: "10.0.0.1:50000",
+		},
+		{
+			name: "UpgradeOS",
+			opts: fixtureOpts{
+				operation: v1alpha1.TalosOperationUpgradeOS,
+				nodes:     []string{"cp-1", "cp-2"},
+				upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+				grantCfg: map[string]any{
+					"mode":                "controller",
+					"operation":           "UpgradeOS",
+					"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+					"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+					"maxMinorStep":        1,
+					"maxVersion":          "v1.12.9",
+				},
+			},
+			target: "10.0.0.1:50000",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, tc.opts)
+			cluster.mu.Lock()
+			cluster.serviceErr[tc.target] = errors.New("unhealthy services on " + tc.target + ": apid (Running, unhealthy)")
+			cluster.mu.Unlock()
+
+			if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			var got v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+				t.Fatalf("expected Failed, got %s (%s)", got.Status.Phase, got.Status.Message)
+			}
+			if len(cluster.events) != 0 {
+				t.Fatalf("expected no mutating RPCs after failed pre-flight, got %v", cluster.events)
+			}
+			n := got.Status.Nodes[0]
+			if n.Phase != v1alpha1.TalosNodePhaseFailed || n.DispatchedAt != nil || !strings.Contains(n.Message, "apid (Running, unhealthy)") {
+				t.Fatalf("expected cp-1 Failed in pre-flight without a dispatch fence, got %+v", n)
+			}
+			cond := meta.FindStatusCondition(got.Status.Conditions, v1alpha1.ConditionTalosUpgradePreFlight)
+			if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "talos service health check failed") {
+				t.Fatalf("expected PreFlight=False with service health message, got %+v", cond)
+			}
+			cluster.mu.Lock()
+			firstMint := cluster.mints[0]
+			cluster.mu.Unlock()
+			if firstMint.role != talos.RoleReader || !slices.Contains(firstMint.endpoints, tc.target) {
+				t.Fatalf("expected pre-flight os:reader client scoped to include %s, got %+v", tc.target, firstMint)
+			}
+		})
+	}
+}
+
 func TestReconcilerEtcdSnapshotUsesBackupRoleOnly(t *testing.T) {
 	snapDir := t.TempDir()
 	fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{

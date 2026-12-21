@@ -1368,7 +1368,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			return err
 		}
 
-		if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
+		if err := r.checkClusterHealth(ctx, u, liveAuth, endpoint); err != nil {
 			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
 			if errors.Is(err, errRequestCancelled) {
 				return err
@@ -1651,7 +1651,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			return err
 		}
 
-		if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
+		if err := r.checkClusterHealth(ctx, u, liveAuth, endpoint); err != nil {
 			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
 			if errors.Is(err, errRequestCancelled) {
 				return err
@@ -1792,7 +1792,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 		return err
 	}
 
-	if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
+	if err := r.checkClusterHealth(ctx, u, liveAuth, ""); err != nil {
 		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
 		if errors.Is(err, errRequestCancelled) {
 			return err
@@ -1915,7 +1915,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 			u.Status.Nodes[0].Message = err.Error()
 			return r.persistFailure(ctx, u, err)
 		}
-		if err := r.checkClusterHealth(ctx, u, postAuth); err != nil {
+		if err := r.checkClusterHealth(ctx, u, postAuth, ""); err != nil {
 			err = r.classifyDeadlineErr(u, postAuth.expiresAt, err)
 			if errors.Is(err, errRequestCancelled) {
 				return err
@@ -3733,7 +3733,7 @@ func (r *Reconciler) callUpgradeK8s(
 			if !r.now().Before(liveAuth.expiresAt) {
 				return fmt.Errorf("%w: grant expired before UpgradeK8s mutation", errRequestCancelled)
 			}
-			return r.checkClusterHealth(mutCtx, u, liveAuth)
+			return r.checkClusterHealth(mutCtx, u, liveAuth, "")
 		}
 		mintManifestSyncConfig = func(syncCtx context.Context) (*rest.Config, error) {
 			return r.mintManifestSyncConfig(syncCtx, u, auth.expiresAt)
@@ -3820,15 +3820,24 @@ func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, n
 	return true, cli.Reboot(rpcCtx, endpoint, mode)
 }
 
-func (r *Reconciler) checkClusterHealth(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
+// checkClusterHealth checks etcd quorum and Kubernetes node readiness. When
+// serviceEndpoint is set (per-node operations), it also checks that node's
+// Talos services with the same ServicesHealthy judgment checkNodePostOp uses
+// after the operation, so a node that would fail post-op verification is
+// refused before dispatch instead of being fenced after it.
+func (r *Reconciler) checkClusterHealth(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, serviceEndpoint string) error {
 	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
 	if err != nil {
 		return err
 	}
 	defer cancel()
 
+	readerEndpoints := auth.etcdEndpoints
+	if serviceEndpoint != "" {
+		readerEndpoints = mergeUniqueEndpoints([]string{serviceEndpoint}, auth.etcdEndpoints)
+	}
 	cn := r.commonName(u, auth.request.UID, "health")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, auth.etcdEndpoints, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, readerEndpoints, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return fmt.Errorf("health check client: %w", err)
 	}
@@ -3847,6 +3856,12 @@ func (r *Reconciler) checkClusterHealth(ctx context.Context, u *v1alpha1.TalosUp
 		}
 	} else if etcd.HealthyMembers <= etcd.Members/2 {
 		return fmt.Errorf("etcd quorum lost: %d/%d voting members healthy", etcd.HealthyMembers, etcd.Members)
+	}
+
+	if serviceEndpoint != "" {
+		if err := cli.ServicesHealthy(opCtx, serviceEndpoint); err != nil {
+			return fmt.Errorf("talos service health check failed: %w", err)
+		}
 	}
 
 	if r.checkK8sNodes() {

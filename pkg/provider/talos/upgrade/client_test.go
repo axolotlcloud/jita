@@ -45,6 +45,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	authzv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -938,7 +939,7 @@ func TestLiveClientEtcdHealthDistinctVoters(t *testing.T) {
 				expiresAt:     time.Now().Add(time.Minute),
 				etcdEndpoints: []string{a, "127.0.0.2:50000"},
 			}
-			if err := rec.checkClusterHealth(ctx, u, auth); err == nil || !strings.Contains(err.Error(), "etcd quorum degraded") {
+			if err := rec.checkClusterHealth(ctx, u, auth, ""); err == nil || !strings.Contains(err.Error(), "etcd quorum degraded") {
 				t.Fatalf("checkClusterHealth = %v, want etcd quorum degraded rejection", err)
 			}
 		})
@@ -2686,15 +2687,83 @@ func TestLiveClientServicesHealthy(t *testing.T) {
 			wantErr: "machined (Failed)",
 		},
 		{
-			name: "Running service with unknown/unhealthy health fails closed",
+			name: "Running service with a health check that has not run yet fails closed",
 			resp: &machine.ServiceListResponse{
 				Messages: []*machine.ServiceList{{
 					Services: []*machine.ServiceInfo{
-						{Id: "etcd", State: "Running", Health: &machine.ServiceHealth{Unknown: true, Healthy: false}},
+						{Id: "etcd", State: "Running", Health: pendingHealth()},
 					},
 				}},
 			},
-			wantErr: "etcd (Running)",
+			wantErr: "etcd (Running, health check pending)",
+		},
+		{
+			name: "Running service with unknown health and no last change fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "etcd", State: "Running", Health: &machine.ServiceHealth{Unknown: true}},
+					},
+				}},
+			},
+			wantErr: "etcd (Running, health check pending)",
+		},
+		{
+			name: "Running service without a health check passes (dashboard)",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "apid", State: "Running", Health: checkedHealth(true, "")},
+						{Id: "dashboard", State: "Running", Health: noCheckHealth()},
+						{Id: "ext-iscsid", State: "Running", Health: noCheckHealth()},
+					},
+				}},
+			},
+		},
+		{
+			name: "Running service whose health check fails is unhealthy (apid)",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "apid", State: "Running", Health: checkedHealth(false, "dial tcp 127.0.0.1:50000: connect: connection refused")},
+					},
+				}},
+			},
+			wantErr: "apid (Running, unhealthy: dial tcp 127.0.0.1:50000: connect: connection refused)",
+		},
+		{
+			name: "unhealthy apid fails even when dashboard has no health check",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "apid", State: "Running", Health: checkedHealth(false, "")},
+						{Id: "dashboard", State: "Running", Health: noCheckHealth()},
+					},
+				}},
+			},
+			wantErr: "unhealthy services on " + ep + ": apid (Running, unhealthy)",
+		},
+		{
+			name: "not Running service without a health check fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "dashboard", State: "Failed", Health: noCheckHealth()},
+					},
+				}},
+			},
+			wantErr: "dashboard (Failed)",
+		},
+		{
+			name: "long health message is truncated",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "etcd", State: "Running", Health: checkedHealth(false, strings.Repeat("x", 4096))},
+					},
+				}},
+			},
+			wantErr: "etcd (Running, unhealthy: " + strings.Repeat("x", maxServiceHealthMessageBytes-3) + "...)",
 		},
 		{
 			name: "Running healthy and Finished services pass",
@@ -2728,6 +2797,24 @@ func TestLiveClientServicesHealthy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// noCheckHealth is what Talos reports for a Running service without a health
+// check, such as dashboard: its health state is never initialized, so it is
+// Unknown with a zero LastChange (`talosctl services` shows HEALTH "?").
+func noCheckHealth() *machine.ServiceHealth {
+	return &machine.ServiceHealth{Unknown: true, LastChange: timestamppb.New(time.Time{})}
+}
+
+// pendingHealth is what Talos reports for a service with a health check
+// before its first check has run.
+func pendingHealth() *machine.ServiceHealth {
+	return &machine.ServiceHealth{Unknown: true, LastMessage: "Unknown", LastChange: timestamppb.Now()}
+}
+
+// checkedHealth is what Talos reports for a service whose health check has run.
+func checkedHealth(healthy bool, msg string) *machine.ServiceHealth {
+	return &machine.ServiceHealth{Healthy: healthy, LastMessage: msg, LastChange: timestamppb.Now()}
 }
 
 func TestUpgradeK8sDigestPinnedComponentsNotConverged(t *testing.T) {
