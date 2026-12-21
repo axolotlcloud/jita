@@ -9,3 +9,6 @@ import _ "embed"
 //
 //go:embed providers/talos/validatingadmissionpolicy.yaml
 var TalosValidatingAdmissionPolicyYAML []byte
+
+//go:embed policy/validatingadmissionpolicy.yaml
+var ValidatingAdmissionPolicyYAML []byte

@@ -697,10 +697,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		switch {
 		case errors.Is(err, errWaitingApproval):
-			if u.Spec.Operation == v1alpha1.TalosOperationClearFence && u.Status.ClearFence == nil {
+			if u.Spec.Operation == v1alpha1.TalosOperationClearFence && u.Status.AccessRequestUID == "" {
 				return r.reconcileClearFenceEvidence(ctx, &u)
 			}
-			if u.Spec.Operation == v1alpha1.TalosOperationRollback && u.Status.Rollback == nil {
+			if u.Spec.Operation == v1alpha1.TalosOperationRollback && u.Status.AccessRequestUID == "" {
 				return r.reconcileRollbackEvidence(ctx, &u)
 			}
 			if u.Status.Phase == "" {
@@ -1114,6 +1114,7 @@ func (r *Reconciler) talosProvider() *talos.Provider {
 	return &talos.Provider{
 		Client:           r.Client,
 		APIReader:        r.reader(),
+		APIServerConfig:  r.kubeConfig(),
 		UpgradeNamespace: r.UpgradeNamespace,
 		EtcdSnapshotDir:  r.EtcdSnapshotDir,
 		Clock:            r.Clock,
@@ -1195,6 +1196,9 @@ func (r *Reconciler) verifyLiveAuthorization(ctx context.Context, u *v1alpha1.Ta
 	}
 
 	ar := ver.Request
+	if talos.RequiresEvidence(u.Spec.Operation) && (u.Status.ExpiresAt == nil || !ar.Status.ExpiresAt.Equal(u.Status.ExpiresAt)) {
+		return nil, fmt.Errorf("%w: AccessRequest expiry differs from the authorized TalosUpgrade", errRequestCancelled)
+	}
 	if ar.Status.Provider != talos.ProviderName {
 		return nil, fmt.Errorf("%w: AccessRequest %s provider is %q, expected %q", errValidationFailed, arKey, ar.Status.Provider, talos.ProviderName)
 	}
@@ -2103,11 +2107,11 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 }
 
 func (r *Reconciler) reconcileClearFenceEvidence(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
-	ar, cfg, err := r.findPendingClearFenceGrant(ctx, u)
+	pending, err := r.pendingEvidence(ctx, u)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if ar == nil {
+	if pending == nil {
 		if u.Status.Phase == "" {
 			u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 			u.Status.Message = "waiting for pending ClearFence AccessRequest to gather read-only evidence"
@@ -2122,6 +2126,10 @@ func (r *Reconciler) reconcileClearFenceEvidence(ctx context.Context, u *v1alpha
 			}
 		}
 		return ctrl.Result{}, nil
+	}
+
+	if ready, result, err := r.prepareEvidence(ctx, u, pending); !ready {
+		return result, err
 	}
 
 	if u.Spec.ClearFence == nil || u.Spec.ClearFence.TargetUpgrade == "" {
@@ -2156,7 +2164,7 @@ func (r *Reconciler) reconcileClearFenceEvidence(ctx context.Context, u *v1alpha
 		return ctrl.Result{}, nil
 	}
 
-	ev, err := r.gatherClearFenceEvidence(ctx, u, ar, cfg, &target)
+	ev, err := r.gatherClearFenceEvidence(ctx, u, pending.request, pending.config, &target)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -2165,69 +2173,7 @@ func (r *Reconciler) reconcileClearFenceEvidence(ctx context.Context, u *v1alpha
 	u.Status.ClearFence = ev
 	u.Status.Message = fmt.Sprintf("read-only evidence gathered for %s/%s; waiting for AccessRequest approval",
 		target.Namespace, target.Name)
-	if pErr := r.persistStatus(ctx, u); pErr != nil {
-		if errors.Is(pErr, errAlreadyTerminal) {
-			return ctrl.Result{}, nil
-		}
-		if errors.Is(pErr, errStaleStatusWrite) {
-			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-		}
-		return ctrl.Result{}, pErr
-	}
-	return ctrl.Result{}, nil
-}
-
-func (r *Reconciler) findPendingClearFenceGrant(ctx context.Context, u *v1alpha1.TalosUpgrade) (*v1alpha1.AccessRequest, talos.GrantConfig, error) {
-	var arList v1alpha1.AccessRequestList
-	if err := r.reader().List(ctx, &arList, client.InNamespace(u.Namespace)); err != nil {
-		return nil, talos.GrantConfig{}, fmt.Errorf("list AccessRequests for ClearFence evidence: %w", err)
-	}
-	wantTarget := talos.FormatControllerTarget(u.Name, u.UID)
-	var matched *v1alpha1.AccessRequest
-	for i := range arList.Items {
-		ar := &arList.Items[i]
-		if !ar.DeletionTimestamp.IsZero() || ar.Status.Phase != v1alpha1.PhasePending {
-			continue
-		}
-		if ar.Spec.Target != wantTarget {
-			continue
-		}
-		if ar.Spec.Requester != u.Spec.Requester || u.Spec.RequesterUID == "" || ar.Spec.RequesterUID != u.Spec.RequesterUID {
-			continue
-		}
-		if matched == nil || ar.CreationTimestamp.Before(&matched.CreationTimestamp) ||
-			(ar.CreationTimestamp.Equal(&matched.CreationTimestamp) && ar.UID < matched.UID) {
-			matched = ar
-		}
-	}
-	if matched == nil {
-		return nil, talos.GrantConfig{}, nil
-	}
-
-	var ac v1alpha1.AccessCatalog
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, talos.GrantConfig{}, nil
-		}
-		return nil, talos.GrantConfig{}, fmt.Errorf("read AccessCatalog for ClearFence evidence: %w", err)
-	}
-	for _, g := range ac.Spec.Grants {
-		if g.Name != matched.Spec.Grant || g.Provider != talos.ProviderName {
-			continue
-		}
-		cfg, err := talos.ParseConfig(g)
-		if err != nil {
-			return nil, talos.GrantConfig{}, nil
-		}
-		if cfg.EffectiveMode() != talos.ModeController || cfg.Operation != v1alpha1.TalosOperationClearFence {
-			return nil, talos.GrantConfig{}, nil
-		}
-		if err := talos.ValidateUpgradeAgainstConfig(u, cfg, r.EtcdSnapshotDir); err != nil {
-			return nil, talos.GrantConfig{}, nil
-		}
-		return matched, cfg, nil
-	}
-	return nil, talos.GrantConfig{}, nil
+	return r.publishEvidence(ctx, u, pending)
 }
 
 type fencedTargetNode struct {
@@ -2535,6 +2481,9 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 			}
 			return r.persistFailure(ctx, u, err)
 		}
+		if target.Status.FenceCleared == nil && !clearFenceScopeMatches(u.Status.ClearFence, &target, liveAuth.cfg) {
+			return fmt.Errorf("%w: target dispatch fence changed since evidence was collected", errRequestCancelled)
+		}
 
 		clearedAt := metav1.NewTime(r.now().UTC().Truncate(time.Second))
 		if target.Status.FenceCleared == nil {
@@ -2567,7 +2516,11 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 			})
 		}
 
-		writeCtx, cancelWrite, err := r.boundedClearFenceContext(ctx, liveAuth.expiresAt)
+		deadline, err := r.evidenceDispatchDeadline(liveAuth)
+		if err != nil {
+			return err
+		}
+		writeCtx, cancelWrite, err := r.boundedClearFenceContext(ctx, deadline)
 		if err != nil {
 			return err
 		}
@@ -2580,7 +2533,7 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 				}
 				continue
 			}
-			updateErr = r.classifyDeadlineErr(u, liveAuth.expiresAt, updateErr)
+			updateErr = r.classifyDeadlineErr(u, deadline, updateErr)
 			if errors.Is(updateErr, errRequestCancelled) {
 				return updateErr
 			}
@@ -2614,11 +2567,11 @@ func (r *Reconciler) boundedClearFenceContext(parent context.Context, expiresAt 
 }
 
 func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
-	ar, cfg, err := r.findPendingRollbackGrant(ctx, u)
+	pending, err := r.pendingEvidence(ctx, u)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if ar == nil {
+	if pending == nil {
 		if u.Status.Phase == "" {
 			u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 			u.Status.Message = "waiting for pending Rollback AccessRequest to gather read-only evidence"
@@ -2634,6 +2587,11 @@ func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.
 		}
 		return ctrl.Result{}, nil
 	}
+
+	if ready, result, err := r.prepareEvidence(ctx, u, pending); !ready {
+		return result, err
+	}
+	ar, cfg := pending.request, pending.config
 
 	if u.Spec.Rollback == nil || u.Spec.Rollback.TargetUpgrade == "" || len(u.Spec.Nodes) != 1 {
 		return ctrl.Result{}, nil
@@ -2715,69 +2673,7 @@ func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.
 		u.Spec.Nodes[0], versions.TargetVersion, versions.FromVersion)
 	r.setPreFlightCondition(u, true, fmt.Sprintf("preconditions verified for rollback on %s (%s -> %s)",
 		u.Spec.Nodes[0], versions.TargetVersion, versions.FromVersion))
-	if pErr := r.persistStatus(ctx, u); pErr != nil {
-		if errors.Is(pErr, errAlreadyTerminal) {
-			return ctrl.Result{}, nil
-		}
-		if errors.Is(pErr, errStaleStatusWrite) {
-			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-		}
-		return ctrl.Result{}, pErr
-	}
-	return ctrl.Result{}, nil
-}
-
-func (r *Reconciler) findPendingRollbackGrant(ctx context.Context, u *v1alpha1.TalosUpgrade) (*v1alpha1.AccessRequest, talos.GrantConfig, error) {
-	var arList v1alpha1.AccessRequestList
-	if err := r.reader().List(ctx, &arList, client.InNamespace(u.Namespace)); err != nil {
-		return nil, talos.GrantConfig{}, fmt.Errorf("list AccessRequests for Rollback evidence: %w", err)
-	}
-	wantTarget := talos.FormatControllerTarget(u.Name, u.UID)
-	var matched *v1alpha1.AccessRequest
-	for i := range arList.Items {
-		ar := &arList.Items[i]
-		if !ar.DeletionTimestamp.IsZero() || ar.Status.Phase != v1alpha1.PhasePending {
-			continue
-		}
-		if ar.Spec.Target != wantTarget {
-			continue
-		}
-		if ar.Spec.Requester != u.Spec.Requester || u.Spec.RequesterUID == "" || ar.Spec.RequesterUID != u.Spec.RequesterUID {
-			continue
-		}
-		if matched == nil || ar.CreationTimestamp.Before(&matched.CreationTimestamp) ||
-			(ar.CreationTimestamp.Equal(&matched.CreationTimestamp) && ar.UID < matched.UID) {
-			matched = ar
-		}
-	}
-	if matched == nil {
-		return nil, talos.GrantConfig{}, nil
-	}
-
-	var ac v1alpha1.AccessCatalog
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, talos.GrantConfig{}, nil
-		}
-		return nil, talos.GrantConfig{}, fmt.Errorf("read AccessCatalog for Rollback evidence: %w", err)
-	}
-	for _, g := range ac.Spec.Grants {
-		if g.Name != matched.Spec.Grant || g.Provider != talos.ProviderName {
-			continue
-		}
-		cfg, err := talos.ParseConfig(g)
-		if err != nil {
-			return nil, talos.GrantConfig{}, nil
-		}
-		if cfg.EffectiveMode() != talos.ModeController || cfg.Operation != v1alpha1.TalosOperationRollback {
-			return nil, talos.GrantConfig{}, nil
-		}
-		if err := talos.ValidateUpgradeAgainstConfig(u, cfg, r.EtcdSnapshotDir); err != nil {
-			return nil, talos.GrantConfig{}, nil
-		}
-		return matched, cfg, nil
-	}
-	return nil, talos.GrantConfig{}, nil
+	return r.publishEvidence(ctx, u, pending)
 }
 
 func (r *Reconciler) checkRollbackLineage(ctx context.Context, u, target *v1alpha1.TalosUpgrade) (lineageErr error, apiErr error) {
@@ -3310,6 +3206,9 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		u.Status.Message = fmt.Sprintf("rolled back %s to %s", nodeName, versions.FromVersion)
 		return nil
 	}
+	if _, err := r.evidenceDispatchDeadline(liveAuth); err != nil {
+		return err
+	}
 
 	endpoint, err := resolvePinnedNodeEndpoint(u, 0, liveAuth, nodeName)
 	if err != nil {
@@ -3420,6 +3319,9 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		u.Status.Nodes[0].Message = msg
 		return r.persistFailure(ctx, u, errors.New(msg))
 	}
+	if preProof.BootID != u.Status.Rollback.BootID {
+		return fmt.Errorf("%w: rollback target rebooted since evidence was collected", errRequestCancelled)
+	}
 	r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy for rollback on %s (%s -> %s)",
 		nodeName, currentVer, versions.FromVersion))
 
@@ -3466,6 +3368,9 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 			errRequestCancelled, nodeName, endpoint, finalEndpoint)
 	}
 	if err := r.checkMutualExclusion(ctx, u); err != nil {
+		return err
+	}
+	if _, err := r.evidenceDispatchDeadline(liveAuth); err != nil {
 		return err
 	}
 
@@ -3580,7 +3485,11 @@ func (r *Reconciler) callRollback(ctx context.Context, u *v1alpha1.TalosUpgrade,
 	if err != nil {
 		return false, err
 	}
-	rpcCtx, rpcCancel, err := r.grantDeadlineContext(opCtx, liveAuth.expiresAt)
+	deadline, err := r.evidenceDispatchDeadline(liveAuth)
+	if err != nil {
+		return false, err
+	}
+	rpcCtx, rpcCancel, err := r.grantDeadlineContext(opCtx, deadline)
 	if err != nil {
 		return false, err
 	}

@@ -389,6 +389,10 @@ type TalosUpgradeStatus struct {
 	// +optional
 	Grant string `json:"grant,omitempty"`
 
+	// EvidencePlan pins the evidence on this object to one AccessRequest and admission configuration.
+	// +optional
+	EvidencePlan *TalosEvidencePlan `json:"evidencePlan,omitempty"`
+
 	// ApprovedPlanDigest is the canonical SHA-256 digest of the resolved
 	// execution plan (object UID, operation spec, resolved node endpoints,
 	// etcd endpoints, and version bounds) pinned when the upgrade was
@@ -472,6 +476,15 @@ type TalosUpgradeStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+type TalosEvidencePlan struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	RequestUID string `json:"requestUID"`
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	AdmissionRevision string            `json:"admissionRevision"`
+	Plan              AccessRequestPlan `json:"plan"`
 }
 
 // +kubebuilder:object:root=true

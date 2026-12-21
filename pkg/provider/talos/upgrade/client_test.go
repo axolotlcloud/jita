@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -3225,8 +3226,31 @@ func seedCOSIStaticPods(t *testing.T, ctx context.Context, coreState cosistate.C
 
 func TestRPCGuardApplyConfigurationNoRebootAndCOSIAllowlist(t *testing.T) {
 	pki := newTestPKI(t)
+	const (
+		applyOK int32 = iota
+		applyRPCError
+		applyStatusError
+		applyLegacyError
+	)
+	var rejectConfig atomic.Int32
+	const configDiffCanary = "unredacted-private-config-diff"
 	srv := &fakeMachineServer{
 		version: "v1.11.0",
+		onApplyConfig: func(context.Context, *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error) {
+			switch failure := rejectConfig.Load(); failure {
+			case applyRPCError:
+				return nil, status.Error(codes.FailedPrecondition, configDiffCanary)
+			case applyStatusError, applyLegacyError:
+				//nolint:staticcheck // Exercise the upstream error envelope returned by legacy Talos proxies.
+				md := &common.Metadata{Error: configDiffCanary}
+				if failure == applyStatusError {
+					//nolint:staticcheck // Legacy proxy response status.
+					md.Status = status.New(codes.FailedPrecondition, configDiffCanary).Proto()
+				}
+				return &machine.ApplyConfigurationResponse{Messages: []*machine.ApplyConfiguration{{Metadata: md}}}, nil
+			}
+			return &machine.ApplyConfigurationResponse{}, nil
+		},
 	}
 	coreState := inmem.NewState()
 	const baseMachineYAML = `version: v1alpha1
@@ -3431,6 +3455,38 @@ image: ghcr.io/siderolabs/kubelet:v1.33.1
 		}
 		if mutateCalls != 1 {
 			t.Fatalf("expected onMutate to run once for valid NO_REBOOT ApplyConfiguration, got %d calls", mutateCalls)
+		}
+	})
+
+	t.Run("ApplyConfiguration keeps the gRPC code without the server config diff", func(t *testing.T) {
+		defer lc.guard.withUpgradeK8sOperation(policy, nil)()
+		baseline, err := safe.StateGetByID[*taloscfg.MachineConfig](nodeCtx, lc.raw.COSI, taloscfg.ActiveID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyCtx := context.WithValue(nodeCtx, upgradeK8sApplyKey{}, upgradeK8sApply{
+			host: host, component: kubeAPIServer, exactImage: policy.apiServerImage, baseline: baseline,
+		})
+		for _, tc := range []struct {
+			name string
+			mode int32
+			code codes.Code
+		}{
+			{"RPC error", applyRPCError, codes.FailedPrecondition},
+			{"upstream status", applyStatusError, codes.FailedPrecondition},
+			{"upstream error without status", applyLegacyError, codes.Unknown},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rejectConfig.Store(tc.mode)
+				defer rejectConfig.Store(applyOK)
+				_, err := lc.raw.ApplyConfiguration(applyCtx, &machine.ApplyConfigurationRequest{
+					Mode: machine.ApplyConfigurationRequest_NO_REBOOT, Data: []byte(validPatchedYAML),
+				})
+				if status.Code(err) != tc.code || strings.Contains(err.Error(), configDiffCanary) ||
+					!strings.Contains(err.Error(), "ApplyConfiguration on") || !strings.Contains(err.Error(), host) {
+					t.Fatalf("expected sanitized operation, target and gRPC code, got %v", err)
+				}
+			})
 		}
 	})
 

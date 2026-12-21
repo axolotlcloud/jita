@@ -2390,6 +2390,7 @@ func TestMultipleApprovalsAppendOnly(t *testing.T) {
 
 func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 	ac := testCatalog()
+	ac.UID = "uid-ac-talos-ui"
 	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
 		Name:            "talos-upgrade-os",
 		Provider:        "talos",
@@ -2440,6 +2441,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 	ar.Spec.RequesterUID = "uid-agent-1"
 
 	e := newTestEnv(t, ac, testAccessProvider(), ap, tu, ar)
+	e.srv.actionLimiter = newLimiter(rate.Every(time.Second), 20)
 	erin := e.session("sub-erin", time.Minute)
 
 	// Detail page and pending card show the resolved operation, nodes+endpoints,
@@ -2773,6 +2775,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	arCF := testRequest("talos-req-cf", "talos-clear-fence", "clear-fenced-1@uid-tu-cf", v1alpha1.PhasePending, "clear fence after verification")
+	arCF.UID = "uid-ar-cf"
 	arCF.Spec.RequesterUID = "uid-agent-1"
 	if err := e.c.Create(context.Background(), arCF); err != nil {
 		t.Fatal(err)
@@ -2794,7 +2797,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		TargetUpgradeUID: fencedTU.UID,
 		TargetOperation:  v1alpha1.TalosOperationUpgradeOS,
 		TargetPhase:      v1alpha1.TalosUpgradePhaseFailed,
-		GatheredAt:       metav1.NewTime(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)),
+		GatheredAt:       metav1.NewTime(testNow),
 		EtcdMembership:   "3 voting members: cp-1, cp-2, cp-3",
 		EtcdHealth:       "3/3 healthy",
 		Nodes: []v1alpha1.TalosFenceNodeEvidence{{
@@ -2813,9 +2816,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 			KubeletVersion: "v1.33.5",
 		}},
 	}
-	if err := e.c.Status().Update(context.Background(), tuCF); err != nil {
-		t.Fatal(err)
-	}
+	publishWebFixtureEvidence(t, e.c, &curAC, tuCF, arCF)
 
 	cfDetail := e.get("/requests/talos-req-cf", erin).Body.String()
 	for _, want := range []string{
@@ -2853,10 +2854,15 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 	// Matching planDigest -> 303 and records PlanDigest.
 	cfForm := confirmed(erin)
 	cfForm.Set("planDigest", cfPlanDigest)
+	cfForm.Set("requestUID", string(arCF.UID))
+	if rr := e.post("/requests/talos-req-cf/approve", erin, cfForm); rr.Code != http.StatusConflict {
+		t.Fatalf("approve ClearFence without planRevision = %d, want 409", rr.Code)
+	}
+	cfForm.Set("planRevision", arCF.Status.Plan.Revision)
 	if rr := e.post("/requests/talos-req-cf/approve", erin, cfForm); rr.Code != http.StatusSeeOther {
 		t.Fatalf("approve ClearFence with planDigest = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
 	}
-	if got := e.request(t, "talos-req-cf").Status.Approvals; len(got) != 1 || got[0].PlanDigest != cfPlanDigest {
+	if got := e.request(t, "talos-req-cf").Status.Approvals; len(got) != 1 || got[0].PlanDigest != cfPlanDigest || got[0].PlanRevision != arCF.Status.Plan.Revision {
 		t.Fatalf("ClearFence recorded approval planDigest = %+v, want %q", got, cfPlanDigest)
 	}
 
@@ -2963,6 +2969,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	arRB := testRequest("talos-req-rb", "talos-rollback", "rollback-cp-1@uid-tu-rb", v1alpha1.PhasePending, "rollback cp-1 after regression")
+	arRB.UID = "uid-ar-rb"
 	arRB.Spec.RequesterUID = "uid-agent-1"
 	if err := e.c.Create(context.Background(), arRB); err != nil {
 		t.Fatal(err)
@@ -2985,7 +2992,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		TargetUpgrade:    upgDone.Name,
 		TargetUpgradeUID: upgDone.UID,
 		TargetPhase:      v1alpha1.TalosUpgradePhaseSucceeded,
-		GatheredAt:       metav1.NewTime(time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)),
+		GatheredAt:       metav1.NewTime(testNow),
 		Node:             "cp-1",
 		Endpoint:         "10.0.0.1:50000",
 		CurrentVersion:   "v1.11.0",
@@ -3003,9 +3010,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 			{Name: "cp-3", Endpoint: "10.0.0.3:50000", TalosVersion: "v1.10.9", ServiceHealth: "healthy", EtcdHealth: "healthy", KubeNodeName: "cp-3", KubeNodeReady: "True"},
 		},
 	}
-	if err := e.c.Status().Update(context.Background(), tuRB); err != nil {
-		t.Fatal(err)
-	}
+	publishWebFixtureEvidence(t, e.c, &curAC, tuRB, arRB)
 
 	rbDetail := e.get("/requests/talos-req-rb", erin).Body.String()
 	for _, want := range []string{
@@ -3040,18 +3045,35 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 	rbEnd := strings.IndexByte(rbRest, '"')
 	rbPlanDigest := rbRest[:rbEnd]
 
-	// Missing planDigest -> 409.
-	if rr := e.post("/requests/talos-req-rb/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
-		t.Fatalf("approve Rollback without planDigest = %d, want 409", rr.Code)
-	}
 	// Matching planDigest -> 303 and records PlanDigest.
 	rbForm := confirmed(erin)
 	rbForm.Set("planDigest", rbPlanDigest)
+	rbForm.Set("planRevision", arRB.Status.Plan.Revision)
+	if rr := e.post("/requests/talos-req-rb/approve", erin, rbForm); rr.Code != http.StatusConflict {
+		t.Fatalf("approve Rollback without requestUID = %d, want 409", rr.Code)
+	}
+	rbForm.Set("requestUID", string(arRB.UID))
 	if rr := e.post("/requests/talos-req-rb/approve", erin, rbForm); rr.Code != http.StatusSeeOther {
 		t.Fatalf("approve Rollback with planDigest = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
 	}
-	if got := e.request(t, "talos-req-rb").Status.Approvals; len(got) != 1 || got[0].PlanDigest != rbPlanDigest {
+	if got := e.request(t, "talos-req-rb").Status.Approvals; len(got) != 1 || got[0].PlanDigest != rbPlanDigest || got[0].PlanRevision != arRB.Status.Plan.Revision {
 		t.Fatalf("Rollback recorded approval planDigest = %+v, want %q", got, rbPlanDigest)
+	}
+}
+
+func publishWebFixtureEvidence(t *testing.T, c client.Client, ac *v1alpha1.AccessCatalog, tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest) {
+	t.Helper()
+	record, err := talos.NewEvidencePlan(tu, ar, ac, "sha256:"+strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tu.Status.EvidencePlan = record
+	if err := c.Status().Update(context.Background(), tu); err != nil {
+		t.Fatal(err)
+	}
+	ar.Status.Plan = &record.Plan
+	if err := c.Status().Update(context.Background(), ar); err != nil {
+		t.Fatal(err)
 	}
 }
 

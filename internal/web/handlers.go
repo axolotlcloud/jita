@@ -325,9 +325,11 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		s.renderConfirm(w, r, v, http.StatusUnprocessableEntity, confirm)
 		return
 	}
-	if action == "approve" && rv.PlanDigest != "" {
-		submitted := strings.TrimSpace(r.PostFormValue("planDigest"))
-		if submitted == "" || submitted != rv.PlanDigest {
+	if action == "approve" && (rv.EvidenceRequired || rv.PlanDigest != "") {
+		digestOK := rv.PlanDigest != "" && strings.TrimSpace(r.PostFormValue("planDigest")) == rv.PlanDigest
+		revisionOK := !rv.EvidenceRequired || (rv.PlanRevision != "" && rv.RequestUID != "" &&
+			r.PostFormValue("planRevision") == rv.PlanRevision && r.PostFormValue("requestUID") == rv.RequestUID)
+		if !digestOK || !revisionOK {
 			s.metrics.decisions.WithLabelValues(action, "plan_changed").Inc()
 			confirm.Error = "The resolved target plan changed since this confirmation form was rendered. Review the updated details and approve again."
 			s.renderConfirm(w, r, v, http.StatusConflict, confirm)
@@ -340,13 +342,14 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 	switch action {
 	case "approve":
 		ar.Status.Approvals = append(ar.Status.Approvals, v1alpha1.Approval{
-			By:          v.sess.approvedBy(),
-			RecordedBy:  s.writerUsername,
-			At:          now,
-			Entry:       match.Approver.Name,
-			DisplayName: v.sess.approverDisplayName(),
-			Claims:      match.Claims,
-			PlanDigest:  rv.PlanDigest,
+			By:           v.sess.approvedBy(),
+			RecordedBy:   s.writerUsername,
+			At:           now,
+			Entry:        match.Approver.Name,
+			DisplayName:  v.sess.approverDisplayName(),
+			Claims:       match.Claims,
+			PlanDigest:   rv.PlanDigest,
+			PlanRevision: rv.PlanRevision,
 		})
 	case "deny", "revoke":
 		ar.Status.Phase = v1alpha1.PhaseDenied
@@ -366,6 +369,8 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		"source", v.sess.Source, "approvedBy", v.sess.approvedBy(), "approverName", v.sess.displayName(), "approverEmail", v.sess.Email,
 		"matchedClaims", catalog.FormatClaims(match.Claims),
 	}
+	// Do not re-read or retry here: ar's resourceVersion is the one whose
+	// published evidence was checked against the confirmation form.
 	if err := s.store.Writer.Status().Update(r.Context(), &ar); err != nil {
 		s.metrics.decisions.WithLabelValues(action, "error").Inc()
 		s.log.Warn("decision failed", append(logAttrs, "error", err.Error())...)

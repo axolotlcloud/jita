@@ -908,6 +908,29 @@ func (g *rpcGuard) unaryInterceptor(
 		if err := want.recheckMachineConfig(ctx, cc); err != nil {
 			return err
 		}
+		if err := invoker(ctx, method, req, reply, cc, opts...); err != nil {
+			// Talos can include the unredacted config diff in this error.
+			return status.Errorf(status.Code(err), "ApplyConfiguration on %q failed", want.host)
+		}
+		response, ok := reply.(*machineapi.ApplyConfigurationResponse)
+		if !ok {
+			return status.Errorf(codes.Internal, "unexpected ApplyConfiguration response on %q", want.host)
+		}
+		for _, message := range response.GetMessages() {
+			//nolint:staticcheck // Legacy Talos proxies put upstream errors in response metadata.
+			md := message.GetMetadata()
+			//nolint:staticcheck // Inspect the legacy fields before the SDK builds an error containing them.
+			upstreamCode, upstreamError := md.GetStatus().GetCode(), md.GetError()
+			if upstreamCode == 0 && upstreamError == "" {
+				continue
+			}
+			code := codes.Unknown
+			if upstreamCode > 0 && upstreamCode <= int32(codes.Unauthenticated) {
+				code = codes.Code(upstreamCode)
+			}
+			return status.Errorf(code, "ApplyConfiguration on %q failed", want.host)
+		}
+		return nil
 	}
 	return invoker(ctx, method, req, reply, cc, opts...)
 }

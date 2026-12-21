@@ -49,6 +49,32 @@ subjects:
     name: jita-talos-provider
     namespace: jita-system
 ---
+# Discover the serving API servers for evidence-approval admission probes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-provider-admission
+  namespace: default
+rules:
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    resourceNames: ["kubernetes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-talos-provider-admission
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-talos-provider-admission
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system
+---
 # Credential delivery RBAC in the requester namespace. Duplicate this Role and
 # RoleBinding into each requester namespace listed in
 # --talos-credential-namespaces (for example devbox).
@@ -246,6 +272,9 @@ rules:
       - validatingadmissionpolicybindings
     resourceNames:
       - jita-talos-provider-manifest-sync
+      - jita-accessrequest
+      - jita-accesscatalog-status
+      - jita-talosupgrade
     verbs:
       - get
   # Read-only named GET on Talos bootstrap ClusterRoles and ClusterRoleBindings

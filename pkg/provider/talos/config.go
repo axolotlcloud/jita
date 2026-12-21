@@ -711,6 +711,7 @@ func IsFenceTargetEligible(target *v1alpha1.TalosUpgrade) bool {
 // canonical SHA-256 plan digest for a TalosUpgrade evaluated against a
 // GrantConfig.
 type UpgradePlan struct {
+	canonical            json.RawMessage
 	Digest               string
 	Endpoints            map[string]string
 	ControlPlaneNode     string
@@ -1100,6 +1101,7 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 	}
 	sum := sha256.Sum256(raw)
 	return &UpgradePlan{
+		canonical:            raw,
 		Digest:               "sha256:" + hex.EncodeToString(sum[:]),
 		Endpoints:            resolved,
 		ControlPlaneNode:     cpNode,
