@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	toolscache "k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -69,6 +70,9 @@ func run() error {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 	ctrl.SetLogger(logr.FromSlogHandler(log.Handler()))
+	// client-go's leader election logs through klog; keep those lines in the
+	// same JSON stream.
+	klog.SetLogger(logr.FromSlogHandler(log.With("component", "client-go").Handler()))
 
 	cfg, err := web.LoadConfig(configPath)
 	if err != nil {
@@ -189,6 +193,7 @@ func run() error {
 			LeaseNamespace:   leaderElectionNamespace,
 			Identity:         web.NewLeaderIdentity(),
 			Logger:           log.With("component", "leaderelection"),
+			Registerer:       reg,
 			OnLeadingChanged: srv.SetNotificationLeadership,
 		})
 	}

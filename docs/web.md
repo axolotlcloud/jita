@@ -19,7 +19,7 @@ The interface follows the system light or dark theme and works without JavaScrip
 
 ## Deploying jita-web
 
-`deploy/web/` is a separate Kustomize directory so the base in `deploy/` installs without it. It contains the `jita-web` `ServiceAccount`, RBAC, notification leader-election `Lease`, `Deployment`, and `Service` objects, and an example `config.yaml` to replace in your overlay. The `jita-web` binary ships in the same container image as the controller (`/jita-web`).
+`deploy/web/` is a separate Kustomize directory so the base in `deploy/` installs without it. It contains the `jita-web` `ServiceAccount`, RBAC, `Deployment`, and `Service` objects, and an example `config.yaml` to replace in your overlay. The `jita-web` binary ships in the same container image as the controller (`/jita-web`).
 
 1. Register an OIDC client for each sign-in source with the redirect URI `https://<your-host>/callback/<source>` (for example `https://jita.example.com/callback/sso`).
 2. Create the `jita-web` `Secret` in `jita-system` with session keys, the OIDC client secret, and any webhook URLs:
@@ -37,7 +37,47 @@ The interface follows the system light or dark theme and works without JavaScrip
 
 Serve `jita-web` at the root of its own host because session cookies use the `__Host-` prefix. Keep the separate `jita-web-metrics` `Service` internal and do not expose it through your ingress.
 
-Consider adding a `NetworkPolicy` that allows traffic only from your ingress controller and Prometheus, and pin the image to a version or digest in your overlay. The base `Deployment` runs `replicas: 1`; running multiple replicas serves the web UI and SSE cleanly, while only the replica holding the `jita-web-notifications` `Lease` in `jita-system` sends notifications (see [Notifications](#notifications-and-webhook-signatures)).
+Consider adding a `NetworkPolicy` that allows traffic only from your ingress controller and Prometheus, and pin the image to a version or digest in your overlay. The base `Deployment` runs `replicas: 1`; running multiple replicas serves the web UI and SSE cleanly, while only the replica holding the `jita-web-notifications` `Lease` in `jita-system` sends notifications (see [Notification Lease](#notification-lease)).
+
+### Notification Lease
+
+When notifications are configured, `jita-web` elects one sender through the `jita-web-notifications` `Lease` in `jita-system`. Its RBAC allows only `get` and `update` on that one `Lease`. Kubernetes RBAC can't limit `create` to a name, and `create` on every `Lease` in `jita-system` would let `jita-web` create the controllers' leader-election `Lease` objects before they do. So `jita-controller`, which already manages `Lease` objects in `jita-system`, creates the empty `Lease` when it's missing and checks for it every 30 seconds (`--web-notification-lease`). No manifest ships it.
+
+This matters for GitOps installs:
+
+- **Argo CD** never syncs `coordination.k8s.io` `Lease` objects: they're in its built-in resource exclusions, which `resource.inclusions` can't override. jita doesn't rely on a `Lease` manifest, so `deploy/web/` works unchanged under Argo CD as long as the base `jita-controller` runs.
+- **Flux** applies `Lease` manifests, but none is needed. If you upgrade from a `deploy/web/` that still had `lease.yaml` and Flux prunes, it deletes the `Lease` once; `jita-controller` creates it again within 30 seconds, and notifications pause briefly.
+- **kubectl** installs need nothing extra. A `Lease` left from an earlier `lease.yaml` keeps working.
+
+If you change `--leader-election-id` or `--leader-election-namespace` on `jita-web`, set the controller's `--web-notification-lease` to the same name in the controller's `--leader-election-namespace`, and update `resourceNames` in the `jita-web-notifications` `Role`. Otherwise create the `Lease` once yourself:
+
+```sh
+kubectl create -f - <<'EOF'
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: jita-web-notifications
+  namespace: jita-system
+EOF
+```
+
+A replica that can't read, create, or update the `Lease` logs an error with a hint right away and again every 30 seconds while the problem lasts, then logs `notification lease reachable again` once it recovers. Its metrics show the same:
+
+| Metric | Description |
+| --- | --- |
+| `jita_web_notification_lease_healthy` | `1` when the replica's last `Lease` call succeeded or it follows a renewed `Lease` held by another replica; `0` while `Lease` calls fail, and before the first call. |
+| `jita_web_notification_leader` | `1` on the replica that holds the `Lease` and sends notifications. |
+| `jita_web_notification_lease_errors_total` | Failed `Lease` calls by `operation` (`get`, `create`, or `update`) and `reason` (a Kubernetes reason such as `Forbidden`, or `Timeout` when the request hits its deadline). |
+
+These metrics exist only when notifications are configured and `--leader-elect` is on. Alert when no replica sends notifications, for example:
+
+```yaml
+- alert: JitaWebNoNotificationLeader
+  expr: sum(jita_web_notification_leader) < 1 or min(jita_web_notification_lease_healthy) == 0
+  for: 5m
+```
+
+`/readyz` doesn't depend on the `Lease`. The interface and approvals work without notifications, and failing readiness would take them down too.
 
 ## Configuration reference
 
@@ -157,7 +197,7 @@ Signing out revokes the session in the replica's memory, which does not survive 
 
 `jita-web` can send notifications when a request arrives (`request.created`) and when it is approved, denied, or revoked (`request.decided`). Talos break-glass requests also notify when the credential is published (`request.issued`), released (`request.released`), or expires (`request.expired`). Discord titles are prefixed with `BREAK-GLASS`; JSON includes `request.breakGlass: true`, `request.nodes`, and, once known, `request.approver` and `request.expiresAt`.
 
-When notifications are configured and `--leader-elect` is enabled (the default), replicas coordinate through the pre-created `jita-web-notifications` `Lease` in `jita-system` (`deploy/web/lease.yaml`). Every replica serves the UI and SSE streams, while only the replica holding the `Lease` queues and sends notifications.
+When notifications are configured and `--leader-elect` is enabled (the default), replicas coordinate through the `jita-web-notifications` `Lease` in `jita-system`, which `jita-controller` creates (see [Notification Lease](#notification-lease)). Every replica serves the UI and SSE streams, while only the replica holding the `Lease` queues and sends notifications.
 
 Notifications are best-effort: normally each transition is sent once, but a failover, queue overflow, or ambiguous HTTP retry can rarely drop or duplicate a notification. A replica paused past its `Lease` can still send one notification after a successor takes over, which is within this best-effort guarantee. Generic webhook retries reuse the same `X-Jita-Delivery` ID so receivers can deduplicate them. On graceful shutdown (`SIGTERM`), the leader stops accepting new notification events, drains both the worker queue and in-flight HTTP deliveries while still holding and renewing the `Lease` (up to the `10s` drain deadline), and then stops election and explicitly releases the `Lease` within a separate reserved `5s` deadline after confirming it still holds it. On involuntary leadership loss, in-flight attempts and retry waits are cancelled, queued sends are dropped, and the `Lease` is left to expire.
 

@@ -8,7 +8,8 @@ metadata:
     app.kubernetes.io/part-of: jita
 spec:
   # More replicas serve the UI and SSE fine; notification delivery is gated on
-  # the jita-web-notifications Lease in jita-system so only one replica sends.
+  # the jita-web-notifications Lease in jita-system, which jita-controller
+  # creates, so only one replica sends.
   replicas: 1
   selector:
     matchLabels:

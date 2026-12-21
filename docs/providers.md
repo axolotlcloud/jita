@@ -36,6 +36,7 @@ In your cluster overlay, configure each requester `ServiceAccount` in two places
 | `--leader-elect` | `true` | Enable `Lease` leader election. |
 | `--leader-election-id` | `jita-controller-<providers>` | Leader-election `Lease` name. |
 | `--leader-election-namespace` | `jita-system` | Namespace for the leader-election `Lease`. |
+| `--web-notification-lease` | `jita-web-notifications` | Name of `jita-web`'s notification leader-election `Lease`, which the controller creates in `--leader-election-namespace` when it's missing and checks for every 30 seconds. Empty disables it, as in the Talos provider `Deployment`. See [Notification Lease](web.md#notification-lease). |
 | `--health-probe-bind-address` | `:8081` | Address for `/healthz` and `/readyz`. |
 | `--metrics-bind-address` | `0` | Address for Prometheus metrics (`0` disables). |
 

@@ -35,6 +35,8 @@ spec:
             - --talos-credential-namespaces=jita
             - --leader-elect=true
             - --leader-election-namespace=jita-system
+            # The base jita-controller creates jita-web's notification Lease.
+            - --web-notification-lease=
             - --health-probe-bind-address=:8081
             - --metrics-bind-address=0
           ports:
