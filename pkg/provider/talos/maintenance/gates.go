@@ -2640,7 +2640,7 @@ func gatePendingPods(s *snapshot) outcome {
 		return fail("Pending Pods (only containers being created get %s of grace): %s", pendingGracePeriod, summarize(bad))
 	}
 	if len(missingEvidence) > 0 {
-		return unknown(fmt.Errorf("Pending Pods without startup evidence: %s", summarize(missingEvidence)))
+		return unknown(fmt.Errorf("pending Pods without startup evidence: %s", summarize(missingEvidence)))
 	}
 	return pass("no Pending Pods outside a %s container-creation grace", pendingGracePeriod)
 }
