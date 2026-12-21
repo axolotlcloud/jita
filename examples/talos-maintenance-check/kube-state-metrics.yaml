@@ -1,0 +1,45 @@
+# kube-state-metrics --custom-resource-state-config (kube-state-metrics v2.10
+# or later, which converts RFC 3339 timestamps to Unix seconds).
+kind: CustomResourceStateMetrics
+spec:
+  resources:
+    - groupVersionKind:
+        group: jita.axolotl.cloud
+        version: v1alpha1
+        kind: TalosUpgrade
+      metricNamePrefix: jita_talosupgrade
+      labelsFromPath:
+        namespace: [metadata, namespace]
+        name: [metadata, name]
+        operation: [spec, operation]
+        maintenance_check: [spec, maintenance, dryRun]
+      metrics:
+        - name: phase
+          help: TalosUpgrade phase.
+          each:
+            type: StateSet
+            stateSet:
+              labelName: phase
+              path: [status, phase]
+              list: [WaitingForApproval, Authorized, Running, Succeeded, Failed, Cancelled]
+        - name: started_timestamp_seconds
+          help: When execution started.
+          each:
+            type: Gauge
+            gauge:
+              path: [status, startedAt]
+        - name: completed_timestamp_seconds
+          help: When execution finished.
+          each:
+            type: Gauge
+            gauge:
+              path: [status, completedAt]
+        - name: maintenance_predicate_passed
+          help: 1 when every blocking gate of the predicate passed.
+          each:
+            type: Gauge
+            gauge:
+              path: [status, maintenance, predicates]
+              labelsFromPath:
+                predicate: [name]
+              valueFrom: [passed]

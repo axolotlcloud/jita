@@ -1,0 +1,50 @@
+# A grant that authorizes read-only maintenance checks only. Endpoints and
+# expectations below are examples; describe your own cluster.
+- name: talos-maintenance-check
+  provider: talos
+  defaultDuration: 15m
+  maxDuration: 30m
+  target: Required
+  config:
+    mode: controller
+    operation: Reboot
+    endpoints:
+      cp-1: 10.0.0.11:50000
+      cp-2: 10.0.0.12:50000
+      cp-3: 10.0.0.13:50000
+    maintenance:
+      prometheus:
+        namespace: monitoring
+        service: http:prometheus-k8s:web
+      minMemAvailableGiB: 15
+      ceph:
+        namespace: rook-ceph
+        cluster: rook-ceph
+        osds:
+          cp-1: [0, 1, 2]
+          cp-2: [3, 4, 5]
+          cp-3: [6, 7, 8]
+        mons:
+          a: cp-1
+          b: cp-2
+          c: cp-3
+        poolSize: 3
+        maxUsedPercent: 70
+      cnpg:
+        maxBackupAge: 26h
+      argocd:
+        namespace: argocd
+      mesh:
+        namespace: istio-system
+      bgp:
+        advertisedRoutesPerNode: 5
+      workloads:
+        - {namespace: kube-system, kind: Deployment, name: coredns, minAvailableDuringWindow: 1}
+        - {namespace: jita-system, kind: Deployment, name: jita-web, minAvailableDuringWindow: 2}
+        - {namespace: loki, kind: StatefulSet, name: loki-backend, minAvailableDuringWindow: 2, advisory: true}
+      webhooks:
+        - {namespace: cert-manager, name: cert-manager-webhook}
+      nodeAgents:
+        - {namespace: kube-system, name: cilium}
+      liveMigrateVMIs:
+        - {namespace: devbox, name: devbox}

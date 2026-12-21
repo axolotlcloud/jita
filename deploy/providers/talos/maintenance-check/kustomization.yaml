@@ -1,0 +1,8 @@
+# Optional read-only RBAC for Talos maintenance checks (TalosUpgrades with
+# spec.maintenance.dryRun: true, authorized by a grant with config.maintenance).
+# Add it to your overlay next to deploy/providers/talos only if you use them.
+# Everything here is get/list on cluster state; nothing writes.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rbac.yaml

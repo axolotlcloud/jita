@@ -21,6 +21,7 @@ import (
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
+	"github.com/axolotlcloud/jita/pkg/provider/talos/maintenance"
 )
 
 const (
@@ -551,7 +552,16 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		if len(plan.EtcdEndpoints) > 0 {
 			facts = append(facts, detailFact{Label: "Etcd endpoints", Value: formatEndpointList(plan.EtcdEndpoints), Mono: true})
 		}
-		if tu.Spec.Reboot != nil {
+		switch {
+		case tu.Spec.Maintenance != nil:
+			facts = append(facts, detailFact{
+				Label: "Mode",
+				Value: "Read-only maintenance check: evaluates the maintenance predicates and records them in status; does not reboot, cordon, drain, or change anything",
+			})
+			if cfg.Maintenance != nil {
+				facts = append(facts, detailFact{Label: "Check config", Value: formatMaintenanceConfig(cfg.Maintenance), Mono: true})
+			}
+		case tu.Spec.Reboot != nil:
 			mode := tu.Spec.Reboot.Mode
 			if mode == "" {
 				mode = v1alpha1.TalosRebootModeDefault
@@ -1128,4 +1138,39 @@ func initials(name string) string {
 		return "?"
 	}
 	return strings.ToUpper(string(out))
+}
+
+// formatMaintenanceConfig renders the gate groups a maintenance check enables,
+// so the approver sees what the check reads.
+func formatMaintenanceConfig(c *maintenance.Config) string {
+	var parts []string
+	if c.Prometheus != nil {
+		parts = append(parts, "prometheus="+notify.Clean(c.Prometheus.Namespace+"/"+c.Prometheus.Service, 300))
+	}
+	if c.Ceph != nil {
+		osds := 0
+		for _, ids := range c.Ceph.OSDs {
+			osds += len(ids)
+		}
+		parts = append(parts, fmt.Sprintf("ceph=%s/%s (%d hosts, %d OSDs, %d mons, pool size %d)",
+			notify.Clean(c.Ceph.Namespace, 63), notify.Clean(c.Ceph.Cluster, 253), len(c.Ceph.OSDs), osds, len(c.Ceph.Mons), c.Ceph.PoolSize))
+	}
+	if c.CNPG != nil {
+		parts = append(parts, "cnpg (backup age <= "+c.CNPG.MaxBackupAge.Duration.String()+")")
+	}
+	if c.ArgoCD != nil {
+		parts = append(parts, "argocd="+notify.Clean(c.ArgoCD.Namespace, 63))
+	}
+	if c.Mesh != nil {
+		parts = append(parts, "mesh="+notify.Clean(c.Mesh.Namespace, 63))
+	}
+	if c.BGP != nil {
+		parts = append(parts, fmt.Sprintf("bgp (%d routes per node)", c.BGP.AdvertisedRoutesPerNode))
+	}
+	if c.MinMemAvailableGiB > 0 {
+		parts = append(parts, fmt.Sprintf("memory >= %d GiB", c.MinMemAvailableGiB))
+	}
+	parts = append(parts, fmt.Sprintf("%d workloads, %d webhooks, %d node agents, %d VMIs, %d HTTP probes",
+		len(c.Workloads), len(c.Webhooks), len(c.NodeAgents), len(c.LiveMigrateVMIs), len(c.HTTPProbes)))
+	return strings.Join(parts, "; ")
 }

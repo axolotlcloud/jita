@@ -28,6 +28,7 @@ import (
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
+	"github.com/axolotlcloud/jita/pkg/provider/talos/maintenance"
 )
 
 // TalosUpgradeFinalizer retains a TalosUpgrade until the operation reaches
@@ -122,6 +123,12 @@ type Reconciler struct {
 	// CheckK8sNodes controls whether Kubernetes Node Ready checks run during
 	// pre-flight and post-node health gates. Defaults to true when nil.
 	CheckK8sNodes *bool
+	// PromQuerier, LogProber, and HTTPProber override the read-only sources
+	// of maintenance checks (tests). When nil, the Prometheus and log sources
+	// go through the API server with KubeConfig.
+	PromQuerier maintenance.PromQuerier
+	LogProber   maintenance.LogProber
+	HTTPProber  maintenance.HTTPProber
 
 	mu                 sync.Mutex
 	active             map[cancelKey]context.CancelFunc
@@ -743,6 +750,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
+	// A maintenance check only reads, so it neither waits for nor blocks other
+	// operations and never attaches the fence finalizer.
+	if isMaintenanceCheck(&u) {
+		return r.reconcileMaintenanceCheck(ctx, &u, auth)
+	}
+
 	// Enforce cluster-wide mutual exclusion across TalosUpgrade objects before
 	// starting or resuming execution so concurrent approvals, requeues, or
 	// cancelled/failed upgrades holding an uncleared dispatch fence cannot
@@ -1079,7 +1092,7 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 
 	for i := range list.Items {
 		other := &list.Items[i]
-		if other.UID == u.UID || other.Spec.Operation == v1alpha1.TalosOperationClearFence {
+		if other.UID == u.UID || other.Spec.Operation == v1alpha1.TalosOperationClearFence || isMaintenanceCheck(other) {
 			continue
 		}
 		if other.Spec.Operation == v1alpha1.TalosOperationEtcdSnapshot && controllerutil.ContainsFinalizer(other, TalosUpgradeFinalizer) {

@@ -126,6 +126,9 @@ type Client interface {
 	NodeVersion(ctx context.Context, endpoint string) (string, error)
 	NodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error)
 	EtcdHealth(ctx context.Context, endpoints []string) (EtcdHealth, error)
+	// EtcdAlarms lists active etcd alarms reported by each endpoint, as
+	// "<endpoint>: member <id> <alarm>" strings. Read-only (os:reader).
+	EtcdAlarms(ctx context.Context, endpoints []string) ([]string, error)
 	ServicesHealthy(ctx context.Context, endpoint string) error
 	UpgradeOS(ctx context.Context, endpoint, image string, rebootMode v1alpha1.TalosRebootMode) error
 	Rollback(ctx context.Context, endpoint string) error
@@ -513,6 +516,7 @@ var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
 		"/machine.MachineService/SystemStat":     {},
 		"/machine.MachineService/EtcdMemberList": {},
 		"/machine.MachineService/EtcdStatus":     {},
+		"/machine.MachineService/EtcdAlarmList":  {},
 		"/machine.MachineService/ServiceList":    {},
 		"/cosi.resource.State/Get":               {},
 	},
@@ -1315,6 +1319,39 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 
 	health.HealthyMembers = len(healthyVoterIDs)
 	return health, nil
+}
+
+// EtcdAlarms queries EtcdAlarmList on every endpoint and returns each active
+// alarm. Any endpoint that cannot be queried makes the whole call fail so a
+// missing answer is never reported as "no alarms".
+func (c *liveClient) EtcdAlarms(ctx context.Context, endpoints []string) ([]string, error) {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpRead, nil)()
+	}
+	if len(endpoints) == 0 {
+		return nil, errors.New("no endpoints configured for etcd alarm check")
+	}
+	var alarms []string
+	for _, ep := range endpoints {
+		nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(ep))
+		resp, err := c.raw.EtcdAlarmList(nodeCtx)
+		if err != nil {
+			return nil, fmt.Errorf("list etcd alarms on %s: %w", ep, err)
+		}
+		if len(resp.GetMessages()) == 0 {
+			return nil, fmt.Errorf("empty etcd alarm response from %s", ep)
+		}
+		for _, msg := range resp.GetMessages() {
+			for _, a := range msg.GetMemberAlarms() {
+				if a.GetAlarm() == machineapi.EtcdMemberAlarm_NONE {
+					continue
+				}
+				alarms = append(alarms, fmt.Sprintf("%s: member %x %s", ep, a.GetMemberId(), a.GetAlarm()))
+			}
+		}
+	}
+	slices.Sort(alarms)
+	return slices.Compact(alarms), nil
 }
 
 func uint64SetsEqual(a, b map[uint64]struct{}) bool {
