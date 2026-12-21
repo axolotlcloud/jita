@@ -3,8 +3,10 @@
 # approvals or denying Pending requests and revoking Approved or Granted ones,
 # on behalf of an OIDC approver in the catalog. In jita-system it can only get
 # and update the single notification leader-election Lease so one replica sends
-# notifications while all replicas serve the UI and SSE. It has no access to
-# RBAC objects or other Secrets.
+# notifications while all replicas serve the UI and SSE. RBAC can't limit
+# create to one name, so jita-web can't create that Lease: jita-controller
+# creates it (--web-notification-lease). It has no access to RBAC objects or
+# other Secrets.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

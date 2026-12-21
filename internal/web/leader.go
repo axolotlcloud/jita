@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	coordinationv1 "k8s.io/client-go/kubernetes/typed/coordination/v1"
@@ -54,6 +55,11 @@ type LeaderElectionConfig struct {
 	RenewDeadline  time.Duration
 	RetryPeriod    time.Duration
 	Logger         *slog.Logger
+	// Registerer, if set, receives the notification Lease metrics.
+	Registerer prometheus.Registerer
+	// ErrorLogInterval is how often a replica repeats its error log while it
+	// can't read, create, or update the Lease.
+	ErrorLogInterval time.Duration
 	// OnLeadingChanged is called with the active leadership context when this
 	// replica acquires the Lease, and with nil when it stops leading.
 	OnLeadingChanged func(leadCtx context.Context)
@@ -77,6 +83,9 @@ func (c LeaderElectionConfig) withDefaults() LeaderElectionConfig {
 	}
 	if c.RetryPeriod <= 0 {
 		c.RetryPeriod = defaultRetryPeriod
+	}
+	if c.ErrorLogInterval <= 0 {
+		c.ErrorLogInterval = defaultLeaseErrorLogInterval
 	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
@@ -104,6 +113,7 @@ func NewLeaderIdentity() string {
 // authoritative read after election stops confirms this replica still holds it).
 type NotificationLeader struct {
 	cfg    LeaderElectionConfig
+	health *leaseHealth
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -115,6 +125,7 @@ func StartNotificationLeader(ready <-chan struct{}, cfg LeaderElectionConfig) *N
 	leaseCtx, cancel := context.WithCancel(context.Background())
 	l := &NotificationLeader{
 		cfg:    cfg,
+		health: newLeaseHealth(cfg),
 		cancel: cancel,
 		done:   make(chan struct{}),
 	}
@@ -135,6 +146,14 @@ func StartNotificationLeader(ready <-chan struct{}, cfg LeaderElectionConfig) *N
 // Identity returns the Lease holder identity used by this replica.
 func (l *NotificationLeader) Identity() string { return l.cfg.Identity }
 
+// LeaseHealthy reports whether this replica's last notification Lease call
+// succeeded. It's false until the first call completes and while Lease calls
+// fail, for example because the Lease doesn't exist and jita-web can't create
+// it.
+func (l *NotificationLeader) LeaseHealthy() bool {
+	return l.health.isHealthy()
+}
+
 func (l *NotificationLeader) run(ctx context.Context) {
 	leaseDesc := l.cfg.LeaseNamespace + "/" + l.cfg.LeaseName
 	for ctx.Err() == nil {
@@ -149,7 +168,7 @@ func (l *NotificationLeader) run(ctx context.Context) {
 					Name:      l.cfg.LeaseName,
 					Namespace: l.cfg.LeaseNamespace,
 				},
-				Client: l.cfg.Client,
+				Client: observedLeases{LeasesGetter: l.cfg.Client, health: l.health},
 				LockConfig: resourcelock.ResourceLockConfig{
 					Identity: l.cfg.Identity,
 				},
@@ -172,6 +191,7 @@ func (l *NotificationLeader) run(ctx context.Context) {
 					done := make(chan struct{})
 					startedDone = done
 					l.cfg.OnLeadingChanged(leadCtx)
+					l.health.setLeader(true)
 					mu.Unlock()
 					defer close(done)
 
@@ -180,6 +200,7 @@ func (l *NotificationLeader) run(ctx context.Context) {
 					mu.Lock()
 					if !stopped {
 						l.cfg.OnLeadingChanged(nil)
+						l.health.setLeader(false)
 					}
 					mu.Unlock()
 				},
@@ -188,6 +209,7 @@ func (l *NotificationLeader) run(ctx context.Context) {
 					stopped = true
 					done := startedDone
 					l.cfg.OnLeadingChanged(nil)
+					l.health.setLeader(false)
 					mu.Unlock()
 					if done != nil {
 						<-done

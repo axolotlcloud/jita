@@ -3255,8 +3255,16 @@ func TestWebRBACManifest(t *testing.T) {
 	var clusterRole rbacv1.ClusterRole
 	var clusterRoleBinding rbacv1.ClusterRoleBinding
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "web", "rbac.yaml"), &role, &roleBinding, &leaseRole, &leaseRoleBinding, &clusterRole, &clusterRoleBinding)
-	var notifLease coordinationv1.Lease
-	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "web", "lease.yaml"), &notifLease)
+	// jita-controller creates the notification Lease; TestWebNotificationLease
+	// covers that under the controller's shipped RBAC.
+	ensurer := &WebNotificationLease{
+		Reader: adminClient,
+		Writer: adminClient,
+		Key:    types.NamespacedName{Namespace: web.DefaultLeaderElectionNamespace, Name: web.DefaultLeaderElectionID},
+	}
+	if _, err := ensurer.Ensure(ctx); err != nil {
+		t.Fatalf("create notification lease: %v", err)
+	}
 
 	otherLease := &coordinationv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{Name: "jita-controller-kubernetes", Namespace: "jita-system"},
@@ -3292,7 +3300,7 @@ func TestWebRBACManifest(t *testing.T) {
 		t.Fatalf("web should update status (no admission policy here): %v", err)
 	}
 
-	// Verify jita-web can acquire and release its single pre-created notification Lease.
+	// Verify jita-web can acquire and release its single notification Lease.
 	webREST := rest.CopyConfig(cfg)
 	webREST.Impersonate = rest.ImpersonationConfig{
 		UserName: webUsername,

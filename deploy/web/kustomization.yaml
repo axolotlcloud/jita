@@ -6,7 +6,6 @@ kind: Kustomization
 resources:
   - serviceaccount.yaml
   - rbac.yaml
-  - lease.yaml
   - deployment.yaml
   - service.yaml
 configMapGenerator:
