@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -88,6 +89,7 @@ func main() {
 		leaderElect                bool
 		leaderElectionID           string
 		leaderElectionNamespace    string
+		webNotificationLease       string
 		probeAddr                  string
 		metricsAddr                string
 	)
@@ -102,6 +104,7 @@ func main() {
 	flag.BoolVar(&leaderElect, "leader-elect", true, "Enable Lease leader election for the controller manager.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "", "Lease name for leader election (defaults to jita-controller-<providers>).")
 	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", "jita-system", "Namespace for the leader-election Lease.")
+	flag.StringVar(&webNotificationLease, "web-notification-lease", controller.DefaultWebNotificationLease, "Name of jita-web's notification leader-election Lease to create in --leader-election-namespace when it's missing; empty disables.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address for health and readiness probes.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "Address for metrics server (0 disables).")
 
@@ -135,6 +138,10 @@ func main() {
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		setupLog.Error(err, "add corev1 to scheme")
+		os.Exit(1)
+	}
+	if err := coordinationv1.AddToScheme(scheme); err != nil {
+		setupLog.Error(err, "add coordinationv1 to scheme")
 		os.Exit(1)
 	}
 	if err := rbacv1.AddToScheme(scheme); err != nil {
@@ -211,6 +218,18 @@ func main() {
 		}
 	}
 
+	if webNotificationLease != "" {
+		if err := mgr.Add(&controller.WebNotificationLease{
+			Reader: mgr.GetAPIReader(),
+			Writer: mgr.GetClient(),
+			Key:    types.NamespacedName{Namespace: leaderElectionNamespace, Name: webNotificationLease},
+			Log:    ctrl.Log.WithName("web-notification-lease"),
+		}); err != nil {
+			setupLog.Error(err, "register jita-web notification Lease check")
+			os.Exit(1)
+		}
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "register healthz check")
 		os.Exit(1)
@@ -226,6 +245,7 @@ func main() {
 		"leaderElect", leaderElect,
 		"leaderElectionID", leaderElectionID,
 		"leaderElectionNamespace", leaderElectionNamespace,
+		"webNotificationLease", webNotificationLease,
 		"pendingTimeout", pendingTimeout.String(),
 	)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {

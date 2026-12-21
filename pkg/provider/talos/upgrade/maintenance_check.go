@@ -144,15 +144,30 @@ func (r *Reconciler) evaluateMaintenance(ctx context.Context, u *v1alpha1.TalosU
 	opCtx, cancelCheck := context.WithTimeout(opCtx, maintenanceCheckTimeout)
 	defer cancelCheck()
 
-	cn := r.commonName(u, auth.request.UID, "maintenance-check")
-	reader, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt,
-		mergeUniqueEndpoints([]string{endpoint}, auth.etcdEndpoints), auth.cfg.ServerCAPEM())
+	// Node-local RPCs use a direct target-only os:reader client, and etcd RPCs
+	// use a separate etcd-only os:reader client so worker endpoints never
+	// receive forwarded etcd RPCs.
+	targetCN := r.commonName(u, auth.request.UID, "maintenance-check")
+	targetReader, targetCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, targetCN, auth.expiresAt,
+		[]string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return nil, fmt.Errorf("maintenance check client: %w", err)
 	}
-	defer cleanup()
+	defer targetCleanup()
 
-	src, err := r.maintenanceSources(*auth.cfg.Maintenance, reader)
+	var etcdReader Client
+	if len(auth.etcdEndpoints) > 0 {
+		etcdCN := r.commonName(u, auth.request.UID, "maintenance-check-etcd")
+		var etcdCleanup func()
+		etcdReader, etcdCleanup, err = r.ClientFactory.ForRole(opCtx, talos.RoleReader, etcdCN, auth.expiresAt,
+			auth.etcdEndpoints, auth.cfg.ServerCAPEM())
+		if err != nil {
+			return nil, fmt.Errorf("maintenance check etcd client: %w", err)
+		}
+		defer etcdCleanup()
+	}
+
+	src, err := r.maintenanceSources(*auth.cfg.Maintenance, targetReader, etcdReader)
 	if err != nil {
 		return nil, err
 	}
@@ -164,10 +179,10 @@ func (r *Reconciler) evaluateMaintenance(ctx context.Context, u *v1alpha1.TalosU
 	})
 }
 
-func (r *Reconciler) maintenanceSources(cfg maintenance.Config, reader Client) (maintenance.Sources, error) {
+func (r *Reconciler) maintenanceSources(cfg maintenance.Config, targetReader, etcdReader Client) (maintenance.Sources, error) {
 	src := maintenance.Sources{
 		Kube:  r.reader(),
-		Talos: talosObserver{cli: reader},
+		Talos: talosObserver{targetCli: targetReader, etcdCli: etcdReader},
 		Prom:  r.PromQuerier,
 		Logs:  r.LogProber,
 		Now:   r.now,
@@ -196,13 +211,17 @@ func (r *Reconciler) maintenanceSources(cfg maintenance.Config, reader Client) (
 	return src, nil
 }
 
-// talosObserver adapts the os:reader Talos client to maintenance.TalosObserver.
+// talosObserver adapts the os:reader Talos clients to maintenance.TalosObserver.
 type talosObserver struct {
-	cli Client
+	targetCli Client
+	etcdCli   Client
 }
 
 func (o talosObserver) Etcd(ctx context.Context, endpoints []string) (maintenance.EtcdObservation, error) {
-	h, err := o.cli.EtcdHealth(ctx, endpoints)
+	if o.etcdCli == nil {
+		return maintenance.EtcdObservation{}, errors.New("no etcd reader client configured")
+	}
+	h, err := o.etcdCli.EtcdHealth(ctx, endpoints)
 	if err != nil {
 		return maintenance.EtcdObservation{}, err
 	}
@@ -238,13 +257,16 @@ func (o talosObserver) Etcd(ctx context.Context, endpoints []string) (maintenanc
 }
 
 func (o talosObserver) EtcdAlarms(ctx context.Context, endpoints []string) ([]string, error) {
-	return o.cli.EtcdAlarms(ctx, endpoints)
+	if o.etcdCli == nil {
+		return nil, errors.New("no etcd reader client configured")
+	}
+	return o.etcdCli.EtcdAlarms(ctx, endpoints)
 }
 
 func (o talosObserver) NodeVersion(ctx context.Context, endpoint string) (string, error) {
-	return o.cli.NodeVersion(ctx, endpoint)
+	return o.targetCli.NodeVersion(ctx, endpoint)
 }
 
 func (o talosObserver) ServicesHealthy(ctx context.Context, endpoint string) error {
-	return o.cli.ServicesHealthy(ctx, endpoint)
+	return o.targetCli.ServicesHealthy(ctx, endpoint)
 }

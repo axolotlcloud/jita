@@ -22,6 +22,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	cosiapi "github.com/cosi-project/runtime/api/v1alpha1"
 	"github.com/cosi-project/runtime/pkg/resource/meta"
@@ -45,6 +46,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	authzv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -420,6 +422,89 @@ func (s *fakeMachineServer) Kubeconfig(_ *emptypb.Empty, _ grpc.ServerStreamingS
 	s.calledMethods = append(s.calledMethods, "Kubeconfig")
 	s.mu.Unlock()
 	return nil
+}
+
+// noForwardingMachineServer models a Talos worker apid: it answers requests
+// addressed to itself, but rejects any request addressed to a remote node with
+// PermissionDenied "no request forwarding".
+type noForwardingMachineServer struct {
+	*fakeMachineServer
+	localHost string
+
+	mu       sync.Mutex
+	rejected int
+}
+
+func (s *noForwardingMachineServer) rejectForwarding(ctx context.Context) error {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return nil
+	}
+	for _, key := range []string{"node", "nodes"} {
+		for _, raw := range md.Get(key) {
+			for _, target := range strings.Split(raw, ",") {
+				target = strings.TrimSpace(target)
+				if target == "" {
+					continue
+				}
+				if talos.EndpointHost(target) != s.localHost {
+					s.mu.Lock()
+					s.rejected++
+					s.mu.Unlock()
+					return status.Error(codes.PermissionDenied, "no request forwarding")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *noForwardingMachineServer) rejectedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rejected
+}
+
+func (s *noForwardingMachineServer) Version(ctx context.Context, req *emptypb.Empty) (*machine.VersionResponse, error) {
+	if err := s.rejectForwarding(ctx); err != nil {
+		return nil, err
+	}
+	return s.fakeMachineServer.Version(ctx, req)
+}
+
+func (s *noForwardingMachineServer) ServiceList(ctx context.Context, req *emptypb.Empty) (*machine.ServiceListResponse, error) {
+	if err := s.rejectForwarding(ctx); err != nil {
+		return nil, err
+	}
+	return s.fakeMachineServer.ServiceList(ctx, req)
+}
+
+func (s *noForwardingMachineServer) EtcdMemberList(ctx context.Context, req *machine.EtcdMemberListRequest) (*machine.EtcdMemberListResponse, error) {
+	if err := s.rejectForwarding(ctx); err != nil {
+		return nil, err
+	}
+	return s.fakeMachineServer.EtcdMemberList(ctx, req)
+}
+
+func (s *noForwardingMachineServer) EtcdStatus(ctx context.Context, req *emptypb.Empty) (*machine.EtcdStatusResponse, error) {
+	if err := s.rejectForwarding(ctx); err != nil {
+		return nil, err
+	}
+	return s.fakeMachineServer.EtcdStatus(ctx, req)
+}
+
+func (s *noForwardingMachineServer) Hostname(ctx context.Context, req *emptypb.Empty) (*machine.HostnameResponse, error) {
+	if err := s.rejectForwarding(ctx); err != nil {
+		return nil, err
+	}
+	return s.fakeMachineServer.Hostname(ctx, req)
+}
+
+func (s *noForwardingMachineServer) SystemStat(ctx context.Context, req *emptypb.Empty) (*machine.SystemStatResponse, error) {
+	if err := s.rejectForwarding(ctx); err != nil {
+		return nil, err
+	}
+	return s.fakeMachineServer.SystemStat(ctx, req)
 }
 
 func startFakeTalosServer(t *testing.T, pki testPKI, svc *fakeMachineServer) string {
@@ -2714,15 +2799,175 @@ func TestLiveClientServicesHealthy(t *testing.T) {
 			wantErr: "machined (Failed)",
 		},
 		{
-			name: "Running service with unknown/unhealthy health fails closed",
+			name: "Running service with a health check that has not run yet fails closed",
 			resp: &machine.ServiceListResponse{
 				Messages: []*machine.ServiceList{{
 					Services: []*machine.ServiceInfo{
-						{Id: "etcd", State: "Running", Health: &machine.ServiceHealth{Unknown: true, Healthy: false}},
+						{Id: "etcd", State: "Running", Health: pendingHealth()},
 					},
 				}},
 			},
-			wantErr: "etcd (Running)",
+			wantErr: "etcd (Running, health check pending)",
+		},
+		{
+			name: "Running service with unknown health and no last change fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "etcd", State: "Running", Health: &machine.ServiceHealth{Unknown: true}},
+					},
+				}},
+			},
+			wantErr: "etcd (Running, health check pending)",
+		},
+		{
+			name: "Running service without a health check passes (dashboard)",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "apid", State: "Running", Health: checkedHealth(true, "")},
+						{Id: "dashboard", State: "Running", Health: noCheckHealth()},
+					},
+				}},
+			},
+		},
+		{
+			name: "Running unclassified service with dashboard zero-time tuple fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "ext-iscsid", State: "Running", Health: noCheckHealth()},
+					},
+				}},
+			},
+			wantErr: "ext-iscsid (Running, health check pending)",
+		},
+		{
+			name: "checked service reporting dashboard zero-time tuple fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "auditd", State: "Running", Health: noCheckHealth()},
+						{Id: "dashboard", State: "Running", Health: noCheckHealth()},
+					},
+				}},
+			},
+			wantErr: "auditd (Running, health check pending)",
+		},
+		{
+			name: "dashboard with invalid LastChange timestamp fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "dashboard", State: "Running", Health: &machine.ServiceHealth{
+							Unknown:    true,
+							LastChange: &timestamppb.Timestamp{Seconds: 1, Nanos: 1_000_000_000},
+						}},
+					},
+				}},
+			},
+			wantErr: "dashboard (Running, health check pending)",
+		},
+		{
+			name: "empty ServiceInfo fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "apid", State: "Running", Health: checkedHealth(true, "")},
+						{},
+					},
+				}},
+			},
+			wantErr: "missing state",
+		},
+		{
+			name: "Finished service with pending health fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "bootstrap", State: "Finished", Health: pendingHealth()},
+					},
+				}},
+			},
+			wantErr: "bootstrap (Finished, health check pending)",
+		},
+		{
+			name: "Finished service with unhealthy health fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "bootstrap", State: "Finished", Health: checkedHealth(false, "failed")},
+					},
+				}},
+			},
+			wantErr: "bootstrap (Finished, unhealthy: failed)",
+		},
+		{
+			name: "Failed service with dashboard zero-time tuple fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "dashboard", State: "Failed", Health: noCheckHealth()},
+					},
+				}},
+			},
+			wantErr: "dashboard (Failed)",
+		},
+		{
+			name: "Running service whose health check fails is unhealthy (apid)",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "apid", State: "Running", Health: checkedHealth(false, "dial tcp 127.0.0.1:50000: connect: connection refused")},
+					},
+				}},
+			},
+			wantErr: "apid (Running, unhealthy: dial tcp 127.0.0.1:50000: connect: connection refused)",
+		},
+		{
+			name: "unhealthy apid fails even when dashboard has no health check",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "apid", State: "Running", Health: checkedHealth(false, "")},
+						{Id: "dashboard", State: "Running", Health: noCheckHealth()},
+					},
+				}},
+			},
+			wantErr: "unhealthy services on " + ep + ": apid (Running, unhealthy)",
+		},
+		{
+			name: "not Running service without a health check fails closed",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "dashboard", State: "Failed", Health: noCheckHealth()},
+					},
+				}},
+			},
+			wantErr: "dashboard (Failed)",
+		},
+		{
+			name: "long health message is truncated",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "etcd", State: "Running", Health: checkedHealth(false, strings.Repeat("x", 4096))},
+					},
+				}},
+			},
+			wantErr: "etcd (Running, unhealthy: " + strings.Repeat("x", maxServiceHealthMessageBytes-3) + "...)",
+		},
+		{
+			name: "multibyte health message truncates on a rune boundary",
+			resp: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "etcd", State: "Running", Health: checkedHealth(false, strings.Repeat("x", 124)+"é-tail")},
+					},
+				}},
+			},
+			wantErr: "etcd (Running, unhealthy: " + strings.Repeat("x", 124) + "...)",
 		},
 		{
 			name: "Running healthy and Finished services pass",
@@ -2745,6 +2990,9 @@ func TestLiveClientServicesHealthy(t *testing.T) {
 			srv.mu.Unlock()
 
 			err := cli.ServicesHealthy(ctx, ep)
+			if err != nil && !utf8.ValidString(err.Error()) {
+				t.Fatalf("error message is not valid UTF-8: %q", err.Error())
+			}
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -2754,8 +3002,29 @@ func TestLiveClientServicesHealthy(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
+			if tc.name == "multibyte health message truncates on a rune boundary" && strings.Contains(err.Error(), "é") {
+				t.Fatalf("expected multibyte rune to be excluded at boundary, got %q", err.Error())
+			}
 		})
 	}
+}
+
+// noCheckHealth is what Talos reports for a Running service without a health
+// check, such as dashboard: its health state is never initialized, so it is
+// Unknown with a zero LastChange (`talosctl services` shows HEALTH "?").
+func noCheckHealth() *machine.ServiceHealth {
+	return &machine.ServiceHealth{Unknown: true, LastChange: timestamppb.New(time.Time{})}
+}
+
+// pendingHealth is what Talos reports for a service with a health check
+// before its first check has run.
+func pendingHealth() *machine.ServiceHealth {
+	return &machine.ServiceHealth{Unknown: true, LastMessage: "Unknown", LastChange: timestamppb.Now()}
+}
+
+// checkedHealth is what Talos reports for a service whose health check has run.
+func checkedHealth(healthy bool, msg string) *machine.ServiceHealth {
+	return &machine.ServiceHealth{Healthy: healthy, LastMessage: msg, LastChange: timestamppb.Now()}
 }
 
 func TestUpgradeK8sDigestPinnedComponentsNotConverged(t *testing.T) {
@@ -3531,4 +3800,189 @@ func TestLiveClientEtcdAlarmList(t *testing.T) {
 			t.Fatalf("mutating EtcdAlarmDisarm reached server: %v", srv.calledMethods)
 		}
 	})
+}
+
+func TestCheckNodePostOpWorkerTargetOutsideEtcdDialSet(t *testing.T) {
+	pki := newTestPKI(t)
+	healthyServices := &machine.ServiceListResponse{
+		Messages: []*machine.ServiceList{{
+			Services: []*machine.ServiceInfo{
+				{Id: "dashboard", State: "Running", Health: noCheckHealth()},
+				{Id: "kubelet", State: "Running", Health: checkedHealth(true, "")},
+			},
+		}},
+	}
+
+	etcdSrv := &fakeMachineServer{
+		version:         "v1.14.8",
+		hostname:        "cp-1",
+		bootTime:        1700000100,
+		members:         []*machine.EtcdMember{{Id: 1, Hostname: "cp-1"}},
+		statusMember:    1,
+		statusLeader:    1,
+		serviceListResp: healthyServices,
+	}
+	etcdAddr := startFakeTalosServer(t, pki, etcdSrv)
+
+	workerBase := &fakeMachineServer{
+		version:         "v1.14.8",
+		hostname:        "worker-1",
+		bootTime:        1700000200,
+		serviceListResp: healthyServices,
+	}
+	workerHost := "127.0.0.2"
+	lis, err := net.Listen("tcp", workerHost+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(pki.srvTLS)))
+	workerSrv := &noForwardingMachineServer{fakeMachineServer: workerBase, localHost: workerHost}
+	machine.RegisterMachineServiceServer(grpcSrv, workerSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(func() {
+		grpcSrv.Stop()
+		_ = lis.Close()
+	})
+	workerAddr := lis.Addr().String()
+
+	factory := newLiveFactory(t, pki, nil)
+	checkK8sNodes := false
+	rec := &Reconciler{
+		ClientFactory: factory,
+		CheckK8sNodes: &checkK8sNodes,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	u := &v1alpha1.TalosUpgrade{ObjectMeta: metav1.ObjectMeta{Name: "op-worker", UID: "tu-uid-1"}}
+	auth := &authorizedContext{
+		request:       &v1alpha1.AccessRequest{ObjectMeta: metav1.ObjectMeta{UID: "ar-uid-1"}},
+		expiresAt:     time.Now().Add(time.Minute),
+		etcdEndpoints: []string{etcdAddr},
+	}
+	for range 3 {
+		if err := rec.checkNodePostOp(ctx, u, auth, "worker-1", workerAddr, "", "", "", nil); err != nil {
+			t.Fatalf("checkNodePostOp on out-of-etcd worker target: %v", err)
+		}
+	}
+	if got := workerSrv.rejectedCount(); got != 0 {
+		t.Fatalf("worker received %d forwarded RPCs; etcd probes must dial only etcd endpoints", got)
+	}
+	workerBase.mu.Lock()
+	workerMethods := slices.Clone(workerBase.calledMethods)
+	workerBase.mu.Unlock()
+	if !slices.Contains(workerMethods, "ServiceList") {
+		t.Fatalf("expected worker ServiceList to be answered locally, got %v", workerMethods)
+	}
+	for _, m := range workerMethods {
+		if m == "EtcdMemberList" || m == "EtcdStatus" {
+			t.Fatalf("worker must never receive etcd RPC %s, got %v", m, workerMethods)
+		}
+	}
+	etcdSrv.mu.Lock()
+	etcdMethods := slices.Clone(etcdSrv.calledMethods)
+	etcdSrv.mu.Unlock()
+	if !slices.Contains(etcdMethods, "EtcdMemberList") || !slices.Contains(etcdMethods, "EtcdStatus") {
+		t.Fatalf("expected etcd server to receive quorum probes, got %v", etcdMethods)
+	}
+}
+
+func TestClearFenceEvidenceRealClientServiceClassification(t *testing.T) {
+	pki := newTestPKI(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cases := []struct {
+		name       string
+		services   *machine.ServiceListResponse
+		wantHealth string
+		wantErrSub string
+		notInError string
+	}{
+		{
+			name: "dashboard no-check service is not reported unhealthy",
+			services: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "dashboard", State: "Running", Health: noCheckHealth()},
+						{Id: "kubelet", State: "Running", Health: checkedHealth(true, "")},
+					},
+				}},
+			},
+			wantHealth: "healthy",
+		},
+		{
+			name: "failed service still reported unhealthy without blaming dashboard",
+			services: &machine.ServiceListResponse{
+				Messages: []*machine.ServiceList{{
+					Services: []*machine.ServiceInfo{
+						{Id: "dashboard", State: "Running", Health: noCheckHealth()},
+						{Id: "kubelet", State: "Running", Health: checkedHealth(false, "crashlooping")},
+					},
+				}},
+			},
+			wantErrSub: "unhealthy",
+			notInError: "dashboard",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &fakeMachineServer{
+				version:         "v1.14.8",
+				hostname:        "cp-1",
+				bootTime:        1700000100,
+				members:         []*machine.EtcdMember{{Id: 1, Hostname: "cp-1"}},
+				statusMember:    1,
+				statusLeader:    1,
+				serviceListResp: tc.services,
+			}
+			addr := startFakeTalosServer(t, pki, srv)
+			factory := newLiveFactory(t, pki, nil)
+			fc := fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build()
+			rec := &Reconciler{Client: fc, APIReader: fc, ClientFactory: factory}
+			cfg := talos.GrantConfig{
+				Endpoints:     map[string]string{"cp-1": addr},
+				EtcdEndpoints: map[string]string{"cp-1": addr},
+			}
+			dispatchedAt := metav1.NewTime(time.Now().Add(-time.Minute))
+			target := &v1alpha1.TalosUpgrade{
+				ObjectMeta: metav1.ObjectMeta{Name: "upg-os", UID: "tu-uid-1"},
+				Spec: v1alpha1.TalosUpgradeSpec{
+					Operation: v1alpha1.TalosOperationUpgradeOS,
+					Nodes:     []string{"cp-1"},
+				},
+				Status: v1alpha1.TalosUpgradeStatus{
+					Phase: v1alpha1.TalosUpgradePhaseFailed,
+					Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+						Name:         "cp-1",
+						Endpoint:     addr,
+						Phase:        v1alpha1.TalosNodePhaseFailed,
+						DispatchedAt: &dispatchedAt,
+					}},
+				},
+			}
+			u := &v1alpha1.TalosUpgrade{ObjectMeta: metav1.ObjectMeta{Name: "clear-fence", UID: "cf-uid-1"}}
+			ar := &v1alpha1.AccessRequest{ObjectMeta: metav1.ObjectMeta{Name: "ar-1", UID: "ar-uid-1"}}
+			ev, err := rec.gatherClearFenceEvidence(ctx, u, ar, cfg, target)
+			if err != nil {
+				t.Fatalf("gatherClearFenceEvidence: %v", err)
+			}
+			if len(ev.Nodes) != 1 {
+				t.Fatalf("expected one fenced node, got %+v", ev.Nodes)
+			}
+			health := ev.Nodes[0].ServiceHealth
+			if tc.wantHealth != "" && health != tc.wantHealth {
+				t.Fatalf("ServiceHealth = %q, want %q", health, tc.wantHealth)
+			}
+			if tc.wantErrSub != "" && !strings.Contains(health, tc.wantErrSub) {
+				t.Fatalf("ServiceHealth = %q, want containing %q", health, tc.wantErrSub)
+			}
+			if tc.wantErrSub != "" && !strings.Contains(health, "kubelet") {
+				t.Fatalf("ServiceHealth = %q, want failed kubelet named", health)
+			}
+			if tc.notInError != "" && strings.Contains(health, tc.notInError) {
+				t.Fatalf("ServiceHealth = %q, must not blame %q", health, tc.notInError)
+			}
+		})
+	}
 }

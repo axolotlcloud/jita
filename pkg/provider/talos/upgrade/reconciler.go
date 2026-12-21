@@ -1372,25 +1372,6 @@ func resolvePinnedNodeEndpoint(u *v1alpha1.TalosUpgrade, idx int, auth *authoriz
 	return ep, nil
 }
 
-func mergeUniqueEndpoints(groups ...[]string) []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, g := range groups {
-		for _, ep := range g {
-			if ep == "" {
-				continue
-			}
-			if _, ok := seen[ep]; ok {
-				continue
-			}
-			seen[ep] = struct{}{}
-			out = append(out, ep)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
 func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, _ *authorizedContext) error {
 	if u.Spec.UpgradeOS == nil {
 		return fmt.Errorf("%w: upgradeOS spec is missing", errValidationFailed)
@@ -2352,27 +2333,12 @@ func (r *Reconciler) gatherClearFenceEvidence(
 	}
 	slices.Sort(etcdEndpoints)
 
-	var readerEndpoints []string
 	allowedByName := cfg.Endpoints
-	for _, fn := range fenced {
-		if allowedEP, ok := allowedByName[fn.name]; ok && (fn.endpoint == "" || fn.endpoint == allowedEP) {
-			readerEndpoints = append(readerEndpoints, allowedEP)
-		}
-	}
-	readerEndpoints = mergeUniqueEndpoints(readerEndpoints, etcdEndpoints)
 
 	now := r.now().UTC().Truncate(time.Second)
 	expiresAt := now.Add(clearFenceEvidenceTimeout)
 	opCtx, cancel := context.WithTimeout(ctx, clearFenceEvidenceTimeout)
 	defer cancel()
-
-	// Strictly read-only os:reader certificate scoped only to grant endpoints.
-	cn := r.commonName(u, ar.UID, "clear-fence-evidence")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, expiresAt, readerEndpoints, cfg.ServerCAPEM())
-	if err != nil {
-		return nil, fmt.Errorf("create os:reader client for ClearFence evidence: %w", err)
-	}
-	defer cleanup()
 
 	ev := &v1alpha1.TalosClearFenceEvidence{
 		TargetUpgrade:    target.Name,
@@ -2385,7 +2351,14 @@ func (r *Reconciler) gatherClearFenceEvidence(
 	var etcdHealth EtcdHealth
 	var etcdErr error
 	if len(etcdEndpoints) > 0 {
-		etcdHealth, etcdErr = cli.EtcdHealth(opCtx, etcdEndpoints)
+		// Strictly read-only os:reader client dialing only etcd endpoints.
+		etcdCN := r.commonName(u, ar.UID, "clear-fence-evidence-etcd")
+		etcdCli, etcdCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, etcdCN, expiresAt, etcdEndpoints, cfg.ServerCAPEM())
+		if err != nil {
+			return nil, fmt.Errorf("create os:reader client for ClearFence etcd evidence: %w", err)
+		}
+		defer etcdCleanup()
+		etcdHealth, etcdErr = etcdCli.EtcdHealth(opCtx, etcdEndpoints)
 		if etcdErr != nil {
 			errStr := "error: " + truncateMessage(etcdErr.Error())
 			ev.EtcdMembership = errStr
@@ -2444,12 +2417,18 @@ func (r *Reconciler) gatherClearFenceEvidence(
 		} else {
 			ep := allowedEP
 			ne.Endpoint = ep
-			if ver, vErr := cli.NodeVersion(opCtx, ep); vErr != nil {
+			// Direct target-only os:reader client for this node's probes.
+			nodeCN := r.commonName(u, ar.UID, "clear-fence-evidence")
+			nodeCli, nodeCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, nodeCN, expiresAt, []string{ep}, cfg.ServerCAPEM())
+			if err != nil {
+				return nil, fmt.Errorf("create os:reader client for ClearFence node %s: %w", fn.name, err)
+			}
+			if ver, vErr := nodeCli.NodeVersion(opCtx, ep); vErr != nil {
 				ne.TalosVersion = "error: " + truncateMessage(vErr.Error())
 			} else {
 				ne.TalosVersion = ver
 			}
-			if proof, pErr := cli.NodeBootProof(opCtx, ep); pErr != nil {
+			if proof, pErr := nodeCli.NodeBootProof(opCtx, ep); pErr != nil {
 				ne.PostBootID = "error: " + truncateMessage(pErr.Error())
 			} else {
 				ne.PostBootID = proof.BootID
@@ -2471,11 +2450,12 @@ func (r *Reconciler) gatherClearFenceEvidence(
 					}
 				}
 			}
-			if sErr := cli.ServicesHealthy(opCtx, ep); sErr != nil {
+			if sErr := nodeCli.ServicesHealthy(opCtx, ep); sErr != nil {
 				ne.ServiceHealth = "unhealthy: " + truncateMessage(sErr.Error())
 			} else {
 				ne.ServiceHealth = "healthy"
 			}
+			nodeCleanup()
 		}
 
 		if _, isEtcd := etcdEndpointSet[ne.Endpoint]; isEtcd {
@@ -3135,38 +3115,26 @@ func (r *Reconciler) gatherRollbackEvidence(
 	targetEndpoint := versions.NodeEndpoint
 
 	etcdMap := cfg.EffectiveEtcdEndpoints()
-	etcdEndpoints := make([]string, 0, len(etcdMap))
-	for _, n := range talos.SortedEndpointNames(etcdMap) {
-		etcdEndpoints = append(etcdEndpoints, etcdMap[n])
-	}
-	slices.Sort(etcdEndpoints)
-
 	otherNodes, otherEtcdEndpoints, targetIsEtcdMember, targetEtcdEndpoint := rollbackPeerAndEtcdTargets(targetNode, targetEndpoint, cfg.Endpoints, etcdMap)
 	if len(otherEtcdEndpoints) == 0 {
 		return nil, fmt.Errorf("cannot preserve etcd quorum without %s: no other etcd endpoints configured", targetNode), nil
 	}
-
-	allGrantEPs := make([]string, 0, len(cfg.Endpoints))
-	for _, n := range talos.SortedEndpointNames(cfg.Endpoints) {
-		allGrantEPs = append(allGrantEPs, cfg.Endpoints[n])
-	}
-	readerEndpoints := mergeUniqueEndpoints(allGrantEPs, etcdEndpoints)
 
 	now := r.now().UTC().Truncate(time.Second)
 	expiresAt := now.Add(clearFenceEvidenceTimeout)
 	opCtx, cancel := context.WithTimeout(ctx, clearFenceEvidenceTimeout)
 	defer cancel()
 
-	// Strictly read-only os:reader certificate scoped only to grant endpoints.
-	cn := r.commonName(u, ar.UID, "rollback-evidence")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, expiresAt, readerEndpoints, cfg.ServerCAPEM())
+	// Strictly read-only os:reader client dialing only the target node.
+	targetCN := r.commonName(u, ar.UID, "rollback-evidence")
+	targetCli, targetCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, targetCN, expiresAt, []string{targetEndpoint}, cfg.ServerCAPEM())
 	if err != nil {
 		return nil, nil, fmt.Errorf("create os:reader client for Rollback evidence: %w", err)
 	}
-	defer cleanup()
+	defer targetCleanup()
 
 	// 1. Verify target node currently runs the UpgradeOS target version.
-	liveVerRaw, err := cli.NodeVersion(opCtx, targetEndpoint)
+	liveVerRaw, err := targetCli.NodeVersion(opCtx, targetEndpoint)
 	if err != nil {
 		return nil, fmt.Errorf("read Talos version on %s (%s): %w", targetNode, targetEndpoint, err), nil
 	}
@@ -3181,7 +3149,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 
 	// 2. Capture target node boot proof and verify both hostname and stable
 	// hardware UUID match the machine that target UpgradeOS upgraded.
-	bootProof, err := cli.NodeBootProof(opCtx, targetEndpoint)
+	bootProof, err := targetCli.NodeBootProof(opCtx, targetEndpoint)
 	if err != nil {
 		return nil, fmt.Errorf("read boot proof on %s (%s): %w", targetNode, targetEndpoint, err), nil
 	}
@@ -3202,12 +3170,19 @@ func (r *Reconciler) gatherRollbackEvidence(
 
 	// 3. Probe target node's own services for read-only evidence (may be unhealthy).
 	targetServiceHealth := "healthy"
-	if sErr := cli.ServicesHealthy(opCtx, targetEndpoint); sErr != nil {
+	if sErr := targetCli.ServicesHealthy(opCtx, targetEndpoint); sErr != nil {
 		targetServiceHealth = "unhealthy: " + truncateMessage(sErr.Error())
 	}
 
-	// 4. Verify etcd keeps quorum strictly WITHOUT the target node.
-	otherEtcd, err := cli.EtcdHealth(opCtx, otherEtcdEndpoints)
+	// 4. Verify etcd keeps quorum strictly WITHOUT the target node using an
+	// etcd-only os:reader client so worker peers never receive forwarded etcd RPCs.
+	etcdCN := r.commonName(u, ar.UID, "rollback-evidence-etcd")
+	etcdCli, etcdCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, etcdCN, expiresAt, otherEtcdEndpoints, cfg.ServerCAPEM())
+	if err != nil {
+		return nil, nil, fmt.Errorf("create os:reader client for Rollback etcd evidence: %w", err)
+	}
+	defer etcdCleanup()
+	otherEtcd, err := etcdCli.EtcdHealth(opCtx, otherEtcdEndpoints)
 	if err != nil {
 		return nil, fmt.Errorf("etcd health check without %s failed: %w", targetNode, err), nil
 	}
@@ -3245,7 +3220,13 @@ func (r *Reconciler) gatherRollbackEvidence(
 	}
 	for _, peerName := range otherNames {
 		peerEP := otherNodes[peerName]
-		if sErr := cli.ServicesHealthy(opCtx, peerEP); sErr != nil {
+		peerCN := r.commonName(u, ar.UID, "rollback-evidence")
+		peerCli, peerCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, peerCN, expiresAt, []string{peerEP}, cfg.ServerCAPEM())
+		if err != nil {
+			return nil, fmt.Errorf("create os:reader client for Rollback peer %s: %w", peerName, err), nil
+		}
+		if sErr := peerCli.ServicesHealthy(opCtx, peerEP); sErr != nil {
+			peerCleanup()
 			return nil, fmt.Errorf("other node %s (%s) services unhealthy: %w", peerName, peerEP, sErr), nil
 		}
 		pe := v1alpha1.TalosRollbackPeerEvidence{
@@ -3253,9 +3234,10 @@ func (r *Reconciler) gatherRollbackEvidence(
 			Endpoint:      peerEP,
 			ServiceHealth: "healthy",
 		}
-		if ver, vErr := cli.NodeVersion(opCtx, peerEP); vErr == nil {
+		if ver, vErr := peerCli.NodeVersion(opCtx, peerEP); vErr == nil {
 			pe.TalosVersion = ver
 		}
+		peerCleanup()
 		if _, isEtcd := otherEtcdSet[peerEP]; isEtcd {
 			if st, ok := otherEtcd.EndpointStatus[peerEP]; ok && st != "" {
 				pe.EtcdHealth = truncateMessage(st)
@@ -3318,20 +3300,14 @@ func (r *Reconciler) checkRollbackClusterHealth(
 		return fmt.Errorf("cannot preserve etcd quorum without %s: no other etcd endpoints configured", targetNode)
 	}
 
-	otherNodeEPs := make([]string, 0, len(otherNodes))
-	for _, name := range talos.SortedEndpointNames(otherNodes) {
-		otherNodeEPs = append(otherNodeEPs, otherNodes[name])
-	}
-	readerEndpoints := mergeUniqueEndpoints(otherNodeEPs, otherEtcdEndpoints)
-
-	cn := r.commonName(u, auth.request.UID, "rollback-health")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, readerEndpoints, auth.cfg.ServerCAPEM())
+	etcdCN := r.commonName(u, auth.request.UID, "rollback-health-etcd")
+	etcdCli, etcdCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, etcdCN, auth.expiresAt, otherEtcdEndpoints, auth.cfg.ServerCAPEM())
 	if err != nil {
-		return fmt.Errorf("rollback health check client: %w", err)
+		return fmt.Errorf("rollback health etcd check client: %w", err)
 	}
-	defer cleanup()
+	defer etcdCleanup()
 
-	etcd, err := cli.EtcdHealth(opCtx, otherEtcdEndpoints)
+	etcd, err := etcdCli.EtcdHealth(opCtx, otherEtcdEndpoints)
 	if err != nil {
 		return fmt.Errorf("etcd health check without %s failed: %w", targetNode, err)
 	}
@@ -3341,9 +3317,16 @@ func (r *Reconciler) checkRollbackClusterHealth(
 
 	for _, peerName := range talos.SortedEndpointNames(otherNodes) {
 		peerEP := otherNodes[peerName]
-		if err := cli.ServicesHealthy(opCtx, peerEP); err != nil {
+		peerCN := r.commonName(u, auth.request.UID, "rollback-health")
+		peerCli, peerCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, peerCN, auth.expiresAt, []string{peerEP}, auth.cfg.ServerCAPEM())
+		if err != nil {
+			return fmt.Errorf("rollback health check client for %s: %w", peerName, err)
+		}
+		if err := peerCli.ServicesHealthy(opCtx, peerEP); err != nil {
+			peerCleanup()
 			return fmt.Errorf("other node %s (%s) services unhealthy: %w", peerName, peerEP, err)
 		}
+		peerCleanup()
 	}
 
 	if r.checkK8sNodes() {
@@ -3891,6 +3874,12 @@ func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, n
 	return true, cli.Reboot(rpcCtx, endpoint, mode)
 }
 
+// checkClusterHealth checks etcd quorum and Kubernetes node readiness. The
+// reader client dials only etcd endpoints so a targeted worker endpoint never
+// receives forwarded etcd RPCs. Target Talos services are verified after a
+// Reboot or UpgradeOS dispatch, not as a mandatory pre-flight gate, so a
+// Ready-but-service-degraded node can still be repaired and a same-version
+// UpgradeOS no-op is not blocked.
 func (r *Reconciler) checkClusterHealth(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
 	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
 	if err != nil {
@@ -4055,16 +4044,27 @@ func (r *Reconciler) checkNodePostOp(
 	}
 	defer cancel()
 
-	readerEndpoints := mergeUniqueEndpoints([]string{endpoint}, auth.etcdEndpoints)
-	cn := r.commonName(u, auth.request.UID, "verify")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, readerEndpoints, auth.cfg.ServerCAPEM())
+	// Node-local RPCs use a direct target-only os:reader client. Talos's SDK
+	// round-robins RPCs over dial endpoints, and a worker's apid rejects
+	// forwarding with PermissionDenied, so mixing worker and etcd endpoints in
+	// one dial set could miss healthy etcd voters. Keep the etcd probe on its
+	// own etcd-only reader client with the same grant deadline and server CA.
+	targetCN := r.commonName(u, auth.request.UID, "verify")
+	targetCli, targetCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, targetCN, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return err
 	}
-	defer cleanup()
+	defer targetCleanup()
+
+	etcdCN := r.commonName(u, auth.request.UID, "verify-etcd")
+	etcdCli, etcdCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, etcdCN, auth.expiresAt, auth.etcdEndpoints, auth.cfg.ServerCAPEM())
+	if err != nil {
+		return err
+	}
+	defer etcdCleanup()
 
 	if preBootID != "" {
-		postProof, err := cli.NodeBootProof(opCtx, endpoint)
+		postProof, err := targetCli.NodeBootProof(opCtx, endpoint)
 		if err != nil {
 			return err
 		}
@@ -4086,7 +4086,7 @@ func (r *Reconciler) checkNodePostOp(
 	}
 
 	if expectedVersion != nil {
-		verRaw, err := cli.NodeVersion(opCtx, endpoint)
+		verRaw, err := targetCli.NodeVersion(opCtx, endpoint)
 		if err != nil {
 			return err
 		}
@@ -4099,11 +4099,11 @@ func (r *Reconciler) checkNodePostOp(
 		}
 	}
 
-	if err := cli.ServicesHealthy(opCtx, endpoint); err != nil {
+	if err := targetCli.ServicesHealthy(opCtx, endpoint); err != nil {
 		return err
 	}
 
-	etcd, err := cli.EtcdHealth(opCtx, auth.etcdEndpoints)
+	etcd, err := etcdCli.EtcdHealth(opCtx, auth.etcdEndpoints)
 	if err != nil {
 		return err
 	}

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	cosiapi "github.com/cosi-project/runtime/api/v1alpha1"
 	"github.com/cosi-project/runtime/pkg/safe"
@@ -1418,13 +1419,8 @@ func (c *liveClient) ServicesHealthy(ctx context.Context, endpoint string) error
 	for _, msg := range resp.GetMessages() {
 		for _, svc := range msg.GetServices() {
 			totalServices++
-			state := svc.GetState()
-			if state != "Running" && state != "Finished" {
-				unhealthy = append(unhealthy, fmt.Sprintf("%s (%s)", svc.GetId(), state))
-				continue
-			}
-			if svc.GetHealth() != nil && !svc.GetHealth().GetHealthy() {
-				unhealthy = append(unhealthy, fmt.Sprintf("%s (%s)", svc.GetId(), state))
+			if problem := serviceHealthProblem(svc); problem != "" {
+				unhealthy = append(unhealthy, fmt.Sprintf("%s (%s)", svc.GetId(), problem))
 			}
 		}
 	}
@@ -1435,6 +1431,65 @@ func (c *liveClient) ServicesHealthy(ctx context.Context, endpoint string) error
 		return fmt.Errorf("unhealthy services on %s: %s", endpoint, strings.Join(unhealthy, ", "))
 	}
 	return nil
+}
+
+// maxServiceHealthMessageBytes bounds the Talos health message quoted per
+// service so a long check error cannot bloat status messages.
+const maxServiceHealthMessageBytes = 128
+
+// truncateServiceHealthMessage truncates msg to at most maxServiceHealthMessageBytes
+// bytes without splitting a UTF-8 rune, then appends "...".
+func truncateServiceHealthMessage(msg string) string {
+	if len(msg) <= maxServiceHealthMessageBytes {
+		return msg
+	}
+	cut := maxServiceHealthMessageBytes - len("...")
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + "..."
+}
+
+// serviceHealthProblem returns why a Talos service counts as unhealthy, or ""
+// when it is healthy.
+//
+// Talos reports health as Unknown whenever its health state holds no result
+// (machined's health.Status.AsProto sets Unknown to Healthy == nil, and
+// Healthy to false). That covers two cases:
+//   - The known checkless dashboard service never initializes its health
+//     state, so a Running dashboard reports Unknown with a valid zero
+//     LastChange (Go's zero time, year 1). `talosctl services` shows it as
+//     HEALTH "?". Only that exact verified tuple is exempt; checked or
+//     unclassified services reporting the same tuple before State.Init() runs
+//     still count as pending.
+//   - Services with a health check initialize their state with
+//     LastChange = now and LastMessage "Unknown" until the first check runs.
+//     These are not healthy yet.
+func serviceHealthProblem(svc *machineapi.ServiceInfo) string {
+	if svc == nil {
+		return "missing service record"
+	}
+	state := svc.GetState()
+	if state == "" {
+		return "missing state"
+	}
+	if state != "Running" && state != "Finished" {
+		return state
+	}
+	health := svc.GetHealth()
+	if health == nil || health.GetHealthy() {
+		return ""
+	}
+	if health.GetUnknown() {
+		if lc := health.GetLastChange(); state == "Running" && svc.GetId() == "dashboard" && lc != nil && lc.CheckValid() == nil && lc.AsTime().IsZero() {
+			return ""
+		}
+		return state + ", health check pending"
+	}
+	if msg := health.GetLastMessage(); msg != "" {
+		return state + ", unhealthy: " + truncateServiceHealthMessage(msg)
+	}
+	return state + ", unhealthy"
 }
 
 // UpgradeOS invokes Talos MachineClient.Upgrade on a single node with hardcoded

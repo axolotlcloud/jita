@@ -6,7 +6,7 @@ This document describes what jita's components can do, how admission policies an
 
 - Runs in `jita-system`, isolated from `AccessRequest` objects in `jita`.
 - Reads and watches `AccessRequest` objects in `jita` and updates only their `status` subresource. It cannot create, update, patch, or delete `AccessRequest` specs, and it uses no finalizers.
-- Manages leader-election `Lease` objects (`coordination.k8s.io/leases`) and leader-election `events` strictly within `jita-system`, supporting rolling updates and multi-replica HA deployments.
+- Manages leader-election `Lease` objects (`coordination.k8s.io/leases`) and leader-election `events` strictly within `jita-system`, supporting rolling updates and multi-replica HA deployments. With the same permission it creates `jita-web`'s empty `jita-web-notifications` `Lease` when it's missing, so `jita-web` never needs `create` on `Lease` objects.
 - Reads and watches `AccessProvider` and `IdentitySource` registrations and copies accepted bindings into `AccessCatalog.status.providers` and `AccessCatalog.status.sources`, enforced by the `jita-accesscatalog-status` `ValidatingAdmissionPolicy`.
 - Validates the configuration of `kubernetes` grants and writes per-grant `Accepted` conditions to the `kubernetes` `AccessProvider.status` only (`resourceNames: [kubernetes]`).
 - Reads and watches the `default` `AccessCatalog`, re-reconciling every `AccessRequest` when it changes.
@@ -123,7 +123,7 @@ The [opt-in Talos break-glass grant](providers.md#break-glass-talos-administrati
 
 ## Approvals and identity source trust
 
-`jita-web`'s `ServiceAccount` can read `AccessRequest`, `AccessCatalog`, and `AccessProvider` objects, update `accessrequests/status`, and `get`/`update` the single pre-created `jita-web-notifications` `Lease` in `jita-system` (via `resourceNames`, with no `create` or access to other `Lease` objects) for best-effort single-leader notification delivery (10s graceful drain deadline plus a separate 5s Lease release budget), nothing else: no `AccessRequest` spec or metadata writes, no RBAC objects, no `bind`, and no `Secret` objects beyond the one mounted into its pod. All grant power stays with the provider controller.
+`jita-web`'s `ServiceAccount` can read `AccessRequest`, `AccessCatalog`, and `AccessProvider` objects, update `accessrequests/status`, and `get`/`update` the single `jita-web-notifications` `Lease` in `jita-system` (via `resourceNames`, with no `create` or access to other `Lease` objects; `jita-controller` creates that `Lease`, because RBAC can't limit `create` to one name, and `create` on every `Lease` in `jita-system` would let `jita-web` create the controllers' leader-election `Lease` objects first and hold them) for best-effort single-leader notification delivery (10s graceful drain deadline plus a separate 5s Lease release budget), nothing else: no `AccessRequest` spec or metadata writes, no RBAC objects, no `bind`, and no `Secret` objects beyond the one mounted into its pod. All grant power stays with the provider controller.
 
 The admission policy and controller cannot directly verify that a person signed in or that they signed in recently; they trust each registered `IdentitySource` `ServiceAccount` (such as `jita-web`) to attest both. Anything that holds that `ServiceAccount`'s token can approve any request allowed for its registered sources in the catalog, in the name of any listed approver and without a fresh sign-in, including `target: None` grants.
 
