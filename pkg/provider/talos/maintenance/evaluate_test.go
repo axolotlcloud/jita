@@ -391,6 +391,7 @@ func service(ns, name string) *corev1.Service {
 func healthyObjects() []client.Object {
 	two := int32(2)
 	one := intstr.FromInt32(1)
+	controller := true
 	mirror := func(nodeName string) *corev1.Pod {
 		p := readyPod("kube-system", "kube-apiserver-"+nodeName, nodeName, map[string]string{"k8s-app": "kube-apiserver"}, nil)
 		p.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "x"}
@@ -424,7 +425,8 @@ func healthyObjects() []client.Object {
 		readyPod("kube-system", "coredns-2", "cp-2", map[string]string{"k8s-app": "kube-dns"}, ctrlOwner("ReplicaSet", "coredns-rs")),
 		&policyv1.PodDisruptionBudget{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "rook-ceph-osd", Generation: 1,
-				OwnerReferences: []metav1.OwnerReference{{APIVersion: "ceph.rook.io/v1", Kind: "CephCluster", Name: "rook-ceph", UID: "cephcluster-uid"}}},
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "ceph.rook.io/v1", Kind: "CephCluster", Name: "rook-ceph", UID: "cephcluster-uid", Controller: &controller}}},
+			Spec:   policyv1.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "rook-ceph-osd"}}},
 			Status: policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1},
 		},
 		&policyv1.PodDisruptionBudget{

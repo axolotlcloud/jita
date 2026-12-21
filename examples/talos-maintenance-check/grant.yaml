@@ -20,9 +20,13 @@
       ceph:
         namespace: rook-ceph
         cluster: rook-ceph
-        # Exact matchers that bind Ceph metrics to this cluster/exporter.
+        # Exact matchers that bind Ceph metrics to this cluster. The label must
+        # be stable and cluster-unique: use a scrape-relabeled Ceph FSID (shown
+        # here as ceph_cluster), not a shared job label. Do not pin the mgr Pod
+        # IP (instance); it changes on mgr failover and the Ceph gates then go
+        # Unknown.
         metricSelector:
-          instance: 10.0.0.21:9283
+          ceph_cluster: prod
         osds:
           cp-1: [0, 1, 2]
           cp-2: [3, 4, 5]

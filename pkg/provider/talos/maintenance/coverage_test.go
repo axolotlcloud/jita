@@ -310,21 +310,25 @@ func TestOSDPodsHonourIndependentBudgets(t *testing.T) {
 	}
 	t.Run("sole verified Rook budget is a handoff prerequisite", func(t *testing.T) {
 		f := newFixture()
+		clearDefaultOSDPDBSelector(f)
 		f.objs = append(f.objs, osdBudget("rook-ceph-osd-host-cp-1", 0, true))
 		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGatePass, "Rook OSD budget handoff")
 	})
 	t.Run("second zero budget blocks", func(t *testing.T) {
 		f := newFixture()
+		clearDefaultOSDPDBSelector(f)
 		f.objs = append(f.objs, osdBudget("rook-ceph-osd-host-cp-1", 0, true), osdBudget("storage-guard", 0, false))
 		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "overlapping PDBs")
 	})
 	t.Run("second budget with slack still overlaps", func(t *testing.T) {
 		f := newFixture()
+		clearDefaultOSDPDBSelector(f)
 		f.objs = append(f.objs, osdBudget("rook-ceph-osd-host-cp-1", 0, true), osdBudget("storage-guard", 3, false))
 		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "overlapping PDBs")
 	})
 	t.Run("stale CephCluster owner UID is not exempt", func(t *testing.T) {
 		f := newFixture()
+		clearDefaultOSDPDBSelector(f)
 		b := osdBudget("rook-ceph-osd-host-cp-1", 0, true)
 		b.OwnerReferences[0].UID = "previous-cephcluster-uid"
 		f.objs = append(f.objs, b)
@@ -332,7 +336,65 @@ func TestOSDPodsHonourIndependentBudgets(t *testing.T) {
 	})
 	t.Run("lookalike name without Rook ownership still applies", func(t *testing.T) {
 		f := newFixture()
+		clearDefaultOSDPDBSelector(f)
 		f.objs = append(f.objs, osdBudget("rook-ceph-osd-custom", 0, false))
 		expectGate(t, f.run(t), pre, "target-pods", v1alpha1.TalosGateFail, "blocked by PDB rook-ceph-osd-custom")
+	})
+}
+
+func clearDefaultOSDPDBSelector(f *fixture) {
+	for _, o := range f.objs {
+		if b, ok := o.(*policyv1.PodDisruptionBudget); ok && b.Namespace == "rook-ceph" && b.Name == "rook-ceph-osd" {
+			b.Spec.Selector = nil
+		}
+	}
+}
+
+func defaultOSDPDB(f *fixture) *policyv1.PodDisruptionBudget {
+	for _, o := range f.objs {
+		if b, ok := o.(*policyv1.PodDisruptionBudget); ok && b.Namespace == "rook-ceph" && b.Name == "rook-ceph-osd" {
+			return b
+		}
+	}
+	panic("default OSD PDB not found")
+}
+
+// rook-pdbs trusts the default OSD budget only when it is controlled by the
+// live CephCluster UID and its selector covers observed OSD Pods.
+func TestRookPDBGateRequiresLiveOwnershipAndOSDSelector(t *testing.T) {
+	t.Run("valid default owned by live CephCluster", func(t *testing.T) {
+		f := newFixture()
+		expectGate(t, f.run(t), pre, "rook-pdbs", v1alpha1.TalosGatePass, "controlled by live CephCluster rook-ceph")
+		expectGate(t, f.run(t), restore, "rook-pdbs", v1alpha1.TalosGatePass, "covers all 1 observed OSD Pods")
+	})
+	t.Run("leftover budget from a replaced CephCluster", func(t *testing.T) {
+		f := newFixture()
+		b := defaultOSDPDB(f)
+		b.OwnerReferences[0].UID = "previous-cephcluster-uid"
+		expectGate(t, f.run(t), pre, "rook-pdbs", v1alpha1.TalosGateUnknown, "not controlled by live CephCluster")
+	})
+	t.Run("owner reference is not the controller", func(t *testing.T) {
+		f := newFixture()
+		b := defaultOSDPDB(f)
+		b.OwnerReferences[0].Controller = nil
+		expectGate(t, f.run(t), pre, "rook-pdbs", v1alpha1.TalosGateUnknown, "not controlled by live CephCluster")
+	})
+	t.Run("same-name budget selects unrelated Pods", func(t *testing.T) {
+		f := newFixture()
+		b := defaultOSDPDB(f)
+		b.OwnerReferences = nil
+		b.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "unrelated"}}
+		expectGate(t, f.run(t), pre, "rook-pdbs", v1alpha1.TalosGateUnknown, "not controlled by live CephCluster")
+	})
+	t.Run("owned budget with nonmatching selector", func(t *testing.T) {
+		f := newFixture()
+		b := defaultOSDPDB(f)
+		b.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "unrelated"}}
+		expectGate(t, f.run(t), pre, "rook-pdbs", v1alpha1.TalosGateUnknown, "selector does not cover OSD Pods")
+	})
+	t.Run("nil selector cannot establish OSD coverage", func(t *testing.T) {
+		f := newFixture()
+		defaultOSDPDB(f).Spec.Selector = nil
+		expectGate(t, f.run(t), pre, "rook-pdbs", v1alpha1.TalosGateUnknown, "has no selector")
 	})
 }

@@ -1420,7 +1420,7 @@ func gateRookPDBs(s *snapshot) outcome {
 		return unknown(err)
 	}
 	var hostPDBs []string
-	found := false
+	var defaultPDB *policyv1.PodDisruptionBudget
 	for i := range pdbs {
 		p := &pdbs[i]
 		if p.Namespace != s.cfg.Ceph.Namespace {
@@ -1430,22 +1430,58 @@ func gateRookPDBs(s *snapshot) outcome {
 			hostPDBs = append(hostPDBs, p.Name)
 		}
 		if p.Name == "rook-ceph-osd" {
-			found = true
-			if p.Status.ObservedGeneration != p.Generation {
-				return fail("PDB rook-ceph-osd status is stale (observedGeneration %d != generation %d)", p.Status.ObservedGeneration, p.Generation)
-			}
-			if p.Status.DisruptionsAllowed < 1 {
-				return fail("PDB rook-ceph-osd allows %d disruptions", p.Status.DisruptionsAllowed)
-			}
+			defaultPDB = p
 		}
 	}
 	if len(hostPDBs) > 0 {
 		return fail("Rook per-host OSD PDBs exist (an OSD is down or draining): %s", summarize(hostPDBs))
 	}
-	if !found {
+	if defaultPDB == nil {
 		return fail("default PDB %s/rook-ceph-osd not found", s.cfg.Ceph.Namespace)
 	}
-	return pass("default OSD PDB allows a disruption; no per-host OSD PDBs")
+	owned, err := rookOSDBudgetOwner(s, defaultPDB)
+	if err != nil {
+		return unknown(fmt.Errorf("cannot verify default PDB %s/rook-ceph-osd is controlled by live CephCluster %s: %w", s.cfg.Ceph.Namespace, s.cfg.Ceph.Cluster, err))
+	}
+	if !owned {
+		return unknown(fmt.Errorf("default PDB %s/rook-ceph-osd is not controlled by live CephCluster %s", s.cfg.Ceph.Namespace, s.cfg.Ceph.Cluster))
+	}
+	if defaultPDB.Spec.Selector == nil {
+		return unknown(fmt.Errorf("default PDB %s/rook-ceph-osd has no selector; cannot establish coverage of OSD Pods", s.cfg.Ceph.Namespace))
+	}
+	sel, err := metav1.LabelSelectorAsSelector(defaultPDB.Spec.Selector)
+	if err != nil {
+		return unknown(fmt.Errorf("default PDB %s/rook-ceph-osd has invalid selector: %w", s.cfg.Ceph.Namespace, err))
+	}
+	pods, err := s.Pods()
+	if err != nil {
+		return unknown(err)
+	}
+	var uncovered []string
+	osdPods := 0
+	for i := range pods {
+		p := &pods[i]
+		if p.Namespace != s.cfg.Ceph.Namespace || isTerminated(p) || p.Labels["app"] != "rook-ceph-osd" {
+			continue
+		}
+		osdPods++
+		if !sel.Matches(labels.Set(p.Labels)) {
+			uncovered = append(uncovered, p.Name)
+		}
+	}
+	if osdPods == 0 {
+		return unknown(fmt.Errorf("default PDB %s/rook-ceph-osd selector coverage cannot be established: no OSD Pods observed", s.cfg.Ceph.Namespace))
+	}
+	if len(uncovered) > 0 {
+		return unknown(fmt.Errorf("default PDB %s/rook-ceph-osd selector does not cover OSD Pods: %s", s.cfg.Ceph.Namespace, summarize(uncovered)))
+	}
+	if defaultPDB.Status.ObservedGeneration != defaultPDB.Generation {
+		return fail("PDB rook-ceph-osd status is stale (observedGeneration %d != generation %d)", defaultPDB.Status.ObservedGeneration, defaultPDB.Generation)
+	}
+	if defaultPDB.Status.DisruptionsAllowed < 1 {
+		return fail("PDB rook-ceph-osd allows %d disruptions", defaultPDB.Status.DisruptionsAllowed)
+	}
+	return pass("default OSD PDB is controlled by live CephCluster %s, covers all %d observed OSD Pods, and allows a disruption; no per-host OSD PDBs", s.cfg.Ceph.Cluster, osdPods)
 }
 
 // --- CloudNativePG ---
@@ -2264,24 +2300,24 @@ func gateWebhooks(offTargetOnly bool) func(*snapshot) outcome {
 //   - Healthy Pods conservatively consume shared DisruptionsAllowed across target Pods.
 //   - Unready Pods obey UnhealthyPodEvictionPolicy (AlwaysAllow vs default IfHealthyBudget).
 //
-// isRookOSDBudget reports whether b is one of the OSD budgets Rook manages
+// rookOSDBudgetOwner reports whether b is one of the OSD budgets Rook manages
 // (rook-ceph-osd and its per-failure-domain variants), identified by the
 // ceph.rook.io/v1 API, a controller owner reference, and the UID of the live
 // configured CephCluster.
-func isRookOSDBudget(s *snapshot, b *policyv1.PodDisruptionBudget) bool {
+func rookOSDBudgetOwner(s *snapshot, b *policyv1.PodDisruptionBudget) (bool, error) {
 	if s.cfg.Ceph == nil || b.Namespace != s.cfg.Ceph.Namespace {
-		return false
+		return false, nil
 	}
 	if b.Name != "rook-ceph-osd" && !strings.HasPrefix(b.Name, "rook-ceph-osd-") {
-		return false
+		return false, nil
 	}
 	cluster, err := liveCephCluster(s)
 	if err != nil {
-		return false
+		return false, err
 	}
 	liveUID := cluster.GetUID()
 	if liveUID == "" {
-		return false
+		return false, fmt.Errorf("live CephCluster %s/%s has no UID", s.cfg.Ceph.Namespace, s.cfg.Ceph.Cluster)
 	}
 	for _, o := range b.OwnerReferences {
 		if o.Controller == nil || !*o.Controller {
@@ -2292,10 +2328,16 @@ func isRookOSDBudget(s *snapshot, b *policyv1.PodDisruptionBudget) bool {
 			continue
 		}
 		if o.Kind == "CephCluster" && o.Name == s.cfg.Ceph.Cluster && o.UID != "" && o.UID == liveUID {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
+}
+
+// isRookOSDBudget reports whether b is one of the OSD budgets Rook manages.
+func isRookOSDBudget(s *snapshot, b *policyv1.PodDisruptionBudget) bool {
+	ok, err := rookOSDBudgetOwner(s, b)
+	return err == nil && ok
 }
 
 func gateTargetPods(s *snapshot) outcome {
