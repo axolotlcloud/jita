@@ -14,11 +14,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/axolotlcloud/jita/internal/web"
@@ -72,6 +75,64 @@ func TestWebNotificationLeaseEnsure(t *testing.T) {
 	}
 	if got.Spec.HolderIdentity == nil || *got.Spec.HolderIdentity != holder || len(got.Labels) != 0 {
 		t.Errorf("existing Lease changed: holder=%v labels=%v", got.Spec.HolderIdentity, got.Labels)
+	}
+
+	// A concurrent replica created the Lease between this replica's Get and
+	// Create; AlreadyExists is a normal race and not an error.
+	empty := fake.NewClientBuilder().WithScheme(scheme).Build()
+	w = &WebNotificationLease{Reader: empty, Writer: createAlreadyExistsClient{Client: empty}, Key: key}
+	created, err = w.Ensure(ctx)
+	if err != nil || created {
+		t.Fatalf("Ensure when a concurrent create won = (%v, %v), want (false, nil)", created, err)
+	}
+}
+
+type createAlreadyExistsClient struct {
+	client.Client
+}
+
+func (createAlreadyExistsClient) Create(context.Context, client.Object, ...client.CreateOption) error {
+	return apierrors.NewAlreadyExists(schema.GroupResource{Group: coordinationv1.GroupName, Resource: "leases"}, DefaultWebNotificationLease)
+}
+
+type blockingGetReader struct {
+	client.Reader
+}
+
+func (blockingGetReader) Get(ctx context.Context, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Start bounds each Ensure attempt so a stalled API request times out and the
+// next tick retries, even though the manager context is still active.
+func TestWebNotificationLeaseStartAttemptTimeout(t *testing.T) {
+	logs := &syncBuffer{}
+	w := &WebNotificationLease{
+		Reader:   blockingGetReader{},
+		Key:      types.NamespacedName{Namespace: "jita-system", Name: DefaultWebNotificationLease},
+		Interval: 100 * time.Millisecond,
+		Log:      logr.FromSlogHandler(slog.NewJSONHandler(logs, nil)),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Start(ctx) }()
+
+	waitFor(t, "Start to retry after a per-attempt timeout", 3*time.Second, func() bool {
+		return strings.Count(logs.String(), "can't ensure the jita-web notification Lease") >= 2
+	})
+	if !strings.Contains(logs.String(), context.DeadlineExceeded.Error()) {
+		t.Errorf("Start logs lack a deadline exceeded error:\n%s", logs.String())
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Start returned %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start didn't stop after context cancellation")
 	}
 }
 
@@ -208,6 +269,32 @@ func TestWebNotificationLease(t *testing.T) {
 	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "jita-web-lease-test" {
 		t.Errorf("notification Lease holder = %v, want jita-web-lease-test", lease.Spec.HolderIdentity)
 	}
+	oldUID := lease.UID
+	leaseKey := types.NamespacedName{Namespace: "jita-system", Name: DefaultWebNotificationLease}
+
+	// Deleting the Lease at runtime, as Flux pruning does on upgrade, makes
+	// jita-controller recreate it and jita-web acquire it again cleanly.
+	if err := adminClient.Delete(ctx, &lease); err != nil {
+		t.Fatalf("delete notification Lease: %v", err)
+	}
+	waitFor(t, "jita-controller to recreate the deleted Lease", 10*time.Second, func() bool {
+		var recreated coordinationv1.Lease
+		if err := adminClient.Get(ctx, leaseKey, &recreated); err != nil {
+			return false
+		}
+		return recreated.UID != oldUID && recreated.Labels["app.kubernetes.io/managed-by"] == "jita-controller"
+	})
+	waitFor(t, "jita-web to reacquire the recreated Lease", 10*time.Second, func() bool {
+		var recreated coordinationv1.Lease
+		if err := adminClient.Get(ctx, leaseKey, &recreated); err != nil {
+			return false
+		}
+		return recreated.UID != oldUID &&
+			recreated.Spec.HolderIdentity != nil && *recreated.Spec.HolderIdentity == "jita-web-lease-test" &&
+			leader.LeaseHealthy() &&
+			metricValue(t, reg, "jita_web_notification_lease_healthy", nil) == 1 &&
+			metricValue(t, reg, "jita_web_notification_leader", nil) == 1
+	})
 }
 
 type syncBuffer struct {

@@ -67,7 +67,7 @@ A replica that can't read, create, or update the `Lease` logs an error with a hi
 | --- | --- |
 | `jita_web_notification_lease_healthy` | `1` when the replica's last `Lease` call succeeded or it follows a renewed `Lease` held by another replica; `0` while `Lease` calls fail, and before the first call. |
 | `jita_web_notification_leader` | `1` on the replica that holds the `Lease` and sends notifications. |
-| `jita_web_notification_lease_errors_total` | Failed `Lease` calls by `operation` (`get`, `create`, or `update`) and Kubernetes `reason` (such as `Forbidden`). |
+| `jita_web_notification_lease_errors_total` | Failed `Lease` calls by `operation` (`get`, `create`, or `update`) and `reason` (a Kubernetes reason such as `Forbidden`, or `Timeout` when the request hits its deadline). |
 
 These metrics exist only when notifications are configured and `--leader-elect` is on. Alert when no replica sends notifications, for example:
 

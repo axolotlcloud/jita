@@ -55,11 +55,14 @@ func (w *WebNotificationLease) Start(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	attemptTimeout := min(interval, 10*time.Second)
 	for {
-		created, err := w.Ensure(ctx)
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		created, err := w.Ensure(attemptCtx)
+		cancel()
 		switch {
 		case err != nil && ctx.Err() == nil:
-			w.Log.Error(err, "can't create the jita-web notification Lease; jita-web can't send notifications until it exists", "lease", w.Key.String())
+			w.Log.Error(err, "can't ensure the jita-web notification Lease; jita-web can't send notifications until it exists", "lease", w.Key.String())
 		case created:
 			w.Log.Info("created the jita-web notification Lease", "lease", w.Key.String())
 		}

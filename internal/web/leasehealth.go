@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -18,9 +19,10 @@ import (
 const defaultLeaseErrorLogInterval = 30 * time.Second
 
 // leaseHealth tracks whether this replica can take part in notification leader
-// election. It logs an error as soon as a Lease call fails and repeats it every
-// logEvery while the failure lasts, so a missing Lease or missing RBAC never
-// leaves notifications silently off.
+// election. It logs an error as soon as a Lease call fails, again when the
+// failing operation or reason changes, and repeats it every logEvery while the
+// same failure lasts, so a missing Lease or missing RBAC never leaves
+// notifications silently off.
 //
 // A replica is healthy after it creates or updates the Lease, or after it reads
 // a Lease that another replica holds and keeps renewing. It's unhealthy after
@@ -42,6 +44,8 @@ type leaseHealth struct {
 	failing    bool
 	known      bool
 	lastLogged time.Time
+	lastOp     string
+	lastReason string
 	unlogged   int
 	lastRV     string
 }
@@ -98,6 +102,9 @@ func (h *leaseHealth) ok() {
 
 func (h *leaseHealth) fail(operation string, err error) {
 	reason := string(apierrors.ReasonForError(err))
+	if reason == "" && errors.Is(err, context.DeadlineExceeded) {
+		reason = "Timeout"
+	}
 	if reason == "" {
 		reason = "Unknown"
 	}
@@ -108,7 +115,7 @@ func (h *leaseHealth) fail(operation string, err error) {
 	h.healthy.Set(0)
 	now := h.now()
 	h.unlogged++
-	if h.failing && now.Sub(h.lastLogged) < h.logEvery {
+	if h.failing && h.lastOp == operation && h.lastReason == reason && now.Sub(h.lastLogged) < h.logEvery {
 		return
 	}
 	attrs := []any{
@@ -122,10 +129,16 @@ func (h *leaseHealth) fail(operation string, err error) {
 	if hint := leaseHint(operation, err); hint != "" {
 		attrs = append(attrs, "hint", hint)
 	}
-	h.log.Error("can't acquire the notification lease; this replica sends no notifications", attrs...)
+	message := "can't acquire the notification lease; this replica sends no notifications"
+	if operation == "update" {
+		message = "notification lease renewal failed; this replica may stop sending notifications"
+	}
+	h.log.Error(message, attrs...)
 	h.failing = true
 	h.known = true
 	h.lastLogged = now
+	h.lastOp = operation
+	h.lastReason = reason
 	h.unlogged = 0
 }
 
@@ -143,6 +156,8 @@ func leaseHint(operation string, err error) string {
 		return "the Lease doesn't exist and jita-web may only get and update it; jita-controller creates it (--web-notification-lease), or create it once by hand (see docs/web.md)"
 	case apierrors.IsForbidden(err):
 		return "check that the jita-web-notifications Role and RoleBinding name this Lease and the jita-web ServiceAccount"
+	case operation == "update" && apierrors.IsNotFound(err):
+		return "the Lease was deleted and jita-web may only get and update it; jita-controller recreates it (--web-notification-lease), or create it once by hand (see docs/web.md)"
 	}
 	return ""
 }
@@ -170,19 +185,27 @@ func (h *leaseHealth) observe(lease *coordinationv1.Lease) {
 }
 
 // observedLeases wraps a LeasesGetter so every Lease call leader election makes
-// updates leaseHealth.
+// updates leaseHealth. stopCtx is the leader's outer run context: only its
+// cancellation is ignored, so a per-attempt RenewDeadline timeout still marks
+// the replica unhealthy.
 type observedLeases struct {
 	coordinationv1client.LeasesGetter
-	health *leaseHealth
+	health  *leaseHealth
+	stopCtx context.Context
 }
 
 func (o observedLeases) Leases(namespace string) coordinationv1client.LeaseInterface {
-	return observedLeaseClient{LeaseInterface: o.LeasesGetter.Leases(namespace), health: o.health}
+	return observedLeaseClient{LeaseInterface: o.LeasesGetter.Leases(namespace), health: o.health, stopCtx: o.stopCtx}
 }
 
 type observedLeaseClient struct {
 	coordinationv1client.LeaseInterface
-	health *leaseHealth
+	health  *leaseHealth
+	stopCtx context.Context
+}
+
+func (c observedLeaseClient) stopping() bool {
+	return c.stopCtx != nil && c.stopCtx.Err() != nil
 }
 
 func (c observedLeaseClient) Get(ctx context.Context, name string, opts metav1.GetOptions) (*coordinationv1.Lease, error) {
@@ -190,7 +213,7 @@ func (c observedLeaseClient) Get(ctx context.Context, name string, opts metav1.G
 	switch {
 	case err == nil:
 		c.health.observe(lease)
-	case apierrors.IsNotFound(err), ctx.Err() != nil:
+	case apierrors.IsNotFound(err), c.stopping():
 	default:
 		c.health.fail("get", err)
 	}
@@ -202,7 +225,7 @@ func (c observedLeaseClient) Create(ctx context.Context, lease *coordinationv1.L
 	switch {
 	case err == nil:
 		c.health.ok()
-	case apierrors.IsAlreadyExists(err), ctx.Err() != nil:
+	case apierrors.IsAlreadyExists(err), c.stopping():
 	default:
 		c.health.fail("create", err)
 	}
@@ -214,7 +237,7 @@ func (c observedLeaseClient) Update(ctx context.Context, lease *coordinationv1.L
 	switch {
 	case err == nil:
 		c.health.ok()
-	case apierrors.IsConflict(err), ctx.Err() != nil:
+	case apierrors.IsConflict(err), c.stopping():
 	default:
 		c.health.fail("update", err)
 	}

@@ -168,7 +168,7 @@ func (l *NotificationLeader) run(ctx context.Context) {
 					Name:      l.cfg.LeaseName,
 					Namespace: l.cfg.LeaseNamespace,
 				},
-				Client: observedLeases{LeasesGetter: l.cfg.Client, health: l.health},
+				Client: observedLeases{LeasesGetter: l.cfg.Client, health: l.health, stopCtx: ctx},
 				LockConfig: resourcelock.ResourceLockConfig{
 					Identity: l.cfg.Identity,
 				},

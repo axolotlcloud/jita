@@ -15,6 +15,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
 )
 
 type lockedBuffer struct {
@@ -138,11 +139,16 @@ func TestLeaseHealthFollowerAndUpdateFailure(t *testing.T) {
 		t.Errorf("healthy follower logged a lease error:\n%s", followerLogs.String())
 	}
 
-	// Renewals start failing: both replicas report it.
+	// Renewals start failing: both replicas report it. The follower only
+	// reports it after the Lease expires and it tries to take over with Update.
 	store.setFailRenewals(true)
-	waitForCondition(t, "update failures", func() bool {
+	waitForCondition(t, "leader update failures", func() bool {
 		return metricFloat(t, leaderHealth.errors.WithLabelValues("update", "ServiceUnavailable")) > 0 &&
 			metricFloat(t, leaderHealth.healthy) == 0
+	})
+	waitForCondition(t, "follower update failures", func() bool {
+		return metricFloat(t, followerHealth.errors.WithLabelValues("update", "ServiceUnavailable")) > 0 &&
+			!follower.LeaseHealthy()
 	})
 }
 
@@ -169,6 +175,144 @@ func TestLeaseHealthIgnoresRaces(t *testing.T) {
 	}
 	if !h.isHealthy() {
 		t.Error("a Conflict or a NotFound read made the replica unhealthy")
+	}
+}
+
+// failingLeaseClient returns configured errors for every Lease write or read.
+type failingLeaseClient struct {
+	coordinationv1client.LeaseInterface
+	getErr    error
+	createErr error
+	updateErr error
+}
+
+func (c failingLeaseClient) Get(context.Context, string, metav1.GetOptions) (*coordinationv1.Lease, error) {
+	return nil, c.getErr
+}
+
+func (c failingLeaseClient) Create(context.Context, *coordinationv1.Lease, metav1.CreateOptions) (*coordinationv1.Lease, error) {
+	return nil, c.createErr
+}
+
+func (c failingLeaseClient) Update(context.Context, *coordinationv1.Lease, metav1.UpdateOptions) (*coordinationv1.Lease, error) {
+	return nil, c.updateErr
+}
+
+// A RenewDeadline timeout in client-go's renewal poll is a real failure even
+// though the replica's outer context is still active. Only cancellation of the
+// outer stop context during shutdown is ignored.
+func TestLeaseHealthRenewDeadlineTimeout(t *testing.T) {
+	var logs lockedBuffer
+	h := newLeaseHealth(LeaderElectionConfig{
+		LeaseName:        DefaultLeaderElectionID,
+		LeaseNamespace:   DefaultLeaderElectionNamespace,
+		Identity:         "replica-a",
+		ErrorLogInterval: time.Minute,
+		Logger:           slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+	h.ok()
+	outerCtx := context.Background()
+	c := observedLeaseClient{
+		LeaseInterface: failingLeaseClient{updateErr: context.DeadlineExceeded, getErr: context.DeadlineExceeded},
+		health:         h,
+		stopCtx:        outerCtx,
+	}
+
+	if _, err := c.Update(outerCtx, notificationLease(), metav1.UpdateOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Update error = %v, want context.DeadlineExceeded", err)
+	}
+	if h.isHealthy() {
+		t.Error("Update deadline exceeded left the replica healthy")
+	}
+	if v := metricFloat(t, h.errors.WithLabelValues("update", "Timeout")); v != 1 {
+		t.Errorf("errors{update,Timeout} = %v, want 1", v)
+	}
+	if !strings.Contains(logs.String(), "notification lease renewal failed") {
+		t.Errorf("renewal timeout log missing expected message:\n%s", logs.String())
+	}
+
+	h.ok()
+	if _, err := c.Get(outerCtx, DefaultLeaderElectionID, metav1.GetOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Get error = %v, want context.DeadlineExceeded", err)
+	}
+	if h.isHealthy() {
+		t.Error("Get deadline exceeded left the replica healthy")
+	}
+	if v := metricFloat(t, h.errors.WithLabelValues("get", "Timeout")); v != 1 {
+		t.Errorf("errors{get,Timeout} = %v, want 1", v)
+	}
+
+	h.ok()
+	stopCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	stopping := observedLeaseClient{
+		LeaseInterface: failingLeaseClient{
+			getErr:    context.Canceled,
+			createErr: context.Canceled,
+			updateErr: context.Canceled,
+		},
+		health:  h,
+		stopCtx: stopCtx,
+	}
+	_, _ = stopping.Update(stopCtx, notificationLease(), metav1.UpdateOptions{})
+	_, _ = stopping.Get(stopCtx, DefaultLeaderElectionID, metav1.GetOptions{})
+	_, _ = stopping.Create(stopCtx, notificationLease(), metav1.CreateOptions{})
+	if !h.isHealthy() {
+		t.Error("cancelling the outer stop context made the replica unhealthy")
+	}
+	if v := metricFloat(t, h.errors.WithLabelValues("update", "Canceled")); v != 0 {
+		t.Errorf("errors{update,Canceled} = %v, want 0 after stop", v)
+	}
+}
+
+// Deleting the Lease at runtime first makes Update return NotFound and then
+// Create return Forbidden. Both errors must log right away with their hints
+// even inside a long log interval, and renewal errors must not claim this
+// replica already sends no notifications.
+func TestLeaseHealthRuntimeDeletionLogsHints(t *testing.T) {
+	var logs lockedBuffer
+	h := newLeaseHealth(LeaderElectionConfig{
+		LeaseName:        DefaultLeaderElectionID,
+		LeaseNamespace:   DefaultLeaderElectionNamespace,
+		Identity:         "replica-a",
+		ErrorLogInterval: time.Minute,
+		Logger:           slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+	store := newFakeLeaseStore()
+	ctx := context.Background()
+	c := observedLeaseClient{
+		LeaseInterface: store.Leases(DefaultLeaderElectionNamespace),
+		health:         h,
+		stopCtx:        ctx,
+	}
+
+	lease := notificationLease()
+	lease.ResourceVersion = "1"
+	if _, err := c.Update(ctx, lease, metav1.UpdateOptions{}); err == nil {
+		t.Fatal("update of a deleted Lease succeeded")
+	}
+	if _, err := c.Create(ctx, notificationLease(), metav1.CreateOptions{}); err == nil {
+		t.Fatal("create of the missing Lease succeeded")
+	}
+
+	out := logs.String()
+	if n := strings.Count(out, `"level":"ERROR"`); n != 2 {
+		t.Fatalf("got %d error logs, want 2 (immediate logs for both operations):\n%s", n, out)
+	}
+	if !strings.Contains(out, "notification lease renewal failed") ||
+		!strings.Contains(out, `"operation":"update"`) ||
+		!strings.Contains(out, "the Lease was deleted") {
+		t.Errorf("deletion update log lacks renewal message or hint:\n%s", out)
+	}
+	if !strings.Contains(out, `"operation":"create"`) ||
+		!strings.Contains(out, "the Lease doesn't exist") {
+		t.Errorf("create log lacks missing-Lease hint:\n%s", out)
+	}
+	if v := metricFloat(t, h.errors.WithLabelValues("update", "NotFound")); v != 1 {
+		t.Errorf("errors{update,NotFound} = %v, want 1", v)
+	}
+	if v := metricFloat(t, h.errors.WithLabelValues("create", "Forbidden")); v != 1 {
+		t.Errorf("errors{create,Forbidden} = %v, want 1", v)
 	}
 }
 
