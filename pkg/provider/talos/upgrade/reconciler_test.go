@@ -780,83 +780,125 @@ func TestReconcilerRebootSequentialUsesOperatorOnly(t *testing.T) {
 	}
 }
 
-// Pre-flight must judge the target node's Talos services the same way the
-// post-operation check does, so a node that would fail verification after the
-// reboot is refused before dispatch instead of failing with the fence held.
-func TestReconcilerPreFlightChecksTargetServices(t *testing.T) {
-	cases := []struct {
-		name   string
-		opts   fixtureOpts
-		target string
-	}{
-		{
-			name: "Reboot",
-			opts: fixtureOpts{
-				operation: v1alpha1.TalosOperationReboot,
-				nodes:     []string{"cp-1", "cp-2"},
-				reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
-				grantCfg: map[string]any{
-					"mode":      "controller",
-					"operation": "Reboot",
-					"endpoints": map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
-				},
-			},
-			target: "10.0.0.1:50000",
-		},
-		{
-			name: "UpgradeOS",
-			opts: fixtureOpts{
-				operation: v1alpha1.TalosOperationUpgradeOS,
-				nodes:     []string{"cp-1", "cp-2"},
-				upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
-				grantCfg: map[string]any{
-					"mode":                "controller",
-					"operation":           "UpgradeOS",
-					"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
-					"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
-					"maxMinorStep":        1,
-					"maxVersion":          "v1.12.9",
-				},
-			},
-			target: "10.0.0.1:50000",
-		},
+// Reboot and UpgradeOS must not make the target node's current Talos service
+// state a mandatory pre-flight gate: a Ready node with a degraded service can
+// still be repaired, and a same-version UpgradeOS is a no-op. Post-op
+// verification must still wait for services to converge after a real mutation.
+func TestReconcilerDegradedTargetServiceRecovery(t *testing.T) {
+	baseRebootCfg := func() map[string]any {
+		return map[string]any{
+			"mode":      "controller",
+			"operation": "Reboot",
+			"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+		}
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, tc.opts)
-			cluster.mu.Lock()
-			cluster.serviceErr[tc.target] = errors.New("unhealthy services on " + tc.target + ": apid (Running, unhealthy)")
-			cluster.mu.Unlock()
+	baseOSCfg := func() map[string]any {
+		return map[string]any{
+			"mode":                "controller",
+			"operation":           "UpgradeOS",
+			"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+			"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+			"maxMinorStep":        1,
+			"maxVersion":          "v1.12.9",
+		}
+	}
+	const target = "10.0.0.1:50000"
 
-			if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
-				t.Fatalf("Reconcile: %v", err)
-			}
-			var got v1alpha1.TalosUpgrade
-			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
-				t.Fatal(err)
-			}
-			if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
-				t.Fatalf("expected Failed, got %s (%s)", got.Status.Phase, got.Status.Message)
-			}
-			if len(cluster.events) != 0 {
-				t.Fatalf("expected no mutating RPCs after failed pre-flight, got %v", cluster.events)
-			}
-			n := got.Status.Nodes[0]
-			if n.Phase != v1alpha1.TalosNodePhaseFailed || n.DispatchedAt != nil || !strings.Contains(n.Message, "apid (Running, unhealthy)") {
-				t.Fatalf("expected cp-1 Failed in pre-flight without a dispatch fence, got %+v", n)
-			}
-			cond := meta.FindStatusCondition(got.Status.Conditions, v1alpha1.ConditionTalosUpgradePreFlight)
-			if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "talos service health check failed") {
-				t.Fatalf("expected PreFlight=False with service health message, got %+v", cond)
-			}
-			cluster.mu.Lock()
-			firstMint := cluster.mints[0]
-			cluster.mu.Unlock()
-			if firstMint.role != talos.RoleReader || !slices.Contains(firstMint.endpoints, tc.target) {
-				t.Fatalf("expected pre-flight os:reader client scoped to include %s, got %+v", tc.target, firstMint)
-			}
+	t.Run("Ready-but-degraded Reboot is allowed and waits for post-op recovery", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot,
+			nodes:     []string{"cp-1"},
+			reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+			grantCfg:  baseRebootCfg(),
 		})
-	}
+		cluster.mu.Lock()
+		cluster.serviceErr[target] = errors.New("unhealthy services on " + target + ": kubelet (Running, unhealthy)")
+		cluster.mu.Unlock()
+		cluster.rebootHook = func(_ context.Context, endpoint string, _ v1alpha1.TalosRebootMode) error {
+			cluster.mu.Lock()
+			delete(cluster.serviceErr, endpoint)
+			cluster.mu.Unlock()
+			return nil
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if !slices.Equal(cluster.events, []string{"reboot:" + target + ":default"}) {
+			t.Fatalf("expected Reboot dispatch despite degraded target service, got %v", cluster.events)
+		}
+	})
+
+	t.Run("Ready-but-degraded UpgradeOS is allowed and waits for post-op recovery", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg:  baseOSCfg(),
+		})
+		cluster.mu.Lock()
+		cluster.serviceErr[target] = errors.New("unhealthy services on " + target + ": kubelet (Running, unhealthy)")
+		cluster.mu.Unlock()
+		cluster.upgradeOSHook = func(_ context.Context, endpoint, _ string, _ v1alpha1.TalosRebootMode) error {
+			cluster.mu.Lock()
+			delete(cluster.serviceErr, endpoint)
+			cluster.mu.Unlock()
+			return nil
+		}
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if !slices.Equal(cluster.events, []string{"upgrade:" + target}) {
+			t.Fatalf("expected UpgradeOS dispatch despite degraded target service, got %v", cluster.events)
+		}
+	})
+
+	t.Run("same-version UpgradeOS no-op succeeds with degraded target service", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.5"},
+			grantCfg:  baseOSCfg(),
+		})
+		cluster.mu.Lock()
+		cluster.serviceErr[target] = errors.New("unhealthy services on " + target + ": kubelet (Running, unhealthy)")
+		cluster.mu.Unlock()
+
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded no-op, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if len(got.Status.Nodes) != 1 || got.Status.Nodes[0].Message != "already at target version" {
+			t.Fatalf("expected already-at-target node status, got %+v", got.Status.Nodes)
+		}
+		if len(cluster.events) != 0 {
+			t.Fatalf("expected zero mutating RPCs for same-version no-op, got %v", cluster.events)
+		}
+		if slices.Contains(cluster.rolesUsed(), talos.RoleAdmin) {
+			t.Fatalf("expected zero os:admin mints for same-version no-op, got %v", cluster.rolesUsed())
+		}
+	})
 }
 
 func TestReconcilerEtcdSnapshotUsesBackupRoleOnly(t *testing.T) {
@@ -1493,6 +1535,11 @@ func TestReconcilerReviewRegressions(t *testing.T) {
 		wantEtcd := []string{"10.0.0.1:50000", "10.0.0.2:50000", "10.0.0.3:50000"}
 		if len(cluster.etcdEndpoints) == 0 || !slices.Equal(cluster.etcdEndpoints[0], wantEtcd) {
 			t.Fatalf("expected EtcdHealth probed on %v, got %v", wantEtcd, cluster.etcdEndpoints)
+		}
+		for _, m := range cluster.mints {
+			if m.role == talos.RoleReader && slices.Contains(m.endpoints, "10.0.0.10:50000") && slices.Contains(m.endpoints, "10.0.0.1:50000") {
+				t.Fatalf("expected no reader dial set mixing worker target and etcd endpoints, got %+v", m)
+			}
 		}
 	})
 
@@ -8129,8 +8176,13 @@ func TestClearFenceOperation(t *testing.T) {
 		evRoles := slices.Clone(requestedRoles)
 		requestedRoles = nil
 		rolesMu.Unlock()
-		if len(evRoles) != 1 || evRoles[0] != talos.RoleReader {
-			t.Fatalf("expected exactly one os:reader client for evidence gathering, got %v", evRoles)
+		if len(evRoles) == 0 {
+			t.Fatalf("expected os:reader clients for evidence gathering, got %v", evRoles)
+		}
+		for _, role := range evRoles {
+			if role != talos.RoleReader {
+				t.Fatalf("expected only os:reader clients during evidence gathering, got %v", evRoles)
+			}
 		}
 		if len(cluster.events) != 0 {
 			t.Fatalf("expected zero mutating RPCs during evidence gathering, got %v", cluster.events)

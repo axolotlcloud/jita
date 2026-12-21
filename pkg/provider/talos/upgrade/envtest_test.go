@@ -1619,8 +1619,9 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		{Id: 2, Hostname: "cp-2"},
 		{Id: 3, Hostname: "cp-3"},
 	}
-	// Every Talos node runs dashboard, which has no health check and reports
-	// Unknown health; it must not count against node health.
+	// These fake Talos nodes include dashboard (Talos can disable dashboard at
+	// boot, so this is fixture-specific), a checkless service reporting Running
+	// with Unknown zero-time health. It must not count against node health.
 	healthySvcs := &machine.ServiceListResponse{
 		Messages: []*machine.ServiceList{{
 			Services: []*machine.ServiceInfo{
@@ -2051,6 +2052,20 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		rbWithEv.Status.Rollback.CurrentVersion != "v1.11.0" || rbWithEv.Status.Rollback.RollbackVersion != "v1.10.9" ||
 		rbWithEv.Status.Rollback.NodeIdentity != "cp-1" || rbWithEv.Status.Rollback.HardwareUUID != "uuid-cp-1" {
 		t.Fatalf("expected Rollback read-only evidence populated via API server, got %+v (msg=%q)", rbWithEv.Status.Rollback, rbWithEv.Status.Message)
+	}
+	rollbackEvidence := rbWithEv.Status.Rollback
+	if !strings.Contains(rollbackEvidence.ServiceHealth, "unhealthy") ||
+		!strings.Contains(rollbackEvidence.ServiceHealth, "kubelet") ||
+		strings.Contains(rollbackEvidence.ServiceHealth, "dashboard") {
+		t.Fatalf("expected stored target service evidence to report unhealthy kubelet without blaming dashboard, got %q", rollbackEvidence.ServiceHealth)
+	}
+	if len(rollbackEvidence.OtherNodes) != 2 {
+		t.Fatalf("expected stored peer evidence for cp-2 and cp-3, got %+v", rollbackEvidence.OtherNodes)
+	}
+	for _, peer := range rollbackEvidence.OtherNodes {
+		if peer.ServiceHealth != "healthy" {
+			t.Fatalf("expected stored peer %s service evidence healthy, got %+v", peer.Name, peer)
+		}
 	}
 
 	// Compute real planDigest for the approved rollback.
