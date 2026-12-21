@@ -35,7 +35,7 @@ spec:
             gauge:
               path: [status, completedAt]
         - name: maintenance_predicate_passed
-          help: 1 when every blocking gate of the predicate passed.
+          help: 1 when the predicate reports runbook readiness (every blocking gate, manual ones included, passed).
           each:
             type: Gauge
             gauge:
@@ -43,3 +43,18 @@ spec:
               labelsFromPath:
                 predicate: [name]
               valueFrom: [passed]
+        - name: maintenance_predicate_observed_subset_passed
+          help: 1 when every blocking gate jita could observe passed; manual gates remain.
+          each:
+            type: Gauge
+            gauge:
+              path: [status, maintenance, predicates]
+              labelsFromPath:
+                predicate: [name]
+              valueFrom: [observedSubsetPassed]
+        - name: maintenance_valid_until_timestamp_seconds
+          help: When the check's oldest input ages past its freshness limit.
+          each:
+            type: Gauge
+            gauge:
+              path: [status, maintenance, validUntil]

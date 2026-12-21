@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"hash/fnv"
 	"errors"
 	"fmt"
 	"math"
@@ -167,7 +168,10 @@ func testConfig() Config {
 		CNPG:            &CNPGConfig{},
 		ArgoCD:          &ArgoCDConfig{},
 		Mesh:            &MeshConfig{},
-		BGP:             &BGPConfig{AdvertisedRoutesPerNode: 5},
+		BGP: &BGPConfig{AdvertisedRoutesPerNode: 5, Peers: []BGPPeer{{
+			Instance: "axolotl", Name: "router", PeerAddress: "10.0.10.1", PeerASN: 64512,
+			Families: []BGPFamily{{AFI: "ipv4", SAFI: "unicast"}},
+		}}},
 		Workloads:       []Workload{{Namespace: "kube-system", Kind: WorkloadDeployment, Name: "coredns", MinAvailableDuringWindow: 1}},
 		Webhooks:        []ObjectRef{{Namespace: "cert-manager", Name: "cert-manager-webhook"}},
 		NodeAgents:      []ObjectRef{{Namespace: "kube-system", Name: "cilium"}},
@@ -279,6 +283,8 @@ func readyPod(ns, name, nodeName string, lbls map[string]string, owner *metav1.O
 		Status: corev1.PodStatus{
 			Phase:      corev1.PodRunning,
 			HostIP:     nodeIPFor(nodeName),
+			PodIP:      podIPFor(ns, name),
+			PodIPs:     []corev1.PodIP{{IP: podIPFor(ns, name)}},
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 		},
 	}
@@ -286,6 +292,14 @@ func readyPod(ns, name, nodeName string, lbls map[string]string, owner *metav1.O
 		p.OwnerReferences = []metav1.OwnerReference{*owner}
 	}
 	return p
+}
+
+// podIPFor derives a stable Pod IP from the Pod's namespace and name.
+func podIPFor(ns, name string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(ns + "/" + name))
+	v := h.Sum32()
+	return fmt.Sprintf("10.244.%d.%d", (v>>8)&0xff, v&0xff|1)
 }
 
 func ctrlOwner(kind, name string) *metav1.OwnerReference {
@@ -311,12 +325,26 @@ func uobj(gvk schema.GroupVersionKind, ns, name string, content map[string]any) 
 
 func cond(t, s string) map[string]any { return map[string]any{"type": t, "status": s} }
 
+func bgpPeer(state string, routeCount ...any) map[string]any {
+	return map[string]any{
+		"name": "router", "peerAddress": "10.0.10.1", "peerASN": int64(64512), "peeringState": state,
+		"routeCount": routeCount,
+	}
+}
+
+func bgpRoutes(afi, safi string, advertised int64) map[string]any {
+	return map[string]any{"afi": afi, "safi": safi, "advertised": advertised, "received": int64(0)}
+}
+
+func bgpStatus(peers ...any) map[string]any {
+	return map[string]any{"bgpInstances": []any{map[string]any{"name": "axolotl", "peers": peers}}}
+}
+
+// bgpConfig mirrors the live cilium.io/v2alpha1 status shape: route counts
+// are under peers[].routeCount, not "families".
 func bgpConfig(name string) *unstructured.Unstructured {
 	return uobj(gvkBGPNodeConfigs[0], "", name, map[string]any{
-		"status": map[string]any{"bgpInstances": []any{map[string]any{"peers": []any{map[string]any{
-			"name": "router", "peeringState": "established",
-			"families": []any{map[string]any{"advertised": int64(5)}},
-		}}}}},
+		"status": bgpStatus(bgpPeer("established", bgpRoutes("ipv4", "unicast", 5))),
 	})
 }
 
@@ -324,7 +352,7 @@ func endpointSliceForPod(ns, svc string, pod *corev1.Pod, ready bool) *discovery
 	nodeName := pod.Spec.NodeName
 	notTerm := false
 	ep := discoveryv1.Endpoint{
-		Addresses:  []string{"10.1.0.1"},
+		Addresses:  []string{pod.Status.PodIP},
 		Conditions: discoveryv1.EndpointConditions{Ready: &ready, Terminating: &notTerm},
 		TargetRef: &corev1.ObjectReference{
 			Kind:      "Pod",
@@ -445,6 +473,8 @@ func healthyObjects() []client.Object {
 			p.Annotations = map[string]string{"ambient.istio.io/redirection": "enabled"}
 		}
 	}
+	// jita-talos-provider runs off the target.
+	objs = append(objs, readyPod("jita-system", "jita-talos-provider-0", "cp-1", nil, ctrlOwner("ReplicaSet", "jita-talos-provider-rs")))
 	return objs
 }
 
@@ -484,15 +514,18 @@ type fixture struct {
 	objs    []client.Object
 	prom    *fakeProm
 	talos   *fakeTalos
-	logs    *fakeLogs
-	target  Target
+	logs     *fakeLogs
+	provider *PodIdentity
+	now      func() time.Time
+	target   Target
 	listErr map[string]error // by unstructured list kind
 }
 
 func newFixture() *fixture {
 	return &fixture{
-		cfg:  testConfig(),
-		objs: healthyObjects(),
+		cfg:      testConfig(),
+		objs:     healthyObjects(),
+		provider: &PodIdentity{Namespace: "jita-system", Name: "jita-talos-provider-0", UID: "pod-uid-jita-system-jita-talos-provider-0"},
 		prom: healthyProm(),
 		talos: &fakeTalos{
 			all:       healthyEtcdAll(),
@@ -509,6 +542,15 @@ func newFixture() *fixture {
 
 func (f *fixture) runErr(t *testing.T, ctx context.Context) (*v1alpha1.TalosMaintenanceStatus, error) {
 	t.Helper()
+	return Evaluate(ctx, f.cfg, f.sources(t), f.target)
+}
+
+func (f *fixture) sources(t *testing.T) Sources {
+	t.Helper()
+	now := f.now
+	if now == nil {
+		now = func() time.Time { return testNow }
+	}
 	kube := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(f.objs...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
@@ -520,10 +562,9 @@ func (f *fixture) runErr(t *testing.T, ctx context.Context) (*v1alpha1.TalosMain
 				return c.List(ctx, list, opts...)
 			},
 		}).Build()
-	return Evaluate(ctx, f.cfg, Sources{
-		Kube: kube, Prom: f.prom, Talos: f.talos, Logs: f.logs,
-		Now: func() time.Time { return testNow },
-	}, f.target)
+	return Sources{
+		Kube: kube, Prom: f.prom, Talos: f.talos, Logs: f.logs, ProviderPod: f.provider, Now: now,
+	}
 }
 
 func (f *fixture) run(t *testing.T) *v1alpha1.TalosMaintenanceStatus {
@@ -589,10 +630,32 @@ const (
 func TestEvaluateHealthyClusterPassesEveryPredicate(t *testing.T) {
 	f := newFixture()
 	st := f.run(t)
+	// Every observable gate passes, but each predicate still has required
+	// facts without a read-only source, so none reports runbook readiness.
+	wantManual := map[v1alpha1.TalosMaintenancePredicateName][]string{
+		pre:     {"apiserver-readyz", "ceph-balancer", "mesh-live-traffic"},
+		window:  {"rgw-data-path"},
+		safe:    {"boot-proof", "target-apiserver-readyz"},
+		restore: {"mesh-live-traffic"},
+	}
 	for _, p := range st.Predicates {
-		if !p.Passed {
-			t.Errorf("%s failed: %v", p.Name, failingGates(p))
+		if !p.ObservedSubsetPassed {
+			t.Errorf("%s observed subset failed: %v", p.Name, failingGates(p))
 		}
+		if p.Passed {
+			t.Errorf("%s reports runbook readiness although manual gates remain: %v", p.Name, p.ManualVerification)
+		}
+		if got := strings.Join(p.ManualVerification, ","); got != strings.Join(wantManual[p.Name], ",") {
+			t.Errorf("%s manual verification = %q, want %q", p.Name, got, strings.Join(wantManual[p.Name], ","))
+		}
+		for _, g := range p.Gates {
+			if g.Manual && (!g.Blocking || g.Result != v1alpha1.TalosGateUnknown) {
+				t.Errorf("manual gate %s/%s must be blocking Unknown, got blocking=%v %s", p.Name, g.Name, g.Blocking, g.Result)
+			}
+		}
+	}
+	if st.ValidUntil == nil || !st.ValidUntil.After(testNow) || st.Expired {
+		t.Fatalf("validUntil = %v, expired = %v", st.ValidUntil, st.Expired)
 	}
 	if st.KubeNodeName != "cp-2" || st.KubeNodeUID != "uid-cp-2" || st.KubeNodeIP != "10.0.0.2" {
 		t.Fatalf("target identity = %s %s %s", st.KubeNodeName, st.KubeNodeUID, st.KubeNodeIP)
@@ -613,21 +676,13 @@ func TestEvaluateHealthyClusterPassesEveryPredicate(t *testing.T) {
 	if st.Pods == nil || st.Pods.Workloads != 2 || st.Pods.Rook != 2 || st.Pods.DaemonSets != 3 || st.Pods.Mirror != 1 {
 		t.Fatalf("pod summary = %+v", st.Pods)
 	}
-	// Gates without a read-only source or without a dispatch never pass.
-	expectGate(t, st, pre, "ceph-balancer", v1alpha1.TalosGateUnknown, "manual runbook check")
-	if g := gateOf(t, st, pre, "ceph-balancer"); g.Blocking {
-		t.Fatal("ceph-balancer must be advisory in phase 1a")
-	}
-	expectGate(t, st, safe, "boot-proof", v1alpha1.TalosGateSkipped, "manual runbook check")
-	if g := gateOf(t, st, safe, "boot-proof"); g.Blocking {
-		t.Fatal("boot-proof must be advisory in phase 1a")
-	}
-	expectGate(t, st, restore, "mesh-live-traffic", v1alpha1.TalosGateSkipped, "manual runbook check")
-	if g := gateOf(t, st, restore, "mesh-live-traffic"); g.Blocking {
-		t.Fatal("mesh-live-traffic must be advisory in phase 1a")
-	}
-	if !strings.HasPrefix(Summary(st), "maintenance check for cp-2: PreDisruption=pass Window=pass SafeToUncordon=pass Restored=pass") {
-		t.Fatalf("summary = %q", Summary(st))
+	expectGate(t, st, pre, "ceph-balancer", v1alpha1.TalosGateUnknown, "manual verification required")
+	expectGate(t, st, safe, "boot-proof", v1alpha1.TalosGateUnknown, "manual verification required")
+	expectGate(t, st, pre, "apiserver-pods-ready", v1alpha1.TalosGatePass, "not a direct /readyz probe")
+	expectGate(t, st, pre, "provider-placement", v1alpha1.TalosGatePass, "runs on cp-1, not the target")
+	expectGate(t, st, window, "ceph-noout-scope", v1alpha1.TalosGatePass, "no per-host OSD flags")
+	if got := Summary(st); !strings.HasPrefix(got, "maintenance check for cp-2: PreDisruption=observed-subset-pass(manual:apiserver-readyz,ceph-balancer,mesh-live-traffic) Window=observed-subset-pass(manual:rgw-data-path)") {
+		t.Fatalf("summary = %q", got)
 	}
 }
 
@@ -1121,12 +1176,12 @@ func TestEvaluateEtcdAndAPIServerIdentity(t *testing.T) {
 		p := findPod(f, "kube-system", "kube-apiserver-cp-2")
 		p.Annotations = nil // no longer a static mirror Pod
 		st := f.run(t)
-		expectGate(t, st, pre, "apiservers", v1alpha1.TalosGateFail, "cp-2")
-		expectGate(t, st, safe, "target-apiserver", v1alpha1.TalosGateFail, "cp-2")
+		expectGate(t, st, pre, "apiserver-pods-ready", v1alpha1.TalosGateFail, "cp-2")
+		expectGate(t, st, safe, "target-apiserver-pod-ready", v1alpha1.TalosGateFail, "cp-2")
 
 		f2 := newFixture()
 		findPod(f2, "kube-system", "kube-apiserver-cp-2").Status.HostIP = "10.0.0.99"
-		expectGate(t, f2.run(t), pre, "apiservers", v1alpha1.TalosGateFail, "cp-2")
+		expectGate(t, f2.run(t), pre, "apiserver-pods-ready", v1alpha1.TalosGateFail, "cp-2")
 	})
 	t.Run("alarms", func(t *testing.T) {
 		f := newFixture()
@@ -1321,13 +1376,11 @@ func TestEvaluateClusterGates(t *testing.T) {
 		f := newFixture()
 		for _, o := range f.objs {
 			if u, ok := o.(*unstructured.Unstructured); ok && u.GetName() == "cp-3" && u.GroupVersionKind() == gvkBGPNodeConfigs[0] {
-				_ = unstructured.SetNestedSlice(u.Object, []any{map[string]any{"peers": []any{map[string]any{
-					"name": "router", "peeringState": "idle", "families": []any{map[string]any{"advertised": int64(0)}},
-				}}}}, "status", "bgpInstances")
+				u.Object["status"] = bgpStatus(bgpPeer("idle", bgpRoutes("ipv4", "unicast", 0)))
 			}
 		}
 		st := f.run(t)
-		expectGate(t, st, pre, "bgp", v1alpha1.TalosGateFail, "cp-3 peer router idle")
+		expectGate(t, st, pre, "bgp", v1alpha1.TalosGateFail, `cp-3 peer axolotl/router is "idle"`)
 		expectGate(t, st, safe, "target-bgp", v1alpha1.TalosGatePass, "")
 	})
 	t.Run("workload below window minimum", func(t *testing.T) {

@@ -570,6 +570,9 @@ spec:
                 description: Maintenance records the predicates evaluated by a maintenance
                   check.
                 properties:
+                  expired:
+                    description: Expired is true when the result expired before publication.
+                    type: boolean
                   kubeNodeIP:
                     type: string
                   kubeNodeName:
@@ -645,6 +648,12 @@ spec:
                                 description: Blocking gates decide the predicate;
                                   advisory gates are informational.
                                 type: boolean
+                              manual:
+                                description: |-
+                                  Manual marks a required runbook fact that jita has no read-only source
+                                  for. A manual gate is always blocking with result Unknown: a person must
+                                  verify it, so its predicate never reports Passed.
+                                type: boolean
                               message:
                                 description: Message is a bounded summary of what
                                   was observed.
@@ -666,6 +675,12 @@ spec:
                             - result
                             type: object
                           type: array
+                        manualVerification:
+                          description: ManualVerification lists the manual gates a
+                            person still has to verify.
+                          items:
+                            type: string
+                          type: array
                         name:
                           description: TalosMaintenancePredicateName names one maintenance
                             predicate.
@@ -675,16 +690,34 @@ spec:
                           - SafeToUncordon
                           - Restored
                           type: string
+                        observedSubsetPassed:
+                          description: |-
+                            ObservedSubsetPassed is true when every blocking gate that jita could
+                            observe passed. It says nothing about the manual gates and is not
+                            runbook readiness.
+                          type: boolean
                         passed:
-                          description: Passed is true only when every blocking gate
-                            passed. Unknown never passes.
+                          description: |-
+                            Passed means runbook readiness: every blocking gate passed, including
+                            every required fact. It is false while any manual gate remains, and
+                            Unknown never passes.
                           type: boolean
                       required:
                       - gates
                       - name
+                      - observedSubsetPassed
                       - passed
                       type: object
                     type: array
+                  validUntil:
+                    description: |-
+                      ValidUntil is when the oldest input behind this result exceeds its
+                      freshness limit. The result is a point-in-time observation: after
+                      ValidUntil it is history, not current readiness. A check whose result
+                      expires before it can be published ends Failed with every predicate
+                      reported as not passed.
+                    format: date-time
+                    type: string
                 required:
                 - node
                 - observedAt

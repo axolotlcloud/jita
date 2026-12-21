@@ -75,7 +75,17 @@ type Sources struct {
 	Prom  PromQuerier
 	Talos TalosObserver
 	Logs  LogProber
-	Now   func() time.Time
+	// ProviderPod identifies the Pod running the check (from the downward
+	// API). Without it, provider placement needs manual verification.
+	ProviderPod *PodIdentity
+	Now         func() time.Time
+}
+
+// PodIdentity names one Pod exactly.
+type PodIdentity struct {
+	Namespace string
+	Name      string
+	UID       string
 }
 
 func (s Sources) now() time.Time {

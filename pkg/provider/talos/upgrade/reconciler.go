@@ -131,6 +131,9 @@ type Reconciler struct {
 	// API server with KubeConfig.
 	PromQuerier maintenance.PromQuerier
 	LogProber   maintenance.LogProber
+	// ProviderPod is this controller's own Pod (downward API), used by
+	// maintenance checks to verify placement off the target node.
+	ProviderPod *maintenance.PodIdentity
 
 	mu                 sync.Mutex
 	active             map[cancelKey]context.CancelFunc
@@ -619,38 +622,37 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(reconcile.Func(r.reconcileMaintenanceOnly))
 }
 
-func (r *Reconciler) reconcileWriteOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+// loadUpgrade reads the TalosUpgrade once, uncached. Each worker classifies
+// that single object and hands it to its own entry point, so a same-name
+// replacement between reads can never move an object to the other worker.
+func (r *Reconciler) loadUpgrade(ctx context.Context, req ctrl.Request) (*v1alpha1.TalosUpgrade, error) {
 	if r.UpgradeNamespace != "" && req.Namespace != r.UpgradeNamespace {
-		return ctrl.Result{}, nil
+		return nil, nil
 	}
 	var u v1alpha1.TalosUpgrade
 	if err := r.reader().Get(ctx, req.NamespacedName, &u); err != nil {
 		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
+			return nil, nil
 		}
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *Reconciler) reconcileWriteOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	u, err := r.loadUpgrade(ctx, req)
+	if err != nil || u == nil || isMaintenanceCheck(u) {
 		return ctrl.Result{}, err
 	}
-	if isMaintenanceCheck(&u) {
-		return ctrl.Result{}, nil
-	}
-	return r.Reconcile(ctx, req)
+	return r.reconcileWrite(ctx, u)
 }
 
 func (r *Reconciler) reconcileMaintenanceOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	if r.UpgradeNamespace != "" && req.Namespace != r.UpgradeNamespace {
-		return ctrl.Result{}, nil
-	}
-	var u v1alpha1.TalosUpgrade
-	if err := r.reader().Get(ctx, req.NamespacedName, &u); err != nil {
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
+	u, err := r.loadUpgrade(ctx, req)
+	if err != nil || u == nil || !isMaintenanceCheck(u) {
 		return ctrl.Result{}, err
 	}
-	if !isMaintenanceCheck(&u) {
-		return ctrl.Result{}, nil
-	}
-	return r.Reconcile(ctx, req)
+	return r.reconcileMaintenance(ctx, u)
 }
 
 func (r *Reconciler) mapAccessRequest(_ context.Context, obj client.Object) []reconcile.Request {
@@ -673,21 +675,27 @@ func (r *Reconciler) mapAccessRequest(_ context.Context, obj client.Object) []re
 }
 
 // Reconcile drives a TalosUpgrade through authorization verification, health
-// gates, bounded execution, and terminal status reporting.
+// gates, bounded execution, and terminal status reporting. It reads the object
+// once and routes it by class like the two registered workers do.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
-
-	if r.UpgradeNamespace != "" && req.Namespace != r.UpgradeNamespace {
-		return ctrl.Result{}, nil
-	}
-
-	var u v1alpha1.TalosUpgrade
-	if err := r.reader().Get(ctx, req.NamespacedName, &u); err != nil {
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
+	u, err := r.loadUpgrade(ctx, req)
+	if err != nil || u == nil {
 		return ctrl.Result{}, err
 	}
+	if isMaintenanceCheck(u) {
+		return r.reconcileMaintenance(ctx, u)
+	}
+	return r.reconcileWrite(ctx, u)
+}
+
+// reconcileWrite is the write path for fenced and mutating operations. It
+// works only on the object it was given and refuses maintenance checks.
+func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	if isMaintenanceCheck(loaded) {
+		return ctrl.Result{}, nil
+	}
+	u := *loaded.DeepCopy()
 
 	if changesBootLineage(u.Spec.Operation) &&
 		(controllerutil.ContainsFinalizer(&u, TalosUpgradeFinalizer) ||
@@ -806,12 +814,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		default:
 			return ctrl.Result{}, err
 		}
-	}
-
-	// A maintenance check only reads, so it neither waits for nor blocks other
-	// operations and never attaches the fence finalizer.
-	if isMaintenanceCheck(&u) {
-		return r.reconcileMaintenanceCheck(ctx, &u, auth)
 	}
 
 	// Enforce cluster-wide mutual exclusion across TalosUpgrade objects before

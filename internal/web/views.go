@@ -1183,7 +1183,7 @@ func formatMaintenanceConfig(c *maintenance.Config) string {
 		parts = append(parts, "mesh="+notify.Clean(c.Mesh.Namespace, 63))
 	}
 	if c.BGP != nil {
-		parts = append(parts, fmt.Sprintf("bgp (%d routes per node)", c.BGP.AdvertisedRoutesPerNode))
+		parts = append(parts, fmt.Sprintf("bgp (%d expected peers, %d routes per node)", len(c.BGP.Peers), c.BGP.AdvertisedRoutesPerNode))
 	}
 	if c.MinMemAvailableGiB > 0 {
 		parts = append(parts, fmt.Sprintf("memory >= %d GiB", c.MinMemAvailableGiB))

@@ -8,6 +8,8 @@ import (
 	"slices"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -26,6 +28,43 @@ const maintenanceCheckTimeout = 3 * time.Minute
 // fence, writes nothing outside its own status, and sends no mutating RPC.
 func isMaintenanceCheck(u *v1alpha1.TalosUpgrade) bool {
 	return u != nil && u.Spec.Maintenance != nil && u.Spec.Maintenance.DryRun
+}
+
+// reconcileMaintenance is the status-only entry point for maintenance checks.
+// It never touches finalizers, never takes part in mutual exclusion, and never
+// reaches the write path's RPC code. Its only write is this object's status,
+// which persistStatus pins to the loaded object's UID and resourceVersion.
+func (r *Reconciler) reconcileMaintenance(ctx context.Context, loaded *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
+	if !isMaintenanceCheck(loaded) {
+		return ctrl.Result{}, nil
+	}
+	u := loaded.DeepCopy()
+	if !u.DeletionTimestamp.IsZero() || u.Status.Phase.IsTerminal() {
+		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
+		return ctrl.Result{}, nil
+	}
+	auth, err := r.verifyLiveAuthorization(ctx, u)
+	if err != nil {
+		switch {
+		case errors.Is(err, errWaitingApproval):
+			if u.Status.Phase == "" {
+				u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
+				u.Status.Message = err.Error()
+				if pErr := r.persistStatus(ctx, u); pErr != nil {
+					return r.statusWriteResult(u, pErr)
+				}
+			}
+			return ctrl.Result{}, nil
+		case errors.Is(err, errAwaitingValidation):
+			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
+		case errors.Is(err, errRequestCancelled):
+			return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseCancelled, err.Error())
+		case errors.Is(err, errValidationFailed):
+			return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseFailed, err.Error())
+		}
+		return ctrl.Result{}, err
+	}
+	return r.reconcileMaintenanceCheck(ctx, u, auth)
 }
 
 // reconcileMaintenanceCheck evaluates the maintenance predicates for an
@@ -73,6 +112,19 @@ func (r *Reconciler) reconcileMaintenanceCheck(ctx context.Context, u *v1alpha1.
 			fmt.Sprintf("%v: live authorization drifted or expired before publishing maintenance check result", errRequestCancelled))
 	}
 
+	// A result whose oldest input aged out while the check ran is history,
+	// not current readiness: publish it as expired and fail the check.
+	if st.ValidUntil == nil || !r.now().Before(st.ValidUntil.Time) {
+		maintenance.Expire(st)
+		u.Status.Maintenance = st
+		for i := range u.Status.Nodes {
+			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
+			u.Status.Nodes[i].Message = "maintenance check only; no Talos operation was dispatched"
+		}
+		return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseFailed,
+			"maintenance check result expired before publication: "+maintenance.Summary(st))
+	}
+
 	u.Status.Maintenance = st
 	for i := range u.Status.Nodes {
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
@@ -90,16 +142,48 @@ func (r *Reconciler) finishMaintenanceError(ctx context.Context, u *v1alpha1.Tal
 	return r.finishOrRequeue(ctx, u, phase, err.Error())
 }
 
+// finishOrRequeue records a maintenance check's terminal phase. Unlike the
+// write path's finishTerminal it has no finalizer or durable-success branch:
+// a check holds no fence and dispatches nothing.
 func (r *Reconciler) finishOrRequeue(ctx context.Context, u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string) (ctrl.Result, error) {
-	if err := r.finishTerminal(ctx, u, phase, msg); err != nil {
+	if u.Status.Phase.IsTerminal() {
+		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
+		return ctrl.Result{}, nil
+	}
+	now := metav1.NewTime(r.now())
+	u.Status.Phase = phase
+	u.Status.CurrentNode = ""
+	u.Status.Message = truncateMessage(msg)
+	u.Status.CompletedAt = &now
+	if phase == v1alpha1.TalosUpgradePhaseCancelled {
+		for i := range u.Status.Nodes {
+			if u.Status.Nodes[i].Phase == v1alpha1.TalosNodePhasePending {
+				u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
+				u.Status.Nodes[i].Message = "skipped: authorization ended"
+			}
+		}
+	}
+	condStatus := metav1.ConditionFalse
+	if phase == v1alpha1.TalosUpgradePhaseSucceeded {
+		condStatus = metav1.ConditionTrue
+	}
+	meta.SetStatusCondition(&u.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionTalosUpgradeComplete,
+		Status:             condStatus,
+		ObservedGeneration: u.Generation,
+		Reason:             string(phase),
+		Message:            u.Status.Message,
+	})
+	if err := r.persistStatus(ctx, u); err != nil {
 		return r.statusWriteResult(u, err)
 	}
+	r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 	return ctrl.Result{}, nil
 }
 
 func (r *Reconciler) statusWriteResult(u *v1alpha1.TalosUpgrade, err error) (ctrl.Result, error) {
 	switch {
-	case errors.Is(err, errAlreadyTerminal):
+	case errors.Is(err, errAlreadyTerminal), errors.Is(err, errUpgradeReplaced), apierrors.IsNotFound(err):
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 		return ctrl.Result{}, nil
 	case errors.Is(err, errStaleStatusWrite):
@@ -186,6 +270,10 @@ func (r *Reconciler) maintenanceSources(cfg maintenance.Config, targetReader, et
 		Prom:  r.PromQuerier,
 		Logs:  r.LogProber,
 		Now:   r.now,
+	}
+	if r.ProviderPod != nil {
+		id := *r.ProviderPod
+		src.ProviderPod = &id
 	}
 	needClientset := (src.Prom == nil && cfg.Prometheus != nil) || src.Logs == nil
 	if needClientset {

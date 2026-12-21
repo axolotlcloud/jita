@@ -28,7 +28,7 @@ func TestConfigValidateDefaults(t *testing.T) {
 		t.Fatalf("prometheus defaults: %+v", c.Prometheus)
 	case c.MaxSampleAge.Duration != time.Minute:
 		t.Fatalf("maxSampleAge %s", c.MaxSampleAge.Duration)
-	case c.Ceph.Namespace != "rook-ceph" || c.Ceph.Cluster != "rook-ceph" || c.Ceph.PoolSize != 3 || c.Ceph.StatusMaxAge.Duration != 3*time.Minute:
+	case c.Ceph.Namespace != "rook-ceph" || c.Ceph.Cluster != "rook-ceph" || c.Ceph.PoolSize != 3 || c.Ceph.StatusMaxAge.Duration != 2*time.Minute:
 		t.Fatalf("ceph defaults: %+v", c.Ceph)
 	case c.Ceph.OSDs["a"][0] != 1:
 		t.Fatal("OSD IDs are not sorted")

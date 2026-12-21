@@ -79,6 +79,9 @@ type snapshot struct {
 	t        Target
 	evalTime time.Time
 	abortErr error
+	// validUntil is when the oldest input read so far exceeds its freshness
+	// limit. Kubernetes and Talos reads count as observed at evalTime.
+	validUntil time.Time
 
 	nodes      loaded[[]corev1.Node]
 	pods       loaded[[]corev1.Pod]
@@ -95,7 +98,20 @@ type snapshot struct {
 	esByRef    map[ObjectRef]*loaded[[]discoveryv1.EndpointSlice]
 }
 
+// noteInput lowers the result's validity deadline to observedAt+maxAge.
+func (s *snapshot) noteInput(observedAt time.Time, maxAge time.Duration) {
+	if deadline := observedAt.Add(maxAge); deadline.Before(s.validUntil) {
+		s.validUntil = deadline
+	}
+}
+
 func newSnapshot(ctx context.Context, cfg Config, src Sources, t Target) *snapshot {
+	s := newSnapshotState(ctx, cfg, src, t)
+	s.validUntil = s.evalTime.Add(cfg.MaxSampleAge.Duration)
+	return s
+}
+
+func newSnapshotState(ctx context.Context, cfg Config, src Sources, t Target) *snapshot {
 	return &snapshot{
 		ctx:      ctx,
 		cfg:      cfg,
@@ -285,15 +301,66 @@ func (s *snapshot) EndpointSlices(ref ObjectRef) ([]discoveryv1.EndpointSlice, e
 }
 
 type endpointSummary struct {
-	ReadyTotal          int
+	// VerifiedOffTarget and VerifiedOnTarget count unique backend Pods (by
+	// UID) whose placement and address were verified.
 	VerifiedOffTarget   int
 	VerifiedOnTarget    int
 	UnprovablePlacement int
 	UnprovableReasons   []string
 }
 
-// AnalyzeEndpoints classifies every Ready, non-terminating endpoint of ref
-// into verified off-target, verified on-target, or unprovable placement.
+// VerifiedTotal is the number of unique verified backends.
+func (e endpointSummary) VerifiedTotal() int { return e.VerifiedOffTarget + e.VerifiedOnTarget }
+
+// survivorNode reports whether nodeName is a live, Ready, non-target Node.
+// reason explains why not.
+func (s *snapshot) survivorNode(nodeName string, target *corev1.Node) (ok bool, reason string, err error) {
+	nodes, err := s.Nodes()
+	if err != nil {
+		return false, "", err
+	}
+	if nodeName == target.Name {
+		return false, "on the target node", nil
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Name != nodeName {
+			continue
+		}
+		switch {
+		case !n.DeletionTimestamp.IsZero():
+			return false, fmt.Sprintf("node %s is being deleted", nodeName), nil
+		case !isNodeReady(n):
+			return false, fmt.Sprintf("node %s is not Ready", nodeName), nil
+		}
+		for _, a := range n.Status.Addresses {
+			if (a.Type == corev1.NodeInternalIP || a.Type == corev1.NodeExternalIP) && a.Address == s.t.IP {
+				return false, fmt.Sprintf("node %s reports the target address %s", nodeName, s.t.IP), nil
+			}
+		}
+		return true, "", nil
+	}
+	return false, fmt.Sprintf("node %s does not exist", nodeName), nil
+}
+
+func podHasIP(p *corev1.Pod, addr string) bool {
+	if p.Status.PodIP == addr {
+		return true
+	}
+	for _, ip := range p.Status.PodIPs {
+		if ip.IP == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// AnalyzeEndpoints classifies every Ready, non-terminating endpoint of ref.
+// An endpoint counts as a verified backend only when it targets a live,
+// Ready Pod by exact UID, every endpoint address is that Pod's IP, any
+// endpoint nodeName agrees with the Pod, and the Pod's node is either the
+// target or a live Ready survivor. Backends are counted once per Pod UID.
+// Anything else is unprovable, so gates report Unknown rather than pass.
 func (s *snapshot) AnalyzeEndpoints(ref ObjectRef) (endpointSummary, error) {
 	target, err := s.TargetNode()
 	if err != nil {
@@ -314,6 +381,12 @@ func (s *snapshot) AnalyzeEndpoints(ref ObjectRef) (endpointSummary, error) {
 	}
 
 	var sum endpointSummary
+	onTarget := map[string]bool{}
+	offTarget := map[string]bool{}
+	unprovable := func(reason string) {
+		sum.UnprovablePlacement++
+		sum.UnprovableReasons = append(sum.UnprovableReasons, reason)
+	}
 	for _, sl := range slicesList {
 		for _, ep := range sl.Endpoints {
 			// A nil ready condition means ready (discovery.k8s.io/v1 API docs).
@@ -323,55 +396,71 @@ func (s *snapshot) AnalyzeEndpoints(ref ObjectRef) (endpointSummary, error) {
 			if ep.Conditions.Terminating != nil && *ep.Conditions.Terminating {
 				continue
 			}
-
-			var epNode string
-			if ep.NodeName != nil {
-				epNode = strings.TrimSpace(*ep.NodeName)
+			if ep.TargetRef == nil || ep.TargetRef.Kind != "Pod" {
+				unprovable(fmt.Sprintf("endpoint %v has no Pod targetRef", ep.Addresses))
+				continue
 			}
-
-			var resolvedNode string
-			var unprovable string
-			if ep.TargetRef != nil && ep.TargetRef.Kind == "Pod" {
-				ns := ep.TargetRef.Namespace
-				if ns == "" {
-					ns = ref.Namespace
-				}
-				podRef := ObjectRef{Namespace: ns, Name: ep.TargetRef.Name}
-				pod, found := podByKey[podRef]
-				if !found {
-					unprovable = fmt.Sprintf("endpoint target Pod %s not found", podRef)
-				} else if ep.TargetRef.UID != "" && pod.UID != "" && ep.TargetRef.UID != pod.UID {
-					unprovable = fmt.Sprintf("endpoint target Pod %s UID mismatch", podRef)
-				} else if !pod.DeletionTimestamp.IsZero() || isTerminated(pod) || !isPodReady(pod) {
-					// Stale EndpointSlice referencing a terminating or unready Pod.
-					continue
-				} else if pod.Spec.NodeName == "" {
-					unprovable = fmt.Sprintf("endpoint target Pod %s has no nodeName", podRef)
-				} else if epNode != "" && epNode != pod.Spec.NodeName {
-					unprovable = fmt.Sprintf("endpoint nodeName %q disagrees with Pod %s nodeName %q", epNode, podRef, pod.Spec.NodeName)
-				} else if pod.Status.HostIP != "" && s.t.IP != "" && pod.Status.HostIP == s.t.IP && pod.Spec.NodeName != target.Name {
-					unprovable = fmt.Sprintf("endpoint Pod %s hostIP %s matches target IP on node %q", podRef, pod.Status.HostIP, pod.Spec.NodeName)
-				} else {
-					resolvedNode = pod.Spec.NodeName
-				}
-			} else if epNode != "" {
-				resolvedNode = epNode
-			} else {
-				unprovable = "endpoint has neither nodeName nor Pod targetRef"
+			ns := ep.TargetRef.Namespace
+			if ns == "" {
+				ns = ref.Namespace
 			}
-
-			sum.ReadyTotal++
+			podRef := ObjectRef{Namespace: ns, Name: ep.TargetRef.Name}
+			if ep.TargetRef.UID == "" {
+				unprovable(fmt.Sprintf("endpoint targetRef %s has no UID", podRef))
+				continue
+			}
+			pod, found := podByKey[podRef]
 			switch {
-			case unprovable != "":
-				sum.UnprovablePlacement++
-				sum.UnprovableReasons = append(sum.UnprovableReasons, unprovable)
-			case resolvedNode == target.Name:
-				sum.VerifiedOnTarget++
-			default:
-				sum.VerifiedOffTarget++
+			case !found:
+				unprovable(fmt.Sprintf("endpoint target Pod %s not found", podRef))
+				continue
+			case pod.UID != ep.TargetRef.UID:
+				unprovable(fmt.Sprintf("endpoint target Pod %s was replaced (UID %s, endpoint %s)", podRef, pod.UID, ep.TargetRef.UID))
+				continue
+			case !pod.DeletionTimestamp.IsZero() || isTerminated(pod) || !isPodReady(pod):
+				// Stale entry for a terminating or unready Pod: not a backend.
+				continue
+			case pod.Spec.NodeName == "":
+				unprovable(fmt.Sprintf("endpoint target Pod %s has no node", podRef))
+				continue
 			}
+			if len(ep.Addresses) == 0 {
+				unprovable(fmt.Sprintf("endpoint for Pod %s has no address", podRef))
+				continue
+			}
+			addrOK := true
+			for _, a := range ep.Addresses {
+				if !podHasIP(pod, a) {
+					unprovable(fmt.Sprintf("endpoint address %s is not an IP of Pod %s", a, podRef))
+					addrOK = false
+					break
+				}
+			}
+			if !addrOK {
+				continue
+			}
+			if ep.NodeName != nil && strings.TrimSpace(*ep.NodeName) != "" && strings.TrimSpace(*ep.NodeName) != pod.Spec.NodeName {
+				unprovable(fmt.Sprintf("endpoint nodeName %q disagrees with Pod %s on %q", *ep.NodeName, podRef, pod.Spec.NodeName))
+				continue
+			}
+			uid := string(pod.UID)
+			if pod.Spec.NodeName == target.Name {
+				onTarget[uid] = true
+				continue
+			}
+			ok, reason, err := s.survivorNode(pod.Spec.NodeName, target)
+			if err != nil {
+				return endpointSummary{}, err
+			}
+			if !ok {
+				unprovable(fmt.Sprintf("Pod %s: %s", podRef, reason))
+				continue
+			}
+			offTarget[uid] = true
 		}
 	}
+	sum.VerifiedOnTarget = len(onTarget)
+	sum.VerifiedOffTarget = len(offTarget)
 	return sum, nil
 }
 
@@ -488,6 +577,7 @@ func (s *snapshot) FreshVector(expr string, allowEmpty bool) ([]Sample, error) {
 			return nil, fmt.Errorf("%s value series %s is missing matching timestamp sample", expr, id)
 		}
 		age := evalUnix - tsVal
+		s.noteInput(time.Unix(0, int64(tsVal*1e9)).UTC(), s.cfg.MaxSampleAge.Duration)
 		if age < 0 {
 			return nil, fmt.Errorf("%s has future sample timestamp (%.1fs ahead of evaluation time)", expr, -age)
 		}

@@ -37,6 +37,13 @@
       mesh:
         namespace: istio-system
       bgp:
+        peers:
+          - instance: axolotl
+            name: router
+            peerAddress: 10.0.0.1
+            peerASN: 64512
+            families:
+              - {afi: ipv4, safi: unicast}
         advertisedRoutesPerNode: 5
       workloads:
         - {namespace: kube-system, kind: Deployment, name: coredns, minAvailableDuringWindow: 1}

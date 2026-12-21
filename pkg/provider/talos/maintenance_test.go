@@ -230,7 +230,7 @@ func TestMaintenancePlanDigestChangesWithConfig(t *testing.T) {
 			m["prometheus"] = map[string]any{"namespace": "observability"}
 		},
 		"max sample age": func(m map[string]any) {
-			m["maxSampleAge"] = "2m"
+			m["maxSampleAge"] = "30s"
 		},
 		"memory threshold": func(m map[string]any) {
 			m["minMemAvailableGiB"] = 16

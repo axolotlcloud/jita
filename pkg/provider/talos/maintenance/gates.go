@@ -414,7 +414,7 @@ func gateAPIServers(s *snapshot) outcome {
 	if len(bad) > 0 {
 		return fail("%s", summarize(bad))
 	}
-	return pass("%d/%d expected control-plane static kube-apiserver Pods report PodReady (verified by node IP mapping; per-instance /readyz is observed via kubelet PodReady)",
+	return pass("%d/%d expected control-plane static kube-apiserver mirror Pods report the PodReady condition (by node IP mapping; this is the kubelet's Pod status, not a direct /readyz probe)",
 		len(readyByNode), len(expected))
 }
 
@@ -462,7 +462,7 @@ func gateTargetAPIServer(s *snapshot) outcome {
 	if ready != 1 {
 		return fail("expected 1 Ready static kube-apiserver Pod on %s, found %d", target.Name, ready)
 	}
-	return pass("static kube-apiserver Pod reports PodReady on %s (IP %s; per-instance /readyz is observed via kubelet PodReady)", target.Name, wantIP)
+	return pass("static kube-apiserver mirror Pod on %s (IP %s) reports the PodReady condition (the kubelet's Pod status, not a direct /readyz probe)", target.Name, wantIP)
 }
 
 func csrPending(c *certificatesv1.CertificateSigningRequest) bool {
@@ -540,6 +540,7 @@ func cephClusterHealthCR(s *snapshot) (health, checked string, details map[strin
 		if age < 0 {
 			return "", "", nil, fmt.Errorf("CephCluster status.ceph.lastChecked %q is %s in the future", checked, (-age).Round(time.Second))
 		}
+		s.noteInput(ts, s.cfg.Ceph.StatusMaxAge.Duration)
 		if age > s.cfg.Ceph.StatusMaxAge.Duration {
 			return "", "", nil, fmt.Errorf("CephCluster status is %s old", age.Round(time.Second))
 		}
@@ -1042,6 +1043,54 @@ func gateCephWindowChecks(s *snapshot) outcome {
 		return fail("unexpected Ceph health checks: %s", summarize(unexpected))
 	}
 	return pass("health checks within the expected set: %s", summarize(checks))
+}
+
+// gateCephNooutScope accepts a window with no per-host OSD flags. When
+// OSD_FLAGS is active, health detail does not say which flag is set on which
+// host, so proving it is noout on the target host only needs a person.
+func gateCephNooutScope(s *snapshot) outcome {
+	checks, err := activeHealthChecks(s)
+	if err != nil {
+		return unknown(err)
+	}
+	if slices.Contains(checks, "OSD_FLAGS") {
+		return manualOutcome("OSD_FLAGS is active; confirm with `ceph osd dump` that the only flag is noout on the target host")
+	}
+	return pass("no per-host OSD flags are active")
+}
+
+// gateProviderPlacement requires the Pod running this check (jita-talos-provider)
+// to run off the target, because phase 1 refuses targets that host it.
+func gateProviderPlacement(s *snapshot) outcome {
+	id := s.src.ProviderPod
+	if id == nil || id.Namespace == "" || id.Name == "" || id.UID == "" {
+		return manualOutcome("the provider Pod identity is not configured (POD_NAMESPACE, POD_NAME, POD_UID); confirm jita-talos-provider runs off the target node")
+	}
+	target, err := s.TargetNode()
+	if err != nil {
+		return unknown(err)
+	}
+	pods, err := s.Pods()
+	if err != nil {
+		return unknown(err)
+	}
+	for i := range pods {
+		p := &pods[i]
+		if p.Namespace != id.Namespace || p.Name != id.Name {
+			continue
+		}
+		if string(p.UID) != id.UID {
+			return unknown(fmt.Errorf("provider Pod %s/%s has UID %s, want %s", id.Namespace, id.Name, p.UID, id.UID))
+		}
+		switch p.Spec.NodeName {
+		case "":
+			return unknown(fmt.Errorf("provider Pod %s/%s has no node", id.Namespace, id.Name))
+		case target.Name:
+			return fail("jita-talos-provider (%s/%s) runs on the target node %s", id.Namespace, id.Name, target.Name)
+		}
+		return pass("jita-talos-provider (%s/%s) runs on %s, not the target", id.Namespace, id.Name, p.Spec.NodeName)
+	}
+	return unknown(fmt.Errorf("provider Pod %s/%s not found", id.Namespace, id.Name))
 }
 
 func gateCephCapacity(s *snapshot) outcome {
@@ -1588,6 +1637,95 @@ func bgpNodeConfigs(s *snapshot) ([]unstructured.Unstructured, error) {
 	return nil, errors.New("CiliumBGPNodeConfig API is not served")
 }
 
+type bgpPeerKey struct{ instance, name string }
+
+// checkBGPNode compares one node's CiliumBGPNodeConfig status with the
+// expected peers. It returns failures and, separately, gaps in coverage that
+// make the route total unverifiable.
+func checkBGPNode(node string, obj map[string]any, cfg *BGPConfig) (bad, gaps []string) {
+	expected := map[bgpPeerKey]BGPPeer{}
+	for _, p := range cfg.Peers {
+		expected[bgpPeerKey{p.Instance, p.Name}] = p
+	}
+	seen := map[bgpPeerKey]bool{}
+	var advertised int64
+	instances, _, _ := unstructured.NestedSlice(obj, "status", "bgpInstances")
+	for _, inst := range instances {
+		im, _ := inst.(map[string]any)
+		instName, _, _ := nestedString(im, "name")
+		peers, _, _ := unstructured.NestedSlice(im, "peers")
+		for _, p := range peers {
+			pm, _ := p.(map[string]any)
+			name, _, _ := nestedString(pm, "name")
+			key := bgpPeerKey{instName, name}
+			id := fmt.Sprintf("%s peer %s/%s", node, instName, name)
+			want, ok := expected[key]
+			if !ok {
+				bad = append(bad, id+" is not an expected peer")
+				continue
+			}
+			if seen[key] {
+				bad = append(bad, id+" is reported more than once")
+				continue
+			}
+			seen[key] = true
+			if addr, _, _ := nestedString(pm, "peerAddress"); addr != want.PeerAddress {
+				bad = append(bad, fmt.Sprintf("%s address %q, want %q", id, addr, want.PeerAddress))
+			}
+			if asn, ok := nestedInt(pm, "peerASN"); !ok || asn != want.PeerASN {
+				bad = append(bad, fmt.Sprintf("%s ASN %d, want %d", id, asn, want.PeerASN))
+			}
+			if st, _, _ := nestedString(pm, "peeringState"); st != "established" {
+				bad = append(bad, fmt.Sprintf("%s is %q", id, st))
+			}
+			wantFam := map[BGPFamily]bool{}
+			for _, f := range want.Families {
+				wantFam[f] = true
+			}
+			seenFam := map[BGPFamily]bool{}
+			counts, _, _ := unstructured.NestedSlice(pm, "routeCount")
+			for _, c := range counts {
+				cm, _ := c.(map[string]any)
+				afi, _, _ := nestedString(cm, "afi")
+				safi, _, _ := nestedString(cm, "safi")
+				fam := BGPFamily{AFI: afi, SAFI: safi}
+				switch {
+				case !wantFam[fam]:
+					bad = append(bad, fmt.Sprintf("%s reports unexpected family %s/%s", id, afi, safi))
+					continue
+				case seenFam[fam]:
+					bad = append(bad, fmt.Sprintf("%s reports family %s/%s more than once", id, afi, safi))
+					continue
+				}
+				seenFam[fam] = true
+				n, ok := nestedInt(cm, "advertised")
+				if !ok {
+					gaps = append(gaps, fmt.Sprintf("%s family %s/%s has no advertised count", id, afi, safi))
+					continue
+				}
+				advertised += n
+			}
+			for f := range wantFam {
+				if !seenFam[f] {
+					gaps = append(gaps, fmt.Sprintf("%s does not report family %s/%s", id, f.AFI, f.SAFI))
+				}
+			}
+		}
+	}
+	for key := range expected {
+		if !seen[key] {
+			bad = append(bad, fmt.Sprintf("%s is missing peer %s/%s", node, key.instance, key.name))
+		}
+	}
+	if len(bad) == 0 && len(gaps) == 0 && int(advertised) != cfg.AdvertisedRoutesPerNode {
+		bad = append(bad, fmt.Sprintf("%s advertises %d routes, want %d", node, advertised, cfg.AdvertisedRoutesPerNode))
+	}
+	return bad, gaps
+}
+
+// gateBGP checks every node (or only the target) against the expected peers.
+// Cilium's status carries no observation timestamp, so the result is only as
+// fresh as the agent's last status write.
 func gateBGP(targetOnly bool) func(*snapshot) outcome {
 	return func(s *snapshot) outcome {
 		configs, err := bgpNodeConfigs(s)
@@ -1610,40 +1748,20 @@ func gateBGP(targetOnly bool) func(*snapshot) outcome {
 				want[n.Name] = true
 			}
 		}
-		var bad []string
+		var bad, gaps []string
 		seen := map[string]bool{}
 		for _, c := range configs {
 			if !want[c.GetName()] {
 				continue
 			}
+			if seen[c.GetName()] {
+				bad = append(bad, c.GetName()+" has more than one CiliumBGPNodeConfig")
+				continue
+			}
 			seen[c.GetName()] = true
-			instances, _, _ := unstructured.NestedSlice(c.Object, "status", "bgpInstances")
-			peers, advertised := 0, int64(0)
-			for _, inst := range instances {
-				im, _ := inst.(map[string]any)
-				ps, _, _ := unstructured.NestedSlice(im, "peers")
-				for _, p := range ps {
-					pm, _ := p.(map[string]any)
-					peers++
-					if st, _, _ := nestedString(pm, "peeringState"); st != "established" {
-						name, _, _ := nestedString(pm, "name")
-						bad = append(bad, fmt.Sprintf("%s peer %s %s", c.GetName(), name, st))
-					}
-					fams, _, _ := unstructured.NestedSlice(pm, "families")
-					for _, f := range fams {
-						fm, _ := f.(map[string]any)
-						if n, ok := nestedInt(fm, "advertised"); ok {
-							advertised += n
-						}
-					}
-				}
-			}
-			if peers == 0 {
-				bad = append(bad, c.GetName()+" has no BGP peers")
-			}
-			if int(advertised) != s.cfg.BGP.AdvertisedRoutesPerNode {
-				bad = append(bad, fmt.Sprintf("%s advertises %d routes, want %d", c.GetName(), advertised, s.cfg.BGP.AdvertisedRoutesPerNode))
-			}
+			b, g := checkBGPNode(c.GetName(), c.Object, s.cfg.BGP)
+			bad = append(bad, b...)
+			gaps = append(gaps, g...)
 		}
 		for n := range want {
 			if !seen[n] {
@@ -1653,7 +1771,10 @@ func gateBGP(targetOnly bool) func(*snapshot) outcome {
 		if len(bad) > 0 {
 			return fail("%s", summarize(bad))
 		}
-		return pass("%d nodes: every peer established with %d routes advertised", len(want), s.cfg.BGP.AdvertisedRoutesPerNode)
+		if len(gaps) > 0 {
+			return unknown(fmt.Errorf("incomplete BGP route status: %s", summarize(gaps)))
+		}
+		return pass("%d nodes: every expected peer established once, %d routes advertised each", len(want), s.cfg.BGP.AdvertisedRoutesPerNode)
 	}
 }
 
@@ -1793,9 +1914,9 @@ func isControllerOwnedBy(owners []metav1.OwnerReference, kind, name string, uid 
 	return false
 }
 
-// countOffTargetWorkloadPods counts Ready, non-terminated, non-terminating
-// Pods authoritatively owned by w whose placement is verified off target, plus
-// any Ready owned Pods whose placement cannot be proven.
+// countOffTargetWorkloadPods counts unique Ready, non-terminating Pods owned
+// by w on live Ready survivor Nodes (one per node for a DaemonSet), plus Ready
+// owned Pods whose placement cannot be proven.
 func countOffTargetWorkloadPods(s *snapshot, w Workload, target *corev1.Node, pods []corev1.Pod) (offTarget, unprovable int, desired int32, err error) {
 	if err := s.ctxErr(); err != nil {
 		return 0, 0, 0, err
@@ -1855,6 +1976,9 @@ func countOffTargetWorkloadPods(s *snapshot, w Workload, target *corev1.Node, po
 		}
 	}
 
+	// Count unique verified survivors: one per Pod UID, and for a DaemonSet
+	// one per survivor node, so duplicate Pods on one node count once.
+	verified := map[string]bool{}
 	for i := range pods {
 		p := &pods[i]
 		if p.Namespace != w.Namespace || !matchPod(p) {
@@ -1866,15 +1990,32 @@ func countOffTargetWorkloadPods(s *snapshot, w Workload, target *corev1.Node, po
 		switch {
 		case p.Spec.NodeName == "":
 			unprovable++
+			continue
 		case p.Spec.NodeName == target.Name:
 			// On-target Ready replica will be lost during maintenance.
+			continue
 		case p.Status.HostIP != "" && s.t.IP != "" && p.Status.HostIP == s.t.IP:
 			unprovable++
-		default:
-			offTarget++
+			continue
 		}
+		ok, _, err := s.survivorNode(p.Spec.NodeName, target)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if !ok {
+			unprovable++
+			continue
+		}
+		key := p.Namespace + "/" + p.Name
+		if p.UID != "" {
+			key = string(p.UID)
+		}
+		if w.Kind == WorkloadDaemonSet {
+			key = "node/" + p.Spec.NodeName
+		}
+		verified[key] = true
 	}
-	return offTarget, unprovable, desired, nil
+	return len(verified), unprovable, desired, nil
 }
 
 func gateWorkloadsWindow(s *snapshot) outcome {
@@ -1935,7 +2076,11 @@ func gateWebhooks(offTargetOnly bool) func(*snapshot) outcome {
 				return unknown(err)
 			}
 			if !offTargetOnly {
-				if sum.ReadyTotal < 1 {
+				switch {
+				case sum.VerifiedTotal() >= 1:
+				case sum.UnprovablePlacement >= 1:
+					unprovable = append(unprovable, fmt.Sprintf("%s (%s)", ref, summarize(sum.UnprovableReasons)))
+				default:
 					bad = append(bad, ref.String())
 				}
 				continue
@@ -1953,7 +2098,7 @@ func gateWebhooks(offTargetOnly bool) func(*snapshot) outcome {
 			if offTargetOnly {
 				return fail("webhook Services without a verified off-target Ready endpoint: %s", summarize(bad))
 			}
-			return fail("webhook Services without a ready endpoint: %s", summarize(bad))
+			return fail("webhook Services without a verified ready endpoint: %s", summarize(bad))
 		}
 		if len(unprovable) > 0 {
 			return unknown(fmt.Errorf("webhook Services with unprovable endpoint placement: %s", summarize(unprovable)))
@@ -1961,7 +2106,7 @@ func gateWebhooks(offTargetOnly bool) func(*snapshot) outcome {
 		if offTargetOnly {
 			return pass("%d webhook Services have a verified off-target Ready endpoint", len(s.cfg.Webhooks))
 		}
-		return pass("%d webhook Services have a ready endpoint", len(s.cfg.Webhooks))
+		return pass("%d webhook Services have a verified ready endpoint", len(s.cfg.Webhooks))
 	}
 }
 

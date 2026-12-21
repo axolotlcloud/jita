@@ -384,14 +384,28 @@ type TalosMaintenanceGate struct {
 	// Message is a bounded summary of what was observed.
 	// +optional
 	Message string `json:"message,omitempty"`
+	// Manual marks a required runbook fact that jita has no read-only source
+	// for. A manual gate is always blocking with result Unknown: a person must
+	// verify it, so its predicate never reports Passed.
+	// +optional
+	Manual bool `json:"manual,omitempty"`
 }
 
 // TalosMaintenancePredicate records one evaluated predicate.
 type TalosMaintenancePredicate struct {
 	Name TalosMaintenancePredicateName `json:"name"`
-	// Passed is true only when every blocking gate passed. Unknown never passes.
-	Passed bool                   `json:"passed"`
-	Gates  []TalosMaintenanceGate `json:"gates"`
+	// Passed means runbook readiness: every blocking gate passed, including
+	// every required fact. It is false while any manual gate remains, and
+	// Unknown never passes.
+	Passed bool `json:"passed"`
+	// ObservedSubsetPassed is true when every blocking gate that jita could
+	// observe passed. It says nothing about the manual gates and is not
+	// runbook readiness.
+	ObservedSubsetPassed bool `json:"observedSubsetPassed"`
+	// ManualVerification lists the manual gates a person still has to verify.
+	// +optional
+	ManualVerification []string               `json:"manualVerification,omitempty"`
+	Gates              []TalosMaintenanceGate `json:"gates"`
 }
 
 // TalosMaintenancePodSummary classifies the Pods on the target node.
@@ -429,6 +443,16 @@ type TalosMaintenanceStatus struct {
 	// observedFinishedAt].
 	// +optional
 	ObservedFinishedAt *metav1.Time `json:"observedFinishedAt,omitempty"`
+	// ValidUntil is when the oldest input behind this result exceeds its
+	// freshness limit. The result is a point-in-time observation: after
+	// ValidUntil it is history, not current readiness. A check whose result
+	// expires before it can be published ends Failed with every predicate
+	// reported as not passed.
+	// +optional
+	ValidUntil *metav1.Time `json:"validUntil,omitempty"`
+	// Expired is true when the result expired before publication.
+	// +optional
+	Expired bool `json:"expired,omitempty"`
 	// +optional
 	Pods *TalosMaintenancePodSummary `json:"pods,omitempty"`
 	// +optional

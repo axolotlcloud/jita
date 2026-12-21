@@ -31,13 +31,17 @@ const (
 	DefaultMaxSampleAge        = 60 * time.Second
 	DefaultCephNamespace       = "rook-ceph"
 	DefaultCephCluster         = "rook-ceph"
-	DefaultCephStatusMaxAge    = 3 * time.Minute
-	DefaultPoolSize            = 3
-	DefaultMaxBackupAge        = 26 * time.Hour
-	DefaultArgoCDNamespace     = "argocd"
-	DefaultMeshNamespace       = "istio-system"
-	DefaultCNIDaemonSet        = "istio-cni-node"
-	DefaultZtunnelDaemonSet    = "ztunnel"
+	DefaultCephStatusMaxAge    = 2 * time.Minute
+	// MaxSampleAgeLimit and CephStatusMaxAgeLimit are the design's upper
+	// bounds; a grant cannot relax them.
+	MaxSampleAgeLimit       = 60 * time.Second
+	CephStatusMaxAgeLimit   = 2 * time.Minute
+	DefaultPoolSize         = 3
+	DefaultMaxBackupAge     = 26 * time.Hour
+	DefaultArgoCDNamespace  = "argocd"
+	DefaultMeshNamespace    = "istio-system"
+	DefaultCNIDaemonSet     = "istio-cni-node"
+	DefaultZtunnelDaemonSet = "ztunnel"
 
 	maxListEntries = 64
 )
@@ -51,7 +55,7 @@ type Config struct {
 	// Prometheus is needed. Required by the Ceph and memory gates.
 	Prometheus *PrometheusSource `json:"prometheus,omitempty"`
 	// MaxSampleAge bounds how old a Prometheus sample may be before the gate
-	// that reads it reports Unknown. Defaults to 60s.
+	// that reads it reports Unknown. Defaults to 60s, at most 60s.
 	MaxSampleAge *metav1.Duration `json:"maxSampleAge,omitempty"`
 	// MinMemAvailableGiB requires node_memory_MemAvailable_bytes on every
 	// non-target node to be at least this many GiB. 0 disables the gate.
@@ -103,7 +107,7 @@ type CephConfig struct {
 	// MaxUsedPercent optionally bounds raw used capacity. 0 disables it.
 	MaxUsedPercent int `json:"maxUsedPercent,omitempty"`
 	// StatusMaxAge bounds the age of CephCluster status.ceph.lastChecked.
-	// Defaults to 3m.
+	// Defaults to 2m, at most 2m.
 	StatusMaxAge *metav1.Duration `json:"statusMaxAge,omitempty"`
 	// MetricSelector adds extra exact-match PromQL label matchers (in addition
 	// to namespace="<ceph.namespace>") to every Ceph Prometheus query so
@@ -131,9 +135,30 @@ type MeshConfig struct {
 
 // BGPConfig enables the Cilium BGP gates.
 type BGPConfig struct {
-	// AdvertisedRoutesPerNode is the exact number of advertised routes each
-	// node must report across its peers.
+	// Peers are the BGP sessions every node must report, exactly once each,
+	// in CiliumBGPNodeConfig status. A node reporting any other peer fails.
+	Peers []BGPPeer `json:"peers"`
+	// AdvertisedRoutesPerNode is the exact total of advertised routes each
+	// node must report across the expected peers and families. It is checked
+	// only when every expected family reports an advertised count.
 	AdvertisedRoutesPerNode int `json:"advertisedRoutesPerNode"`
+}
+
+// BGPPeer identifies one expected BGP session.
+type BGPPeer struct {
+	// Instance is the bgpInstances[].name the peer belongs to.
+	Instance    string `json:"instance"`
+	Name        string `json:"name"`
+	PeerAddress string `json:"peerAddress"`
+	PeerASN     int64  `json:"peerASN"`
+	// Families are the address families the peer must report in routeCount.
+	Families []BGPFamily `json:"families"`
+}
+
+// BGPFamily is an AFI/SAFI pair, for example ipv4/unicast.
+type BGPFamily struct {
+	AFI  string `json:"afi"`
+	SAFI string `json:"safi"`
 }
 
 // WorkloadKind is the kind of a Workload.
@@ -192,8 +217,8 @@ func (c *Config) Validate() error {
 	if c.MaxSampleAge == nil {
 		c.MaxSampleAge = &metav1.Duration{Duration: DefaultMaxSampleAge}
 	}
-	if c.MaxSampleAge.Duration <= 0 || c.MaxSampleAge.Duration > 10*time.Minute {
-		return errors.New("maxSampleAge must be between 1s and 10m")
+	if c.MaxSampleAge.Duration <= 0 || c.MaxSampleAge.Duration > MaxSampleAgeLimit {
+		return errors.New("maxSampleAge must be positive and at most 60s")
 	}
 	if c.MinMemAvailableGiB < 0 {
 		return errors.New("minMemAvailableGiB must not be negative")
@@ -241,8 +266,10 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
-	if c.BGP != nil && c.BGP.AdvertisedRoutesPerNode <= 0 {
-		return errors.New("bgp.advertisedRoutesPerNode must be positive")
+	if c.BGP != nil {
+		if err := c.BGP.validate(); err != nil {
+			return err
+		}
 	}
 	if len(c.Workloads) > maxListEntries || len(c.Webhooks) > maxListEntries || len(c.NodeAgents) > maxListEntries ||
 		len(c.LiveMigrateVMIs) > maxListEntries {
@@ -303,8 +330,8 @@ func (c *CephConfig) validate(hasPrometheus bool) error {
 	if c.MaxUsedPercent < 0 || c.MaxUsedPercent > 100 {
 		return errors.New("ceph.maxUsedPercent must be between 0 and 100")
 	}
-	if c.StatusMaxAge.Duration <= 0 {
-		return errors.New("ceph.statusMaxAge must be positive")
+	if c.StatusMaxAge.Duration <= 0 || c.StatusMaxAge.Duration > CephStatusMaxAgeLimit {
+		return errors.New("ceph.statusMaxAge must be positive and at most 2m")
 	}
 	if len(c.OSDs) == 0 {
 		return errors.New("ceph.osds must list the OSD IDs of every host")
@@ -371,6 +398,37 @@ func cephMetricExpr(metric string, cfg *CephConfig) string {
 		parts = append(parts, fmt.Sprintf("%s=%s", k, strconv.Quote(labels[k])))
 	}
 	return fmt.Sprintf("%s{%s}", metric, strings.Join(parts, ","))
+}
+
+func (b *BGPConfig) validate() error {
+	if b.AdvertisedRoutesPerNode <= 0 {
+		return errors.New("bgp.advertisedRoutesPerNode must be positive")
+	}
+	if len(b.Peers) == 0 || len(b.Peers) > maxListEntries {
+		return fmt.Errorf("bgp.peers must list between 1 and %d expected peers", maxListEntries)
+	}
+	seen := map[string]bool{}
+	for i, p := range b.Peers {
+		if p.Instance == "" || p.Name == "" || p.PeerAddress == "" || p.PeerASN <= 0 {
+			return fmt.Errorf("bgp.peers[%d] needs instance, name, peerAddress, and a positive peerASN", i)
+		}
+		key := p.Instance + "/" + p.Name
+		if seen[key] {
+			return fmt.Errorf("bgp.peers[%d] repeats peer %s", i, key)
+		}
+		seen[key] = true
+		if len(p.Families) == 0 {
+			return fmt.Errorf("bgp.peers[%d] needs at least one family", i)
+		}
+		fams := map[BGPFamily]bool{}
+		for _, f := range p.Families {
+			if f.AFI == "" || f.SAFI == "" || fams[f] {
+				return fmt.Errorf("bgp.peers[%d] has an empty or repeated family %s/%s", i, f.AFI, f.SAFI)
+			}
+			fams[f] = true
+		}
+	}
+	return nil
 }
 
 func validateNamespace(field, ns string) error {

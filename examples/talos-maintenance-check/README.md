@@ -10,7 +10,16 @@ These files are samples, not part of `examples/kustomization.yaml`. See
   that exports `TalosUpgrade` phase, timestamps, and predicate results, so
   alerts don't depend on jita's own processes. Give kube-state-metrics
   `list`/`watch` on `talosupgrades.jita.axolotl.cloud`.
-- `prometheusrule.yaml`: alerts for a stuck or failed check and for losing
-  kube-state-metrics. Verify the exported kube-state-metrics label names and
-  `up{job=...}` selector against your cluster, route alerts to a channel that
-  reaches you off-cluster, and test that route before relying on it.
+- `prometheusrule.yaml`: alerts for maintenance checks only (every rule
+  selects `maintenance_check="true"`): a stuck or failed check, an observed
+  gate failure, a missing custom series, and losing kube-state-metrics.
+  Alerts for other `TalosUpgrade` operations live in
+  [`../talos-upgrade-alerts/`](../talos-upgrade-alerts/).
+
+These alerts are **unverified sample configuration**. No test covers the
+kube-state-metrics output or the PromQL, and no off-cluster Alertmanager
+delivery has been demonstrated. That verification, and a jita-web
+notification for maintenance check results, are deferred to a later reviewed
+phase. Verify the exported label names and the `up{job=...}` selector against
+your cluster, route alerts to a channel that reaches you off-cluster, and test
+that route before relying on it.

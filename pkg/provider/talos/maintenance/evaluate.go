@@ -21,28 +21,40 @@ const Procedure = "node-maintenance-check/v1"
 type outcome struct {
 	result v1alpha1.TalosMaintenanceGateResult
 	msg    string
+	// manual marks an Unknown that needs a person: the fact applies here but
+	// jita has no read-only source for it.
+	manual bool
+}
+
+func manualOutcome(what string) outcome {
+	return outcome{result: v1alpha1.TalosGateUnknown, msg: "manual verification required: " + what, manual: true}
 }
 
 func pass(format string, args ...any) outcome {
-	return outcome{v1alpha1.TalosGatePass, fmt.Sprintf(format, args...)}
+	return outcome{result: v1alpha1.TalosGatePass, msg: fmt.Sprintf(format, args...)}
 }
 
 func fail(format string, args ...any) outcome {
-	return outcome{v1alpha1.TalosGateFail, fmt.Sprintf(format, args...)}
+	return outcome{result: v1alpha1.TalosGateFail, msg: fmt.Sprintf(format, args...)}
 }
 
 func unknown(err error) outcome {
-	return outcome{v1alpha1.TalosGateUnknown, err.Error()}
-}
-
-func skipped(msg string) outcome {
-	return outcome{v1alpha1.TalosGateSkipped, msg}
+	return outcome{result: v1alpha1.TalosGateUnknown, msg: err.Error()}
 }
 
 type gate struct {
 	name     string
 	blocking bool
+	manual   bool
 	eval     func(*snapshot) outcome
+}
+
+// manual is a required runbook fact with no read-only source. It always
+// blocks with Unknown, so its predicate can never report runbook readiness.
+func manual(name, what string) gate {
+	return gate{name: name, blocking: true, manual: true, eval: func(*snapshot) outcome {
+		return manualOutcome(what)
+	}}
 }
 
 func blocking(name string, eval func(*snapshot) outcome) gate {
@@ -97,11 +109,26 @@ func Evaluate(ctx context.Context, cfg Config, src Sources, t Target) (*v1alpha1
 	}
 	finished := metav1.NewTime(src.now())
 	st.ObservedFinishedAt = &finished
+	validUntil := metav1.NewTime(s.validUntil)
+	st.ValidUntil = &validUntil
+	if !finished.Before(&validUntil) {
+		Expire(st)
+	}
 	return st, nil
 }
 
+// Expire marks st as history: an input aged past its freshness limit before
+// the result could be used, so no predicate may report passing.
+func Expire(st *v1alpha1.TalosMaintenanceStatus) {
+	st.Expired = true
+	for i := range st.Predicates {
+		st.Predicates[i].Passed = false
+		st.Predicates[i].ObservedSubsetPassed = false
+	}
+}
+
 func runPredicate(s *snapshot, name v1alpha1.TalosMaintenancePredicateName, gates []gate) (v1alpha1.TalosMaintenancePredicate, error) {
-	pred := v1alpha1.TalosMaintenancePredicate{Name: name, Passed: true}
+	pred := v1alpha1.TalosMaintenancePredicate{Name: name, Passed: true, ObservedSubsetPassed: true}
 	for _, g := range gates {
 		if err := s.ctxErr(); err != nil {
 			return v1alpha1.TalosMaintenancePredicate{}, err
@@ -110,15 +137,23 @@ func runPredicate(s *snapshot, name v1alpha1.TalosMaintenancePredicateName, gate
 		if err := s.ctxErr(); err != nil {
 			return v1alpha1.TalosMaintenancePredicate{}, err
 		}
+		isManual := g.manual || (o.manual && o.result == v1alpha1.TalosGateUnknown)
 		// A skipped gate never stands in for a blocking pass.
 		if g.blocking && o.result != v1alpha1.TalosGatePass {
 			pred.Passed = false
+			if !isManual {
+				pred.ObservedSubsetPassed = false
+			}
+		}
+		if isManual {
+			pred.ManualVerification = append(pred.ManualVerification, g.name)
 		}
 		pred.Gates = append(pred.Gates, v1alpha1.TalosMaintenanceGate{
 			Name:     g.name,
 			Blocking: g.blocking,
 			Result:   o.result,
 			Message:  truncate(o.msg),
+			Manual:   isManual,
 		})
 	}
 	return pred, nil
@@ -139,19 +174,26 @@ func truncate(msg string) string {
 func Summary(st *v1alpha1.TalosMaintenanceStatus) string {
 	parts := make([]string, 0, len(st.Predicates))
 	for _, p := range st.Predicates {
-		if p.Passed {
+		switch {
+		case p.Passed:
 			parts = append(parts, string(p.Name)+"=pass")
-			continue
-		}
-		var failing []string
-		for _, g := range p.Gates {
-			if g.Blocking && g.Result != v1alpha1.TalosGatePass {
-				failing = append(failing, g.Name)
+		case p.ObservedSubsetPassed:
+			parts = append(parts, fmt.Sprintf("%s=observed-subset-pass(manual:%s)", p.Name, strings.Join(p.ManualVerification, ",")))
+		default:
+			var failing []string
+			for _, g := range p.Gates {
+				if g.Blocking && !g.Manual && g.Result != v1alpha1.TalosGatePass {
+					failing = append(failing, g.Name)
+				}
 			}
+			parts = append(parts, fmt.Sprintf("%s=fail(%s)", p.Name, strings.Join(failing, ",")))
 		}
-		parts = append(parts, fmt.Sprintf("%s=fail(%s)", p.Name, strings.Join(failing, ",")))
 	}
-	return fmt.Sprintf("maintenance check for %s: %s", st.Node, strings.Join(parts, " "))
+	prefix := "maintenance check for " + st.Node
+	if st.Expired {
+		prefix += " (expired before publication, not current)"
+	}
+	return fmt.Sprintf("%s: %s", prefix, strings.Join(parts, " "))
 }
 
 func preDisruptionGates(cfg Config) []gate {
@@ -159,8 +201,10 @@ func preDisruptionGates(cfg Config) []gate {
 		blocking("etcd-members", gateEtcdMembers(true)),
 		blocking("etcd-alarms", gateEtcdAlarms),
 		blocking("nodes", gateNodes),
-		blocking("apiservers", gateAPIServers),
+		blocking("apiserver-pods-ready", gateAPIServers),
+		manual("apiserver-readyz", "jita does not dial each kube-apiserver's /readyz; run `kubectl get --raw /readyz?verbose` against every control-plane endpoint"),
 		blocking("csrs", gateCSRs(false)),
+		blocking("provider-placement", gateProviderPlacement),
 	}
 	if cfg.Ceph != nil {
 		g = append(g,
@@ -176,10 +220,7 @@ func preDisruptionGates(cfg Config) []gate {
 		if cfg.Ceph.MaxUsedPercent > 0 {
 			g = append(g, blocking("ceph-capacity", gateCephCapacity))
 		}
-		g = append(g, advisory("ceph-balancer", func(*snapshot) outcome {
-			return outcome{v1alpha1.TalosGateUnknown,
-				"unverified (manual runbook check): no read-only source for the balancer state; confirm `ceph balancer status` reports active: false"}
-		}))
+		g = append(g, manual("ceph-balancer", "no read-only source for the balancer state; confirm `ceph balancer status` reports active: false"))
 	}
 	if cfg.CNPG != nil {
 		g = append(g, blocking("cnpg", gateCNPG), blocking("cnpg-backups", gateCNPGBackups))
@@ -191,9 +232,7 @@ func preDisruptionGates(cfg Config) []gate {
 		g = append(g,
 			blocking("mesh-daemonsets", gateMeshDaemonSets),
 			blocking("mesh-enrollment", gateMeshEnrollment),
-			advisory("mesh-live-traffic", func(*snapshot) outcome {
-				return skipped("unverified (manual runbook check): ambient redirection annotation does not verify live mesh data-plane traffic")
-			}),
+			manual("mesh-live-traffic", "the redirection annotation does not prove live traffic; check istio-cni logs for unenrolled Pods and ztunnel logs for :15008 refusals (runbook section 3)"),
 		)
 	}
 	if cfg.BGP != nil {
@@ -228,6 +267,8 @@ func windowGates(cfg Config) []gate {
 			blocking("ceph-osds-window", gateCephOSDsWindow),
 			blocking("ceph-mons-window", gateCephMonsWindow),
 			blocking("ceph-health-checks", gateCephWindowChecks),
+			blocking("ceph-noout-scope", gateCephNooutScope),
+			manual("rgw-data-path", "jita does not probe RGW; check in-mesh HTTP 200 from the RGW pod IPs on :8080 and the public S3 endpoint (runbook section 3)"),
 		)
 	}
 	if len(cfg.Workloads) > 0 {
@@ -244,13 +285,12 @@ func windowGates(cfg Config) []gate {
 
 func safeToUncordonGates(cfg Config) []gate {
 	g := []gate{
-		advisory("boot-proof", func(*snapshot) outcome {
-			return skipped("unverified (manual runbook check): read-only check dispatches no reboot, so boot proof rotation is not verified here")
-		}),
+		manual("boot-proof", "a read-only check dispatches no reboot, so it cannot prove the target booted again; confirm the boot ID changed on the same machine"),
 		blocking("target-ready", gateTargetReady),
 		blocking("target-kubelet-tls", gateTargetKubeletTLS),
 		blocking("target-talos", gateTargetTalos),
-		blocking("target-apiserver", gateTargetAPIServer),
+		blocking("target-apiserver-pod-ready", gateTargetAPIServer),
+		manual("target-apiserver-readyz", "jita does not dial the target's kube-apiserver /readyz; check it directly"),
 		blocking("etcd-members", gateEtcdMembers(false)),
 		blocking("target-csrs", gateCSRs(true)),
 	}
@@ -288,9 +328,7 @@ func restoredGates(cfg Config) []gate {
 		g = append(g,
 			blocking("mesh-daemonsets", gateMeshDaemonSets),
 			blocking("mesh-enrollment", gateMeshEnrollment),
-			advisory("mesh-live-traffic", func(*snapshot) outcome {
-				return skipped("unverified (manual runbook check): ambient redirection annotation does not verify live mesh data-plane traffic")
-			}),
+			manual("mesh-live-traffic", "the redirection annotation does not prove live traffic; check istio-cni logs for unenrolled Pods and ztunnel logs for :15008 refusals (runbook section 3)"),
 		)
 	}
 	if cfg.CNPG != nil {

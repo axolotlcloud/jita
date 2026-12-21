@@ -24,6 +24,7 @@ import (
 	"github.com/axolotlcloud/jita/pkg/provider"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 	talosprovider "github.com/axolotlcloud/jita/pkg/provider/talos"
+	"github.com/axolotlcloud/jita/pkg/provider/talos/maintenance"
 	talosupgrade "github.com/axolotlcloud/jita/pkg/provider/talos/upgrade"
 )
 
@@ -192,6 +193,7 @@ func main() {
 				EtcdSnapshotDir:  talosEtcdSnapshotDir,
 				GrantVerifier:    reconciler,
 				TalosProvider:    tp,
+				ProviderPod:      providerPodIdentity(),
 				ClientFactory: &talosupgrade.LiveClientFactory{
 					APIReader:  mgr.GetAPIReader(),
 					CASecret:   tp.CASecret,
@@ -252,4 +254,18 @@ func main() {
 		setupLog.Error(err, "run manager")
 		os.Exit(1)
 	}
+}
+
+// providerPodIdentity reads the Pod's own identity from the downward API
+// environment, or returns nil when any part is missing.
+func providerPodIdentity() *maintenance.PodIdentity {
+	id := &maintenance.PodIdentity{
+		Namespace: os.Getenv("POD_NAMESPACE"),
+		Name:      os.Getenv("POD_NAME"),
+		UID:       os.Getenv("POD_UID"),
+	}
+	if id.Namespace == "" || id.Name == "" || id.UID == "" {
+		return nil
+	}
+	return id
 }
