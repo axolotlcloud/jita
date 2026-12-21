@@ -125,12 +125,71 @@ func (r *Reconciler) reconcileMaintenanceCheck(ctx context.Context, u *v1alpha1.
 			"maintenance check result expired before publication: "+maintenance.Summary(st))
 	}
 
-	u.Status.Maintenance = st
+	if r.isCancelled(u.UID, auth.request.UID) {
+		return r.finishMaintenanceError(ctx, u, auth, errRequestCancelled)
+	}
+	return r.publishMaintenanceSuccess(ctx, opCtx, u, st, liveAuth.expiresAt)
+}
+
+// publishMaintenanceSuccess writes the Succeeded result with a request bound
+// by the earlier of the evidence deadline (validUntil) and the grant expiry,
+// and by cancellation. If the write is cut off, the check ends Failed or
+// Cancelled with the result marked expired. A cancelled request cannot be
+// recalled from the API server, so publication is not atomic with revocation
+// of the separate AccessRequest; a Succeeded that did commit stays, because
+// terminal phases are never overwritten.
+func (r *Reconciler) publishMaintenanceSuccess(ctx, opCtx context.Context, u *v1alpha1.TalosUpgrade, st *v1alpha1.TalosMaintenanceStatus, grantExpiresAt time.Time) (ctrl.Result, error) {
+	deadline := grantExpiresAt
+	if st.ValidUntil.Time.Before(deadline) {
+		deadline = st.ValidUntil.Time
+	}
+	before := u.DeepCopy()
+	published := u.DeepCopy()
+	published.Status.Maintenance = st
+	markNodesSkipped(published)
+	setMaintenanceTerminal(published, v1alpha1.TalosUpgradePhaseSucceeded, maintenance.Summary(st), r.now())
+
+	// Measure the remaining time on the reconciler's clock, then bound the
+	// request by it.
+	pubCtx, cancel := context.WithTimeout(opCtx, deadline.Sub(r.now()))
+	defer cancel()
+	err := r.publishStatus(pubCtx, published)
+	if err == nil {
+		r.clearUpgradeState(published.UID, published.Status.AccessRequestUID)
+		return ctrl.Result{}, nil
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) && pubCtx.Err() == nil {
+		return r.statusWriteResult(published, err)
+	}
+	expired := st.DeepCopy()
+	maintenance.Expire(expired)
+	before.Status.Maintenance = expired
+	markNodesSkipped(before)
+	phase := v1alpha1.TalosUpgradePhaseFailed
+	reason := "maintenance check result could not be published before its evidence expired"
+	if opCtx.Err() != nil || r.isCancelled(before.UID, before.Status.AccessRequestUID) || !r.now().Before(grantExpiresAt) {
+		phase = v1alpha1.TalosUpgradePhaseCancelled
+		reason = "maintenance check authorization ended before its result was published"
+	}
+	return r.finishOrRequeue(ctx, before, phase, reason+": "+maintenance.Summary(expired))
+}
+
+// publishStatus is the bounded status writer for a successful result. Tests
+// replace it to stall at the write boundary.
+func (r *Reconciler) publishStatus(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	if r.publishHook != nil {
+		if err := r.publishHook(ctx); err != nil {
+			return err
+		}
+	}
+	return r.persistStatusBounded(ctx, u)
+}
+
+func markNodesSkipped(u *v1alpha1.TalosUpgrade) {
 	for i := range u.Status.Nodes {
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
 		u.Status.Nodes[i].Message = "maintenance check only; no Talos operation was dispatched"
 	}
-	return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseSucceeded, maintenance.Summary(st))
 }
 
 func (r *Reconciler) finishMaintenanceError(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, err error) (ctrl.Result, error) {
@@ -150,7 +209,16 @@ func (r *Reconciler) finishOrRequeue(ctx context.Context, u *v1alpha1.TalosUpgra
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 		return ctrl.Result{}, nil
 	}
-	now := metav1.NewTime(r.now())
+	setMaintenanceTerminal(u, phase, msg, r.now())
+	if err := r.persistStatus(ctx, u); err != nil {
+		return r.statusWriteResult(u, err)
+	}
+	r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
+	return ctrl.Result{}, nil
+}
+
+func setMaintenanceTerminal(u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string, at time.Time) {
+	now := metav1.NewTime(at)
 	u.Status.Phase = phase
 	u.Status.CurrentNode = ""
 	u.Status.Message = truncateMessage(msg)
@@ -174,11 +242,6 @@ func (r *Reconciler) finishOrRequeue(ctx context.Context, u *v1alpha1.TalosUpgra
 		Reason:             string(phase),
 		Message:            u.Status.Message,
 	})
-	if err := r.persistStatus(ctx, u); err != nil {
-		return r.statusWriteResult(u, err)
-	}
-	r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
-	return ctrl.Result{}, nil
 }
 
 func (r *Reconciler) statusWriteResult(u *v1alpha1.TalosUpgrade, err error) (ctrl.Result, error) {

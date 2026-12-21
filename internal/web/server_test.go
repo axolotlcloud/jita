@@ -3217,6 +3217,7 @@ func TestTalosMaintenanceCheckApprovalUIAndDrift(t *testing.T) {
 				"cluster":"rook-ceph",
 				"osds":{"cp-1":[0,1],"cp-2":[2,3],"cp-3":[4,5]},
 				"mons":{"a":"cp-1","b":"cp-2","c":"cp-3"},
+				"pools":["replicapool"],
 				"poolSize":3
 			}
 		}
@@ -3330,6 +3331,7 @@ func TestTalosMaintenanceCheckApprovalUIAndDrift(t *testing.T) {
 				"cluster":"rook-ceph",
 				"osds":{"cp-1":[0,1],"cp-2":[2,3],"cp-3":[4,5]},
 				"mons":{"a":"cp-1","b":"cp-2","c":"cp-3"},
+				"pools":["replicapool"],
 				"poolSize":3
 			}
 		}
@@ -3359,6 +3361,7 @@ func TestTalosMaintenanceCheckApprovalUIAndDrift(t *testing.T) {
 				"cluster":"rook-ceph",
 				"osds":{"cp-1":[0,1],"cp-2":[2,3],"cp-3":[4,5]},
 				"mons":{"a":"cp-1","b":"cp-2","c":"cp-3"},
+				"pools":["replicapool"],
 				"poolSize":2
 			}
 		}

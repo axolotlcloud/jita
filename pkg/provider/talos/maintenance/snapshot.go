@@ -16,7 +16,9 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,13 +47,39 @@ func (t Target) etcdNames() []string {
 	return names
 }
 
-func (t Target) etcdEndpointList(skipTarget bool) []string {
-	var eps []string
+func (t Target) etcdEndpointList() []string {
+	eps := make([]string, 0, len(t.EtcdEndpoints))
 	for _, n := range t.etcdNames() {
-		if skipTarget && n == t.Name {
-			continue
-		}
 		eps = append(eps, t.EtcdEndpoints[n])
+	}
+	return eps
+}
+
+// etcdPlacement maps the approved etcd members to Kubernetes Nodes. The
+// target is identified by Node UID, never by logical name, so a member whose
+// name differs from the target's grant-endpoint name, or whose endpoint uses
+// another address of the same Node, is still recognised as the target.
+type etcdPlacement struct {
+	// targetMember is the etcd member name on the target Node, or "" when
+	// the target is verified not to be an etcd member.
+	targetMember string
+	// survivors maps every other member name to its endpoint.
+	survivors map[string]string
+}
+
+func (p etcdPlacement) survivorNames() []string {
+	names := make([]string, 0, len(p.survivors))
+	for n := range p.survivors {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func (p etcdPlacement) survivorEndpoints() []string {
+	eps := make([]string, 0, len(p.survivors))
+	for _, n := range p.survivorNames() {
+		eps = append(eps, p.survivors[n])
 	}
 	return eps
 }
@@ -91,6 +119,7 @@ type snapshot struct {
 	vas        loaded[[]storagev1.VolumeAttachment]
 	etcdAll    loaded[EtcdObservation]
 	etcdSurv   loaded[EtcdObservation]
+	placement  loaded[etcdPlacement]
 	alarms     loaded[[]string]
 	prom       map[string]*loaded[[]Sample]
 	lists      map[string]*loaded[[]unstructured.Unstructured]
@@ -343,6 +372,18 @@ func (s *snapshot) survivorNode(nodeName string, target *corev1.Node) (ok bool, 
 	return false, fmt.Sprintf("node %s does not exist", nodeName), nil
 }
 
+// ownedByService reports whether the slice's controller owner is svc, by
+// name and UID, as the EndpointSlice controller sets it.
+func ownedByService(owners []metav1.OwnerReference, svc *corev1.Service) bool {
+	for _, o := range owners {
+		if o.Kind == "Service" && o.APIVersion == "v1" && o.Name == svc.Name && o.UID == svc.UID &&
+			o.Controller != nil && *o.Controller {
+			return true
+		}
+	}
+	return false
+}
+
 func podHasIP(p *corev1.Pod, addr string) bool {
 	if p.Status.PodIP == addr {
 		return true
@@ -387,7 +428,21 @@ func (s *snapshot) AnalyzeEndpoints(ref ObjectRef) (endpointSummary, error) {
 		sum.UnprovablePlacement++
 		sum.UnprovableReasons = append(sum.UnprovableReasons, reason)
 	}
+	var svc corev1.Service
+	if err := s.src.Kube.Get(s.ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, &svc); err != nil {
+		if apierrors.IsNotFound(err) {
+			unprovable(fmt.Sprintf("Service %s does not exist", ref))
+			return sum, nil
+		}
+		return endpointSummary{}, s.recordErr(fmt.Errorf("get Service %s: %w", ref, err))
+	}
 	for _, sl := range slicesList {
+		if !ownedByService(sl.OwnerReferences, &svc) {
+			for range sl.Endpoints {
+				unprovable(fmt.Sprintf("EndpointSlice %s/%s is not owned by Service %s (UID %s)", sl.Namespace, sl.Name, ref, svc.UID))
+			}
+			continue
+		}
 		for _, ep := range sl.Endpoints {
 			// A nil ready condition means ready (discovery.k8s.io/v1 API docs).
 			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
@@ -405,6 +460,10 @@ func (s *snapshot) AnalyzeEndpoints(ref ObjectRef) (endpointSummary, error) {
 				ns = ref.Namespace
 			}
 			podRef := ObjectRef{Namespace: ns, Name: ep.TargetRef.Name}
+			if ns != ref.Namespace {
+				unprovable(fmt.Sprintf("endpoint targetRef %s is outside the Service namespace %s", podRef, ref.Namespace))
+				continue
+			}
 			if ep.TargetRef.UID == "" {
 				unprovable(fmt.Sprintf("endpoint targetRef %s has no UID", podRef))
 				continue
@@ -472,7 +531,7 @@ func (s *snapshot) EtcdAll() (EtcdObservation, error) {
 		if s.src.Talos == nil {
 			return EtcdObservation{}, errors.New("no Talos reader configured")
 		}
-		obs, err := s.src.Talos.Etcd(s.ctx, s.t.etcdEndpointList(false))
+		obs, err := s.src.Talos.Etcd(s.ctx, s.t.etcdEndpointList())
 		return obs, s.recordErr(err)
 	})
 }
@@ -485,12 +544,47 @@ func (s *snapshot) EtcdSurvivors() (EtcdObservation, error) {
 		if s.src.Talos == nil {
 			return EtcdObservation{}, errors.New("no Talos reader configured")
 		}
-		eps := s.t.etcdEndpointList(true)
+		placement, err := s.EtcdPlacement()
+		if err != nil {
+			return EtcdObservation{}, err
+		}
+		eps := placement.survivorEndpoints()
 		if len(eps) == 0 {
 			return EtcdObservation{}, errors.New("no etcd endpoints besides the target")
 		}
 		obs, err := s.src.Talos.Etcd(s.ctx, eps)
 		return obs, s.recordErr(err)
+	})
+}
+
+// EtcdPlacement resolves every approved etcd member endpoint and the target
+// to Kubernetes Nodes by address. It fails closed when an address matches no
+// Node or several, or when two members resolve to the same Node.
+func (s *snapshot) EtcdPlacement() (etcdPlacement, error) {
+	return s.placement.get(func() (etcdPlacement, error) {
+		target, err := s.TargetNode()
+		if err != nil {
+			return etcdPlacement{}, err
+		}
+		p := etcdPlacement{survivors: map[string]string{}}
+		byUID := map[string]string{}
+		for _, name := range s.t.etcdNames() {
+			ep := s.t.EtcdEndpoints[name]
+			n, err := s.NodeByIP(endpointHost(ep))
+			if err != nil {
+				return etcdPlacement{}, fmt.Errorf("etcd member %s (%s): %w", name, ep, err)
+			}
+			if prev, dup := byUID[string(n.UID)]; dup {
+				return etcdPlacement{}, fmt.Errorf("etcd members %s and %s both resolve to node %s", prev, name, n.Name)
+			}
+			byUID[string(n.UID)] = name
+			if n.UID == target.UID {
+				p.targetMember = name
+				continue
+			}
+			p.survivors[name] = ep
+		}
+		return p, nil
 	})
 }
 
@@ -502,7 +596,7 @@ func (s *snapshot) EtcdAlarms() ([]string, error) {
 		if s.src.Talos == nil {
 			return nil, errors.New("no Talos reader configured")
 		}
-		alarms, err := s.src.Talos.EtcdAlarms(s.ctx, s.t.etcdEndpointList(false))
+		alarms, err := s.src.Talos.EtcdAlarms(s.ctx, s.t.etcdEndpointList())
 		return alarms, s.recordErr(err)
 	})
 }

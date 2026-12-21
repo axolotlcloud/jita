@@ -3,6 +3,7 @@ package upgrade
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -231,6 +232,86 @@ func TestMaintenanceCheckExpiredResultIsNotPublishedAsCurrent(t *testing.T) {
 	for _, p := range got.Status.Maintenance.Predicates {
 		if p.Passed || p.ObservedSubsetPassed {
 			t.Fatalf("%s reports passing after expiry", p.Name)
+		}
+	}
+}
+
+func reconcileCheckWithPublishHook(t *testing.T, setup func(rec *Reconciler, cluster *fakeTalosCluster, base time.Time), hook func(rec *Reconciler, ctx context.Context) error) v1alpha1.TalosUpgrade {
+	t.Helper()
+	fc, tu, _, _, _, cluster, rec, base := setupFixture(t, fixtureOpts{
+		operation:   v1alpha1.TalosOperationReboot,
+		nodes:       []string{"cp-1"},
+		reboot:      &v1alpha1.TalosRebootSpec{},
+		maintenance: &v1alpha1.TalosMaintenanceSpec{DryRun: true},
+		grantCfg:    maintenanceReconcilerGrantConfig(),
+	})
+	rec.LogProber = maintenanceLogProber{}
+	rec.publishHook = func(ctx context.Context) error { return hook(rec, ctx) }
+	if setup != nil {
+		setup(rec, cluster, base)
+	}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// Release or revocation at the write boundary cancels the bounded publish:
+// the check ends Cancelled with the result marked expired.
+func TestMaintenanceCheckReleaseAtWriteBoundary(t *testing.T) {
+	got := reconcileCheckWithPublishHook(t, nil, func(rec *Reconciler, ctx context.Context) error {
+		rec.Cancel("tu-uid-1", "ar-uid-1")
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+		t.Fatalf("phase = %s (%s), want Cancelled", got.Status.Phase, got.Status.Message)
+	}
+	if got.Status.Maintenance == nil || !got.Status.Maintenance.Expired {
+		t.Fatalf("result not marked expired: %+v", got.Status.Maintenance)
+	}
+}
+
+// A publish still in flight when the evidence deadline passes is cut off:
+// the check ends Failed and never Succeeded.
+func TestMaintenanceCheckEvidenceExpiryAtWriteBoundary(t *testing.T) {
+	// Evaluation starts at base; once the etcd read has run, the clock reads
+	// 50ms before the evidence deadline, so the publish has 50ms left.
+	var mu sync.Mutex
+	late := false
+	setup := func(rec *Reconciler, cluster *fakeTalosCluster, base time.Time) {
+		rec.Clock = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			if late {
+				return base.Add(60*time.Second - 50*time.Millisecond)
+			}
+			return base
+		}
+		cluster.etcdHealthHook = func(context.Context, []string) (EtcdHealth, error) {
+			mu.Lock()
+			late = true
+			mu.Unlock()
+			return EtcdHealth{}, nil
+		}
+	}
+	got := reconcileCheckWithPublishHook(t, setup, func(_ *Reconciler, ctx context.Context) error {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("publish context has no deadline")
+		}
+		<-ctx.Done() // the API server stalls past the evidence deadline
+		return ctx.Err()
+	})
+	if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "before its evidence expired") {
+		t.Fatalf("phase = %s (%s), want Failed for expired evidence", got.Status.Phase, got.Status.Message)
+	}
+	for _, p := range got.Status.Maintenance.Predicates {
+		if p.Passed || p.ObservedSubsetPassed {
+			t.Fatalf("%s reports passing after a cut-off publish", p.Name)
 		}
 	}
 }

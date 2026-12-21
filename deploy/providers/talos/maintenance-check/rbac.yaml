@@ -36,6 +36,13 @@ rules:
       - endpointslices
     verbs:
       - list
+  # Endpoint evidence counts only slices owned by the live Service (by UID).
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    verbs:
+      - get
   - apiGroups:
       - storage.k8s.io
     resources:

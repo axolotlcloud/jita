@@ -14,6 +14,7 @@ func TestConfigValidateDefaults(t *testing.T) {
 		Ceph: &CephConfig{
 			OSDs:           map[string][]int{"a": {2, 1}},
 			Mons:           map[string]string{"a": "a"},
+			Pools:          []string{"p"},
 			MetricSelector: map[string]string{"cluster": "prod"},
 		},
 		CNPG:   &CNPGConfig{},
@@ -41,7 +42,7 @@ func TestConfigValidateDefaults(t *testing.T) {
 
 func TestConfigValidateRejects(t *testing.T) {
 	ceph := func() *CephConfig {
-		return &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}}
+		return &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}, Pools: []string{"p"}}
 	}
 	for name, tc := range map[string]struct {
 		cfg  Config
@@ -50,12 +51,13 @@ func TestConfigValidateRejects(t *testing.T) {
 		"ceph without prometheus":   {Config{Ceph: ceph()}, "ceph requires prometheus"},
 		"memory without prometheus": {Config{MinMemAvailableGiB: 1}, "minMemAvailableGiB requires prometheus"},
 		"duplicate OSD": {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{
-			OSDs: map[string][]int{"a": {0}, "b": {0}}, Mons: map[string]string{"a": "a"}}}, "listed on both"},
-		"no mons":             {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}}}, "ceph.mons"},
+			OSDs: map[string][]int{"a": {0}, "b": {0}}, Mons: map[string]string{"a": "a"}, Pools: []string{"p"}}}, "listed on both"},
+		"no mons":             {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}, Pools: []string{"p"}}}, "ceph.mons"},
+		"no pools":            {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}}}, "ceph.pools"},
 		"bad proxy name":      {Config{Prometheus: &PrometheusSource{Service: "http://prom"}}, "prometheus.service"},
 		"bad node label":      {Config{Prometheus: &PrometheusSource{NodeLabel: "bad-label"}}, "prometheus.nodeLabel"},
-		"bad metric selector": {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}, MetricSelector: map[string]string{"bad-key": "x"}}}, "metricSelector"},
-		"empty selector val":  {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}, MetricSelector: map[string]string{"cluster": ""}}}, "metricSelector"},
+		"bad metric selector": {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}, Pools: []string{"p"}, MetricSelector: map[string]string{"bad-key": "x"}}}, "metricSelector"},
+		"empty selector val":  {Config{Prometheus: &PrometheusSource{}, Ceph: &CephConfig{OSDs: map[string][]int{"a": {0}}, Mons: map[string]string{"a": "a"}, Pools: []string{"p"}, MetricSelector: map[string]string{"cluster": ""}}}, "metricSelector"},
 		"zero window min":     {Config{Workloads: []Workload{{Namespace: "a", Kind: WorkloadDeployment, Name: "b"}}}, "minAvailableDuringWindow >= 1"},
 		"daemonset min": {Config{Workloads: []Workload{{Namespace: "a", Kind: WorkloadDaemonSet, Name: "b",
 			MinAvailableDuringWindow: 1}}}, "must not set"},

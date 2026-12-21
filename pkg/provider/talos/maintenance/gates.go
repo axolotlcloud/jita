@@ -207,8 +207,12 @@ func gateEtcdMembers(requireQuorumWithoutTarget bool) func(*snapshot) outcome {
 			return fail("%s", summarize(bad))
 		}
 		if requireQuorumWithoutTarget {
+			placement, err := s.EtcdPlacement()
+			if err != nil {
+				return unknown(err)
+			}
 			remaining := len(roster)
-			if _, targetIsVoter := want[s.t.Name]; targetIsVoter {
+			if placement.targetMember != "" {
 				remaining--
 			}
 			if remaining <= len(roster)/2 {
@@ -225,15 +229,12 @@ func gateEtcdSurvivors(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
-	want := make(map[string]string, len(s.t.EtcdEndpoints))
-	var wantNames []string
-	for _, n := range s.t.etcdNames() {
-		if n == s.t.Name {
-			continue
-		}
-		want[n] = s.t.EtcdEndpoints[n]
-		wantNames = append(wantNames, n)
+	placement, err := s.EtcdPlacement()
+	if err != nil {
+		return unknown(err)
 	}
+	want := placement.survivors
+	wantNames := placement.survivorNames()
 	if len(want) == 0 {
 		return fail("no non-target etcd members configured")
 	}
@@ -241,17 +242,23 @@ func gateEtcdSurvivors(s *snapshot) outcome {
 	if len(obs.Roster) != len(s.t.EtcdEndpoints) {
 		bad = append(bad, fmt.Sprintf("surviving etcd roster has %d voters, want %d", len(obs.Roster), len(s.t.EtcdEndpoints)))
 	}
-	// Ensure no surviving endpoint answered as the target's member name.
-	if _, targetIsVoter := s.t.EtcdEndpoints[s.t.Name]; targetIsVoter {
+	// The target's member (found by Node identity) must still be in the
+	// roster, and no survivor endpoint may have answered as it.
+	if placement.targetMember != "" {
 		foundTargetInRoster := false
 		for _, m := range roster {
-			if m.Hostname == s.t.Name {
+			if m.Hostname == placement.targetMember {
 				foundTargetInRoster = true
 				break
 			}
 		}
 		if !foundTargetInRoster {
-			bad = append(bad, fmt.Sprintf("target etcd member %q missing from surviving roster", s.t.Name))
+			bad = append(bad, fmt.Sprintf("target etcd member %q missing from surviving roster", placement.targetMember))
+		}
+		for name, m := range verified {
+			if m.Hostname == placement.targetMember {
+				bad = append(bad, fmt.Sprintf("survivor endpoint %s answered as the target member %q", name, placement.targetMember))
+			}
 		}
 	}
 	if len(bad) > 0 {
@@ -419,17 +426,23 @@ func gateAPIServers(s *snapshot) outcome {
 }
 
 func gateTargetAPIServer(s *snapshot) outcome {
-	ep, ok := s.t.EtcdEndpoints[s.t.Name]
-	if !ok {
-		return pass("%s is not a control-plane node", s.t.Name)
+	placement, err := s.EtcdPlacement()
+	if err != nil {
+		return unknown(err)
 	}
+	if placement.targetMember == "" {
+		return pass("%s is not a control-plane node (no approved etcd member resolves to its Node UID)", s.t.Name)
+	}
+	wantIP := endpointHost(s.t.EtcdEndpoints[placement.targetMember])
 	target, err := s.TargetNode()
 	if err != nil {
 		return unknown(err)
 	}
-	wantIP := endpointHost(ep)
-	if wantIP != s.t.IP {
-		return fail("target %s IP %s disagrees with approved control-plane endpoint IP %s", s.t.Name, s.t.IP, wantIP)
+	nodeAddrs := map[string]bool{}
+	for _, a := range target.Status.Addresses {
+		if a.Type == corev1.NodeInternalIP || a.Type == corev1.NodeExternalIP {
+			nodeAddrs[a.Address] = true
+		}
 	}
 	pods, err := s.Pods()
 	if err != nil {
@@ -446,8 +459,8 @@ func gateTargetAPIServer(s *snapshot) outcome {
 			bad = append(bad, fmt.Sprintf("%s is not a static mirror Pod", p.Name))
 			continue
 		}
-		if p.Status.HostIP != "" && p.Status.HostIP != wantIP {
-			bad = append(bad, fmt.Sprintf("%s hostIP %s disagrees with target IP %s", p.Name, p.Status.HostIP, wantIP))
+		if p.Status.HostIP != "" && !nodeAddrs[p.Status.HostIP] {
+			bad = append(bad, fmt.Sprintf("%s hostIP %s is not an address of node %s", p.Name, p.Status.HostIP, target.Name))
 			continue
 		}
 		if !p.DeletionTimestamp.IsZero() || !isPodReady(p) {
@@ -518,6 +531,66 @@ func cephHealthStatus(s *snapshot) (Sample, int, error) {
 	return smp, int(smp.Value), nil
 }
 
+// cephFreshVector reads a fresh Ceph metric and requires every sample to come
+// from the single exporter that reports ceph_health_status, so rows from a
+// second scrape job or another cluster can never fill gaps in coverage.
+func cephFreshVector(s *snapshot, expr string, allowEmpty bool) ([]Sample, error) {
+	ref, _, err := cephHealthStatus(s)
+	if err != nil {
+		return nil, fmt.Errorf("ceph exporter identity: %w", err)
+	}
+	want := sourceIdentity(ref.Labels)
+	samples, err := s.FreshVector(expr, allowEmpty)
+	if err != nil {
+		return nil, err
+	}
+	for _, smp := range samples {
+		if got := sourceIdentity(smp.Labels); got != want {
+			return nil, fmt.Errorf("%s has a series from exporter %s, not the ceph_health_status exporter %s", expr, got, want)
+		}
+	}
+	return samples, nil
+}
+
+// cephPoolInventory returns pool_id -> name from ceph_pool_metadata and
+// requires it to list exactly the configured pools.
+func cephPoolInventory(s *snapshot) (map[string]string, error) {
+	expr := cephMetricExpr("ceph_pool_metadata", s.cfg.Ceph)
+	samples, err := cephFreshVector(s, expr, false)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]string, len(samples))
+	names := make(map[string]bool, len(samples))
+	for _, smp := range samples {
+		id := strings.TrimSpace(smp.Labels["pool_id"])
+		name := strings.TrimSpace(smp.Labels["name"])
+		if id == "" || name == "" {
+			return nil, fmt.Errorf("%s sample missing pool_id or name label", expr)
+		}
+		if _, dup := byID[id]; dup || names[name] {
+			return nil, fmt.Errorf("%s repeats pool %s (%s)", expr, name, id)
+		}
+		byID[id] = name
+		names[name] = true
+	}
+	var missing, extra []string
+	for _, want := range s.cfg.Ceph.Pools {
+		if !names[want] {
+			missing = append(missing, want)
+		}
+	}
+	for name := range names {
+		if !slices.Contains(s.cfg.Ceph.Pools, name) {
+			extra = append(extra, name)
+		}
+	}
+	if len(missing) > 0 || len(extra) > 0 {
+		return nil, fmt.Errorf("%s does not cover exactly the expected pools: missing %v, unexpected %v", expr, missing, extra)
+	}
+	return byID, nil
+}
+
 func cephClusterHealthCR(s *snapshot) (health, checked string, details map[string]any, err error) {
 	items, served, err := s.List(gvkCephCluster, s.cfg.Ceph.Namespace)
 	if err != nil {
@@ -575,7 +648,7 @@ func activeHealthChecks(s *snapshot) ([]string, error) {
 		return nil, err
 	}
 	expr := cephMetricExpr("ceph_health_detail", s.cfg.Ceph)
-	samples, err := s.FreshVector(expr, true)
+	samples, err := cephFreshVector(s, expr, true)
 	if err != nil {
 		return nil, err
 	}
@@ -608,6 +681,26 @@ func activeHealthChecks(s *snapshot) ([]string, error) {
 	if healthCode == 0 && len(active) > 0 {
 		return nil, fmt.Errorf("ceph_health_status=0 (HEALTH_OK) contradicts active %s checks: %s", expr, summarize(active))
 	}
+	if len(active) > 0 {
+		// A partial ceph_health_detail vector could omit a disallowed check.
+		// Rook's CephCluster status.ceph.details is the complete list from
+		// `ceph health detail`; both sources must name the same checks.
+		crHealth, _, crDetails, err := cephClusterHealthCR(s)
+		if err != nil {
+			return nil, fmt.Errorf("cannot prove %s is complete: %w", expr, err)
+		}
+		if want := map[int]string{1: "HEALTH_WARN", 2: "HEALTH_ERR"}[healthCode]; crHealth != want {
+			return nil, fmt.Errorf("ceph_health_status=%d but CephCluster reports %s", healthCode, crHealth)
+		}
+		crChecks := make([]string, 0, len(crDetails))
+		for name := range crDetails {
+			crChecks = append(crChecks, name)
+		}
+		slices.Sort(crChecks)
+		if !slices.Equal(active, crChecks) {
+			return nil, fmt.Errorf("%s active checks %v disagree with CephCluster status.ceph.details %v", expr, active, crChecks)
+		}
+	}
 	if len(samples) == 0 {
 		// Standard Ceph mgr/prometheus emits 0 ceph_health_detail series when
 		// HEALTH_OK. Require positive corroboration from the fresh CephCluster
@@ -631,7 +724,7 @@ func activeHealthChecks(s *snapshot) ([]string, error) {
 func osdStates(s *snapshot) (up, in map[int]float64, host map[int]string, err error) {
 	parseBin := func(metric string) (map[int]float64, error) {
 		expr := cephMetricExpr(metric, s.cfg.Ceph)
-		samples, err := s.FreshVector(expr, false)
+		samples, err := cephFreshVector(s, expr, false)
 		if err != nil {
 			return nil, err
 		}
@@ -658,7 +751,7 @@ func osdStates(s *snapshot) (up, in map[int]float64, host map[int]string, err er
 		return nil, nil, nil, err
 	}
 	metaExpr := cephMetricExpr("ceph_osd_metadata", s.cfg.Ceph)
-	metaSamples, err := s.FreshVector(metaExpr, false)
+	metaSamples, err := cephFreshVector(s, metaExpr, false)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -795,7 +888,7 @@ func gateCephOSDsWindow(s *snapshot) outcome {
 
 func monStates(s *snapshot) (quorum map[string]float64, host map[string]string, err error) {
 	qExpr := cephMetricExpr("ceph_mon_quorum_status", s.cfg.Ceph)
-	qSamples, err := s.FreshVector(qExpr, false)
+	qSamples, err := cephFreshVector(s, qExpr, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -815,7 +908,7 @@ func monStates(s *snapshot) (quorum map[string]float64, host map[string]string, 
 	}
 
 	metaExpr := cephMetricExpr("ceph_mon_metadata", s.cfg.Ceph)
-	metaSamples, err := s.FreshVector(metaExpr, false)
+	metaSamples, err := cephFreshVector(s, metaExpr, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -933,54 +1026,64 @@ func gateCephMonsWindow(s *snapshot) outcome {
 	return checkMons(s, target.Name)
 }
 
+// pgCounts sums PG counts over exactly the inventoried pools. Every pool must
+// appear once in each of ceph_pg_total, ceph_pg_active, and ceph_pg_clean, so
+// a pool missing from all three vectors cannot drop out of the denominator.
 func pgCounts(s *snapshot) (total, active, clean float64, err error) {
-	totExpr := cephMetricExpr("ceph_pg_total", s.cfg.Ceph)
-	actExpr := cephMetricExpr("ceph_pg_active", s.cfg.Ceph)
-	clnExpr := cephMetricExpr("ceph_pg_clean", s.cfg.Ceph)
-
-	tots, err := s.FreshVector(totExpr, false)
+	inventory, err := cephPoolInventory(s)
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	acts, err := s.FreshVector(actExpr, false)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	clns, err := s.FreshVector(clnExpr, false)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	if len(tots) != len(acts) || len(tots) != len(clns) {
-		return 0, 0, 0, fmt.Errorf("mismatched PG vector lengths: total=%d active=%d clean=%d", len(tots), len(acts), len(clns))
-	}
-	actByID := make(map[string]float64, len(acts))
-	for _, smp := range acts {
-		actByID[seriesIdentity(smp.Labels)] = smp.Value
-	}
-	clnByID := make(map[string]float64, len(clns))
-	for _, smp := range clns {
-		clnByID[seriesIdentity(smp.Labels)] = smp.Value
-	}
-	seenPool := map[string]struct{}{}
-	for _, smp := range tots {
-		id := seriesIdentity(smp.Labels)
-		if poolID := smp.Labels["pool_id"]; poolID != "" {
-			if _, dup := seenPool[poolID]; dup {
-				return 0, 0, 0, fmt.Errorf("%s has duplicate pool_id %q", totExpr, poolID)
+	byPool := func(metric string) (map[string]float64, error) {
+		expr := cephMetricExpr(metric, s.cfg.Ceph)
+		samples, err := cephFreshVector(s, expr, false)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]float64, len(samples))
+		for _, smp := range samples {
+			id := strings.TrimSpace(smp.Labels["pool_id"])
+			if id == "" {
+				return nil, fmt.Errorf("%s sample missing pool_id label", expr)
 			}
-			seenPool[poolID] = struct{}{}
+			if _, dup := out[id]; dup {
+				return nil, fmt.Errorf("%s has duplicate pool_id %q", expr, id)
+			}
+			if _, known := inventory[id]; !known {
+				return nil, fmt.Errorf("%s reports pool_id %q that ceph_pool_metadata does not list", expr, id)
+			}
+			v := smp.Value
+			if v < 0 || v != math.Trunc(v) {
+				return nil, fmt.Errorf("%s pool %s has non-integer or negative count %v", expr, inventory[id], v)
+			}
+			out[id] = v
 		}
-		a, okA := actByID[id]
-		c, okC := clnByID[id]
-		if !okA || !okC {
-			return 0, 0, 0, fmt.Errorf("PG companion series mismatch for identity %s", id)
+		for id, name := range inventory {
+			if _, ok := out[id]; !ok {
+				return nil, fmt.Errorf("%s has no series for pool %s (pool_id %s)", expr, name, id)
+			}
 		}
-		t := smp.Value
-		if t < 0 || a < 0 || c < 0 || t != math.Trunc(t) || a != math.Trunc(a) || c != math.Trunc(c) {
-			return 0, 0, 0, fmt.Errorf("non-integer or negative PG count for %s (total=%v active=%v clean=%v)", id, t, a, c)
+		return out, nil
+	}
+	tots, err := byPool("ceph_pg_total")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	acts, err := byPool("ceph_pg_active")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	clns, err := byPool("ceph_pg_clean")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	for id, name := range inventory {
+		t, a, c := tots[id], acts[id], clns[id]
+		if t <= 0 {
+			return 0, 0, 0, fmt.Errorf("pool %s reports %v PGs", name, t)
 		}
 		if c > a || a > t {
-			return 0, 0, 0, fmt.Errorf("inconsistent PG counts for %s (clean=%v active=%v total=%v)", id, c, a, t)
+			return 0, 0, 0, fmt.Errorf("inconsistent PG counts for pool %s (clean=%v active=%v total=%v)", name, c, a, t)
 		}
 		total += t
 		active += a
@@ -1214,7 +1317,7 @@ func gateCephPools(s *snapshot) outcome {
 	// validate them and fail on drift; otherwise report desired-spec-only with
 	// operational readiness Unknown rather than overclaiming effective state.
 	metaExpr := cephMetricExpr("ceph_pool_metadata", s.cfg.Ceph)
-	livePools, err := s.FreshVector(metaExpr, false)
+	livePools, err := cephFreshVector(s, metaExpr, false)
 	if err != nil {
 		return unknown(fmt.Errorf("desired specs of %d Rook pools match size %d / host failure domain, but live %s is unavailable (operational readiness Unknown): %w",
 			count, size, metaExpr, err))
@@ -1398,6 +1501,8 @@ func gateCNPGBackups(s *snapshot) outcome {
 		if age < 0 {
 			return unknown(fmt.Errorf("%s status.lastSuccessfulBackup %q is %s in the future", id, last, (-age).Round(time.Second)))
 		}
+		// The result stops being valid when this backup ages past the limit.
+		s.noteInput(ts, limit)
 		if age > limit {
 			bad = append(bad, fmt.Sprintf("%s last backup %s ago", id, age.Round(time.Minute)))
 		}
@@ -1774,7 +1879,10 @@ func gateBGP(targetOnly bool) func(*snapshot) outcome {
 		if len(gaps) > 0 {
 			return unknown(fmt.Errorf("incomplete BGP route status: %s", summarize(gaps)))
 		}
-		return pass("%d nodes: every expected peer established once, %d routes advertised each", len(want), s.cfg.BGP.AdvertisedRoutesPerNode)
+		// Cilium's status carries no observation time, so a re-read cannot
+		// make it current. A healthy last-known status is a diagnostic only.
+		return manualOutcome(fmt.Sprintf("the last-known CiliumBGPNodeConfig status of %d nodes shows every expected peer established once with %d routes, but it has no observation time; confirm the sessions are current (cilium bgp peers, or cilium_bgp_control_plane_session_state)",
+			len(want), s.cfg.BGP.AdvertisedRoutesPerNode))
 	}
 }
 
@@ -2120,6 +2228,25 @@ func gateWebhooks(offTargetOnly bool) func(*snapshot) outcome {
 //   - A matching PDB with ObservedGeneration != Generation is rejected as stale.
 //   - Healthy Pods conservatively consume shared DisruptionsAllowed across target Pods.
 //   - Unready Pods obey UnhealthyPodEvictionPolicy (AlwaysAllow vs default IfHealthyBudget).
+//
+// isRookOSDBudget reports whether b is one of the OSD budgets Rook manages
+// (rook-ceph-osd and its per-failure-domain variants), owned by the
+// CephCluster.
+func isRookOSDBudget(s *snapshot, b *policyv1.PodDisruptionBudget) bool {
+	if s.cfg.Ceph == nil || b.Namespace != s.cfg.Ceph.Namespace {
+		return false
+	}
+	if b.Name != "rook-ceph-osd" && !strings.HasPrefix(b.Name, "rook-ceph-osd-") {
+		return false
+	}
+	for _, o := range b.OwnerReferences {
+		if o.Kind == "CephCluster" && o.Name == s.cfg.Ceph.Cluster {
+			return true
+		}
+	}
+	return false
+}
+
 func gateTargetPods(s *snapshot) outcome {
 	target, err := s.TargetNode()
 	if err != nil {
@@ -2169,11 +2296,12 @@ func gateTargetPods(s *snapshot) outcome {
 			bad = append(bad, fmt.Sprintf("%s/%s has no controller", p.Namespace, p.Name))
 			continue
 		}
-		// Rook hands off its own OSD budget during a drain; every other budget
-		// must allow eviction under Kubernetes v1.33 PDB semantics.
-		if cls == classRook && p.Labels["app"] == "rook-ceph-osd" {
+		// Eviction deletes a Pending Pod without consulting any budget
+		// (the Kubernetes eviction fast path).
+		if p.Status.Phase == corev1.PodPending {
 			continue
 		}
+		isOSD := cls == classRook && p.Labels["app"] == "rook-ceph-osd"
 		checked++
 
 		var matching []*policyv1.PodDisruptionBudget
@@ -2189,9 +2317,15 @@ func gateTargetPods(s *snapshot) outcome {
 				invalidSelector = true
 				continue
 			}
-			if sel.Matches(labels.Set(p.Labels)) {
-				matching = append(matching, b)
+			if !sel.Matches(labels.Set(p.Labels)) {
+				continue
 			}
+			// Rook hands off its own OSD budgets during a drain. Any other
+			// budget covering an OSD Pod still applies.
+			if isOSD && isRookOSDBudget(s, b) {
+				continue
+			}
+			matching = append(matching, b)
 		}
 		if invalidSelector || len(matching) == 0 {
 			continue
@@ -2367,6 +2501,34 @@ func gateTargetTalos(s *snapshot) outcome {
 
 // --- cluster-wide recovery ---
 
+// isCreatingContainers reports whether a Pending Pod is bound to a node and
+// only waiting for its containers to start.
+func isCreatingContainers(p *corev1.Pod) bool {
+	if p.Spec.NodeName == "" {
+		return false
+	}
+	scheduled := false
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionTrue {
+			scheduled = true
+		}
+	}
+	if !scheduled {
+		return false
+	}
+	for _, cs := range slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses) {
+		if cs.State.Running != nil || cs.State.Terminated != nil {
+			continue
+		}
+		if w := cs.State.Waiting; w == nil || (w.Reason != "ContainerCreating" && w.Reason != "PodInitializing") {
+			return false
+		}
+	}
+	return true
+}
+
+// gatePendingPods fails on every Pending Pod, except a bound Pod creating its
+// containers for less than the grace period.
 func gatePendingPods(s *snapshot) outcome {
 	pods, err := s.Pods()
 	if err != nil {
@@ -2376,14 +2538,18 @@ func gatePendingPods(s *snapshot) outcome {
 	var bad []string
 	for i := range pods {
 		p := &pods[i]
-		if p.Status.Phase == corev1.PodPending && now.Sub(p.CreationTimestamp.Time) > pendingGracePeriod {
-			bad = append(bad, p.Namespace+"/"+p.Name)
+		if p.Status.Phase != corev1.PodPending {
+			continue
 		}
+		if isCreatingContainers(p) && now.Sub(p.CreationTimestamp.Time) <= pendingGracePeriod {
+			continue
+		}
+		bad = append(bad, p.Namespace+"/"+p.Name)
 	}
 	if len(bad) > 0 {
-		return fail("Pods Pending for more than %s: %s", pendingGracePeriod, summarize(bad))
+		return fail("Pending Pods (only containers being created get %s of grace): %s", pendingGracePeriod, summarize(bad))
 	}
-	return pass("no Pod Pending for more than %s", pendingGracePeriod)
+	return pass("no Pending Pods outside a %s container-creation grace", pendingGracePeriod)
 }
 
 func gateVolumeAttachments(s *snapshot) outcome {

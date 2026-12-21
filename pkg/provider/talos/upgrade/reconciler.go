@@ -134,6 +134,8 @@ type Reconciler struct {
 	// ProviderPod is this controller's own Pod (downward API), used by
 	// maintenance checks to verify placement off the target node.
 	ProviderPod *maintenance.PodIdentity
+	// publishHook runs before a maintenance result is published (tests).
+	publishHook func(context.Context) error
 
 	mu                 sync.Mutex
 	active             map[cancelKey]context.CancelFunc
@@ -4514,10 +4516,16 @@ func (r *Reconciler) persistFailure(ctx context.Context, u *v1alpha1.TalosUpgrad
 }
 
 func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	return r.persistStatusBounded(context.WithoutCancel(ctx), u)
+}
+
+// persistStatusBounded is persistStatus without detaching from ctx: every
+// attempt and retry stops at ctx's deadline or cancellation.
+func (r *Reconciler) persistStatusBounded(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
 	if !u.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
 	}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	writeCtx, cancel := context.WithTimeout(ctx, statusPersistTimeout)
 	defer cancel()
 
 	// Use optimistic concurrency on u.ResourceVersion first so stale updates

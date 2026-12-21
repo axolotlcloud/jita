@@ -3,6 +3,7 @@ package maintenance
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -253,6 +254,7 @@ func preDisruptionGates(cfg Config) []gate {
 		blocking("target-vmis", gateTargetVMIs),
 		blocking("recent-crashes", gateRecentCrashes),
 	)
+	g = append(g, coverageGates(cfg, predPre)...)
 	return g
 }
 
@@ -280,6 +282,7 @@ func windowGates(cfg Config) []gate {
 	if cfg.CNPG != nil {
 		g = append(g, blocking("cnpg-rw-endpoints", gateCNPGRWEndpoints))
 	}
+	g = append(g, coverageGates(cfg, predWindow)...)
 	return g
 }
 
@@ -290,7 +293,7 @@ func safeToUncordonGates(cfg Config) []gate {
 		blocking("target-kubelet-tls", gateTargetKubeletTLS),
 		blocking("target-talos", gateTargetTalos),
 		blocking("target-apiserver-pod-ready", gateTargetAPIServer),
-		manual("target-apiserver-readyz", "jita does not dial the target's kube-apiserver /readyz; check it directly"),
+		blocking("target-apiserver-readyz", gateTargetAPIServerReadyz),
 		blocking("etcd-members", gateEtcdMembers(false)),
 		blocking("target-csrs", gateCSRs(true)),
 	}
@@ -303,11 +306,15 @@ func safeToUncordonGates(cfg Config) []gate {
 	if cfg.BGP != nil {
 		g = append(g, blocking("target-bgp", gateBGP(true)))
 	}
+	g = append(g, coverageGates(cfg, predSafe)...)
 	return g
 }
 
 func restoredGates(cfg Config) []gate {
 	var g []gate
+	if cfg.Ceph != nil {
+		g = append(g, manual("rgw-data-path", "jita does not probe RGW; check in-mesh HTTP 200 from the RGW pod IPs on :8080 and the public S3 endpoint, and the active mgr logs for RGW REST API errors (runbook section 3)"))
+	}
 	if cfg.Ceph != nil {
 		g = append(g,
 			blocking("ceph-health", gateCephHealth),
@@ -347,6 +354,7 @@ func restoredGates(cfg Config) []gate {
 		g = append(g, blocking("vmis", gateVMIsFinal))
 	}
 	g = append(g, blocking("recent-crashes", gateRecentCrashes))
+	g = append(g, coverageGates(cfg, predRestored)...)
 	return g
 }
 
@@ -426,4 +434,58 @@ func podClassOf(s *snapshot, p *corev1.Pod, singletonClusters map[string]bool) p
 func isCNPGPrimary(p *corev1.Pod) bool {
 	return p.Labels["cnpg.io/cluster"] != "" &&
 		(p.Labels["cnpg.io/instanceRole"] == "primary" || p.Labels["role"] == "primary")
+}
+
+type predicateKind int
+
+const (
+	predPre predicateKind = iota
+	predWindow
+	predSafe
+	predRestored
+)
+
+// coverageGates turns every omitted config block into a manual gate on the
+// predicates that block would check. passed therefore always means the full
+// runbook coverage, never only the configured part.
+func coverageGates(cfg Config, pred predicateKind) []gate {
+	type block struct {
+		name    string
+		omitted bool
+		preds   []predicateKind
+		what    string
+	}
+	blocks := []block{
+		{"ceph", cfg.Ceph == nil, []predicateKind{predPre, predWindow, predRestored}, "Ceph health, OSDs, mons, placement groups, pools, and flags"},
+		{"cnpg", cfg.CNPG == nil, []predicateKind{predPre, predWindow, predRestored}, "CloudNativePG health, archiving, backups, and read-write endpoints"},
+		{"argocd", cfg.ArgoCD == nil, []predicateKind{predPre, predRestored}, "Argo CD sync and health"},
+		{"mesh", cfg.Mesh == nil, []predicateKind{predPre, predSafe, predRestored}, "ambient mesh DaemonSets, enrollment, and live traffic"},
+		{"bgp", cfg.BGP == nil, []predicateKind{predPre, predSafe, predRestored}, "Cilium BGP sessions and advertised routes"},
+		{"workloads", len(cfg.Workloads) == 0, []predicateKind{predPre, predWindow, predRestored}, "core and three-replica workload readiness"},
+		{"webhooks", len(cfg.Webhooks) == 0, []predicateKind{predPre, predWindow}, "fail-closed admission webhook endpoints"},
+		{"nodeAgents", len(cfg.NodeAgents) == 0, []predicateKind{predSafe}, "node agent Pods on the target"},
+		{"minMemAvailableGiB", cfg.MinMemAvailableGiB == 0, []predicateKind{predPre}, "available memory on the surviving nodes"},
+	}
+	var g []gate
+	for _, b := range blocks {
+		if b.omitted && slices.Contains(b.preds, pred) {
+			g = append(g, manual(b.name+"-unconfigured",
+				fmt.Sprintf("config.maintenance.%s is omitted, so jita does not check %s", b.name, b.what)))
+		}
+	}
+	return g
+}
+
+// gateTargetAPIServerReadyz needs a person on control-plane targets: jita
+// reads the mirror Pod's PodReady condition, not /readyz. A target that is
+// verified not to be an etcd member runs no kube-apiserver.
+func gateTargetAPIServerReadyz(s *snapshot) outcome {
+	placement, err := s.EtcdPlacement()
+	if err != nil {
+		return unknown(err)
+	}
+	if placement.targetMember == "" {
+		return pass("not applicable: %s is a verified worker (no approved etcd member resolves to its Node UID)", s.t.Name)
+	}
+	return manualOutcome("jita does not dial the target's kube-apiserver /readyz; check it directly")
 }

@@ -52,6 +52,7 @@ func TestManualFactsKeepPredicatesFromPassing(t *testing.T) {
 		f := newFixture()
 		f.prom.samples[cq("ceph_health_status")] = []Sample{{Labels: cephSrcLabels(), Value: 1}}
 		f.prom.samples[cq("ceph_health_detail")] = []Sample{{Labels: cephSrcLabels("name", "OSD_FLAGS"), Value: 1}}
+		setCephClusterHealth(f, "HEALTH_WARN", "OSD_FLAGS")
 		st := f.run(t)
 		g := gateOf(t, st, window, "ceph-noout-scope")
 		if g.Result != v1alpha1.TalosGateUnknown || !g.Manual || !g.Blocking {

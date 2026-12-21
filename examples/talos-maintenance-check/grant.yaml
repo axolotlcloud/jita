@@ -28,6 +28,7 @@
           a: cp-1
           b: cp-2
           c: cp-3
+        pools: [replicapool, .mgr]
         poolSize: 3
         maxUsedPercent: 70
       cnpg:

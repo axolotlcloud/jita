@@ -2,9 +2,9 @@ package maintenance
 
 import (
 	"context"
-	"hash/fnv"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"strings"
 	"testing"
@@ -163,11 +163,12 @@ func testConfig() Config {
 		Ceph: &CephConfig{
 			OSDs:           map[string][]int{"cp-1": {0, 1}, "cp-2": {2, 3}, "cp-3": {4, 5}},
 			Mons:           map[string]string{"a": "cp-1", "b": "cp-2", "c": "cp-3"},
+			Pools:          []string{"replicapool", "pool2"},
 			MaxUsedPercent: 70,
 		},
-		CNPG:            &CNPGConfig{},
-		ArgoCD:          &ArgoCDConfig{},
-		Mesh:            &MeshConfig{},
+		CNPG:   &CNPGConfig{},
+		ArgoCD: &ArgoCDConfig{},
+		Mesh:   &MeshConfig{},
 		BGP: &BGPConfig{AdvertisedRoutesPerNode: 5, Peers: []BGPPeer{{
 			Instance: "axolotl", Name: "router", PeerAddress: "10.0.10.1", PeerASN: 64512,
 			Families: []BGPFamily{{AFI: "ipv4", SAFI: "unicast"}},
@@ -237,6 +238,7 @@ func healthyProm() *fakeProm {
 			},
 			cq("ceph_pool_metadata"): {
 				{Labels: cephSrcLabels("pool_id", "1", "name", "replicapool", "type", "replicated", "size", "3", "min_size", "2", "failure_domain", "host"), Value: 1},
+				{Labels: cephSrcLabels("pool_id", "2", "name", "pool2", "type", "replicated", "size", "3", "min_size", "2", "failure_domain", "host"), Value: 1},
 			},
 			cq("ceph_cluster_total_used_bytes"): {{Labels: cephSrcLabels(), Value: 410}},
 			cq("ceph_cluster_total_bytes"):      {{Labels: cephSrcLabels(), Value: 1000}},
@@ -364,15 +366,25 @@ func endpointSliceForPod(ns, svc string, pod *corev1.Pod, ready bool) *discovery
 	if nodeName != "" {
 		ep.NodeName = &nodeName
 	}
+	yes := true
 	return &discoveryv1.EndpointSlice{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: ns,
 			Name:      svc + "-abc",
 			Labels:    map[string]string{discoveryv1.LabelServiceName: svc},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "v1", Kind: "Service", Name: svc, UID: serviceUID(ns, svc), Controller: &yes,
+			}},
 		},
 		AddressType: discoveryv1.AddressTypeIPv4,
 		Endpoints:   []discoveryv1.Endpoint{ep},
 	}
+}
+
+func serviceUID(ns, name string) types.UID { return types.UID("svc-uid-" + ns + "-" + name) }
+
+func service(ns, name string) *corev1.Service {
+	return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: serviceUID(ns, name)}}
 }
 
 func healthyObjects() []client.Object {
@@ -410,8 +422,9 @@ func healthyObjects() []client.Object {
 		readyPod("kube-system", "coredns-1", "cp-1", map[string]string{"k8s-app": "kube-dns"}, ctrlOwner("ReplicaSet", "coredns-rs")),
 		readyPod("kube-system", "coredns-2", "cp-2", map[string]string{"k8s-app": "kube-dns"}, ctrlOwner("ReplicaSet", "coredns-rs")),
 		&policyv1.PodDisruptionBudget{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "rook-ceph-osd", Generation: 1},
-			Status:     policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1},
+			ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "rook-ceph-osd", Generation: 1,
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "ceph.rook.io/v1", Kind: "CephCluster", Name: "rook-ceph", UID: "cephcluster-uid"}}},
+			Status: policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1},
 		},
 		&policyv1.PodDisruptionBudget{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "web", Generation: 1},
@@ -426,8 +439,10 @@ func healthyObjects() []client.Object {
 			}},
 		},
 		webhookPod,
+		service("cert-manager", "cert-manager-webhook"),
 		endpointSliceForPod("cert-manager", "cert-manager-webhook", webhookPod, true),
 		pgPod,
+		service("db", "postgres-rw"),
 		endpointSliceForPod("db", "postgres-rw", pgPod, true),
 		uobj(gvkCephCluster, "rook-ceph", "rook-ceph", map[string]any{"status": map[string]any{"ceph": map[string]any{
 			"health": "HEALTH_OK", "lastChecked": testNow.Add(-time.Minute).Format(time.RFC3339),
@@ -510,15 +525,15 @@ func healthyEtcdSurvivors() EtcdObservation {
 }
 
 type fixture struct {
-	cfg     Config
-	objs    []client.Object
-	prom    *fakeProm
-	talos   *fakeTalos
+	cfg      Config
+	objs     []client.Object
+	prom     *fakeProm
+	talos    *fakeTalos
 	logs     *fakeLogs
 	provider *PodIdentity
 	now      func() time.Time
 	target   Target
-	listErr map[string]error // by unstructured list kind
+	listErr  map[string]error // by unstructured list kind
 }
 
 func newFixture() *fixture {
@@ -526,7 +541,7 @@ func newFixture() *fixture {
 		cfg:      testConfig(),
 		objs:     healthyObjects(),
 		provider: &PodIdentity{Namespace: "jita-system", Name: "jita-talos-provider-0", UID: "pod-uid-jita-system-jita-talos-provider-0"},
-		prom: healthyProm(),
+		prom:     healthyProm(),
 		talos: &fakeTalos{
 			all:       healthyEtcdAll(),
 			survivors: healthyEtcdSurvivors(),
@@ -633,10 +648,10 @@ func TestEvaluateHealthyClusterPassesEveryPredicate(t *testing.T) {
 	// Every observable gate passes, but each predicate still has required
 	// facts without a read-only source, so none reports runbook readiness.
 	wantManual := map[v1alpha1.TalosMaintenancePredicateName][]string{
-		pre:     {"apiserver-readyz", "ceph-balancer", "mesh-live-traffic"},
+		pre:     {"apiserver-readyz", "ceph-balancer", "mesh-live-traffic", "bgp"},
 		window:  {"rgw-data-path"},
-		safe:    {"boot-proof", "target-apiserver-readyz"},
-		restore: {"mesh-live-traffic"},
+		safe:    {"boot-proof", "target-apiserver-readyz", "target-bgp"},
+		restore: {"rgw-data-path", "mesh-live-traffic", "bgp"},
 	}
 	for _, p := range st.Predicates {
 		if !p.ObservedSubsetPassed {
@@ -681,7 +696,7 @@ func TestEvaluateHealthyClusterPassesEveryPredicate(t *testing.T) {
 	expectGate(t, st, pre, "apiserver-pods-ready", v1alpha1.TalosGatePass, "not a direct /readyz probe")
 	expectGate(t, st, pre, "provider-placement", v1alpha1.TalosGatePass, "runs on cp-1, not the target")
 	expectGate(t, st, window, "ceph-noout-scope", v1alpha1.TalosGatePass, "no per-host OSD flags")
-	if got := Summary(st); !strings.HasPrefix(got, "maintenance check for cp-2: PreDisruption=observed-subset-pass(manual:apiserver-readyz,ceph-balancer,mesh-live-traffic) Window=observed-subset-pass(manual:rgw-data-path)") {
+	if got := Summary(st); !strings.HasPrefix(got, "maintenance check for cp-2: PreDisruption=observed-subset-pass(manual:apiserver-readyz,ceph-balancer,mesh-live-traffic,bgp) Window=observed-subset-pass(manual:rgw-data-path)") {
 		t.Fatalf("summary = %q", got)
 	}
 }
@@ -727,8 +742,8 @@ func TestEvaluatePrometheusFreshnessAndErrorsAreUnknown(t *testing.T) {
 			{Labels: cephSrcLabels("pool_id", "1"), Value: 64},
 		}
 		st := f.run(t)
-		expectGate(t, st, pre, "ceph-pgs-clean", v1alpha1.TalosGateUnknown, "mismatched PG vector lengths")
-		expectGate(t, st, window, "ceph-pgs-active", v1alpha1.TalosGateUnknown, "mismatched PG vector lengths")
+		expectGate(t, st, pre, "ceph-pgs-clean", v1alpha1.TalosGateUnknown, "has no series for pool pool2")
+		expectGate(t, st, window, "ceph-pgs-active", v1alpha1.TalosGateUnknown, "has no series for pool pool2")
 	})
 	t.Run("duplicate series rejected", func(t *testing.T) {
 		f := newFixture()
@@ -743,7 +758,7 @@ func TestEvaluatePrometheusFreshnessAndErrorsAreUnknown(t *testing.T) {
 		f.prom.samples[cq("ceph_pg_total")] = append(f.prom.samples[cq("ceph_pg_total")], Sample{Labels: other, Value: 64})
 		f.prom.samples[cq("ceph_pg_active")] = append(f.prom.samples[cq("ceph_pg_active")], Sample{Labels: other, Value: 64})
 		f.prom.samples[cq("ceph_pg_clean")] = append(f.prom.samples[cq("ceph_pg_clean")], Sample{Labels: other, Value: 64})
-		expectGate(t, f.run(t), pre, "ceph-pgs-clean", v1alpha1.TalosGateUnknown, "duplicate pool_id")
+		expectGate(t, f.run(t), pre, "ceph-pgs-clean", v1alpha1.TalosGateUnknown, "not the ceph_health_status exporter")
 	})
 	t.Run("NaN and future timestamp rejected", func(t *testing.T) {
 		f := newFixture()
@@ -980,7 +995,7 @@ func TestEvaluateCephTopologyAndPools(t *testing.T) {
 		extra := cephSrcLabels("ceph_daemon", "mon.a")
 		extra["instance"] = "10.244.0.10:9283"
 		f.prom.samples[cq("ceph_mon_quorum_status")] = append(f.prom.samples[cq("ceph_mon_quorum_status")], Sample{Labels: extra, Value: 1})
-		expectGate(t, f.run(t), pre, "ceph-mons", v1alpha1.TalosGateUnknown, "duplicate mon.a")
+		expectGate(t, f.run(t), pre, "ceph-mons", v1alpha1.TalosGateUnknown, "not the ceph_health_status exporter")
 	})
 	t.Run("survivor mon out", func(t *testing.T) {
 		f := newFixture()
@@ -1006,6 +1021,7 @@ func TestEvaluateCephTopologyAndPools(t *testing.T) {
 			{Labels: cephSrcLabels("name", "PG_DEGRADED"), Value: 1},
 			{Labels: cephSrcLabels("name", "OSD_FLAGS"), Value: 1},
 		}
+		setCephClusterHealth(f, "HEALTH_WARN", "PG_DEGRADED", "OSD_FLAGS")
 		st := f.run(t)
 		expectGate(t, st, pre, "ceph-pgs-clean", v1alpha1.TalosGateFail, "80 clean")
 		expectGate(t, st, pre, "ceph-flags", v1alpha1.TalosGateFail, "OSD_FLAGS")
@@ -1016,6 +1032,7 @@ func TestEvaluateCephTopologyAndPools(t *testing.T) {
 		f := newFixture()
 		f.prom.samples[cq("ceph_health_status")] = []Sample{{Labels: cephSrcLabels(), Value: 1}}
 		f.prom.samples[cq("ceph_health_detail")] = []Sample{{Labels: cephSrcLabels("name", "OSDMAP_FLAGS"), Value: 1}}
+		setCephClusterHealth(f, "HEALTH_WARN", "OSDMAP_FLAGS")
 		expectGate(t, f.run(t), window, "ceph-health-checks", v1alpha1.TalosGateFail, "OSDMAP_FLAGS")
 	})
 	t.Run("ceph-pools desired-spec-only when effective labels absent is Unknown", func(t *testing.T) {
@@ -1336,13 +1353,36 @@ func TestEvaluateClusterGates(t *testing.T) {
 		f.objs = append(f.objs, p)
 		expectGate(t, f.run(t), restore, "pending-pods", v1alpha1.TalosGateFail, "app/stuck")
 	})
-	t.Run("new pending pod is within grace", func(t *testing.T) {
+	t.Run("new pod creating containers is within grace", func(t *testing.T) {
 		f := newFixture()
-		p := readyPod("app", "new", "", nil, ctrlOwner("ReplicaSet", "x"))
+		p := readyPod("app", "new", "cp-1", nil, ctrlOwner("ReplicaSet", "x"))
 		p.Status.Phase = corev1.PodPending
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}}
 		p.CreationTimestamp = metav1.NewTime(testNow.Add(-time.Minute))
 		f.objs = append(f.objs, p)
 		expectGate(t, f.run(t), restore, "pending-pods", v1alpha1.TalosGatePass, "")
+	})
+	t.Run("new unscheduled pending pod gets no grace", func(t *testing.T) {
+		f := newFixture()
+		p := readyPod("app", "unscheduled", "", nil, ctrlOwner("ReplicaSet", "x"))
+		p.Status.Phase = corev1.PodPending
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse}}
+		p.CreationTimestamp = metav1.NewTime(testNow.Add(-time.Minute))
+		f.objs = append(f.objs, p)
+		expectGate(t, f.run(t), restore, "pending-pods", v1alpha1.TalosGateFail, "app/unscheduled")
+	})
+	t.Run("new pending pod with an image pull error gets no grace", func(t *testing.T) {
+		f := newFixture()
+		p := readyPod("app", "pull", "cp-1", nil, ctrlOwner("ReplicaSet", "x"))
+		p.Status.Phase = corev1.PodPending
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}
+		p.CreationTimestamp = metav1.NewTime(testNow.Add(-time.Minute))
+		f.objs = append(f.objs, p)
+		expectGate(t, f.run(t), restore, "pending-pods", v1alpha1.TalosGateFail, "app/pull")
 	})
 	t.Run("ambient pod without redirection", func(t *testing.T) {
 		f := newFixture()
@@ -1381,7 +1421,7 @@ func TestEvaluateClusterGates(t *testing.T) {
 		}
 		st := f.run(t)
 		expectGate(t, st, pre, "bgp", v1alpha1.TalosGateFail, `cp-3 peer axolotl/router is "idle"`)
-		expectGate(t, st, safe, "target-bgp", v1alpha1.TalosGatePass, "")
+		expectGate(t, st, safe, "target-bgp", v1alpha1.TalosGateUnknown, "no observation time")
 	})
 	t.Run("workload below window minimum", func(t *testing.T) {
 		f := newFixture()
@@ -1511,3 +1551,20 @@ func TestTruncateKeepsUTF8(t *testing.T) {
 }
 
 func utf8Valid(s string) bool { return strings.ToValidUTF8(s, "�") == s }
+
+// setCephClusterHealth sets the CephCluster CR's health and the complete list
+// of active checks in status.ceph.details.
+func setCephClusterHealth(f *fixture, health string, checks ...string) {
+	for _, o := range f.objs {
+		u, ok := o.(*unstructured.Unstructured)
+		if !ok || u.GroupVersionKind() != gvkCephCluster {
+			continue
+		}
+		details := map[string]any{}
+		for _, c := range checks {
+			details[c] = map[string]any{"message": c, "severity": health}
+		}
+		_ = unstructured.SetNestedField(u.Object, health, "status", "ceph", "health")
+		_ = unstructured.SetNestedMap(u.Object, details, "status", "ceph", "details")
+	}
+}

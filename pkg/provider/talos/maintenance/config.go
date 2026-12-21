@@ -109,6 +109,9 @@ type CephConfig struct {
 	// StatusMaxAge bounds the age of CephCluster status.ceph.lastChecked.
 	// Defaults to 2m, at most 2m.
 	StatusMaxAge *metav1.Duration `json:"statusMaxAge,omitempty"`
+	// Pools lists every Ceph pool by name. ceph_pool_metadata must list
+	// exactly these pools, and every PG vector must cover each of them.
+	Pools []string `json:"pools"`
 	// MetricSelector adds extra exact-match PromQL label matchers (in addition
 	// to namespace="<ceph.namespace>") to every Ceph Prometheus query so
 	// telemetry is scoped to a single cluster/exporter in shared Prometheus.
@@ -362,6 +365,19 @@ func (c *CephConfig) validate(hasPrometheus bool) error {
 			return fmt.Errorf("ceph.mons entry %q -> %q is invalid", mon, host)
 		}
 	}
+	if len(c.Pools) == 0 || len(c.Pools) > maxListEntries {
+		return fmt.Errorf("ceph.pools must list between 1 and %d pool names", maxListEntries)
+	}
+	seenPools := map[string]bool{}
+	for _, name := range c.Pools {
+		if strings.TrimSpace(name) == "" || name != strings.TrimSpace(name) || len(name) > 253 || seenPools[name] {
+			return fmt.Errorf("ceph.pools has an empty, padded, too long, or repeated name %q", name)
+		}
+		seenPools[name] = true
+	}
+	sortedPools := slices.Clone(c.Pools)
+	slices.Sort(sortedPools)
+	c.Pools = sortedPools
 	if len(c.MetricSelector) > maxListEntries {
 		return fmt.Errorf("ceph.metricSelector is limited to %d entries", maxListEntries)
 	}

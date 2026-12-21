@@ -16,6 +16,11 @@ These files are samples, not part of `examples/kustomization.yaml`. See
   Alerts for other `TalosUpgrade` operations live in
   [`../talos-upgrade-alerts/`](../talos-upgrade-alerts/).
 
+Verifying these alerts end to end is an exit criterion for production use
+after deployment, not for merging; the exact steps are in
+[docs/providers.md](../../docs/providers.md#read-only-maintenance-checks-specmaintenance)
+under "Exit criteria for production use".
+
 These alerts are **unverified sample configuration**. No test covers the
 kube-state-metrics output or the PromQL, and no off-cluster Alertmanager
 delivery has been demonstrated. That verification, and a jita-web
