@@ -1,0 +1,75 @@
+# A CA dedicated to the actuator, and its serving certificate. The CA key
+# stays in jita-ceph-actuator-ca, which no Pod mounts; the provider pins the
+# CA certificate from its own config (docs/ceph-actuator.md), not from the
+# cluster.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: jita-ceph-actuator-selfsigned
+  namespace: jita-ceph-actuator
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: jita-ceph-actuator-ca
+  namespace: jita-ceph-actuator
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+spec:
+  isCA: true
+  commonName: jita-ceph-actuator CA
+  secretName: jita-ceph-actuator-ca
+  duration: 87600h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: jita-ceph-actuator-selfsigned
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: jita-ceph-actuator-ca
+  namespace: jita-ceph-actuator
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+spec:
+  ca:
+    secretName: jita-ceph-actuator-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: jita-ceph-actuator-tls
+  namespace: jita-ceph-actuator
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+spec:
+  secretName: jita-ceph-actuator-tls
+  dnsNames:
+    - jita-ceph-actuator.jita-ceph-actuator.svc
+  duration: 2160h
+  renewBefore: 720h
+  usages:
+    - server auth
+    - digital signature
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: jita-ceph-actuator-ca

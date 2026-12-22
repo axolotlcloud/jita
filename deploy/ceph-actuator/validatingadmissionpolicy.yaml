@@ -1,0 +1,334 @@
+# Admission for the jita-ceph-actuator namespace. Install these, and verify
+# them on every API server, before the workload (docs/ceph-actuator.md).
+#
+# jita-ceph-actuator-writers allows each write and CONNECT in the namespace
+# only from the identity that legitimately makes it; anything not listed is
+# denied, including every exec, attach, port-forward, proxy, and ephemeral
+# container request, for every user. jita-ceph-actuator-template pins what
+# those writers may create: the exact Pod template, from the Argo CD-applied
+# Deployment through the Deployment controller's ReplicaSet to the
+# ReplicaSet controller's Pod.
+#
+# Admission can't deny reads; who may read the namespace's Secrets and Pods
+# is an RBAC audit (docs/ceph-actuator.md).
+#
+# The controller identities match the axolotlcloud cluster: Argo CD in
+# argocd, cert-manager's chart defaults, sealed-secrets and Cilium in
+# kube-system, and kube-controller-manager with per-controller
+# ServiceAccounts. Patch them in an overlay if yours differ.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jita-ceph-actuator-writers
+  annotations:
+    argocd.argoproj.io/sync-wave: "-20"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: jita-ceph-actuator
+    resourceRules:
+      # Everything namespaced in the namespace, subresources included.
+      - apiGroups: ["*"]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE, CONNECT]
+        resources: ["*/*"]
+        scope: Namespaced
+      # The namespace object itself, so its labels can't be dropped.
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: ["namespaces", "namespaces/*"]
+        resourceNames: [jita-ceph-actuator]
+        scope: Cluster
+  variables:
+    # Empty request fields are absent, not '', so normalize them first.
+    - name: user
+      expression: "has(request.userInfo.username) ? request.userInfo.username : ''"
+    - name: sub
+      expression: "has(request.subResource) ? request.subResource : ''"
+    - name: resource
+      expression: |-
+        (has(request.resource.group) ? request.resource.group : '') + '/' + request.resource.resource +
+        (variables.sub == '' ? '' : '/' + variables.sub)
+    - name: name
+      expression: |-
+        has(request.name) && request.name != '' ? request.name :
+          (object != null && has(object.metadata) && has(object.metadata.name) ? object.metadata.name : '')
+    - name: write
+      expression: "request.operation in ['CREATE', 'UPDATE', 'DELETE']"
+    - name: createOrUpdate
+      expression: "request.operation in ['CREATE', 'UPDATE']"
+    # Identities.
+    - name: argo
+      expression: "variables.user == 'system:serviceaccount:argocd:argocd-application-controller'"
+    - name: deploymentController
+      expression: "variables.user == 'system:serviceaccount:kube-system:deployment-controller'"
+    - name: replicaSetController
+      expression: "variables.user == 'system:serviceaccount:kube-system:replicaset-controller'"
+    - name: endpointSliceController
+      expression: "variables.user == 'system:serviceaccount:kube-system:endpointslice-controller'"
+    - name: endpointController
+      expression: "variables.user == 'system:serviceaccount:kube-system:endpoint-controller'"
+    - name: garbageCollector
+      expression: "variables.user == 'system:serviceaccount:kube-system:generic-garbage-collector'"
+    - name: namespaceController
+      expression: "variables.user == 'system:serviceaccount:kube-system:namespace-controller'"
+    - name: rootCAPublisher
+      expression: "variables.user == 'system:serviceaccount:kube-system:root-ca-cert-publisher'"
+    - name: serviceAccountController
+      expression: "variables.user == 'system:serviceaccount:kube-system:service-account-controller'"
+    - name: podStatusController
+      expression: |-
+        variables.user in [
+          'system:serviceaccount:kube-system:pod-garbage-collector',
+          'system:serviceaccount:kube-system:node-controller',
+          'system:serviceaccount:kube-system:disruption-controller',
+        ]
+    - name: scheduler
+      expression: "variables.user == 'system:kube-scheduler'"
+    - name: kubelet
+      expression: "variables.user.startsWith('system:node:') && 'system:nodes' in request.userInfo.?groups.orValue([])"
+    - name: certManager
+      expression: "variables.user == 'system:serviceaccount:cert-manager:cert-manager'"
+    - name: sealedSecrets
+      expression: "variables.user == 'system:serviceaccount:kube-system:sealed-secrets-controller'"
+    - name: cilium
+      expression: "variables.user == 'system:serviceaccount:kube-system:cilium'"
+    - name: ciliumOperator
+      expression: "variables.user == 'system:serviceaccount:kube-system:cilium-operator'"
+    # The garbage collector edits only ownership metadata (ownerReferences
+    # and finalizers) when it orphans dependents or finishes a foreground
+    # deletion.
+    - name: contentUnchanged
+      expression: |-
+        request.operation == 'UPDATE' && object != null && oldObject != null &&
+        object.?spec == oldObject.?spec && object.?data == oldObject.?data &&
+        object.?type == oldObject.?type &&
+        object.metadata.?labels == oldObject.metadata.?labels &&
+        object.metadata.?annotations == oldObject.metadata.?annotations
+    # Allowed writes, by area.
+    - name: anyone
+      expression: |-
+        variables.resource in ['/events', 'events.k8s.io/events', 'authorization.k8s.io/localsubjectaccessreviews'] ||
+        (variables.resource == '/pods/eviction' && request.operation == 'CREATE') ||
+        (variables.resource == '/pods' && request.operation == 'DELETE')
+    - name: cleanup
+      expression: |-
+        (request.operation == 'DELETE' && (variables.garbageCollector || variables.namespaceController)) ||
+        (variables.garbageCollector && variables.sub == '' && variables.contentUnchanged)
+    - name: workload
+      expression: |-
+        (variables.resource == '/pods' && variables.createOrUpdate && variables.replicaSetController) ||
+        (variables.resource == '/pods' && request.operation == 'UPDATE' && variables.deploymentController) ||
+        (variables.resource in ['/pods/binding', '/bindings'] && request.operation == 'CREATE' && variables.scheduler) ||
+        (variables.resource == '/pods/status' && request.operation == 'UPDATE' &&
+          (variables.kubelet || variables.scheduler || variables.podStatusController)) ||
+        (variables.resource == 'apps/replicasets' && variables.write && variables.deploymentController) ||
+        (variables.resource == 'apps/replicasets' && request.operation == 'UPDATE' && variables.replicaSetController) ||
+        (variables.resource == 'apps/replicasets/status' && request.operation == 'UPDATE' && variables.replicaSetController) ||
+        (variables.resource == 'apps/deployments' && variables.write && variables.argo) ||
+        (variables.resource == 'apps/deployments' && request.operation == 'UPDATE' && variables.deploymentController) ||
+        (variables.resource == 'apps/deployments/status' && request.operation == 'UPDATE' && variables.deploymentController) ||
+        (variables.resource == '/serviceaccounts/token' && request.operation == 'CREATE' && variables.kubelet)
+    - name: network
+      expression: |-
+        (variables.resource in ['/services', 'networking.k8s.io/networkpolicies', 'cilium.io/ciliumnetworkpolicies'] && variables.write && variables.argo) ||
+        (variables.resource == 'discovery.k8s.io/endpointslices' && variables.write && variables.endpointSliceController) ||
+        (variables.resource == '/endpoints' && variables.write && variables.endpointController) ||
+        (variables.resource in ['cilium.io/ciliumendpoints', 'cilium.io/ciliumendpoints/status'] && variables.write && variables.cilium) ||
+        (variables.resource == 'cilium.io/ciliumendpoints' && request.operation == 'DELETE' && variables.ciliumOperator)
+    - name: identity
+      expression: |-
+        (variables.resource == '/serviceaccounts' && variables.write && variables.argo && variables.name == 'jita-ceph-actuator') ||
+        (variables.resource == '/serviceaccounts' && variables.createOrUpdate && variables.serviceAccountController && variables.name == 'default') ||
+        (variables.resource in ['rbac.authorization.k8s.io/roles', 'rbac.authorization.k8s.io/rolebindings'] && variables.write && variables.argo) ||
+        (variables.resource == '/configmaps' && variables.createOrUpdate && variables.rootCAPublisher && variables.name == 'kube-root-ca.crt')
+    # Secrets: the sealed keyring from sealed-secrets, and cert-manager's CA,
+    # serving certificate, and the temporary key Secrets it names after
+    # them. No ServiceAccount token Secrets.
+    - name: secretType
+      expression: "request.operation == 'DELETE' ? '' : object.?type.orValue('Opaque')"
+    - name: secrets
+      expression: |-
+        variables.resource == '/secrets' && variables.write && (
+          (variables.sealedSecrets && variables.name == 'jita-ceph-actuator-keyring' &&
+            variables.secretType in ['', 'Opaque']) ||
+          (variables.certManager &&
+            (variables.name in ['jita-ceph-actuator-ca', 'jita-ceph-actuator-tls'] ||
+              variables.name.startsWith('jita-ceph-actuator-ca-') ||
+              variables.name.startsWith('jita-ceph-actuator-tls-')) &&
+            variables.secretType in ['', 'Opaque', 'kubernetes.io/tls']))
+    - name: sealed
+      expression: |-
+        (variables.resource == 'bitnami.com/sealedsecrets' && variables.write && variables.argo) ||
+        (variables.resource == 'bitnami.com/sealedsecrets/status' && request.operation == 'UPDATE' && variables.sealedSecrets)
+    - name: certs
+      expression: |-
+        (variables.resource in ['cert-manager.io/issuers', 'cert-manager.io/certificates'] && variables.write && variables.argo) ||
+        (variables.resource in ['cert-manager.io/issuers/status', 'cert-manager.io/certificates/status',
+            'cert-manager.io/certificaterequests', 'cert-manager.io/certificaterequests/status'] &&
+          variables.write && variables.certManager)
+    - name: namespaceObject
+      expression: |-
+        (variables.resource == '/namespaces' && variables.write && variables.argo) ||
+        (variables.resource in ['/namespaces/finalize', '/namespaces/status'] && request.operation == 'UPDATE' && variables.namespaceController)
+  validations:
+    - expression: |-
+        variables.anyone || variables.cleanup || variables.workload || variables.network || variables.identity ||
+        variables.secrets || variables.sealed || variables.certs || variables.namespaceObject
+      messageExpression: |-
+        'jita-ceph-actuator-writers: ' + variables.user + ' may not ' + request.operation + ' ' + variables.resource +
+        (variables.name == '' ? '' : ' ' + variables.name)
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jita-ceph-actuator-writers
+  annotations:
+    argocd.argoproj.io/sync-wave: "-20"
+spec:
+  policyName: jita-ceph-actuator-writers
+  validationActions:
+    - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jita-ceph-actuator-template
+  annotations:
+    argocd.argoproj.io/sync-wave: "-20"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: jita-ceph-actuator
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: [CREATE, UPDATE]
+        resources: ["pods"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: [CREATE, UPDATE]
+        resources: ["deployments", "replicasets"]
+  variables:
+    # The only image any Pod here may run. An overlay pins the released
+    # digest (docs/ceph-actuator.md); this placeholder admits nothing real.
+    - name: pinnedImage
+      expression: "'ghcr.io/axolotlcloud/jita-ceph-actuator@sha256:0000000000000000000000000000000000000000000000000000000000000000'"
+    - name: kind
+      expression: "request.kind.kind"
+    - name: template
+      expression: "variables.kind == 'Pod' ? object : object.spec.template"
+    - name: spec
+      expression: "variables.template.spec"
+    - name: c
+      expression: "variables.spec.containers[0]"
+    - name: owners
+      expression: "object.metadata.?ownerReferences.orValue([])"
+  validations:
+    - expression: |-
+        variables.kind != 'Deployment' || (
+          object.metadata.name == 'jita-ceph-actuator' &&
+          object.spec.?replicas.orValue(1) == 1 &&
+          object.spec.?strategy.?type.orValue('') == 'Recreate' &&
+          object.spec.selector.?matchLabels.orValue({}) == {'app.kubernetes.io/name': 'jita-ceph-actuator'} &&
+          object.spec.selector.?matchExpressions.orValue([]).size() == 0)
+      message: "the Deployment must be jita-ceph-actuator, with one replica, the Recreate strategy, and its own selector"
+    - expression: |-
+        variables.kind != 'ReplicaSet' || (
+          object.spec.?replicas.orValue(1) <= 1 &&
+          variables.owners.size() == 1 &&
+          variables.owners[0].?controller.orValue(false) &&
+          variables.owners[0].apiVersion == 'apps/v1' &&
+          variables.owners[0].kind == 'Deployment' &&
+          variables.owners[0].name == 'jita-ceph-actuator')
+      message: "a ReplicaSet must have at most one replica and be controlled by the jita-ceph-actuator Deployment"
+    - expression: |-
+        variables.kind != 'Pod' || request.operation != 'CREATE' || (
+          variables.owners.size() == 1 &&
+          variables.owners[0].?controller.orValue(false) &&
+          variables.owners[0].apiVersion == 'apps/v1' &&
+          variables.owners[0].kind == 'ReplicaSet' &&
+          variables.owners[0].name.startsWith('jita-ceph-actuator-'))
+      message: "a Pod must be created by a jita-ceph-actuator ReplicaSet"
+    - expression: "variables.template.metadata.?labels.orValue({})[?'app.kubernetes.io/name'].orValue('') == 'jita-ceph-actuator'"
+      message: "the Pod template must carry app.kubernetes.io/name: jita-ceph-actuator"
+    - expression: |-
+        variables.spec.?serviceAccountName.orValue('') == 'jita-ceph-actuator' &&
+        variables.spec.?automountServiceAccountToken.orValue(true) == false
+      message: "the Pod must run as the jita-ceph-actuator ServiceAccount without the automounted token"
+    - expression: |-
+        !variables.spec.?hostNetwork.orValue(false) && !variables.spec.?hostPID.orValue(false) &&
+        !variables.spec.?hostIPC.orValue(false) && !variables.spec.?shareProcessNamespace.orValue(false) &&
+        variables.spec.?initContainers.orValue([]).size() == 0 &&
+        variables.spec.?ephemeralContainers.orValue([]).size() == 0 &&
+        variables.spec.?resourceClaims.orValue([]).size() == 0 &&
+        !has(variables.spec.runtimeClassName)
+      message: "the Pod may not use host namespaces, init or ephemeral containers, resource claims, or a runtime class"
+    - expression: |-
+        variables.spec.?securityContext.?runAsNonRoot.orValue(false) &&
+        variables.spec.?securityContext.?runAsUser.orValue(0) != 0 &&
+        variables.spec.?securityContext.?seccompProfile.?type.orValue('') == 'RuntimeDefault' &&
+        variables.spec.?securityContext.?sysctls.orValue([]).size() == 0
+      message: "the Pod must run as a non-root user with the RuntimeDefault seccomp profile and no sysctls"
+    - expression: |-
+        variables.spec.containers.size() == 1 &&
+        variables.c.name == 'actuator' &&
+        variables.c.image == variables.pinnedImage &&
+        !has(variables.c.command) &&
+        variables.c.?envFrom.orValue([]).size() == 0 &&
+        variables.c.?env.orValue([]).all(e, !has(e.valueFrom)) &&
+        variables.c.?volumeDevices.orValue([]).size() == 0 &&
+        !has(variables.c.lifecycle) &&
+        !variables.c.?livenessProbe.?exec.hasValue() &&
+        !variables.c.?readinessProbe.?exec.hasValue() &&
+        !variables.c.?startupProbe.?exec.hasValue()
+      message: "the Pod must run exactly one container, actuator, with the pinned image, its own entrypoint, no Secret or ConfigMap environment, and no exec hooks or probes"
+    - expression: "variables.c.?securityContext.?allowPrivilegeEscalation.orValue(true) == false"
+      message: "the container may not escalate privileges"
+    - expression: "variables.c.?securityContext.?readOnlyRootFilesystem.orValue(false) == true"
+      message: "the container must have a read-only root filesystem"
+    - expression: "!variables.c.?securityContext.?privileged.orValue(false) && variables.c.?securityContext.?procMount.orValue('Default') == 'Default'"
+      message: "the container may not be privileged or unmask /proc"
+    - expression: |-
+        variables.c.?securityContext.?capabilities.?drop.orValue([]) == ['ALL'] &&
+        variables.c.?securityContext.?capabilities.?add.orValue([]).size() == 0
+      message: "the container must drop all capabilities and add none"
+    - expression: "variables.c.?securityContext.?runAsUser.orValue(1) != 0"
+      message: "the container may not run as root"
+    - expression: |-
+        variables.c.?volumeMounts.orValue([]).all(m,
+          !has(m.subPath) && !has(m.subPathExpr) && m.?readOnly.orValue(false) &&
+          ((m.name == 'keyring' && m.mountPath == '/etc/jita-ceph-actuator/keyring') ||
+           (m.name == 'tls' && m.mountPath == '/etc/jita-ceph-actuator/tls') ||
+           (m.name == 'kube-api-access' && m.mountPath == '/var/run/secrets/kubernetes.io/serviceaccount')))
+      message: "the container may mount only the keyring, serving certificate, and API token volumes, read-only at their fixed paths"
+    - expression: |-
+        variables.spec.?volumes.orValue([]).size() == 3 &&
+        variables.spec.volumes.all(v,
+          (v.name == 'keyring' && has(v.secret) && v.secret.secretName == 'jita-ceph-actuator-keyring') ||
+          (v.name == 'tls' && has(v.secret) && v.secret.secretName == 'jita-ceph-actuator-tls') ||
+          (v.name == 'kube-api-access' && has(v.projected) &&
+            v.projected.sources.size() == 3 &&
+            v.projected.sources.all(s,
+              (has(s.serviceAccountToken) && s.serviceAccountToken.?audience.orValue('') == '') ||
+              (has(s.configMap) && s.configMap.name == 'kube-root-ca.crt') ||
+              (has(s.downwardAPI) && s.downwardAPI.?items.orValue([]).all(i,
+                has(i.fieldRef) && i.fieldRef.fieldPath == 'metadata.namespace')))))
+      message: "the Pod's volumes must be exactly the keyring Secret, the serving certificate Secret, and the API-audience projected token"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jita-ceph-actuator-template
+  annotations:
+    argocd.argoproj.io/sync-wave: "-20"
+spec:
+  policyName: jita-ceph-actuator-template
+  validationActions:
+    - Deny

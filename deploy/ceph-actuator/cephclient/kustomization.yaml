@@ -1,0 +1,6 @@
+# The CephX user lives with the CephCluster in rook-ceph. Apply it from the
+# overlay that manages Rook, or alongside deploy/ceph-actuator.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - cephclient.yaml

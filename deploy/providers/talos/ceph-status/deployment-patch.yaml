@@ -1,0 +1,35 @@
+# A token only the actuator accepts (audience jita-ceph-actuator, bound to
+# this Pod, renewed by the kubelet), and the actuator's CA from the
+# provider's own config.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jita-talos-provider
+  namespace: jita-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          volumeMounts:
+            - name: jita-ceph-actuator-token
+              mountPath: /var/run/secrets/jita-ceph-actuator
+              readOnly: true
+            - name: jita-ceph-actuator-ca
+              mountPath: /etc/jita-ceph-actuator
+              readOnly: true
+      volumes:
+        - name: jita-ceph-actuator-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: jita-ceph-actuator
+                  expirationSeconds: 600
+                  path: token
+        - name: jita-ceph-actuator-ca
+          configMap:
+            name: jita-ceph-actuator-ca
+            items:
+              - key: ca.crt
+                path: ca.crt

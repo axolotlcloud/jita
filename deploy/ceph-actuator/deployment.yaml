@@ -1,0 +1,120 @@
+# One replica, Recreate: the old Pod is gone before the new one starts, so
+# two actuators never run at once. The image, fsid, and caller Deployment UID
+# below are placeholders that fail closed; an overlay must pin all three
+# (docs/ceph-actuator.md), and the image digest must match the one pinned in
+# validatingadmissionpolicy.yaml or no Pod is admitted.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jita-ceph-actuator
+  namespace: jita-ceph-actuator
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: jita-ceph-actuator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: jita-ceph-actuator
+        app.kubernetes.io/part-of: jita
+    spec:
+      serviceAccountName: jita-ceph-actuator
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: actuator
+          image: ghcr.io/axolotlcloud/jita-ceph-actuator@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          args:
+            - --ceph-fsid=00000000-0000-0000-0000-000000000000
+            - --caller-deployment-uid=00000000-0000-0000-0000-000000000000
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: keyring
+              mountPath: /etc/jita-ceph-actuator/keyring
+              readOnly: true
+            - name: tls
+              mountPath: /etc/jita-ceph-actuator/tls
+              readOnly: true
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: keyring
+          secret:
+            secretName: jita-ceph-actuator-keyring
+            defaultMode: 0400
+            items:
+              - key: keyring
+                path: keyring
+        - name: tls
+          secret:
+            secretName: jita-ceph-actuator-tls
+            defaultMode: 0400
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        # An API token with the API server's own audience, for TokenReview
+        # and the caller and endpoint reads in rbac.yaml.
+        - name: kube-api-access
+          projected:
+            defaultMode: 0444
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace

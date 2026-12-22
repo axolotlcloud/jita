@@ -1,0 +1,291 @@
+package cephstatus
+
+import (
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Result is a gate result. Unknown means the evidence was missing, stale,
+// or inconsistent; it never passes.
+type Result string
+
+// Gate results.
+const (
+	Pass    Result = "Pass"
+	Fail    Result = "Fail"
+	Unknown Result = "Unknown"
+)
+
+// Outcome is a gate result with a reason.
+type Outcome struct {
+	Result  Result
+	Message string
+}
+
+func pass(format string, a ...any) Outcome {
+	return Outcome{Result: Pass, Message: fmt.Sprintf(format, a...)}
+}
+
+func fail(format string, a ...any) Outcome {
+	return Outcome{Result: Fail, Message: fmt.Sprintf(format, a...)}
+}
+
+func unknown(format string, a ...any) Outcome {
+	return Outcome{Result: Unknown, Message: fmt.Sprintf(format, a...)}
+}
+
+// Limits are the consumer's freshness rules, such as #41's per-gate limits.
+type Limits struct {
+	Now    time.Time
+	MaxAge time.Duration
+	// Skew tolerates clock differences between the actuator and the
+	// consumer for observations that appear to be in the future.
+	Skew time.Duration
+	// MaxPGMapLag is how much older than its pg dump the mgr's PG map
+	// stamp may be. Zero means 30 seconds.
+	MaxPGMapLag time.Duration
+}
+
+func (l Limits) fresh(name string, o Observation) error {
+	if err := o.Fresh(l.Now, l.MaxAge, l.Skew); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
+}
+
+// NooutScope is where the noout flag is set.
+type NooutScope string
+
+// Noout scopes.
+const (
+	// NooutNone: no noout anywhere.
+	NooutNone NooutScope = "None"
+	// NooutTargetHost: noout only on the target's CRUSH host bucket, as
+	// Rook sets it while draining that host.
+	NooutTargetHost NooutScope = "TargetHost"
+	// NooutOther: noout cluster-wide, on another bucket, on a device
+	// class, or on an individual OSD.
+	NooutOther NooutScope = "Other"
+	// NooutUnknown: the evidence can't say.
+	NooutUnknown NooutScope = "Unknown"
+)
+
+// EvaluateNoout finds the noout scope relative to targetHost, the target's
+// CRUSH host bucket name. It checks all four places Squid keeps noout:
+// cluster flags, CRUSH bucket flags, device class flags, and each OSD's
+// state, against the live CRUSH tree read at the same epoch.
+//
+// With allowTargetHost false only NooutNone passes; with it true,
+// NooutTargetHost passes too. NooutOther fails, and anything inconsistent is
+// Unknown.
+func EvaluateNoout(st *Status, targetHost string, allowTargetHost bool, l Limits) (NooutScope, Outcome) {
+	m := &st.OSDMap
+	if err := l.fresh("osd map", m.Observation); err != nil {
+		return NooutUnknown, unknown("%v", err)
+	}
+	if targetHost == "" {
+		return NooutUnknown, unknown("no target CRUSH host")
+	}
+	buckets := map[string]Bucket{}
+	for _, b := range m.Buckets {
+		buckets[b.Name] = b
+	}
+	target, ok := buckets[targetHost]
+	if !ok || target.Type != "host" {
+		return NooutUnknown, unknown("CRUSH host %q is not in the OSD tree at epoch %d", targetHost, m.Epoch)
+	}
+	classes := map[string]bool{}
+	for _, o := range m.OSDs {
+		if o.DeviceClass != "" {
+			classes[o.DeviceClass] = true
+		}
+	}
+
+	var other []string
+	targetFlagged := false
+	if slices.Contains(m.Flags, "noout") {
+		other = append(other, "cluster-wide")
+	}
+	names := make([]string, 0, len(m.CrushNodeFlags))
+	for name := range m.CrushNodeFlags {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if _, ok := buckets[name]; !ok {
+			return NooutUnknown, unknown("flags are set on CRUSH bucket %q, which is not in the OSD tree at epoch %d", name, m.Epoch)
+		}
+		if !slices.Contains(m.CrushNodeFlags[name], "noout") {
+			continue
+		}
+		if name == targetHost {
+			targetFlagged = true
+		} else {
+			other = append(other, "bucket "+name)
+		}
+	}
+	for class, flags := range m.DeviceClassFlags {
+		if !classes[class] {
+			return NooutUnknown, unknown("flags are set on device class %q, which no OSD has", class)
+		}
+		if slices.Contains(flags, "noout") {
+			other = append(other, "device class "+class)
+		}
+	}
+	for _, o := range m.OSDs {
+		if slices.Contains(o.State, "noout") {
+			other = append(other, fmt.Sprintf("osd.%d", o.ID))
+		}
+	}
+	sort.Strings(other)
+	switch {
+	case len(other) > 0:
+		return NooutOther, fail("noout is set beyond the target host at epoch %d: %s", m.Epoch, strings.Join(other, ", "))
+	case targetFlagged && allowTargetHost:
+		return NooutTargetHost, pass("noout is set only on target host %s at epoch %d", targetHost, m.Epoch)
+	case targetFlagged:
+		return NooutTargetHost, fail("noout is set on target host %s at epoch %d", targetHost, m.Epoch)
+	}
+	return NooutNone, pass("noout is not set at any scope at epoch %d", m.Epoch)
+}
+
+// PG state tokens. A PG counts as active only if it has "active" and every
+// other token is in activeTokens; as clean only if it also has "clean" and
+// every token is in cleanTokens. Unlisted tokens, including ones a later
+// Ceph adds, count as neither.
+var (
+	activeTokens = []string{
+		"active", "clean", "scrubbing", "deep", "snaptrim", "snaptrim_wait",
+		"degraded", "undersized", "remapped", "recovering", "recovery_wait",
+		"recovery_toofull", "backfilling", "backfill_wait", "backfill_toofull",
+		"forced_recovery", "forced_backfill",
+	}
+	cleanTokens = []string{"active", "clean", "scrubbing", "deep", "snaptrim", "snaptrim_wait"}
+)
+
+// PGStateActive reports whether a PG state string is active by the rule above.
+func PGStateActive(state string) bool { return stateWithin(state, activeTokens, "active") }
+
+// PGStateClean reports whether a PG state string is active and clean.
+func PGStateClean(state string) bool {
+	return stateWithin(state, cleanTokens, "active") && stateWithin(state, cleanTokens, "clean")
+}
+
+func stateWithin(state string, allowed []string, required string) bool {
+	tokens := strings.Split(state, "+")
+	if !slices.Contains(tokens, required) {
+		return false
+	}
+	for _, t := range tokens {
+		if !slices.Contains(allowed, t) {
+			return false
+		}
+	}
+	return true
+}
+
+// EvaluatePGs checks every pool's PGs are all active (or, with wantClean,
+// active and clean). Coverage must be exact: the pools in the PG map are the
+// pools in the OSD map, and each pool's PG count equals its pg_num at the
+// OSD map's epoch. Anything else is Unknown.
+func EvaluatePGs(st *Status, wantClean bool, l Limits) Outcome {
+	if err := l.fresh("osd map", st.OSDMap.Observation); err != nil {
+		return unknown("%v", err)
+	}
+	if err := l.fresh("pg dump", st.PGs.Observation); err != nil {
+		return unknown("%v", err)
+	}
+	p := &st.PGs
+	if p.ServedBy == nil {
+		return unknown("pg dump has no stable serving mgr")
+	}
+	lag := l.MaxPGMapLag
+	if lag == 0 {
+		lag = 30 * time.Second
+	}
+	if p.PGMapStamp.IsZero() || p.ObservedAt.Sub(p.PGMapStamp) > lag || p.PGMapStamp.After(p.ObservedAt.Add(l.Skew)) {
+		return unknown("the mgr's PG map was last updated at %s, not within %s of the pg dump at %s",
+			p.PGMapStamp.UTC().Format(time.RFC3339), lag, p.ObservedAt.UTC().Format(time.RFC3339))
+	}
+	byPool := map[int64]PoolPGs{}
+	for _, pp := range p.Pools {
+		byPool[pp.PoolID] = pp
+	}
+	if len(byPool) != len(st.OSDMap.Pools) {
+		return unknown("the PG map has %d pools, the OSD map at epoch %d has %d", len(byPool), st.OSDMap.Epoch, len(st.OSDMap.Pools))
+	}
+	var bad []string
+	var total int64
+	for _, pool := range st.OSDMap.Pools {
+		pp, ok := byPool[pool.ID]
+		if !ok {
+			return unknown("pool %s (%d) has no PGs in the PG map", pool.Name, pool.ID)
+		}
+		var sum int64
+		for _, n := range pp.States {
+			sum += n
+		}
+		if sum != pp.Total || pp.Total != pool.PGNum {
+			return unknown("pool %s (%d): the PG map has %d PGs, pg_num at OSD map epoch %d is %d", pool.Name, pool.ID, pp.Total, st.OSDMap.Epoch, pool.PGNum)
+		}
+		total += pp.Total
+		states := make([]string, 0, len(pp.States))
+		for s := range pp.States {
+			states = append(states, s)
+		}
+		sort.Strings(states)
+		for _, s := range states {
+			ok := PGStateActive(s)
+			if wantClean {
+				ok = PGStateClean(s)
+			}
+			if !ok {
+				bad = append(bad, fmt.Sprintf("%s: %d %s", pool.Name, pp.States[s], s))
+			}
+		}
+	}
+	want := "active"
+	if wantClean {
+		want = "active+clean"
+	}
+	if len(bad) > 0 {
+		if len(bad) > 8 {
+			bad = append(bad[:8], fmt.Sprintf("and %d more", len(bad)-8))
+		}
+		return fail("PGs not %s: %s", want, strings.Join(bad, "; "))
+	}
+	return pass("all %d PGs in %d pools are %s (PG map v%d, mgr gid %d)", total, len(st.OSDMap.Pools), want, p.PGMapVersion, p.ServedBy.ActiveGID)
+}
+
+// EvaluateQuorum passes when every monitor in the monmap is in quorum.
+func EvaluateQuorum(st *Status, l Limits) Outcome {
+	m := &st.Monitors
+	if err := l.fresh("status", m.Observation); err != nil {
+		return unknown("%v", err)
+	}
+	if m.NumMons < 1 {
+		return unknown("status reported no monitors")
+	}
+	if len(m.QuorumNames) != m.NumMons {
+		return fail("%d of %d monitors in quorum (%s) at monmap epoch %d", len(m.QuorumNames), m.NumMons, strings.Join(m.QuorumNames, ", "), m.MonmapEpoch)
+	}
+	return pass("all %d monitors in quorum (%s) at monmap epoch %d", m.NumMons, strings.Join(m.QuorumNames, ", "), m.MonmapEpoch)
+}
+
+// ObserveBalancer returns the balancer's runtime state, or an error if it is
+// missing or stale. It is an observation only: `active` false does not show
+// that no balancer pass is executing or that none will start, so callers
+// must not turn it into a quiescence pass.
+func ObserveBalancer(st *Status, l Limits) (*Balancer, error) {
+	if err := l.fresh("balancer status", st.Balancer.Observation); err != nil {
+		return nil, err
+	}
+	if st.Balancer.ServedBy == nil {
+		return nil, fmt.Errorf("balancer status has no stable serving mgr")
+	}
+	b := st.Balancer
+	return &b, nil
+}
