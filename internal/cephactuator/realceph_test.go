@@ -208,12 +208,25 @@ func TestRealCeph(t *testing.T) {
 
 	t.Run("positive controls agree with ceph -s, osd dump, and osd tree on three runs", func(t *testing.T) {
 		for run := 1; run <= 3; run++ {
-			st := h.cleanCycle()
-			checkAgainstAdmin(t, h, &st)
-			lim := cephstatus.Limits{Now: time.Now(), MaxAge: 30 * time.Second, Skew: 2 * time.Second}
-			if o := cephstatus.EvaluatePGs(&st, true, lim); o.Result != cephstatus.Pass {
+			// An OSDMap change (the mgr creating its pool, the balancer)
+			// leaves rows at the old epoch for a few seconds, which is
+			// Unknown by design; let them catch up, then require Pass.
+			var st cephstatus.Status
+			var o cephstatus.Outcome
+			deadline := time.Now().Add(30 * time.Second)
+			for {
+				st = h.cleanCycle()
+				lim := cephstatus.Limits{Now: time.Now(), MaxAge: 30 * time.Second, Skew: 2 * time.Second}
+				if o = cephstatus.EvaluatePGs(&st, true, lim); o.Result != cephstatus.Unknown || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(time.Second)
+			}
+			if o.Result != cephstatus.Pass {
 				t.Fatalf("run %d: PGs: %+v", run, o)
 			}
+			checkAgainstAdmin(t, h, &st)
+			lim := cephstatus.Limits{Now: time.Now(), MaxAge: 30 * time.Second, Skew: 2 * time.Second}
 			if o := cephstatus.EvaluateQuorum(&st, lim); o.Result != cephstatus.Pass {
 				t.Fatalf("run %d: quorum: %+v", run, o)
 			}
