@@ -245,6 +245,7 @@ See the full threat model and known limits in [Security model](docs/security.md)
 - [Web interface](docs/web.md): Deploying `jita-web`, configuration, OIDC setup, sessions, step-up sign-in, and webhooks.
 - [Providers and identity sources](docs/providers.md): Deployment layout, registrations, `kubernetes` config, and out-of-tree providers or identity sources.
 - [Security model](docs/security.md): Controller capabilities, status writers, trust boundaries, subject isolation, and known limits.
+- [jita-ceph-actuator](docs/ceph-actuator.md): Read-only Ceph status for the Talos provider's maintenance gates: CephX caps, caller authentication, admission, and deployment.
 - [Releases and verification](docs/releases.md): Release artifacts, container builds, provenance and SBOM verification, and release automation.
 
 ## Releases
