@@ -2,6 +2,8 @@
 
 `jita-ceph-actuator` gives jita's Talos provider an authoritative, read-only view of Ceph for node maintenance gates: health checks, flags at every scope, OSD state and CRUSH topology, monitor quorum, the mgr map, per-pool PG states, and the balancer's runtime state. It replaces Prometheus-only views of those facts. It is phase 1b-ceph (Part A) of the node maintenance design.
 
+> **Not deployable to production yet.** Design requirement A2 doesn't hold on the cluster today: subjects outside the trust list can read Secrets in the actuator's namespace, which hold both the CephX key and the TLS CA and serving keys. Until A2 holds, or the maintainer explicitly revises it, keep the live overlay unarmed and every gate fed by the actuator Unknown. Running it is also gated on the [rollout gates](#rollout-gates) below.
+
 It is read-only by construction. Its CephX user has command caps for seven read commands on the monitors and nothing else, it has no route to an mgr, and nothing in it can send a Ceph write: no `noout`, no balancer change, no `mgr fail`. It never execs into Pods and never falls back to the toolbox.
 
 - [What it serves](#what-it-serves)
@@ -9,7 +11,9 @@ It is read-only by construction. Its CephX user has command caps for seven read 
 - [API and caller authentication](#api-and-caller-authentication)
 - [The provider's side](#the-providers-side)
 - [How the maintenance check uses it](#how-the-maintenance-check-uses-it)
+- [Guards and revocation](#guards-and-revocation)
 - [Deploying](#deploying)
+- [Rollout gates](#rollout-gates)
 - [Admission and read access](#admission-and-read-access)
 - [Tests](#tests)
 - [Residual risks](#residual-risks)
@@ -25,18 +29,22 @@ One polling loop runs the fixed command list at most every 5 seconds, in one aut
 | `monitors` | `status` | Monmap epoch, monitor count, quorum names, election epoch, quorum age, the OSDMap epoch `status` saw | |
 | `osdMap` | `osd dump`, then `osd tree` at the dump's epoch | Cluster flags; flags per CRUSH bucket and per device class; each OSD's up/in state and state set (per-OSD flags); CRUSH buckets with children; pools with `pg_num`, size, and min size | The tree is read at exactly the dump's epoch, so both describe one OSDMap |
 | `mgrMap` | `mgr dump` | Epoch, availability, active name and GID, standbys. No addresses, modules, or services | |
-| `pgs` | `pg dump` | PG map version and stamp, oldest reported epoch, and per-pool PG counts by state string | Served only if `pg_ready` is true and the mgr map read just before and just after is the same map with the same available active mgr |
+| `pgs` | `pg dump` | PG map version and stamp; per pool, PG counts by state string and by acting set, with each acting set's oldest reported epoch | Served only if `pg_ready` is true and the mgr map read just before and just after is the same map with the same available active mgr. Consumers tie each row to the OSDMap (below) |
 | `balancer` | `balancer status` | `active`, mode, last optimize start and duration (as Ceph reports them), plan count | Same mgr-map bracket as `pgs`. An observation only |
 
 Every component carries its own `startedAt` and `observedAt` (when its command returned). A component either parsed and validated completely or carries an `error` and no data: missing fields, inconsistent state (an OSD whose `up` disagrees with its state set, a tree that names an unknown child, quorum names that exceed the monmap), duplicate entries, malformed names, output over the size limits, and trailing data all fail the component. There is no fallback to older data or to another source. Components older than 30 seconds lose their data at serving time.
 
-The whole cycle fails, and every component carries an error, if the session's fsid isn't the configured one (see below), if the observer's output is malformed or out of order, or if any command's own timestamps fall outside the observer process's lifetime.
+A component without an error carries every one of its fields: empty lists and maps are sent as `[]` and `{}`, never omitted, and the actuator validates the status it built before serving it. The client applies the same validation to every response, so an omitted pool list or flag map is refused, not read as "none".
+
+**PG rows are tied to the OSDMap.** Squid's mgr leaves `pg_map.last_osdmap_epoch` at 0 and refreshes the PG map stamp without refreshing every row, so a fresh stamp can still carry rows from before an OSD went down. `EvaluatePGs` uses a group of rows only if every OSD in its acting set exists and is up at the OSDMap's epoch, the rows were reported at or after the newest `up_from` of those OSDs, and no later than the OSDMap's epoch. Anything else is Unknown. Requiring every row to be reported at the current epoch would wedge the gate: flag changes bump the epoch without new PG reports.
+
+The whole cycle fails, and every component carries an error, if the guards don't verify (below), if the session's fsid isn't the configured one (see below), if the observer's output is malformed or out of order, or if any command's own timestamps fall outside the observer process's lifetime.
 
 **fsid.** The configured fsid (`--ceph-fsid`) is never given to Ceph. librados bootstraps the monmap from a monitor that passed CephX mutual authentication and takes the session fsid from it, so the session fsid is evidence of which cluster answered. The actuator requires that fsid, the one `status` reports, and the one `osd dump` reports to all equal the configured fsid. In Squid's client the fsid from `ceph.conf` is overwritten by the first monmap received (`MonClient::handle_monmap`), so pinning it there would prove nothing.
 
 **Monitor endpoints** come from `rook-ceph/rook-ceph-mon-endpoints`, read by name each cycle. Only literal IP addresses are accepted, every monitor is dialed on its msgr2 port (3300) in secure mode, and the addresses are locators only: a monitor that can't complete CephX mutual authentication gets no session, and one from another cluster fails the fsid check.
 
-**Bounds.** Connecting and each command are bounded by `--command-timeout` (10s), the observer process by a cycle deadline, its stdout by 64 MiB (larger output fails the cycle, it is never cut), and each served list by fixed limits (`pkg/cephstatus/types.go`). Free text is cleaned of control characters and cut to 512 bytes.
+**Bounds.** Connecting and each command are bounded by 10s, the observer process by a cycle deadline, its stdout by 64 MiB (larger output fails the cycle, it is never cut), and each served list by fixed limits (`pkg/cephstatus/types.go`). Free text is cleaned of control characters and cut to 512 bytes.
 
 ## The CephX user
 
@@ -59,7 +67,7 @@ mon: allow command "status",
 - **Rook keeps the caps exact.** On every reconcile Rook runs `ceph auth caps` with the declared caps, which replaces all of the user's caps.
 - **No key in `rook-ceph`.** `removeSecret: true` keeps Rook from ever writing the key to a Secret. The key is read once by a supervised `client.admin` step and sealed into the actuator's namespace (see [Deploying](#deploying)).
 
-**Rotation.** Declare a second CephClient (for example `jita-observe-2`), seal its key, switch `--ceph-user` and the SealedSecret in one change (the Recreate strategy replaces the Pod), then delete the old CephClient; Rook runs `ceph auth del`. Sessions opened with the old key keep working until they reconnect; for a read-only user that is an accepted residual. A proven session-revocation procedure is required before any write user exists (design §B7).
+**Rotation.** Declare a second CephClient (for example `jita-observe-2`) and add its name to the actuator's and the provider's `cephclients` Roles, seal its key, switch `--ceph-user` (and the provider's `CephUser`) and the SealedSecret in one change, then delete the old CephClient; Rook runs `ceph auth del`. Sessions opened with the old key keep working until they reconnect; for a read-only user that is an accepted residual. A proven session-revocation procedure is required before any write user exists (design §B7).
 
 ## API and caller authentication
 
@@ -67,14 +75,16 @@ mon: allow command "status",
 
 **Read rule.** A request is served only if all of these hold, checked uncached on every request, with no Lease or claim consulted:
 
-1. A bearer token, sent to TokenReview with exactly the audience `jita-ceph-actuator`; the review must come back authenticated, with no error and exactly that audience.
+1. A bearer token, sent to TokenReview with exactly the audience `jita-ceph-actuator`; the review must come back authenticated, with no error and exactly that audience. TokenReview returns only the intersection of audiences, so the actuator also requires the token's own `aud` claim to be that audience alone: a token minted for several audiences is refused.
 2. The user is `system:serviceaccount:jita-system:jita-talos-provider`, and `status.user.uid` (where TokenReview carries the ServiceAccount UID) equals the live ServiceAccount's UID.
 3. The token is bound to a Pod: the `authentication.kubernetes.io/pod-name` and `pod-uid` extras each hold exactly one value, naming a live, non-deleting, Running Pod with that UID that runs as that ServiceAccount.
 4. The Pod's controller is a ReplicaSet whose UID matches the owner reference, which is controlled by the Deployment `jita-talos-provider` with the UID pinned in `--caller-deployment-uid`, and that Deployment is live with that UID.
 
 A token the API server doesn't accept is 401; a valid token for anything else, or any API error while checking the workload, is 403. Requests are rate-limited (5/s, burst 10) and capped at 4 in flight before any TokenReview is sent, so callers can't amplify load on the API server. Tokens are never logged. Responses are capped at 8 MiB and sent with `Cache-Control: no-store`.
 
-Set the API server's audit policy to log `tokenreviews` at `Metadata` level, so review requests are attributed without recording the token:
+Nothing that decides what the actuator trusts or exposes is configurable: the listen ports, file paths, interpreter, monitor endpoint source, audience, caller identity, poll interval, and the 30-second serving age are fixed in the binary. It takes only `--ceph-fsid`, `--caller-deployment-uid`, `--ceph-user` (`jita-observe` or `jita-observe-N`), and `--log-level`, and the template policy admits no other argument and no environment.
+
+Set the API server's audit policy to log `tokenreviews` at `Metadata` level, so review requests are attributed without recording the token (a [rollout gate](#rollout-gates)):
 
 ```yaml
 - level: Metadata
@@ -87,13 +97,15 @@ Set the API server's audit policy to log `tokenreviews` at `Metadata` level, so 
 
 Authentication runs in both directions.
 
-- **The provider proves itself** with a projected token whose audience is `jita-ceph-actuator`, bound to its Pod and rotated by the kubelet. The [`deploy/providers/talos/ceph-status`](../deploy/providers/talos/ceph-status) component adds it, and the client rereads it for every request.
-- **The provider confirms the actuator** without trusting anything the response says about itself. [`cephstatus.Client`](../pkg/cephstatus/client.go):
-  - dials only `https://`, trusts only the dedicated CA from its own config (`/etc/jita-ceph-actuator/ca.crt`, from the `jita-ceph-actuator-ca` ConfigMap in `jita-system`), checks the certificate names `jita-ceph-actuator.jita-ceph-actuator.svc`, requires TLS 1.3, uses no proxy, and refuses redirects;
-  - before and after the request, reads the actuator Deployment and requires its pinned UID, the pinned image digest, one replica with the Recreate strategy, a status no older than its spec, and exactly one Ready, available, updated Pod;
-  - decodes strictly (unknown fields fail), requires the schema `jita.axolotl.cloud/ceph-status/v1`, the configured (or plan-frozen) fsid, and a `servedAt` within 30 seconds of its own clock.
+- **The provider proves itself** with a projected token whose audience is only `jita-ceph-actuator`, bound to its Pod and rotated by the kubelet. The [`deploy/providers/talos/ceph-status`](../deploy/providers/talos/ceph-status) component adds it, and the client rereads it for every request.
+- **The provider confirms the actuator** from its own config and Kubernetes state, never from anything the response says about itself. [`cephstatus.Client.Fetch`](../pkg/cephstatus/client.go):
+  1. verifies the [guards](#guards-and-revocation), requiring the template policy to pin exactly the provider's configured image;
+  2. identifies the one Pod it will talk to: the pinned Deployment (UID, image, one replica, Recreate, status no older than its spec), its current ReplicaSet (by revision, running the pinned image), and exactly one live Pod of the Deployment, of that ReplicaSet, Running, Ready, not being deleted, with its one container ready and running the pinned digest. That Pod must be the Service's only ready endpoint, by target UID and address;
+  3. dials that Pod's IP, not the Service, over TLS 1.3, trusting only the dedicated CA from its own config (`/etc/jita-ceph-actuator/ca.crt`, from the `jita-ceph-actuator-ca` ConfigMap in `jita-system`) and requiring the certificate to name `jita-ceph-actuator.jita-ceph-actuator.svc`. No proxy, no redirects;
+  4. identifies the Pod again and verifies the guards again, refusing any change of Pod, ReplicaSet, or Deployment generation during the request;
+  5. decodes strictly (unknown fields fail), requires the schema `jita.axolotl.cloud/ceph-status/v1`, the configured (or plan-frozen) fsid, a `servedAt` within 30 seconds of its own clock, a maximum age of at most 30 seconds, and [complete components](#what-it-serves).
 
-Any error means the provider has no evidence, and every gate fed by the actuator is Unknown.
+Any error means the provider has no evidence, and every gate fed by the actuator is Unknown. There is no fallback.
 
 ```go
 c, err := cephstatus.NewClient(cephstatus.ClientConfig{
@@ -104,34 +116,55 @@ c, err := cephstatus.NewClient(cephstatus.ClientConfig{
 st, err := c.Fetch(ctx)
 ```
 
-The provider's RBAC (in the component) is `get` on the `jita-ceph-actuator` Deployment by name and `get` on `rook-ceph/rook-ceph-pdbstatemap` by name, which the write phases need.
+The provider's RBAC (in the component): `get` on the `jita-ceph-actuator` Deployment by name, `list` on ReplicaSets, Pods, and EndpointSlices in `jita-ceph-actuator` (Pod specs there hold no secret material), `get` on the three admission policies and bindings and the CephClient by name, and `get` on `rook-ceph/rook-ceph-pdbstatemap` by name, which the write phases need. No Secret access.
+
+A Pod can be replaced without any Deployment change (deletion, eviction, a node failure), and the Recreate strategy serializes template rollouts only, not those replacements. The client therefore identifies the Pod on both sides of every request. That makes each fetch consistent; it is not a singleton fence.
 
 ## How the maintenance check uses it
 
-The read-only maintenance check from #41 is not on `main` yet; it takes these evaluations from [`pkg/cephstatus/evaluate.go`](../pkg/cephstatus/evaluate.go) as a source next to Prometheus. Each takes the consumer's freshness limits, so #41's per-gate limits apply to every component's `observedAt`.
+Nothing here feeds a gate yet. The read-only maintenance check from #41 is not on `main`; wiring it is a separate change, and until it lands no gate is green because of the actuator. When it is wired, the check fetches once per snapshot through an uncached reader, carries the oldest `observedAt` it used into its own expiry, and treats a missing source, a failed fetch, or disagreement between sources as Unknown. The evaluations in [`pkg/cephstatus/evaluate.go`](../pkg/cephstatus/evaluate.go) add evidence to #41's gates; none replaces them:
 
 | #41 gate | Evaluation | Rule |
 | --- | --- | --- |
-| `ceph-noout-scope` (window) | `EvaluateNoout(st, targetHost, true, lim)` | Passes for no `noout`, or `noout` only on the target's CRUSH host bucket. Checks all four places Squid keeps `noout`: cluster flags, every bucket, every device class, and each OSD's state. Fails on any other scope, including a parent bucket of the target or one of the target's own OSDs. Unknown if the target isn't a host bucket in the tree at that epoch, or flags name a bucket or class the tree doesn't have |
-| `ceph-flags` (pre-disruption, restored) | `EvaluateNoout(st, targetHost, false, lim)` plus the flag lists | Only `None` passes |
-| `ceph-pgs-active`, `ceph-pgs-clean` | `EvaluatePGs(st, wantClean, lim)` | Pools in the PG map must be exactly the pools in the OSD map, each with exactly `pg_num` PGs; otherwise Unknown. A PG counts as active or clean only if every token in its state is on an allowlist, so `stale`, `laggy`, `inconsistent`, and any state a later Ceph adds fail closed. Unknown if the mgr's PG map stamp lags the dump by more than 30 seconds. Cross-check with Prometheus: both must pass, and disagreement is Unknown |
-| `ceph-mons` | `EvaluateQuorum(st, lim)` | Every monitor in the monmap is in quorum |
-| `ceph-balancer` | `ObserveBalancer(st, lim)` | Stays a manual gate. `active` is added to the gate's message as an observation; it is not proof that no balancer pass is executing or will start, so it never passes the gate (review round 5, Part A §3) |
+| `ceph-noout-scope` (window) | `EvaluateNoout(st, targetHost, true, lim)` | Passes for no `noout`, or `noout` only on the target's CRUSH host bucket. Checks all four places Squid keeps `noout`: cluster flags, every bucket, every device class, and each OSD's state. Fails on any other scope, including a parent bucket of the target or one of the target's own OSDs. Unknown if the target isn't a host bucket in the tree at that epoch, flags name a bucket or class the tree doesn't have, or any flag data is missing |
+| `ceph-flags` (pre-disruption, restored) | `EvaluateNoout(st, targetHost, false, lim)` as an extra condition | Only `None` passes. #41's broader flag checks stay: `noout` scope alone doesn't exclude other unsafe flags |
+| `ceph-pgs-active`, `ceph-pgs-clean` | `EvaluatePGs(st, wantClean, lim)` | Pools in the PG map must be exactly the pools in the OSD map (an empty inventory is Unknown), each with exactly `pg_num` PGs, and every row tied to the OSDMap as above; otherwise Unknown. A PG counts as active or clean only if every token in its state is on an allowlist, so `stale`, `laggy`, `inconsistent`, and any state a later Ceph adds fail closed. Unknown if the mgr's PG map stamp lags the dump by more than 30 seconds. Requires fresh, agreeing Prometheus evidence as well; absence or disagreement is Unknown, never the older Prometheus-only path |
+| `ceph-mons`, `ceph-mons-window` | `EvaluateQuorum(st, lim)` as an extra condition | "Every monitor in the monmap is in quorum" is not #41's `checkMons`: keep #41's expected monitor identities, placement, and majority and target-aware window logic |
+| `ceph-balancer` | `ObserveBalancer(st, lim)` | Stays a manual gate. `active` can be added to the gate's message as an observation; it is not proof that no balancer pass is executing or will start, so it never passes the gate |
 
-Nothing in deploying, testing, or using the actuator depends on the balancer being off, on `mgr fail`, or on an attested off window.
+Nothing in deploying, testing, or using the actuator depends on the balancer being off, on `mgr fail`, or on an attested off window. Part A authorizes no Ceph write, including the manual balancer procedure in the design.
+
+## Guards and revocation
+
+An admission policy binds only while it and its binding exist; `failurePolicy: Fail` covers errors of a matched policy, not a policy that is gone. So the guard state is checked live, independently, on both sides ([`pkg/cephstatus/guard.go`](../pkg/cephstatus/guard.go)):
+
+- the three admission policies (`-writers`, `-template`, `-certificates`) and their bindings exist, aren't being deleted, and match the specs built into the binary exactly, except the template policy's pinned image, which must be a released digest (and, for the provider, exactly its configured image);
+- the CephClient for the user in use exists, isn't being deleted, is Ready, has `removeSecret: true`, and declares exactly the shipped caps.
+
+The actuator checks before every cycle. While the check fails, it opens no Ceph session at all and every component carries the error, so the provider gets no evidence. The provider checks before and after every fetch. Because the controller identities in the writers policy are compared too, an overlay can't patch them; a cluster with different identities needs a code change.
+
+The policies and bindings carry `argocd.argoproj.io/sync-options: Delete=false,Prune=false`, so a removal from git doesn't delete them. That protects only against Argo CD; anyone with cluster-admin can delete them, and the live check is what notices.
+
+**Revocation** is not deleting the keyring Secret: the kubelet can keep a mounted Secret's bytes in place after the Secret is gone, and the actuator has (and gets) no Secret access to notice. To revoke:
+
+- **The Ceph identity:** delete the CephClient. Rook runs `ceph auth del`, so the next cycle can't authenticate, and the guard check fails at once, so the actuator stops opening sessions and serving evidence. Existing sessions end with the cycle; the observer opens one per cycle.
+- **TLS trust:** remove the CA from the provider's `jita-ceph-actuator-ca` ConfigMap, then rotate the CA and serving keys (delete their Secrets so cert-manager issues new ones from a new self-signed root) and install the new CA in the provider. The actuator stops serving if its certificate files can't be loaded or the certificate has expired; it does not keep the last key pair. Graceful renewal is different: the kubelet swaps the files atomically and the actuator picks up the new pair.
 
 ## Deploying
 
-`deploy/ceph-actuator` is not part of the base in `deploy/`. An overlay adds the following, in this order.
+`deploy/ceph-actuator` is not part of the base in `deploy/`. Don't arm a production overlay until A2 holds (see the top of this page). The order matters: nothing private is created until the read audit is resolved and the guards are proven.
 
-1. **Admission first.** The two policies in `validatingadmissionpolicy.yaml` carry Argo CD sync wave `-20`. Before anything else syncs, verify them on every API server with an attributed probe, for example for each control-plane endpoint:
+1. **The read audit and the A2 decision.** Run [`hack/ceph-actuator/rbac-read-audit.sh`](../hack/ceph-actuator/rbac-read-audit.sh), resolve what it finds (or record the maintainer's explicit decision), and record it with the approval. This comes before any key or certificate exists, since both are Secrets that standing readers could take.
+
+2. **Admission, alone.** Apply only `validatingadmissionpolicy.yaml` first, as its own stage (its objects carry sync wave `-20` and are never pruned). Then prove all three policies on every API server with attributed probes:
 
    ```sh
-   kubectl --server "https://$cp:6443" create namespace jita-ceph-actuator --dry-run=server
-   # want: ... ValidatingAdmissionPolicy 'jita-ceph-actuator-writers' ... denied request
+   hack/ceph-actuator/probe-admission.sh https://$cp1:6443 https://$cp2:6443 https://$cp3:6443
    ```
 
-2. **The CephX user.** Apply `deploy/ceph-actuator/cephclient` where Rook is managed. Then, supervised, with `client.admin` (the toolbox or `ceph-toolbox` grant), write the keyring and seal it without it touching disk outside a private temporary file:
+   Every probe must be refused by the policy it names. A sync wave is ordering, not proof.
+
+3. **The CephX user.** Apply `deploy/ceph-actuator/cephclient` where Rook is managed. Then, supervised, with `client.admin` (the toolbox or `ceph-toolbox` grant), write the keyring and seal it without it touching disk outside a private temporary file:
 
    ```sh
    umask 077
@@ -143,7 +176,7 @@ Nothing in deploying, testing, or using the actuator depends on the balancer bei
 
    Commit only the SealedSecret.
 
-3. **Pins.** The base holds placeholders that fail closed (a zero image digest, a zero fsid, a zero UID). Pin all three:
+4. **Pins.** The base holds placeholders that fail closed (a zero image digest, a zero fsid, a zero UID). Pin all three:
 
    ```yaml
    images:
@@ -164,22 +197,30 @@ Nothing in deploying, testing, or using the actuator depends on the balancer bei
              - --caller-deployment-uid=…  # kubectl get deploy -n jita-system jita-talos-provider -o jsonpath='{.metadata.uid}'
    ```
 
-   The image digest must be the same in both places, or no Pod is admitted.
+   The image digest must be the same in both places, or no Pod is admitted. Change nothing else in the policies; the guard check compares them with the shipped specs.
 
-4. **API server egress.** The NetworkPolicy allows ingress only from the provider's Pods on 8443 and egress only to `app=rook-ceph-mon` Pods on 3300. Add API server egress for your CNI: with Cilium, the `deploy/ceph-actuator/cilium` component.
+5. **API server egress.** The NetworkPolicy allows ingress only from the provider's Pods on 8443 and egress only to `app=rook-ceph-mon` Pods on 3300. Add API server egress for your CNI: with Cilium, the `deploy/ceph-actuator/cilium` component.
 
-5. **The provider.** Once cert-manager has issued the CA, copy its certificate (not the key) into the provider's own config, and add the `deploy/providers/talos/ceph-status` component to the provider overlay:
+6. **The provider.** Once cert-manager has issued the CA, copy its certificate (not the key) into the provider's own config, and add the `deploy/providers/talos/ceph-status` component to the provider overlay:
 
    ```sh
    kubectl get secret -n jita-ceph-actuator jita-ceph-actuator-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
    kubectl create configmap jita-ceph-actuator-ca -n jita-system --from-file=ca.crt --dry-run=client -o yaml
    ```
 
-   Rotating the CA means updating that ConfigMap.
+   That ConfigMap and the provider's Deployment are trust config: their write paths in `jita-system` must be protected too (a [rollout gate](#rollout-gates)).
 
-6. **Keep the namespace out of meshes and policy engines** that write to Pods: don't enroll it in Istio ambient, and exclude it from Kyverno mutation and generation. The policies would refuse their writes.
+7. **Keep the namespace out of meshes and policy engines** that write to Pods: don't enroll it in Istio ambient, and exclude it from Kyverno mutation and generation. The policies would refuse their writes.
 
-7. **The read audit**, below, recorded before approval.
+## Rollout gates
+
+Before the actuator's evidence may feed any gate:
+
+- A2 holds, or the maintainer has explicitly revised it (step 1).
+- The three policies are proven on every API server (step 2), and the guard check passes on both sides.
+- The API server audits `tokenreviews` at `Metadata` level.
+- In `jita-system`, the writers of the provider's Deployment, ReplicaSets, and Pods, owner-reference changes, token minting for `jita-talos-provider`, exec into its Pods, and writes to its CA ConfigMap are audited and limited to trusted controllers. The actuator's caller check validates the live owner chain by UID, but not which controller created those objects; that is only as strong as these controls.
+- The live exit tests in [Tests](#tests) pass.
 
 ## Admission and read access
 
@@ -197,21 +238,26 @@ Nothing in deploying, testing, or using the actuator depends on the balancer bei
 | EndpointSlices, Endpoints | EndpointSlice and endpoints controllers |
 | CiliumEndpoints | Cilium agent; operator may delete |
 | Secret `jita-ceph-actuator-keyring` (Opaque) | sealed-secrets controller |
-| Secrets `jita-ceph-actuator-ca`, `-tls`, and their temporary keys (Opaque or TLS) | cert-manager |
+| Secrets `jita-ceph-actuator-ca` and `-tls` (TLS) | cert-manager |
+| cert-manager's temporary keys for those (Opaque, its `next-private-key` label, controlled by the matching Certificate) | cert-manager |
 | CertificateRequests, cert-manager status | cert-manager |
 | ConfigMap `kube-root-ca.crt` | Root CA publisher |
 | ServiceAccount `default` | ServiceAccount controller |
-| Ownership metadata only (finalizers, owner references) | Garbage collector |
+| Ownership metadata only (finalizers, owner references) on Deployments, ReplicaSets, Pods, Services, Certificates, CertificateRequests, and SealedSecrets | Garbage collector |
 | Deletion | Garbage collector, namespace controller |
 | Events, LocalSubjectAccessReviews | Anyone |
 
-`jita-ceph-actuator-template` pins what those writers create: the Deployment is `jita-ceph-actuator` with one replica and Recreate; a ReplicaSet has at most one replica and the Deployment as controller; a Pod is created by such a ReplicaSet. Every Pod template runs exactly one container, `actuator`, with the pinned image and its own entrypoint; as the `jita-ceph-actuator` ServiceAccount with no automounted token; non-root, RuntimeDefault seccomp, all capabilities dropped, read-only root filesystem, no privilege escalation; no host namespaces, init or ephemeral containers, runtime class, or resource claims; no environment from Secrets or ConfigMaps; no exec probes or lifecycle hooks; and exactly three volumes, mounted read-only at fixed paths without `subPath`: the keyring Secret, the serving certificate Secret, and a projected API token with the API server's own audience plus `kube-root-ca.crt` and the namespace. In particular the CA key Secret can never be mounted.
+`jita-ceph-actuator-certificates` pins what can be issued: exactly the two shipped Issuers (a self-signed root, and the CA Issuer backed by `jita-ceph-actuator-ca`); exactly the two shipped Certificates, each from its own Issuer into a Secret of its own name, the CA with no names, the serving certificate for `jita-ceph-actuator.jita-ceph-actuator.svc` alone with server-auth usage, no IP, URI, or email SANs, no secret template or keystores; and CertificateRequests only for those Certificates, from the right Issuer, with the right CA flag, controlled by their Certificate. The CSR inside a CertificateRequest can't be inspected by admission; only cert-manager may create one.
 
-The controller identities match the axolotlcloud cluster (Argo CD in `argocd`, cert-manager's chart defaults, sealed-secrets and Cilium in `kube-system`, kube-controller-manager with per-controller ServiceAccounts). Patch them in an overlay if yours differ.
+`jita-ceph-actuator-template` pins what those writers create: the Deployment is `jita-ceph-actuator` with one replica and Recreate; a ReplicaSet has at most one replica and the Deployment as controller; a Pod is created by such a ReplicaSet. Every Pod template runs exactly one container, `actuator`, with the pinned image and its own entrypoint; as the `jita-ceph-actuator` ServiceAccount with no automounted token; non-root, RuntimeDefault seccomp, all capabilities dropped, read-only root filesystem, no privilege escalation; no host namespaces, init or ephemeral containers, runtime class, or resource claims; no environment at all and only the four allowed arguments; user and group 65532 with no extra groups and no SELinux or Windows options; no host aliases or preset node; no exec probes or lifecycle hooks; and exactly three volumes, each projecting exactly its files, mounted read-only at fixed paths without `subPath`: the keyring Secret, the serving certificate Secret, and a projected API token with the API server's own audience plus `kube-root-ca.crt` and the namespace. In particular the CA key Secret can never be mounted.
+
+The controller identities match the axolotlcloud cluster (Argo CD in `argocd`, cert-manager's chart defaults, sealed-secrets and Cilium in `kube-system`, kube-controller-manager with per-controller ServiceAccounts). They are part of the guarded spec, so they can't be patched in an overlay.
+
+Envtest shows these writers' requests are admitted and everyone else's refused; it impersonates the controllers' usernames with full RBAC, so it does not prove the real controllers' RBAC, readiness, or routing (see [Tests](#tests)).
 
 **Reads.** Admission can't deny reads. Before approval, run [`hack/ceph-actuator/rbac-read-audit.sh`](../hack/ceph-actuator/rbac-read-audit.sh), which lists every subject whose RBAC reaches the namespace with `get`, `list`, or `watch` on Secrets or Pods (wildcards and aggregated rules included) or with `impersonate`, and record the result with the approval. Rerun it on every RBAC change.
 
-- **Raw Secret readers** must be trusted: cluster-admin (`system:masters`), Argo CD's application controller, sealed-secrets, cert-manager (it must read the CA and serving Secrets), and kubelets through the Node authorizer for the Secrets their own Pods mount.
+- **Raw Secret readers** must be trusted: cluster-admin (`system:masters`), Argo CD's application controller, sealed-secrets, cert-manager (it must read the CA and serving Secrets), and kubelets through the Node authorizer for the Secrets their own Pods mount. These Secrets hold the CephX key **and** the TLS CA and serving private keys; a reader of the CA key can impersonate the actuator to a provider whose network path it controls.
 - **Pod metadata readers** (the EndpointSlice and endpoints controllers, the scheduler, kube-state-metrics, CNI agents) see the Pod spec, which holds no secret material.
 - No jita catalog grant reaches the namespace (it is labelled `jita.axolotl.cloud/protected`), and no non-trusted ClusterRoleBinding to `admin`, `edit`, or `view` may exist. The label is a catalog rule; it doesn't stop standing RBAC, and it can't exclude cluster-scoped `cluster-admin`.
 
@@ -219,16 +265,17 @@ The controller identities match the axolotlcloud cluster (Argo CD in `argocd`, c
 
 | What | Where | Against |
 | --- | --- | --- |
-| Caps harness: the user created with exactly the declared caps; positive controls through the actuator's own observer, compared with `client.admin`'s `ceph -s`, `osd dump`, and `osd tree` at the same epoch on three runs; EACCES for 40 commands outside the caps (config and config-key, auth, flags at every scope, OSD state, pools, `mgr fail`, `mgr module`, balancer on/off/mode/optimize, `pg repair`, health mutes, `log last`, `report`, plain `health`), each attributed in the monitor's audit log; nothing changed afterwards; a wrong fsid; `noout` at all four scopes; an mgr failover; a hung monitor making results stale and gates Unknown; a down OSD | `TestRealCeph`, `hack/ceph-harness/run.sh` | A real Ceph v19.2.3 cluster (monitor, mgr, three memstore OSDs on three hosts). CI runs it inside the actuator's own base image, `quay.io/ceph/ceph:v19.2.3` pinned by digest, on that image's Python and rados; locally, `nix develop .#ceph-harness -c hack/ceph-harness/run.sh` runs it on nixpkgs' build of the same upstream commit |
-| Caller authentication with real TokenReview: the provider Pod without any Lease; the API audience; another audience only; an unbound token; another ServiceAccount; a Pod outside the Deployment, without a controller, with a spoofed owner UID, Pending, deleting, or deleted; a pinned Deployment UID that isn't live; a token from the ServiceAccount's previous UID | `TestCallerAuthentication` | envtest, Kubernetes 1.33 and 1.37 |
-| End to end over TLS with the provider client: success; wrong CA; wrong SAN; a URL host other than the pinned name; plaintext URL and plaintext server; redirects; wrong fsid; another Deployment UID or image; an unpinned image; no Ready Pod; 401 for the API audience and 403 for another ServiceAccount through the real server; only `GET /v1/status`; malformed credentials; rate limiting before TokenReview; bounded response with no secret fields | `TestStatusOverAuthenticatedTLS` | envtest, both versions |
-| Admission with the shipped manifests: a clean install, certificate renewal, a Recreate roll, garbage collection, and eviction all succeed with the policies active; every other writer is refused; 26 template violations are refused with Pod Security lifted; exec, attach, port-forward, pod and service proxy, and ephemeral containers are refused for an admin, Argo CD, and a kubelet; other namespaces and cluster-scoped writes are untouched | `TestAdmissionPolicies` | envtest, both versions |
-| Parsing real Squid output and every fail-closed path; staleness; endpoint parsing; the runner's bounds (timeout, output limit, isolated Python, minimal environment); the observer's commands equal the declared caps | unit tests | Captured v19.2.3 output in `internal/cephactuator/testdata` |
+| Caps harness: the user created with exactly the declared caps; positive controls through the actuator's own observer, compared with `client.admin`'s `ceph -s`, `osd dump`, and `osd tree` at the same epoch on three runs; EACCES for 40 commands outside the caps (config and config-key, auth, flags at every scope, OSD state, pools, `mgr fail`, `mgr module`, balancer on/off/mode/optimize, `pg repair`, health mutes, `log last`, `report`, plain `health`), each attributed in the monitor's audit log; nothing changed afterwards; a wrong fsid; `noout` at all four scopes; an mgr failover between cycles and one forced inside the observer's mgr-map bracket; deleting the CephX user failing the next cycle; a hung monitor making results stale and gates Unknown; a killed and down OSD, where no cycle passes a PG gate (rows that predate the change are Unknown) until the clean gate fails | `TestRealCeph`, `hack/ceph-harness/run.sh` | A real Ceph v19.2.3 cluster (monitor, mgr, three memstore OSDs on three hosts). CI runs it inside the actuator's own base image, `quay.io/ceph/ceph:v19.2.3` pinned by digest, on that image's Python and rados; locally, `nix develop .#ceph-harness -c hack/ceph-harness/run.sh` runs it on nixpkgs' build of the same upstream commit |
+| Caller authentication with real TokenReview: the provider Pod without any Lease; the API audience; another audience only; a token minted for another audience as well; an unbound token; another ServiceAccount; a Pod outside the Deployment, without a controller, with a spoofed owner UID, Pending, deleting, or deleted; a pinned Deployment UID that isn't live; a token from the ServiceAccount's previous UID | `TestCallerAuthentication` | envtest, Kubernetes 1.33 and 1.37 |
+| End to end over TLS with the provider client, with the shipped policies and a CephClient live: success from the verified Pod; wrong CA; wrong SAN; a plaintext server; redirects; wrong fsid; another Deployment UID or pinned image; an unpinned image; Ready counters without a Ready Pod; a running image other than the pinned digest; an endpoint that isn't the verified Pod; two live Pods; a replacement during the request; losing, or editing, each policy and binding; CephClient caps changed, `removeSecret` off, not Ready, or deleted; the actuator opening no Ceph session while a guard is missing; 401 for the API audience and 403 for another ServiceAccount through the real server; only `GET /v1/status`; malformed credentials; rate limiting before TokenReview; bounded response with no secret fields | `TestStatusOverAuthenticatedTLS` | envtest, both versions |
+| Admission with the shipped manifests: a clean install, certificate renewal, a Recreate roll, garbage collection, and eviction all succeed with the policies active; every other writer is refused; 37 template violations (including extra arguments, environment, identities, host aliases, preset nodes, and volume items) are refused with Pod Security lifted; Issuer, Certificate, CertificateRequest, and temporary-key violations are refused; exec, attach, port-forward, pod and service proxy, and ephemeral containers are refused for an admin, Argo CD, and a kubelet; other namespaces and cluster-scoped writes are untouched | `TestAdmissionPolicies` | envtest, both versions |
+| Parsing real Squid output and every fail-closed path; staleness; wire decoding with omitted or nulled required data refused; PG rows tied to the OSDMap; endpoint parsing; the runner's bounds (timeout, output limit, isolated Python, minimal environment); the observer's commands equal the declared caps | unit tests | Captured v19.2.3 output in `internal/cephactuator/testdata` |
 
 **Not covered by automated tests**, and part of the 1b-ceph exit on the live cluster:
 
 - the image itself running in a Pod with the shipped security context and read-only root filesystem against Rook's monitors (CI runs the harness in the same image, but as root with a writable `/tmp` and a loopback cluster);
-- the real kube-controller-manager, Argo CD, cert-manager, and sealed-secrets under the policies (envtest impersonates their identities): a clean install, a real renewal, and a Recreate roll with no overlap of old and new Pods;
+- the real kube-controller-manager, Argo CD, cert-manager, sealed-secrets, and Cilium under the policies (envtest impersonates their identities with full RBAC): a clean install, a real issue and renewal, projected volumes, Ready endpoints, and a template roll with no overlap of old and new Pods;
+- losing a guard while a real Pod is Ready (envtest covers the same checks against real API objects);
 - NetworkPolicy enforcement and the Cilium API server rule;
 - verifying the policies on each API server with attributed probes;
 - status agreeing with `ceph -s`, `osd dump`, and `osd tree` on the production cluster on three runs;
@@ -236,10 +283,11 @@ The controller identities match the axolotlcloud cluster (Argo CD in `argocd`, c
 
 ## Residual risks
 
-- **Read access to the key.** Anyone who can read Secrets in `jita-ceph-actuator`, or run code on the actuator's node with kubelet credentials or Talos `os:admin`, can read the read-only key, and with it everything the caps allow. That is the reason for the read audit and the trust list.
+- **Read access to the keys (A2).** Anyone who can read Secrets in `jita-ceph-actuator`, or run code on the actuator's node with kubelet credentials or Talos `os:admin`, can read the CephX key (and with it the raw output of the seven commands: topology, addresses, pool and PG metadata, health) and the TLS CA and serving keys (and with those, impersonate the actuator to a provider on a network path they control). That is why A2 must hold before production.
 - **Sessions outlive rotation.** A session opened with an old key keeps its caps until it reconnects. Accepted for a read-only user.
 - **Central config.** librados applies this user's options from the monitors' config database. Every option the observer depends on is set at override level, so central config can't replace it; only `client.admin` can write central config.
-- **Kubernetes state used for identity is a snapshot.** The provider's Deployment check brackets the request but isn't atomic with it, and a replacement Pod could start between the two reads only by a Deployment change that the second read catches.
+- **Kubernetes state used for identity is a snapshot.** The provider identifies the Pod before and after the request and refuses a change, but neither read is atomic with the request. Combined with the TLS key, that leaves the A2 exposure above; without the key, a peer can't answer as the actuator.
+- **A guard can be removed between checks.** The actuator checks before each cycle and the provider before and after each fetch, so a removal is noticed within one cycle or fetch, not prevented.
 
 ## Where this differs from the design
 
@@ -248,5 +296,6 @@ These follow from Ceph v19.2.3's behavior and the round 5 review, and from this 
 - **No mgr caps; the monitors proxy the two mgr commands.** The design's mgr caps with direct mgr commands can't work without `allow service mon r` (for the `mgrmap` subscription), which allows `config dump`. The harness shows the monitor path enforces the exact command caps.
 - **A Rook `CephClient` with `removeSecret: true`** declares the user and its caps instead of a supervised `ceph auth get-or-create`. The key still never appears in a Secret in `rook-ceph`, and reading it stays a supervised `client.admin` step.
 - **The fsid is a flag, verified against the live session,** rather than a `ceph.conf` value, which Squid's client overwrites from the first monmap.
-- **The provider confirms the actuator from its Deployment's status** (one `get`), not by reading Pods: exactly one updated, Ready, available replica of the pinned Deployment and image.
+- **The provider dials the verified Pod's IP** with the Service DNS name as the TLS identity, rather than the Service, so the Service's routing can't pick a different peer than the one it verified.
+- **Live guard verification and the certificates policy** are additions the round 5 review on #45 asked for.
 - **Anyone may delete or evict the actuator Pod.** It costs availability only, and blocking it would block node drains.
