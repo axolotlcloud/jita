@@ -69,6 +69,24 @@ spec:
                   TalosUpgrade in the same namespace after human review of read-only
                   evidence. ClearFence never calls any mutating Talos RPC.
                 properties:
+                  maintenanceLease:
+                    description: |-
+                      MaintenanceLease retires the exact held maintenance Lease epoch of the
+                      target instead of a Talos dispatch fence. It requires a ClearFence grant
+                      with config.maintenance.clearLease.
+                    properties:
+                      epoch:
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      leaseUID:
+                        maxLength: 64
+                        minLength: 1
+                        type: string
+                    required:
+                    - epoch
+                    - leaseUID
+                    type: object
                   targetUpgrade:
                     description: |-
                       TargetUpgrade is the name of the fenced TalosUpgrade in the same
@@ -86,6 +104,22 @@ spec:
                   the controller's configured snapshot directory. Snapshot bytes are never
                   returned to the requester because etcd snapshots contain cluster Secrets
                   including the Talos signing CA.
+                type: object
+              maintenance:
+                description: |-
+                  Maintenance turns a single-node Reboot into a run of a frozen node
+                  maintenance procedure. The controller never sends the Reboot RPC for it:
+                  a maintenance TalosUpgrade runs only the named procedure.
+                properties:
+                  procedure:
+                    description: |-
+                      Procedure selects the frozen procedure. Only
+                      node-maintenance-rehearsal/v1 exists.
+                    enum:
+                    - node-maintenance-rehearsal/v1
+                    type: string
+                required:
+                - procedure
                 type: object
               nodes:
                 description: |-
@@ -282,6 +316,11 @@ spec:
                 && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
                 && !has(self.clearFence) && has(self.nodes) && size(self.nodes) ==
                 1)
+            - message: maintenance requires operation Reboot, exactly one node, and
+                the default reboot mode
+              rule: '!has(self.maintenance) || (self.operation == ''Reboot'' && has(self.nodes)
+                && size(self.nodes) == 1 && has(self.reboot) && (!has(self.reboot.mode)
+                || self.reboot.mode == ''default''))'
           status:
             description: |-
               TalosUpgradeStatus records authorization binding, per-node progress, and
@@ -334,6 +373,129 @@ spec:
                   gatheredAt:
                     format: date-time
                     type: string
+                  maintenance:
+                    description: Maintenance is the evidence for clearing a held maintenance
+                      Lease.
+                    properties:
+                      blockers:
+                        description: Blockers lists why the Lease cannot be released
+                          yet.
+                        items:
+                          type: string
+                        maxItems: 32
+                        type: array
+                      dirty:
+                        items:
+                          type: string
+                        maxItems: 32
+                        type: array
+                      epoch:
+                        format: int64
+                        type: integer
+                      holderLive:
+                        type: boolean
+                      incarnation:
+                        type: string
+                      intents:
+                        items:
+                          description: |-
+                            TalosMaintenanceIntentSettlement is how ClearFence evidence classifies one
+                            intent of a held run.
+                          properties:
+                            action:
+                              description: TalosMaintenanceAction is one action on
+                                a procedure's allowlist.
+                              enum:
+                              - Cordon
+                              - Uncordon
+                              - Evict
+                              type: string
+                            reason:
+                              maxLength: 512
+                              type: string
+                            seq:
+                              format: int64
+                              type: integer
+                            settled:
+                              description: |-
+                                Settled is true when the intent is terminal and known, or when an
+                                Unknown cordon or uncordon is fenced by a superseded resourceVersion.
+                              type: boolean
+                            state:
+                              description: TalosMaintenanceIntentState is the journal
+                                state of one send.
+                              enum:
+                              - Intended
+                              - Claimed
+                              - NotSent
+                              - Sending
+                              - Observed
+                              - Unknown
+                              type: string
+                          required:
+                          - action
+                          - reason
+                          - seq
+                          - settled
+                          - state
+                          type: object
+                        maxItems: 160
+                        type: array
+                      kubeNodeUID:
+                        description: |-
+                          UID is a type that holds unique ID values, including UUIDs.  Because we
+                          don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                          intent and helps make sure that UIDs and names do not get conflated.
+                        type: string
+                      lease:
+                        description: TalosMaintenanceLeaseRef identifies the shared
+                          maintenance Lease.
+                        properties:
+                          name:
+                            maxLength: 253
+                            type: string
+                          namespace:
+                            maxLength: 63
+                            type: string
+                          uid:
+                            description: |-
+                              UID is a type that holds unique ID values, including UUIDs.  Because we
+                              don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                              intent and helps make sure that UIDs and names do not get conflated.
+                            type: string
+                        required:
+                        - name
+                        - namespace
+                        - uid
+                        type: object
+                      nodeResourceVersion:
+                        type: string
+                      nodeUnschedulable:
+                        type: boolean
+                      ownedCordon:
+                        type: boolean
+                      runState:
+                        description: TalosMaintenanceRunState is the state of an armed
+                          maintenance run.
+                        enum:
+                        - Arming
+                        - Running
+                        - Aborting
+                        - Retiring
+                        - Completed
+                        - HeldDirty
+                        - HeldUnknown
+                        - HeldNotReturned
+                        type: string
+                    required:
+                    - epoch
+                    - holderLive
+                    - incarnation
+                    - lease
+                    - nodeUnschedulable
+                    - ownedCordon
+                    - runState
+                    type: object
                   nodes:
                     items:
                       description: |-
@@ -544,6 +706,473 @@ spec:
                 description: Grant is the AccessCatalog grant name used to authorize
                   this upgrade.
                 type: string
+              maintenance:
+                description: Maintenance records a maintenance run's plan and journal.
+                properties:
+                  plan:
+                    description: |-
+                      TalosMaintenancePlan is the read-only plan gathered before approval. Every
+                      field is bound into the approved plan digest; nothing is refreshed after
+                      approval.
+                    properties:
+                      allowlist:
+                        items:
+                          description: TalosMaintenanceAction is one action on a procedure's
+                            allowlist.
+                          enum:
+                          - Cordon
+                          - Uncordon
+                          - Evict
+                          type: string
+                        maxItems: 8
+                        type: array
+                      blockers:
+                        description: |-
+                          Blockers lists reasons this plan cannot run. A plan with blockers can be
+                          read but is never armed.
+                        items:
+                          type: string
+                        maxItems: 16
+                        type: array
+                      bootID:
+                        type: string
+                      catalog:
+                        description: |-
+                          TalosMaintenanceCatalogRef pins the AccessCatalog the plan was gathered
+                          against. Every send compares the live catalog with it.
+                        properties:
+                          generation:
+                            format: int64
+                            type: integer
+                          resourceVersion:
+                            type: string
+                          uid:
+                            description: |-
+                              UID is a type that holds unique ID values, including UUIDs.  Because we
+                              don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                              intent and helps make sure that UIDs and names do not get conflated.
+                            type: string
+                        required:
+                        - generation
+                        - resourceVersion
+                        - uid
+                        type: object
+                      checkpoints:
+                        items:
+                          description: TalosMaintenanceCheckpoint lists the supervised
+                            facts one checkpoint needs.
+                          properties:
+                            facts:
+                              items:
+                                description: |-
+                                  TalosMaintenanceFact is one supervised fact a checkpoint requires, with the
+                                  maximum age it may have when the provider uses it at the send edge.
+                                properties:
+                                  gate:
+                                    maxLength: 63
+                                    type: string
+                                  maxAgeSeconds:
+                                    format: int64
+                                    type: integer
+                                required:
+                                - gate
+                                - maxAgeSeconds
+                                type: object
+                              maxItems: 16
+                              type: array
+                            name:
+                              maxLength: 63
+                              type: string
+                          required:
+                          - facts
+                          - name
+                          type: object
+                        maxItems: 8
+                        type: array
+                      conflictingGrants:
+                        description: |-
+                          ConflictingGrants are the grants the supervised drain removes from the
+                          catalog; every send checks they are still gone.
+                        items:
+                          type: string
+                        maxItems: 64
+                        type: array
+                      endpoint:
+                        type: string
+                      gatheredAt:
+                        format: date-time
+                        type: string
+                      kubeNodeAddresses:
+                        items:
+                          type: string
+                        maxItems: 8
+                        type: array
+                      kubeNodeName:
+                        description: |-
+                          KubeNodeName, KubeNodeUID, and BootID pin the Kubernetes Node. BootID is
+                          the kubelet-reported boot ID; the rehearsal requires it to be unchanged.
+                        type: string
+                      kubeNodeUID:
+                        description: |-
+                          UID is a type that holds unique ID values, including UUIDs.  Because we
+                          don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                          intent and helps make sure that UIDs and names do not get conflated.
+                        type: string
+                      lease:
+                        description: TalosMaintenanceLeaseRef identifies the shared
+                          maintenance Lease.
+                        properties:
+                          name:
+                            maxLength: 253
+                            type: string
+                          namespace:
+                            maxLength: 63
+                            type: string
+                          uid:
+                            description: |-
+                              UID is a type that holds unique ID values, including UUIDs.  Because we
+                              don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                              intent and helps make sure that UIDs and names do not get conflated.
+                            type: string
+                        required:
+                        - name
+                        - namespace
+                        - uid
+                        type: object
+                      node:
+                        type: string
+                      pinned:
+                        items:
+                          description: TalosMaintenancePinnedPod is a Pod the plan
+                            allows the procedure to evict.
+                          properties:
+                            name:
+                              type: string
+                            namespace:
+                              type: string
+                            ownerKind:
+                              description: OwnerKind is Deployment or StatefulSet.
+                              type: string
+                            ownerName:
+                              type: string
+                            ownerUID:
+                              description: |-
+                                UID is a type that holds unique ID values, including UUIDs.  Because we
+                                don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                                intent and helps make sure that UIDs and names do not get conflated.
+                              type: string
+                            pdbs:
+                              items:
+                                description: TalosMaintenancePDBRef pins one PodDisruptionBudget
+                                  matching a pinned Pod.
+                                properties:
+                                  name:
+                                    type: string
+                                  selector:
+                                    description: Selector is the canonical label selector
+                                      string at plan time.
+                                    maxLength: 1024
+                                    type: string
+                                  uid:
+                                    description: |-
+                                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                                      intent and helps make sure that UIDs and names do not get conflated.
+                                    type: string
+                                required:
+                                - name
+                                - selector
+                                - uid
+                                type: object
+                              maxItems: 8
+                              type: array
+                            uid:
+                              description: |-
+                                UID is a type that holds unique ID values, including UUIDs.  Because we
+                                don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                                intent and helps make sure that UIDs and names do not get conflated.
+                              type: string
+                          required:
+                          - name
+                          - namespace
+                          - ownerKind
+                          - ownerName
+                          - ownerUID
+                          - uid
+                          type: object
+                        maxItems: 64
+                        type: array
+                      procedure:
+                        description: |-
+                          TalosMaintenanceProcedure names a frozen, versioned node maintenance
+                          procedure. The procedure fixes the step sequence, the action allowlist, and
+                          the checkpoints, and it is bound into the grant and the approved plan digest.
+                          Executors reject procedures they do not implement.
+                        enum:
+                        - node-maintenance-rehearsal/v1
+                        type: string
+                      retained:
+                        items:
+                          description: TalosMaintenanceRetainedPod is a Pod on the
+                            node the procedure leaves alone.
+                          properties:
+                            name:
+                              type: string
+                            namespace:
+                              type: string
+                            reason:
+                              description: |-
+                                Reason is the classification, for example daemonset, mirror, rook,
+                                cnpg, vmi, no-survivor, or other-controller.
+                              type: string
+                            uid:
+                              description: |-
+                                UID is a type that holds unique ID values, including UUIDs.  Because we
+                                don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                                intent and helps make sure that UIDs and names do not get conflated.
+                              type: string
+                          required:
+                          - name
+                          - namespace
+                          - reason
+                          - uid
+                          type: object
+                        maxItems: 256
+                        type: array
+                      steps:
+                        items:
+                          type: string
+                        maxItems: 16
+                        type: array
+                      storageBaseline:
+                        description: |-
+                          StorageBaseline is empty when no storage observer is configured; the
+                          run then refuses to arm.
+                        properties:
+                          fsid:
+                            type: string
+                          observedAt:
+                            format: date-time
+                            type: string
+                          osdMapEpoch:
+                            format: int64
+                            type: integer
+                          osds:
+                            description: OSDs lists every OSD ID, all up and in at
+                              the epoch.
+                            items:
+                              format: int32
+                              type: integer
+                            maxItems: 1024
+                            type: array
+                          quorumNames:
+                            items:
+                              type: string
+                            maxItems: 16
+                            type: array
+                        required:
+                        - fsid
+                        - observedAt
+                        - osdMapEpoch
+                        - osds
+                        - quorumNames
+                        type: object
+                      validUntil:
+                        description: ValidUntil bounds how long after gathering the
+                          first write may start.
+                        format: date-time
+                        type: string
+                    required:
+                    - allowlist
+                    - bootID
+                    - catalog
+                    - checkpoints
+                    - conflictingGrants
+                    - endpoint
+                    - gatheredAt
+                    - kubeNodeName
+                    - kubeNodeUID
+                    - lease
+                    - node
+                    - procedure
+                    - steps
+                    - validUntil
+                    type: object
+                  run:
+                    description: |-
+                      TalosMaintenanceRun is the provider-owned journal and retirement record of
+                      an armed maintenance run.
+                    properties:
+                      claimedAt:
+                        format: date-time
+                        type: string
+                      completedAt:
+                        format: date-time
+                        type: string
+                      dirty:
+                        description: Dirty records why the run was held. Entries are
+                          never removed.
+                        items:
+                          type: string
+                        maxItems: 32
+                        type: array
+                      epoch:
+                        description: Epoch is the Lease transition count this run
+                          claimed.
+                        format: int64
+                        type: integer
+                      epochRetiredAt:
+                        format: date-time
+                        type: string
+                      incarnation:
+                        description: |-
+                          Incarnation is the provider process that armed the run. A different
+                          process finding a non-terminal intent holds the run as HeldUnknown.
+                        type: string
+                      intents:
+                        items:
+                          description: |-
+                            TalosMaintenanceIntent is one journaled send. Its key and arguments are
+                            immutable; only state, incarnation, and message change.
+                          properties:
+                            action:
+                              description: TalosMaintenanceAction is one action on
+                                a procedure's allowlist.
+                              enum:
+                              - Cordon
+                              - Uncordon
+                              - Evict
+                              type: string
+                            incarnation:
+                              description: Incarnation is the provider process that
+                                last moved the intent.
+                              type: string
+                            key:
+                              type: string
+                            message:
+                              maxLength: 512
+                              type: string
+                            seq:
+                              format: int64
+                              type: integer
+                            state:
+                              description: TalosMaintenanceIntentState is the journal
+                                state of one send.
+                              enum:
+                              - Intended
+                              - Claimed
+                              - NotSent
+                              - Sending
+                              - Observed
+                              - Unknown
+                              type: string
+                            target:
+                              description: TalosMaintenanceTarget identifies the object
+                                one intent acts on.
+                              properties:
+                                kind:
+                                  description: Kind is Node or Pod.
+                                  type: string
+                                name:
+                                  type: string
+                                namespace:
+                                  type: string
+                                uid:
+                                  description: |-
+                                    UID is a type that holds unique ID values, including UUIDs.  Because we
+                                    don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                                    intent and helps make sure that UIDs and names do not get conflated.
+                                  type: string
+                              required:
+                              - kind
+                              - name
+                              - uid
+                              type: object
+                            testedResourceVersion:
+                              description: |-
+                                TestedResourceVersion is the Node resourceVersion a cordon or uncordon
+                                patch tests for exact equality.
+                              type: string
+                            updatedAt:
+                              format: date-time
+                              type: string
+                          required:
+                          - action
+                          - incarnation
+                          - key
+                          - seq
+                          - state
+                          - target
+                          - updatedAt
+                          type: object
+                        maxItems: 160
+                        type: array
+                      lease:
+                        description: TalosMaintenanceLeaseRef identifies the shared
+                          maintenance Lease.
+                        properties:
+                          name:
+                            maxLength: 253
+                            type: string
+                          namespace:
+                            maxLength: 63
+                            type: string
+                          uid:
+                            description: |-
+                              UID is a type that holds unique ID values, including UUIDs.  Because we
+                              don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                              intent and helps make sure that UIDs and names do not get conflated.
+                            type: string
+                        required:
+                        - name
+                        - namespace
+                        - uid
+                        type: object
+                      leaseReleasedAt:
+                        description: |-
+                          LeaseReleasedAt records that the Lease release for exactly this epoch was
+                          proven, either by this run's own release or by a ClearFence.
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 1024
+                        type: string
+                      nextSeq:
+                        format: int64
+                        type: integer
+                      retiringAt:
+                        description: |-
+                          RetiringAt is set by the sending process once send admission is closed
+                          and it has no request outstanding.
+                        format: date-time
+                        type: string
+                      retiringIncarnation:
+                        type: string
+                      state:
+                        description: TalosMaintenanceRunState is the state of an armed
+                          maintenance run.
+                        enum:
+                        - Arming
+                        - Running
+                        - Aborting
+                        - Retiring
+                        - Completed
+                        - HeldDirty
+                        - HeldUnknown
+                        - HeldNotReturned
+                        type: string
+                      step:
+                        description: Step is the procedure step the run is on.
+                        type: string
+                    required:
+                    - epoch
+                    - incarnation
+                    - lease
+                    - nextSeq
+                    - state
+                    - step
+                    type: object
+                type: object
               message:
                 description: |-
                   Message holds a bounded human-readable summary or error message. It never

@@ -226,6 +226,7 @@ Example cluster-wide read-only grant:
 | `breakGlass` | No | Explicitly enables emergency `os:admin` certificate delivery. Defaults to `false`; not valid in `mode: controller`. |
 | `endpoints` | Yes | Map of logical node name to Talos `apid` address (`IP`, `IP:port`, `hostname`, or `hostname:port`). When a port is present, `talosconfig` keeps it in `endpoints` and strips it for `nodes`. Keep this list restricted to intended endpoints/nodes. |
 | `contextName` | No | Context name written into `talosconfig`. Defaults to `jita-<grant>`. |
+| `maintenance` | No | On a `Reboot` grant, `{execute: true, procedures: [node-maintenance-rehearsal/v1], conflictingGrants}` binds a node maintenance procedure to the grant and the plan digest. On a `ClearFence` grant, `{clearLease: true}` authorizes only ClearFence of a held maintenance Lease. Forbidden for other operations. This release refuses every maintenance run and every maintenance Lease ClearFence; the procedure's executor ships separately, behind closed gates. |
 | `serverCA` | No | PEM-encoded `CERTIFICATE`-only CA bundle embedded as `ca` in `talosconfig` to verify `apid`'s server certificate. Overrides the signing Secret's `ca.crt` / `tls.crt`. Non-certificate PEM blocks are rejected and parsed certificates are re-encoded cleanly. |
 
 Grant `config` is decoded strictly and unknown fields are rejected.

@@ -51,6 +51,8 @@ spec:
       message: "non-controller callers may not set ownerReferences on TalosUpgrade"
     - expression: "!variables.isStatus || variables.isController"
       message: "only jita-talos-provider may update TalosUpgrade status"
+    - expression: "!variables.isCreate || !has(object.spec.maintenance) || (object.spec.operation == 'Reboot' && object.spec.maintenance.procedure in ['node-maintenance-rehearsal/v1'])"
+      message: "spec.maintenance must name a procedure this release implements (node-maintenance-rehearsal/v1) on a Reboot"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

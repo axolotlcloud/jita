@@ -1,0 +1,62 @@
+package upgrade
+
+import (
+	"context"
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+)
+
+func TestMaintenanceIsRefusedWithoutAnyTalosCall(t *testing.T) {
+	ctx := context.Background()
+	objs := []*v1alpha1.TalosUpgrade{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "rehearse", Namespace: "jita", UID: "tu-1"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Operation: v1alpha1.TalosOperationReboot, Nodes: []string{"w1"}, Reboot: &v1alpha1.TalosRebootSpec{},
+				Maintenance: &v1alpha1.TalosMaintenanceSpec{Procedure: v1alpha1.TalosMaintenanceRehearsalV1},
+			},
+			Status: v1alpha1.TalosUpgradeStatus{Phase: v1alpha1.TalosUpgradePhaseAuthorized, AccessRequestName: "ar", AccessRequestUID: "ar-1"},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "clear", Namespace: "jita", UID: "tu-2"},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Operation: v1alpha1.TalosOperationClearFence,
+				ClearFence: &v1alpha1.TalosClearFenceSpec{
+					TargetUpgrade:    "rehearse",
+					MaintenanceLease: &v1alpha1.TalosMaintenanceLeaseTarget{LeaseUID: "lease", Epoch: 1},
+				},
+			},
+		},
+	}
+	b := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithStatusSubresource(&v1alpha1.TalosUpgrade{})
+	for _, o := range objs {
+		b = b.WithObjects(o)
+	}
+	c := b.Build()
+	talosCluster := &fakeTalosCluster{}
+	r := &Reconciler{Client: c, APIReader: c, ClientFactory: talosCluster}
+	for _, o := range objs {
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: o.Namespace, Name: o.Name}}); err != nil {
+			t.Fatalf("Reconcile %s: %v", o.Name, err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := c.Get(ctx, types.NamespacedName{Namespace: o.Namespace, Name: o.Name}, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || got.Status.Message != errMaintenanceNotImplemented {
+			t.Errorf("%s: phase=%s message=%q", o.Name, got.Status.Phase, got.Status.Message)
+		}
+		if len(got.Finalizers) != 0 {
+			t.Errorf("%s: finalizers %v", o.Name, got.Finalizers)
+		}
+	}
+	if roles := talosCluster.rolesUsed(); len(roles) != 0 {
+		t.Fatalf("maintenance refusal minted Talos clients: %v", roles)
+	}
+}

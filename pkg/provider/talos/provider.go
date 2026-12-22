@@ -330,6 +330,9 @@ func (p *Provider) validateClearFenceTarget(ctx context.Context, tu *v1alpha1.Ta
 	if target.Status.FenceCleared != nil && target.Status.FenceCleared.ClearedByUID == tu.UID {
 		return nil
 	}
+	if err := ValidateClearFenceTargetKind(tu, &target); err != nil {
+		return fmt.Errorf("%w: %w", sentinel, err)
+	}
 	if !HasActiveFence(&target) {
 		return fmt.Errorf("%w: ClearFence target TalosUpgrade %s/%s does not hold an active dispatch fence",
 			sentinel, target.Namespace, target.Name)
@@ -395,6 +398,12 @@ func ValidateUpgradeBinding(tu *v1alpha1.TalosUpgrade, req *v1alpha1.AccessReque
 	}
 	if tu.Spec.Operation == v1alpha1.TalosOperationRollback &&
 		tu.Status.Rollback == nil &&
+		len(req.Status.Approvals) == 0 &&
+		tu.Status.AccessRequestUID == "" {
+		return nil
+	}
+	if tu.Spec.Maintenance != nil &&
+		(tu.Status.Maintenance == nil || tu.Status.Maintenance.Plan == nil) &&
 		len(req.Status.Approvals) == 0 &&
 		tu.Status.AccessRequestUID == "" {
 		return nil

@@ -97,6 +97,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) == 1)",message="EtcdSnapshot requires etcdSnapshot and exactly one node, and forbids other operation blocks"
 // +kubebuilder:validation:XValidation:rule="self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.rollback) && (!has(self.nodes) || size(self.nodes) == 0))",message="ClearFence requires clearFence, forbids nodes, and forbids other operation blocks"
 // +kubebuilder:validation:XValidation:rule="self.operation != 'Rollback' || (has(self.rollback) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) == 1)",message="Rollback requires rollback and exactly one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="!has(self.maintenance) || (self.operation == 'Reboot' && has(self.nodes) && size(self.nodes) == 1 && has(self.reboot) && (!has(self.reboot.mode) || self.reboot.mode == 'default'))",message="maintenance requires operation Reboot, exactly one node, and the default reboot mode"
 type TalosUpgradeSpec struct {
 	// Requester is the ServiceAccount creating this TalosUpgrade. Admission
 	// enforces that it matches the calling ServiceAccount, and the Talos
@@ -164,6 +165,12 @@ type TalosUpgradeSpec struct {
 	// same namespace. Kubernetes rollbacks are not supported.
 	// +optional
 	Rollback *TalosRollbackSpec `json:"rollback,omitempty"`
+
+	// Maintenance turns a single-node Reboot into a run of a frozen node
+	// maintenance procedure. The controller never sends the Reboot RPC for it:
+	// a maintenance TalosUpgrade runs only the named procedure.
+	// +optional
+	Maintenance *TalosMaintenanceSpec `json:"maintenance,omitempty"`
 }
 
 // TalosUpgradeOSSpec configures an UpgradeOS operation.
@@ -221,6 +228,12 @@ type TalosClearFenceSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	TargetUpgrade string `json:"targetUpgrade"`
+
+	// MaintenanceLease retires the exact held maintenance Lease epoch of the
+	// target instead of a Talos dispatch fence. It requires a ClearFence grant
+	// with config.maintenance.clearLease.
+	// +optional
+	MaintenanceLease *TalosMaintenanceLeaseTarget `json:"maintenanceLease,omitempty"`
 }
 
 // TalosRollbackSpec configures a human-approved single-node Talos OS rollback
@@ -307,6 +320,9 @@ type TalosClearFenceEvidence struct {
 	EtcdMembership   string                   `json:"etcdMembership,omitempty"`
 	EtcdHealth       string                   `json:"etcdHealth,omitempty"`
 	Nodes            []TalosFenceNodeEvidence `json:"nodes,omitempty"`
+	// Maintenance is the evidence for clearing a held maintenance Lease.
+	// +optional
+	Maintenance *TalosMaintenanceClearEvidence `json:"maintenance,omitempty"`
 }
 
 // TalosFenceNodeEvidence records read-only evidence gathered for one fenced
@@ -456,6 +472,10 @@ type TalosUpgradeStatus struct {
 	// gathered for a Rollback operation before human approval.
 	// +optional
 	Rollback *TalosRollbackEvidence `json:"rollback,omitempty"`
+
+	// Maintenance records a maintenance run's plan and journal.
+	// +optional
+	Maintenance *TalosMaintenanceStatus `json:"maintenance,omitempty"`
 
 	// FenceCleared is set on a fenced TalosUpgrade when a human-approved
 	// ClearFence operation releases its dispatch fence.

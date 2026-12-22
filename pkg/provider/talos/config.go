@@ -136,6 +136,12 @@ type GrantConfig struct {
 	// bytes (operation EtcdSnapshot only). Defaults to 2 GiB, max 16 GiB.
 	MaxSnapshotBytes int64 `json:"maxSnapshotBytes,omitempty"`
 
+	// Maintenance enables node maintenance runs on a Reboot grant, or
+	// ClearFence of a held maintenance Lease on a ClearFence grant. Older
+	// executors reject the unknown key, so they never run a maintenance
+	// TalosUpgrade as a plain Reboot.
+	Maintenance *MaintenanceConfig `json:"maintenance,omitempty"`
+
 	// serverCAPEM holds the parsed, re-encoded CERTIFICATE-only PEM bundle from
 	// ServerCA so raw config bytes are never copied into credentials or clients.
 	serverCAPEM    []byte
@@ -253,7 +259,7 @@ func validateCertModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig) error
 	grantName := grant.Name
 	if cfg.Operation != "" || cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil ||
 		cfg.MaxVersion != "" || cfg.AllowPowercycle || cfg.RequireFullQuorum != nil ||
-		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 {
+		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 || cfg.Maintenance != nil {
 		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes, etcdEndpoints)",
 			grantName, ModeCert)
 	}
@@ -354,7 +360,7 @@ func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig)
 		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback}, got %q",
 			grant.Name, ModeController, cfg.Operation)
 	}
-	return nil
+	return validateMaintenanceConfig(grant.Name, cfg)
 }
 
 func validateVersionBounds(grantName string, cfg *GrantConfig) error {
@@ -475,7 +481,7 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 	default:
 		return fmt.Errorf("unsupported TalosUpgrade operation %q", tu.Spec.Operation)
 	}
-	return nil
+	return validateMaintenanceBinding(tu, cfg)
 }
 
 // RollbackTargetVersions holds the verified version transition, dispatch time,
@@ -680,6 +686,11 @@ func HasActiveFence(tu *v1alpha1.TalosUpgrade) bool {
 	if tu == nil || !OperationRequiresFence(tu.Spec.Operation) {
 		return false
 	}
+	// A maintenance run never dispatches Talos; its fence is the maintenance
+	// Lease epoch it claimed.
+	if tu.Spec.Maintenance != nil {
+		return MaintenanceHoldsLease(tu)
+	}
 	if tu.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s && tu.Spec.UpgradeK8s != nil && tu.Spec.UpgradeK8s.DryRun {
 		return false
 	}
@@ -816,25 +827,27 @@ type canonicalRollbackPlan struct {
 }
 
 type canonicalUpgradePlan struct {
-	Namespace           string                   `json:"namespace"`
-	Name                string                   `json:"name"`
-	UID                 string                   `json:"uid"`
-	Operation           string                   `json:"operation"`
-	Nodes               []canonicalPlanNode      `json:"nodes"`
-	ControlPlaneNode    string                   `json:"controlPlaneNode,omitempty"`
-	EtcdEndpoints       []string                 `json:"etcdEndpoints"`
-	Image               string                   `json:"image,omitempty"`
-	KubernetesVersion   string                   `json:"kubernetesVersion,omitempty"`
-	RebootMode          string                   `json:"rebootMode,omitempty"`
-	DryRun              bool                     `json:"dryRun,omitempty"`
-	RequireFullQuorum   bool                     `json:"requireFullQuorum"`
-	AllowPowercycle     bool                     `json:"allowPowercycle"`
-	AllowedImagePattern string                   `json:"allowedImagePattern,omitempty"`
-	MaxMinorStep        *int                     `json:"maxMinorStep,omitempty"`
-	MaxVersion          string                   `json:"maxVersion,omitempty"`
-	MaxSnapshotBytes    int64                    `json:"maxSnapshotBytes,omitempty"`
-	ClearFence          *canonicalClearFencePlan `json:"clearFence,omitempty"`
-	Rollback            *canonicalRollbackPlan   `json:"rollback,omitempty"`
+	Namespace           string                    `json:"namespace"`
+	Name                string                    `json:"name"`
+	UID                 string                    `json:"uid"`
+	Operation           string                    `json:"operation"`
+	Nodes               []canonicalPlanNode       `json:"nodes"`
+	ControlPlaneNode    string                    `json:"controlPlaneNode,omitempty"`
+	EtcdEndpoints       []string                  `json:"etcdEndpoints"`
+	Image               string                    `json:"image,omitempty"`
+	KubernetesVersion   string                    `json:"kubernetesVersion,omitempty"`
+	RebootMode          string                    `json:"rebootMode,omitempty"`
+	DryRun              bool                      `json:"dryRun,omitempty"`
+	RequireFullQuorum   bool                      `json:"requireFullQuorum"`
+	AllowPowercycle     bool                      `json:"allowPowercycle"`
+	AllowedImagePattern string                    `json:"allowedImagePattern,omitempty"`
+	MaxMinorStep        *int                      `json:"maxMinorStep,omitempty"`
+	MaxVersion          string                    `json:"maxVersion,omitempty"`
+	MaxSnapshotBytes    int64                     `json:"maxSnapshotBytes,omitempty"`
+	ClearFence          *canonicalClearFencePlan  `json:"clearFence,omitempty"`
+	Rollback            *canonicalRollbackPlan    `json:"rollback,omitempty"`
+	Maintenance         *canonicalMaintenancePlan `json:"maintenance,omitempty"`
+	ClearLease          *canonicalClearLease      `json:"clearLease,omitempty"`
 }
 
 // ComputeUpgradePlan resolves the exact target and etcd endpoints for tu under
@@ -951,6 +964,16 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 			}
 			canon.RebootMode = string(mode)
 		}
+		if tu.Spec.Maintenance != nil {
+			if len(tu.Spec.Nodes) != 1 {
+				return nil, errors.New("maintenance requires exactly one node")
+			}
+			m, err := canonicalizeMaintenancePlan(tu, cfg, resolved[tu.Spec.Nodes[0]])
+			if err != nil {
+				return nil, err
+			}
+			canon.Maintenance = m
+		}
 	case v1alpha1.TalosOperationEtcdSnapshot:
 		canon.MaxSnapshotBytes = cfg.EffectiveMaxSnapshotBytes()
 	case v1alpha1.TalosOperationClearFence:
@@ -1001,6 +1024,15 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 			EtcdMembership:   ev.EtcdMembership,
 			EtcdHealth:       ev.EtcdHealth,
 			Nodes:            evNodes,
+		}
+		if lease := tu.Spec.ClearFence.MaintenanceLease; lease != nil {
+			cl, err := canonicalizeClearLease(lease, ev.Maintenance)
+			if err != nil {
+				return nil, err
+			}
+			canon.ClearLease = cl
+		} else if ev.Maintenance != nil {
+			return nil, errors.New("ClearFence evidence carries maintenance Lease evidence without spec.clearFence.maintenanceLease")
 		}
 	case v1alpha1.TalosOperationRollback:
 		if tu.Spec.Rollback == nil || tu.Spec.Rollback.TargetUpgrade == "" || tu.Spec.Rollback.ToVersion == "" {

@@ -624,6 +624,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
+	// A maintenance TalosUpgrade never reaches the Reboot executor, and a
+	// ClearFence of a maintenance Lease never reaches the dispatch-fence path.
+	if u.Spec.Maintenance != nil || isMaintenanceLeaseClear(&u) {
+		return r.refuseMaintenance(ctx, &u)
+	}
+
 	if changesBootLineage(u.Spec.Operation) &&
 		(controllerutil.ContainsFinalizer(&u, TalosUpgradeFinalizer) ||
 			u.Status.Phase == v1alpha1.TalosUpgradePhaseAuthorized || u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning) {
@@ -1599,6 +1605,9 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 	if u.Spec.Reboot == nil {
 		return fmt.Errorf("%w: reboot spec is missing", errValidationFailed)
 	}
+	if u.Spec.Maintenance != nil {
+		return fmt.Errorf("%w: a maintenance TalosUpgrade never sends the Reboot RPC", errValidationFailed)
+	}
 	mode := u.Spec.Reboot.Mode
 	if mode == "" {
 		mode = v1alpha1.TalosRebootModeDefault
@@ -2143,6 +2152,17 @@ func (r *Reconciler) reconcileClearFenceEvidence(ctx context.Context, u *v1alpha
 		}
 		return ctrl.Result{}, err
 	}
+	if err := talos.ValidateClearFenceTargetKind(u, &target); err != nil {
+		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
+		u.Status.Message = truncateMessage(err.Error())
+		if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
+			if errors.Is(pErr, errStaleStatusWrite) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
+			return ctrl.Result{}, pErr
+		}
+		return ctrl.Result{}, nil
+	}
 	if !talos.IsFenceTargetEligible(&target) {
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 		u.Status.Message = fmt.Sprintf("target TalosUpgrade %s/%s is not eligible for ClearFence (phase=%q, fenced=%v)",
@@ -2509,6 +2529,9 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 		if target.UID != u.Status.ClearFence.TargetUpgradeUID {
 			return r.persistFailure(ctx, u, fmt.Errorf("target TalosUpgrade %s/%s UID %q does not match approved evidence UID %q",
 				target.Namespace, target.Name, target.UID, u.Status.ClearFence.TargetUpgradeUID))
+		}
+		if err := talos.ValidateClearFenceTargetKind(u, &target); err != nil {
+			return r.persistFailure(ctx, u, err)
 		}
 		if target.Status.FenceCleared != nil {
 			if target.Status.FenceCleared.ClearedByUID != u.UID {

@@ -1,0 +1,50 @@
+package upgrade
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+)
+
+const errMaintenanceNotImplemented = "this controller binds node maintenance procedures but does not run them"
+
+func isMaintenanceLeaseClear(u *v1alpha1.TalosUpgrade) bool {
+	return u.Spec.Operation == v1alpha1.TalosOperationClearFence && u.Spec.ClearFence != nil && u.Spec.ClearFence.MaintenanceLease != nil
+}
+
+// refuseMaintenance fails a maintenance TalosUpgrade, or a ClearFence of a
+// maintenance Lease, without any write outside its own status. The planner
+// and executor land separately; until then nothing can arm.
+func (r *Reconciler) refuseMaintenance(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
+	if !u.DeletionTimestamp.IsZero() || u.Status.Phase.IsTerminal() {
+		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
+		return ctrl.Result{}, r.removeFinalizer(ctx, u)
+	}
+	now := metav1.NewTime(r.now())
+	u.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
+	u.Status.CompletedAt = &now
+	u.Status.Message = errMaintenanceNotImplemented
+	meta.SetStatusCondition(&u.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionTalosUpgradeComplete,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: u.Generation,
+		Reason:             string(v1alpha1.TalosUpgradePhaseFailed),
+		Message:            u.Status.Message,
+	})
+	if err := r.persistStatus(ctx, u); err != nil {
+		if errors.Is(err, errAlreadyTerminal) || errors.Is(err, errUpgradeReplaced) {
+			return ctrl.Result{}, nil
+		}
+		if errors.Is(err, errStaleStatusWrite) {
+			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
