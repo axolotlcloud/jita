@@ -473,7 +473,7 @@ To clear a held fence after inspecting the cluster, run a human-approved `ClearF
 
 ### Read-only Ceph status (`jita-ceph-actuator`)
 
-Node maintenance gates need Ceph facts that Prometheus can't give authoritatively: flags at every scope, CRUSH topology, per-pool PG coverage, the mgr map, and the balancer's runtime state. `jita-ceph-actuator` serves them read-only to the Talos provider over mutually authenticated TLS: the provider presents a Pod-bound token with audience `jita-ceph-actuator`, and confirms the actuator by a pinned CA and DNS name, its Deployment's UID and image digest, and the cluster fsid. Add the `deploy/providers/talos/ceph-status` component to the provider overlay to give it the token, the CA, and the RBAC. See [jita-ceph-actuator](ceph-actuator.md).
+Node maintenance gates need Ceph facts that Prometheus can't give authoritatively: flags at every scope, CRUSH topology, per-pool PG coverage, the mgr map, and the balancer's runtime state. `jita-ceph-actuator` serves them read-only to the Talos provider over mutually authenticated TLS: the provider presents a Pod-bound token with audience `jita-ceph-actuator`, and confirms the actuator by a pinned CA and DNS name, its Deployment's UID and image digest, and the cluster fsid. Add the `deploy/providers/talos/ceph-status` component to the provider overlay to give it the token, the CA, and the RBAC. It is not deployable to production until its read audit passes, and no maintenance gate uses it yet. See [jita-ceph-actuator](ceph-actuator.md).
 
 ## Writing an out-of-tree provider
 
