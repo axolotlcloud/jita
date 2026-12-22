@@ -73,7 +73,7 @@ spec:
                     description: |-
                       MaintenanceLease retires the exact held maintenance Lease epoch of the
                       target instead of a Talos dispatch fence. It requires a ClearFence grant
-                      with config.maintenance.clearLease.
+                      with config.nodeMaintenance.clearLease.
                     properties:
                       epoch:
                         format: int64
@@ -105,11 +105,10 @@ spec:
                   returned to the requester because etcd snapshots contain cluster Secrets
                   including the Talos signing CA.
                 type: object
-              maintenance:
+              nodeMaintenance:
                 description: |-
-                  Maintenance turns a single-node Reboot into a run of a frozen node
-                  maintenance procedure. The controller never sends the Reboot RPC for it:
-                  a maintenance TalosUpgrade runs only the named procedure.
+                  NodeMaintenance configures a NodeMaintenance operation: a run of a frozen
+                  node maintenance procedure on exactly one node.
                 properties:
                   procedure:
                     description: |-
@@ -146,6 +145,7 @@ spec:
                 - EtcdSnapshot
                 - ClearFence
                 - Rollback
+                - NodeMaintenance
                 type: string
               reboot:
                 description: Reboot configures a rolling node reboot (default or powercycle).
@@ -316,11 +316,15 @@ spec:
                 && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
                 && !has(self.clearFence) && has(self.nodes) && size(self.nodes) ==
                 1)
-            - message: maintenance requires operation Reboot, exactly one node, and
-                the default reboot mode
-              rule: '!has(self.maintenance) || (self.operation == ''Reboot'' && has(self.nodes)
-                && size(self.nodes) == 1 && has(self.reboot) && (!has(self.reboot.mode)
-                || self.reboot.mode == ''default''))'
+            - message: nodeMaintenance is required for and only allowed with operation
+                NodeMaintenance
+              rule: has(self.nodeMaintenance) == (self.operation == 'NodeMaintenance')
+            - message: NodeMaintenance requires exactly one node and forbids other
+                operation blocks
+              rule: self.operation != 'NodeMaintenance' || (!has(self.upgradeOS) &&
+                !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
+                && !has(self.clearFence) && !has(self.rollback) && has(self.nodes)
+                && size(self.nodes) == 1)
           status:
             description: |-
               TalosUpgradeStatus records authorization binding, per-node progress, and
@@ -545,6 +549,7 @@ spec:
                     - EtcdSnapshot
                     - ClearFence
                     - Rollback
+                    - NodeMaintenance
                     type: string
                   targetPhase:
                     description: TalosUpgradePhase is the lifecycle state of a TalosUpgrade.
@@ -706,8 +711,14 @@ spec:
                 description: Grant is the AccessCatalog grant name used to authorize
                   this upgrade.
                 type: string
-              maintenance:
-                description: Maintenance records a maintenance run's plan and journal.
+              message:
+                description: |-
+                  Message holds a bounded human-readable summary or error message. It never
+                  contains private keys, certificates, kubeconfigs, or machine configs.
+                type: string
+              nodeMaintenance:
+                description: NodeMaintenance records a node maintenance run's plan
+                  and journal.
                 properties:
                   plan:
                     description: |-
@@ -1003,6 +1014,12 @@ spec:
                       TalosMaintenanceRun is the provider-owned journal and retirement record of
                       an armed maintenance run.
                     properties:
+                      claimLeaseResourceVersion:
+                        description: |-
+                          ClaimLeaseResourceVersion is the exact Lease revision the claim was
+                          submitted against, journaled before the claim. Until the claim is seen
+                          or that revision is fenced, the run keeps its finalizer.
+                        type: string
                       claimedAt:
                         format: date-time
                         type: string
@@ -1066,6 +1083,12 @@ spec:
                               - Observed
                               - Unknown
                               type: string
+                            storageEpoch:
+                              description: |-
+                                StorageEpoch is the OSDMap epoch the send-edge recheck observed. Later
+                                sends require an epoch at least this high.
+                              format: int64
+                              type: integer
                             target:
                               description: TalosMaintenanceTarget identifies the object
                                 one intent acts on.
@@ -1140,6 +1163,49 @@ spec:
                       nextSeq:
                         format: int64
                         type: integer
+                      releaseAuthorized:
+                        description: |-
+                          ReleaseAuthorized is the immutable commit point of a ClearFence of this
+                          run's Lease. Once set, only exact-epoch completion from durable Lease
+                          proof follows, independent of the ClearFence's approval.
+                        properties:
+                          accessRequestName:
+                            type: string
+                          accessRequestUID:
+                            description: |-
+                              UID is a type that holds unique ID values, including UUIDs.  Because we
+                              don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                              intent and helps make sure that UIDs and names do not get conflated.
+                            type: string
+                          authorizedAt:
+                            format: date-time
+                            type: string
+                          clearFence:
+                            type: string
+                          clearFenceUID:
+                            description: |-
+                              UID is a type that holds unique ID values, including UUIDs.  Because we
+                              don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                              intent and helps make sure that UIDs and names do not get conflated.
+                            type: string
+                          epoch:
+                            format: int64
+                            type: integer
+                          leaseUID:
+                            description: |-
+                              UID is a type that holds unique ID values, including UUIDs.  Because we
+                              don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                              intent and helps make sure that UIDs and names do not get conflated.
+                            type: string
+                        required:
+                        - accessRequestName
+                        - accessRequestUID
+                        - authorizedAt
+                        - clearFence
+                        - clearFenceUID
+                        - epoch
+                        - leaseUID
+                        type: object
                       retiringAt:
                         description: |-
                           RetiringAt is set by the sending process once send admission is closed
@@ -1173,11 +1239,6 @@ spec:
                     - step
                     type: object
                 type: object
-              message:
-                description: |-
-                  Message holds a bounded human-readable summary or error message. It never
-                  contains private keys, certificates, kubeconfigs, or machine configs.
-                type: string
               nodes:
                 description: Nodes tracks sequential one-node-at-a-time operation
                   progress.

@@ -10,6 +10,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
 const errMaintenanceNotImplemented = "this controller binds node maintenance procedures but does not run them"
@@ -18,10 +19,15 @@ func isMaintenanceLeaseClear(u *v1alpha1.TalosUpgrade) bool {
 	return u.Spec.Operation == v1alpha1.TalosOperationClearFence && u.Spec.ClearFence != nil && u.Spec.ClearFence.MaintenanceLease != nil
 }
 
-// refuseMaintenance fails a maintenance TalosUpgrade, or a ClearFence of a
-// maintenance Lease, without any write outside its own status. The planner
-// and executor land separately; until then nothing can arm.
+// refuseMaintenance fails a NodeMaintenance TalosUpgrade, or a ClearFence of
+// a maintenance Lease, without any write outside its own status. The planner
+// and executor land separately; until then nothing can arm. After a backout
+// from a controller that runs maintenance, a run that still holds the Lease
+// keeps its finalizer and status untouched.
 func (r *Reconciler) refuseMaintenance(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
+	if talos.MaintenanceHoldsLease(u) {
+		return ctrl.Result{}, nil
+	}
 	if !u.DeletionTimestamp.IsZero() || u.Status.Phase.IsTerminal() {
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 		return ctrl.Result{}, r.removeFinalizer(ctx, u)

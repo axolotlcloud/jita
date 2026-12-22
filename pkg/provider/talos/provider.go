@@ -402,8 +402,8 @@ func ValidateUpgradeBinding(tu *v1alpha1.TalosUpgrade, req *v1alpha1.AccessReque
 		tu.Status.AccessRequestUID == "" {
 		return nil
 	}
-	if tu.Spec.Maintenance != nil &&
-		(tu.Status.Maintenance == nil || tu.Status.Maintenance.Plan == nil) &&
+	if tu.Spec.NodeMaintenance != nil &&
+		(tu.Status.NodeMaintenance == nil || tu.Status.NodeMaintenance.Plan == nil) &&
 		len(req.Status.Approvals) == 0 &&
 		tu.Status.AccessRequestUID == "" {
 		return nil

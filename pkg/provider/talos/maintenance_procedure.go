@@ -143,14 +143,12 @@ func (p MaintenanceProcedure) Allows(action v1alpha1.TalosMaintenanceAction) boo
 	return slices.Contains(p.Allowlist, action)
 }
 
-// MaintenanceConfig is the config.maintenance block of a talos controller
-// grant. A Reboot grant with it authorizes only maintenance runs of the listed
-// procedures; a ClearFence grant with clearLease authorizes only
+// MaintenanceConfig is the config.nodeMaintenance block of a talos controller
+// grant. On a NodeMaintenance grant it lists the procedures the grant
+// authorizes; on a ClearFence grant clearLease authorizes only
 // ClearFence-for-Lease.
 type MaintenanceConfig struct {
-	// Execute must be true on a Reboot grant that authorizes maintenance runs.
-	Execute bool `json:"execute,omitempty"`
-	// Procedures lists the procedures the grant authorizes.
+	// Procedures lists the procedures a NodeMaintenance grant authorizes.
 	Procedures []v1alpha1.TalosMaintenanceProcedure `json:"procedures,omitempty"`
 	// ConflictingGrants lists the catalog grants the supervised drain removes
 	// before a run; every send checks they are gone and hold no bindings.
@@ -162,103 +160,89 @@ type MaintenanceConfig struct {
 const maxConflictingGrants = 64
 
 func validateMaintenanceConfig(grantName string, cfg *GrantConfig) error {
-	m := cfg.Maintenance
-	if m == nil {
-		return nil
-	}
+	m := cfg.NodeMaintenance
 	switch cfg.Operation {
-	case v1alpha1.TalosOperationReboot:
-		if !m.Execute {
-			return fmt.Errorf("grant %q config.maintenance requires execute: true", grantName)
+	case v1alpha1.TalosOperationNodeMaintenance:
+		if m == nil {
+			return fmt.Errorf("grant %q with operation %s requires config.nodeMaintenance", grantName, cfg.Operation)
 		}
 		if m.ClearLease {
-			return fmt.Errorf("grant %q with operation %s forbids config.maintenance.clearLease", grantName, cfg.Operation)
-		}
-		if cfg.AllowPowercycle {
-			return fmt.Errorf("grant %q with config.maintenance forbids config.allowPowercycle", grantName)
+			return fmt.Errorf("grant %q with operation %s forbids config.nodeMaintenance.clearLease", grantName, cfg.Operation)
 		}
 		if len(m.Procedures) == 0 {
-			return fmt.Errorf("grant %q config.maintenance.procedures must not be empty", grantName)
+			return fmt.Errorf("grant %q config.nodeMaintenance.procedures must not be empty", grantName)
 		}
 		seen := map[v1alpha1.TalosMaintenanceProcedure]bool{}
 		for _, p := range m.Procedures {
 			if _, ok := LookupMaintenanceProcedure(p); !ok {
-				return fmt.Errorf("grant %q config.maintenance.procedures has unsupported procedure %q", grantName, p)
+				return fmt.Errorf("grant %q config.nodeMaintenance.procedures has unsupported procedure %q", grantName, p)
 			}
 			if seen[p] {
-				return fmt.Errorf("grant %q config.maintenance.procedures lists %q twice", grantName, p)
+				return fmt.Errorf("grant %q config.nodeMaintenance.procedures lists %q twice", grantName, p)
 			}
 			seen[p] = true
 		}
 		if len(m.ConflictingGrants) == 0 {
-			return fmt.Errorf("grant %q config.maintenance.conflictingGrants must list the grants the drain removes", grantName)
+			return fmt.Errorf("grant %q config.nodeMaintenance.conflictingGrants must list the grants the drain removes", grantName)
 		}
 		if len(m.ConflictingGrants) > maxConflictingGrants {
-			return fmt.Errorf("grant %q config.maintenance.conflictingGrants has more than %d entries", grantName, maxConflictingGrants)
+			return fmt.Errorf("grant %q config.nodeMaintenance.conflictingGrants has more than %d entries", grantName, maxConflictingGrants)
 		}
 		names := map[string]bool{}
 		for _, g := range m.ConflictingGrants {
 			if errs := validation.IsDNS1123Subdomain(g); len(errs) > 0 {
-				return fmt.Errorf("grant %q config.maintenance.conflictingGrants has invalid name %q", grantName, g)
+				return fmt.Errorf("grant %q config.nodeMaintenance.conflictingGrants has invalid name %q", grantName, g)
 			}
 			if g == grantName {
-				return fmt.Errorf("grant %q config.maintenance.conflictingGrants must not list itself", grantName)
+				return fmt.Errorf("grant %q config.nodeMaintenance.conflictingGrants must not list itself", grantName)
 			}
 			if names[g] {
-				return fmt.Errorf("grant %q config.maintenance.conflictingGrants lists %q twice", grantName, g)
+				return fmt.Errorf("grant %q config.nodeMaintenance.conflictingGrants lists %q twice", grantName, g)
 			}
 			names[g] = true
 		}
 	case v1alpha1.TalosOperationClearFence:
-		if !m.ClearLease || m.Execute || len(m.Procedures) > 0 || len(m.ConflictingGrants) > 0 {
-			return fmt.Errorf("grant %q with operation %s allows only config.maintenance.clearLease: true", grantName, cfg.Operation)
+		if m != nil && (!m.ClearLease || len(m.Procedures) > 0 || len(m.ConflictingGrants) > 0) {
+			return fmt.Errorf("grant %q with operation %s allows only config.nodeMaintenance.clearLease: true", grantName, cfg.Operation)
 		}
 	default:
-		return fmt.Errorf("grant %q with operation %s forbids config.maintenance", grantName, cfg.Operation)
+		if m != nil {
+			return fmt.Errorf("grant %q with operation %s forbids config.nodeMaintenance", grantName, cfg.Operation)
+		}
 	}
 	return nil
 }
 
-// validateMaintenanceBinding checks that tu and the grant agree on maintenance:
-// a maintenance grant authorizes only maintenance runs of its procedures, and
-// a plain grant never authorizes one.
+// validateMaintenanceBinding checks that tu and the grant agree: a
+// NodeMaintenance grant authorizes only the procedures it lists, and a
+// ClearFence-for-Lease needs a clearLease grant, which authorizes nothing else.
 func validateMaintenanceBinding(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) error {
 	switch tu.Spec.Operation {
-	case v1alpha1.TalosOperationReboot:
-		grantMaint := cfg.Maintenance != nil && cfg.Maintenance.Execute
-		if tu.Spec.Maintenance == nil {
-			if grantMaint {
-				return errors.New("grant authorizes only maintenance runs; spec.maintenance is required")
-			}
-			return nil
+	case v1alpha1.TalosOperationNodeMaintenance:
+		if tu.Spec.NodeMaintenance == nil || cfg.NodeMaintenance == nil {
+			return errors.New("NodeMaintenance requires spec.nodeMaintenance and a grant with config.nodeMaintenance")
 		}
-		if !grantMaint {
-			return errors.New("spec.maintenance requires a grant with config.maintenance.execute: true")
+		if _, ok := LookupMaintenanceProcedure(tu.Spec.NodeMaintenance.Procedure); !ok {
+			return fmt.Errorf("maintenance procedure %q is not supported by this executor", tu.Spec.NodeMaintenance.Procedure)
 		}
-		if _, ok := LookupMaintenanceProcedure(tu.Spec.Maintenance.Procedure); !ok {
-			return fmt.Errorf("maintenance procedure %q is not supported by this executor", tu.Spec.Maintenance.Procedure)
-		}
-		if !slices.Contains(cfg.Maintenance.Procedures, tu.Spec.Maintenance.Procedure) {
-			return fmt.Errorf("grant does not authorize maintenance procedure %q", tu.Spec.Maintenance.Procedure)
+		if !slices.Contains(cfg.NodeMaintenance.Procedures, tu.Spec.NodeMaintenance.Procedure) {
+			return fmt.Errorf("grant does not authorize maintenance procedure %q", tu.Spec.NodeMaintenance.Procedure)
 		}
 		if len(tu.Spec.Nodes) != 1 {
-			return errors.New("maintenance requires exactly one node")
-		}
-		if tu.Spec.Reboot == nil || (tu.Spec.Reboot.Mode != "" && tu.Spec.Reboot.Mode != v1alpha1.TalosRebootModeDefault) {
-			return errors.New("maintenance requires the default reboot mode")
+			return errors.New("NodeMaintenance requires exactly one node")
 		}
 	case v1alpha1.TalosOperationClearFence:
 		lease := tu.Spec.ClearFence != nil && tu.Spec.ClearFence.MaintenanceLease != nil
-		grantLease := cfg.Maintenance != nil && cfg.Maintenance.ClearLease
+		grantLease := cfg.NodeMaintenance != nil && cfg.NodeMaintenance.ClearLease
 		if lease != grantLease {
 			if lease {
-				return errors.New("spec.clearFence.maintenanceLease requires a ClearFence grant with config.maintenance.clearLease: true")
+				return errors.New("spec.clearFence.maintenanceLease requires a ClearFence grant with config.nodeMaintenance.clearLease: true")
 			}
 			return errors.New("grant authorizes only ClearFence of a maintenance Lease; spec.clearFence.maintenanceLease is required")
 		}
 	default:
-		if tu.Spec.Maintenance != nil {
-			return fmt.Errorf("spec.maintenance is not allowed with operation %s", tu.Spec.Operation)
+		if tu.Spec.NodeMaintenance != nil {
+			return fmt.Errorf("spec.nodeMaintenance is not allowed with operation %s", tu.Spec.Operation)
 		}
 	}
 	return nil
@@ -268,10 +252,11 @@ func validateMaintenanceBinding(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) erro
 // Lease epoch has not been proven released. Such a run keeps the TalosUpgrade
 // finalizer and blocks every other TalosUpgrade like a dispatch fence.
 func MaintenanceHoldsLease(tu *v1alpha1.TalosUpgrade) bool {
-	if tu == nil || tu.Spec.Maintenance == nil || tu.Status.Maintenance == nil || tu.Status.Maintenance.Run == nil {
+	if tu == nil || tu.Spec.Operation != v1alpha1.TalosOperationNodeMaintenance ||
+		tu.Status.NodeMaintenance == nil || tu.Status.NodeMaintenance.Run == nil {
 		return false
 	}
-	run := tu.Status.Maintenance.Run
+	run := tu.Status.NodeMaintenance.Run
 	if run.LeaseReleasedAt != nil {
 		return false
 	}
@@ -359,16 +344,16 @@ func canonicalTime(t time.Time) string {
 // It checks that the plan names the TalosUpgrade's procedure and node and
 // carries that procedure's exact frozen definition.
 func canonicalizeMaintenancePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, endpoint string) (*canonicalMaintenancePlan, error) {
-	if tu.Spec.Maintenance == nil {
+	if tu.Spec.NodeMaintenance == nil {
 		return nil, nil
 	}
-	if tu.Status.Maintenance == nil || tu.Status.Maintenance.Plan == nil {
+	if tu.Status.NodeMaintenance == nil || tu.Status.NodeMaintenance.Plan == nil {
 		return nil, ErrMaintenancePlanPending
 	}
-	plan := tu.Status.Maintenance.Plan
-	proc, ok := LookupMaintenanceProcedure(tu.Spec.Maintenance.Procedure)
+	plan := tu.Status.NodeMaintenance.Plan
+	proc, ok := LookupMaintenanceProcedure(tu.Spec.NodeMaintenance.Procedure)
 	if !ok {
-		return nil, fmt.Errorf("maintenance procedure %q is not supported by this executor", tu.Spec.Maintenance.Procedure)
+		return nil, fmt.Errorf("maintenance procedure %q is not supported by this executor", tu.Spec.NodeMaintenance.Procedure)
 	}
 	if plan.Procedure != proc.Name {
 		return nil, fmt.Errorf("maintenance plan procedure %q does not match spec %q", plan.Procedure, proc.Name)
@@ -407,12 +392,11 @@ func canonicalizeMaintenancePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, end
 		LeaseUID:          string(plan.Lease.UID),
 		Blockers:          slices.Clone(plan.Blockers),
 	}
-	if cfg.Maintenance != nil {
-		canon.Execute = cfg.Maintenance.Execute
-		for _, p := range cfg.Maintenance.Procedures {
+	if cfg.NodeMaintenance != nil {
+		for _, p := range cfg.NodeMaintenance.Procedures {
 			canon.GrantProcedures = append(canon.GrantProcedures, string(p))
 		}
-		canon.GrantConflicting = slices.Clone(cfg.Maintenance.ConflictingGrants)
+		canon.GrantConflicting = slices.Clone(cfg.NodeMaintenance.ConflictingGrants)
 		slices.Sort(canon.GrantProcedures)
 		slices.Sort(canon.GrantConflicting)
 	}
@@ -522,15 +506,15 @@ func ValidateClearFenceTargetKind(clearFence, target *v1alpha1.TalosUpgrade) err
 	}
 	lease := clearFence.Spec.ClearFence.MaintenanceLease
 	if lease == nil {
-		if target.Spec.Maintenance != nil {
+		if target.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance {
 			return fmt.Errorf("TalosUpgrade %s/%s is a maintenance run; clear it with spec.clearFence.maintenanceLease", target.Namespace, target.Name)
 		}
 		return nil
 	}
-	if target.Spec.Maintenance == nil || target.Status.Maintenance == nil || target.Status.Maintenance.Run == nil {
+	if target.Spec.Operation != v1alpha1.TalosOperationNodeMaintenance || target.Status.NodeMaintenance == nil || target.Status.NodeMaintenance.Run == nil {
 		return fmt.Errorf("TalosUpgrade %s/%s has no maintenance run", target.Namespace, target.Name)
 	}
-	run := target.Status.Maintenance.Run
+	run := target.Status.NodeMaintenance.Run
 	if string(run.Lease.UID) != lease.LeaseUID || run.Epoch != lease.Epoch {
 		return fmt.Errorf("TalosUpgrade %s/%s holds Lease %s epoch %d, not %s epoch %d",
 			target.Namespace, target.Name, run.Lease.UID, run.Epoch, lease.LeaseUID, lease.Epoch)

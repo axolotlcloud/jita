@@ -18,8 +18,9 @@ func TestMaintenanceIsRefusedWithoutAnyTalosCall(t *testing.T) {
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "rehearse", Namespace: "jita", UID: "tu-1"},
 			Spec: v1alpha1.TalosUpgradeSpec{
-				Operation: v1alpha1.TalosOperationReboot, Nodes: []string{"w1"}, Reboot: &v1alpha1.TalosRebootSpec{},
-				Maintenance: &v1alpha1.TalosMaintenanceSpec{Procedure: v1alpha1.TalosMaintenanceRehearsalV1},
+				Operation:       v1alpha1.TalosOperationNodeMaintenance,
+				Nodes:           []string{"w1"},
+				NodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{Procedure: v1alpha1.TalosMaintenanceRehearsalV1},
 			},
 			Status: v1alpha1.TalosUpgradeStatus{Phase: v1alpha1.TalosUpgradePhaseAuthorized, AccessRequestName: "ar", AccessRequestUID: "ar-1"},
 		},
@@ -58,5 +59,39 @@ func TestMaintenanceIsRefusedWithoutAnyTalosCall(t *testing.T) {
 	}
 	if roles := talosCluster.rolesUsed(); len(roles) != 0 {
 		t.Fatalf("maintenance refusal minted Talos clients: %v", roles)
+	}
+}
+
+// TestRefusalKeepsAHeldRunAcrossBackout covers a backout from a controller
+// that runs maintenance: a held run keeps its finalizer and its Lease record.
+func TestRefusalKeepsAHeldRunAcrossBackout(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.Now()
+	held := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "held", Namespace: "jita", UID: "tu-3", Finalizers: []string{TalosUpgradeFinalizer}},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Operation:       v1alpha1.TalosOperationNodeMaintenance,
+			Nodes:           []string{"w1"},
+			NodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{Procedure: v1alpha1.TalosMaintenanceRehearsalV1},
+		},
+		Status: v1alpha1.TalosUpgradeStatus{
+			Phase: v1alpha1.TalosUpgradePhaseFailed,
+			NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Run: &v1alpha1.TalosMaintenanceRun{
+				State: v1alpha1.TalosMaintenanceHeldUnknown, ClaimedAt: &now, Epoch: 1,
+				Lease: v1alpha1.TalosMaintenanceLeaseRef{Namespace: "jita-system", Name: "jita-talos-maintenance", UID: "lease"},
+			}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithStatusSubresource(&v1alpha1.TalosUpgrade{}).WithObjects(held).Build()
+	r := &Reconciler{Client: c, APIReader: c, ClientFactory: &fakeTalosCluster{}}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "jita", Name: "held"}}); err != nil {
+		t.Fatal(err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "jita", Name: "held"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Finalizers) != 1 || got.Status.NodeMaintenance.Run.State != v1alpha1.TalosMaintenanceHeldUnknown {
+		t.Fatalf("held run changed: finalizers=%v run=%+v", got.Finalizers, got.Status.NodeMaintenance.Run)
 	}
 }

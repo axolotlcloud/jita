@@ -624,9 +624,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
-	// A maintenance TalosUpgrade never reaches the Reboot executor, and a
+	// A NodeMaintenance TalosUpgrade never reaches a Talos executor, and a
 	// ClearFence of a maintenance Lease never reaches the dispatch-fence path.
-	if u.Spec.Maintenance != nil || isMaintenanceLeaseClear(&u) {
+	if u.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance || u.Spec.NodeMaintenance != nil || isMaintenanceLeaseClear(&u) {
 		return r.refuseMaintenance(ctx, &u)
 	}
 
@@ -1605,8 +1605,8 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 	if u.Spec.Reboot == nil {
 		return fmt.Errorf("%w: reboot spec is missing", errValidationFailed)
 	}
-	if u.Spec.Maintenance != nil {
-		return fmt.Errorf("%w: a maintenance TalosUpgrade never sends the Reboot RPC", errValidationFailed)
+	if u.Spec.NodeMaintenance != nil || u.Spec.Operation != v1alpha1.TalosOperationReboot {
+		return fmt.Errorf("%w: only a Reboot TalosUpgrade sends the Reboot RPC", errValidationFailed)
 	}
 	mode := u.Spec.Reboot.Mode
 	if mode == "" {

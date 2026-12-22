@@ -20,9 +20,8 @@ const (
 	TalosMaintenanceRehearsalV1 TalosMaintenanceProcedure = "node-maintenance-rehearsal/v1"
 )
 
-// TalosMaintenanceSpec turns a Reboot TalosUpgrade into a node maintenance
-// run of the named procedure.
-type TalosMaintenanceSpec struct {
+// TalosNodeMaintenanceSpec configures a NodeMaintenance TalosUpgrade.
+type TalosNodeMaintenanceSpec struct {
 	// Procedure selects the frozen procedure. Only
 	// node-maintenance-rehearsal/v1 exists.
 	Procedure TalosMaintenanceProcedure `json:"procedure"`
@@ -239,6 +238,10 @@ type TalosMaintenanceIntent struct {
 	// +optional
 	TestedResourceVersion string                      `json:"testedResourceVersion,omitempty"`
 	State                 TalosMaintenanceIntentState `json:"state"`
+	// StorageEpoch is the OSDMap epoch the send-edge recheck observed. Later
+	// sends require an epoch at least this high.
+	// +optional
+	StorageEpoch int64 `json:"storageEpoch,omitempty"`
 	// Incarnation is the provider process that last moved the intent.
 	Incarnation string      `json:"incarnation"`
 	UpdatedAt   metav1.Time `json:"updatedAt"`
@@ -259,6 +262,11 @@ type TalosMaintenanceRun struct {
 	// Incarnation is the provider process that armed the run. A different
 	// process finding a non-terminal intent holds the run as HeldUnknown.
 	Incarnation string `json:"incarnation"`
+	// ClaimLeaseResourceVersion is the exact Lease revision the claim was
+	// submitted against, journaled before the claim. Until the claim is seen
+	// or that revision is fenced, the run keeps its finalizer.
+	// +optional
+	ClaimLeaseResourceVersion string `json:"claimLeaseResourceVersion,omitempty"`
 	// +optional
 	ClaimedAt *metav1.Time `json:"claimedAt,omitempty"`
 	NextSeq   int64        `json:"nextSeq"`
@@ -277,6 +285,11 @@ type TalosMaintenanceRun struct {
 	RetiringIncarnation string `json:"retiringIncarnation,omitempty"`
 	// +optional
 	EpochRetiredAt *metav1.Time `json:"epochRetiredAt,omitempty"`
+	// ReleaseAuthorized is the immutable commit point of a ClearFence of this
+	// run's Lease. Once set, only exact-epoch completion from durable Lease
+	// proof follows, independent of the ClearFence's approval.
+	// +optional
+	ReleaseAuthorized *TalosMaintenanceReleaseAuthorization `json:"releaseAuthorized,omitempty"`
 	// LeaseReleasedAt records that the Lease release for exactly this epoch was
 	// proven, either by this run's own release or by a ClearFence.
 	// +optional
@@ -288,8 +301,21 @@ type TalosMaintenanceRun struct {
 	Message string `json:"message,omitempty"`
 }
 
-// TalosMaintenanceStatus records a maintenance run's plan and journal.
-type TalosMaintenanceStatus struct {
+// TalosMaintenanceReleaseAuthorization binds an approved ClearFence to the
+// exact held Lease epoch it releases.
+type TalosMaintenanceReleaseAuthorization struct {
+	ClearFence        string      `json:"clearFence"`
+	ClearFenceUID     types.UID   `json:"clearFenceUID"`
+	AccessRequestName string      `json:"accessRequestName"`
+	AccessRequestUID  types.UID   `json:"accessRequestUID"`
+	LeaseUID          types.UID   `json:"leaseUID"`
+	Epoch             int64       `json:"epoch"`
+	AuthorizedAt      metav1.Time `json:"authorizedAt"`
+}
+
+// TalosNodeMaintenanceStatus records a node maintenance run's plan and
+// journal.
+type TalosNodeMaintenanceStatus struct {
 	// +optional
 	Plan *TalosMaintenancePlan `json:"plan,omitempty"`
 	// +optional
