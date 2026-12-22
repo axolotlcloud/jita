@@ -122,6 +122,22 @@ jobs:
       # tag_name would always move X.Y, so pass the rules from the draft job.
       tags: ${{ needs.draft.outputs.image-tags }}
 
+  image-ceph-actuator:
+    name: Image (jita-ceph-actuator)
+    needs: draft
+    permissions:
+      contents: read
+      packages: write # push the image and its attestations to GHCR
+      id-token: write # request a Sigstore signing certificate
+      attestations: write # publish build provenance and SBOM attestations
+      artifact-metadata: write # create artifact storage records for the image
+    uses: axolotlcloud/workflows/.github/workflows/container-image.yaml@83c8d3451177e3516281b8e90645ebe8d8f32f33 # v1.0.1
+    with:
+      image: ghcr.io/axolotlcloud/jita-ceph-actuator
+      ref: ${{ needs.draft.outputs.sha }}
+      target: ceph-actuator
+      tags: ${{ needs.draft.outputs.image-tags }}
+
   binaries:
     name: Binaries
     needs: draft
@@ -140,6 +156,7 @@ jobs:
     needs:
       - draft
       - image
+      - image-ceph-actuator
       - binaries
     runs-on: ubuntu-latest
     permissions:
@@ -165,6 +182,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.draft.outputs.tag }}
           DIGEST: ${{ needs.image.outputs.digest }}
+          CEPH_ACTUATOR_DIGEST: ${{ needs.image-ceph-actuator.outputs.digest }}
         run: |
           VERSION="${TAG#v}"
           body="$(gh release view "$TAG" --json body --jq .body)"
@@ -173,6 +191,8 @@ jobs:
             sed '/^### Container image$/,$d' <<< "$body"
             printf '\n### Container image\n\n'
             printf '    ghcr.io/axolotlcloud/jita:%s\n    ghcr.io/axolotlcloud/jita@%s\n' "$VERSION" "$DIGEST"
+            printf '\njita-ceph-actuator (pin this digest in its Deployment and admission policy):\n\n'
+            printf '    ghcr.io/axolotlcloud/jita-ceph-actuator:%s\n    ghcr.io/axolotlcloud/jita-ceph-actuator@%s\n' "$VERSION" "$CEPH_ACTUATOR_DIGEST"
           } > "$RUNNER_TEMP/notes.md"
           gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
 
