@@ -209,9 +209,10 @@ type PGGroup struct {
 	// Acting is the acting set, primary first.
 	Acting []int64 `json:"acting"`
 	Count  int64   `json:"count"`
-	// MinReportedEpoch is the oldest OSDMap epoch any of these PGs' stats
-	// were reported at.
+	// MinReportedEpoch and MaxReportedEpoch are the oldest and newest
+	// OSDMap epochs any of these PGs' stats were reported at.
 	MinReportedEpoch uint64 `json:"minReportedEpoch"`
+	MaxReportedEpoch uint64 `json:"maxReportedEpoch"`
 }
 
 // Balancer is `balancer status`. It is an observation only: nothing here

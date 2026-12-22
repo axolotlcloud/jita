@@ -84,6 +84,14 @@ func (p *Poller) Cycle(ctx context.Context) cephstatus.Status {
 	p.mu.Unlock()
 
 	st := p.observe(ctx, start)
+	// Recheck before publishing, so a guard lost during the poll withdraws
+	// its result. A guard lost after this is caught by the server's
+	// request-time check and the next cycle.
+	if st.Cycle.Error == "" {
+		if err := p.Guard(ctx); err != nil {
+			st = failAll(cephstatus.Status{Cycle: st.Cycle}, fmt.Errorf("guards not verified after the poll, so its result is withdrawn: %w", err))
+		}
+	}
 
 	p.mu.Lock()
 	p.latest = &st

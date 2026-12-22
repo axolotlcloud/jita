@@ -55,6 +55,7 @@ jobs:
           kubectl kustomize deploy/web > /dev/null
           kubectl kustomize deploy/providers/talos > /dev/null
           kubectl kustomize deploy/ceph-actuator > /dev/null
+          kubectl kustomize deploy/ceph-actuator/scaffolding > /dev/null
           kubectl kustomize deploy/ceph-actuator/cephclient > /dev/null
           # The optional components, applied the way an overlay would.
           overlay="$(mktemp -d "$PWD/deploy/.ci-overlay-XXXXXX")"

@@ -42,8 +42,11 @@ type statusSource interface {
 
 // Server serves GET /v1/status to the authenticated provider.
 type Server struct {
-	Auth     authenticator
-	Source   statusSource
+	Auth   authenticator
+	Source statusSource
+	// Guard verifies the admission policies, bindings, and CephClient on
+	// every request; while it fails, requests get 503 and no data.
+	Guard    func(context.Context) error
 	Interval time.Duration
 	MaxAge   time.Duration
 	// Limiter bounds requests, before authentication, so callers can't turn
@@ -109,6 +112,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.Guard == nil {
+		http.Error(w, "guards not verified", http.StatusServiceUnavailable)
+		return
+	}
+	if err := s.Guard(ctx); err != nil {
+		s.Log.Warn("refused status request: guards not verified", "error", clean(err.Error()))
+		http.Error(w, "guards not verified", http.StatusServiceUnavailable)
+		return
+	}
 	var latest *cephstatus.Status
 	if st, ok := s.Source.Latest(); ok {
 		latest = &st

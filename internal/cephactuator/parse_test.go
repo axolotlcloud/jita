@@ -119,6 +119,11 @@ func TestBuildStatusFlagsAtEveryScope(t *testing.T) {
 		t.Errorf("osd.2 state %v", m.OSDs[i].State)
 	}
 	lim := cephstatus.Limits{Now: m.ObservedAt.Add(time.Second), MaxAge: 30 * time.Second, Skew: time.Second}
+	// Captured two seconds after the flag changes: the OSD map is at epoch
+	// 19, the PG rows still at 15 and 16.
+	if o := cephstatus.EvaluatePGs(&st, false, lim); o.Result != cephstatus.Unknown || !strings.Contains(o.Message, "not at the OSD map's epoch 19") {
+		t.Errorf("PGs against a newer OSD map: %+v", o)
+	}
 	scope, o := cephstatus.EvaluateNoout(&st, "harness-host-1", true, lim)
 	if scope != cephstatus.NooutOther || o.Result != cephstatus.Fail || !strings.Contains(o.Message, "device class hdd") || !strings.Contains(o.Message, "osd.2") {
 		t.Errorf("noout %s %+v", scope, o)

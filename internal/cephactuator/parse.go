@@ -768,11 +768,12 @@ func fillPGs(out *cephstatus.PGs, r result) error {
 			}
 			gi = len(pp.Groups)
 			groupIndex[id][key] = gi
-			pp.Groups = append(pp.Groups, cephstatus.PGGroup{Acting: slices.Clone(p.Acting), MinReportedEpoch: *p.ReportedEpoch})
+			pp.Groups = append(pp.Groups, cephstatus.PGGroup{Acting: slices.Clone(p.Acting), MinReportedEpoch: *p.ReportedEpoch, MaxReportedEpoch: *p.ReportedEpoch})
 		}
 		g := &pp.Groups[gi]
 		g.Count++
 		g.MinReportedEpoch = min(g.MinReportedEpoch, *p.ReportedEpoch)
+		g.MaxReportedEpoch = max(g.MaxReportedEpoch, *p.ReportedEpoch)
 	}
 	if len(pools) == 0 {
 		return errors.New("pg dump: no PGs")

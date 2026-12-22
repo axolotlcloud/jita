@@ -12,7 +12,7 @@ COPY api/ api/
 COPY cmd/ cmd/
 COPY deploy/embed.go deploy/embed.go
 COPY deploy/providers/talos/validatingadmissionpolicy.yaml deploy/providers/talos/validatingadmissionpolicy.yaml
-COPY deploy/ceph-actuator/validatingadmissionpolicy.yaml deploy/ceph-actuator/validatingadmissionpolicy.yaml
+COPY deploy/ceph-actuator/scaffolding/validatingadmissionpolicy.yaml deploy/ceph-actuator/scaffolding/validatingadmissionpolicy.yaml
 COPY deploy/ceph-actuator/cephclient/cephclient.yaml deploy/ceph-actuator/cephclient/cephclient.yaml
 COPY internal/ internal/
 COPY pkg/ pkg/

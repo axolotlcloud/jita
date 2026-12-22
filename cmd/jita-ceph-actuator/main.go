@@ -114,6 +114,9 @@ func run() error {
 		return fmt.Errorf("load serving certificate: %w", err)
 	}
 
+	guard := func(ctx context.Context) error {
+		return cephstatus.VerifyGuards(ctx, guardReader, "", cephUser)
+	}
 	poller := &cephactuator.Poller{
 		Runner: &cephactuator.Runner{
 			Python:         python,
@@ -130,10 +133,8 @@ func run() error {
 		MonPort:            monPort,
 		FSID:               fsid,
 		Interval:           interval,
-		Guard: func(ctx context.Context) error {
-			return cephstatus.VerifyGuards(ctx, guardReader, "", cephUser)
-		},
-		Log: log.With("component", "poller"),
+		Guard:              guard,
+		Log:                log.With("component", "poller"),
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -143,6 +144,7 @@ func run() error {
 		Addr: listenAddr,
 		Handler: &cephactuator.Server{
 			Auth:       &cephactuator.Authenticator{Kube: kube, Policy: policy},
+			Guard:      guard,
 			Source:     poller,
 			Interval:   interval,
 			MaxAge:     maxAge,

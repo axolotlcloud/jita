@@ -2,7 +2,7 @@
 # two actuators never run at once. The image, fsid, and caller Deployment UID
 # below are placeholders that fail closed; an overlay must pin all three
 # (docs/ceph-actuator.md), and the image digest must match the one pinned in
-# validatingadmissionpolicy.yaml or no Pod is admitted.
+# scaffolding/validatingadmissionpolicy.yaml or no Pod is admitted.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

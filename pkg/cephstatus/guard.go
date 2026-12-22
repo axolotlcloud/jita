@@ -114,7 +114,8 @@ func ShippedCaps() (map[string]any, error) {
 //     policy's pinned image is an overlay pin;
 //   - if image is set, that pin is exactly image; otherwise it must at least
 //     be a non-zero digest;
-//   - the CephClient for cephUser exists, is not being deleted, is Ready, keeps no Secret
+//   - the CephClient for cephUser exists, is not being deleted, is Ready at
+//     its current generation, keeps no Secret
 //     in rook-ceph, and declares exactly the shipped caps.
 //
 // Any error, including an API error, means the guards are not verified.
@@ -187,6 +188,11 @@ func VerifyGuards(ctx context.Context, reader client.Reader, image, cephUser str
 	}
 	if phase, _, _ := unstructured.NestedString(cc.Object, "status", "phase"); phase != "Ready" {
 		return fmt.Errorf("CephClient %s/%s is %q, not Ready", CephClientNS, cephUser, phase)
+	}
+	// Rook sets observedGeneration after it has applied the spec, so a Ready
+	// phase from before the current spec doesn't vouch for its caps.
+	if og, ok, _ := unstructured.NestedInt64(cc.Object, "status", "observedGeneration"); !ok || og != cc.GetGeneration() {
+		return fmt.Errorf("CephClient %s/%s: Rook has not reconciled generation %d (observed %d)", CephClientNS, cephUser, cc.GetGeneration(), og)
 	}
 	return nil
 }

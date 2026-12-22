@@ -275,11 +275,15 @@ const crushItemNone = 2147483647
 
 // pgRowsMatchOSDMap ties every PG row to the OSDMap read in the same cycle.
 // Squid's mgr leaves pg_map.last_osdmap_epoch at 0 and refreshes the PG map
-// stamp without refreshing every row, so a fresh stamp alone can carry rows
-// from before an OSD went down. A row is usable only if every OSD in its
-// acting set exists and is up at the OSDMap's epoch, and it was reported at
-// or after the newest of those OSDs' up_from epochs and no later than the
-// OSDMap's epoch.
+// stamp without refreshing every row, so a fresh stamp can carry rows from
+// before an OSD went down or a placement change, with pool counts and every
+// old acting OSD unchanged. A row is usable only if it was reported at
+// exactly the OSDMap's epoch, so its acting set is that map's, and every
+// OSD in it exists and is up in that map. Each acting-set group carries its
+// oldest and newest row, so one row reported at another epoch makes the
+// whole result Unknown. On Squid 19.2.3, idle primaries re-report at a new
+// epoch within seconds of an OSDMap change, so this costs only a short
+// Unknown after each change.
 func pgRowsMatchOSDMap(st *Status) error {
 	m := &st.OSDMap
 	osds := make(map[int64]OSD, len(m.OSDs))
@@ -288,7 +292,10 @@ func pgRowsMatchOSDMap(st *Status) error {
 	}
 	for _, pool := range st.PGs.Pools {
 		for _, g := range pool.Groups {
-			var newest uint64
+			if g.MinReportedEpoch != m.Epoch || g.MaxReportedEpoch != m.Epoch {
+				return fmt.Errorf("pool %d: PG rows acting on %v were reported at epochs %d to %d, not at the OSD map's epoch %d",
+					pool.PoolID, g.Acting, g.MinReportedEpoch, g.MaxReportedEpoch, m.Epoch)
+			}
 			for _, id := range g.Acting {
 				if id == crushItemNone {
 					continue
@@ -298,15 +305,8 @@ func pgRowsMatchOSDMap(st *Status) error {
 					return fmt.Errorf("pool %d: PG rows name osd.%d, which is not in the OSD map at epoch %d", pool.PoolID, id, m.Epoch)
 				}
 				if !o.Up {
-					return fmt.Errorf("pool %d: %d PG rows still act on osd.%d, which is down at OSD map epoch %d; the rows predate it", pool.PoolID, g.Count, id, m.Epoch)
+					return fmt.Errorf("pool %d: %d PG rows act on osd.%d, which is down at OSD map epoch %d", pool.PoolID, g.Count, id, m.Epoch)
 				}
-				newest = max(newest, o.UpFrom)
-			}
-			if g.MinReportedEpoch < newest {
-				return fmt.Errorf("pool %d: PG rows reported at epoch %d predate their acting OSDs' up interval from epoch %d", pool.PoolID, g.MinReportedEpoch, newest)
-			}
-			if g.MinReportedEpoch > m.Epoch {
-				return fmt.Errorf("pool %d: PG rows reported at epoch %d are newer than the OSD map at epoch %d", pool.PoolID, g.MinReportedEpoch, m.Epoch)
 			}
 		}
 	}
