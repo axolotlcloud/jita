@@ -563,7 +563,7 @@ spec:
          variables.addedApprovals[0].?planDigest.orValue('') == oldObject.status.plan.planDigest &&
          variables.addedApprovals[0].?planRevision.orValue('') == oldObject.status.plan.revision &&
          timestamp(variables.addedApprovals[0].at) >= timestamp(oldObject.status.plan.gatheredAt) &&
-         timestamp(variables.addedApprovals[0].at) < timestamp(oldObject.status.plan.validUntil))
+         timestamp(variables.addedApprovals[0].at) + duration('2m') < timestamp(oldObject.status.plan.validUntil))
       message: "approval must confirm the pending evidence plan digest and revision within its validity window"
     - expression: |-
         !variables.isApprovalAppend ||

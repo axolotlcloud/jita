@@ -3031,6 +3031,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		"Other node cp-2 (10.0.0.2:50000)",
 		"Other node cp-3 (10.0.0.3:50000)",
 		"Plan digest",
+		"expires in",
 	} {
 		if !strings.Contains(rbDetail, want) {
 			t.Fatalf("Rollback detail page missing %q:\n%s", want, rbDetail)
@@ -3053,6 +3054,43 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		t.Fatalf("approve Rollback without requestUID = %d, want 409", rr.Code)
 	}
 	rbForm.Set("requestUID", string(arRB.UID))
+	t.Run("Rollback confirmation rejects nearly expired or expired evidence", func(t *testing.T) {
+		originalClock := e.srv.now
+		t.Cleanup(func() { e.srv.now = originalClock })
+		for _, tc := range []struct {
+			now     time.Time
+			message string
+		}{
+			{arRB.Status.Plan.ValidUntil.Add(-talos.EvidenceApprovalMargin), "Less than two minutes"},
+			{arRB.Status.Plan.ValidUntil.Time, "Waiting for a fresh, published Talos evidence revision"},
+		} {
+			e.srv.now = func() time.Time { return tc.now }
+			if rr := e.post("/requests/talos-req-rb/approve", erin, rbForm); rr.Code != http.StatusConflict ||
+				!strings.Contains(rr.Body.String(), tc.message) {
+				t.Fatalf("approve Rollback at %s = %d, want 409 with %q", tc.now, rr.Code, tc.message)
+			}
+		}
+	})
+	t.Run("Rollback detail does not offer a mismatched digest", func(t *testing.T) {
+		original := arRB.Status.Plan.Digest
+		arRB.Status.Plan.Digest = "sha256:" + strings.Repeat("b", 64)
+		if err := e.c.Status().Update(context.Background(), arRB); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			arRB.Status.Plan.Digest = original
+			if err := e.c.Status().Update(context.Background(), arRB); err != nil {
+				t.Error(err)
+			}
+		})
+		if detail := e.get("/requests/talos-req-rb", erin).Body.String(); strings.Contains(detail, planPrefix) ||
+			!strings.Contains(detail, "Waiting for a fresh, published Talos evidence revision") {
+			t.Fatal("mismatched evidence must render as unavailable without a confirmation digest")
+		}
+		if rr := e.post("/requests/talos-req-rb/approve", erin, rbForm); rr.Code != http.StatusConflict {
+			t.Fatalf("approve Rollback with a mismatched digest = %d, want 409", rr.Code)
+		}
+	})
 	if rr := e.post("/requests/talos-req-rb/approve", erin, rbForm); rr.Code != http.StatusSeeOther {
 		t.Fatalf("approve Rollback with planDigest = %d, want 303 (body=%s)", rr.Code, rr.Body.String())
 	}

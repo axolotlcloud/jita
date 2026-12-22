@@ -266,10 +266,12 @@ func (p *Provider) validateControllerRequest(ctx context.Context, req *v1alpha1.
 	if err := ValidateUpgradeBinding(&tu, req, cfg, p.EtcdSnapshotDir); err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
-	if RequiresEvidence(tu.Spec.Operation) &&
-		(len(req.Status.Approvals) > 0 || req.Status.Phase == v1alpha1.PhaseApproved || req.Status.Phase == v1alpha1.PhaseGranted) {
-		if err := p.verifyEvidenceApproval(ctx, &tu, req, req.Status.Phase != v1alpha1.PhaseGranted); err != nil {
-			return fmt.Errorf("%w: %w", provider.ErrRejected, err)
+	// Granted operations check evidence at the mutating boundary, not during
+	// live-grant polling, when a dispatched node may be rebooting an apiserver.
+	if RequiresEvidence(tu.Spec.Operation) && req.Status.Phase != v1alpha1.PhaseGranted &&
+		(len(req.Status.Approvals) > 0 || req.Status.Phase == v1alpha1.PhaseApproved) {
+		if err := p.VerifyEvidenceApproval(ctx, &tu, req); err != nil {
+			return err
 		}
 	}
 	if tu.Spec.Operation == v1alpha1.TalosOperationClearFence {
@@ -665,8 +667,11 @@ func (p *Provider) grantController(ctx context.Context, gctx provider.GrantConte
 		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
 	}
 	if RequiresEvidence(tu.Spec.Operation) {
-		if err := p.verifyEvidenceApproval(ctx, &tu, gctx.Request, true); err != nil {
-			return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+		if err := p.VerifyEvidenceApproval(ctx, &tu, gctx.Request); err != nil {
+			if errors.Is(err, provider.ErrRejected) {
+				return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+			}
+			return err
 		}
 	}
 	if tu.Spec.Operation == v1alpha1.TalosOperationClearFence {

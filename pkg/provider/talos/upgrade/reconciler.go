@@ -2516,11 +2516,10 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 			})
 		}
 
-		deadline, err := r.evidenceDispatchDeadline(liveAuth)
-		if err != nil {
+		if err := r.verifyEvidenceDispatch(ctx, u, liveAuth); err != nil {
 			return err
 		}
-		writeCtx, cancelWrite, err := r.boundedClearFenceContext(ctx, deadline)
+		writeCtx, cancelWrite, err := r.boundedClearFenceContext(ctx, liveAuth.expiresAt)
 		if err != nil {
 			return err
 		}
@@ -2533,7 +2532,7 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 				}
 				continue
 			}
-			updateErr = r.classifyDeadlineErr(u, deadline, updateErr)
+			updateErr = r.classifyDeadlineErr(u, liveAuth.expiresAt, updateErr)
 			if errors.Is(updateErr, errRequestCancelled) {
 				return updateErr
 			}
@@ -3206,7 +3205,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		u.Status.Message = fmt.Sprintf("rolled back %s to %s", nodeName, versions.FromVersion)
 		return nil
 	}
-	if _, err := r.evidenceDispatchDeadline(liveAuth); err != nil {
+	if err := r.checkEvidenceFreshness(liveAuth); err != nil {
 		return err
 	}
 
@@ -3370,7 +3369,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	if err := r.checkMutualExclusion(ctx, u); err != nil {
 		return err
 	}
-	if _, err := r.evidenceDispatchDeadline(liveAuth); err != nil {
+	if err := r.checkEvidenceFreshness(liveAuth); err != nil {
 		return err
 	}
 
@@ -3485,16 +3484,10 @@ func (r *Reconciler) callRollback(ctx context.Context, u *v1alpha1.TalosUpgrade,
 	if err != nil {
 		return false, err
 	}
-	deadline, err := r.evidenceDispatchDeadline(liveAuth)
-	if err != nil {
+	if err := r.verifyEvidenceDispatch(opCtx, u, liveAuth); err != nil {
 		return false, err
 	}
-	rpcCtx, rpcCancel, err := r.grantDeadlineContext(opCtx, deadline)
-	if err != nil {
-		return false, err
-	}
-	defer rpcCancel()
-	return true, cli.Rollback(rpcCtx, endpoint)
+	return true, cli.Rollback(opCtx, endpoint)
 }
 
 func (r *Reconciler) commonName(u *v1alpha1.TalosUpgrade, reqUID types.UID, action string) string {

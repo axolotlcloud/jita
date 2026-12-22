@@ -12,6 +12,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
@@ -35,12 +36,19 @@ func (r *Reconciler) pendingEvidence(ctx context.Context, u *v1alpha1.TalosUpgra
 		return nil, fmt.Errorf("list AccessRequests for Talos evidence: %w", err)
 	}
 	wantTarget := talos.FormatControllerTarget(u.Name, u.UID)
-	var pending *pendingEvidence
+	var pending, pinned *pendingEvidence
 	for i := range requests.Items {
 		ar := &requests.Items[i]
-		if ar.Spec.Released || !ar.DeletionTimestamp.IsZero() || ar.Status.Phase != v1alpha1.PhasePending ||
+		if ar.Spec.Released || !ar.DeletionTimestamp.IsZero() || ar.Status.Phase.IsTerminal() ||
 			ar.Spec.Target != wantTarget || ar.Spec.Requester != u.Spec.Requester ||
 			u.Spec.RequesterUID == "" || ar.Spec.RequesterUID != u.Spec.RequesterUID {
+			continue
+		}
+		// The approved request owns this target's frozen revision until it ends.
+		if len(ar.Status.Approvals) != 0 {
+			return nil, nil
+		}
+		if ar.Status.Phase != v1alpha1.PhasePending {
 			continue
 		}
 		grant, found := catalog.FindGrant(&ac, ar.Spec.Grant)
@@ -51,10 +59,17 @@ func (r *Reconciler) pendingEvidence(ctx context.Context, u *v1alpha1.TalosUpgra
 		if err != nil || talos.ValidateUpgradeAgainstConfig(u, cfg, r.EtcdSnapshotDir) != nil {
 			continue
 		}
+		if u.Status.EvidencePlan != nil && u.Status.EvidencePlan.RequestUID == string(ar.UID) {
+			pinned = &pendingEvidence{request: ar, catalog: &ac, config: cfg}
+			continue
+		}
 		if pending == nil || ar.CreationTimestamp.Before(&pending.request.CreationTimestamp) ||
 			(ar.CreationTimestamp.Equal(&pending.request.CreationTimestamp) && ar.UID < pending.request.UID) {
 			pending = &pendingEvidence{request: ar, catalog: &ac, config: cfg}
 		}
+	}
+	if pinned != nil {
+		return pinned, nil
 	}
 	return pending, nil
 }
@@ -67,10 +82,13 @@ func (r *Reconciler) prepareEvidence(ctx context.Context, u *v1alpha1.TalosUpgra
 	if len(ar.Status.Approvals) != 0 {
 		return false, ctrl.Result{}, nil
 	}
-	guard, timeout, err := r.talosProvider().VerifyEvidenceAdmission(ctx, ar)
+	guard, timeout, err := r.talosProvider().VerifyEvidenceAdmission(ctx, ar, u)
 	if err != nil {
-		res, err := r.quarantineEvidence(ctx, u, err)
-		return false, res, err
+		if errors.Is(err, talos.ErrEvidenceAdmissionChanged) {
+			res, err := r.quarantineEvidence(ctx, u, err)
+			return false, res, err
+		}
+		return false, ctrl.Result{}, err
 	}
 	if record := u.Status.EvidencePlan; record != nil && record.AdmissionRevision != guard {
 		res, err := r.quarantineEvidence(ctx, u, errors.New("the Talos evidence admission revision changed"))
@@ -80,8 +98,8 @@ func (r *Reconciler) prepareEvidence(ctx context.Context, u *v1alpha1.TalosUpgra
 	if !now.Before(ar.CreationTimestamp.Add(timeout)) {
 		return false, ctrl.Result{}, nil
 	}
-	if talos.EvidenceFresh(ar.Status.Plan, now) && talos.CheckEvidencePlan(u, ar, pending.catalog) == nil {
-		return false, ctrl.Result{RequeueAfter: ar.Status.Plan.ValidUntil.Sub(now)}, nil
+	if talos.EvidenceReadyForApproval(ar.Status.Plan, now) && talos.CheckEvidencePlan(u, ar, pending.catalog) == nil {
+		return false, ctrl.Result{RequeueAfter: ar.Status.Plan.ValidUntil.Sub(now) - talos.EvidenceApprovalMargin}, nil
 	}
 	pending.guard = guard
 	if ar.Status.Plan != nil {
@@ -107,9 +125,12 @@ func (r *Reconciler) quarantineEvidence(ctx context.Context, u *v1alpha1.TalosUp
 
 func (r *Reconciler) publishEvidence(ctx context.Context, u *v1alpha1.TalosUpgrade, pending *pendingEvidence) (ctrl.Result, error) {
 	ar := pending.request
-	guard, _, err := r.talosProvider().VerifyEvidenceAdmission(ctx, ar)
+	guard, _, err := r.talosProvider().VerifyEvidenceAdmission(ctx, ar, u)
 	if err != nil {
-		return r.quarantineEvidence(ctx, u, err)
+		if errors.Is(err, talos.ErrEvidenceAdmissionChanged) {
+			return r.quarantineEvidence(ctx, u, err)
+		}
+		return ctrl.Result{}, err
 	}
 	if guard != pending.guard {
 		return r.quarantineEvidence(ctx, u, errors.New("the Talos evidence admission revision changed while collecting evidence"))
@@ -118,7 +139,7 @@ func (r *Reconciler) publishEvidence(ctx context.Context, u *v1alpha1.TalosUpgra
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if !talos.EvidenceFresh(&record.Plan, r.now()) {
+	if !talos.EvidenceReadyForApproval(&record.Plan, r.now()) {
 		return ctrl.Result{}, errors.New("the Talos evidence aged out before publication")
 	}
 	u.Status.EvidencePlan = record
@@ -135,18 +156,25 @@ func (r *Reconciler) publishEvidence(ctx context.Context, u *v1alpha1.TalosUpgra
 		}
 		return ctrl.Result{}, fmt.Errorf("publish pending Talos evidence: %w", err)
 	}
-	return ctrl.Result{RequeueAfter: max(time.Millisecond, record.Plan.ValidUntil.Sub(r.now()))}, nil
+	return ctrl.Result{RequeueAfter: max(time.Millisecond, record.Plan.ValidUntil.Sub(r.now())-talos.EvidenceApprovalMargin)}, nil
 }
 
-func (r *Reconciler) evidenceDispatchDeadline(auth *authorizedContext) (time.Time, error) {
+func (r *Reconciler) checkEvidenceFreshness(auth *authorizedContext) error {
 	if !talos.EvidenceFresh(auth.request.Status.Plan, r.now()) {
-		return time.Time{}, fmt.Errorf("%w: Talos evidence expired; submit a new request", errRequestCancelled)
+		return fmt.Errorf("%w: Talos evidence expired; submit a new request", errRequestCancelled)
 	}
-	deadline := auth.request.Status.Plan.ValidUntil.Time
-	if auth.expiresAt.Before(deadline) {
-		deadline = auth.expiresAt
+	return nil
+}
+
+func (r *Reconciler) verifyEvidenceDispatch(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
+	if err := r.talosProvider().VerifyEvidenceApproval(ctx, u, auth.request); err != nil {
+		if errors.Is(err, provider.ErrRejected) {
+			return fmt.Errorf("%w: %w", errRequestCancelled, err)
+		}
+		ctrl.LoggerFrom(ctx).Error(err, "could not verify Talos evidence at dispatch; retrying")
+		return fmt.Errorf("%w: %w", errAwaitingValidation, err)
 	}
-	return deadline, nil
+	return r.checkEvidenceFreshness(auth)
 }
 
 func clearFenceScopeMatches(ev *v1alpha1.TalosClearFenceEvidence, target *v1alpha1.TalosUpgrade, cfg talos.GrantConfig) bool {

@@ -1,15 +1,15 @@
 package upgrade
 
 import (
+	"bytes"
 	"context"
-	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -70,14 +70,26 @@ func buildEvidenceTestClient(t *testing.T, b *fake.ClientBuilder, ac *v1alpha1.A
 			}
 			return c.Create(ctx, obj, opts...)
 		},
-		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-			options := (&client.SubResourceUpdateOptions{}).ApplyOptions(opts)
-			if ar, ok := obj.(*v1alpha1.AccessRequest); ok && sub == "status" && len(options.DryRun) > 0 &&
-				meta.IsStatusConditionTrue(ar.Status.Conditions, "EvidenceAdmissionProbe") {
-				return apierrors.NewForbidden(v1alpha1.GroupVersion.WithResource("accessrequests").GroupResource(), ar.Name,
-					errors.New("ValidatingAdmissionPolicy 'jita-accessrequest' with binding 'jita-accessrequest' denied request: evidence admission probe denied"))
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			options := (&client.SubResourcePatchOptions{}).ApplyOptions(opts)
+			if sub == "status" && len(options.DryRun) > 0 {
+				var policy, resource string
+				switch obj.(type) {
+				case *v1alpha1.AccessRequest:
+					policy, resource = "jita-accessrequest", "accessrequests"
+				case *v1alpha1.TalosUpgrade:
+					policy, resource = "jita-talosupgrade", "talosupgrades"
+				}
+				body, err := patch.Data(obj)
+				if err != nil {
+					return err
+				}
+				if policy != "" && bytes.Contains(body, []byte(`"type":"EvidenceAdmissionProbe"`)) {
+					return apierrors.NewForbidden(v1alpha1.GroupVersion.WithResource(resource).GroupResource(), obj.GetName(),
+						fmt.Errorf("ValidatingAdmissionPolicy '%s' with binding '%s' denied request: evidence admission probe denied", policy, policy))
+				}
 			}
-			return c.SubResource(sub).Update(ctx, obj, opts...)
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 		},
 	}).Build()
 	ctx := context.Background()

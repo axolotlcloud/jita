@@ -51,6 +51,8 @@ spec:
       message: "non-controller callers may not set ownerReferences on TalosUpgrade"
     - expression: "!variables.isStatus || variables.isController"
       message: "only jita-talos-provider may update TalosUpgrade status"
+    - expression: "!variables.isStatus || !object.?status.?conditions.orValue([]).exists(c, c.type == 'EvidenceAdmissionProbe')"
+      message: "evidence admission probe denied"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

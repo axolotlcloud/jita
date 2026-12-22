@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -134,7 +135,9 @@ func configAs(base *rest.Config, username, uid string, groups ...string) *rest.C
 
 type envtestEndpointReader struct {
 	client.Reader
-	addresses []corev1.EndpointAddress
+	addresses        []corev1.EndpointAddress
+	revisionSuffix   string
+	unreachableAfter *atomic.Bool
 }
 
 func (r envtestEndpointReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -144,6 +147,11 @@ func (r envtestEndpointReader) Get(ctx context.Context, key client.ObjectKey, ob
 	//nolint:staticcheck // Adapt the inventory read from the same authoritative resource as production.
 	if endpoints, ok := obj.(*corev1.Endpoints); ok && key == (client.ObjectKey{Namespace: "default", Name: "kubernetes"}) && len(endpoints.Subsets) == 1 {
 		endpoints.Subsets[0].Addresses = r.addresses
+		endpoints.ResourceVersion += r.revisionSuffix
+		if r.unreachableAfter != nil && r.unreachableAfter.Load() {
+			endpoints.Subsets[0].Addresses = append(slices.Clone(r.addresses), corev1.EndpointAddress{IP: "127.0.0.2"})
+			endpoints.ResourceVersion += "-after-dispatch"
+		}
 	}
 	return nil
 }
@@ -156,7 +164,7 @@ func envtestEvidenceReader(t *testing.T, cfg *rest.Config, reader client.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return envtestEndpointReader{reader, []corev1.EndpointAddress{{IP: origin.Hostname()}}}
+	return envtestEndpointReader{Reader: reader, addresses: []corev1.EndpointAddress{{IP: origin.Hostname()}}}
 }
 
 func evidenceWebClient(t *testing.T, ctx context.Context, admin client.Client, cfg *rest.Config, scheme *runtime.Scheme) client.Client {
@@ -859,16 +867,59 @@ func TestTalosUpgradeEnvtestVAPAndEndToEnd(t *testing.T) {
 	if cfAR.Status.Plan == nil {
 		t.Fatal("ClearFence evidence plan was not published")
 	}
+	staleCF := cfAR.DeepCopy()
+	t.Run("ClearFence rejects forged evidence", func(t *testing.T) {
+		bogus := cfAR.DeepCopy()
+		bogus.Status.Plan.Revision = "not-published"
+		bogus.Status.Approvals = []v1alpha1.Approval{evidenceApproval(bogus.Status.Plan)}
+		if err := webClient.Status().Update(ctx, bogus.DeepCopy(), client.DryRunAll); !isEvidencePolicyDenial(err, "only the Talos provider may change a pending evidence plan before approval") {
+			t.Fatalf("expected forged ClearFence status denied, got %v", err)
+		}
+		if err := talosProv.VerifyEvidenceApproval(ctx, &cfWithEv, bogus); !errors.Is(err, provider.ErrRejected) {
+			t.Fatalf("expected independent evidence check to reject forged ClearFence status, got %v", err)
+		}
+	})
 	cfAR.Status.Approvals = []v1alpha1.Approval{evidenceApproval(cfAR.Status.Plan)}
 	if err := webClient.Status().Update(ctx, cfAR); err != nil {
 		t.Fatalf("web approval of ClearFence AccessRequest: %v", err)
 	}
+	t.Run("ClearFence approval wins refresh CAS and freezes the plan", func(t *testing.T) {
+		staleCF.Status.Plan = nil
+		if err := controllerClient.Status().Update(ctx, staleCF, client.DryRunAll); !apierrors.IsConflict(err) {
+			t.Fatalf("expected stale withdrawal conflict, got %v", err)
+		}
+		current := cfAR.DeepCopy()
+		current.Status.Plan = nil
+		if err := controllerClient.Status().Update(ctx, current, client.DryRunAll); !isEvidencePolicyDenial(err, "only the Talos provider may change a pending evidence plan before approval") {
+			t.Fatalf("expected withdrawal of frozen ClearFence plan denied, got %v", err)
+		}
+	})
 	if err := talosProv.Validate(ctx, cfAR, ac.Spec.Grants[len(ac.Spec.Grants)-1]); err != nil {
 		t.Fatalf("validate ClearFence approval: %v", err)
 	}
 	if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfAR)}); err != nil {
 		t.Fatalf("arRec.Reconcile(ClearFence Approved): %v", err)
 	}
+	t.Run("second request cannot replace approved ClearFence evidence", func(t *testing.T) {
+		second := &v1alpha1.AccessRequest{ObjectMeta: metav1.ObjectMeta{Name: cfAR.Name + "-second", Namespace: cfAR.Namespace}, Spec: cfAR.Spec}
+		if err := agentClient.Create(ctx, second); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(second)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfTU)}); err != nil {
+			t.Fatal(err)
+		}
+		var current v1alpha1.TalosUpgrade
+		if err := controllerClient.Get(ctx, client.ObjectKeyFromObject(cfTU), &current); err != nil {
+			t.Fatal(err)
+		}
+		if current.Status.EvidencePlan == nil || current.Status.EvidencePlan.RequestUID != string(cfAR.UID) ||
+			current.Status.EvidencePlan.Plan.Revision != cfAR.Status.Plan.Revision {
+			t.Fatal("the second request replaced evidence pinned by the first approval")
+		}
+	})
 	if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfAR)}); err != nil {
 		t.Fatalf("arRec.Reconcile(ClearFence Grant): %v", err)
 	}
@@ -1691,6 +1742,8 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 	}
 
 	var cp1Srv *fakeMachineServer
+	var rollbackStarted atomic.Bool
+	var operationClock, advanceAfterSend atomic.Int64
 	cp1Srv = &fakeMachineServer{
 		version:         "v1.11.0",
 		hostname:        "cp-1",
@@ -1700,6 +1753,13 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		statusLeader:    2,
 		serviceListResp: unhealthySvcs,
 		onRollback: func(ctx context.Context) error {
+			if expiry := advanceAfterSend.Load(); expiry != 0 {
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) <= 5*time.Second {
+					return errors.New("Rollback RPC was bounded by evidence expiry instead of grant expiry")
+				}
+				operationClock.Store(expiry)
+				rollbackStarted.Store(true)
+			}
 			// Simulate Secure Boot systemd-boot revert + reboot into v1.10.9.
 			cp1Srv.mu.Lock()
 			cp1Srv.version = "v1.10.9"
@@ -2093,6 +2153,12 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 	if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbAR)}); err != nil {
 		t.Fatalf("arRec.Reconcile(New): %v", err)
 	}
+	if err := controllerClient.Get(ctx, client.ObjectKeyFromObject(rbAR), rbAR); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := prov.VerifyEvidenceAdmission(ctx, rbAR, rbTU); err != nil {
+		t.Fatalf("verify admission before collecting evidence: %v", err)
+	}
 	if _, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
 		t.Fatalf("upgradeRec.Reconcile(evidence): %v", err)
 	}
@@ -2174,7 +2240,7 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		previous := prov.APIReader
 		prov.APIReader = reader
 		t.Cleanup(func() { prov.APIReader = previous })
-		if _, _, err := prov.VerifyEvidenceAdmission(ctx, rbAR); err == nil || !strings.Contains(err.Error(), "API server 127.0.0.2:") {
+		if _, _, err := prov.VerifyEvidenceAdmission(ctx, rbAR, &rbWithEv); err == nil || !strings.Contains(err.Error(), "API server 127.0.0.2:") {
 			t.Fatalf("expected unverified API endpoint to fail closed, got %v", err)
 		}
 	})
@@ -2196,6 +2262,13 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 				attempt.Status.Approvals = []v1alpha1.Approval{ap}
 				if err := webClient.Status().Update(ctx, attempt, client.DryRunAll); !isEvidencePolicyDenial(err, "must confirm the pending evidence plan digest and revision") {
 					t.Fatalf("expected evidence confirmation denial, got %v", err)
+				}
+				late := rbAR.DeepCopy()
+				lateApproval := evidenceApproval(late.Status.Plan)
+				lateApproval.At = metav1.NewTime(late.Status.Plan.ValidUntil.Add(-talos.EvidenceApprovalMargin))
+				late.Status.Approvals = []v1alpha1.Approval{lateApproval}
+				if err := webClient.Status().Update(ctx, late, client.DryRunAll); !isEvidencePolicyDenial(err, "must confirm the pending evidence plan digest and revision") {
+					t.Fatalf("expected approval inside the expiry margin denied, got %v", err)
 				}
 			})
 		}
@@ -2227,7 +2300,7 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		if err := webClient.Status().Update(ctx, bogus.DeepCopy(), client.DryRunAll); !isEvidencePolicyDenial(err, "only the Talos provider may change a pending evidence plan before approval") {
 			t.Fatalf("expected admission to deny forged request status, got %v", err)
 		}
-		if err := prov.Validate(ctx, bogus, ac.Spec.Grants[0]); !errors.Is(err, provider.ErrRejected) ||
+		if err := prov.VerifyEvidenceApproval(ctx, &rbWithEv, bogus); !errors.Is(err, provider.ErrRejected) ||
 			!strings.Contains(err.Error(), "evidence plan changed") {
 			t.Fatalf("expected provider to reject bogus status even with matching approval fields, got %v", err)
 		}
@@ -2235,8 +2308,8 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 	t.Run("refresh wins the approval CAS", func(t *testing.T) {
 		stale := rbAR.DeepCopy()
 		stale.Status.Approvals = []v1alpha1.Approval{evidenceApproval(stale.Status.Plan)}
-		now := stale.Status.Plan.ValidUntil.Add(time.Second)
-		clock := func() time.Time { return now }
+		operationClock.Store(stale.Status.Plan.ValidUntil.Add(-talos.EvidenceApprovalMargin + time.Second).Unix())
+		clock := func() time.Time { return time.Unix(operationClock.Load(), 0) }
 		prov.Clock, arRec.Clock, upgradeRec.Clock = clock, clock, clock
 		if _, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
 			t.Fatalf("refresh expired rollback evidence: %v", err)
@@ -2249,6 +2322,20 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		}
 		if rbAR.Status.Plan == nil || rbAR.Status.Plan.Revision == stale.Status.Plan.Revision || len(rbAR.Status.Approvals) != 0 {
 			t.Fatalf("refresh did not publish an unapproved new revision: %+v", rbAR.Status)
+		}
+	})
+	t.Run("endpoint inventory revision can change before authorization", func(t *testing.T) {
+		reader := envtestEvidenceReader(t, cfg, controllerClient)
+		reader.revisionSuffix = "-changed"
+		reader.unreachableAfter = &rollbackStarted
+		prov.APIReader = reader
+		var liveTarget v1alpha1.TalosUpgrade
+		if err := controllerClient.Get(ctx, client.ObjectKeyFromObject(rbTU), &liveTarget); err != nil {
+			t.Fatal(err)
+		}
+		guard, _, err := prov.VerifyEvidenceAdmission(ctx, rbAR, &liveTarget)
+		if err != nil || guard != liveTarget.Status.EvidencePlan.AdmissionRevision {
+			t.Fatalf("changed topology must re-probe without changing the guard revision: %s, %v", guard, err)
 		}
 	})
 	staleRefresh := rbAR.DeepCopy()
@@ -2300,9 +2387,17 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 	if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbAR)}); err != nil {
 		t.Fatalf("arRec.Reconcile(Grant): %v", err)
 	}
+	previousTime := operationClock.Load()
+	operationClock.Store(rbAR.Status.Plan.ValidUntil.Add(-2 * time.Second).Unix())
+	advanceAfterSend.Store(rbAR.Status.Plan.ValidUntil.Add(time.Second).Unix())
 	if _, err := upgradeRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
 		t.Fatalf("upgradeRec.Reconcile(Execute Rollback): %v", err)
 	}
+	if !rollbackStarted.Load() || !time.Unix(operationClock.Load(), 0).After(rbAR.Status.Plan.ValidUntil.Time) {
+		t.Fatal("Rollback did not cross the evidence deadline with a changed API topology")
+	}
+	rollbackStarted.Store(false)
+	operationClock.Store(previousTime)
 
 	var rbDone v1alpha1.TalosUpgrade
 	if err := admin.Get(ctx, client.ObjectKeyFromObject(rbTU), &rbDone); err != nil {
@@ -2350,10 +2445,26 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 			if err := admin.Delete(ctx, obj); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := prov.VerifyEvidenceAdmission(ctx, rbAR); !apierrors.IsNotFound(err) {
+			if _, isBinding := obj.(*admissionv1.ValidatingAdmissionPolicyBinding); isBinding {
+				attempt := rbAR.DeepCopy()
+				forged := evidenceApproval(attempt.Status.Plan)
+				forged.By = "sso:inserted-during-gap"
+				attempt.Status.Approvals = append(attempt.Status.Approvals, forged)
+				if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+					err := approverClient.Status().Update(ctx, attempt)
+					if isEvidencePolicyDenial(err, "evidence-bound approvals must come from jita-web") {
+						return false, nil
+					}
+					return err == nil, err
+				}); err != nil {
+					t.Fatalf("expected the API to append the approval while admission was absent: %v", err)
+				}
+				rbAR = attempt
+			}
+			if _, _, err := prov.VerifyEvidenceAdmission(ctx, rbAR, &rbDone); !apierrors.IsNotFound(err) {
 				t.Fatalf("expected admission loss for %T to fail closed, got %v", obj, err)
 			}
-			if err := prov.Validate(ctx, rbAR, ac.Spec.Grants[0]); !errors.Is(err, provider.ErrRejected) {
+			if err := prov.VerifyEvidenceApproval(ctx, &rbDone, rbAR); !errors.Is(err, provider.ErrRejected) {
 				t.Fatalf("expected valid approval rejected without %T, got %v", obj, err)
 			}
 			obj.SetUID("")
@@ -2364,12 +2475,12 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 			}
 			var probeErr error
 			if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
-				_, _, probeErr = prov.VerifyEvidenceAdmission(ctx, rbAR)
+				_, _, probeErr = prov.VerifyEvidenceAdmission(ctx, rbAR, &rbDone)
 				return probeErr == nil, nil
 			}); err != nil {
 				t.Fatalf("restored %T did not become effective: %v", obj, probeErr)
 			}
-			if err := prov.Validate(ctx, rbAR, ac.Spec.Grants[0]); !errors.Is(err, provider.ErrRejected) ||
+			if err := prov.VerifyEvidenceApproval(ctx, &rbDone, rbAR); !errors.Is(err, provider.ErrRejected) ||
 				!strings.Contains(err.Error(), "admission guards changed") {
 				t.Fatalf("expected guard replacement %T to invalidate prior approvals, got %v", obj, err)
 			}

@@ -506,14 +506,20 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			}
 		}
 	}
+	evidenceMatches := false
+	now := s.now()
 	if rv.EvidenceRequired {
-		if err := talos.CheckEvidencePlan(&tu, ar, ac); err == nil && talos.EvidenceFresh(ar.Status.Plan, s.now()) {
+		evidenceMatches = talos.CheckEvidencePlan(&tu, ar, ac) == nil
+		if evidenceMatches && talos.EvidenceReadyForApproval(ar.Status.Plan, now) {
 			rv.PlanDigest = ar.Status.Plan.Digest
 			rv.PlanRevision = ar.Status.Plan.Revision
 			rv.RequestUID = string(ar.UID)
 		} else if !rv.GrantUnavailable && (ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending) {
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = "Waiting for a fresh, published Talos evidence revision. Review the new evidence before approving."
+			if evidenceMatches && talos.EvidenceFresh(ar.Status.Plan, now) {
+				rv.GrantUnavailableReason = "Less than two minutes of evidence validity remain. Reload and review the refreshed evidence before approving."
+			}
 		}
 	} else {
 		rv.PlanDigest = plan.Digest
@@ -584,10 +590,14 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 	if rv.PlanDigest != "" {
 		facts = append(facts, detailFact{Label: "Plan digest", Value: notify.Clean(rv.PlanDigest, 80), Mono: true})
 	}
-	if rv.PlanRevision != "" {
+	if evidenceMatches {
+		expiry := ar.Status.Plan.ValidUntil.UTC().Format(time.RFC3339)
+		if remaining := ar.Status.Plan.ValidUntil.Sub(now); remaining > 0 {
+			expiry = fmt.Sprintf("%s (expires in %s)", expiry, remaining.Round(time.Second))
+		}
 		facts = append(facts,
-			detailFact{Label: "Evidence revision", Value: notify.Clean(rv.PlanRevision, 64), Mono: true},
-			detailFact{Label: "Evidence valid until", Value: ar.Status.Plan.ValidUntil.UTC().Format(time.RFC3339), Mono: true},
+			detailFact{Label: "Evidence revision", Value: notify.Clean(ar.Status.Plan.Revision, 64), Mono: true},
+			detailFact{Label: "Evidence valid until", Value: expiry, Mono: true},
 		)
 	}
 	rv.TargetDetails = facts

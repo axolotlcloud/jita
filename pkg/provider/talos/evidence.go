@@ -15,9 +15,11 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
 const EvidenceTTL = 5 * time.Minute
+const EvidenceApprovalMargin = 2 * time.Minute // Keep in sync with the evidence approval VAP.
 const evidenceApprovalWriter = "system:serviceaccount:jita-system:jita-web"
 
 func RequiresEvidence(op v1alpha1.TalosUpgradeOperation) bool {
@@ -29,6 +31,7 @@ func RequiresEvidenceApproval(grant v1alpha1.CatalogGrant) bool {
 		return false
 	}
 	cfg, err := ParseConfig(grant)
+	// Keep this in sync with requiresEvidence in the VAP: omitted mode is cert.
 	return err == nil && cfg.EffectiveMode() == ModeController && RequiresEvidence(cfg.Operation)
 }
 
@@ -147,6 +150,10 @@ func EvidenceFresh(plan *v1alpha1.AccessRequestPlan, now time.Time) bool {
 	return plan != nil && !now.Before(plan.GatheredAt.Time) && now.Before(plan.ValidUntil.Time)
 }
 
+func EvidenceReadyForApproval(plan *v1alpha1.AccessRequestPlan, now time.Time) bool {
+	return EvidenceFresh(plan, now) && now.Before(plan.ValidUntil.Add(-EvidenceApprovalMargin))
+}
+
 func checkEvidenceApprovals(ar *v1alpha1.AccessRequest, pendingTimeout time.Duration, now time.Time) error {
 	if ar.Status.Plan == nil || len(ar.Status.Approvals) == 0 {
 		return errors.New("approval of the published Talos evidence digest and revision is required")
@@ -156,38 +163,45 @@ func checkEvidenceApprovals(ar *v1alpha1.AccessRequest, pendingTimeout time.Dura
 		source, _, ok := strings.Cut(ap.By, ":")
 		if !ok || source == "" || source == catalog.KubernetesSource || ap.RecordedBy != evidenceApprovalWriter ||
 			ap.PlanDigest != plan.Digest || ap.PlanRevision != plan.Revision ||
-			ap.At.Before(&plan.GatheredAt) || ap.At.After(now) ||
-			!ap.At.Before(&plan.ValidUntil) || !ap.At.Time.Before(ar.CreationTimestamp.Add(pendingTimeout)) {
+			ap.At.After(now) ||
+			!EvidenceReadyForApproval(plan, ap.At.Time) || !ap.At.Time.Before(ar.CreationTimestamp.Add(pendingTimeout)) {
 			return errors.New("approval did not confirm the published Talos evidence within its validity window")
 		}
 	}
 	return nil
 }
 
-func (p *Provider) verifyEvidenceApproval(ctx context.Context, tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest, requireFresh bool) error {
+// VerifyEvidenceApproval is for authorization and new dispatch, not post-dispatch verification.
+func (p *Provider) VerifyEvidenceApproval(ctx context.Context, tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest) error {
 	if ar.Status.Plan == nil || tu.Status.EvidencePlan == nil {
-		return errors.New("no Talos evidence plan has been published for this request")
+		return fmt.Errorf("%w: no Talos evidence plan has been published for this request", provider.ErrRejected)
 	}
 	var ac v1alpha1.AccessCatalog
 	if err := p.reader().Get(ctx, client.ObjectKey{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
 		return fmt.Errorf("read AccessCatalog for Talos evidence: %w", err)
 	}
 	if err := CheckEvidencePlan(tu, ar, &ac); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
-	guard, pendingTimeout, err := p.VerifyEvidenceAdmission(ctx, ar)
+	if !EvidenceFresh(ar.Status.Plan, p.now()) {
+		return fmt.Errorf("%w: the Talos evidence expired; submit a new request", provider.ErrRejected)
+	}
+	guard, pendingTimeout, err := p.VerifyEvidenceAdmission(ctx, ar, tu)
 	if err != nil {
+		if errors.Is(err, ErrEvidenceAdmissionChanged) {
+			return fmt.Errorf("%w: %w", provider.ErrRejected, err)
+		}
 		return err
 	}
 	if guard != tu.Status.EvidencePlan.AdmissionRevision {
-		return errors.New("the Talos evidence admission guards changed; submit a new request")
+		return fmt.Errorf("%w: the Talos evidence admission guards changed; submit a new request", provider.ErrRejected)
 	}
 	now := p.now()
 	if err := checkEvidenceApprovals(ar, pendingTimeout, now); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
-	if requireFresh && !EvidenceFresh(ar.Status.Plan, now) {
-		return errors.New("the Talos evidence expired; submit a new request")
+	if !EvidenceFresh(ar.Status.Plan, now) {
+		return fmt.Errorf("%w: the Talos evidence expired; submit a new request", provider.ErrRejected)
 	}
 	return nil
 }
