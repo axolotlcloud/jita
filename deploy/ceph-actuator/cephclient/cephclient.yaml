@@ -1,0 +1,37 @@
+# The read-only CephX user, client.jita-observe. Rook creates it and sets its
+# caps to exactly these on every reconcile (`ceph auth caps` replaces all
+# caps), so the caps live in git and drift is undone.
+#
+# Caps are command caps on the monitors only. `health` is the command prefix
+# in Squid's MonCommands.h, with `detail` a typed argument, so "health detail"
+# as a cap would match nothing. The monitors check these caps and proxy
+# `pg dump` and `balancer status` to the active mgr themselves; the user has
+# no mgr or osd caps and never opens an mgr session. (Sending those commands
+# to the mgr directly needs the mgrmap subscription, which Squid grants only
+# with `allow service mon r`, and that also allows `config dump`, `log last`,
+# and `report`.) hack/ceph-harness checks these exact caps against Ceph
+# v19.2.3, including denials for every write the actuator must not make.
+#
+# removeSecret keeps Rook from ever writing the key to a Secret in rook-ceph.
+# The key is read once by a supervised client.admin step and sealed into
+# jita-ceph-actuator/jita-ceph-actuator-keyring (docs/ceph-actuator.md); it
+# is never committed in plain text.
+apiVersion: ceph.rook.io/v1
+kind: CephClient
+metadata:
+  name: jita-observe
+  namespace: rook-ceph
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+spec:
+  removeSecret: true
+  caps:
+    mon: >-
+      allow command "status",
+      allow command "health" with detail=detail,
+      allow command "osd dump",
+      allow command "osd tree",
+      allow command "mgr dump",
+      allow command "pg dump",
+      allow command "balancer status"

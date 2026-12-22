@@ -1,0 +1,16 @@
+# jita-ceph-actuator: read-only Ceph status for jita's Talos provider. It is
+# not part of the base in deploy/. An overlay must add:
+#   - the SealedSecret jita-ceph-actuator-keyring (key "keyring"),
+#   - the image digest, here and in the template policy's pinnedImage
+#     (scaffolding/validatingadmissionpolicy.yaml),
+#   - --ceph-fsid and --caller-deployment-uid,
+#   - API server egress (the cilium/ component, or your CNI's equivalent),
+# and apply cephclient/ where Rook is managed. See docs/ceph-actuator.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  # Stage 1, applied and probed on its own first.
+  - scaffolding
+  # Stage 2: private material and the workload.
+  - certificates.yaml
+  - deployment.yaml

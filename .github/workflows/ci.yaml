@@ -54,6 +54,21 @@ jobs:
           kubectl kustomize examples > /dev/null
           kubectl kustomize deploy/web > /dev/null
           kubectl kustomize deploy/providers/talos > /dev/null
+          kubectl kustomize deploy/ceph-actuator > /dev/null
+          kubectl kustomize deploy/ceph-actuator/scaffolding > /dev/null
+          kubectl kustomize deploy/ceph-actuator/cephclient > /dev/null
+          # The optional components, applied the way an overlay would.
+          overlay="$(mktemp -d "$PWD/deploy/.ci-overlay-XXXXXX")"
+          trap 'rm -rf "$overlay"' EXIT
+          cat > "$overlay/kustomization.yaml" << EOF
+          resources:
+            - ../providers/talos
+            - ../ceph-actuator
+          components:
+            - ../providers/talos/ceph-status
+            - ../ceph-actuator/cilium
+          EOF
+          kubectl kustomize "$overlay" > /dev/null
 
       - name: Lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
@@ -97,11 +112,53 @@ jobs:
           export KUBEBUILDER_ASSETS
           go test -race ./...
 
+  # jita-ceph-actuator's caps harness, in the actuator's own base image: a
+  # real Ceph v19.2.3 cluster, the observer on that image's Python and
+  # rados, and every denial the read-only user must get.
+  ceph-harness:
+    name: ceph caps harness (v19.2.3)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Docker runs the Ceph image, so containers stay enabled here.
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Build the harness test binary
+        run: CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/cephactuator.test" ./internal/cephactuator
+
+      - name: Run the harness in the actuator's base image
+        run: |
+          # The same pinned image the actuator is built on.
+          image="$(sed -n 's/^FROM \(quay\.io\/ceph\/ceph:v19\.2\.3@sha256:[0-9a-f]\{64\}\) AS ceph-actuator$/\1/p' Dockerfile)"
+          if [ -z "$image" ]; then
+            echo "::error::Dockerfile has no pinned ceph-actuator base image."
+            exit 1
+          fi
+          docker run --rm --network none \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/cephactuator.test:/cephactuator.test:ro" \
+            -e JITA_CEPH_PYTHON=/usr/bin/python3 -e JITA_CEPH_HARNESS_TEST_BINARY=/cephactuator.test \
+            --entrypoint /src/hack/ceph-harness/run.sh "$image"
+
   test:
     name: test # the main ruleset requires a check named exactly "test"
     needs:
       - checks
       - envtest
+      - ceph-harness
     if: always()
     runs-on: ubuntu-latest
     permissions: {}
@@ -116,9 +173,10 @@ jobs:
         env:
           CHECKS: ${{ needs.checks.result }}
           ENVTEST: ${{ needs.envtest.result }}
+          CEPH_HARNESS: ${{ needs.ceph-harness.result }}
         run: |
-          echo "checks: $CHECKS, envtest: $ENVTEST"
-          [ "$CHECKS" = success ] && [ "$ENVTEST" = success ]
+          echo "checks: $CHECKS, envtest: $ENVTEST, ceph harness: $CEPH_HARNESS"
+          [ "$CHECKS" = success ] && [ "$ENVTEST" = success ] && [ "$CEPH_HARNESS" = success ]
 
   nix:
     name: nix build

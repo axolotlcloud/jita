@@ -141,6 +141,10 @@ Only cluster administrators should be allowed to create, update, or delete `Acce
 - The `jita-accesscatalog-status` `ValidatingAdmissionPolicy` ensures only `jita-controller` writes `AccessCatalog.status`.
 - Status mirroring is capped at 64 providers and 64 sources independently; exceeding either cap clears that map to fail closed while continuing to sync the other side so revocations still propagate.
 
+## Read-only Ceph status
+
+`jita-ceph-actuator` holds a CephX key with command caps for seven read commands on the monitors and nothing else, so nothing reachable through it writes to Ceph. It serves status only to Pods of the pinned `jita-talos-provider` Deployment, authenticated by TokenReview with a dedicated audience, and the provider trusts it only through a dedicated CA and its Deployment's pinned identity. Admission policies allow each write in its namespace only from the controller that legitimately makes it, pin the Pod template, and deny exec, attach, port-forward, proxy, and debug containers for everyone. Reads of its key and its TLS keys can't be denied by admission; they are governed by an RBAC read audit, and the actuator is not deployable to production until that audit passes (design requirement A2). Both it and the provider withdraw evidence when a policy, binding, or the CephClient is missing or altered. See [jita-ceph-actuator](ceph-actuator.md#residual-risks) for the residual risks.
+
 ## Known limits
 
 - **Recreated `ServiceAccount` overlap window:** Kubernetes RBAC (`RoleBinding` and `ClusterRoleBinding`) binds by `ServiceAccount` namespace and name rather than UID. Checking live `ServiceAccount` UIDs against `spec.requesterUID` bounds exposure (ending requests with `RequesterChanged`), but cannot prevent a deleted-and-recreated `ServiceAccount` with the same name from briefly inheriting an active binding until the controller observes the change and revokes it. Avoid reusing `ServiceAccount` names where no overlap window is acceptable.
