@@ -140,7 +140,7 @@ func (p *PGs) validate() error {
 			byState += n
 		}
 		for _, g := range pool.Groups {
-			if len(g.Acting) == 0 || g.Count < 1 || g.MinReportedEpoch == 0 {
+			if len(g.Acting) == 0 || g.Count < 1 || g.MinReportedEpoch == 0 || g.MaxReportedEpoch < g.MinReportedEpoch {
 				return fmt.Errorf("pool %d: malformed acting-set group", pool.PoolID)
 			}
 			byGroup += g.Count

@@ -166,7 +166,7 @@ func TestAdmissionPolicies(t *testing.T) {
 
 	// Install the shipped policies and wait until every API server (here,
 	// the one) enforces them: an attributed denial of a dry-run probe.
-	for _, u := range readManifests(t, "validatingadmissionpolicy.yaml") {
+	for _, u := range readManifests(t, "scaffolding/validatingadmissionpolicy.yaml") {
 		switch u.GetKind() {
 		case "ValidatingAdmissionPolicy":
 			var p admissionv1.ValidatingAdmissionPolicy
@@ -178,7 +178,7 @@ func TestAdmissionPolicies(t *testing.T) {
 			must(admin.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &b, metav1.CreateOptions{}))(t)
 		}
 	}
-	nsObj := manifest[corev1.Namespace](t, "namespace.yaml", "Namespace")
+	nsObj := manifest[corev1.Namespace](t, "scaffolding/namespace.yaml", "Namespace")
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		_, err := e.cs(userAdmin).CoreV1().Namespaces().Create(ctx, nsObj.DeepCopy(), metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
@@ -204,9 +204,9 @@ func TestAdmissionPolicies(t *testing.T) {
 	allowed(t, "Argo creates the namespace", errOf(argo.CoreV1().Namespaces().Create(ctx, nsObj, metav1.CreateOptions{})))
 	allowed(t, "the ServiceAccount controller creates default", errOf(e.cs(userSAC).CoreV1().ServiceAccounts(ns).Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default"}}, metav1.CreateOptions{})))
 	allowed(t, "the root CA publisher creates kube-root-ca.crt", errOf(e.cs(userRootCA).CoreV1().ConfigMaps(ns).Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "kube-root-ca.crt"}, Data: map[string]string{"ca.crt": "x"}}, metav1.CreateOptions{})))
-	allowed(t, "Argo creates the ServiceAccount", errOf(argo.CoreV1().ServiceAccounts(ns).Create(ctx, manifest[corev1.ServiceAccount](t, "serviceaccount.yaml", "ServiceAccount"), metav1.CreateOptions{})))
-	allowed(t, "Argo creates the Service", errOf(argo.CoreV1().Services(ns).Create(ctx, manifest[corev1.Service](t, "service.yaml", "Service"), metav1.CreateOptions{})))
-	allowed(t, "Argo creates the NetworkPolicy", errOf(argo.NetworkingV1().NetworkPolicies(ns).Create(ctx, manifest[networkingv1.NetworkPolicy](t, "networkpolicy.yaml", "NetworkPolicy"), metav1.CreateOptions{})))
+	allowed(t, "Argo creates the ServiceAccount", errOf(argo.CoreV1().ServiceAccounts(ns).Create(ctx, manifest[corev1.ServiceAccount](t, "scaffolding/serviceaccount.yaml", "ServiceAccount"), metav1.CreateOptions{})))
+	allowed(t, "Argo creates the Service", errOf(argo.CoreV1().Services(ns).Create(ctx, manifest[corev1.Service](t, "scaffolding/service.yaml", "Service"), metav1.CreateOptions{})))
+	allowed(t, "Argo creates the NetworkPolicy", errOf(argo.NetworkingV1().NetworkPolicies(ns).Create(ctx, manifest[networkingv1.NetworkPolicy](t, "scaffolding/networkpolicy.yaml", "NetworkPolicy"), metav1.CreateOptions{})))
 	for _, u := range readManifests(t, "certificates.yaml") {
 		gvr := gvrIssuer
 		if u.GetKind() == "Certificate" {

@@ -341,6 +341,46 @@ func TestRealCeph(t *testing.T) {
 		check("harness-host-1", false, cephstatus.NooutNone, cephstatus.Pass)
 	})
 
+	t.Run("PG rows from before a placement change never pass, with every OSD up", func(t *testing.T) {
+		h.cleanCycle()
+		h.mustAdmin("osd", "crush", "reweight", "osd.0", "0.00005")
+		defer h.mustAdmin("osd", "crush", "reweight", "osd.0", "0.0002")
+		lim := func() cephstatus.Limits {
+			return cephstatus.Limits{Now: time.Now(), MaxAge: 30 * time.Second, Skew: 2 * time.Second}
+		}
+		deadline := time.Now().Add(90 * time.Second)
+		sawStale := false
+		for {
+			st := h.cycle()
+			stale := false
+			for _, p := range st.PGs.Pools {
+				for _, g := range p.Groups {
+					if g.MinReportedEpoch != st.OSDMap.Epoch || g.MaxReportedEpoch != st.OSDMap.Epoch {
+						stale = true
+					}
+				}
+			}
+			for _, o := range st.OSDMap.OSDs {
+				if !o.Up {
+					t.Fatalf("osd.%d went down; this test needs every OSD up", o.ID)
+				}
+			}
+			o := cephstatus.EvaluatePGs(&st, false, lim())
+			if stale && o.Result != cephstatus.Unknown {
+				t.Fatalf("rows not at OSD map epoch %d gave %+v", st.OSDMap.Epoch, o)
+			}
+			sawStale = sawStale || stale
+			if !stale && st.OSDMap.Error == "" && st.PGs.Error == "" && o.Result != cephstatus.Unknown {
+				t.Logf("after the reweight: %s (saw rows predating the change: %t)", o.Message, sawStale)
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("no decided PG result after the reweight: %+v", o)
+			}
+			time.Sleep(time.Second)
+		}
+	})
+
 	t.Run("an mgr failover changes the serving mgr and never mixes maps", func(t *testing.T) {
 		before := h.cleanCycle()
 		h.mustAdmin("mgr", "fail", before.MgrMap.ActiveName)

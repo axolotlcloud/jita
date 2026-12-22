@@ -38,10 +38,10 @@ func twoHosts() *Status {
 		},
 		PGs: PGs{
 			Observation: obs(t0), ServedBy: &ServedBy{MgrEpoch: 9, ActiveGID: 4100},
-			PGMapVersion: 100, PGMapStamp: t0.Add(-2 * time.Second), MinReportedEpoch: 35,
+			PGMapVersion: 100, PGMapStamp: t0.Add(-2 * time.Second), MinReportedEpoch: 40,
 			Pools: []PoolPGs{{PoolID: 1, Total: 4, States: map[string]int64{"active+clean": 4}, Groups: []PGGroup{
-				{Acting: []int64{0, 1}, Count: 2, MinReportedEpoch: 35},
-				{Acting: []int64{1, 0}, Count: 2, MinReportedEpoch: 36},
+				{Acting: []int64{0, 1}, Count: 2, MinReportedEpoch: 40, MaxReportedEpoch: 40},
+				{Acting: []int64{1, 0}, Count: 2, MinReportedEpoch: 40, MaxReportedEpoch: 40},
 			}}},
 		},
 		MgrMap:   MgrMap{Observation: obs(t0), Epoch: 9, Available: true, ActiveName: "x", ActiveGID: 4100, Standbys: []MgrDaemon{}},
@@ -176,12 +176,21 @@ func TestEvaluatePGs(t *testing.T) {
 		{name: "rows still acting on an OSD that is down", edit: func(s *Status) {
 			s.OSDMap.OSDs[1].Up, s.OSDMap.OSDs[1].DownAt, s.OSDMap.OSDs[1].State = false, 39, []string{"exists"}
 		}, clean: true, want: Unknown, msg: "which is down at OSD map epoch 40"},
-		{name: "rows reported before their OSD came up", edit: func(s *Status) {
-			s.OSDMap.OSDs[0].UpFrom = 38
-		}, want: Unknown, msg: "predate their acting OSDs' up interval"},
+		{name: "rows from before an OSD map change, all OSDs up and counts unchanged", edit: func(s *Status) {
+			s.PGs.Pools[0].Groups[0].MinReportedEpoch, s.PGs.Pools[0].Groups[0].MaxReportedEpoch = 38, 38
+		}, want: Unknown, msg: "reported at epochs 38 to 38, not at the OSD map's epoch 40"},
+		{name: "mixed epochs in one acting group, newest at the map", edit: func(s *Status) {
+			s.PGs.Pools[0].Groups[0].MinReportedEpoch = 39
+		}, want: Unknown, msg: "39 to 40"},
+		{name: "mixed epochs in one acting group, newest after the map", edit: func(s *Status) {
+			s.PGs.Pools[0].Groups[1].MaxReportedEpoch = 41
+		}, want: Unknown, msg: "40 to 41"},
 		{name: "rows from a newer OSD map", edit: func(s *Status) {
-			s.PGs.Pools[0].Groups[1].MinReportedEpoch = 41
-		}, want: Unknown, msg: "newer than the OSD map"},
+			s.PGs.Pools[0].Groups[1].MinReportedEpoch, s.PGs.Pools[0].Groups[1].MaxReportedEpoch = 41, 41
+		}, want: Unknown, msg: "41 to 41"},
+		{name: "a group whose oldest row is newer than its newest", edit: func(s *Status) {
+			s.PGs.Pools[0].Groups[1].MaxReportedEpoch = 39
+		}, want: Unknown, msg: "acting-set group"},
 		{name: "rows naming an OSD the map lacks", edit: func(s *Status) {
 			s.PGs.Pools[0].Groups[0].Acting = []int64{0, 7}
 		}, want: Unknown, msg: "osd.7"},
@@ -214,7 +223,7 @@ func TestEvaluatePGs(t *testing.T) {
 			s.OSDMap.Pools = append(s.OSDMap.Pools, Pool{ID: 2, Name: "cephfs", PGNum: 8})
 		}, want: Unknown, msg: "pools"},
 		{name: "a PG map pool missing from the OSD map", edit: func(s *Status) {
-			s.PGs.Pools = append(s.PGs.Pools, PoolPGs{PoolID: 7, Total: 1, States: map[string]int64{"active+clean": 1}, Groups: []PGGroup{{Acting: []int64{0}, Count: 1, MinReportedEpoch: 35}}})
+			s.PGs.Pools = append(s.PGs.Pools, PoolPGs{PoolID: 7, Total: 1, States: map[string]int64{"active+clean": 1}, Groups: []PGGroup{{Acting: []int64{0}, Count: 1, MinReportedEpoch: 40, MaxReportedEpoch: 40}}})
 		}, want: Unknown},
 		{name: "PG map not updated recently", edit: func(s *Status) { s.PGs.PGMapStamp = t0.Add(-time.Minute) }, want: Unknown, msg: "last updated"},
 		{name: "no stable serving mgr", edit: func(s *Status) { s.PGs.ServedBy = nil }, want: Unknown},

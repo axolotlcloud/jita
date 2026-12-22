@@ -143,7 +143,7 @@ func callerEnv(t *testing.T) (*rest.Config, kubernetes.Interface, providerWorklo
 	cfg, cs := startEnvtest(t, filepath.Join("testdata", "crds.yaml"))
 	ctx := context.Background()
 	must(cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "jita-system"}}, metav1.CreateOptions{}))(t)
-	must(cs.CoreV1().Namespaces().Create(ctx, manifest[corev1.Namespace](t, "namespace.yaml", "Namespace"), metav1.CreateOptions{}))(t)
+	must(cs.CoreV1().Namespaces().Create(ctx, manifest[corev1.Namespace](t, "scaffolding/namespace.yaml", "Namespace"), metav1.CreateOptions{}))(t)
 	for _, sa := range []string{"jita-talos-provider", "jita-web"} {
 		must(cs.CoreV1().ServiceAccounts("jita-system").Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: sa}}, metav1.CreateOptions{}))(t)
 	}
@@ -381,7 +381,7 @@ func vapObjects(t *testing.T, image string) ([]*admissionv1.ValidatingAdmissionP
 	t.Helper()
 	var ps []*admissionv1.ValidatingAdmissionPolicy
 	var bs []*admissionv1.ValidatingAdmissionPolicyBinding
-	for _, u := range readManifests(t, "validatingadmissionpolicy.yaml") {
+	for _, u := range readManifests(t, "scaffolding/validatingadmissionpolicy.yaml") {
 		switch u.GetKind() {
 		case "ValidatingAdmissionPolicy":
 			var p admissionv1.ValidatingAdmissionPolicy
@@ -420,7 +420,7 @@ func installActuator(t *testing.T, cfg *rest.Config, cs kubernetes.Interface) *a
 	must(cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "rook-ceph"}}, metav1.CreateOptions{}))(t)
 	dyn := must(dynamic.NewForConfig(cfg))(t)
 	cc := must(dyn.Resource(gvrCephClient).Namespace("rook-ceph").Create(ctx, cephClientObject(t), metav1.CreateOptions{}))(t)
-	cc.Object["status"] = map[string]any{"phase": "Ready"}
+	cc.Object["status"] = map[string]any{"phase": "Ready", "observedGeneration": cc.GetGeneration()}
 	must(dyn.Resource(gvrCephClient).Namespace("rook-ceph").UpdateStatus(ctx, cc, metav1.UpdateOptions{}))(t)
 
 	d := manifest[appsv1.Deployment](t, "deployment.yaml", "Deployment")
@@ -503,7 +503,10 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 	rsc := act.e.cs(userRSC)
 
 	srv := &Server{
-		Auth:       &Authenticator{Kube: cs, Policy: policyFor(prov)},
+		Auth: &Authenticator{Kube: cs, Policy: policyFor(prov)},
+		Guard: func(ctx context.Context) error {
+			return cephstatus.VerifyGuards(ctx, act.reader, "", cephstatus.DefaultCephUser)
+		},
 		Source:     staticSource{freshStatus(t)},
 		Interval:   MinPollInterval,
 		MaxAge:     MaxServedAge,
@@ -557,6 +560,26 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 		}
 	}
 
+	// Raw requests to the actuator, as an attacker on the network would
+	// send them.
+	tlsClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: func() *x509.CertPool {
+		p := x509.NewCertPool()
+		p.AddCert(pki.caCert)
+		return p
+	}(), ServerName: "localhost"}}}
+	// do returns the status code and headers of a raw request.
+	do := func(method, path, auth string) (int, http.Header) {
+		req := must(http.NewRequest(method, "https://"+addr+path, nil))(t)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := tlsClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		return resp.StatusCode, resp.Header
+	}
 	t.Run("the provider fetches and verifies status from the verified Pod", func(t *testing.T) {
 		st, err := fetch(t, nil)
 		if err != nil {
@@ -681,7 +704,7 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 			obj = must(cc.Get(ctx, "jita-observe", metav1.GetOptions{}))(t)
 			obj.Object["spec"] = saved.Object["spec"]
 			obj = must(cc.Update(ctx, obj, metav1.UpdateOptions{}))(t)
-			obj.Object["status"] = map[string]any{"phase": "Ready"}
+			obj.Object["status"] = map[string]any{"phase": "Ready", "observedGeneration": obj.GetGeneration()}
 			must(cc.UpdateStatus(ctx, obj, metav1.UpdateOptions{}))(t)
 			works(t)
 		}
@@ -695,14 +718,20 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 			_ = unstructured.SetNestedField(o.Object, false, "spec", "removeSecret")
 		})
 		edit("not Ready", func(o *unstructured.Unstructured) {
-			o.Object["status"] = map[string]any{"phase": "Failure"}
+			o.Object["status"] = map[string]any{"phase": "Failure", "observedGeneration": o.GetGeneration()}
+		})
+		// Drift reverted but not yet reconciled: Ready is from an older
+		// generation and doesn't vouch for the caps Rook applied.
+		edit("has not reconciled generation", func(o *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(o.Object, map[string]any{"jita.axolotl.cloud/touched": "true"}, "metadata", "annotations")
+			_ = unstructured.SetNestedField(o.Object, "true", "spec", "touched")
 		})
 		saved := must(cc.Get(ctx, "jita-observe", metav1.GetOptions{}))(t)
 		allowed(t, "delete CephClient", cc.Delete(ctx, "jita-observe", metav1.DeleteOptions{}))
 		fails(t, "CephClient rook-ceph/jita-observe", nil)
 		saved.SetResourceVersion("")
 		saved = must(cc.Create(ctx, saved, metav1.CreateOptions{}))(t)
-		saved.Object["status"] = map[string]any{"phase": "Ready"}
+		saved.Object["status"] = map[string]any{"phase": "Ready", "observedGeneration": saved.GetGeneration()}
 		must(cc.UpdateStatus(ctx, saved, metav1.UpdateOptions{}))(t)
 		works(t)
 	})
@@ -746,6 +775,81 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 		}
 	})
 
+	t.Run("guards: a guard lost during a poll withdraws its result", func(t *testing.T) {
+		// A valid envelope, timed for a fake observer that takes a second.
+		env, _, _ := loadFixture(t, "squid-19.2.3-base.json")
+		shift := float64(time.Now().Add(300*time.Millisecond).UnixNano())/1e9 - env.Started
+		env.Started += shift
+		env.Connected += shift
+		env.Finished += shift
+		for i := range env.Results {
+			if env.Results[i].Started != nil {
+				a, b := *env.Results[i].Started+shift, *env.Results[i].Finished+shift
+				env.Results[i].Started, env.Results[i].Finished = &a, &b
+			}
+		}
+		out := filepath.Join(t.TempDir(), "envelope.json")
+		allowed(t, "write envelope", os.WriteFile(out, must(json.Marshal(env))(t), 0o600))
+		r := testRunner(fakePython(t, `sleep 1; cat `+out))
+		r.MaxOutputBytes, r.CycleTimeout = 1<<20, 10*time.Second
+		p := &Poller{
+			Runner: r, Kube: fake.NewClientset(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "rook-ceph-mon-endpoints"}, Data: map[string]string{"data": "a=10.0.0.1:6789"}}),
+			EndpointsNamespace: "rook-ceph", EndpointsName: "rook-ceph-mon-endpoints", MonPort: 3300,
+			FSID: fixtureFSID, Interval: MinPollInterval, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Guard: func(ctx context.Context) error {
+				return cephstatus.VerifyGuards(ctx, act.reader, "", cephstatus.DefaultCephUser)
+			},
+		}
+		go func() {
+			time.Sleep(400 * time.Millisecond)
+			_ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, writersPolicy, metav1.DeleteOptions{})
+		}()
+		st := p.Cycle(ctx)
+		if !strings.Contains(st.Cycle.Error, "after the poll, so its result is withdrawn") || st.FSID != "" || st.PGs.Error == "" {
+			t.Fatalf("cycle %+v", st.Cycle)
+		}
+		_, bs := vapObjects(t, testImage)
+		for _, b := range bs {
+			if b.Name == writersPolicy {
+				must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, b, metav1.CreateOptions{}))(t)
+			}
+		}
+		works(t)
+	})
+
+	t.Run("guards: the server refuses requests while a guard is missing", func(t *testing.T) {
+		allowed(t, "delete the certificates binding", cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, certsPolicy, metav1.DeleteOptions{}))
+		code, _ := do(http.MethodGet, "/v1/status", "Bearer "+providerToken())
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("status %d with a guard missing", code)
+		}
+		_, bs := vapObjects(t, testImage)
+		for _, b := range bs {
+			if b.Name == certsPolicy {
+				must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, b, metav1.CreateOptions{}))(t)
+			}
+		}
+		if code, _ := do(http.MethodGet, "/v1/status", "Bearer "+providerToken()); code != http.StatusOK {
+			t.Fatalf("status %d with the guards restored", code)
+		}
+	})
+
+	t.Run("provenance: a Pod running as another CephX user than the provider checks", func(t *testing.T) {
+		old := act.pod
+		allowed(t, "delete the Pod", cs.CoreV1().Pods(ns).Delete(ctx, old.Name, metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}))
+		p := podFor(act.rs)
+		p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--ceph-user=jita-observe-2")
+		p = must(rsc.CoreV1().Pods(ns).Create(ctx, p, metav1.CreateOptions{}))(t)
+		p.Status = old.Status
+		p = must(kubelet.CoreV1().Pods(ns).UpdateStatus(ctx, p, metav1.UpdateOptions{}))(t)
+		act.publish(esc, p, hostIP(t))
+		fails(t, "as CephX user jita-observe", nil)
+		allowed(t, "delete the Pod", cs.CoreV1().Pods(ns).Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}))
+		act.pod = act.newPod(rsc, kubelet)
+		act.publish(esc, act.pod, hostIP(t))
+		works(t)
+	})
+
 	t.Run("caller: a token with the API audience gets 401", func(t *testing.T) {
 		writeToken(boundToken(t, cs, "jita-talos-provider", prov.pod))
 		defer writeToken(providerToken())
@@ -758,26 +862,6 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 		fails(t, "HTTP 403", nil)
 	})
 
-	// Raw requests to the actuator, as an attacker on the network would
-	// send them.
-	tlsClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: func() *x509.CertPool {
-		p := x509.NewCertPool()
-		p.AddCert(pki.caCert)
-		return p
-	}(), ServerName: "localhost"}}}
-	// do returns the status code and headers of a raw request.
-	do := func(method, path, auth string) (int, http.Header) {
-		req := must(http.NewRequest(method, "https://"+addr+path, nil))(t)
-		if auth != "" {
-			req.Header.Set("Authorization", auth)
-		}
-		resp, err := tlsClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		return resp.StatusCode, resp.Header
-	}
 	good := "Bearer " + providerToken()
 	t.Run("server: only GET /v1/status exists", func(t *testing.T) {
 		for _, tc := range []struct {

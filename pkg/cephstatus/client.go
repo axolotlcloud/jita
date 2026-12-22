@@ -218,7 +218,7 @@ func (c *Client) identify(ctx context.Context) (actuatorIdentity, error) {
 		return id, errors.New("actuator Deployment is not one replica with the Recreate strategy")
 	}
 	if !c.runsPinnedImage(d.Spec.Template.Spec.Containers) {
-		return id, fmt.Errorf("actuator Deployment does not run exactly the pinned image %s", c.cfg.Image)
+		return id, fmt.Errorf("actuator Deployment does not run exactly the pinned image %s as CephX user %s", c.cfg.Image, c.cfg.CephUser)
 	}
 	if d.Status.ObservedGeneration < d.Generation {
 		return id, errors.New("actuator Deployment status is older than its spec")
@@ -304,8 +304,22 @@ func (c *Client) identify(ctx context.Context) (actuatorIdentity, error) {
 	return id, nil
 }
 
+// runsPinnedImage also requires the container's CephX user to be the one
+// whose CephClient the guard check verified, so a split rotation (the
+// provider checking one user while the Pod runs as another) is refused.
 func (c *Client) runsPinnedImage(cs []corev1.Container) bool {
-	return len(cs) == 1 && cs[0].Name == c.cfg.Container && cs[0].Image == c.cfg.Image
+	return len(cs) == 1 && cs[0].Name == c.cfg.Container && cs[0].Image == c.cfg.Image && cephUserArg(cs[0].Args) == c.cfg.CephUser
+}
+
+// cephUserArg is the actuator's effective --ceph-user.
+func cephUserArg(args []string) string {
+	user := DefaultCephUser
+	for _, a := range args {
+		if v, ok := strings.CutPrefix(a, "--ceph-user="); ok {
+			user = v
+		}
+	}
+	return user
 }
 
 func (c *Client) checkPod(p *corev1.Pod) error {
@@ -315,7 +329,7 @@ func (c *Client) checkPod(p *corev1.Pod) error {
 	case p.Status.Phase != corev1.PodRunning:
 		return fmt.Errorf("phase %s, not Running", p.Status.Phase)
 	case !c.runsPinnedImage(p.Spec.Containers):
-		return errors.New("does not run exactly the pinned image")
+		return fmt.Errorf("does not run exactly the pinned image as CephX user %s", c.cfg.CephUser)
 	case net.ParseIP(p.Status.PodIP) == nil:
 		return errors.New("has no Pod IP")
 	}

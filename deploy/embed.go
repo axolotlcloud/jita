@@ -25,7 +25,7 @@ var ValidatingAdmissionPolicyYAML []byte
 // policies and bindings. The actuator and the provider both verify the live
 // objects match them before trusting or serving Ceph status.
 //
-//go:embed ceph-actuator/validatingadmissionpolicy.yaml
+//go:embed ceph-actuator/scaffolding/validatingadmissionpolicy.yaml
 var CephActuatorAdmissionPolicyYAML []byte
 
 // CephActuatorCephClientYAML embeds the CephClient declaring the actuator's
