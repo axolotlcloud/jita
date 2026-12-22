@@ -2,8 +2,11 @@ package cephactuator
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -89,6 +92,12 @@ func (a *Authenticator) Authenticate(ctx context.Context, token string) (*Caller
 	case len(s.Audiences) != 1 || s.Audiences[0] != p.Audience:
 		return nil, fmt.Errorf("%w: token audiences %q, want exactly %q", errUnauthenticated, s.Audiences, p.Audience)
 	}
+	// TokenReview returns the intersection of the token's audiences and the
+	// requested one, so a token minted for several audiences would pass the
+	// check above. Only a token minted for this audience alone is accepted.
+	if aud, err := jwtAudiences(token); err != nil || len(aud) != 1 || aud[0] != p.Audience {
+		return nil, fmt.Errorf("%w: token audiences %q, want only %q", errForbidden, aud, p.Audience)
+	}
 	if s.User.Username != p.username() {
 		return nil, fmt.Errorf("%w: user %q is not %s", errForbidden, s.User.Username, p.username())
 	}
@@ -136,6 +145,34 @@ func (a *Authenticator) Authenticate(ctx context.Context, token string) (*Caller
 		return nil, fmt.Errorf("%w: Deployment %s is UID %s (deleting: %t), not the pinned %s", errForbidden, dep.Name, dep.UID, dep.DeletionTimestamp != nil, p.DeploymentUID)
 	}
 	return &Caller{PodName: pod.Name, PodUID: pod.UID}, nil
+}
+
+// jwtAudiences reads the aud claim of a token the API server has already
+// authenticated. It does not verify anything itself.
+func jwtAudiences(token string) ([]string, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil, errors.New("not a JWT")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, err
+	}
+	var claims struct {
+		Aud json.RawMessage `json:"aud"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, err
+	}
+	var one string
+	if err := json.Unmarshal(claims.Aud, &one); err == nil {
+		return []string{one}, nil
+	}
+	var many []string
+	if err := json.Unmarshal(claims.Aud, &many); err != nil {
+		return nil, errors.New("no aud claim")
+	}
+	return many, nil
 }
 
 func singleExtra(extra map[string]authenticationv1.ExtraValue, key string) (string, error) {

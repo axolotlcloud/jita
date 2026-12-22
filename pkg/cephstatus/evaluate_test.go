@@ -21,13 +21,13 @@ func lim() Limits {
 func twoHosts() *Status {
 	return &Status{
 		FSID:     "6a3d1c9e-0b5f-4e2a-9c7d-1f2e3d4c5b6a",
-		Monitors: Monitors{Observation: obs(t0), NumMons: 3, QuorumNames: []string{"a", "b", "c"}, MonmapEpoch: 3},
+		Monitors: Monitors{Observation: obs(t0), NumMons: 3, QuorumNames: []string{"a", "b", "c"}, MonmapEpoch: 3, OSDMapEpoch: 40},
 		OSDMap: OSDMap{
-			Observation: obs(t0), Epoch: 40,
+			Observation: obs(t0), Epoch: 40, Flags: []string{"sortbitwise"},
 			CrushNodeFlags: map[string][]string{}, DeviceClassFlags: map[string][]string{},
 			OSDs: []OSD{
-				{ID: 0, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "hdd", InTree: true},
-				{ID: 1, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "hdd", InTree: true},
+				{ID: 0, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "hdd", InTree: true, UpFrom: 30},
+				{ID: 1, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "hdd", InTree: true, UpFrom: 32},
 			},
 			Buckets: []Bucket{
 				{ID: -1, Name: "default", Type: "root", Children: []int64{-3, -2}},
@@ -38,9 +38,14 @@ func twoHosts() *Status {
 		},
 		PGs: PGs{
 			Observation: obs(t0), ServedBy: &ServedBy{MgrEpoch: 9, ActiveGID: 4100},
-			PGMapVersion: 100, PGMapStamp: t0.Add(-2 * time.Second),
-			Pools: []PoolPGs{{PoolID: 1, Total: 4, States: map[string]int64{"active+clean": 4}}},
+			PGMapVersion: 100, PGMapStamp: t0.Add(-2 * time.Second), MinReportedEpoch: 35,
+			Pools: []PoolPGs{{PoolID: 1, Total: 4, States: map[string]int64{"active+clean": 4}, Groups: []PGGroup{
+				{Acting: []int64{0, 1}, Count: 2, MinReportedEpoch: 35},
+				{Acting: []int64{1, 0}, Count: 2, MinReportedEpoch: 36},
+			}}},
 		},
+		MgrMap:   MgrMap{Observation: obs(t0), Epoch: 9, Available: true, ActiveName: "x", ActiveGID: 4100, Standbys: []MgrDaemon{}},
+		Health:   Health{Observation: obs(t0), Status: "HEALTH_OK", Checks: []HealthCheck{}},
 		Balancer: Balancer{Observation: obs(t0), ServedBy: &ServedBy{MgrEpoch: 9, ActiveGID: 4100}, Mode: "upmap"},
 	}
 }
@@ -101,6 +106,12 @@ func TestEvaluateNoout(t *testing.T) {
 		{name: "target is not a host bucket", target: "default", wantScope: NooutUnknown, want: Unknown},
 		{name: "target missing", target: "h9", wantScope: NooutUnknown, want: Unknown},
 		{name: "no target", target: "", wantScope: NooutUnknown, want: Unknown},
+		{name: "omitted cluster flags", edit: func(s *Status) { s.OSDMap.Flags = nil },
+			target: "h0", wantScope: NooutUnknown, want: Unknown},
+		{name: "omitted bucket flags", edit: func(s *Status) { s.OSDMap.CrushNodeFlags = nil },
+			target: "h0", wantScope: NooutUnknown, want: Unknown},
+		{name: "an OSD without its state set", edit: func(s *Status) { s.OSDMap.OSDs[0].State = nil },
+			target: "h0", wantScope: NooutUnknown, want: Unknown},
 		{name: "osd map errored", edit: func(s *Status) { s.OSDMap = OSDMap{Observation: Observation{Error: "timed out"}} },
 			target: "h0", wantScope: NooutUnknown, want: Unknown},
 		{name: "osd map stale", edit: func(s *Status) { s.OSDMap.Observation = obs(t0.Add(-time.Minute)) },
@@ -162,6 +173,30 @@ func TestEvaluatePGs(t *testing.T) {
 		{name: "degraded is active but not clean", edit: func(s *Status) {
 			s.PGs.Pools[0].States = map[string]int64{"active+clean": 3, "active+undersized+degraded": 1}
 		}, clean: true, want: Fail, msg: "rbd: 1 active+undersized+degraded"},
+		{name: "rows still acting on an OSD that is down", edit: func(s *Status) {
+			s.OSDMap.OSDs[1].Up, s.OSDMap.OSDs[1].DownAt, s.OSDMap.OSDs[1].State = false, 39, []string{"exists"}
+		}, clean: true, want: Unknown, msg: "which is down at OSD map epoch 40"},
+		{name: "rows reported before their OSD came up", edit: func(s *Status) {
+			s.OSDMap.OSDs[0].UpFrom = 38
+		}, want: Unknown, msg: "predate their acting OSDs' up interval"},
+		{name: "rows from a newer OSD map", edit: func(s *Status) {
+			s.PGs.Pools[0].Groups[1].MinReportedEpoch = 41
+		}, want: Unknown, msg: "newer than the OSD map"},
+		{name: "rows naming an OSD the map lacks", edit: func(s *Status) {
+			s.PGs.Pools[0].Groups[0].Acting = []int64{0, 7}
+		}, want: Unknown, msg: "osd.7"},
+		{name: "an erasure-coded hole is not an OSD", edit: func(s *Status) {
+			s.PGs.Pools[0].Groups[0].Acting = []int64{0, 2147483647}
+		}, want: Pass},
+		{name: "groups that don't add up", edit: func(s *Status) {
+			s.PGs.Pools[0].Groups[0].Count = 1
+		}, want: Unknown, msg: "by acting set"},
+		{name: "omitted pool list", edit: func(s *Status) {
+			s.PGs.Pools = nil
+		}, want: Unknown, msg: "no pools"},
+		{name: "an empty pool inventory", edit: func(s *Status) {
+			s.OSDMap.Pools = []Pool{}
+		}, want: Unknown, msg: "no pools"},
 		{name: "degraded passes the active gate", edit: func(s *Status) {
 			s.PGs.Pools[0].States = map[string]int64{"active+clean": 3, "active+undersized+degraded": 1}
 		}, want: Pass},
@@ -170,6 +205,7 @@ func TestEvaluatePGs(t *testing.T) {
 		}, want: Fail},
 		{name: "fewer PGs than pg_num", edit: func(s *Status) {
 			s.PGs.Pools[0].Total, s.PGs.Pools[0].States = 3, map[string]int64{"active+clean": 3}
+			s.PGs.Pools[0].Groups[1].Count = 1
 		}, want: Unknown, msg: "pg_num"},
 		{name: "state counts don't add up", edit: func(s *Status) {
 			s.PGs.Pools[0].States = map[string]int64{"active+clean": 3}
@@ -178,7 +214,7 @@ func TestEvaluatePGs(t *testing.T) {
 			s.OSDMap.Pools = append(s.OSDMap.Pools, Pool{ID: 2, Name: "cephfs", PGNum: 8})
 		}, want: Unknown, msg: "pools"},
 		{name: "a PG map pool missing from the OSD map", edit: func(s *Status) {
-			s.PGs.Pools = append(s.PGs.Pools, PoolPGs{PoolID: 7, Total: 1, States: map[string]int64{"active+clean": 1}})
+			s.PGs.Pools = append(s.PGs.Pools, PoolPGs{PoolID: 7, Total: 1, States: map[string]int64{"active+clean": 1}, Groups: []PGGroup{{Acting: []int64{0}, Count: 1, MinReportedEpoch: 35}}})
 		}, want: Unknown},
 		{name: "PG map not updated recently", edit: func(s *Status) { s.PGs.PGMapStamp = t0.Add(-time.Minute) }, want: Unknown, msg: "last updated"},
 		{name: "no stable serving mgr", edit: func(s *Status) { s.PGs.ServedBy = nil }, want: Unknown},

@@ -1,6 +1,7 @@
 package cephactuator
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -18,25 +19,33 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/time/rate"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	"github.com/axolotlcloud/jita/deploy"
 	"github.com/axolotlcloud/jita/pkg/cephstatus"
 )
 
@@ -131,11 +140,10 @@ func boundToken(t *testing.T, cs kubernetes.Interface, sa string, pod *corev1.Po
 
 func callerEnv(t *testing.T) (*rest.Config, kubernetes.Interface, providerWorkload) {
 	t.Helper()
-	cfg, cs := startEnvtest(t)
+	cfg, cs := startEnvtest(t, filepath.Join("testdata", "crds.yaml"))
 	ctx := context.Background()
-	for _, ns := range []string{"jita-system", "jita-ceph-actuator"} {
-		must(cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}, metav1.CreateOptions{}))(t)
-	}
+	must(cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "jita-system"}}, metav1.CreateOptions{}))(t)
+	must(cs.CoreV1().Namespaces().Create(ctx, manifest[corev1.Namespace](t, "namespace.yaml", "Namespace"), metav1.CreateOptions{}))(t)
 	for _, sa := range []string{"jita-talos-provider", "jita-web"} {
 		must(cs.CoreV1().ServiceAccounts("jita-system").Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: sa}}, metav1.CreateOptions{}))(t)
 	}
@@ -180,8 +188,8 @@ func TestCallerAuthentication(t *testing.T) {
 	t.Run("a token with the API audience", func(t *testing.T) {
 		expect(t, boundToken(t, cs, "jita-talos-provider", prov.pod), errUnauthenticated)
 	})
-	t.Run("a token with another audience as well", func(t *testing.T) {
-		expect(t, boundToken(t, cs, "jita-talos-provider", prov.pod, "other", "jita-ceph-actuator"), nil)
+	t.Run("a token minted for another audience as well", func(t *testing.T) {
+		expect(t, boundToken(t, cs, "jita-talos-provider", prov.pod, "other", "jita-ceph-actuator"), errForbidden)
 	})
 	t.Run("a token with only another audience", func(t *testing.T) {
 		expect(t, boundToken(t, cs, "jita-talos-provider", prov.pod, "other"), errUnauthenticated)
@@ -337,7 +345,7 @@ func freshStatus(t *testing.T) cephstatus.Status {
 	return st
 }
 
-// serveTLS runs the actuator's HTTP server on 127.0.0.1 with its own TLS
+// serveTLS runs the actuator's HTTP server on hostIP with its own TLS
 // configuration, as main does.
 func serveTLS(t *testing.T, handler http.Handler, cert, key string) string {
 	t.Helper()
@@ -345,53 +353,166 @@ func serveTLS(t *testing.T, handler http.Handler, cert, key string) string {
 	if err := certs.Load(); err != nil {
 		t.Fatal(err)
 	}
-	l := must(net.Listen("tcp", "127.0.0.1:0"))(t)
+	l := must(net.Listen("tcp", net.JoinHostPort(hostIP(t), "0")))(t)
 	srv := &http.Server{Handler: handler, TLSConfig: certs.TLSConfig(), ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.ServeTLS(l, "", "") }()
 	t.Cleanup(func() { _ = srv.Close() })
 	return l.Addr().String()
 }
 
-func actuatorDeployment(t *testing.T, cs kubernetes.Interface, image string) *appsv1.Deployment {
+const (
+	testDigest = "1111111111111111111111111111111111111111111111111111111111111111"
+	testImage  = "ghcr.io/axolotlcloud/jita-ceph-actuator@sha256:" + testDigest
+)
+
+// actuatorEnv is the actuator installed the way the overlay would install
+// it, with testImage pinned, a Pod serving on hostIP, and the guards live.
+type actuatorEnv struct {
+	t      *testing.T
+	e      *admissionEnv
+	cs     kubernetes.Interface
+	reader client.Client
+	dep    *appsv1.Deployment
+	rs     *appsv1.ReplicaSet
+	pod    *corev1.Pod
+}
+
+func vapObjects(t *testing.T, image string) ([]*admissionv1.ValidatingAdmissionPolicy, []*admissionv1.ValidatingAdmissionPolicyBinding) {
+	t.Helper()
+	var ps []*admissionv1.ValidatingAdmissionPolicy
+	var bs []*admissionv1.ValidatingAdmissionPolicyBinding
+	for _, u := range readManifests(t, "validatingadmissionpolicy.yaml") {
+		switch u.GetKind() {
+		case "ValidatingAdmissionPolicy":
+			var p admissionv1.ValidatingAdmissionPolicy
+			allowed(t, "convert", runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &p))
+			for i, v := range p.Spec.Variables {
+				if v.Name == "pinnedImage" {
+					p.Spec.Variables[i].Expression = "'" + image + "'"
+				}
+			}
+			ps = append(ps, &p)
+		case "ValidatingAdmissionPolicyBinding":
+			var b admissionv1.ValidatingAdmissionPolicyBinding
+			allowed(t, "convert", runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &b))
+			bs = append(bs, &b)
+		}
+	}
+	return ps, bs
+}
+
+func cephClientObject(t *testing.T) *unstructured.Unstructured {
+	t.Helper()
+	u := &unstructured.Unstructured{}
+	allowed(t, "decode CephClient", yamlutil.NewYAMLOrJSONDecoder(bytes.NewReader(deploy.CephActuatorCephClientYAML), 4096).Decode(&u.Object))
+	return u
+}
+
+func installActuator(t *testing.T, cfg *rest.Config, cs kubernetes.Interface) *actuatorEnv {
 	t.Helper()
 	ctx := context.Background()
-	labels := map[string]string{"app.kubernetes.io/name": "jita-ceph-actuator"}
-	dep := must(cs.AppsV1().Deployments("jita-ceph-actuator").Create(ctx, &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "jita-ceph-actuator"},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: ptr.To[int32](1), Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
-			Selector: &metav1.LabelSelector{MatchLabels: labels},
-			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "actuator", Image: image}},
-			}},
-		},
-	}, metav1.CreateOptions{}))(t)
-	dep.Status = appsv1.DeploymentStatus{ObservedGeneration: dep.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}
-	return must(cs.AppsV1().Deployments("jita-ceph-actuator").UpdateStatus(ctx, dep, metav1.UpdateOptions{}))(t)
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{admissionv1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme, discoveryv1.AddToScheme} {
+		allowed(t, "scheme", add(scheme))
+	}
+	a := &actuatorEnv{t: t, e: &admissionEnv{t: t, cfg: cfg, ctx: ctx}, cs: cs, reader: must(client.New(cfg, client.Options{Scheme: scheme}))(t)}
+
+	must(cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "rook-ceph"}}, metav1.CreateOptions{}))(t)
+	dyn := must(dynamic.NewForConfig(cfg))(t)
+	cc := must(dyn.Resource(gvrCephClient).Namespace("rook-ceph").Create(ctx, cephClientObject(t), metav1.CreateOptions{}))(t)
+	cc.Object["status"] = map[string]any{"phase": "Ready"}
+	must(dyn.Resource(gvrCephClient).Namespace("rook-ceph").UpdateStatus(ctx, cc, metav1.UpdateOptions{}))(t)
+
+	d := manifest[appsv1.Deployment](t, "deployment.yaml", "Deployment")
+	d.Spec.Template.Spec.Containers[0].Image = testImage
+	d.Spec.Template.Spec.Containers[0].Args = []string{"--ceph-fsid=" + fixtureFSID, "--caller-deployment-uid=6a3d1c9e-0b5f-4e2a-9c7d-1f2e3d4c5b6a"}
+	d.Annotations = map[string]string{"deployment.kubernetes.io/revision": "1"}
+	a.dep = must(cs.AppsV1().Deployments(ns).Create(ctx, d, metav1.CreateOptions{}))(t)
+	a.dep.Status = appsv1.DeploymentStatus{ObservedGeneration: a.dep.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}
+	a.dep = must(cs.AppsV1().Deployments(ns).UpdateStatus(ctx, a.dep, metav1.UpdateOptions{}))(t)
+	rs := replicaSetFor(a.dep, "5f6d7c8b9a")
+	rs.Annotations = map[string]string{"deployment.kubernetes.io/revision": "1"}
+	a.rs = must(cs.AppsV1().ReplicaSets(ns).Create(ctx, rs, metav1.CreateOptions{}))(t)
+	a.pod = a.newPod(cs, cs)
+	a.publish(cs, a.pod, hostIP(t))
+
+	ps, bs := vapObjects(t, testImage)
+	for _, p := range ps {
+		must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, p, metav1.CreateOptions{}))(t)
+	}
+	for _, b := range bs {
+		must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, b, metav1.CreateOptions{}))(t)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		_, err := a.e.cs(userAdmin).CoreV1().ConfigMaps(ns).Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "probe"}}, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+		if err != nil && strings.Contains(err.Error(), writersPolicy) {
+			return a
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("policies not enforced: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
+
+// newPod creates a Pod of the current ReplicaSet as rsc and marks it Running
+// and Ready on hostIP as kubelet.
+func (a *actuatorEnv) newPod(rsc, kubelet kubernetes.Interface) *corev1.Pod {
+	t := a.t
+	ctx := context.Background()
+	p := must(rsc.CoreV1().Pods(ns).Create(ctx, podFor(a.rs), metav1.CreateOptions{}))(t)
+	p.Status = corev1.PodStatus{
+		Phase: corev1.PodRunning, PodIP: hostIP(t),
+		Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		ContainerStatuses: []corev1.ContainerStatus{{Name: "actuator", Ready: true, Image: testImage, ImageID: "ghcr.io/axolotlcloud/jita-ceph-actuator@sha256:" + testDigest}},
+	}
+	return must(kubelet.CoreV1().Pods(ns).UpdateStatus(ctx, p, metav1.UpdateOptions{}))(t)
+}
+
+// publish makes pod the Service's only endpoint, at addr, as esc.
+func (a *actuatorEnv) publish(esc kubernetes.Interface, pod *corev1.Pod, addr string) {
+	t := a.t
+	ctx := context.Background()
+	sl := &discoveryv1.EndpointSlice{
+		ObjectMeta:  metav1.ObjectMeta{Name: "jita-ceph-actuator-abcde", Labels: map[string]string{discoveryv1.LabelServiceName: "jita-ceph-actuator"}},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses: []string{addr}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+			TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: ns, Name: pod.Name, UID: pod.UID},
+		}},
+	}
+	cur, err := esc.DiscoveryV1().EndpointSlices(ns).Get(ctx, sl.Name, metav1.GetOptions{})
+	if err == nil {
+		cur.Endpoints = sl.Endpoints
+		must(esc.DiscoveryV1().EndpointSlices(ns).Update(ctx, cur, metav1.UpdateOptions{}))(t)
+		return
+	}
+	must(esc.DiscoveryV1().EndpointSlices(ns).Create(ctx, sl, metav1.CreateOptions{}))(t)
+}
+
+var gvrCephClient = schema.GroupVersionResource{Group: "ceph.rook.io", Version: "v1", Resource: "cephclients"}
 
 func TestStatusOverAuthenticatedTLS(t *testing.T) {
 	cfg, cs, prov := callerEnv(t)
 	ctx := context.Background()
 	pki := newPKI(t)
-	const image = "ghcr.io/axolotlcloud/jita-ceph-actuator@sha256:1111111111111111111111111111111111111111111111111111111111111111"
-	dep := actuatorDeployment(t, cs, image)
-
-	scheme := runtime.NewScheme()
-	_ = appsv1.AddToScheme(scheme)
-	reader := must(client.New(cfg, client.Options{Scheme: scheme}))(t)
+	act := installActuator(t, cfg, cs)
+	kubelet := act.e.cs(userKubelet, "system:nodes")
+	esc := act.e.cs(userESC)
+	rsc := act.e.cs(userRSC)
 
 	srv := &Server{
 		Auth:       &Authenticator{Kube: cs, Policy: policyFor(prov)},
 		Source:     staticSource{freshStatus(t)},
 		Interval:   MinPollInterval,
-		MaxAge:     30 * time.Second,
+		MaxAge:     MaxServedAge,
 		Limiter:    rate.NewLimiter(rate.Inf, 1),
 		Concurrent: make(chan struct{}, 4),
 		Log:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	addr := serveTLS(t, srv, pki.cert, pki.key)
-	_, port, _ := net.SplitHostPort(addr)
+	port := mustPort(t, addr)
 
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	writeToken := func(tok string) {
@@ -399,16 +520,17 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeToken(boundToken(t, cs, "jita-talos-provider", prov.pod, "jita-ceph-actuator"))
+	providerToken := func() string { return boundToken(t, cs, "jita-talos-provider", prov.pod, "jita-ceph-actuator") }
+	writeToken(providerToken())
 
 	base := cephstatus.ClientConfig{
-		URL:           "https://localhost:" + port + "/v1/status",
 		ServerName:    "localhost",
+		Port:          port,
 		CAFile:        pki.caFile,
 		TokenFile:     tokenFile,
 		FSID:          fixtureFSID,
-		DeploymentUID: dep.UID,
-		Image:         image,
+		DeploymentUID: act.dep.UID,
+		Image:         testImage,
 	}
 	fetch := func(t *testing.T, mod func(*cephstatus.ClientConfig)) (*cephstatus.Status, error) {
 		t.Helper()
@@ -416,7 +538,7 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 		if mod != nil {
 			mod(&c)
 		}
-		cl, err := cephstatus.NewClient(c, reader)
+		cl, err := cephstatus.NewClient(c, act.reader)
 		if err != nil {
 			return nil, err
 		}
@@ -428,8 +550,14 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 			t.Fatalf("error %v, want %q", err, want)
 		}
 	}
+	works := func(t *testing.T) {
+		t.Helper()
+		if _, err := fetch(t, nil); err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+	}
 
-	t.Run("the provider fetches and verifies status", func(t *testing.T) {
+	t.Run("the provider fetches and verifies status from the verified Pod", func(t *testing.T) {
 		st, err := fetch(t, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -444,26 +572,22 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 		fails(t, "certificate signed by unknown authority", func(c *cephstatus.ClientConfig) { c.CAFile = pki.otherCA })
 	})
 	t.Run("TLS: a certificate for another name", func(t *testing.T) {
-		wrong := serveTLS(t, srv, pki.wrongCert, pki.wrongKey)
-		_, p, _ := net.SplitHostPort(wrong)
-		fails(t, "certificate is valid for", func(c *cephstatus.ClientConfig) { c.URL = "https://localhost:" + p + "/v1/status" })
+		p := mustPort(t, serveTLS(t, srv, pki.wrongCert, pki.wrongKey))
+		fails(t, "certificate is valid for", func(c *cephstatus.ClientConfig) { c.Port = p })
 	})
-	t.Run("TLS: a URL whose host is not the pinned name", func(t *testing.T) {
-		fails(t, "is not the pinned server name", func(c *cephstatus.ClientConfig) { c.URL = "https://127.0.0.1:" + port + "/v1/status" })
-	})
-	t.Run("TLS: plaintext is refused", func(t *testing.T) {
-		fails(t, "must be https", func(c *cephstatus.ClientConfig) { c.URL = "http://localhost:" + port + "/v1/status" })
-		plain := must(net.Listen("tcp", "127.0.0.1:0"))(t)
+	t.Run("TLS: a plaintext server", func(t *testing.T) {
+		plain := must(net.Listen("tcp", net.JoinHostPort(hostIP(t), "0")))(t)
 		hs := &http.Server{Handler: srv, ReadHeaderTimeout: time.Second}
 		go func() { _ = hs.Serve(plain) }()
 		defer func() { _ = hs.Close() }()
-		_, p, _ := net.SplitHostPort(plain.Addr().String())
-		fails(t, "actuator request", func(c *cephstatus.ClientConfig) { c.URL = "https://localhost:" + p + "/v1/status" })
+		fails(t, "actuator request", func(c *cephstatus.ClientConfig) { c.Port = mustPort(t, plain.Addr().String()) })
 	})
 	t.Run("TLS: redirects are refused", func(t *testing.T) {
-		redir := serveTLS(t, http.RedirectHandler("https://localhost:"+port+"/v1/status", http.StatusFound), pki.cert, pki.key)
-		_, p, _ := net.SplitHostPort(redir)
-		fails(t, "does not redirect", func(c *cephstatus.ClientConfig) { c.URL = "https://localhost:" + p + "/v1/status" })
+		p := mustPort(t, serveTLS(t, http.RedirectHandler("https://localhost:"+strconv.Itoa(port)+"/v1/status", http.StatusFound), pki.cert, pki.key))
+		fails(t, "does not redirect", func(c *cephstatus.ClientConfig) { c.Port = p })
+	})
+	t.Run("TLS: a server name that is not a DNS name", func(t *testing.T) {
+		fails(t, "is not a DNS name", func(c *cephstatus.ClientConfig) { c.ServerName = "https://localhost/" })
 	})
 
 	t.Run("identity: a pinned fsid the actuator does not report", func(t *testing.T) {
@@ -472,31 +596,165 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 	t.Run("identity: another actuator Deployment UID", func(t *testing.T) {
 		fails(t, "is not the pinned", func(c *cephstatus.ClientConfig) { c.DeploymentUID = "6a3d1c9e-0b5f-4e2a-9c7d-1f2e3d4c5b6a" })
 	})
-	t.Run("identity: another image", func(t *testing.T) {
-		fails(t, "pinned image", func(c *cephstatus.ClientConfig) {
+	t.Run("identity: another image than the policy pins", func(t *testing.T) {
+		fails(t, "pins", func(c *cephstatus.ClientConfig) {
 			c.Image = "ghcr.io/axolotlcloud/jita-ceph-actuator@sha256:2222222222222222222222222222222222222222222222222222222222222222"
 		})
 	})
 	t.Run("identity: an image without a digest is not accepted as config", func(t *testing.T) {
 		fails(t, "pinned by sha256 digest", func(c *cephstatus.ClientConfig) { c.Image = "ghcr.io/axolotlcloud/jita-ceph-actuator:latest" })
 	})
-	t.Run("identity: no Ready Pod of the current ReplicaSet", func(t *testing.T) {
-		d := must(cs.AppsV1().Deployments("jita-ceph-actuator").Get(ctx, "jita-ceph-actuator", metav1.GetOptions{}))(t)
-		d.Status.ReadyReplicas, d.Status.AvailableReplicas, d.Status.UnavailableReplicas = 0, 0, 1
-		must(cs.AppsV1().Deployments("jita-ceph-actuator").UpdateStatus(ctx, d, metav1.UpdateOptions{}))(t)
-		defer actuatorStatusReady(t, cs)
-		fails(t, "not exactly one Ready Pod", nil)
+
+	t.Run("provenance: Ready counters without a Ready Pod", func(t *testing.T) {
+		p := must(cs.CoreV1().Pods(ns).Get(ctx, act.pod.Name, metav1.GetOptions{}))(t)
+		p.Status.Conditions[0].Status = corev1.ConditionFalse
+		must(kubelet.CoreV1().Pods(ns).UpdateStatus(ctx, p, metav1.UpdateOptions{}))(t)
+		fails(t, "is not Ready", nil)
+		p = must(cs.CoreV1().Pods(ns).Get(ctx, act.pod.Name, metav1.GetOptions{}))(t)
+		p.Status.Conditions[0].Status = corev1.ConditionTrue
+		must(kubelet.CoreV1().Pods(ns).UpdateStatus(ctx, p, metav1.UpdateOptions{}))(t)
+		works(t)
+	})
+	t.Run("provenance: a running image other than the pinned digest", func(t *testing.T) {
+		p := must(cs.CoreV1().Pods(ns).Get(ctx, act.pod.Name, metav1.GetOptions{}))(t)
+		p.Status.ContainerStatuses[0].ImageID = "ghcr.io/axolotlcloud/jita-ceph-actuator@sha256:" + strings.Repeat("3", 64)
+		must(kubelet.CoreV1().Pods(ns).UpdateStatus(ctx, p, metav1.UpdateOptions{}))(t)
+		fails(t, "pinned image digest", nil)
+		p = must(cs.CoreV1().Pods(ns).Get(ctx, act.pod.Name, metav1.GetOptions{}))(t)
+		p.Status.ContainerStatuses[0].ImageID = "ghcr.io/axolotlcloud/jita-ceph-actuator@sha256:" + testDigest
+		must(kubelet.CoreV1().Pods(ns).UpdateStatus(ctx, p, metav1.UpdateOptions{}))(t)
+		works(t)
+	})
+	t.Run("provenance: the Service endpoint is not the verified Pod", func(t *testing.T) {
+		act.publish(esc, act.pod, "10.255.255.1")
+		fails(t, "endpoint is not the verified Pod", nil)
+		act.publish(esc, act.pod, hostIP(t))
+		works(t)
+	})
+	t.Run("provenance: two live Pods overlap", func(t *testing.T) {
+		extra := act.newPod(rsc, kubelet)
+		fails(t, "more than one live actuator Pod", nil)
+		allowed(t, "delete the extra Pod", cs.CoreV1().Pods(ns).Delete(ctx, extra.Name, metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}))
+		works(t)
+	})
+
+	t.Run("guards: losing a policy, a binding, or the CephClient withdraws evidence", func(t *testing.T) {
+		ps, bs := vapObjects(t, testImage)
+		for i := range ps {
+			allowed(t, "delete policy", cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, ps[i].Name, metav1.DeleteOptions{}))
+			fails(t, "admission policy "+ps[i].Name, nil)
+			must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, ps[i], metav1.CreateOptions{}))(t)
+			allowed(t, "delete binding", cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, bs[i].Name, metav1.DeleteOptions{}))
+			fails(t, "admission policy binding "+bs[i].Name, nil)
+			must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, bs[i], metav1.CreateOptions{}))(t)
+		}
+		works(t)
+
+		w := must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, writersPolicy, metav1.GetOptions{}))(t)
+		orig := w.DeepCopy()
+		w.Spec.Validations[0].Expression = "true"
+		w = must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Update(ctx, w, metav1.UpdateOptions{}))(t)
+		fails(t, "does not match the shipped policy", nil)
+		w.Spec = orig.Spec
+		must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Update(ctx, w, metav1.UpdateOptions{}))(t)
+		b := must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, templatePolicy, metav1.GetOptions{}))(t)
+		b.Spec.MatchResources = &admissionv1.MatchResources{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"x": "y"}}}
+		b = must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Update(ctx, b, metav1.UpdateOptions{}))(t)
+		fails(t, "does not match the shipped binding", nil)
+		b.Spec.MatchResources = nil
+		must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Update(ctx, b, metav1.UpdateOptions{}))(t)
+		works(t)
+
+		dyn := must(dynamic.NewForConfig(cfg))(t)
+		cc := dyn.Resource(gvrCephClient).Namespace("rook-ceph")
+		edit := func(want string, f func(*unstructured.Unstructured)) {
+			t.Helper()
+			obj := must(cc.Get(ctx, "jita-observe", metav1.GetOptions{}))(t)
+			saved := obj.DeepCopy()
+			f(obj)
+			if _, ok := obj.Object["status"]; ok && obj.Object["status"].(map[string]any)["phase"] != "Ready" {
+				must(cc.UpdateStatus(ctx, obj, metav1.UpdateOptions{}))(t)
+			} else {
+				must(cc.Update(ctx, obj, metav1.UpdateOptions{}))(t)
+			}
+			fails(t, want, nil)
+			obj = must(cc.Get(ctx, "jita-observe", metav1.GetOptions{}))(t)
+			obj.Object["spec"] = saved.Object["spec"]
+			obj = must(cc.Update(ctx, obj, metav1.UpdateOptions{}))(t)
+			obj.Object["status"] = map[string]any{"phase": "Ready"}
+			must(cc.UpdateStatus(ctx, obj, metav1.UpdateOptions{}))(t)
+			works(t)
+		}
+		edit("exactly the shipped caps", func(o *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(o.Object, "allow r", "spec", "caps", "mon")
+		})
+		edit("exactly the shipped caps", func(o *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(o.Object, "allow command \"status\"", "spec", "caps", "mgr")
+		})
+		edit("may keep its key in a Secret", func(o *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(o.Object, false, "spec", "removeSecret")
+		})
+		edit("not Ready", func(o *unstructured.Unstructured) {
+			o.Object["status"] = map[string]any{"phase": "Failure"}
+		})
+		saved := must(cc.Get(ctx, "jita-observe", metav1.GetOptions{}))(t)
+		allowed(t, "delete CephClient", cc.Delete(ctx, "jita-observe", metav1.DeleteOptions{}))
+		fails(t, "CephClient rook-ceph/jita-observe", nil)
+		saved.SetResourceVersion("")
+		saved = must(cc.Create(ctx, saved, metav1.CreateOptions{}))(t)
+		saved.Object["status"] = map[string]any{"phase": "Ready"}
+		must(cc.UpdateStatus(ctx, saved, metav1.UpdateOptions{}))(t)
+		works(t)
+	})
+
+	t.Run("guards: the actuator opens no Ceph session while a guard is missing", func(t *testing.T) {
+		dir := t.TempDir()
+		py := fakePython(t, `touch `+dir+`/ran; echo '{"version":1}'`)
+		kube := fake.NewClientset(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "rook-ceph-mon-endpoints"}, Data: map[string]string{"data": "a=10.0.0.1:6789"}})
+		r := testRunner(py)
+		p := &Poller{
+			Runner: r, Kube: kube, EndpointsNamespace: "rook-ceph", EndpointsName: "rook-ceph-mon-endpoints", MonPort: 3300,
+			FSID: fixtureFSID, Interval: MinPollInterval, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Guard: func(ctx context.Context) error {
+				return cephstatus.VerifyGuards(ctx, act.reader, "", cephstatus.DefaultCephUser)
+			},
+		}
+		allowed(t, "delete the template binding", cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, templatePolicy, metav1.DeleteOptions{}))
+		st := p.Cycle(ctx)
+		if !strings.Contains(st.Cycle.Error, "no Ceph session was opened") || st.FSID != "" {
+			t.Fatalf("cycle %+v", st.Cycle)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "ran")); err == nil {
+			t.Fatal("the observer ran while a guard was missing")
+		}
+		_, bs := vapObjects(t, testImage)
+		for _, b := range bs {
+			if b.Name == templatePolicy {
+				must(cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, b, metav1.CreateOptions{}))(t)
+			}
+		}
+		st = p.Cycle(ctx)
+		if strings.Contains(st.Cycle.Error, "no Ceph session was opened") {
+			t.Fatalf("guards restored but cycle %+v", st.Cycle)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "ran")); err != nil {
+			t.Fatal("the observer did not run with the guards restored")
+		}
+		p.Guard = nil
+		if st := p.Cycle(ctx); !strings.Contains(st.Cycle.Error, "no guard check") {
+			t.Fatalf("a poller without a guard ran: %+v", st.Cycle)
+		}
 	})
 
 	t.Run("caller: a token with the API audience gets 401", func(t *testing.T) {
 		writeToken(boundToken(t, cs, "jita-talos-provider", prov.pod))
-		defer writeToken(boundToken(t, cs, "jita-talos-provider", prov.pod, "jita-ceph-actuator"))
+		defer writeToken(providerToken())
 		fails(t, "HTTP 401", nil)
 	})
 	t.Run("caller: another ServiceAccount gets 403", func(t *testing.T) {
 		pod := createPod(t, cs, "web-", "jita-web", []metav1.OwnerReference{ownerRef("ReplicaSet", prov.rs.Name, prov.rs.UID)}, corev1.PodRunning)
 		writeToken(boundToken(t, cs, "jita-web", pod, "jita-ceph-actuator"))
-		defer writeToken(boundToken(t, cs, "jita-talos-provider", prov.pod, "jita-ceph-actuator"))
+		defer writeToken(providerToken())
 		fails(t, "HTTP 403", nil)
 	})
 
@@ -520,7 +778,7 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 		defer func() { _ = resp.Body.Close() }()
 		return resp.StatusCode, resp.Header
 	}
-	good := "Bearer " + boundToken(t, cs, "jita-talos-provider", prov.pod, "jita-ceph-actuator")
+	good := "Bearer " + providerToken()
 	t.Run("server: only GET /v1/status exists", func(t *testing.T) {
 		for _, tc := range []struct {
 			method, path string
@@ -594,6 +852,44 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 			}
 		}
 	})
+
+	// Last: it replaces the Pod.
+	t.Run("provenance: a replacement during the request is refused", func(t *testing.T) {
+		replacing := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			old := act.pod
+			allowed(t, "delete the old Pod", cs.CoreV1().Pods(ns).Delete(ctx, old.Name, metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}))
+			act.pod = act.newPod(rsc, kubelet)
+			act.publish(esc, act.pod, hostIP(t))
+			srv.ServeHTTP(w, r)
+		})
+		p := mustPort(t, serveTLS(t, replacing, pki.cert, pki.key))
+		fails(t, "changed during the request", func(c *cephstatus.ClientConfig) { c.Port = p })
+		works(t)
+	})
+}
+
+// hostIP is one of this machine's own non-loopback addresses. The provider
+// dials the verified Pod's IP, and EndpointSlices refuse loopback, so the
+// test actuator serves here.
+func hostIP(t *testing.T) string {
+	t.Helper()
+	addrs := must(net.InterfaceAddrs())(t)
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && n.IP.IsGlobalUnicast() {
+			return n.IP.String()
+		}
+	}
+	t.Skip("no non-loopback IPv4 address to serve the test actuator on")
+	return ""
+}
+
+func mustPort(t *testing.T, addr string) int {
+	t.Helper()
+	_, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return must(strconv.Atoi(p))(t)
 }
 
 type countingAuth struct {
@@ -607,14 +903,4 @@ func (c *countingAuth) Authenticate(ctx context.Context, token string) (*Caller,
 	c.n++
 	c.mu.Unlock()
 	return c.next.Authenticate(ctx, token)
-}
-
-func actuatorStatusReady(t *testing.T, cs kubernetes.Interface) {
-	t.Helper()
-	ctx := context.Background()
-	d := must(cs.AppsV1().Deployments("jita-ceph-actuator").Get(ctx, "jita-ceph-actuator", metav1.GetOptions{}))(t)
-	d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}
-	if _, err := cs.AppsV1().Deployments("jita-ceph-actuator").UpdateStatus(ctx, d, metav1.UpdateOptions{}); err != nil && !apierrors.IsConflict(err) {
-		t.Fatal(err)
-	}
 }

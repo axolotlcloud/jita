@@ -15,10 +15,14 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -26,7 +30,8 @@ import (
 // Defaults for the provider's side of the connection.
 const (
 	DefaultServerName = "jita-ceph-actuator.jita-ceph-actuator.svc"
-	DefaultURL        = "https://" + DefaultServerName + ":8443/v1/status"
+	DefaultPort       = 8443
+	DefaultService    = "jita-ceph-actuator"
 	DefaultCAFile     = "/etc/jita-ceph-actuator/ca.crt"
 	DefaultTokenFile  = "/var/run/secrets/jita-ceph-actuator/token" // #nosec G101 -- a file path, not a credential
 	DefaultNamespace  = "jita-ceph-actuator"
@@ -39,8 +44,9 @@ const (
 )
 
 var (
-	uuidRE   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	digestRE = regexp.MustCompile(`^[a-z0-9.\-/:]+@sha256:[0-9a-f]{64}$`)
+	uuidRE    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	digestRE  = regexp.MustCompile(`^[a-z0-9.\-/:]+@sha256:([0-9a-f]{64})$`)
+	dnsNameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`)
 )
 
 // ClientConfig is the provider's own configuration for the actuator. Every
@@ -48,8 +54,14 @@ var (
 // response: the CA, the DNS name, the fsid, and the Deployment's UID and
 // image digest.
 type ClientConfig struct {
-	URL        string
+	// ServerName is the name the actuator's certificate must carry. The
+	// client dials the verified Pod's IP, not this name, so the Service's
+	// routing can't pick a different peer.
 	ServerName string
+	Port       int
+	// Service is the actuator's Service, whose EndpointSlices must name
+	// exactly the verified Pod.
+	Service string
 	// CAFile is the dedicated CA bundle; no other roots are trusted.
 	CAFile string
 	// TokenFile is the projected token with audience jita-ceph-actuator.
@@ -61,7 +73,9 @@ type ClientConfig struct {
 	Deployment    string
 	DeploymentUID types.UID
 	// Image is the actuator image pinned by digest.
-	Image     string
+	Image string
+	// CephUser is the actuator's CephX user, whose CephClient is a guard.
+	CephUser  string
 	Container string
 	Timeout   time.Duration
 	// MaxSkew bounds how far the response's servedAt may be from the
@@ -76,13 +90,17 @@ func (c ClientConfig) WithDefaults() ClientConfig {
 			*v = d
 		}
 	}
-	def(&c.URL, DefaultURL)
 	def(&c.ServerName, DefaultServerName)
+	def(&c.Service, DefaultService)
+	if c.Port == 0 {
+		c.Port = DefaultPort
+	}
 	def(&c.CAFile, DefaultCAFile)
 	def(&c.TokenFile, DefaultTokenFile)
 	def(&c.Namespace, DefaultNamespace)
 	def(&c.Deployment, DefaultDeployment)
 	def(&c.Container, DefaultContainer)
+	def(&c.CephUser, DefaultCephUser)
 	if c.Timeout == 0 {
 		c.Timeout = 10 * time.Second
 	}
@@ -93,27 +111,19 @@ func (c ClientConfig) WithDefaults() ClientConfig {
 }
 
 func (c ClientConfig) validate() error {
-	u, err := url.Parse(c.URL)
-	if err != nil {
-		return fmt.Errorf("actuator URL: %w", err)
-	}
 	switch {
-	case u.Scheme != "https":
-		return errors.New("actuator URL must be https")
-	case u.User != nil || u.RawQuery != "" || u.Fragment != "":
-		return errors.New("actuator URL may not have user info, a query, or a fragment")
-	case u.Hostname() != c.ServerName:
-		return fmt.Errorf("actuator URL host %q is not the pinned server name %q", u.Hostname(), c.ServerName)
-	case u.Path != "/v1/status":
-		return errors.New("actuator URL path must be /v1/status")
+	case !dnsNameRE.MatchString(c.ServerName):
+		return fmt.Errorf("server name %q is not a DNS name", c.ServerName)
+	case c.Port < 1 || c.Port > 65535:
+		return errors.New("invalid actuator port")
 	case !uuidRE.MatchString(c.FSID) || c.FSID == "00000000-0000-0000-0000-000000000000":
 		return errors.New("the configured fsid is not a lowercase, non-zero UUID")
 	case !uuidRE.MatchString(string(c.DeploymentUID)) || c.DeploymentUID == "00000000-0000-0000-0000-000000000000":
 		return errors.New("the actuator Deployment UID is not a lowercase, non-zero UUID")
 	case !digestRE.MatchString(c.Image):
 		return errors.New("the actuator image must be pinned by sha256 digest")
-	case c.Namespace == "" || c.Deployment == "" || c.Container == "" || c.CAFile == "" || c.TokenFile == "":
-		return errors.New("namespace, Deployment, container, CA file, and token file are required")
+	case c.Namespace == "" || c.Deployment == "" || c.Service == "" || c.Container == "" || c.CAFile == "" || c.TokenFile == "":
+		return errors.New("namespace, Deployment, Service, container, CA file, and token file are required")
 	case c.Timeout <= 0:
 		return errors.New("timeout must be positive")
 	}
@@ -140,58 +150,196 @@ func NewClient(cfg ClientConfig, kube client.Reader) (*Client, error) {
 	return &Client{cfg: cfg, kube: kube, now: time.Now}, nil
 }
 
-// Fetch confirms the actuator workload from Kubernetes, fetches the status
-// over pinned TLS with the provider's token, checks it, and confirms the
-// workload again. Any error means the caller has no evidence: its gates are
-// Unknown.
+// Fetch fetches the actuator's status and decides whether it is evidence.
+// In order it:
+//   - verifies the guards (both admission policies and bindings exactly as
+//     shipped with this image pinned, and the CephClient);
+//   - identifies the one actuator Pod it will talk to from Kubernetes alone;
+//   - fetches over pinned TLS from that Pod's IP, presenting the provider's
+//     token;
+//   - identifies the Pod again and verifies the guards again, refusing any
+//     change during the request;
+//   - decodes strictly and validates every component.
+//
+// Any error means the caller has no evidence, and its gates are Unknown.
 func (c *Client) Fetch(ctx context.Context) (*Status, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
-	if err := c.verifyWorkload(ctx); err != nil {
-		return nil, err
+	if err := VerifyGuards(ctx, c.kube, c.cfg.Image, c.cfg.CephUser); err != nil {
+		return nil, fmt.Errorf("guards: %w", err)
 	}
-	st, err := c.get(ctx)
+	before, err := c.identify(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.verifyWorkload(ctx); err != nil {
+	st, err := c.get(ctx, before.podIP)
+	if err != nil {
+		return nil, err
+	}
+	after, err := c.identify(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("after the request: %w", err)
+	}
+	if after != before {
+		return nil, fmt.Errorf("the actuator changed during the request (Pod %s %s, then %s %s)", before.podName, before.podUID, after.podName, after.podUID)
+	}
+	if err := VerifyGuards(ctx, c.kube, c.cfg.Image, c.cfg.CephUser); err != nil {
+		return nil, fmt.Errorf("guards after the request: %w", err)
 	}
 	return st, nil
 }
 
-// verifyWorkload checks the actuator Deployment is the pinned one, runs the
-// pinned image, and has exactly one Ready Pod of its current ReplicaSet.
-func (c *Client) verifyWorkload(ctx context.Context) error {
+// actuatorIdentity is the incarnation the client talks to.
+type actuatorIdentity struct {
+	depGeneration int64
+	rsUID         types.UID
+	podName       string
+	podUID        types.UID
+	podIP         string
+}
+
+// identify finds the actuator from Kubernetes state alone: the pinned
+// Deployment, its current ReplicaSet, and exactly one live, Ready Pod of it
+// running the pinned image, which must also be the Service's only ready
+// endpoint. Nothing in a response is used to decide whom to trust.
+func (c *Client) identify(ctx context.Context) (actuatorIdentity, error) {
+	var id actuatorIdentity
 	var d appsv1.Deployment
 	if err := c.kube.Get(ctx, types.NamespacedName{Namespace: c.cfg.Namespace, Name: c.cfg.Deployment}, &d); err != nil {
-		return fmt.Errorf("get actuator Deployment: %w", err)
+		return id, fmt.Errorf("get actuator Deployment: %w", err)
 	}
 	if d.UID != c.cfg.DeploymentUID {
-		return fmt.Errorf("actuator Deployment UID %s is not the pinned %s", d.UID, c.cfg.DeploymentUID)
+		return id, fmt.Errorf("actuator Deployment UID %s is not the pinned %s", d.UID, c.cfg.DeploymentUID)
 	}
 	if d.DeletionTimestamp != nil {
-		return errors.New("actuator Deployment is being deleted")
+		return id, errors.New("actuator Deployment is being deleted")
 	}
 	if d.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || d.Spec.Replicas == nil || *d.Spec.Replicas != 1 {
-		return errors.New("actuator Deployment is not one replica with the Recreate strategy")
+		return id, errors.New("actuator Deployment is not one replica with the Recreate strategy")
 	}
-	containers := d.Spec.Template.Spec.Containers
-	if len(containers) != 1 || containers[0].Name != c.cfg.Container || containers[0].Image != c.cfg.Image {
-		return fmt.Errorf("actuator Deployment does not run exactly the pinned image %s", c.cfg.Image)
+	if !c.runsPinnedImage(d.Spec.Template.Spec.Containers) {
+		return id, fmt.Errorf("actuator Deployment does not run exactly the pinned image %s", c.cfg.Image)
 	}
-	s := d.Status
-	if s.ObservedGeneration < d.Generation {
-		return errors.New("actuator Deployment status is older than its spec")
+	if d.Status.ObservedGeneration < d.Generation {
+		return id, errors.New("actuator Deployment status is older than its spec")
 	}
-	if s.Replicas != 1 || s.UpdatedReplicas != 1 || s.ReadyReplicas != 1 || s.AvailableReplicas != 1 || s.UnavailableReplicas != 0 {
-		return fmt.Errorf("actuator Deployment is not exactly one Ready Pod of its current ReplicaSet (replicas %d, updated %d, ready %d, available %d)",
-			s.Replicas, s.UpdatedReplicas, s.ReadyReplicas, s.AvailableReplicas)
+	revision := d.Annotations["deployment.kubernetes.io/revision"]
+	if revision == "" {
+		return id, errors.New("actuator Deployment has no revision yet")
+	}
+	id.depGeneration = d.Generation
+
+	var rsList appsv1.ReplicaSetList
+	if err := c.kube.List(ctx, &rsList, client.InNamespace(c.cfg.Namespace)); err != nil {
+		return id, fmt.Errorf("list actuator ReplicaSets: %w", err)
+	}
+	owned := map[types.UID]bool{}
+	var current *appsv1.ReplicaSet
+	for i := range rsList.Items {
+		rs := &rsList.Items[i]
+		if ref := metav1.GetControllerOfNoCopy(rs); ref == nil || ref.UID != d.UID {
+			continue
+		}
+		owned[rs.UID] = true
+		if rs.Annotations["deployment.kubernetes.io/revision"] == revision {
+			if current != nil {
+				return id, errors.New("two ReplicaSets claim the current revision")
+			}
+			current = rs
+		}
+	}
+	if current == nil || current.DeletionTimestamp != nil || !c.runsPinnedImage(current.Spec.Template.Spec.Containers) {
+		return id, errors.New("no live current ReplicaSet running the pinned image")
+	}
+	id.rsUID = current.UID
+
+	var pods corev1.PodList
+	if err := c.kube.List(ctx, &pods, client.InNamespace(c.cfg.Namespace)); err != nil {
+		return id, fmt.Errorf("list actuator Pods: %w", err)
+	}
+	var pod *corev1.Pod
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		ref := metav1.GetControllerOfNoCopy(p)
+		if ref == nil || !owned[ref.UID] || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		// Recreate: any other live Pod of the Deployment, current or old,
+		// is an overlap.
+		if pod != nil {
+			return id, fmt.Errorf("more than one live actuator Pod (%s, %s)", pod.Name, p.Name)
+		}
+		pod = p
+	}
+	if pod == nil {
+		return id, errors.New("no live actuator Pod")
+	}
+	if ref := metav1.GetControllerOfNoCopy(pod); ref.UID != current.UID {
+		return id, fmt.Errorf("actuator Pod %s is not of the current ReplicaSet", pod.Name)
+	}
+	if err := c.checkPod(pod); err != nil {
+		return id, fmt.Errorf("actuator Pod %s: %w", pod.Name, err)
+	}
+	id.podName, id.podUID, id.podIP = pod.Name, pod.UID, pod.Status.PodIP
+
+	var slices discoveryv1.EndpointSliceList
+	if err := c.kube.List(ctx, &slices, client.InNamespace(c.cfg.Namespace), client.MatchingLabels{discoveryv1.LabelServiceName: c.cfg.Service}); err != nil {
+		return id, fmt.Errorf("list actuator EndpointSlices: %w", err)
+	}
+	var ready []discoveryv1.Endpoint
+	for _, sl := range slices.Items {
+		for _, ep := range sl.Endpoints {
+			if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+				ready = append(ready, ep)
+			}
+		}
+	}
+	if len(ready) != 1 {
+		return id, fmt.Errorf("the actuator Service has %d ready endpoints, want exactly the verified Pod", len(ready))
+	}
+	ep := ready[0]
+	if ep.TargetRef == nil || ep.TargetRef.Kind != "Pod" || ep.TargetRef.UID != pod.UID || len(ep.Addresses) != 1 || ep.Addresses[0] != pod.Status.PodIP {
+		return id, errors.New("the actuator Service's endpoint is not the verified Pod")
+	}
+	return id, nil
+}
+
+func (c *Client) runsPinnedImage(cs []corev1.Container) bool {
+	return len(cs) == 1 && cs[0].Name == c.cfg.Container && cs[0].Image == c.cfg.Image
+}
+
+func (c *Client) checkPod(p *corev1.Pod) error {
+	switch {
+	case p.DeletionTimestamp != nil:
+		return errors.New("is being deleted")
+	case p.Status.Phase != corev1.PodRunning:
+		return fmt.Errorf("phase %s, not Running", p.Status.Phase)
+	case !c.runsPinnedImage(p.Spec.Containers):
+		return errors.New("does not run exactly the pinned image")
+	case net.ParseIP(p.Status.PodIP) == nil:
+		return errors.New("has no Pod IP")
+	}
+	ready := false
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			ready = cond.Status == corev1.ConditionTrue
+		}
+	}
+	if !ready {
+		return errors.New("is not Ready")
+	}
+	digest := digestRE.FindStringSubmatch(c.cfg.Image)[1]
+	if len(p.Status.ContainerStatuses) != 1 {
+		return errors.New("does not report exactly one container")
+	}
+	cst := p.Status.ContainerStatuses[0]
+	if cst.Name != c.cfg.Container || !cst.Ready || !strings.HasSuffix(cst.ImageID, "@sha256:"+digest) {
+		return errors.New("its running container is not the pinned image digest, or not ready")
 	}
 	return nil
 }
 
-func (c *Client) get(ctx context.Context) (*Status, error) {
+func (c *Client) get(ctx context.Context, podIP string) (*Status, error) {
 	pem, err := readLimited(c.cfg.CAFile, maxCABytes)
 	if err != nil {
 		return nil, fmt.Errorf("read actuator CA: %w", err)
@@ -226,10 +374,12 @@ func (c *Client) get(ctx context.Context) (*Status, error) {
 			return errors.New("the actuator does not redirect")
 		},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.cfg.URL, nil)
+	u := url.URL{Scheme: "https", Host: net.JoinHostPort(podIP, strconv.Itoa(c.cfg.Port)), Path: "/v1/status"}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
+	req.Host = c.cfg.ServerName
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Accept", "application/json")
 	resp, err := hc.Do(req)
@@ -275,6 +425,12 @@ func (c *Client) decode(body []byte) (*Status, error) {
 	now := c.now()
 	if d := now.Sub(st.ServedAt); d > c.cfg.MaxSkew || d < -c.cfg.MaxSkew {
 		return nil, fmt.Errorf("actuator response servedAt %s is %s from now", st.ServedAt.UTC().Format(time.RFC3339), d.Truncate(time.Second))
+	}
+	if st.MaxAgeSeconds < 1 || st.MaxAgeSeconds > 30 || st.PollIntervalSeconds < 5 {
+		return nil, errors.New("actuator response has an out-of-range poll interval or maximum age")
+	}
+	if err := st.Validate(); err != nil {
+		return nil, fmt.Errorf("actuator response is incomplete: %w", err)
 	}
 	return &st, nil
 }

@@ -118,6 +118,8 @@ func (h *harness) poller(fsid string, commandTimeout time.Duration) *Poller {
 		FSID:               fsid,
 		Interval:           MinPollInterval,
 		Log:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+		// The harness tests Ceph; the guard check is tested in envtest.
+		Guard: func(context.Context) error { return nil },
 	}
 }
 
@@ -372,6 +374,61 @@ func TestRealCeph(t *testing.T) {
 		}
 	})
 
+	t.Run("an mgr failover inside the bracket leaves no mgr-served data", func(t *testing.T) {
+		before := h.cleanCycle()
+		ceph, err := exec.LookPath("ceph")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The production observer, with client.admin failing the active mgr
+		// right after the first mgr dump.
+		anchor := `results.append(mon(cluster, "mgr-dump-before", {"prefix": "mgr dump", "format": "json"}, timeout))`
+		if !strings.Contains(observeSource, anchor) {
+			t.Fatal("observe.py changed; update the injection point")
+		}
+		inject := fmt.Sprintf("%s\n    __import__('subprocess').run([%q, '-c', %q, 'mgr', 'fail', %q], check=True)\n    __import__('time').sleep(3)",
+			anchor, ceph, filepath.Join(h.dir, "ceph.conf"), before.MgrMap.ActiveName)
+		program := strings.Replace(observeSource, anchor, inject, 1)
+		in, _ := json.Marshal(observerInput{User: "jita-observe", Keyring: h.keyring, MonHost: "[v2:127.0.0.1:" + strconv.Itoa(h.port) + "]", Timeout: 10})
+		r := h.runner(10 * time.Second)
+		start := time.Now().UTC()
+		out, stderr, err := r.run(context.Background(), program, in)
+		if err != nil {
+			t.Fatalf("%v: %s", err, stderr)
+		}
+		var env envelope
+		if err := json.Unmarshal(out, &env); err != nil {
+			t.Fatal(err)
+		}
+		st := buildStatus(&env, start, time.Now().UTC(), h.fsid)
+		if st.PGs.Error == "" || st.Balancer.Error == "" {
+			t.Fatalf("mgr-served data survived a failover inside the bracket: pgs %+v balancer %+v", st.PGs.ServedBy, st.Balancer.ServedBy)
+		}
+		t.Logf("pgs: %s", st.PGs.Error)
+		deadline := time.Now().Add(90 * time.Second)
+		for h.cycle().PGs.Error != "" {
+			if time.Now().After(deadline) {
+				t.Fatal("no PG data after the failover settled")
+			}
+			time.Sleep(2 * time.Second)
+		}
+	})
+
+	t.Run("deleting the CephX user fails the next cycle", func(t *testing.T) {
+		h.cleanCycle()
+		h.mustAdmin("auth", "rm", "client.jita-observe")
+		st := h.cycle()
+		if st.Cycle.Error == "" || st.FSID != "" {
+			t.Fatalf("a cycle succeeded after auth rm: %+v", st.Cycle)
+		}
+		args := []string{"auth", "get-or-create", "client.jita-observe"}
+		for k, v := range caps {
+			args = append(args, k, v)
+		}
+		h.mustAdmin(append(args, "-o", h.keyring)...)
+		h.cleanCycle()
+	})
+
 	t.Run("a hung monitor makes results stale and the gates Unknown", func(t *testing.T) {
 		good := h.cleanCycle()
 		pid := h.pid("mon.a")
@@ -423,14 +480,23 @@ func TestRealCeph(t *testing.T) {
 		}
 		h.mustAdmin("osd", "down", "2")
 		deadline := time.Now().Add(60 * time.Second)
+		sawUnknown := false
 		for {
 			st := h.cycle()
 			lim := cephstatus.Limits{Now: time.Now(), MaxAge: 30 * time.Second, Skew: 2 * time.Second}
+			// With osd.2 gone, no cycle may pass either PG gate, whatever
+			// the mgr's rows still say.
+			active, clean := cephstatus.EvaluatePGs(&st, false, lim), cephstatus.EvaluatePGs(&st, true, lim)
+			if clean.Result == cephstatus.Pass {
+				t.Fatalf("the clean gate passed with osd.2 down: %s", clean.Message)
+			}
+			if clean.Result == cephstatus.Unknown || active.Result == cephstatus.Unknown {
+				sawUnknown = true
+			}
 			if st.OSDMap.Error == "" && st.PGs.Error == "" {
 				i := slices.IndexFunc(st.OSDMap.OSDs, func(o cephstatus.OSD) bool { return o.ID == 2 })
-				clean := cephstatus.EvaluatePGs(&st, true, lim)
 				if i >= 0 && !st.OSDMap.OSDs[i].Up && clean.Result == cephstatus.Fail {
-					t.Logf("clean gate: %s", clean.Message)
+					t.Logf("clean gate: %s (saw rows predating the change: %t)", clean.Message, sawUnknown)
 					return
 				}
 			}

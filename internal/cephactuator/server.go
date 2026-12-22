@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -178,14 +179,19 @@ func (c *CertReloader) reload(force bool) error {
 	return nil
 }
 
-// GetCertificate implements tls.Config.GetCertificate. If a reload fails,
-// it keeps serving the last good certificate until it expires.
+// GetCertificate implements tls.Config.GetCertificate. Renewal swaps the
+// files atomically, so a failed reload means the certificate was removed
+// or replaced with something unusable: it stops serving rather than keep
+// the last key pair. An expired certificate is not served either.
 func (c *CertReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_ = c.reload(false)
-	if c.cert == nil {
-		return nil, errors.New("no serving certificate")
+	if err := c.reload(false); err != nil {
+		c.cert, c.stamp = nil, ""
+		return nil, fmt.Errorf("serving certificate: %w", err)
+	}
+	if c.cert == nil || c.cert.Leaf == nil || time.Now().After(c.cert.Leaf.NotAfter) || time.Now().Before(c.cert.Leaf.NotBefore) {
+		return nil, errors.New("no current serving certificate")
 	}
 	return c.cert, nil
 }

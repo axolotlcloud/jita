@@ -100,6 +100,10 @@ func buildStatus(env *envelope, procStart, procEnd time.Time, wantFSID string) c
 	st.Health = buildHealth(results["health"])
 	st.OSDMap = buildOSDMap(results["osd-dump"], dump, dumpErr, results["osd-tree"])
 	st.MgrMap, st.PGs, st.Balancer = buildMgrServed(results["mgr-dump-before"], results["pg-dump"], results["balancer-status"], results["mgr-dump-after"])
+	// What the provider will check, checked before serving.
+	if err := st.Validate(); err != nil {
+		return failAll(st, fmt.Errorf("built status is incomplete: %w", err))
+	}
 	return st
 }
 
@@ -304,7 +308,7 @@ func buildHealth(r result) cephstatus.Health {
 	if len(*h.Checks) > cephstatus.MaxHealthChecks {
 		return cephstatus.Health{Observation: failed(r, fmt.Errorf("health: %d checks, more than %d", len(*h.Checks), cephstatus.MaxHealthChecks))}
 	}
-	out := cephstatus.Health{Observation: r.observation(), Status: *h.Status}
+	out := cephstatus.Health{Observation: r.observation(), Status: *h.Status, Checks: []cephstatus.HealthCheck{}}
 	for code, c := range *h.Checks {
 		if !codeRE.MatchString(code) || !healthRE.MatchString(c.Severity) {
 			return cephstatus.Health{Observation: failed(r, fmt.Errorf("health: malformed check %q", clip(code, 64)))}
@@ -332,10 +336,12 @@ type rawOSDDump struct {
 	CrushNodeFlags   *map[string][]string `json:"crush_node_flags"`
 	DeviceClassFlags *map[string][]string `json:"device_class_flags"`
 	OSDs             *[]struct {
-		OSD   *int64   `json:"osd"`
-		Up    *int     `json:"up"`
-		In    *int     `json:"in"`
-		State []string `json:"state"`
+		OSD    *int64   `json:"osd"`
+		Up     *int     `json:"up"`
+		In     *int     `json:"in"`
+		State  []string `json:"state"`
+		UpFrom *uint64  `json:"up_from"`
+		DownAt *uint64  `json:"down_at"`
 	} `json:"osds"`
 	Pools *[]struct {
 		Pool     *int64 `json:"pool"`
@@ -386,6 +392,8 @@ func osdMapFrom(d *rawOSDDump) (cephstatus.OSDMap, error) {
 		return out, errors.New("missing epoch, flags, osds, or pools")
 	}
 	out.Epoch = *d.Epoch
+	out.OSDs = []cephstatus.OSD{}
+	out.Pools = []cephstatus.Pool{}
 	flags, err := checkFlags(*d.FlagsSet)
 	if err != nil {
 		return out, fmt.Errorf("flags: %w", err)
@@ -402,7 +410,7 @@ func osdMapFrom(d *rawOSDDump) (cephstatus.OSDMap, error) {
 	}
 	seen := map[int64]bool{}
 	for _, o := range *d.OSDs {
-		if o.OSD == nil || *o.OSD < 0 || o.Up == nil || o.In == nil || o.State == nil {
+		if o.OSD == nil || *o.OSD < 0 || o.Up == nil || o.In == nil || o.State == nil || o.UpFrom == nil || o.DownAt == nil {
 			return out, errors.New("malformed OSD entry")
 		}
 		if seen[*o.OSD] {
@@ -419,7 +427,10 @@ func osdMapFrom(d *rawOSDDump) (cephstatus.OSDMap, error) {
 		if slices.Contains(state, "up") != (*o.Up == 1) {
 			return out, fmt.Errorf("osd.%d: up=%d disagrees with its state %v", *o.OSD, *o.Up, state)
 		}
-		out.OSDs = append(out.OSDs, cephstatus.OSD{ID: *o.OSD, Up: *o.Up == 1, In: *o.In == 1, State: state})
+		if *o.UpFrom > out.Epoch || *o.DownAt > out.Epoch || (*o.Up == 1 && *o.UpFrom == 0) {
+			return out, fmt.Errorf("osd.%d: up_from %d or down_at %d inconsistent with epoch %d", *o.OSD, *o.UpFrom, *o.DownAt, out.Epoch)
+		}
+		out.OSDs = append(out.OSDs, cephstatus.OSD{ID: *o.OSD, Up: *o.Up == 1, In: *o.In == 1, State: state, UpFrom: *o.UpFrom, DownAt: *o.DownAt})
 	}
 	sort.Slice(out.OSDs, func(i, j int) bool { return out.OSDs[i].ID < out.OSDs[j].ID })
 	if len(*d.Pools) > cephstatus.MaxPools {
@@ -450,6 +461,7 @@ func addTree(out *cephstatus.OSDMap, t *rawTree) error {
 	if len(*t.Nodes) > cephstatus.MaxOSDs+cephstatus.MaxBuckets {
 		return errors.New("too many nodes")
 	}
+	out.Buckets = []cephstatus.Bucket{}
 	osdIndex := map[int64]int{}
 	for i, o := range out.OSDs {
 		osdIndex[o.ID] = i
@@ -494,7 +506,7 @@ func addTree(out *cephstatus.OSDMap, t *rawTree) error {
 		if len(n.Children) > cephstatus.MaxOSDs+cephstatus.MaxBuckets {
 			return fmt.Errorf("bucket %d: too many children", *n.ID)
 		}
-		children := slices.Clone(n.Children)
+		children := append([]int64{}, n.Children...)
 		slices.Sort(children)
 		out.Buckets = append(out.Buckets, cephstatus.Bucket{ID: *n.ID, Name: n.Name, Type: n.Type, Children: children})
 	}
@@ -600,7 +612,7 @@ func parseMgrMap(r result) (cephstatus.MgrMap, error) {
 	if m.Epoch == nil || m.ActiveGID == nil || m.ActiveName == nil || m.Available == nil || m.Standbys == nil {
 		return cephstatus.MgrMap{}, errors.New("mgr dump: missing fields")
 	}
-	out := cephstatus.MgrMap{Observation: r.observation(), Epoch: *m.Epoch, Available: *m.Available, ActiveGID: *m.ActiveGID}
+	out := cephstatus.MgrMap{Observation: r.observation(), Epoch: *m.Epoch, Available: *m.Available, ActiveGID: *m.ActiveGID, Standbys: []cephstatus.MgrDaemon{}}
 	if *m.ActiveName != "" || *m.ActiveGID != 0 {
 		if err := checkName(*m.ActiveName); err != nil {
 			return cephstatus.MgrMap{}, fmt.Errorf("mgr dump: active name: %w", err)
@@ -629,6 +641,7 @@ type rawPGDump struct {
 			PGID          string  `json:"pgid"`
 			State         string  `json:"state"`
 			ReportedEpoch *uint64 `json:"reported_epoch"`
+			Acting        []int64 `json:"acting"`
 		} `json:"pg_stats"`
 	} `json:"pg_map"`
 }
@@ -706,6 +719,7 @@ func fillPGs(out *cephstatus.PGs, r result) error {
 	out.PGMapVersion = *d.PGMap.Version
 	out.PGMapStamp = stamp.UTC()
 	pools := map[int64]*cephstatus.PoolPGs{}
+	groupIndex := map[int64]map[string]int{}
 	seen := make(map[string]bool, len(*d.PGMap.PGStats))
 	var minEpoch uint64
 	for _, p := range *d.PGMap.PGStats {
@@ -720,8 +734,11 @@ func fillPGs(out *cephstatus.PGs, r result) error {
 		if !stateRE.MatchString(p.State) || len(p.State) > 256 {
 			return fmt.Errorf("pg dump: pg %s: malformed state %q", p.PGID, clip(p.State, 64))
 		}
-		if p.ReportedEpoch == nil {
+		if p.ReportedEpoch == nil || *p.ReportedEpoch == 0 {
 			return fmt.Errorf("pg dump: pg %s: no reported_epoch", p.PGID)
+		}
+		if len(p.Acting) == 0 || len(p.Acting) > 32 {
+			return fmt.Errorf("pg dump: pg %s: no acting set", p.PGID)
 		}
 		if minEpoch == 0 || *p.ReportedEpoch < minEpoch {
 			minEpoch = *p.ReportedEpoch
@@ -735,7 +752,7 @@ func fillPGs(out *cephstatus.PGs, r result) error {
 			if len(pools) == cephstatus.MaxPools {
 				return errors.New("pg dump: too many pools")
 			}
-			pp = &cephstatus.PoolPGs{PoolID: id, States: map[string]int64{}}
+			pp = &cephstatus.PoolPGs{PoolID: id, States: map[string]int64{}, Groups: []cephstatus.PGGroup{}}
 			pools[id] = pp
 		}
 		if _, ok := pp.States[p.State]; !ok && len(pp.States) == cephstatus.MaxPGStates {
@@ -743,9 +760,27 @@ func fillPGs(out *cephstatus.PGs, r result) error {
 		}
 		pp.Total++
 		pp.States[p.State]++
+		key := fmt.Sprint(p.Acting)
+		gi, ok := groupIndex[id][key]
+		if !ok {
+			if groupIndex[id] == nil {
+				groupIndex[id] = map[string]int{}
+			}
+			gi = len(pp.Groups)
+			groupIndex[id][key] = gi
+			pp.Groups = append(pp.Groups, cephstatus.PGGroup{Acting: slices.Clone(p.Acting), MinReportedEpoch: *p.ReportedEpoch})
+		}
+		g := &pp.Groups[gi]
+		g.Count++
+		g.MinReportedEpoch = min(g.MinReportedEpoch, *p.ReportedEpoch)
+	}
+	if len(pools) == 0 {
+		return errors.New("pg dump: no PGs")
 	}
 	out.MinReportedEpoch = minEpoch
+	out.Pools = []cephstatus.PoolPGs{}
 	for _, pp := range pools {
+		sort.Slice(pp.Groups, func(i, j int) bool { return slices.Compare(pp.Groups[i].Acting, pp.Groups[j].Acting) < 0 })
 		out.Pools = append(out.Pools, *pp)
 	}
 	sort.Slice(out.Pools, func(i, j int) bool { return out.Pools[i].PoolID < out.Pools[j].PoolID })

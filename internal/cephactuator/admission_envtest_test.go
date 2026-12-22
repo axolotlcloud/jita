@@ -52,6 +52,7 @@ const (
 	userAdmin      = "kubernetes-admin"
 	writersPolicy  = "jita-ceph-actuator-writers"
 	templatePolicy = "jita-ceph-actuator-template"
+	certsPolicy    = "jita-ceph-actuator-certificates"
 )
 
 type admissionEnv struct {
@@ -93,6 +94,18 @@ func denied(t *testing.T, what, policy string, err error) {
 	if !strings.Contains(err.Error(), "ValidatingAdmissionPolicy '"+policy+"'") {
 		t.Fatalf("%s: %v, want a denial by %s", what, err, policy)
 	}
+}
+
+// deniedByAny is denied for a request more than one policy refuses; which
+// one the API server reports first varies.
+func deniedByAny(t *testing.T, what string, err error, policies ...string) {
+	t.Helper()
+	for _, p := range policies {
+		if err != nil && strings.Contains(err.Error(), "ValidatingAdmissionPolicy '"+p+"'") {
+			return
+		}
+	}
+	t.Fatalf("%s: %v, want a denial by one of %v", what, err, policies)
 }
 
 // readManifests decodes every document in a shipped manifest file.
@@ -213,8 +226,11 @@ func TestAdmissionPolicies(t *testing.T) {
 	allowed(t, "sealed-secrets updates SealedSecret status", errOf(e.dyn(userSealed).Resource(gvrSealed).Namespace(ns).UpdateStatus(ctx, sealedObj, metav1.UpdateOptions{})))
 	cm := e.cs(userCertMgr)
 	allowed(t, "cert-manager creates the CA Secret", errOf(cm.CoreV1().Secrets(ns).Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "jita-ceph-actuator-ca"}, Type: corev1.SecretTypeTLS, Data: map[string][]byte{"tls.crt": []byte("c"), "tls.key": []byte("k")}}, metav1.CreateOptions{})))
-	tmpKey := must(cm.CoreV1().Secrets(ns).Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{GenerateName: "jita-ceph-actuator-tls-", Labels: map[string]string{"cert-manager.io/next-private-key": "true"}}, Data: map[string][]byte{"tls.key": []byte("k")}}, metav1.CreateOptions{}))(t)
-	cr := unstr("cert-manager.io/v1", "CertificateRequest", "jita-ceph-actuator-tls-1", map[string]any{"request": "LS0t"})
+	tlsCert := must(argoDyn.Resource(gvrCertificate).Namespace(ns).Get(ctx, "jita-ceph-actuator-tls", metav1.GetOptions{}))(t)
+	certOwner := []metav1.OwnerReference{{APIVersion: "cert-manager.io/v1", Kind: "Certificate", Name: "jita-ceph-actuator-tls", UID: tlsCert.GetUID(), Controller: ptr.To(true)}}
+	tmpKeyMeta := metav1.ObjectMeta{GenerateName: "jita-ceph-actuator-tls-", Labels: map[string]string{"cert-manager.io/next-private-key": "true"}, OwnerReferences: certOwner}
+	tmpKey := must(cm.CoreV1().Secrets(ns).Create(ctx, &corev1.Secret{ObjectMeta: tmpKeyMeta, Data: map[string][]byte{"tls.key": []byte("k")}}, metav1.CreateOptions{}))(t)
+	cr := certRequest("jita-ceph-actuator-tls-1", "jita-ceph-actuator-tls", "jita-ceph-actuator-ca", false, certOwner)
 	allowed(t, "cert-manager creates a CertificateRequest", errOf(e.dyn(userCertMgr).Resource(gvrCertRequest).Namespace(ns).Create(ctx, cr, metav1.CreateOptions{})))
 	cr = must(e.dyn(userCertMgr).Resource(gvrCertRequest).Namespace(ns).Get(ctx, cr.GetName(), metav1.GetOptions{}))(t)
 	cr.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Approved", "status": "True"}}}
@@ -373,6 +389,27 @@ func TestAdmissionPolicies(t *testing.T) {
 				p.OwnerReferences[0].Name = "other-5f6d7c8b9a"
 			},
 			"without the Service's label": func(p *corev1.Pod) { delete(p.Labels, "app.kubernetes.io/name") },
+			"another interpreter flag":    func(p *corev1.Pod) { p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--python=/bin/sh") },
+			"a longer serving age":        func(p *corev1.Pod) { p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--max-age=5m") },
+			"no fsid":                     func(p *corev1.Pod) { p.Spec.Containers[0].Args = p.Spec.Containers[0].Args[1:] },
+			"another CephX user": func(p *corev1.Pod) {
+				p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--ceph-user=admin")
+			},
+			"a literal environment variable": func(p *corev1.Pod) {
+				p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "CEPH_ARGS", Value: "--id admin"}}
+			},
+			"another user ID": func(p *corev1.Pod) { p.Spec.SecurityContext.RunAsUser = ptr.To[int64](1000) },
+			"a supplemental group": func(p *corev1.Pod) {
+				p.Spec.SecurityContext.SupplementalGroups = []int64{0}
+			},
+			"a host alias": func(p *corev1.Pod) {
+				p.Spec.HostAliases = []corev1.HostAlias{{IP: "10.0.0.1", Hostnames: []string{"kubernetes.default.svc"}}}
+			},
+			"a preset node": func(p *corev1.Pod) { p.Spec.NodeName = "node-9" },
+			"another key in the keyring volume": func(p *corev1.Pod) {
+				p.Spec.Volumes[0].Secret.Items = append(p.Spec.Volumes[0].Secret.Items, corev1.KeyToPath{Key: "other", Path: "other"})
+			},
+			"a working directory": func(p *corev1.Pod) { p.Spec.Containers[0].WorkingDir = "/tmp" },
 		} {
 			p := podFor(&live)
 			edit(p)
@@ -440,6 +477,65 @@ func TestAdmissionPolicies(t *testing.T) {
 		}
 	})
 
+	t.Run("only the shipped certificates can be issued", func(t *testing.T) {
+		certs := map[string]*unstructured.Unstructured{}
+		for _, u := range readManifests(t, "certificates.yaml") {
+			certs[u.GetKind()+"/"+u.GetName()] = u
+		}
+		upd := func(what, kind, name string, f func(*unstructured.Unstructured)) {
+			t.Helper()
+			gvr := gvrIssuer
+			if kind == "Certificate" {
+				gvr = gvrCertificate
+			}
+			cur := must(argoDyn.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{}))(t)
+			f(cur)
+			denied(t, what, certsPolicy, errOf(argoDyn.Resource(gvr).Namespace(ns).Update(ctx, cur, metav1.UpdateOptions{})))
+		}
+		upd("a second DNS name", "Certificate", "jita-ceph-actuator-tls", func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedStringSlice(u.Object, []string{"jita-ceph-actuator.jita-ceph-actuator.svc", "evil.example"}, "spec", "dnsNames")
+		})
+		upd("an IP SAN", "Certificate", "jita-ceph-actuator-tls", func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedStringSlice(u.Object, []string{"10.0.0.1"}, "spec", "ipAddresses")
+		})
+		upd("a serving certificate that is a CA", "Certificate", "jita-ceph-actuator-tls", func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(u.Object, true, "spec", "isCA")
+		})
+		upd("another Secret", "Certificate", "jita-ceph-actuator-tls", func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(u.Object, "jita-ceph-actuator-keyring", "spec", "secretName")
+		})
+		upd("the serving certificate from the self-signed issuer", "Certificate", "jita-ceph-actuator-tls", func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(u.Object, "jita-ceph-actuator-selfsigned", "spec", "issuerRef", "name")
+		})
+		upd("the CA Issuer backed by another Secret", "Issuer", "jita-ceph-actuator-ca", func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(u.Object, "jita-ceph-actuator-tls", "spec", "ca", "secretName")
+		})
+		upd("the self-signed Issuer turned into ACME", "Issuer", "jita-ceph-actuator-selfsigned", func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(u.Object, map[string]any{"server": "https://acme.example"}, "spec", "acme")
+		})
+		extra := certs["Certificate/jita-ceph-actuator-tls"].DeepCopy()
+		extra.SetName("jita-ceph-actuator-tls-2")
+		extra.SetResourceVersion("")
+		denied(t, "a third Certificate", certsPolicy, errOf(argoDyn.Resource(gvrCertificate).Namespace(ns).Create(ctx, extra, metav1.CreateOptions{})))
+		crs := e.dyn(userCertMgr).Resource(gvrCertRequest).Namespace(ns)
+		denied(t, "a request to the self-signed issuer for the serving certificate", certsPolicy,
+			errOf(crs.Create(ctx, certRequest("x-1", "jita-ceph-actuator-tls", "jita-ceph-actuator-selfsigned", false, certOwner), metav1.CreateOptions{})))
+		denied(t, "a CA request for the serving certificate", certsPolicy,
+			errOf(crs.Create(ctx, certRequest("x-2", "jita-ceph-actuator-tls", "jita-ceph-actuator-ca", true, certOwner), metav1.CreateOptions{})))
+		denied(t, "a request without its Certificate as controller", certsPolicy,
+			errOf(crs.Create(ctx, certRequest("x-3", "jita-ceph-actuator-tls", "jita-ceph-actuator-ca", false, nil), metav1.CreateOptions{})))
+		denied(t, "a request for another certificate", certsPolicy,
+			errOf(crs.Create(ctx, certRequest("x-4", "evil", "jita-ceph-actuator-ca", false, certOwner), metav1.CreateOptions{})))
+		noLabel := tmpKeyMeta
+		noLabel.Labels = nil
+		denied(t, "a temporary key without cert-manager's label", writersPolicy,
+			errOf(cm.CoreV1().Secrets(ns).Create(ctx, &corev1.Secret{ObjectMeta: noLabel}, metav1.CreateOptions{})))
+		noOwner := tmpKeyMeta
+		noOwner.OwnerReferences = nil
+		denied(t, "a temporary key no Certificate owns", writersPolicy,
+			errOf(cm.CoreV1().Secrets(ns).Create(ctx, &corev1.Secret{ObjectMeta: noOwner}, metav1.CreateOptions{})))
+	})
+
 	t.Run("Secrets come only from sealed-secrets and cert-manager, by name and type", func(t *testing.T) {
 		secret := func(name string, typ corev1.SecretType) *corev1.Secret {
 			return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name}, Type: typ, Data: map[string][]byte{"k": []byte("v")}}
@@ -448,6 +544,9 @@ func TestAdmissionPolicies(t *testing.T) {
 		denied(t, "Argo creating a Secret", writersPolicy, errOf(argo.CoreV1().Secrets(ns).Create(ctx, secret("jita-ceph-actuator-keyring-2", ""), metav1.CreateOptions{})))
 		denied(t, "sealed-secrets creating another Secret", writersPolicy, errOf(e.cs(userSealed).CoreV1().Secrets(ns).Create(ctx, secret("jita-ceph-actuator-tls", ""), metav1.CreateOptions{})))
 		denied(t, "cert-manager creating another Secret", writersPolicy, errOf(cm.CoreV1().Secrets(ns).Create(ctx, secret("jita-ceph-actuator-keyring-x", ""), metav1.CreateOptions{})))
+		cur := must(admin.CoreV1().Secrets(ns).Get(ctx, "jita-ceph-actuator-keyring", metav1.GetOptions{}))(t)
+		cur.Labels = map[string]string{"x": "y"}
+		denied(t, "the garbage collector editing a Secret", writersPolicy, errOf(e.cs(userGC).CoreV1().Secrets(ns).Update(ctx, cur, metav1.UpdateOptions{})))
 		tok := secret("jita-ceph-actuator-tls-token", corev1.SecretTypeServiceAccountToken)
 		tok.Annotations = map[string]string{"kubernetes.io/service-account.name": "jita-ceph-actuator"}
 		denied(t, "cert-manager creating a ServiceAccount token Secret", writersPolicy, errOf(cm.CoreV1().Secrets(ns).Create(ctx, tok, metav1.CreateOptions{})))
@@ -473,9 +572,10 @@ func TestAdmissionPolicies(t *testing.T) {
 		p := must(admin.CoreV1().Pods(ns).Get(ctx, podTarget.Name, metav1.GetOptions{}))(t)
 		p.Status.PodIP = "10.9.9.9"
 		denied(t, "an admin rewriting Pod status", writersPolicy, errOf(e.cs(userAdmin).CoreV1().Pods(ns).UpdateStatus(ctx, p, metav1.UpdateOptions{})))
-		denied(t, "an admin creating an Issuer", writersPolicy, errOf(e.dyn(userAdmin).Resource(gvrIssuer).Namespace(ns).Create(ctx, unstr("cert-manager.io/v1", "Issuer", "evil", map[string]any{"selfSigned": map[string]any{}}), metav1.CreateOptions{})))
-		denied(t, "an admin creating a CertificateRequest", writersPolicy, errOf(e.dyn(userAdmin).Resource(gvrCertRequest).Namespace(ns).Create(ctx, unstr("cert-manager.io/v1", "CertificateRequest", "evil", map[string]any{"request": "LS0t"}), metav1.CreateOptions{})))
-		denied(t, "Argo creating a CertificateRequest", writersPolicy, errOf(argoDyn.Resource(gvrCertRequest).Namespace(ns).Create(ctx, unstr("cert-manager.io/v1", "CertificateRequest", "evil", map[string]any{"request": "LS0t"}), metav1.CreateOptions{})))
+		// Refused by the writers and the certificates policy alike.
+		deniedByAny(t, "an admin creating an Issuer", errOf(e.dyn(userAdmin).Resource(gvrIssuer).Namespace(ns).Create(ctx, unstr("cert-manager.io/v1", "Issuer", "evil", map[string]any{"selfSigned": map[string]any{}}), metav1.CreateOptions{})), writersPolicy, certsPolicy)
+		deniedByAny(t, "an admin creating a CertificateRequest", errOf(e.dyn(userAdmin).Resource(gvrCertRequest).Namespace(ns).Create(ctx, unstr("cert-manager.io/v1", "CertificateRequest", "evil", map[string]any{"request": "LS0t"}), metav1.CreateOptions{})), writersPolicy, certsPolicy)
+		deniedByAny(t, "Argo creating a CertificateRequest", errOf(argoDyn.Resource(gvrCertRequest).Namespace(ns).Create(ctx, unstr("cert-manager.io/v1", "CertificateRequest", "evil", map[string]any{"request": "LS0t"}), metav1.CreateOptions{})), writersPolicy, certsPolicy)
 		n := must(admin.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}))(t)
 		delete(n.Labels, "jita.axolotl.cloud/protected")
 		denied(t, "an admin dropping the protected label", writersPolicy, errOf(e.cs(userAdmin).CoreV1().Namespaces().Update(ctx, n, metav1.UpdateOptions{})))
@@ -491,6 +591,18 @@ func TestAdmissionPolicies(t *testing.T) {
 }
 
 func errOf[T any](_ T, err error) error { return err }
+
+// certRequest is a CertificateRequest the way cert-manager makes one for
+// the named Certificate.
+func certRequest(name, cert, issuer string, isCA bool, owners []metav1.OwnerReference) *unstructured.Unstructured {
+	u := unstr("cert-manager.io/v1", "CertificateRequest", name, map[string]any{
+		"request": "LS0t", "isCA": isCA,
+		"issuerRef": map[string]any{"group": "cert-manager.io", "kind": "Issuer", "name": issuer},
+	})
+	u.SetAnnotations(map[string]string{"cert-manager.io/certificate-name": cert})
+	u.SetOwnerReferences(owners)
+	return u
+}
 
 // replicaSetFor is the ReplicaSet the Deployment controller makes for d.
 func replicaSetFor(d *appsv1.Deployment, hash string) *appsv1.ReplicaSet {

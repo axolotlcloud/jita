@@ -15,6 +15,18 @@ rules:
       - tokenreviews
     verbs:
       - create
+  # The guards it verifies before every cycle (pkg/cephstatus/guard.go).
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    resourceNames:
+      - jita-ceph-actuator-writers
+      - jita-ceph-actuator-template
+      - jita-ceph-actuator-certificates
+    verbs:
+      - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -91,7 +103,8 @@ subjects:
     namespace: jita-ceph-actuator
 ---
 # Monitor addresses, read by name. They are locators only: CephX mutual
-# authentication and the fsid check decide which cluster answered.
+# authentication and the fsid check decide which cluster answered. And the
+# CephClient, whose caps and removeSecret are part of the guard check.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -107,6 +120,14 @@ rules:
       - configmaps
     resourceNames:
       - rook-ceph-mon-endpoints
+    verbs:
+      - get
+  - apiGroups:
+      - ceph.rook.io
+    resources:
+      - cephclients
+    resourceNames:
+      - jita-observe
     verbs:
       - get
 ---

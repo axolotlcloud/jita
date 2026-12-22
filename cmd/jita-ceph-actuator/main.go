@@ -13,15 +13,20 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"syscall"
 	"time"
 
 	"golang.org/x/time/rate"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/internal/cephactuator"
+	"github.com/axolotlcloud/jita/pkg/cephstatus"
 )
 
 func main() {
@@ -31,37 +36,36 @@ func main() {
 	}
 }
 
+// Everything that decides what the actuator trusts or exposes is fixed
+// here, not configurable: the admission policy admits only the args below
+// that an overlay must pin.
+const (
+	listenAddr         = ":8443"
+	healthAddr         = ":8081"
+	certFile           = "/etc/jita-ceph-actuator/tls/tls.crt"
+	keyFile            = "/etc/jita-ceph-actuator/tls/tls.key"
+	python             = "/usr/bin/python3"
+	keyring            = "/etc/jita-ceph-actuator/keyring/keyring"
+	endpointsNamespace = "rook-ceph"
+	endpointsName      = "rook-ceph-mon-endpoints"
+	monPort            = 3300
+	interval           = cephactuator.MinPollInterval
+	maxAge             = cephactuator.MaxServedAge
+	commandTimeout     = 10 * time.Second
+	audience           = "jita-ceph-actuator"
+	callerNS           = "jita-system"
+	callerSA           = "jita-talos-provider"
+	callerDep          = "jita-talos-provider"
+)
+
+var cephUserRE = regexp.MustCompile(`^jita-observe(-[0-9]+)?$`)
+
 func run() error {
-	var (
-		listenAddr, healthAddr, logLevel        string
-		certFile, keyFile                       string
-		python, cephUser, keyring, fsid         string
-		endpointsNamespace, endpointsName       string
-		monPort                                 int
-		interval, maxAge, commandTimeout        time.Duration
-		audience, callerNS, callerSA, callerDep string
-		callerDepUID                            string
-	)
-	flag.StringVar(&listenAddr, "listen-address", ":8443", "Address for the TLS status API.")
-	flag.StringVar(&healthAddr, "health-address", ":8081", "Address for the plaintext liveness and readiness probes.")
-	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn, or error.")
-	flag.StringVar(&certFile, "tls-cert-file", "/etc/jita-ceph-actuator/tls/tls.crt", "Serving certificate.")
-	flag.StringVar(&keyFile, "tls-key-file", "/etc/jita-ceph-actuator/tls/tls.key", "Serving certificate key.")
-	flag.StringVar(&python, "python", "/usr/bin/python3", "Python interpreter with the Ceph rados binding.")
-	flag.StringVar(&cephUser, "ceph-user", "jita-observe", "CephX user, without the client. prefix.")
-	flag.StringVar(&keyring, "ceph-keyring", "/etc/jita-ceph-actuator/keyring/keyring", "Keyring of the CephX user.")
+	var logLevel, cephUser, fsid, callerDepUID string
+	flag.StringVar(&cephUser, "ceph-user", "jita-observe", "CephX user, without the client. prefix: jita-observe, or jita-observe-N while rotating.")
 	flag.StringVar(&fsid, "ceph-fsid", "", "Cluster fsid every session must report (required).")
-	flag.StringVar(&endpointsNamespace, "mon-endpoints-namespace", "rook-ceph", "Namespace of Rook's monitor endpoints ConfigMap.")
-	flag.StringVar(&endpointsName, "mon-endpoints-configmap", "rook-ceph-mon-endpoints", "Name of Rook's monitor endpoints ConfigMap.")
-	flag.IntVar(&monPort, "mon-port", 3300, "Monitor msgr2 port.")
-	flag.DurationVar(&interval, "poll-interval", cephactuator.MinPollInterval, "Minimum time between observation cycles (at least 5s).")
-	flag.DurationVar(&maxAge, "max-age", 30*time.Second, "Oldest observation served.")
-	flag.DurationVar(&commandTimeout, "command-timeout", 10*time.Second, "Timeout for connecting and for each Ceph command.")
-	flag.StringVar(&audience, "audience", "jita-ceph-actuator", "Token audience callers must present.")
-	flag.StringVar(&callerNS, "caller-namespace", "jita-system", "Namespace of the calling provider.")
-	flag.StringVar(&callerSA, "caller-service-account", "jita-talos-provider", "ServiceAccount of the calling provider.")
-	flag.StringVar(&callerDep, "caller-deployment", "jita-talos-provider", "Deployment of the calling provider.")
-	flag.StringVar(&callerDepUID, "caller-deployment-uid", "", "UID of the calling provider's Deployment (required).")
+	flag.StringVar(&callerDepUID, "caller-deployment-uid", "", "UID of the jita-talos-provider Deployment (required).")
+	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn, or error.")
 	flag.Parse()
 
 	var level slog.Level
@@ -71,14 +75,8 @@ func run() error {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 
-	if interval < cephactuator.MinPollInterval {
-		return fmt.Errorf("--poll-interval must be at least %s", cephactuator.MinPollInterval)
-	}
-	if maxAge < interval || maxAge > 5*time.Minute {
-		return errors.New("--max-age must be between the poll interval and 5m")
-	}
-	if commandTimeout < time.Second || commandTimeout > time.Minute {
-		return errors.New("--command-timeout must be between 1s and 1m")
+	if !cephUserRE.MatchString(cephUser) {
+		return errors.New("--ceph-user must be jita-observe or jita-observe-N")
 	}
 	policy := cephactuator.CallerPolicy{
 		Audience:       audience,
@@ -98,6 +96,15 @@ func run() error {
 	restCfg.Timeout = 10 * time.Second
 	restCfg.UserAgent = "jita-ceph-actuator"
 	kube, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		return err
+	}
+	scheme := runtime.NewScheme()
+	if err := admissionv1.AddToScheme(scheme); err != nil {
+		return err
+	}
+	// Uncached: every guard check is a live read.
+	guardReader, err := client.New(restCfg, client.Options{Scheme: scheme})
 	if err != nil {
 		return err
 	}
@@ -123,7 +130,10 @@ func run() error {
 		MonPort:            monPort,
 		FSID:               fsid,
 		Interval:           interval,
-		Log:                log.With("component", "poller"),
+		Guard: func(ctx context.Context) error {
+			return cephstatus.VerifyGuards(ctx, guardReader, "", cephUser)
+		},
+		Log: log.With("component", "poller"),
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
