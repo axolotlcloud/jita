@@ -9,3 +9,16 @@ import _ "embed"
 //
 //go:embed providers/talos/validatingadmissionpolicy.yaml
 var TalosValidatingAdmissionPolicyYAML []byte
+
+// CephActuatorAdmissionPolicyYAML embeds jita-ceph-actuator's admission
+// policies and bindings. The actuator and the provider both verify the live
+// objects match them before trusting or serving Ceph status.
+//
+//go:embed ceph-actuator/validatingadmissionpolicy.yaml
+var CephActuatorAdmissionPolicyYAML []byte
+
+// CephActuatorCephClientYAML embeds the CephClient declaring the actuator's
+// read-only CephX caps, which the live CephClient must match.
+//
+//go:embed ceph-actuator/cephclient/cephclient.yaml
+var CephActuatorCephClientYAML []byte

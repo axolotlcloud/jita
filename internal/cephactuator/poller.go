@@ -17,6 +17,9 @@ import (
 // MinPollInterval is the shortest interval between observation cycles.
 const MinPollInterval = 5 * time.Second
 
+// MaxServedAge is the oldest observation ever served.
+const MaxServedAge = 30 * time.Second
+
 // Poller runs one observation cycle at a time, never more often than
 // Interval, and keeps the latest result. Requests never start Ceph commands.
 type Poller struct {
@@ -27,7 +30,11 @@ type Poller struct {
 	EndpointsName      string
 	MonPort            int
 	// FSID is the configured cluster fsid every session must report.
-	FSID     string
+	FSID string
+	// Guard verifies the admission policies, their bindings, and the
+	// CephClient before every cycle. While it fails, no Ceph session is
+	// opened and every component carries its error. Required.
+	Guard    func(context.Context) error
 	Interval time.Duration
 	Log      *slog.Logger
 	Now      func() time.Time
@@ -97,6 +104,12 @@ func (p *Poller) Cycle(ctx context.Context) cephstatus.Status {
 func (p *Poller) observe(ctx context.Context, start time.Time) cephstatus.Status {
 	fail := func(err error) cephstatus.Status {
 		return failAll(cephstatus.Status{Cycle: cephstatus.Cycle{StartedAt: start, FinishedAt: p.now()}}, err)
+	}
+	if p.Guard == nil {
+		return fail(errors.New("no guard check is configured"))
+	}
+	if err := p.Guard(ctx); err != nil {
+		return fail(fmt.Errorf("guards not verified, so no Ceph session was opened: %w", err))
 	}
 	cm, err := p.Kube.CoreV1().ConfigMaps(p.EndpointsNamespace).Get(ctx, p.EndpointsName, metav1.GetOptions{})
 	if err != nil {

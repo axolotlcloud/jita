@@ -86,6 +86,9 @@ func EvaluateNoout(st *Status, targetHost string, allowTargetHost bool, l Limits
 	if err := l.fresh("osd map", m.Observation); err != nil {
 		return NooutUnknown, unknown("%v", err)
 	}
+	if err := m.validate(); err != nil {
+		return NooutUnknown, unknown("osd map: %v", err)
+	}
 	if targetHost == "" {
 		return NooutUnknown, unknown("no target CRUSH host")
 	}
@@ -198,17 +201,23 @@ func EvaluatePGs(st *Status, wantClean bool, l Limits) Outcome {
 	if err := l.fresh("pg dump", st.PGs.Observation); err != nil {
 		return unknown("%v", err)
 	}
+	if err := st.OSDMap.validate(); err != nil {
+		return unknown("osd map: %v", err)
+	}
 	p := &st.PGs
-	if p.ServedBy == nil {
-		return unknown("pg dump has no stable serving mgr")
+	if err := p.validate(); err != nil {
+		return unknown("pg dump: %v", err)
 	}
 	lag := l.MaxPGMapLag
 	if lag == 0 {
 		lag = 30 * time.Second
 	}
-	if p.PGMapStamp.IsZero() || p.ObservedAt.Sub(p.PGMapStamp) > lag || p.PGMapStamp.After(p.ObservedAt.Add(l.Skew)) {
+	if p.ObservedAt.Sub(p.PGMapStamp) > lag || p.PGMapStamp.After(p.ObservedAt.Add(l.Skew)) {
 		return unknown("the mgr's PG map was last updated at %s, not within %s of the pg dump at %s",
 			p.PGMapStamp.UTC().Format(time.RFC3339), lag, p.ObservedAt.UTC().Format(time.RFC3339))
+	}
+	if err := pgRowsMatchOSDMap(st); err != nil {
+		return unknown("%v", err)
 	}
 	byPool := map[int64]PoolPGs{}
 	for _, pp := range p.Pools {
@@ -260,11 +269,58 @@ func EvaluatePGs(st *Status, wantClean bool, l Limits) Outcome {
 	return pass("all %d PGs in %d pools are %s (PG map v%d, mgr gid %d)", total, len(st.OSDMap.Pools), want, p.PGMapVersion, p.ServedBy.ActiveGID)
 }
 
+// crushItemNone is CRUSH_ITEM_NONE, a missing shard in an erasure-coded
+// acting set.
+const crushItemNone = 2147483647
+
+// pgRowsMatchOSDMap ties every PG row to the OSDMap read in the same cycle.
+// Squid's mgr leaves pg_map.last_osdmap_epoch at 0 and refreshes the PG map
+// stamp without refreshing every row, so a fresh stamp alone can carry rows
+// from before an OSD went down. A row is usable only if every OSD in its
+// acting set exists and is up at the OSDMap's epoch, and it was reported at
+// or after the newest of those OSDs' up_from epochs and no later than the
+// OSDMap's epoch.
+func pgRowsMatchOSDMap(st *Status) error {
+	m := &st.OSDMap
+	osds := make(map[int64]OSD, len(m.OSDs))
+	for _, o := range m.OSDs {
+		osds[o.ID] = o
+	}
+	for _, pool := range st.PGs.Pools {
+		for _, g := range pool.Groups {
+			var newest uint64
+			for _, id := range g.Acting {
+				if id == crushItemNone {
+					continue
+				}
+				o, ok := osds[id]
+				if !ok {
+					return fmt.Errorf("pool %d: PG rows name osd.%d, which is not in the OSD map at epoch %d", pool.PoolID, id, m.Epoch)
+				}
+				if !o.Up {
+					return fmt.Errorf("pool %d: %d PG rows still act on osd.%d, which is down at OSD map epoch %d; the rows predate it", pool.PoolID, g.Count, id, m.Epoch)
+				}
+				newest = max(newest, o.UpFrom)
+			}
+			if g.MinReportedEpoch < newest {
+				return fmt.Errorf("pool %d: PG rows reported at epoch %d predate their acting OSDs' up interval from epoch %d", pool.PoolID, g.MinReportedEpoch, newest)
+			}
+			if g.MinReportedEpoch > m.Epoch {
+				return fmt.Errorf("pool %d: PG rows reported at epoch %d are newer than the OSD map at epoch %d", pool.PoolID, g.MinReportedEpoch, m.Epoch)
+			}
+		}
+	}
+	return nil
+}
+
 // EvaluateQuorum passes when every monitor in the monmap is in quorum.
 func EvaluateQuorum(st *Status, l Limits) Outcome {
 	m := &st.Monitors
 	if err := l.fresh("status", m.Observation); err != nil {
 		return unknown("%v", err)
+	}
+	if err := m.validate(); err != nil {
+		return unknown("status: %v", err)
 	}
 	if m.NumMons < 1 {
 		return unknown("status reported no monitors")
@@ -283,8 +339,8 @@ func ObserveBalancer(st *Status, l Limits) (*Balancer, error) {
 	if err := l.fresh("balancer status", st.Balancer.Observation); err != nil {
 		return nil, err
 	}
-	if st.Balancer.ServedBy == nil {
-		return nil, fmt.Errorf("balancer status has no stable serving mgr")
+	if err := st.Balancer.validate(); err != nil {
+		return nil, fmt.Errorf("balancer status: %w", err)
 	}
 	b := st.Balancer
 	return &b, nil

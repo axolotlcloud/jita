@@ -47,6 +47,9 @@ type Cycle struct {
 }
 
 // Observation is when one component's command ran, or why it has no data.
+// A component without an Error carries every one of its data fields, with
+// empty lists and maps sent as [] and {}, never omitted; Validate rejects
+// anything else.
 type Observation struct {
 	StartedAt  time.Time `json:"startedAt,omitzero"`
 	ObservedAt time.Time `json:"observedAt,omitzero"`
@@ -79,7 +82,7 @@ type Health struct {
 	Observation
 	// Status is HEALTH_OK, HEALTH_WARN, or HEALTH_ERR.
 	Status string        `json:"status,omitempty"`
-	Checks []HealthCheck `json:"checks,omitempty"`
+	Checks []HealthCheck `json:"checks"`
 }
 
 // HealthCheck is one raised health check.
@@ -101,7 +104,7 @@ type Monitors struct {
 	MonmapEpoch   uint64   `json:"monmapEpoch,omitempty"`
 	ElectionEpoch uint64   `json:"electionEpoch,omitempty"`
 	NumMons       int      `json:"numMons,omitempty"`
-	QuorumNames   []string `json:"quorumNames,omitempty"`
+	QuorumNames   []string `json:"quorumNames"`
 	QuorumAge     int64    `json:"quorumAgeSeconds,omitempty"`
 	// OSDMapEpoch is the OSDMap epoch `status` reported; the OSDMap
 	// component has its own.
@@ -113,14 +116,14 @@ type OSDMap struct {
 	Observation
 	Epoch uint64 `json:"epoch,omitempty"`
 	// Flags are the cluster-wide flags (`flags_set`).
-	Flags []string `json:"flags,omitempty"`
+	Flags []string `json:"flags"`
 	// CrushNodeFlags are per-bucket flags, by CRUSH bucket name.
-	CrushNodeFlags map[string][]string `json:"crushNodeFlags,omitempty"`
+	CrushNodeFlags map[string][]string `json:"crushNodeFlags"`
 	// DeviceClassFlags are per-device-class flags, by class name.
-	DeviceClassFlags map[string][]string `json:"deviceClassFlags,omitempty"`
-	OSDs             []OSD               `json:"osds,omitempty"`
-	Buckets          []Bucket            `json:"buckets,omitempty"`
-	Pools            []Pool              `json:"pools,omitempty"`
+	DeviceClassFlags map[string][]string `json:"deviceClassFlags"`
+	OSDs             []OSD               `json:"osds"`
+	Buckets          []Bucket            `json:"buckets"`
+	Pools            []Pool              `json:"pools"`
 }
 
 // OSD is one OSD from `osd dump`, with its CRUSH placement from `osd tree`.
@@ -129,10 +132,14 @@ type OSD struct {
 	Up bool  `json:"up"`
 	In bool  `json:"in"`
 	// State is the OSD's state set, including per-OSD flags such as noout.
-	State       []string `json:"state,omitempty"`
+	State       []string `json:"state"`
 	DeviceClass string   `json:"deviceClass,omitempty"`
 	// InTree is false for an OSD that `osd tree` lists as stray.
 	InTree bool `json:"inTree"`
+	// UpFrom is the OSDMap epoch the OSD's current up interval began;
+	// DownAt the epoch it was last marked down (0 if never).
+	UpFrom uint64 `json:"upFrom"`
+	DownAt uint64 `json:"downAt"`
 }
 
 // Bucket is one CRUSH bucket from `osd tree`.
@@ -140,7 +147,7 @@ type Bucket struct {
 	ID       int64   `json:"id"`
 	Name     string  `json:"name"`
 	Type     string  `json:"type"`
-	Children []int64 `json:"children,omitempty"`
+	Children []int64 `json:"children"`
 }
 
 // Pool is one pool from `osd dump`.
@@ -159,7 +166,7 @@ type MgrMap struct {
 	Available  bool        `json:"available"`
 	ActiveName string      `json:"activeName,omitempty"`
 	ActiveGID  uint64      `json:"activeGID,omitempty"`
-	Standbys   []MgrDaemon `json:"standbys,omitempty"`
+	Standbys   []MgrDaemon `json:"standbys"`
 }
 
 // MgrDaemon is one mgr daemon.
@@ -185,14 +192,26 @@ type PGs struct {
 	// MinReportedEpoch is the oldest OSDMap epoch any PG's stats were
 	// reported at.
 	MinReportedEpoch uint64    `json:"minReportedEpoch,omitempty"`
-	Pools            []PoolPGs `json:"pools,omitempty"`
+	Pools            []PoolPGs `json:"pools"`
 }
 
-// PoolPGs counts one pool's PGs by state string, such as "active+clean".
+// PoolPGs counts one pool's PGs by state string, such as "active+clean",
+// and by acting set, so each row can be tied to the OSDMap.
 type PoolPGs struct {
 	PoolID int64            `json:"poolID"`
 	Total  int64            `json:"total"`
 	States map[string]int64 `json:"states"`
+	Groups []PGGroup        `json:"groups"`
+}
+
+// PGGroup is the PGs of one pool that share an acting set.
+type PGGroup struct {
+	// Acting is the acting set, primary first.
+	Acting []int64 `json:"acting"`
+	Count  int64   `json:"count"`
+	// MinReportedEpoch is the oldest OSDMap epoch any of these PGs' stats
+	// were reported at.
+	MinReportedEpoch uint64 `json:"minReportedEpoch"`
 }
 
 // Balancer is `balancer status`. It is an observation only: nothing here

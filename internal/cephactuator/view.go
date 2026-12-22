@@ -14,6 +14,7 @@ const futureSkew = 2 * time.Second
 // older than maxAge, or with no observation, loses its data and carries an
 // error instead. The response gives the poll interval and maximum age.
 func servable(latest *cephstatus.Status, now time.Time, interval, maxAge time.Duration) cephstatus.Status {
+	maxAge = min(maxAge, MaxServedAge)
 	var st cephstatus.Status
 	if latest == nil {
 		st = failAll(cephstatus.Status{}, errNoObservation)

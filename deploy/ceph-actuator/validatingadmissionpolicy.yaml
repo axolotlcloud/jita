@@ -22,6 +22,7 @@ metadata:
   name: jita-ceph-actuator-writers
   annotations:
     argocd.argoproj.io/sync-wave: "-20"
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -117,7 +118,9 @@ spec:
     - name: cleanup
       expression: |-
         (request.operation == 'DELETE' && (variables.garbageCollector || variables.namespaceController)) ||
-        (variables.garbageCollector && variables.sub == '' && variables.contentUnchanged)
+        (variables.garbageCollector && variables.sub == '' && variables.contentUnchanged &&
+          variables.resource in ['apps/deployments', 'apps/replicasets', '/pods', '/services',
+            'cert-manager.io/certificates', 'cert-manager.io/certificaterequests', 'bitnami.com/sealedsecrets'])
     - name: workload
       expression: |-
         (variables.resource == '/pods' && variables.createOrUpdate && variables.replicaSetController) ||
@@ -150,16 +153,28 @@ spec:
     # them. No ServiceAccount token Secrets.
     - name: secretType
       expression: "request.operation == 'DELETE' ? '' : object.?type.orValue('Opaque')"
+    # cert-manager's temporary private keys carry its next-private-key label
+    # and are controlled by the Certificate they are named after.
+    - name: tempKeyOwner
+      expression: |-
+        variables.name.startsWith('jita-ceph-actuator-tls-') ? 'jita-ceph-actuator-tls' :
+          (variables.name.startsWith('jita-ceph-actuator-ca-') ? 'jita-ceph-actuator-ca' : '')
+    - name: tempKeyOwned
+      expression: |-
+        request.operation == 'DELETE' || (
+          object.metadata.?labels.orValue({})[?'cert-manager.io/next-private-key'].orValue('') == 'true' &&
+          object.metadata.?ownerReferences.orValue([]).exists_one(r,
+            r.?controller.orValue(false) && r.apiVersion == 'cert-manager.io/v1' &&
+            r.kind == 'Certificate' && r.name == variables.tempKeyOwner))
     - name: secrets
       expression: |-
         variables.resource == '/secrets' && variables.write && (
           (variables.sealedSecrets && variables.name == 'jita-ceph-actuator-keyring' &&
             variables.secretType in ['', 'Opaque']) ||
-          (variables.certManager &&
-            (variables.name in ['jita-ceph-actuator-ca', 'jita-ceph-actuator-tls'] ||
-              variables.name.startsWith('jita-ceph-actuator-ca-') ||
-              variables.name.startsWith('jita-ceph-actuator-tls-')) &&
-            variables.secretType in ['', 'Opaque', 'kubernetes.io/tls']))
+          (variables.certManager && variables.name in ['jita-ceph-actuator-ca', 'jita-ceph-actuator-tls'] &&
+            variables.secretType in ['', 'kubernetes.io/tls']) ||
+          (variables.certManager && variables.tempKeyOwner != '' && variables.tempKeyOwned &&
+            variables.secretType in ['', 'Opaque']))
     - name: sealed
       expression: |-
         (variables.resource == 'bitnami.com/sealedsecrets' && variables.write && variables.argo) ||
@@ -189,6 +204,7 @@ metadata:
   name: jita-ceph-actuator-writers
   annotations:
     argocd.argoproj.io/sync-wave: "-20"
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
 spec:
   policyName: jita-ceph-actuator-writers
   validationActions:
@@ -200,6 +216,7 @@ metadata:
   name: jita-ceph-actuator-template
   annotations:
     argocd.argoproj.io/sync-wave: "-20"
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -256,6 +273,41 @@ spec:
           variables.owners[0].kind == 'ReplicaSet' &&
           variables.owners[0].name.startsWith('jita-ceph-actuator-'))
       message: "a Pod must be created by a jita-ceph-actuator ReplicaSet"
+    - expression: |-
+        variables.c.?args.orValue([]).all(a,
+          a.matches('^--ceph-fsid=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') ||
+          a.matches('^--caller-deployment-uid=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') ||
+          a.matches('^--ceph-user=jita-observe(-[0-9]+)?$') ||
+          a.matches('^--log-level=(debug|info|warn|error)$')) &&
+        variables.c.?args.orValue([]).exists_one(a, a.startsWith('--ceph-fsid=')) &&
+        variables.c.?args.orValue([]).exists_one(a, a.startsWith('--caller-deployment-uid=')) &&
+        variables.c.?env.orValue([]).size() == 0 && variables.c.?envFrom.orValue([]).size() == 0 &&
+        !has(variables.c.workingDir) && !variables.c.?stdin.orValue(false) && !variables.c.?tty.orValue(false)
+      message: "the container takes only --ceph-fsid, --caller-deployment-uid, --ceph-user, and --log-level, and no environment"
+    - expression: |-
+        variables.spec.?securityContext.?runAsUser.orValue(0) == 65532 &&
+        variables.spec.?securityContext.?runAsGroup.orValue(0) == 65532 &&
+        variables.spec.?securityContext.?fsGroup.orValue(0) == 65532 &&
+        variables.spec.?securityContext.?supplementalGroups.orValue([]).size() == 0 &&
+        !has(variables.spec.securityContext.seLinuxOptions) && !has(variables.spec.securityContext.windowsOptions) &&
+        variables.c.?securityContext.?runAsUser.orValue(65532) == 65532 &&
+        variables.c.?securityContext.?runAsGroup.orValue(65532) == 65532 &&
+        !variables.c.?securityContext.?seLinuxOptions.hasValue() &&
+        !variables.c.?securityContext.?windowsOptions.hasValue() &&
+        variables.c.?securityContext.?seccompProfile.?type.orValue('RuntimeDefault') == 'RuntimeDefault' &&
+        variables.spec.?hostAliases.orValue([]).size() == 0 &&
+        (variables.kind != 'Pod' || request.operation != 'CREATE' || !has(variables.spec.nodeName))
+      message: "the Pod runs as 65532:65532 with no extra groups, SELinux or Windows options, host aliases, or preset node"
+    - expression: |-
+        variables.spec.?volumes.orValue([]).all(v,
+          (v.name == 'keyring' && v.secret.?items.orValue([]).size() == 1 &&
+            v.secret.items[0].key == 'keyring' && v.secret.items[0].path == 'keyring') ||
+          (v.name == 'tls' && v.secret.?items.orValue([]).size() == 2 &&
+            v.secret.items.exists(i, i.key == 'tls.crt' && i.path == 'tls.crt') &&
+            v.secret.items.exists(i, i.key == 'tls.key' && i.path == 'tls.key')) ||
+          (v.name == 'kube-api-access' &&
+            v.projected.sources.all(s, !has(s.serviceAccountToken) || s.serviceAccountToken.path == 'token')))
+      message: "the keyring and certificate volumes project exactly their files"
     - expression: "variables.template.metadata.?labels.orValue({})[?'app.kubernetes.io/name'].orValue('') == 'jita-ceph-actuator'"
       message: "the Pod template must carry app.kubernetes.io/name: jita-ceph-actuator"
     - expression: |-
@@ -328,7 +380,92 @@ metadata:
   name: jita-ceph-actuator-template
   annotations:
     argocd.argoproj.io/sync-wave: "-20"
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
 spec:
   policyName: jita-ceph-actuator-template
+  validationActions:
+    - Deny
+---
+# Pins what may be issued in the namespace: the two Issuers, the CA and
+# serving Certificates (names, issuers, Secret names, and the one DNS SAN),
+# and which Issuer and Certificate a CertificateRequest may reference. The
+# CSR in a CertificateRequest can't be inspected here; only cert-manager may
+# create one, and only from these Certificates.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jita-ceph-actuator-certificates
+  annotations:
+    argocd.argoproj.io/sync-wave: "-20"
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: jita-ceph-actuator
+    resourceRules:
+      - apiGroups: ["cert-manager.io"]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: ["issuers", "certificates", "certificaterequests"]
+  variables:
+    - name: kind
+      expression: "request.kind.kind"
+    - name: issuer
+      expression: |-
+        {'jita-ceph-actuator-ca': 'jita-ceph-actuator-selfsigned', 'jita-ceph-actuator-tls': 'jita-ceph-actuator-ca'}
+    - name: ref
+      expression: "variables.kind in ['Certificate', 'CertificateRequest'] ? object.spec.issuerRef : {}"
+    - name: certName
+      expression: |-
+        variables.kind == 'Certificate' ? object.metadata.name :
+          (variables.kind == 'CertificateRequest' ?
+            object.metadata.?annotations.orValue({})[?'cert-manager.io/certificate-name'].orValue('') : '')
+  validations:
+    - expression: |-
+        variables.kind != 'Issuer' ||
+        (object.metadata.name == 'jita-ceph-actuator-selfsigned' && has(object.spec.selfSigned) &&
+          !has(object.spec.ca) && !has(object.spec.acme) && !has(object.spec.vault) && !has(object.spec.venafi)) ||
+        (object.metadata.name == 'jita-ceph-actuator-ca' && has(object.spec.ca) &&
+          object.spec.ca.secretName == 'jita-ceph-actuator-ca' &&
+          !has(object.spec.selfSigned) && !has(object.spec.acme) && !has(object.spec.vault) && !has(object.spec.venafi))
+      message: "only the two shipped Issuers may exist: a self-signed root and the CA Issuer backed by jita-ceph-actuator-ca"
+    - expression: |-
+        !(variables.kind in ['Certificate', 'CertificateRequest']) || (
+          variables.certName in variables.issuer &&
+          variables.ref.?group.orValue('cert-manager.io') == 'cert-manager.io' &&
+          variables.ref.?kind.orValue('Issuer') == 'Issuer' &&
+          variables.ref.name == variables.issuer[variables.certName])
+      message: "a Certificate or CertificateRequest must be one of the two shipped certificates, issued by its shipped Issuer"
+    - expression: |-
+        variables.kind != 'Certificate' || (
+          object.spec.secretName == object.metadata.name &&
+          object.spec.?ipAddresses.orValue([]).size() == 0 &&
+          object.spec.?uris.orValue([]).size() == 0 &&
+          object.spec.?emailAddresses.orValue([]).size() == 0 &&
+          !has(object.spec.secretTemplate) && !has(object.spec.keystores) &&
+          (object.metadata.name == 'jita-ceph-actuator-ca' ?
+            (object.spec.?isCA.orValue(false) && object.spec.?dnsNames.orValue([]).size() == 0) :
+            (!object.spec.?isCA.orValue(false) &&
+              object.spec.?dnsNames.orValue([]) == ['jita-ceph-actuator.jita-ceph-actuator.svc'] &&
+              object.spec.?usages.orValue([]) == ['server auth', 'digital signature'])))
+      message: "the CA Certificate is a CA with no names; the serving Certificate names only jita-ceph-actuator.jita-ceph-actuator.svc, for server auth"
+    - expression: |-
+        variables.kind != 'CertificateRequest' || (
+          object.spec.?isCA.orValue(false) == (variables.certName == 'jita-ceph-actuator-ca') &&
+          object.metadata.?ownerReferences.orValue([]).exists_one(r,
+            r.?controller.orValue(false) && r.kind == 'Certificate' && r.name == variables.certName))
+      message: "a CertificateRequest must be controlled by the Certificate it is for"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jita-ceph-actuator-certificates
+  annotations:
+    argocd.argoproj.io/sync-wave: "-20"
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
+spec:
+  policyName: jita-ceph-actuator-certificates
   validationActions:
     - Deny

@@ -157,7 +157,8 @@ func TestPollerCycle(t *testing.T) {
 		return &Poller{
 			Runner: r, Kube: kube, EndpointsNamespace: "rook-ceph", EndpointsName: "rook-ceph-mon-endpoints",
 			MonPort: 3300, FSID: fixtureFSID, Interval: MinPollInterval,
-			Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Guard: func(context.Context) error { return nil },
 		}
 	}
 	cm := &corev1.ConfigMap{
