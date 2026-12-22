@@ -1,0 +1,128 @@
+# The actuator's API access: TokenReview, reads that pin its one caller, and
+# Rook's monitor endpoints. It has no Secret verbs; its keyring and serving
+# certificate are kubelet-mounted volumes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-ceph-actuator-tokenreview
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+rules:
+  - apiGroups:
+      - authentication.k8s.io
+    resources:
+      - tokenreviews
+    verbs:
+      - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jita-ceph-actuator-tokenreview
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jita-ceph-actuator-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: jita-ceph-actuator
+    namespace: jita-ceph-actuator
+---
+# Reads that tie a caller's token to the provider workload: its
+# ServiceAccount (live UID), its Pod, the Pod's ReplicaSet, and the pinned
+# Deployment.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-ceph-actuator-caller
+  namespace: jita-system
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts
+    resourceNames:
+      - jita-talos-provider
+    verbs:
+      - get
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+  - apiGroups:
+      - apps
+    resources:
+      - replicasets
+    verbs:
+      - get
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - jita-talos-provider
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-ceph-actuator-caller
+  namespace: jita-system
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-ceph-actuator-caller
+subjects:
+  - kind: ServiceAccount
+    name: jita-ceph-actuator
+    namespace: jita-ceph-actuator
+---
+# Monitor addresses, read by name. They are locators only: CephX mutual
+# authentication and the fsid check decide which cluster answered.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-ceph-actuator-mon-endpoints
+  namespace: rook-ceph
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - rook-ceph-mon-endpoints
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-ceph-actuator-mon-endpoints
+  namespace: rook-ceph
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-ceph-actuator-mon-endpoints
+subjects:
+  - kind: ServiceAccount
+    name: jita-ceph-actuator
+    namespace: jita-ceph-actuator

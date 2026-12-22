@@ -1,0 +1,10 @@
+# Lets jita-talos-provider read jita-ceph-actuator's status. Add it to the
+# provider overlay under components:, together with the CA certificate the
+# provider pins (a ConfigMap jita-ceph-actuator-ca in jita-system with key
+# ca.crt, copied once from the actuator's CA; see docs/ceph-actuator.md).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - rbac.yaml
+patches:
+  - path: deployment-patch.yaml

@@ -7,3 +7,12 @@ target "default" {
   dockerfile = "Dockerfile"
   platforms  = ["linux/amd64", "linux/arm64"]
 }
+
+// jita-ceph-actuator's image: the Ceph v19.2.3 base plus the actuator binary.
+target "ceph-actuator" {
+  inherits   = ["docker-metadata-action"]
+  context    = "."
+  dockerfile = "Dockerfile"
+  target     = "ceph-actuator"
+  platforms  = ["linux/amd64", "linux/arm64"]
+}
