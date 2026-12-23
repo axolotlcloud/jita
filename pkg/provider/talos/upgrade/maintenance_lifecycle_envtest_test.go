@@ -3,6 +3,7 @@ package upgrade
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -979,6 +980,59 @@ func TestMaintenanceLifecycleEnvtest(t *testing.T) {
 			t.Fatalf("request phase=%s record=%+v", cf.Status.Phase, rec)
 		}
 		s.runUntil(resumed, "finalizer removal", func(u *v1alpha1.TalosUpgrade) bool { return len(u.Finalizers) == 0 })
+	})
+
+	t.Run("a committed clear writes no other TalosUpgrade with writes off after the receipt ack", func(t *testing.T) {
+		s, r, cf := heldForClear(t, "cfackoff")
+		crashed := false
+		r.retireCut = func(stage string) error {
+			if stage == "acked" && !crashed {
+				crashed = true
+				return errors.New("crash")
+			}
+			return nil
+		}
+		for i := 0; i < 5 && !crashed; i++ {
+			s.heartbeat()
+			_, _ = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cf)})
+		}
+		if !crashed {
+			t.Fatal("never reached the acked cut")
+		}
+		s.refresh()
+		before := s.tu.DeepCopy()
+		if run := maintenanceRun(before); run.LeaseReleasedAt == nil || run.CompletedAt != nil {
+			t.Fatalf("run at the cut = %+v", run)
+		}
+		// Restart with writes off and reconcile the clear first.
+		off := s.reconciler()
+		off.MaintenanceWrites = false
+		for range 3 {
+			s.heartbeat()
+			if _, err := off.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cf)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.refresh()
+		if s.tu.ResourceVersion != before.ResourceVersion || !reflect.DeepEqual(s.tu.Status, before.Status) {
+			t.Fatalf("the clear wrote the target with writes off: rv %s -> %s", before.ResourceVersion, s.tu.ResourceVersion)
+		}
+		// The target finishes its own status without a Lease write, and keeps
+		// its finalizer until writes are on and the request has its record.
+		leaseRV := s.leaseObj().ResourceVersion
+		s.runUntil(off, "target completes its own status", func(u *v1alpha1.TalosUpgrade) bool { return maintenanceRun(u).CompletedAt != nil })
+		if len(s.tu.Finalizers) == 0 || s.leaseObj().ResourceVersion != leaseRV {
+			t.Fatalf("writes off: finalizers=%v lease rv %s -> %s", s.tu.Finalizers, leaseRV, s.leaseObj().ResourceVersion)
+		}
+		on := s.reconciler()
+		s.reconcileNamed(on, cf.Name)
+		if err := admin.Get(ctx, client.ObjectKeyFromObject(cf), cf); err != nil {
+			t.Fatal(err)
+		}
+		if rec := leaseClearRecord(cf); cf.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || rec == nil || rec.CompletedAt == nil {
+			t.Fatalf("request phase=%s record=%+v", cf.Status.Phase, rec)
+		}
+		s.runUntil(on, "finalizer removal", func(u *v1alpha1.TalosUpgrade) bool { return len(u.Finalizers) == 0 })
 	})
 
 	t.Run("ClearMaintenanceLease waits with writes disabled and for its checkpoint", func(t *testing.T) {

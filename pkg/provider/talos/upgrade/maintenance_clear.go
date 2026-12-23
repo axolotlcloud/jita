@@ -510,6 +510,15 @@ func (r *Reconciler) completeLeaseClear(ctx context.Context, u, target *v1alpha1
 			return err
 		}
 	}
+	// Driving the target's release or completion writes another
+	// TalosUpgrade's status, so it needs the write flag even when the Lease
+	// needs no further write. With the flag off the target's own reconcile
+	// may still finish its own status.
+	if run.CompletedAt == nil {
+		if err := r.requireWrites(ctx, nil); err != nil {
+			return err
+		}
+	}
 	var err error
 	switch {
 	case run.CompletedAt != nil:
