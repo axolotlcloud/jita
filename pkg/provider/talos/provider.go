@@ -781,6 +781,17 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 	if tu.Status.AccessRequestUID != req.UID {
 		return nil
 	}
+	// A maintenance run and a ClearMaintenanceLease own their terminal
+	// outcome. Revocation stops their authority: in-flight requests are
+	// cancelled, and every later send, claim, or commit re-verifies the grant.
+	// Only their own state machines end them, after reconciling a held
+	// reservation or an exact commit that revocation must not hide.
+	if tu.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance || tu.Spec.Operation == v1alpha1.TalosOperationClearMaintenanceLease {
+		if p.OnRevokeUpgrade != nil && req.UID != "" {
+			p.OnRevokeUpgrade(tu.UID, req.UID)
+		}
+		return nil
+	}
 	if tu.Status.Phase.IsTerminal() {
 		return nil
 	}

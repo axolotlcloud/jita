@@ -369,7 +369,10 @@ type TalosMaintenanceLeaseClearRecord struct {
 	LeaseUID         types.UID   `json:"leaseUID"`
 	Epoch            int64       `json:"epoch"`
 	EvidenceDigest   string      `json:"evidenceDigest"`
-	AuthorizedAt     metav1.Time `json:"authorizedAt"`
+	// JournalResourceVersion is the target revision the evidence was
+	// re-verified against and the authorization was written on.
+	JournalResourceVersion string      `json:"journalResourceVersion"`
+	AuthorizedAt           metav1.Time `json:"authorizedAt"`
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 }

@@ -1,12 +1,17 @@
 package talos
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
@@ -323,5 +328,41 @@ func TestMaintenanceHoldsLeaseAndClearFenceKind(t *testing.T) {
 	plainWithLease.Status.ClearFence = leaseCF.Status.ClearFence.DeepCopy()
 	if _, err := ComputeUpgradePlan(plainWithLease, plainClearCfg); err == nil {
 		t.Error("a plain ClearFence digest accepted maintenance Lease evidence")
+	}
+}
+
+// TestRevokeLeavesMaintenanceOutcomesToTheirExecutor: revocation cancels a
+// NodeMaintenance run's or ClearMaintenanceLease's in-flight work but never
+// writes their status, so it cannot hide a held reservation or an exact
+// commit.
+func TestRevokeLeavesMaintenanceOutcomesToTheirExecutor(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []v1alpha1.TalosUpgradeOperation{v1alpha1.TalosOperationNodeMaintenance, v1alpha1.TalosOperationClearMaintenanceLease} {
+		tu := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: "m", Namespace: "jita", UID: "tu-m"},
+			Spec:       v1alpha1.TalosUpgradeSpec{Operation: op},
+			Status: v1alpha1.TalosUpgradeStatus{
+				Phase: v1alpha1.TalosUpgradePhaseRunning, AccessRequestName: "ar", AccessRequestUID: "ar-uid",
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.TalosUpgrade{}).WithObjects(tu).Build()
+		p := New(Options{UpgradeNamespace: "jita"})
+		p.Client, p.APIReader = c, c
+		revoked := 0
+		p.OnRevokeUpgrade = func(types.UID, types.UID) { revoked++ }
+		ar := &v1alpha1.AccessRequest{ObjectMeta: metav1.ObjectMeta{Name: "ar", Namespace: "jita", UID: "ar-uid"}}
+		if err := p.Revoke(context.Background(), ar, ControllerGrantRef("jita", tu.Name, tu.UID)); err != nil {
+			t.Fatal(err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseRunning || revoked != 1 {
+			t.Errorf("%s: phase %s, revoke callbacks %d", op, got.Status.Phase, revoked)
+		}
 	}
 }

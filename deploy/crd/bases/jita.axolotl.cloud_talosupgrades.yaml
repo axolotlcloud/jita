@@ -752,6 +752,11 @@ spec:
                         type: integer
                       evidenceDigest:
                         type: string
+                      journalResourceVersion:
+                        description: |-
+                          JournalResourceVersion is the target revision the evidence was
+                          re-verified against and the authorization was written on.
+                        type: string
                       leaseUID:
                         description: |-
                           UID is a type that holds unique ID values, including UUIDs.  Because we
@@ -770,6 +775,7 @@ spec:
                     - authorizedAt
                     - epoch
                     - evidenceDigest
+                    - journalResourceVersion
                     - leaseUID
                     - targetUpgrade
                     - targetUpgradeUID
