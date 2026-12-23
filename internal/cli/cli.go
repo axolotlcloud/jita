@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -71,10 +72,11 @@ type App struct {
 
 	Now func() time.Time
 
-	// releaseRetryTimeout and releaseRetryBaseDelay override release retry
-	// timing in tests.
+	// releaseRetryTimeout, releaseRetryBaseDelay, and releaseAttemptTimeout
+	// override release retry timing in tests.
 	releaseRetryTimeout   time.Duration
 	releaseRetryBaseDelay time.Duration
+	releaseAttemptTimeout time.Duration
 }
 
 func (a *App) now() time.Time {
@@ -441,9 +443,10 @@ const (
 	releaseRetryTimeout   = 60 * time.Second
 	releaseRetryBaseDelay = time.Second
 	releaseRetryMaxDelay  = 10 * time.Second
+	releaseAttemptTimeout = 15 * time.Second
 )
 
-func (a *App) releaseRetrySettings() (timeout, delay time.Duration) {
+func (a *App) releaseRetrySettings() (timeout, delay, attemptTimeout time.Duration) {
 	timeout = a.releaseRetryTimeout
 	if timeout <= 0 {
 		timeout = releaseRetryTimeout
@@ -452,11 +455,15 @@ func (a *App) releaseRetrySettings() (timeout, delay time.Duration) {
 	if delay <= 0 {
 		delay = releaseRetryBaseDelay
 	}
-	return timeout, delay
+	attemptTimeout = a.releaseAttemptTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = releaseAttemptTimeout
+	}
+	return timeout, delay, attemptTimeout
 }
 
 func (a *App) releaseRequest(ctx context.Context, c client.Client, name string, skipIfTerminal bool) (alreadyReleased bool, err error) {
-	timeout, delay := a.releaseRetrySettings()
+	timeout, delay, attemptTimeout := a.releaseRetrySettings()
 	retryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -472,7 +479,9 @@ func (a *App) releaseRequest(ctx context.Context, c client.Client, name string, 
 			return false, retryCtx.Err()
 		}
 
-		already, err := a.tryReleaseRequest(retryCtx, c, name, skipIfTerminal)
+		attemptCtx, cancelAttempt := context.WithTimeout(retryCtx, attemptTimeout)
+		already, err := a.tryReleaseRequest(attemptCtx, c, name, skipIfTerminal)
+		cancelAttempt()
 		if err == nil {
 			return already, nil
 		}
@@ -525,7 +534,7 @@ func (a *App) tryReleaseRequest(ctx context.Context, c client.Client, name strin
 // later attempt. NotFound and already-released requests are handled before
 // retrying; permanent admission and validation rejections stop immediately.
 func isTransientReleaseError(err error) bool {
-	if err == nil || apierrors.IsNotFound(err) {
+	if err == nil || apierrors.IsNotFound(err) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	if apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsConflict(err) ||
@@ -541,16 +550,32 @@ func isTransientReleaseError(err error) bool {
 	}
 	// A freshly restarted kube-apiserver can reject writes until its
 	// ValidatingAdmissionPolicy has loaded the AccessCatalog paramKind.
-	msg := err.Error()
-	if strings.Contains(msg, "failed to configure policy") ||
-		strings.Contains(msg, "failed to find resource referenced by paramKind") {
+	if apierrors.IsForbidden(err) &&
+		strings.Contains(err.Error(), "failed to configure policy: failed to find resource referenced by paramKind") {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
 	}
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	for _, errno := range []error{
+		syscall.ECONNREFUSED,
+		syscall.ECONNRESET,
+		syscall.ECONNABORTED,
+		syscall.EPIPE,
+		syscall.ETIMEDOUT,
+		syscall.EAGAIN,
+		syscall.ENETUNREACH,
+		syscall.EHOSTUNREACH,
+	} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
 }
 
 func releaseWarning(name string, err error) string {
@@ -653,7 +678,9 @@ func (a *App) newRunCmd() *cobra.Command {
 				if !shouldRelease {
 					return
 				}
-				if _, relErr := a.releaseRequest(context.Background(), c, ar.Name, true); relErr != nil {
+				relCtx, stopReleaseSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+				defer stopReleaseSignals()
+				if _, relErr := a.releaseRequest(relCtx, c, ar.Name, true); relErr != nil {
 					_, _ = fmt.Fprintln(a.Stderr, releaseWarning(ar.Name, relErr))
 				}
 			}()

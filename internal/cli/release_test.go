@@ -2,8 +2,11 @@ package cli
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
+	"io"
 	"net"
+	"net/url"
 	"strings"
 	"syscall"
 	"testing"
@@ -159,10 +162,14 @@ func TestReleaseDoesNotRetryNotFound(t *testing.T) {
 	scheme := releaseTestScheme(t)
 
 	t.Run("missing request on get", func(t *testing.T) {
-		var patches int
+		var gets, patches int
 		c := fake.NewClientBuilder().
 			WithScheme(scheme).
 			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					gets++
+					return c.Get(ctx, key, obj, opts...)
+				},
 				Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
 					patches++
 					return nil
@@ -178,6 +185,9 @@ func TestReleaseDoesNotRetryNotFound(t *testing.T) {
 		_, err := app.releaseRequest(context.Background(), c, "pod-exec-missing", true)
 		if !apierrors.IsNotFound(err) {
 			t.Fatalf("releaseRequest() error = %v, want NotFound", err)
+		}
+		if gets != 1 {
+			t.Fatalf("get calls = %d, want 1", gets)
 		}
 		if patches != 0 {
 			t.Fatalf("patch calls = %d, want 0", patches)
@@ -269,7 +279,7 @@ func TestReleaseSkipsAlreadyReleasedAndTerminal(t *testing.T) {
 	}
 }
 
-func TestReleaseStopsWhenContextCancelled(t *testing.T) {
+func TestReleaseStopsWhenContextCancelledDuringAttempt(t *testing.T) {
 	scheme := releaseTestScheme(t)
 	const name = "pod-exec-cancel"
 	ar := releaseTestRequest(name)
@@ -304,6 +314,170 @@ func TestReleaseStopsWhenContextCancelled(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("releaseRequest() took %s after cancellation", elapsed)
+	}
+}
+
+func TestReleaseStopsWhenContextCancelledDuringBackoff(t *testing.T) {
+	scheme := releaseTestScheme(t)
+	const name = "pod-exec-cancel-backoff"
+	ar := releaseTestRequest(name)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls int
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(ar).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+				calls++
+				time.AfterFunc(50*time.Millisecond, cancel)
+				return apierrors.NewServiceUnavailable("restarting")
+			},
+		}).
+		Build()
+
+	app := &App{
+		Namespace:             "jita",
+		releaseRetryTimeout:   5 * time.Second,
+		releaseRetryBaseDelay: 2 * time.Second,
+	}
+	start := time.Now()
+	_, err := app.releaseRequest(ctx, c, name, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("releaseRequest() error = %v, want context.Canceled", err)
+	}
+	if calls != 1 {
+		t.Fatalf("patch calls = %d, want 1", calls)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("releaseRequest() took %s during backoff cancellation", elapsed)
+	}
+}
+
+func TestReleaseRetryObservesAlreadyReleased(t *testing.T) {
+	scheme := releaseTestScheme(t)
+	const name = "pod-exec-lost-response"
+	ar := releaseTestRequest(name)
+
+	var gets, patches int
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(ar).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				gets++
+				return c.Get(ctx, key, obj, opts...)
+			},
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				patches++
+				if patches > 1 {
+					return errors.New("unexpected second patch after request was already released")
+				}
+				if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				return io.ErrUnexpectedEOF
+			},
+		}).
+		Build()
+
+	app := &App{
+		Namespace:             "jita",
+		releaseRetryTimeout:   2 * time.Second,
+		releaseRetryBaseDelay: time.Millisecond,
+	}
+	already, err := app.releaseRequest(context.Background(), c, name, true)
+	if err != nil {
+		t.Fatalf("releaseRequest() error = %v, want success after observing release", err)
+	}
+	if !already {
+		t.Fatalf("releaseRequest() alreadyReleased = false, want true")
+	}
+	if gets != 2 {
+		t.Fatalf("get calls = %d, want 2", gets)
+	}
+	if patches != 1 {
+		t.Fatalf("patch calls = %d, want 1", patches)
+	}
+}
+
+func TestReleaseRetriesAfterPerAttemptTimeout(t *testing.T) {
+	scheme := releaseTestScheme(t)
+	const name = "pod-exec-attempt-timeout"
+	ar := releaseTestRequest(name)
+
+	var calls int
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(ar).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				calls++
+				if calls == 1 {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+
+	app := &App{
+		Namespace:             "jita",
+		releaseRetryTimeout:   time.Second,
+		releaseRetryBaseDelay: time.Millisecond,
+		releaseAttemptTimeout: 20 * time.Millisecond,
+	}
+	already, err := app.releaseRequest(context.Background(), c, name, true)
+	if err != nil {
+		t.Fatalf("releaseRequest() error = %v, want success after attempt timeout", err)
+	}
+	if already {
+		t.Fatalf("releaseRequest() alreadyReleased = true, want false")
+	}
+	if calls != 2 {
+		t.Fatalf("patch calls = %d, want 2", calls)
+	}
+}
+
+func TestIsTransientReleaseError(t *testing.T) {
+	resource := schema.GroupResource{Group: "jita.axolotl.cloud", Resource: "accessrequests"}
+	policyErr := "failed to configure policy: failed to find resource referenced by paramKind jita.axolotl.cloud/v1alpha1, Kind=AccessCatalog"
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "not found", err: apierrors.NewNotFound(resource, "pod-exec"), want: false},
+		{name: "rbac forbidden", err: apierrors.NewForbidden(resource, "pod-exec", errors.New("requester does not match")), want: false},
+		{name: "policy compile forbidden", err: apierrors.NewForbidden(resource, "pod-exec", errors.New("failed to configure policy: CEL compilation failed")), want: false},
+		{name: "policy phrase non-forbidden", err: errors.New(policyErr), want: false},
+		{name: "policy paramKind forbidden", err: apierrors.NewForbidden(resource, "pod-exec", errors.New(policyErr)), want: true},
+		{name: "service unavailable", err: apierrors.NewServiceUnavailable("restarting"), want: true},
+		{name: "internal error", err: apierrors.NewInternalError(errors.New("internal")), want: true},
+		{name: "timeout", err: apierrors.NewTimeoutError("timeout", 1), want: true},
+		{name: "server timeout", err: apierrors.NewServerTimeout(resource, "patch", 1), want: true},
+		{name: "conflict", err: apierrors.NewConflict(resource, "pod-exec", errors.New("conflict")), want: true},
+		{name: "too many requests", err: apierrors.NewTooManyRequests("busy", 1), want: true},
+		{name: "eof", err: io.EOF, want: true},
+		{name: "unexpected eof", err: io.ErrUnexpectedEOF, want: true},
+		{name: "connection refused", err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, want: true},
+		{name: "connection reset", err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, want: true},
+		{name: "dns timeout", err: &net.DNSError{Err: "timeout", Name: "example.invalid", IsTimeout: true}, want: true},
+		{name: "context deadline", err: context.DeadlineExceeded, want: true},
+		{name: "context canceled", err: context.Canceled, want: false},
+		{name: "url canceled", err: &url.Error{Op: "Patch", URL: "https://example.invalid", Err: context.Canceled}, want: false},
+		{name: "x509 unknown authority", err: x509.UnknownAuthorityError{}, want: false},
+		{name: "url x509 unknown authority", err: &url.Error{Op: "Patch", URL: "https://example.invalid", Err: x509.UnknownAuthorityError{}}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTransientReleaseError(tc.err); got != tc.want {
+				t.Fatalf("isTransientReleaseError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }
 
