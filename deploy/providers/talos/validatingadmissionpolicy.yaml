@@ -29,6 +29,17 @@ spec:
       expression: "request.userInfo.username == variables.controllerUsername"
     - name: fenceFinalizer
       expression: "'jita.axolotl.cloud/talos-upgrade-fence'"
+    - name: maintenanceFinalizer
+      expression: "'jita.axolotl.cloud/talos-maintenance'"
+    # oldRunOpen is true while a node maintenance run has not completed. Its
+    # journal is the only record of a held Lease epoch, so no writer, including
+    # a controller predating node maintenance whose typed status write drops
+    # unknown fields, may remove it.
+    - name: oldRunOpen
+      expression: |-
+        request.operation == 'UPDATE' &&
+        oldObject.?status.?nodeMaintenance.?run.hasValue() &&
+        !oldObject.status.nodeMaintenance.run.?completedAt.hasValue()
     - name: requesterUsername
       expression: |-
         has(object.spec.requester)
@@ -51,6 +62,24 @@ spec:
       message: "non-controller callers may not set ownerReferences on TalosUpgrade"
     - expression: "!variables.isStatus || variables.isController"
       message: "only jita-talos-provider may update TalosUpgrade status"
+    - expression: "!variables.isUpdate || variables.isController || (variables.maintenanceFinalizer in object.metadata.?finalizers.orValue([])) == (variables.maintenanceFinalizer in oldObject.metadata.?finalizers.orValue([]))"
+      message: "non-controller callers may not add or remove the jita maintenance finalizer on TalosUpgrade"
+    - expression: |-
+        !variables.isUpdate || !variables.oldRunOpen ||
+        !(variables.maintenanceFinalizer in oldObject.metadata.?finalizers.orValue([])) ||
+        variables.maintenanceFinalizer in object.metadata.?finalizers.orValue([])
+      message: "the jita maintenance finalizer stays until the maintenance run completes"
+    - expression: |-
+        !variables.isStatus || !variables.oldRunOpen || (
+          object.?status.?nodeMaintenance.?run.hasValue() &&
+          object.status.nodeMaintenance.run.epoch == oldObject.status.nodeMaintenance.run.epoch &&
+          object.status.nodeMaintenance.run.lease == oldObject.status.nodeMaintenance.run.lease &&
+          object.status.nodeMaintenance.run.incarnation == oldObject.status.nodeMaintenance.run.incarnation &&
+          object.status.nodeMaintenance.?plan == oldObject.status.nodeMaintenance.?plan &&
+          size(object.status.nodeMaintenance.run.?intents.orValue([])) >= size(oldObject.status.nodeMaintenance.run.?intents.orValue([])) &&
+          size(object.status.nodeMaintenance.run.?dirty.orValue([])) >= size(oldObject.status.nodeMaintenance.run.?dirty.orValue([]))
+        )
+      message: "an open maintenance run's journal, Lease epoch, and plan may not be removed or replaced"
     - expression: "!variables.isCreate || object.spec.operation != 'NodeMaintenance' || (has(object.spec.nodeMaintenance) && object.spec.nodeMaintenance.procedure in ['node-maintenance-rehearsal/v1'])"
       message: "a NodeMaintenance TalosUpgrade must name a procedure this release implements (node-maintenance-rehearsal/v1)"
 ---

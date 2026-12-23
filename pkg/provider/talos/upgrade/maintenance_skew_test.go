@@ -39,11 +39,11 @@ func operationEnum(t *testing.T, path string) []string {
 // legacy Reboot.
 func TestNodeMaintenanceIsUnknownToOlderSchemas(t *testing.T) {
 	old := operationEnum(t, filepath.Join("testdata", "talosupgrades-v0.4.1.yaml"))
-	if len(old) == 0 || slices.Contains(old, `"NodeMaintenance"`) {
+	if len(old) == 0 || slices.Contains(old, `"NodeMaintenance"`) || slices.Contains(old, `"ClearMaintenanceLease"`) {
 		t.Fatalf("released schema enum = %v", old)
 	}
 	cur := operationEnum(t, filepath.Join("..", "..", "..", "..", "deploy", "crd", "bases", "jita.axolotl.cloud_talosupgrades.yaml"))
-	if !slices.Contains(cur, `"NodeMaintenance"`) {
+	if !slices.Contains(cur, `"NodeMaintenance"`) || !slices.Contains(cur, `"ClearMaintenanceLease"`) {
 		t.Fatalf("current schema enum = %v", cur)
 	}
 	// A plain Reboot TalosUpgrade never takes the maintenance route, and a

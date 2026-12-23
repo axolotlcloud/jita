@@ -625,7 +625,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	// A NodeMaintenance TalosUpgrade never reaches a Talos executor, and a
-	// ClearFence of a maintenance Lease never reaches the dispatch-fence path.
+	// ClearMaintenanceLease never reaches the dispatch-fence path.
 	if u.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance || u.Spec.NodeMaintenance != nil || isMaintenanceLeaseClear(&u) {
 		return r.refuseMaintenance(ctx, &u)
 	}
@@ -1085,7 +1085,8 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 
 	for i := range list.Items {
 		other := &list.Items[i]
-		if other.UID == u.UID || other.Spec.Operation == v1alpha1.TalosOperationClearFence {
+		if other.UID == u.UID || other.Spec.Operation == v1alpha1.TalosOperationClearFence ||
+			other.Spec.Operation == v1alpha1.TalosOperationClearMaintenanceLease {
 			continue
 		}
 		if other.Spec.Operation == v1alpha1.TalosOperationEtcdSnapshot && controllerutil.ContainsFinalizer(other, TalosUpgradeFinalizer) {
@@ -2152,7 +2153,7 @@ func (r *Reconciler) reconcileClearFenceEvidence(ctx context.Context, u *v1alpha
 		}
 		return ctrl.Result{}, err
 	}
-	if err := talos.ValidateClearFenceTargetKind(u, &target); err != nil {
+	if err := talos.ValidatePlainClearFenceTarget(&target); err != nil {
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 		u.Status.Message = truncateMessage(err.Error())
 		if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
@@ -2530,7 +2531,7 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 			return r.persistFailure(ctx, u, fmt.Errorf("target TalosUpgrade %s/%s UID %q does not match approved evidence UID %q",
 				target.Namespace, target.Name, target.UID, u.Status.ClearFence.TargetUpgradeUID))
 		}
-		if err := talos.ValidateClearFenceTargetKind(u, &target); err != nil {
+		if err := talos.ValidatePlainClearFenceTarget(&target); err != nil {
 			return r.persistFailure(ctx, u, err)
 		}
 		if target.Status.FenceCleared != nil {

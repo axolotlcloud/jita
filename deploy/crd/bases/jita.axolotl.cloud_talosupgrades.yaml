@@ -69,24 +69,6 @@ spec:
                   TalosUpgrade in the same namespace after human review of read-only
                   evidence. ClearFence never calls any mutating Talos RPC.
                 properties:
-                  maintenanceLease:
-                    description: |-
-                      MaintenanceLease retires the exact held maintenance Lease epoch of the
-                      target instead of a Talos dispatch fence. It requires a ClearFence grant
-                      with config.nodeMaintenance.clearLease.
-                    properties:
-                      epoch:
-                        format: int64
-                        minimum: 1
-                        type: integer
-                      leaseUID:
-                        maxLength: 64
-                        minLength: 1
-                        type: string
-                    required:
-                    - epoch
-                    - leaseUID
-                    type: object
                   targetUpgrade:
                     description: |-
                       TargetUpgrade is the name of the fenced TalosUpgrade in the same
@@ -96,6 +78,31 @@ spec:
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                 required:
+                - targetUpgrade
+                type: object
+              clearMaintenanceLease:
+                description: ClearMaintenanceLease configures a ClearMaintenanceLease
+                  operation.
+                properties:
+                  epoch:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  leaseUID:
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  targetUpgrade:
+                    description: |-
+                      TargetUpgrade is the held NodeMaintenance TalosUpgrade in the same
+                      namespace.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                required:
+                - epoch
+                - leaseUID
                 - targetUpgrade
                 type: object
               etcdSnapshot:
@@ -146,6 +153,7 @@ spec:
                 - ClearFence
                 - Rollback
                 - NodeMaintenance
+                - ClearMaintenanceLease
                 type: string
               reboot:
                 description: Reboot configures a rolling node reboot (default or powercycle).
@@ -325,6 +333,14 @@ spec:
                 !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
                 && !has(self.clearFence) && !has(self.rollback) && has(self.nodes)
                 && size(self.nodes) == 1)
+            - message: clearMaintenanceLease is required for and only allowed with
+                operation ClearMaintenanceLease
+              rule: has(self.clearMaintenanceLease) == (self.operation == 'ClearMaintenanceLease')
+            - message: ClearMaintenanceLease forbids nodes and other operation blocks
+              rule: self.operation != 'ClearMaintenanceLease' || (!has(self.upgradeOS)
+                && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
+                && !has(self.clearFence) && !has(self.rollback) && !has(self.nodeMaintenance)
+                && (!has(self.nodes) || size(self.nodes) == 0))
           status:
             description: |-
               TalosUpgradeStatus records authorization binding, per-node progress, and
@@ -550,6 +566,7 @@ spec:
                     - ClearFence
                     - Rollback
                     - NodeMaintenance
+                    - ClearMaintenanceLease
                     type: string
                   targetPhase:
                     description: TalosUpgradePhase is the lifecycle state of a TalosUpgrade.
@@ -720,6 +737,43 @@ spec:
                 description: NodeMaintenance records a node maintenance run's plan
                   and journal.
                 properties:
+                  leaseClear:
+                    description: LeaseClear is set on a ClearMaintenanceLease once
+                      it commits a release.
+                    properties:
+                      authorizedAt:
+                        format: date-time
+                        type: string
+                      completedAt:
+                        format: date-time
+                        type: string
+                      epoch:
+                        format: int64
+                        type: integer
+                      evidenceDigest:
+                        type: string
+                      leaseUID:
+                        description: |-
+                          UID is a type that holds unique ID values, including UUIDs.  Because we
+                          don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                          intent and helps make sure that UIDs and names do not get conflated.
+                        type: string
+                      targetUpgrade:
+                        type: string
+                      targetUpgradeUID:
+                        description: |-
+                          UID is a type that holds unique ID values, including UUIDs.  Because we
+                          don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                          intent and helps make sure that UIDs and names do not get conflated.
+                        type: string
+                    required:
+                    - authorizedAt
+                    - epoch
+                    - evidenceDigest
+                    - leaseUID
+                    - targetUpgrade
+                    - targetUpgradeUID
+                    type: object
                   plan:
                     description: |-
                       TalosMaintenancePlan is the read-only plan gathered before approval. Every
@@ -1014,6 +1068,35 @@ spec:
                       TalosMaintenanceRun is the provider-owned journal and retirement record of
                       an armed maintenance run.
                     properties:
+                      claimAbandoned:
+                        description: |-
+                          ClaimAbandoned records that the journaled claim can never commit, in
+                          the same status write that ends the run. A run with this record never
+                          claims again.
+                        properties:
+                          at:
+                            format: date-time
+                            type: string
+                          leaseResourceVersion:
+                            description: |-
+                              LeaseResourceVersion is the Lease revision that proves the claim can no
+                              longer commit (the fence write's result or the observed revision).
+                            type: string
+                          outcome:
+                            description: TalosMaintenanceClaimOutcome says why a journaled
+                              claim can never commit.
+                            enum:
+                            - NotSubmitted
+                            - Fenced
+                            type: string
+                          reason:
+                            maxLength: 512
+                            type: string
+                        required:
+                        - at
+                        - outcome
+                        - reason
+                        type: object
                       claimLeaseResourceVersion:
                         description: |-
                           ClaimLeaseResourceVersion is the exact Lease revision the claim was
@@ -1060,6 +1143,19 @@ spec:
                               - Uncordon
                               - Evict
                               type: string
+                            baselinePods:
+                              description: |-
+                                BaselinePods lists the live Pods of an evicted Pod's owner, journaled
+                                before the eviction is sent. The replacement for this eviction must be
+                                a Pod outside this list and distinct from every other eviction's.
+                              items:
+                                description: |-
+                                  UID is a type that holds unique ID values, including UUIDs.  Because we
+                                  don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                                  intent and helps make sure that UIDs and names do not get conflated.
+                                type: string
+                              maxItems: 64
+                              type: array
                             incarnation:
                               description: Incarnation is the provider process that
                                 last moved the intent.
@@ -1165,9 +1261,10 @@ spec:
                         type: integer
                       releaseAuthorized:
                         description: |-
-                          ReleaseAuthorized is the immutable commit point of a ClearFence of this
-                          run's Lease. Once set, only exact-epoch completion from durable Lease
-                          proof follows, independent of the ClearFence's approval.
+                          ReleaseAuthorized is the immutable commit point of a
+                          ClearMaintenanceLease of this run's Lease. Once set, only exact-epoch
+                          completion from durable Lease proof follows, independent of that
+                          request's approval.
                         properties:
                           accessRequestName:
                             type: string
@@ -1191,11 +1288,25 @@ spec:
                           epoch:
                             format: int64
                             type: integer
+                          evidenceDigest:
+                            description: |-
+                              EvidenceDigest is the SHA-256 of the settlement evidence that was
+                              re-verified against this run's journal in the same write.
+                            type: string
+                          journalResourceVersion:
+                            description: |-
+                              JournalResourceVersion is the target revision the evidence was
+                              re-verified against; the authorization was written on exactly it.
+                            type: string
                           leaseUID:
                             description: |-
                               UID is a type that holds unique ID values, including UUIDs.  Because we
                               don't ONLY use UUIDs, this is an alias to string.  Being a type captures
                               intent and helps make sure that UIDs and names do not get conflated.
+                            type: string
+                          planDigest:
+                            description: PlanDigest is the approved plan digest of
+                              the ClearMaintenanceLease.
                             type: string
                         required:
                         - accessRequestName
@@ -1204,7 +1315,10 @@ spec:
                         - clearFence
                         - clearFenceUID
                         - epoch
+                        - evidenceDigest
+                        - journalResourceVersion
                         - leaseUID
+                        - planDigest
                         type: object
                       retiringAt:
                         description: |-

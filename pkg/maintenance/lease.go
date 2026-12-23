@@ -63,7 +63,45 @@ var (
 	ErrNoReleaseProof = errors.New("no proof that the maintenance Lease epoch was released")
 	// ErrMalformedHolder means the holder fields disagree with each other.
 	ErrMalformedHolder = errors.New("maintenance Lease holder is malformed")
+	// ErrClaimNotApplied means a claim definitely did not commit: it was
+	// refused before submission, or the API server rejected it.
+	ErrClaimNotApplied = errors.New("maintenance Lease claim was not applied")
 )
+
+// NotApplied reports whether an API error is a definitive refusal: the
+// request did not change the object. Timeouts, transport errors, and server
+// errors are ambiguous and return false.
+func NotApplied(err error) bool {
+	return apierrors.IsConflict(err) || apierrors.IsForbidden(err) || apierrors.IsInvalid(err) ||
+		apierrors.IsBadRequest(err) || apierrors.IsNotFound(err) || apierrors.IsMethodNotSupported(err) ||
+		apierrors.IsUnauthorized(err)
+}
+
+// CheckClaimable reports whether h could claim the Lease at revision l: it is
+// free, its holder fields are well formed, the window is open, and the next
+// epoch is h's. Every refusal wraps ErrClaimNotApplied.
+func CheckClaimable(l *coordinationv1.Lease, h Holder) (int64, error) {
+	if cur, held, err := HolderOf(l); held {
+		if err != nil {
+			return 0, fmt.Errorf("%w: %w", ErrClaimNotApplied, err)
+		}
+		return 0, fmt.Errorf("%w: %w by %s (epoch %d)", ErrClaimNotApplied, ErrLeaseHeld, cur.Upgrade, cur.Epoch)
+	}
+	if l.Annotations[AnnotationWindow] != WindowOpen {
+		return 0, fmt.Errorf("%w: %w", ErrClaimNotApplied, ErrWindowClosed)
+	}
+	epoch := transitions(l) + 1
+	if epoch > math.MaxInt32 {
+		return 0, fmt.Errorf("%w: maintenance Lease transition count overflow", ErrClaimNotApplied)
+	}
+	if h.Epoch != 0 && h.Epoch != epoch {
+		return 0, fmt.Errorf("%w: %w: expected epoch %d, Lease is at %d", ErrClaimNotApplied, ErrLeaseHeld, h.Epoch, epoch)
+	}
+	if h.Incarnation == "" {
+		return 0, fmt.Errorf("%w: claim needs an incarnation", ErrClaimNotApplied)
+	}
+	return epoch, nil
+}
 
 // LeaseRef identifies the shared Lease by name and UID.
 type LeaseRef struct {
@@ -135,30 +173,17 @@ func Get(ctx context.Context, r client.Reader, ref LeaseRef) (*coordinationv1.Le
 // the Lease revision l the caller read and journaled, and returns the claimed
 // epoch: the Lease's new transition count. The holder persists until Release;
 // there is no duration, because expiry of the authorizing grant stops new
-// writes but must not release a reservation.
+// writes but must not release a reservation. An error wrapping
+// ErrClaimNotApplied means the claim definitely did not commit; any other
+// error leaves the outcome unknown.
 func Claim(ctx context.Context, c client.Client, l *coordinationv1.Lease, h Holder, now time.Time) (int64, error) {
 	l = l.DeepCopy()
-	if cur, held, err := HolderOf(l); held {
-		if err != nil {
-			return 0, err
-		}
-		return 0, fmt.Errorf("%w by %s (epoch %d)", ErrLeaseHeld, cur.Upgrade, cur.Epoch)
-	}
-	if l.Annotations[AnnotationWindow] != WindowOpen {
-		return 0, ErrWindowClosed
-	}
-	epoch := transitions(l) + 1
-	if epoch > math.MaxInt32 {
-		return 0, errors.New("maintenance Lease transition count overflow")
-	}
-	if h.Epoch != 0 && h.Epoch != epoch {
-		return 0, fmt.Errorf("%w: expected epoch %d, Lease is at %d", ErrLeaseHeld, h.Epoch, epoch)
-	}
-	if h.Incarnation == "" {
-		return 0, errors.New("claim needs an incarnation")
+	epoch, err := CheckClaimable(l, h)
+	if err != nil {
+		return 0, err
 	}
 	id := string(h.UpgradeUID)
-	tr := int32(epoch) //nolint:gosec // bounded by math.MaxInt32 above
+	tr := int32(epoch) //nolint:gosec // bounded by math.MaxInt32 in CheckClaimable
 	at := metav1.NewMicroTime(now)
 	l.Spec.HolderIdentity = &id
 	l.Spec.LeaseTransitions = &tr
@@ -171,6 +196,9 @@ func Claim(ctx context.Context, c client.Client, l *coordinationv1.Lease, h Hold
 	ann[AnnotationIncarnation] = h.Incarnation
 	l.Annotations = ann
 	if err := c.Update(ctx, l); err != nil {
+		if NotApplied(err) {
+			return 0, fmt.Errorf("%w: %w", ErrClaimNotApplied, err)
+		}
 		return 0, fmt.Errorf("claim maintenance Lease: %w", err)
 	}
 	return epoch, nil
@@ -191,32 +219,38 @@ func ClaimSettled(l *coordinationv1.Lease, ref LeaseRef, testedRV string, uid ty
 }
 
 // Fence makes a claim submitted against revision testedRV impossible to
-// commit by writing that same revision first. It returns nil when the claim
-// is fenced, by this write or because the revision already moved.
-func Fence(ctx context.Context, c client.Client, r client.Reader, ref LeaseRef, testedRV string, uid types.UID, epoch int64) error {
+// commit by writing that same revision first, and returns the Lease revision
+// that proves it. The fence value names the tested revision, so the write
+// always changes the object; a successful update that left the revision at
+// testedRV is not a fence and returns an error. A missing or replaced Lease
+// fences the claim with an empty revision.
+func Fence(ctx context.Context, c client.Client, r client.Reader, ref LeaseRef, testedRV string, uid types.UID, epoch int64) (string, error) {
 	l, err := getLease(ctx, r, ref)
 	if errors.Is(err, ErrLeaseReplaced) {
-		return nil
+		return "", nil
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	if HeldBy(l, uid, epoch) {
-		return fmt.Errorf("%w: the claim committed", ErrLeaseHeld)
+		return "", fmt.Errorf("%w: the claim committed", ErrLeaseHeld)
 	}
 	if l.ResourceVersion != testedRV {
-		return nil
+		return l.ResourceVersion, nil
 	}
 	ann := maps.Clone(l.Annotations)
 	if ann == nil {
 		ann = map[string]string{}
 	}
-	ann[AnnotationFence] = fmt.Sprintf("%s/%d", uid, epoch)
+	ann[AnnotationFence] = fmt.Sprintf("%s/%d/%s", uid, epoch, testedRV)
 	l.Annotations = ann
 	if err := c.Update(ctx, l); err != nil {
-		return fmt.Errorf("fence maintenance Lease claim: %w", err)
+		return "", fmt.Errorf("fence maintenance Lease claim: %w", err)
 	}
-	return nil
+	if l.ResourceVersion == "" || l.ResourceVersion == testedRV {
+		return "", fmt.Errorf("fence maintenance Lease claim: the update on revision %s did not produce a new revision", testedRV)
+	}
+	return l.ResourceVersion, nil
 }
 
 // Verify checks that the Lease is held by exactly h, including the

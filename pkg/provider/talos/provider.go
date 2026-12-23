@@ -269,6 +269,11 @@ func (p *Provider) validateControllerRequest(ctx context.Context, req *v1alpha1.
 			return err
 		}
 	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationClearMaintenanceLease {
+		if err := p.validateLeaseClearTarget(ctx, &tu, provider.ErrRejected); err != nil {
+			return err
+		}
+	}
 	if tu.Spec.Operation == v1alpha1.TalosOperationRollback {
 		if err := p.validateRollbackTarget(ctx, &tu, cfg, provider.ErrRejected); err != nil {
 			return err
@@ -330,7 +335,7 @@ func (p *Provider) validateClearFenceTarget(ctx context.Context, tu *v1alpha1.Ta
 	if target.Status.FenceCleared != nil && target.Status.FenceCleared.ClearedByUID == tu.UID {
 		return nil
 	}
-	if err := ValidateClearFenceTargetKind(tu, &target); err != nil {
+	if err := ValidatePlainClearFenceTarget(&target); err != nil {
 		return fmt.Errorf("%w: %w", sentinel, err)
 	}
 	if !HasActiveFence(&target) {
@@ -340,6 +345,36 @@ func (p *Provider) validateClearFenceTarget(ctx context.Context, tu *v1alpha1.Ta
 	if !IsFenceTargetEligible(&target) {
 		return fmt.Errorf("%w: ClearFence target TalosUpgrade %s/%s must be terminal (Failed or Cancelled) or deleting before clearing its fence (current phase: %q)",
 			sentinel, target.Namespace, target.Name, target.Status.Phase)
+	}
+	return nil
+}
+
+func (p *Provider) validateLeaseClearTarget(ctx context.Context, tu *v1alpha1.TalosUpgrade, sentinel error) error {
+	if tu.Status.Phase == v1alpha1.TalosUpgradePhaseSucceeded {
+		return nil
+	}
+	spec := tu.Spec.ClearMaintenanceLease
+	if spec == nil || spec.TargetUpgrade == "" {
+		return fmt.Errorf("%w: ClearMaintenanceLease requires spec.clearMaintenanceLease.targetUpgrade", sentinel)
+	}
+	var target v1alpha1.TalosUpgrade
+	key := types.NamespacedName{Namespace: tu.Namespace, Name: spec.TargetUpgrade}
+	if err := p.reader().Get(ctx, key, &target); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: ClearMaintenanceLease target TalosUpgrade %s/%s not found", sentinel, key.Namespace, key.Name)
+		}
+		return err
+	}
+	if tu.Status.ClearFence != nil && target.UID != tu.Status.ClearFence.TargetUpgradeUID {
+		return fmt.Errorf("%w: ClearMaintenanceLease target TalosUpgrade %s/%s UID %q does not match gathered evidence UID %q",
+			sentinel, target.Namespace, target.Name, target.UID, tu.Status.ClearFence.TargetUpgradeUID)
+	}
+	if nm := target.Status.NodeMaintenance; nm != nil && nm.Run != nil && nm.Run.ReleaseAuthorized != nil &&
+		nm.Run.ReleaseAuthorized.ClearFenceUID == tu.UID {
+		return nil
+	}
+	if err := ValidateLeaseClearTarget(tu, &target); err != nil {
+		return fmt.Errorf("%w: %w", sentinel, err)
 	}
 	return nil
 }
@@ -390,7 +425,7 @@ func ValidateUpgradeBinding(tu *v1alpha1.TalosUpgrade, req *v1alpha1.AccessReque
 	// initial pre-approval validation without a plan digest, while still
 	// requiring full evidence and planDigest binding as soon as any approval
 	// or authorization exists.
-	if tu.Spec.Operation == v1alpha1.TalosOperationClearFence &&
+	if (tu.Spec.Operation == v1alpha1.TalosOperationClearFence || tu.Spec.Operation == v1alpha1.TalosOperationClearMaintenanceLease) &&
 		tu.Status.ClearFence == nil &&
 		len(req.Status.Approvals) == 0 &&
 		tu.Status.AccessRequestUID == "" {
@@ -663,6 +698,11 @@ func (p *Provider) grantController(ctx context.Context, gctx provider.GrantConte
 	}
 	if tu.Spec.Operation == v1alpha1.TalosOperationClearFence {
 		if err := p.validateClearFenceTarget(ctx, &tu, provider.ErrPermanent); err != nil {
+			return err
+		}
+	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationClearMaintenanceLease {
+		if err := p.validateLeaseClearTarget(ctx, &tu, provider.ErrPermanent); err != nil {
 			return err
 		}
 	}

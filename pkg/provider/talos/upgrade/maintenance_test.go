@@ -27,10 +27,9 @@ func TestMaintenanceIsRefusedWithoutAnyTalosCall(t *testing.T) {
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "clear", Namespace: "jita", UID: "tu-2"},
 			Spec: v1alpha1.TalosUpgradeSpec{
-				Operation: v1alpha1.TalosOperationClearFence,
-				ClearFence: &v1alpha1.TalosClearFenceSpec{
-					TargetUpgrade:    "rehearse",
-					MaintenanceLease: &v1alpha1.TalosMaintenanceLeaseTarget{LeaseUID: "lease", Epoch: 1},
+				Operation: v1alpha1.TalosOperationClearMaintenanceLease,
+				ClearMaintenanceLease: &v1alpha1.TalosClearMaintenanceLeaseSpec{
+					TargetUpgrade: "rehearse", LeaseUID: "lease", Epoch: 1,
 				},
 			},
 		},
@@ -68,7 +67,7 @@ func TestRefusalKeepsAHeldRunAcrossBackout(t *testing.T) {
 	ctx := context.Background()
 	now := metav1.Now()
 	held := &v1alpha1.TalosUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "held", Namespace: "jita", UID: "tu-3", Finalizers: []string{TalosUpgradeFinalizer}},
+		ObjectMeta: metav1.ObjectMeta{Name: "held", Namespace: "jita", UID: "tu-3", Finalizers: []string{TalosUpgradeFinalizer, MaintenanceFinalizer}},
 		Spec: v1alpha1.TalosUpgradeSpec{
 			Operation:       v1alpha1.TalosOperationNodeMaintenance,
 			Nodes:           []string{"w1"},
@@ -91,7 +90,45 @@ func TestRefusalKeepsAHeldRunAcrossBackout(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "jita", Name: "held"}, &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Finalizers) != 1 || got.Status.NodeMaintenance.Run.State != v1alpha1.TalosMaintenanceHeldUnknown {
+	if len(got.Finalizers) != 2 || got.Status.NodeMaintenance.Run.State != v1alpha1.TalosMaintenanceHeldUnknown {
 		t.Fatalf("held run changed: finalizers=%v run=%+v", got.Finalizers, got.Status.NodeMaintenance.Run)
+	}
+}
+
+// TestRefusalRemovesOnlyACompletedRunsFinalizer: a run whose journal is not
+// complete keeps the maintenance finalizer even when it no longer holds the
+// Lease; a completed run's is removed.
+func TestRefusalRemovesOnlyACompletedRunsFinalizer(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.Now()
+	mk := func(name string, run *v1alpha1.TalosMaintenanceRun) *v1alpha1.TalosUpgrade {
+		return &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "jita", UID: types.UID(name), Finalizers: []string{MaintenanceFinalizer}},
+			Spec: v1alpha1.TalosUpgradeSpec{
+				Operation:       v1alpha1.TalosOperationNodeMaintenance,
+				Nodes:           []string{"w1"},
+				NodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{Procedure: v1alpha1.TalosMaintenanceRehearsalV1},
+			},
+			Status: v1alpha1.TalosUpgradeStatus{
+				Phase:           v1alpha1.TalosUpgradePhaseFailed,
+				NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Run: run},
+			},
+		}
+	}
+	released := mk("released", &v1alpha1.TalosMaintenanceRun{State: v1alpha1.TalosMaintenanceRetiring, ClaimedAt: &now, LeaseReleasedAt: &now, Epoch: 1})
+	done := mk("done", &v1alpha1.TalosMaintenanceRun{State: v1alpha1.TalosMaintenanceCompleted, ClaimedAt: &now, LeaseReleasedAt: &now, CompletedAt: &now, Epoch: 1})
+	c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithStatusSubresource(&v1alpha1.TalosUpgrade{}).WithObjects(released, done).Build()
+	r := &Reconciler{Client: c, APIReader: c, ClientFactory: &fakeTalosCluster{}}
+	for name, want := range map[string]int{"released": 1, "done": 0} {
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "jita", Name: name}}); err != nil {
+			t.Fatal(err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "jita", Name: name}, &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Finalizers) != want {
+			t.Errorf("%s: finalizers %v, want %d", name, got.Finalizers, want)
+		}
 	}
 }

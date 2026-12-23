@@ -354,13 +354,18 @@ func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig)
 			cfg.AllowPowercycle || cfg.MaxSnapshotBytes != 0 {
 			return fmt.Errorf("grant %q with operation %s forbids upgrade/reboot/snapshot config fields", grant.Name, cfg.Operation)
 		}
+	case v1alpha1.TalosOperationClearMaintenanceLease:
+		if cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil || cfg.MaxVersion != "" ||
+			cfg.AllowPowercycle || cfg.RequireFullQuorum != nil || cfg.MaxSnapshotBytes != 0 {
+			return fmt.Errorf("grant %q with operation %s forbids upgrade/reboot/snapshot config fields", grant.Name, cfg.Operation)
+		}
 	case v1alpha1.TalosOperationNodeMaintenance:
 		if cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil || cfg.MaxVersion != "" ||
 			cfg.AllowPowercycle || cfg.MaxSnapshotBytes != 0 {
 			return fmt.Errorf("grant %q with operation %s forbids upgrade/reboot/snapshot config fields", grant.Name, cfg.Operation)
 		}
 	default:
-		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback, NodeMaintenance}, got %q",
+		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback, NodeMaintenance, ClearMaintenanceLease}, got %q",
 			grant.Name, ModeController, cfg.Operation)
 	}
 	return validateMaintenanceConfig(grant.Name, cfg)
@@ -484,6 +489,20 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 	case v1alpha1.TalosOperationNodeMaintenance:
 		if tu.Spec.NodeMaintenance == nil || len(tu.Spec.Nodes) != 1 {
 			return errors.New("NodeMaintenance requires spec.nodeMaintenance and exactly one node")
+		}
+	case v1alpha1.TalosOperationClearMaintenanceLease:
+		cl := tu.Spec.ClearMaintenanceLease
+		if cl == nil || cl.TargetUpgrade == "" || cl.LeaseUID == "" || cl.Epoch < 1 {
+			return errors.New("ClearMaintenanceLease requires spec.clearMaintenanceLease with targetUpgrade, leaseUID, and epoch")
+		}
+		if len(tu.Spec.Nodes) != 0 || tu.Spec.ClearFence != nil || tu.Spec.NodeMaintenance != nil {
+			return errors.New("ClearMaintenanceLease forbids spec.nodes and other operation blocks")
+		}
+		if errs := validation.IsDNS1123Subdomain(cl.TargetUpgrade); len(errs) > 0 {
+			return fmt.Errorf("invalid ClearMaintenanceLease targetUpgrade %q: %s", cl.TargetUpgrade, strings.Join(errs, "; "))
+		}
+		if cl.TargetUpgrade == tu.Name {
+			return errors.New("ClearMaintenanceLease cannot target itself")
 		}
 	default:
 		return fmt.Errorf("unsupported TalosUpgrade operation %q", tu.Spec.Operation)
@@ -893,10 +912,13 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 		} else {
 			cpNode = allNames[0]
 		}
-	case v1alpha1.TalosOperationClearFence:
+	case v1alpha1.TalosOperationClearFence, v1alpha1.TalosOperationClearMaintenanceLease:
+		// A ClearMaintenanceLease never calls Talos; its plan still binds the
+		// grant's configured endpoints so approval and authorization compare
+		// the same resolved plan.
 		allNames := SortedEndpointNames(cfg.Endpoints)
 		if len(allNames) == 0 {
-			return nil, errors.New("ClearFence requires at least one configured endpoint")
+			return nil, fmt.Errorf("%s requires at least one configured endpoint", tu.Spec.Operation)
 		}
 		nodes = make([]canonicalPlanNode, 0, len(allNames))
 		for _, n := range allNames {
@@ -1032,15 +1054,18 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 			EtcdHealth:       ev.EtcdHealth,
 			Nodes:            evNodes,
 		}
-		if lease := tu.Spec.ClearFence.MaintenanceLease; lease != nil {
-			cl, err := canonicalizeClearLease(lease, ev.Maintenance)
-			if err != nil {
-				return nil, err
-			}
-			canon.ClearLease = cl
-		} else if ev.Maintenance != nil {
-			return nil, errors.New("ClearFence evidence carries maintenance Lease evidence without spec.clearFence.maintenanceLease")
+		if ev.Maintenance != nil {
+			return nil, errors.New("ClearFence evidence carries maintenance Lease evidence; a maintenance Lease is cleared only by ClearMaintenanceLease")
 		}
+	case v1alpha1.TalosOperationClearMaintenanceLease:
+		if tu.Spec.ClearMaintenanceLease == nil {
+			return nil, errors.New("ClearMaintenanceLease requires spec.clearMaintenanceLease")
+		}
+		cl, err := canonicalizeClearLease(tu.Spec.ClearMaintenanceLease, tu.Status.ClearFence)
+		if err != nil {
+			return nil, err
+		}
+		canon.ClearLease = cl
 	case v1alpha1.TalosOperationRollback:
 		if tu.Spec.Rollback == nil || tu.Spec.Rollback.TargetUpgrade == "" || tu.Spec.Rollback.ToVersion == "" {
 			return nil, errors.New("rollback requires spec.rollback.targetUpgrade and spec.rollback.toVersion")

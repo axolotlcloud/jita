@@ -38,7 +38,7 @@ func TestMaintenanceGrantConfigValidation(t *testing.T) {
 	if _, err := ParseConfig(maintenanceGrant(t, "NodeMaintenance", validMaintenance(), nil)); err != nil {
 		t.Fatalf("valid maintenance grant: %v", err)
 	}
-	if _, err := ParseConfig(maintenanceGrant(t, "ClearFence", map[string]any{"clearLease": true}, nil)); err != nil {
+	if _, err := ParseConfig(maintenanceGrant(t, "ClearMaintenanceLease", nil, nil)); err != nil {
 		t.Fatalf("valid clear-lease grant: %v", err)
 	}
 	with := func(k string, v any) map[string]any {
@@ -60,10 +60,12 @@ func TestMaintenanceGrantConfigValidation(t *testing.T) {
 		{"unknown procedure", maintenanceGrant(t, "NodeMaintenance", with("procedures", []string{"node-maintenance/v1"}), nil), "unsupported procedure"},
 		{"no conflicting grants", maintenanceGrant(t, "NodeMaintenance", with("conflictingGrants", nil), nil), "conflictingGrants"},
 		{"conflicting self", maintenanceGrant(t, "NodeMaintenance", with("conflictingGrants", []string{"node-rehearsal"}), nil), "itself"},
-		{"clearLease on NodeMaintenance", maintenanceGrant(t, "NodeMaintenance", with("clearLease", true), nil), "clearLease"},
+		{"clearLease on NodeMaintenance", maintenanceGrant(t, "NodeMaintenance", with("clearLease", true), nil), "unknown field"},
 		{"powercycle", maintenanceGrant(t, "NodeMaintenance", validMaintenance(), map[string]any{"allowPowercycle": true}), "forbids upgrade/reboot/snapshot"},
 		{"on Reboot", maintenanceGrant(t, "Reboot", validMaintenance(), nil), "forbids config.nodeMaintenance"},
-		{"ClearFence with procedures", maintenanceGrant(t, "ClearFence", map[string]any{"clearLease": true, "procedures": []string{"node-maintenance-rehearsal/v1"}}, nil), "only config.nodeMaintenance.clearLease"},
+		{"ClearFence with a maintenance block", maintenanceGrant(t, "ClearFence", map[string]any{}, nil), "forbids config.nodeMaintenance"},
+		{"ClearMaintenanceLease with a maintenance block", maintenanceGrant(t, "ClearMaintenanceLease", validMaintenance(), nil), "forbids config.nodeMaintenance"},
+		{"ClearMaintenanceLease with powercycle", maintenanceGrant(t, "ClearMaintenanceLease", nil, map[string]any{"allowPowercycle": true}), "forbids upgrade/reboot/snapshot"},
 		{"unknown key", maintenanceGrant(t, "NodeMaintenance", with("execute", true), nil), "unknown field"},
 	}
 	for _, tc := range bad {
@@ -235,25 +237,40 @@ func TestMaintenanceHoldsLeaseAndClearFenceKind(t *testing.T) {
 	if !HasActiveFence(tu) {
 		t.Fatal("fenceCleared alone released a maintenance Lease")
 	}
+	if err := ValidatePlainClearFenceTarget(tu); err == nil {
+		t.Error("a plain ClearFence may clear a maintenance run")
+	}
 	plainCF := &v1alpha1.TalosUpgrade{Spec: v1alpha1.TalosUpgradeSpec{
 		Operation: v1alpha1.TalosOperationClearFence, ClearFence: &v1alpha1.TalosClearFenceSpec{TargetUpgrade: "rehearse"},
 	}}
-	if err := ValidateClearFenceTargetKind(plainCF, tu); err == nil {
-		t.Error("a plain ClearFence may clear a maintenance run")
+	leaseCF := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "clear", Namespace: "jita", UID: "cml-1"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Operation: v1alpha1.TalosOperationClearMaintenanceLease,
+			ClearMaintenanceLease: &v1alpha1.TalosClearMaintenanceLeaseSpec{
+				TargetUpgrade: "rehearse", LeaseUID: "lease", Epoch: 3,
+			},
+		},
 	}
-	leaseCF := plainCF.DeepCopy()
-	leaseCF.Spec.ClearFence.MaintenanceLease = &v1alpha1.TalosMaintenanceLeaseTarget{LeaseUID: "lease", Epoch: 3}
-	if err := ValidateClearFenceTargetKind(leaseCF, tu); err != nil {
-		t.Errorf("matching ClearFence-for-Lease: %v", err)
+	if err := ValidateLeaseClearTarget(leaseCF, tu); err != nil {
+		t.Errorf("matching ClearMaintenanceLease: %v", err)
 	}
-	leaseCF.Spec.ClearFence.MaintenanceLease.Epoch = 2
-	if err := ValidateClearFenceTargetKind(leaseCF, tu); err == nil {
-		t.Error("ClearFence-for-Lease matched another epoch")
+	if err := ValidateLeaseClearTarget(plainCF, tu); err == nil {
+		t.Error("a plain ClearFence passed as a ClearMaintenanceLease")
 	}
-	leaseCF.Spec.ClearFence.MaintenanceLease.Epoch = 3
+	leaseCF.Spec.ClearMaintenanceLease.Epoch = 2
+	if err := ValidateLeaseClearTarget(leaseCF, tu); err == nil {
+		t.Error("ClearMaintenanceLease matched another epoch")
+	}
+	leaseCF.Spec.ClearMaintenanceLease.Epoch = 3
 	tu.Status.NodeMaintenance.Run.State = v1alpha1.TalosMaintenanceRunning
-	if err := ValidateClearFenceTargetKind(leaseCF, tu); err == nil {
-		t.Error("ClearFence-for-Lease cleared a run that is not held")
+	if err := ValidateLeaseClearTarget(leaseCF, tu); err == nil {
+		t.Error("ClearMaintenanceLease cleared a run that is not held")
+	}
+	reboot := tu.DeepCopy()
+	reboot.Spec.Operation = v1alpha1.TalosOperationReboot
+	if err := ValidateLeaseClearTarget(leaseCF, reboot); err == nil {
+		t.Error("ClearMaintenanceLease targeted a Reboot")
 	}
 	released := metav1.Now()
 	tu.Status.NodeMaintenance.Run.LeaseReleasedAt = &released
@@ -261,7 +278,7 @@ func TestMaintenanceHoldsLeaseAndClearFenceKind(t *testing.T) {
 		t.Error("released Lease still fences")
 	}
 
-	clearCfg, err := ParseConfig(maintenanceGrant(t, "ClearFence", map[string]any{"clearLease": true}, nil))
+	clearCfg, err := ParseConfig(maintenanceGrant(t, "ClearMaintenanceLease", nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,12 +287,41 @@ func TestMaintenanceHoldsLeaseAndClearFenceKind(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := ValidateUpgradeAgainstConfig(leaseCF, plainClearCfg, ""); err == nil {
-		t.Error("a plain ClearFence grant authorized ClearFence-for-Lease")
+		t.Error("a plain ClearFence grant authorized ClearMaintenanceLease")
 	}
 	if err := ValidateUpgradeAgainstConfig(plainCF, clearCfg, ""); err == nil {
-		t.Error("a clear-lease grant authorized a plain ClearFence")
+		t.Error("a ClearMaintenanceLease grant authorized a plain ClearFence")
 	}
 	if err := ValidateUpgradeAgainstConfig(leaseCF, clearCfg, ""); err != nil {
-		t.Errorf("clear-lease grant: %v", err)
+		t.Errorf("ClearMaintenanceLease grant: %v", err)
+	}
+
+	// The digest binds the Lease-clear evidence and refuses dispatch-fence
+	// evidence or a mismatched target.
+	leaseCF.Status.ClearFence = &v1alpha1.TalosClearFenceEvidence{
+		TargetUpgrade: "rehearse", TargetUpgradeUID: "tu-uid", TargetPhase: v1alpha1.TalosUpgradePhaseFailed,
+		Maintenance: &v1alpha1.TalosMaintenanceClearEvidence{
+			Lease: v1alpha1.TalosMaintenanceLeaseRef{UID: "lease"}, Epoch: 3, RunState: v1alpha1.TalosMaintenanceHeldUnknown,
+		},
+	}
+	p1, err := ComputeUpgradePlan(leaseCF, clearCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := leaseCF.DeepCopy()
+	changed.Status.ClearFence.Maintenance.OwnedCordon = true
+	if p2, err := ComputeUpgradePlan(changed, clearCfg); err != nil || p2.Digest == p1.Digest {
+		t.Errorf("evidence is not bound into the digest: %v", err)
+	}
+	withNodes := leaseCF.DeepCopy()
+	withNodes.Status.ClearFence.Nodes = []v1alpha1.TalosFenceNodeEvidence{{Name: "w1"}}
+	if _, err := ComputeUpgradePlan(withNodes, clearCfg); err == nil {
+		t.Error("ClearMaintenanceLease digest accepted dispatch-fence evidence")
+	}
+	plainWithLease := plainCF.DeepCopy()
+	plainWithLease.UID = "cf-1"
+	plainWithLease.Status.ClearFence = leaseCF.Status.ClearFence.DeepCopy()
+	if _, err := ComputeUpgradePlan(plainWithLease, plainClearCfg); err == nil {
+		t.Error("a plain ClearFence digest accepted maintenance Lease evidence")
 	}
 }

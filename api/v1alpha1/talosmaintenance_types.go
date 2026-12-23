@@ -184,7 +184,7 @@ const (
 	TalosMaintenanceHeldNotReturned TalosMaintenanceRunState = "HeldNotReturned"
 )
 
-// IsHeld reports whether the run waits for a ClearFence-for-Lease.
+// IsHeld reports whether the run waits for a ClearMaintenanceLease.
 func (s TalosMaintenanceRunState) IsHeld() bool {
 	switch s {
 	case TalosMaintenanceHeldDirty, TalosMaintenanceHeldUnknown, TalosMaintenanceHeldNotReturned:
@@ -242,6 +242,12 @@ type TalosMaintenanceIntent struct {
 	// sends require an epoch at least this high.
 	// +optional
 	StorageEpoch int64 `json:"storageEpoch,omitempty"`
+	// BaselinePods lists the live Pods of an evicted Pod's owner, journaled
+	// before the eviction is sent. The replacement for this eviction must be
+	// a Pod outside this list and distinct from every other eviction's.
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	BaselinePods []types.UID `json:"baselinePods,omitempty"`
 	// Incarnation is the provider process that last moved the intent.
 	Incarnation string      `json:"incarnation"`
 	UpdatedAt   metav1.Time `json:"updatedAt"`
@@ -269,7 +275,12 @@ type TalosMaintenanceRun struct {
 	ClaimLeaseResourceVersion string `json:"claimLeaseResourceVersion,omitempty"`
 	// +optional
 	ClaimedAt *metav1.Time `json:"claimedAt,omitempty"`
-	NextSeq   int64        `json:"nextSeq"`
+	// ClaimAbandoned records that the journaled claim can never commit, in
+	// the same status write that ends the run. A run with this record never
+	// claims again.
+	// +optional
+	ClaimAbandoned *TalosMaintenanceClaimAbandonment `json:"claimAbandoned,omitempty"`
+	NextSeq        int64                             `json:"nextSeq"`
 	// +optional
 	// +kubebuilder:validation:MaxItems=160
 	Intents []TalosMaintenanceIntent `json:"intents,omitempty"`
@@ -285,9 +296,10 @@ type TalosMaintenanceRun struct {
 	RetiringIncarnation string `json:"retiringIncarnation,omitempty"`
 	// +optional
 	EpochRetiredAt *metav1.Time `json:"epochRetiredAt,omitempty"`
-	// ReleaseAuthorized is the immutable commit point of a ClearFence of this
-	// run's Lease. Once set, only exact-epoch completion from durable Lease
-	// proof follows, independent of the ClearFence's approval.
+	// ReleaseAuthorized is the immutable commit point of a
+	// ClearMaintenanceLease of this run's Lease. Once set, only exact-epoch
+	// completion from durable Lease proof follows, independent of that
+	// request's approval.
 	// +optional
 	ReleaseAuthorized *TalosMaintenanceReleaseAuthorization `json:"releaseAuthorized,omitempty"`
 	// LeaseReleasedAt records that the Lease release for exactly this epoch was
@@ -301,8 +313,35 @@ type TalosMaintenanceRun struct {
 	Message string `json:"message,omitempty"`
 }
 
-// TalosMaintenanceReleaseAuthorization binds an approved ClearFence to the
-// exact held Lease epoch it releases.
+// TalosMaintenanceClaimOutcome says why a journaled claim can never commit.
+//
+// +kubebuilder:validation:Enum=NotSubmitted;Fenced
+type TalosMaintenanceClaimOutcome string
+
+const (
+	// TalosMaintenanceClaimNotSubmitted means the arming process knows it
+	// never submitted the claim, or the API server refused it.
+	TalosMaintenanceClaimNotSubmitted TalosMaintenanceClaimOutcome = "NotSubmitted"
+	// TalosMaintenanceClaimFenced means the Lease moved past the journaled
+	// revision without naming this run.
+	TalosMaintenanceClaimFenced TalosMaintenanceClaimOutcome = "Fenced"
+)
+
+// TalosMaintenanceClaimAbandonment is the settled record of a claim that
+// never committed.
+type TalosMaintenanceClaimAbandonment struct {
+	Outcome TalosMaintenanceClaimOutcome `json:"outcome"`
+	// LeaseResourceVersion is the Lease revision that proves the claim can no
+	// longer commit (the fence write's result or the observed revision).
+	// +optional
+	LeaseResourceVersion string      `json:"leaseResourceVersion,omitempty"`
+	At                   metav1.Time `json:"at"`
+	// +kubebuilder:validation:MaxLength=512
+	Reason string `json:"reason"`
+}
+
+// TalosMaintenanceReleaseAuthorization binds an approved
+// ClearMaintenanceLease to the exact held Lease epoch it releases.
 type TalosMaintenanceReleaseAuthorization struct {
 	ClearFence        string      `json:"clearFence"`
 	ClearFenceUID     types.UID   `json:"clearFenceUID"`
@@ -311,6 +350,28 @@ type TalosMaintenanceReleaseAuthorization struct {
 	LeaseUID          types.UID   `json:"leaseUID"`
 	Epoch             int64       `json:"epoch"`
 	AuthorizedAt      metav1.Time `json:"authorizedAt"`
+	// PlanDigest is the approved plan digest of the ClearMaintenanceLease.
+	PlanDigest string `json:"planDigest"`
+	// EvidenceDigest is the SHA-256 of the settlement evidence that was
+	// re-verified against this run's journal in the same write.
+	EvidenceDigest string `json:"evidenceDigest"`
+	// JournalResourceVersion is the target revision the evidence was
+	// re-verified against; the authorization was written on exactly it.
+	JournalResourceVersion string `json:"journalResourceVersion"`
+}
+
+// TalosMaintenanceLeaseClearRecord is a ClearMaintenanceLease's own record of
+// the release it committed. The target keeps its finalizer until this record
+// is complete, so the reference outlives the target.
+type TalosMaintenanceLeaseClearRecord struct {
+	TargetUpgrade    string      `json:"targetUpgrade"`
+	TargetUpgradeUID types.UID   `json:"targetUpgradeUID"`
+	LeaseUID         types.UID   `json:"leaseUID"`
+	Epoch            int64       `json:"epoch"`
+	EvidenceDigest   string      `json:"evidenceDigest"`
+	AuthorizedAt     metav1.Time `json:"authorizedAt"`
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 }
 
 // TalosNodeMaintenanceStatus records a node maintenance run's plan and
@@ -320,11 +381,22 @@ type TalosNodeMaintenanceStatus struct {
 	Plan *TalosMaintenancePlan `json:"plan,omitempty"`
 	// +optional
 	Run *TalosMaintenanceRun `json:"run,omitempty"`
+	// LeaseClear is set on a ClearMaintenanceLease once it commits a release.
+	// +optional
+	LeaseClear *TalosMaintenanceLeaseClearRecord `json:"leaseClear,omitempty"`
 }
 
-// TalosMaintenanceLeaseTarget names the exact held Lease epoch a
-// ClearFence-for-Lease retires.
-type TalosMaintenanceLeaseTarget struct {
+// TalosClearMaintenanceLeaseSpec configures a ClearMaintenanceLease
+// operation: the release of exactly one held maintenance Lease epoch. It is a
+// distinct operation, so no executor or schema predating it can read it as a
+// dispatch-fence ClearFence.
+type TalosClearMaintenanceLeaseSpec struct {
+	// TargetUpgrade is the held NodeMaintenance TalosUpgrade in the same
+	// namespace.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	TargetUpgrade string `json:"targetUpgrade"`
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=64
 	LeaseUID string `json:"leaseUID"`
@@ -345,8 +417,9 @@ type TalosMaintenanceIntentSettlement struct {
 	Reason string `json:"reason"`
 }
 
-// TalosMaintenanceClearEvidence is the read-only evidence a ClearFence of a
-// held maintenance Lease gathers. Every field is bound into its digest.
+// TalosMaintenanceClearEvidence is the read-only evidence a
+// ClearMaintenanceLease gathers about a held run. Every field is bound into
+// its digest.
 type TalosMaintenanceClearEvidence struct {
 	Lease       TalosMaintenanceLeaseRef `json:"lease"`
 	Epoch       int64                    `json:"epoch"`

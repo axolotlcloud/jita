@@ -7,11 +7,13 @@ import (
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
@@ -170,10 +172,14 @@ func TestFenceSettlesAnInFlightClaim(t *testing.T) {
 	if claimed, fenced := ClaimSettled(read, ref, read.ResourceVersion, "tu-1", 1); claimed || fenced {
 		t.Fatal("an untouched revision is neither claimed nor fenced")
 	}
-	if err := Fence(ctx, c, c, ref, read.ResourceVersion, "tu-1", 1); err != nil {
+	fencedRV, err := Fence(ctx, c, c, ref, read.ResourceVersion, "tu-1", 1)
+	if err != nil {
 		t.Fatal(err)
 	}
 	now := getL(t, c, ref)
+	if fencedRV != now.ResourceVersion || fencedRV == read.ResourceVersion {
+		t.Fatalf("fence returned revision %q; Lease is at %q, tested %q", fencedRV, now.ResourceVersion, read.ResourceVersion)
+	}
 	if _, fenced := ClaimSettled(now, ref, read.ResourceVersion, "tu-1", 1); !fenced {
 		t.Fatal("fence did not move the revision")
 	}
@@ -189,11 +195,75 @@ func TestFenceSettlesAnInFlightClaim(t *testing.T) {
 	if claimed, _ := ClaimSettled(held, ref, now.ResourceVersion, "tu-2", 1); !claimed {
 		t.Fatal("committed claim not reported")
 	}
-	if err := Fence(ctx, c, c, ref, now.ResourceVersion, "tu-2", 1); !errors.Is(err, ErrLeaseHeld) {
+	if _, err := Fence(ctx, c, c, ref, now.ResourceVersion, "tu-2", 1); !errors.Is(err, ErrLeaseHeld) {
 		t.Fatalf("fence over a committed claim: %v", err)
 	}
 	if _, fenced := ClaimSettled(nil, ref, "1", "tu-3", 1); !fenced {
 		t.Fatal("a missing Lease must fence a claim")
+	}
+}
+
+// A second arming attempt of the same object and epoch must still move the
+// revision even though the Lease carries the first attempt's fence, and an
+// update the API server reports as successful without a new revision is not
+// a fence.
+func TestFenceProvesANewRevision(t *testing.T) {
+	ctx := context.Background()
+	c, ref := newLeaseClient(t, map[string]string{AnnotationWindow: WindowOpen})
+	first := getL(t, c, ref)
+	if _, err := Fence(ctx, c, c, ref, first.ResourceVersion, "tu-1", 1); err != nil {
+		t.Fatal(err)
+	}
+	second := getL(t, c, ref)
+	rv, err := Fence(ctx, c, c, ref, second.ResourceVersion, "tu-1", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rv == second.ResourceVersion {
+		t.Fatal("the second attempt's fence did not move the revision")
+	}
+	if _, err := Claim(ctx, c, second, Holder{UpgradeUID: "tu-1", Epoch: 1, Incarnation: "i"}, time.Now()); !errors.Is(err, ErrClaimNotApplied) {
+		t.Fatalf("the second attempt's claim committed after its fence: %v", err)
+	}
+
+	noop := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Update: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.UpdateOption) error {
+			return nil
+		},
+	})
+	third := getL(t, c, ref)
+	if _, err := Fence(ctx, noop, c, ref, third.ResourceVersion, "tu-1", 1); err == nil {
+		t.Fatal("a successful update without a new revision was taken as a fence")
+	}
+}
+
+func TestClaimClassifiesDefiniteRefusals(t *testing.T) {
+	ctx := context.Background()
+	c, ref := newLeaseClient(t, nil)
+	h := Holder{UpgradeUID: "tu-1", Incarnation: "i"}
+	if _, err := Claim(ctx, c, getL(t, c, ref), h, time.Now()); !errors.Is(err, ErrClaimNotApplied) || !errors.Is(err, ErrWindowClosed) {
+		t.Fatalf("closed window: %v", err)
+	}
+	l := getL(t, c, ref)
+	l.Annotations = map[string]string{AnnotationWindow: WindowOpen}
+	if err := c.Update(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	stale := l.DeepCopy()
+	l.Annotations["unrelated"] = "x"
+	if err := c.Update(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Claim(ctx, c, stale, h, time.Now()); !errors.Is(err, ErrClaimNotApplied) {
+		t.Fatalf("a conflict is a definite refusal: %v", err)
+	}
+	timeout := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Update: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.UpdateOption) error {
+			return apierrors.NewTimeoutError("lost", 1)
+		},
+	})
+	if _, err := Claim(ctx, timeout, getL(t, c, ref), h, time.Now()); err == nil || errors.Is(err, ErrClaimNotApplied) {
+		t.Fatalf("a timeout is ambiguous: %v", err)
 	}
 }
 

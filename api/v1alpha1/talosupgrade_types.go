@@ -8,7 +8,7 @@ import (
 // TalosUpgradeOperation identifies which bounded action a TalosUpgrade
 // requests from the in-cluster Talos controller.
 //
-// +kubebuilder:validation:Enum=UpgradeOS;UpgradeK8s;Reboot;EtcdSnapshot;ClearFence;Rollback;NodeMaintenance
+// +kubebuilder:validation:Enum=UpgradeOS;UpgradeK8s;Reboot;EtcdSnapshot;ClearFence;Rollback;NodeMaintenance;ClearMaintenanceLease
 type TalosUpgradeOperation string
 
 const (
@@ -22,6 +22,10 @@ const (
 	// It is a distinct operation so that no executor or schema predating it
 	// can read a maintenance run as a legacy Reboot.
 	TalosOperationNodeMaintenance TalosUpgradeOperation = "NodeMaintenance"
+	// TalosOperationClearMaintenanceLease releases one held maintenance Lease
+	// epoch. It is distinct from ClearFence, so an executor or schema
+	// predating it refuses it instead of clearing a dispatch fence.
+	TalosOperationClearMaintenanceLease TalosUpgradeOperation = "ClearMaintenanceLease"
 )
 
 // TalosRebootMode selects the reboot behavior for UpgradeOS and Reboot.
@@ -103,6 +107,8 @@ const (
 // +kubebuilder:validation:XValidation:rule="self.operation != 'Rollback' || (has(self.rollback) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) == 1)",message="Rollback requires rollback and exactly one node, and forbids other operation blocks"
 // +kubebuilder:validation:XValidation:rule="has(self.nodeMaintenance) == (self.operation == 'NodeMaintenance')",message="nodeMaintenance is required for and only allowed with operation NodeMaintenance"
 // +kubebuilder:validation:XValidation:rule="self.operation != 'NodeMaintenance' || (!has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) == 1)",message="NodeMaintenance requires exactly one node and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="has(self.clearMaintenanceLease) == (self.operation == 'ClearMaintenanceLease')",message="clearMaintenanceLease is required for and only allowed with operation ClearMaintenanceLease"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'ClearMaintenanceLease' || (!has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && !has(self.nodeMaintenance) && (!has(self.nodes) || size(self.nodes) == 0))",message="ClearMaintenanceLease forbids nodes and other operation blocks"
 type TalosUpgradeSpec struct {
 	// Requester is the ServiceAccount creating this TalosUpgrade. Admission
 	// enforces that it matches the calling ServiceAccount, and the Talos
@@ -175,6 +181,10 @@ type TalosUpgradeSpec struct {
 	// node maintenance procedure on exactly one node.
 	// +optional
 	NodeMaintenance *TalosNodeMaintenanceSpec `json:"nodeMaintenance,omitempty"`
+
+	// ClearMaintenanceLease configures a ClearMaintenanceLease operation.
+	// +optional
+	ClearMaintenanceLease *TalosClearMaintenanceLeaseSpec `json:"clearMaintenanceLease,omitempty"`
 }
 
 // TalosUpgradeOSSpec configures an UpgradeOS operation.
@@ -232,12 +242,6 @@ type TalosClearFenceSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	TargetUpgrade string `json:"targetUpgrade"`
-
-	// MaintenanceLease retires the exact held maintenance Lease epoch of the
-	// target instead of a Talos dispatch fence. It requires a ClearFence grant
-	// with config.nodeMaintenance.clearLease.
-	// +optional
-	MaintenanceLease *TalosMaintenanceLeaseTarget `json:"maintenanceLease,omitempty"`
 }
 
 // TalosRollbackSpec configures a human-approved single-node Talos OS rollback

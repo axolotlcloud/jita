@@ -35,7 +35,7 @@ const (
 	CheckpointPreflight = "preflight"
 	CheckpointFinal     = "final"
 	CheckpointRecovery  = "recovery"
-	// CheckpointClearLease is the checkpoint of a ClearFence-for-Lease.
+	// CheckpointClearLease is the checkpoint of a ClearMaintenanceLease.
 	CheckpointClearLease = "clear-lease"
 )
 
@@ -99,7 +99,7 @@ var rehearsalV1 = MaintenanceProcedure{
 	PlanValidity: 15 * time.Minute,
 }
 
-// ClearLeaseFacts are the supervised facts a ClearFence-for-Lease needs, in
+// ClearLeaseFacts are the supervised facts a ClearMaintenanceLease needs, in
 // addition to automated per-intent settlement.
 var ClearLeaseFacts = []v1alpha1.TalosMaintenanceFact{
 	fact(FactSenderStopped, 10*time.Minute),
@@ -143,18 +143,15 @@ func (p MaintenanceProcedure) Allows(action v1alpha1.TalosMaintenanceAction) boo
 	return slices.Contains(p.Allowlist, action)
 }
 
-// MaintenanceConfig is the config.nodeMaintenance block of a talos controller
-// grant. On a NodeMaintenance grant it lists the procedures the grant
-// authorizes; on a ClearFence grant clearLease authorizes only
-// ClearFence-for-Lease.
+// MaintenanceConfig is the config.nodeMaintenance block of a NodeMaintenance
+// talos controller grant: the procedures the grant authorizes. A
+// ClearMaintenanceLease grant is identified by its operation alone.
 type MaintenanceConfig struct {
 	// Procedures lists the procedures a NodeMaintenance grant authorizes.
 	Procedures []v1alpha1.TalosMaintenanceProcedure `json:"procedures,omitempty"`
 	// ConflictingGrants lists the catalog grants the supervised drain removes
 	// before a run; every send checks they are gone and hold no bindings.
 	ConflictingGrants []string `json:"conflictingGrants,omitempty"`
-	// ClearLease marks a ClearFence grant that retires held maintenance Leases.
-	ClearLease bool `json:"clearLease,omitempty"`
 }
 
 const maxConflictingGrants = 64
@@ -165,9 +162,6 @@ func validateMaintenanceConfig(grantName string, cfg *GrantConfig) error {
 	case v1alpha1.TalosOperationNodeMaintenance:
 		if m == nil {
 			return fmt.Errorf("grant %q with operation %s requires config.nodeMaintenance", grantName, cfg.Operation)
-		}
-		if m.ClearLease {
-			return fmt.Errorf("grant %q with operation %s forbids config.nodeMaintenance.clearLease", grantName, cfg.Operation)
 		}
 		if len(m.Procedures) == 0 {
 			return fmt.Errorf("grant %q config.nodeMaintenance.procedures must not be empty", grantName)
@@ -201,10 +195,6 @@ func validateMaintenanceConfig(grantName string, cfg *GrantConfig) error {
 			}
 			names[g] = true
 		}
-	case v1alpha1.TalosOperationClearFence:
-		if m != nil && (!m.ClearLease || len(m.Procedures) > 0 || len(m.ConflictingGrants) > 0) {
-			return fmt.Errorf("grant %q with operation %s allows only config.nodeMaintenance.clearLease: true", grantName, cfg.Operation)
-		}
 	default:
 		if m != nil {
 			return fmt.Errorf("grant %q with operation %s forbids config.nodeMaintenance", grantName, cfg.Operation)
@@ -214,8 +204,8 @@ func validateMaintenanceConfig(grantName string, cfg *GrantConfig) error {
 }
 
 // validateMaintenanceBinding checks that tu and the grant agree: a
-// NodeMaintenance grant authorizes only the procedures it lists, and a
-// ClearFence-for-Lease needs a clearLease grant, which authorizes nothing else.
+// NodeMaintenance grant authorizes only the procedures it lists. The grant's
+// operation must equal tu's, so a ClearMaintenanceLease needs its own grant.
 func validateMaintenanceBinding(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) error {
 	switch tu.Spec.Operation {
 	case v1alpha1.TalosOperationNodeMaintenance:
@@ -230,15 +220,6 @@ func validateMaintenanceBinding(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) erro
 		}
 		if len(tu.Spec.Nodes) != 1 {
 			return errors.New("NodeMaintenance requires exactly one node")
-		}
-	case v1alpha1.TalosOperationClearFence:
-		lease := tu.Spec.ClearFence != nil && tu.Spec.ClearFence.MaintenanceLease != nil
-		grantLease := cfg.NodeMaintenance != nil && cfg.NodeMaintenance.ClearLease
-		if lease != grantLease {
-			if lease {
-				return errors.New("spec.clearFence.maintenanceLease requires a ClearFence grant with config.nodeMaintenance.clearLease: true")
-			}
-			return errors.New("grant authorizes only ClearFence of a maintenance Lease; spec.clearFence.maintenanceLease is required")
 		}
 	default:
 		if tu.Spec.NodeMaintenance != nil {
@@ -446,6 +427,10 @@ type canonicalClearLeaseIntent struct {
 }
 
 type canonicalClearLease struct {
+	TargetUpgrade     string                      `json:"targetUpgrade"`
+	TargetUpgradeUID  string                      `json:"targetUpgradeUID"`
+	TargetPhase       string                      `json:"targetPhase"`
+	GatheredAt        string                      `json:"gatheredAt"`
 	LeaseUID          string                      `json:"leaseUID"`
 	LeaseName         string                      `json:"leaseName"`
 	LeaseNamespace    string                      `json:"leaseNamespace"`
@@ -463,14 +448,26 @@ type canonicalClearLease struct {
 	Facts             []canonicalMaintenanceFact  `json:"facts"`
 }
 
-func canonicalizeClearLease(spec *v1alpha1.TalosMaintenanceLeaseTarget, ev *v1alpha1.TalosMaintenanceClearEvidence) (*canonicalClearLease, error) {
-	if ev == nil {
+func canonicalizeClearLease(spec *v1alpha1.TalosClearMaintenanceLeaseSpec, cf *v1alpha1.TalosClearFenceEvidence) (*canonicalClearLease, error) {
+	if cf == nil || cf.Maintenance == nil || cf.TargetUpgradeUID == "" {
 		return nil, ErrClearFenceEvidencePending
 	}
+	if cf.TargetUpgrade != spec.TargetUpgrade {
+		return nil, fmt.Errorf("maintenance Lease evidence target %q does not match spec.clearMaintenanceLease.targetUpgrade %q",
+			cf.TargetUpgrade, spec.TargetUpgrade)
+	}
+	if len(cf.Nodes) > 0 || cf.EtcdMembership != "" || cf.EtcdHealth != "" {
+		return nil, errors.New("maintenance Lease evidence carries Talos dispatch-fence evidence")
+	}
+	ev := cf.Maintenance
 	if string(ev.Lease.UID) != spec.LeaseUID || ev.Epoch != spec.Epoch {
-		return nil, errors.New("maintenance Lease evidence does not match spec.clearFence.maintenanceLease")
+		return nil, errors.New("maintenance Lease evidence does not match spec.clearMaintenanceLease")
 	}
 	out := &canonicalClearLease{
+		TargetUpgrade:     cf.TargetUpgrade,
+		TargetUpgradeUID:  string(cf.TargetUpgradeUID),
+		TargetPhase:       string(cf.TargetPhase),
+		GatheredAt:        canonicalTime(cf.GatheredAt.Time),
 		LeaseUID:          string(ev.Lease.UID),
 		LeaseName:         ev.Lease.Name,
 		LeaseNamespace:    ev.Lease.Namespace,
@@ -496,28 +493,29 @@ func canonicalizeClearLease(spec *v1alpha1.TalosMaintenanceLeaseTarget, ev *v1al
 	return out, nil
 }
 
-// ValidateClearFenceTargetKind checks that a ClearFence and its target agree
-// on what is cleared: a ClearFence-for-Lease clears only the exact held Lease
-// epoch of a maintenance run, and a plain ClearFence never clears a
-// maintenance run, because removing the finalizer would not release the Lease.
-func ValidateClearFenceTargetKind(clearFence, target *v1alpha1.TalosUpgrade) error {
-	if clearFence.Spec.ClearFence == nil {
-		return errors.New("ClearFence requires spec.clearFence")
+// ValidatePlainClearFenceTarget refuses a ClearFence of a maintenance run:
+// removing a dispatch fence would not release the Lease.
+func ValidatePlainClearFenceTarget(target *v1alpha1.TalosUpgrade) error {
+	if target.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance {
+		return fmt.Errorf("TalosUpgrade %s/%s is a maintenance run; release its Lease with a ClearMaintenanceLease", target.Namespace, target.Name)
 	}
-	lease := clearFence.Spec.ClearFence.MaintenanceLease
-	if lease == nil {
-		if target.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance {
-			return fmt.Errorf("TalosUpgrade %s/%s is a maintenance run; clear it with spec.clearFence.maintenanceLease", target.Namespace, target.Name)
-		}
-		return nil
+	return nil
+}
+
+// ValidateLeaseClearTarget checks that a ClearMaintenanceLease names the
+// exact held Lease epoch of a NodeMaintenance run.
+func ValidateLeaseClearTarget(clear, target *v1alpha1.TalosUpgrade) error {
+	spec := clear.Spec.ClearMaintenanceLease
+	if clear.Spec.Operation != v1alpha1.TalosOperationClearMaintenanceLease || spec == nil {
+		return errors.New("ClearMaintenanceLease requires spec.clearMaintenanceLease")
 	}
 	if target.Spec.Operation != v1alpha1.TalosOperationNodeMaintenance || target.Status.NodeMaintenance == nil || target.Status.NodeMaintenance.Run == nil {
 		return fmt.Errorf("TalosUpgrade %s/%s has no maintenance run", target.Namespace, target.Name)
 	}
 	run := target.Status.NodeMaintenance.Run
-	if string(run.Lease.UID) != lease.LeaseUID || run.Epoch != lease.Epoch {
+	if string(run.Lease.UID) != spec.LeaseUID || run.Epoch != spec.Epoch {
 		return fmt.Errorf("TalosUpgrade %s/%s holds Lease %s epoch %d, not %s epoch %d",
-			target.Namespace, target.Name, run.Lease.UID, run.Epoch, lease.LeaseUID, lease.Epoch)
+			target.Namespace, target.Name, run.Lease.UID, run.Epoch, spec.LeaseUID, spec.Epoch)
 	}
 	if !run.State.IsHeld() {
 		return fmt.Errorf("maintenance run of TalosUpgrade %s/%s is %s, not held", target.Namespace, target.Name, run.State)
