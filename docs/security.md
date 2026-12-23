@@ -141,6 +141,17 @@ Only cluster administrators should be allowed to create, update, or delete `Acce
 - The `jita-accesscatalog-status` `ValidatingAdmissionPolicy` ensures only `jita-controller` writes `AccessCatalog.status`.
 - Status mirroring is capped at 64 providers and 64 sources independently; exceeding either cap clears that map to fail closed while continuing to sync the other side so revocations still propagate.
 
+## Node maintenance rehearsal
+
+The rehearsal's writes are off unless every gate in [Node maintenance rehearsal](providers.md#node-maintenance-rehearsal-closed) is open: cordon, eviction of pinned Pods, uncordon, Lease claims and releases, and `ClearMaintenanceLease`. The supervised checkpoints have no implementation, so in this release no run can arm and no held Lease can be released.
+
+When the opt-in component is installed:
+
+- `jita-talos-maintenance-writes` limits `jita-talos-provider` to changing only `spec.unschedulable` and the maintenance marker on a Node. It also denies the provider's Node status writes, direct Pod creates and deletes, and any eviction in `rook-ceph`, `kube-system`, or `jita-system`.
+- `jita-talos-maintenance-lease` covers the maintenance Lease and any Lease labeled `jita.axolotl.cloud/maintenance-lease`. Only the provider may change its spec, holder, receipts, or fence; the provider may not create or delete it or open its window; nobody may set or change its owners or finalizers or remove its label, or delete it while it's held or carries a release receipt. Recovering from a lost Lease is a manual procedure that starts by removing the binding.
+
+The provider refuses to claim, fence, send, release, or acknowledge a receipt unless both policies, the base `jita-talosupgrade` policy, and their `Deny` bindings match the shipped manifests, and dry-run probes on the Lease, the Node, an eviction, and the run's status are denied by them for the expected reason. The probes are samples: each reaches one API server, so all-API-server enforcement is a rollout precondition before enabling (see [the rollout preconditions](providers.md#node-maintenance-rehearsal-closed)). A compromised provider is still a cluster takeover: the policies guard against provider bugs and other in-cluster writers, not against the provider itself.
+
 ## Known limits
 
 - **Recreated `ServiceAccount` overlap window:** Kubernetes RBAC (`RoleBinding` and `ClusterRoleBinding`) binds by `ServiceAccount` namespace and name rather than UID. Checking live `ServiceAccount` UIDs against `spec.requesterUID` bounds exposure (ending requests with `RequesterChanged`), but cannot prevent a deleted-and-recreated `ServiceAccount` with the same name from briefly inheriting an active binding until the controller observes the change and revokes it. Avoid reusing `ServiceAccount` names where no overlap window is acceptable.

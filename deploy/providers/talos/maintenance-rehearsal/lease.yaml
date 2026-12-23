@@ -1,0 +1,12 @@
+# The shared maintenance Lease. It ships closed: a maintainer opens a window by
+# setting the jita.axolotl.cloud/maintenance-window: open annotation after the
+# supervised drain, and every release removes it again. Keep that annotation
+# out of GitOps so a sync never reopens a window.
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: jita-talos-maintenance
+  namespace: jita-system
+  labels:
+    jita.axolotl.cloud/maintenance-lease: "true"
+spec: {}

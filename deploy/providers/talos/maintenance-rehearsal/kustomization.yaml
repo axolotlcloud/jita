@@ -1,0 +1,13 @@
+# Node maintenance rehearsal writes for jita-talos-provider. NOT part of any
+# base or example overlay, and do not add it until the supervised evidence the
+# rehearsal checkpoints need is defined and validated (see docs/providers.md,
+# "Node maintenance rehearsal"). Even with this component installed, runs stay
+# disabled until the controller runs with --talos-maintenance-writes, a grant
+# sets config.maintenance, a maintainer opens the Lease window, and a storage
+# observer is configured.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - lease.yaml
+  - rbac.yaml
+  - validatingadmissionpolicy.yaml

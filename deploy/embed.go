@@ -9,3 +9,10 @@ import _ "embed"
 //
 //go:embed providers/talos/validatingadmissionpolicy.yaml
 var TalosValidatingAdmissionPolicyYAML []byte
+
+// TalosMaintenanceAdmissionPolicyYAML embeds the node maintenance write and
+// Lease policies so jita-talos-provider can verify the live policies match
+// before claiming the maintenance Lease or sending a maintenance write.
+//
+//go:embed providers/talos/maintenance-rehearsal/validatingadmissionpolicy.yaml
+var TalosMaintenanceAdmissionPolicyYAML []byte

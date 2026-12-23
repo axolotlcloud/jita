@@ -226,7 +226,7 @@ Example cluster-wide read-only grant:
 | `breakGlass` | No | Explicitly enables emergency `os:admin` certificate delivery. Defaults to `false`; not valid in `mode: controller`. |
 | `endpoints` | Yes | Map of logical node name to Talos `apid` address (`IP`, `IP:port`, `hostname`, or `hostname:port`). When a port is present, `talosconfig` keeps it in `endpoints` and strips it for `nodes`. Keep this list restricted to intended endpoints/nodes. |
 | `contextName` | No | Context name written into `talosconfig`. Defaults to `jita-<grant>`. |
-| `nodeMaintenance` | `NodeMaintenance` | On a `NodeMaintenance` grant, `{procedures: [node-maintenance-rehearsal/v1], conflictingGrants}` binds a node maintenance procedure to the grant and the plan digest. Forbidden for other operations. A held maintenance Lease is released only by its own operation, `ClearMaintenanceLease`, under a grant with that operation; a `ClearFence` grant never clears one. This release refuses every `NodeMaintenance` and `ClearMaintenanceLease` without touching their finalizers, and leaves a run that isn't complete or a Lease clear that may have committed as it is; the procedure's executor ships separately, behind closed gates. |
+| `nodeMaintenance` | `NodeMaintenance` | On a `NodeMaintenance` grant, `{procedures, conflictingGrants}` lists the [node maintenance](#node-maintenance-rehearsal-closed) procedures it authorizes. Forbidden for other operations. A held maintenance Lease is released only by its own operation, `ClearMaintenanceLease`, under a grant with that operation; a `ClearFence` grant never clears one. |
 | `serverCA` | No | PEM-encoded `CERTIFICATE`-only CA bundle embedded as `ca` in `talosconfig` to verify `apid`'s server certificate. Overrides the signing Secret's `ca.crt` / `tls.crt`. Non-certificate PEM blocks are rejected and parsed certificates are re-encoded cleanly. |
 
 Grant `config` is decoded strictly and unknown fields are rejected.
@@ -399,7 +399,7 @@ Controller-mode grants must use `target: Required` (pinning `<talosupgrade-name>
 | Config field (`mode: controller`) | Required | Description |
 | --- | --- | --- |
 | `mode` | Yes | Must be `"controller"` (default `"cert"` issues Tier 1 `os:reader` `talosconfig` Secrets). |
-| `operation` | Yes | One of `UpgradeOS`, `UpgradeK8s`, `Reboot`, `EtcdSnapshot`, `ClearFence`, `Rollback`, `NodeMaintenance` and `ClearMaintenanceLease` (both refused in this release). Must match `TalosUpgrade.spec.operation`. |
+| `operation` | Yes | One of `UpgradeOS`, `UpgradeK8s`, `Reboot`, `EtcdSnapshot`, `ClearFence`, `Rollback`, `NodeMaintenance`, `ClearMaintenanceLease`. Must match `TalosUpgrade.spec.operation`. |
 | `endpoints` | Yes | Map of allowed node names to Talos `apid` addresses. Every node in `TalosUpgrade.spec.nodes` must exist in `endpoints`. For `UpgradeK8s` (which is cluster-wide), `endpoints` must cover every Kubernetes node in the cluster. For `ClearFence`, `endpoints` defines the read-only `os:reader` nodes the controller is allowed to probe when gathering evidence. For `Rollback`, `endpoints` includes the target node and peer nodes probed for health before dispatch. |
 | `etcdEndpoints` | No | Optional map of control-plane etcd endpoints used for quorum health probes (defaults to `endpoints`). Set this when targeting worker nodes or when `endpoints` contains non-etcd nodes. |
 | `allowedImagePattern` | `UpgradeOS` | Anchored (`^...$`) RE2 regex every `UpgradeOS` installer image must match (required for `UpgradeOS`). Always pin the exact Image Factory schematic ID rather than wildcarding it (for example `[0-9a-f]{64}`), because a schematic ID encodes kernel arguments and system extensions that a wildcard would allow requesters to change. |
@@ -442,6 +442,107 @@ To clear a held fence after inspecting the cluster, run a human-approved `ClearF
 4. `jita-web` blocks approval until `status.clearFence` is populated, renders the gathered evidence on the approval and confirmation pages, and binds the approval `planDigest` to the target UID and the exact gathered evidence snapshot.
 5. Once approved and `Granted`, `jita-talos-provider` re-verifies live authorization immediately before writing (including on conflict retries), records `status.fenceCleared` on the named target `TalosUpgrade` (also transitioning a still-non-terminal deleting target to `Cancelled` in the same conditional status update), removes `jita.axolotl.cloud/talos-upgrade-fence` from the target, and marks the `ClearFence` `TalosUpgrade` `Succeeded`. `ClearFence` never calls any mutating Talos RPC.
 
+#### Node maintenance rehearsal (closed)
+
+A `TalosUpgrade` with `spec.operation: NodeMaintenance` and `spec.nodeMaintenance.procedure: node-maintenance-rehearsal/v1` runs the frozen rehearsal procedure on exactly one node: cordon the node, evict the Pods pinned in an approved plan, check that the node is still on the same boot, uncordon it, and check that the cluster is restored. It never calls Talos and never touches storage daemons. `NodeMaintenance` is its own operation, so no schema or executor from before it can read a rehearsal as a `Reboot`: the released schema's enum rejects the operation, and an older executor rejects both the operation and the grant's `nodeMaintenance` key. The `node-maintenance/v1` reboot procedure doesn't exist yet: the storage checkpoint and balancer quiescence it needs are still open.
+
+**Every write gate ships closed.** A run can't arm unless all of these hold, and no shipped manifest or example grant provides any of them:
+
+- the controller runs with `--talos-maintenance-writes` (default `false`);
+- a `NodeMaintenance` grant exists (below);
+- the `deploy/providers/talos/maintenance-rehearsal/` component is installed. It holds the RBAC, the shared Lease, and the `jita-talos-maintenance-writes` and `jita-talos-maintenance-lease` admission policies with their `Deny` bindings. Before claiming, fencing, sending, releasing, or acknowledging a receipt, the provider checks that these policies and the base `jita-talosupgrade` policy match the shipped manifests exactly, and sends dry-run writes each must deny for a specific reason: an owner on the Lease, a label on the Node, an eviction in `jita-system`, and (once a run is journaled) a different Lease epoch in the run's status. A policy that exists but isn't enforced on that path refuses the run. A maintainer must also have opened the Lease window;
+- a storage observer supplies authoritative Ceph state (none exists until the read-only Ceph actuator does), so today every plan has a blocker;
+- every checkpoint's supervised facts are acknowledged. jita has no validated evidence source for them yet (`catalog-drained`, `apiserver-readyz`, `mesh-live-traffic`, `sender-stopped`, `inverse-complete`), so every checkpoint refuses.
+
+With the flag off, the provider writes nothing outside a `TalosUpgrade`'s own status: no Node, Pod, maintenance Lease, other `TalosUpgrade`, or finalizer. An existing run keeps its state, records why it waits, and resumes when the flag is on. That covers sends, Lease claims and fences, retirement, receipt acknowledgement, `ClearMaintenanceLease`, and removing a completed run's finalizer. Grant expiry is a separate control: it stops new sends, not authorized retirement.
+
+```yaml
+- name: node-rehearsal
+  provider: talos
+  target: Required
+  config:
+    mode: controller
+    operation: NodeMaintenance
+    endpoints:
+      worker-1: 10.0.0.21:50000
+    nodeMaintenance:
+      procedures:
+        - node-maintenance-rehearsal/v1
+      # Grants the supervised drain removes from the catalog first.
+      conflictingGrants:
+        - node-maintainer
+        - pod-evict
+```
+
+**Plan.** While the request is `Pending`, the controller gathers a read-only plan into `status.nodeMaintenance.plan` using only Kubernetes reads. The plan pins:
+
+- the Node, by the grant endpoint's IP, its UID, and the kubelet boot ID;
+- the catalog UID and resourceVersion, and the conflicting grants;
+- the Lease UID and the storage baseline;
+- the Pods. Only Deployment and StatefulSet Pods whose owner wants at least two and fewer than 64 replicas, has a Ready replica on another node, and matches at most one PodDisruptionBudget are pinned. Budgets match with the eviction API's semantics: a nil selector matches nothing, `{}` matches everything, and the plan records which of the two a budget had. Rook, CloudNativePG, KubeVirt launcher, DaemonSet, mirror, and other Pods stay on the node, and a bare Pod refuses the target.
+
+The plan, the frozen procedure (steps, the action allowlist `Cordon`, `Uncordon`, `Evict`, and checkpoint facts with their maximum ages), and the grant's `nodeMaintenance` block are bound into the plan digest. The plan is valid for 15 minutes after gathering.
+
+**Claim.** A Lease that is held, malformed, or closed refuses the run before anything is journaled or written to the Lease. Otherwise the run takes its own finalizer, `jita.axolotl.cloud/talos-maintenance`, and journals the exact Lease UID, the revision it read, the epoch, and the process incarnation. It then checks the admission policies, and only after those probes re-reads the exact arming journal (refusing a deleting object), refreshes live authorization, and submits the claim under the earlier of the plan's expiry and the grant deadline, with a context revocation cancels. Cancellation or expiry before the request is sent counts as not submitted; after it is sent, the outcome is unknown. A claim the provider knows it didn't submit, or that the API server definitely refused (a conflict on a changed Lease revision, for example), ends the run as `claimAbandoned: NotSubmitted` with no Lease write. If the outcome is unknown, the run is armed only once the Lease names it; otherwise the run fences that revision with a write that names the tested revision and must produce a new one, so a delayed claim can never commit. A fenced claim ends the run as `claimAbandoned: Fenced` in the same status write, and an object whose claim was abandoned never arms again.
+
+**Journal.** Every send goes through `status.nodeMaintenance.run.intents[]`: `Intended` → `Claimed` → the send-edge recheck → `NotSent`, or `Sending` → `Observed` or `Unknown`. Each step is a compare-and-swap; `Claimed` → `Sending` is a single attempt on the resourceVersion the recheck read.
+
+After the claim, the recheck re-reads everything the action relies on:
+
+- the controller flag and live authorization, with at least 30 seconds of grant left;
+- the Lease holder, epoch, and incarnation;
+- the action allowlist and the pinned target UID;
+- the live catalog UID and resourceVersion, and that no conflicting grant, request, or binding remains (bindings are matched by both the kubernetes provider's `jita.axolotl.cloud/role` label and the credential publisher's `jita.axolotl.cloud/grant` label);
+- the admission policies;
+- the storage baseline, at an OSDMap epoch no lower than the highest any earlier send accepted;
+- the placement on the node;
+- the action's own predicates:
+  - a cordon or uncordon re-reads the exact Node revision its patch tests, plus the boot ID and kubelet health;
+  - an eviction re-reads the Pod and its owner, the cordon, the one planned budget allowing a disruption, a Ready replica elsewhere, and a distinct replacement for every earlier eviction.
+
+Each eviction journals a baseline: the UIDs of every Pod its owner had before the send. Its replacement must be a Ready, non-deleting Pod of the same owner on another node, under exactly the planned budgets, outside that baseline, and matched one to one with the other evictions' replacements. A replacement may become Ready while the evicted Pod is still terminating, but a Pod that existed before a later eviction never counts for it. At the send edge, after the claim and right before `Sending`, the owner's Pod set must still equal the journaled baseline and the owner must be settled (current generation observed, every replica updated and available); otherwise the eviction is `NotSent` and retried with a fresh baseline. A Pod created between that check and the eviction request is the remaining snapshot race; requiring a settled owner limits it to controller actions the eviction itself starts.
+
+The request uses the freshly verified grant deadline and a context that revocation cancels. Cordon and uncordon are JSON Patches that test the Node UID and that resourceVersion; uncordon also tests the run's own `jita.axolotl.cloud/maintenance-cordon` marker. An eviction carries a UID precondition and is `Observed` only once the Pod UID is gone. A lost or ambiguous response is `Unknown` and is never replayed or reversed automatically.
+
+**Halts.** The run is held as `HeldDirty` on any of these:
+
+- a storage departure: a different fsid, a changed OSD set or quorum, an OSD not up and in, or a disruptive flag in any scope, including per-OSD `noup`, `nodown`, `noin`, and `noout`;
+- any Pod on the node other than DaemonSet and mirror Pods;
+- a changed boot or Node;
+- a changed or overlapping budget.
+
+A failed observation only waits; so do a changed Node revision and a budget that allows no disruption yet. A kubelet counts as healthy only if its Lease is held by, and owned by, that exact Node.
+
+**Held runs and retirement.** A run that loses its grant after any effect, halts, or finds an `Unknown` send keeps the Lease, the finalizer, and its `dirty[]` record, and it blocks every other `TalosUpgrade` like a dispatch fence. A different provider process, even in the same Pod, never sends for a run it didn't arm: it holds the run as `HeldUnknown` unless send admission was already closed with every intent terminal.
+
+Retirement goes through these steps, each an idempotent compare-and-swap that resumes after a crash at any point:
+
+1. close send admission;
+2. retire the epoch;
+3. release the Lease, which writes a per-holder receipt and closes the window in the same update;
+4. record the release;
+5. acknowledge the receipt;
+6. complete the run;
+7. remove the finalizer.
+
+Release proof is only that exact receipt; a transition count is never proof. The release and the receipt acknowledgement recheck the admission policies first. Once the exact release is recorded, acknowledging a receipt that is already gone, or on a Lease that is gone, needs no write and no policy check.
+
+**Releasing a held Lease (`ClearMaintenanceLease`).** A held Lease is released only by its own operation, `ClearMaintenanceLease`, with `spec.clearMaintenanceLease: {targetUpgrade, leaseUID, epoch}` naming the exact held epoch, under a grant whose `operation` is `ClearMaintenanceLease`. It is distinct from `ClearFence` so that no schema or executor from before it can read it as a dispatch-fence clear: the released schema rejects the operation, and an older provider can't match it to a `ClearFence` grant. A `ClearFence` never clears a maintenance run. Its evidence is Kubernetes-only and bound into its digest:
+
+- an `Unknown` cordon or uncordon counts as settled only when the Node has moved past the tested resourceVersion;
+- an `Unknown` eviction stays unsettled, because its PDB and Pod writes can outlive the request;
+- the run's own cordon must be gone and the Restored predicate must hold, which needs a storage baseline.
+
+When the evidence is clean and the `clear-lease` checkpoint is acknowledged (it refuses until supervised evidence for `sender-stopped` and `inverse-complete` is defined and validated), the request writes `releaseAuthorized` on the target. That is the commit point. It is a single compare-and-swap on exactly the target revision the evidence was re-verified against, and it records the approved plan digest, the SHA-256 of the consumed evidence, and that revision; any change to the target in between abandons the attempt, and the next reconcile re-verifies from fresh evidence. The evidence and the live grant are re-read at that boundary, after the checkpoint and the authorization wait, and the write runs under the grant deadline with a context revocation cancels. A lost response is settled from the target's status: committed by this request, or fenced by a status write that moves the target revision so the lost write can't land later. The target revision pins only the run's journal. Writes to the Node, the Lease, workloads, budgets, or storage between the last read and the commit are excluded by the supervised `sender-stopped` and `inverse-complete` facts and the admission policies, not by the compare-and-swap. From there, the request or the target's own reconcile completes the release of that exact epoch from Lease proof alone, even after the request's approval ends, and never touches a successor. The request records the release, including the verified target revision, in `status.nodeMaintenance.leaseClear`, and the target keeps its finalizer until a surviving request with that UID has completed the record (its phase alone doesn't count) or the request is gone, so the record outlives the target. Only the request's own state machine ends it: revocation cancels in-flight work but never writes the status of a `ClearMaintenanceLease` or `NodeMaintenance` object, and a committed request ends `Succeeded` even if an older controller marked it otherwise first.
+
+**Backout.** Runs use their own finalizer, which controllers older than node maintenance don't remove, and the `jita-talosupgrade` admission policy refuses any status write that drops or replaces an open run's journal (which an older controller's status write does) and the removal of that finalizer before the run completes. A controller release that binds node maintenance but doesn't run it never changes a maintenance object's finalizers and leaves an incomplete run or a possibly committed Lease clear as it is. These protections need the new CRD and policy installed: rolling back the CRD prunes the journal fields on the next read, and pre-node-maintenance controllers don't wait for the Lease before a Talos operation.
+
+**Rollout preconditions before enabling.** These aren't checked by the provider and block enabling `--talos-maintenance-writes`:
+
+- every serving API server enforces `jita-talosupgrade`, `jita-talos-maintenance-writes`, and `jita-talos-maintenance-lease`, including for evictions. The runtime probes reach one API server per request and sample one resource each; they catch a missing or unenforced policy on that path but don't prove an HA control plane enforces every policy everywhere, so confirm enforcement on each API server during rollout;
+- no rollback of the CRD, the `jita-talosupgrade` policy, or the controller to a version before node maintenance while any run is incomplete or any `ClearMaintenanceLease` has committed without a complete record. Check with `kubectl get talosupgrades -A -o json` for `status.nodeMaintenance.run` without `completedAt`, and for `status.nodeMaintenance.leaseClear` without `completedAt`, before any rollback;
+- the supervised facts that exclude cross-object writes at the `ClearMaintenanceLease` commit (`sender-stopped`, `inverse-complete`) have a validated evidence source.
+
 #### Rolling back a Talos OS upgrade (`Rollback`)
 
 `Rollback` reverts a single node to the previous Talos OS version installed before a `Succeeded` or `Failed` `UpgradeOS` `TalosUpgrade` in the same namespace. Kubernetes rollbacks are not supported (`UpgradeK8s` targets are rejected).
@@ -457,7 +558,7 @@ To clear a held fence after inspecting the cluster, run a human-approved `ClearF
 
 #### `TalosUpgrade` lifecycle and hardcoded guardrails
 
-1. An agent creates a `TalosUpgrade` in `jita` specifying `operation`, `nodes` (unique logical names; omitted for `UpgradeK8s` and `ClearFence`, exactly one for `EtcdSnapshot` and `Rollback`), and the matching spec block (`upgradeOS`, `upgradeK8s`, `reboot`, `etcdSnapshot`, `clearFence`, or `rollback`). The `jita-talosupgrade` `ValidatingAdmissionPolicy` (`deploy/providers/talos/validatingadmissionpolicy.yaml`) requires `spec.requester` and `spec.requesterUID` to match the creating `ServiceAccount`, forbids `metadata.ownerReferences` on create (preventing indirect garbage-collection deletion), makes `spec` immutable after creation, and restricts `status` updates and adding/removing `jita.axolotl.cloud/talos-upgrade-fence` strictly to `jita-talos-provider`. Before starting a fenced operation, the controller attaches `jita.axolotl.cloud/talos-upgrade-fence` and removes it only when the operation reaches `Succeeded`, has no dispatched RPC, or is explicitly cleared by an approved `ClearFence` operation.
+1. An agent creates a `TalosUpgrade` in `jita` specifying `operation`, `nodes` (unique logical names; omitted for `UpgradeK8s` and `ClearFence`, exactly one for `EtcdSnapshot` and `Rollback`), and the matching spec block (`upgradeOS`, `upgradeK8s`, `reboot`, `etcdSnapshot`, `clearFence`, or `rollback`). The `jita-talosupgrade` `ValidatingAdmissionPolicy` (`deploy/providers/talos/validatingadmissionpolicy.yaml`) requires `spec.requester` and `spec.requesterUID` to match the creating `ServiceAccount`, forbids `metadata.ownerReferences` on create (preventing indirect garbage-collection deletion), makes `spec` immutable after creation, and restricts `status` updates and adding/removing `jita.axolotl.cloud/talos-upgrade-fence` and `jita.axolotl.cloud/talos-maintenance` strictly to `jita-talos-provider`. While a node maintenance run is open, it also keeps that run's journal, Lease epoch, and plan, and its `jita.axolotl.cloud/talos-maintenance` finalizer. Before starting a fenced operation, the controller attaches `jita.axolotl.cloud/talos-upgrade-fence` and removes it only when the operation reaches `Succeeded`, has no dispatched RPC, or is explicitly cleared by an approved `ClearFence` operation.
 2. The agent requests the corresponding `mode: controller` grant via `jita request` with `--target <talosupgrade-name>@<uid>`. Both `jita-web` and the controller reject bare names, missing objects, or UID mismatches.
 3. Before every cluster check, right at the RPC dispatch boundary for `UpgradeOS`, `Rollback`, `Reboot`, and `EtcdSnapshot`, and at every mutating Talos RPC boundary in live `UpgradeK8s`, the `TalosUpgrade` controller reuses core `AccessRequestReconciler.VerifyLiveGrant` to perform a full uncached live authorization check verifying:
    - the `AccessRequest` is `PhaseGranted`, unreleased, unexpired, and owned by `talos`;

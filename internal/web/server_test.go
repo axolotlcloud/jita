@@ -3202,3 +3202,194 @@ func TestTalosRollbackApprovalIdentityAndLineageGuards(t *testing.T) {
 		t.Fatalf("approve Rollback with broken lineage = %d, want 409", rr.Code)
 	}
 }
+
+func TestTalosMaintenanceApprovalShowsPlanNotReboot(t *testing.T) {
+	ac := testCatalog()
+	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "node-rehearsal",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 30 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: time.Hour},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"NodeMaintenance",
+			"endpoints":{"w1":"10.0.0.21:50000"},
+			"nodeMaintenance":{"procedures":["node-maintenance-rehearsal/v1"],"conflictingGrants":["pod-evict"]}
+		}`)},
+	})
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "node-rehearsal",
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation,
+				}},
+			}},
+		},
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "rehearse", Namespace: "jita", UID: types.UID("uid-tu-m")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:       v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID:    "uid-agent-1",
+			Operation:       v1alpha1.TalosOperationNodeMaintenance,
+			Nodes:           []string{"w1"},
+			NodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{Procedure: v1alpha1.TalosMaintenanceRehearsalV1},
+		},
+	}
+	ar := testRequest("maint-req-1", "node-rehearsal", "rehearse@uid-tu-m", v1alpha1.PhasePending, "rehearse node maintenance")
+	ar.Spec.RequesterUID = "uid-agent-1"
+
+	e := newTestEnv(t, ac, testAccessProvider(), ap, tu, ar)
+	erin := e.session("sub-erin", time.Minute)
+
+	// Before the plan exists, approval is blocked.
+	body := e.get("/requests/maint-req-1", erin).Body.String()
+	if !strings.Contains(body, "gather the read-only maintenance plan") || strings.Contains(body, `name="planDigest"`) {
+		t.Fatalf("pending plan: approval not blocked")
+	}
+
+	proc, _ := talos.LookupMaintenanceProcedure(v1alpha1.TalosMaintenanceRehearsalV1)
+	at := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	var live v1alpha1.TalosUpgrade
+	if err := e.c.Get(context.Background(), types.NamespacedName{Namespace: "jita", Name: "rehearse"}, &live); err != nil {
+		t.Fatal(err)
+	}
+	live.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Plan: &v1alpha1.TalosMaintenancePlan{
+		Procedure: proc.Name, Steps: proc.Steps, Allowlist: proc.Allowlist, Checkpoints: proc.Checkpoints,
+		GatheredAt: at, ValidUntil: metav1.NewTime(at.Add(proc.PlanValidity)),
+		Node: "w1", Endpoint: "10.0.0.21:50000", KubeNodeName: "worker-1", KubeNodeUID: "node-uid", BootID: "boot-1",
+		ConflictingGrants: []string{"pod-evict"},
+		Pinned:            []v1alpha1.TalosMaintenancePinnedPod{{Namespace: "app", Name: "web-a", UID: "pod-a", OwnerKind: "Deployment", OwnerName: "web", OwnerUID: "dep"}},
+		Retained:          []v1alpha1.TalosMaintenanceRetainedPod{{Namespace: "rook-ceph", Name: "osd-0", UID: "osd", Reason: "rook"}},
+		Blockers:          []string{"storage baseline unavailable: no storage observer is configured"},
+	}}
+	if err := e.c.Status().Update(context.Background(), &live); err != nil {
+		t.Fatal(err)
+	}
+	body = e.get("/requests/maint-req-1", erin).Body.String()
+	for _, want := range []string{
+		"Node maintenance (no reboot)",
+		"node-maintenance-rehearsal/v1",
+		"No reboot and no Talos call. Cordon, Uncordon, Evict",
+		"app/web-a (Deployment web)",
+		"rook-ceph/osd-0 (rook)",
+		"no storage observer is configured",
+		"Plan digest",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("maintenance detail page missing %q", want)
+		}
+	}
+	if strings.Contains(body, "Reboot mode") {
+		t.Error("maintenance run rendered as a reboot")
+	}
+}
+
+// TestTalosLeaseClearApprovalShowsTheHeldEpoch covers the distinct
+// ClearMaintenanceLease operation: approval waits for its evidence, then shows
+// the exact held epoch, never dispatch-fence facts.
+func TestTalosLeaseClearApprovalShowsTheHeldEpoch(t *testing.T) {
+	ac := testCatalog()
+	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "clear-maintenance-lease",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: 30 * time.Minute},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"ClearMaintenanceLease",
+			"endpoints":{"w1":"10.0.0.21:50000"}
+		}`)},
+	})
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "clear-maintenance-lease",
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type: v1alpha1.ConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: ac.Generation,
+				}},
+			}},
+		},
+	}
+	now := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	held := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "rehearse", Namespace: "jita", UID: types.UID("uid-held")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:       v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID:    "uid-agent-1",
+			Operation:       v1alpha1.TalosOperationNodeMaintenance,
+			Nodes:           []string{"w1"},
+			NodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{Procedure: v1alpha1.TalosMaintenanceRehearsalV1},
+		},
+		Status: v1alpha1.TalosUpgradeStatus{
+			Phase: v1alpha1.TalosUpgradePhaseFailed,
+			NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Run: &v1alpha1.TalosMaintenanceRun{
+				State: v1alpha1.TalosMaintenanceHeldUnknown, ClaimedAt: &now, Epoch: 3,
+				Lease: v1alpha1.TalosMaintenanceLeaseRef{Namespace: "jita-system", Name: "jita-talos-maintenance", UID: "lease-uid"},
+			}},
+		},
+	}
+	cml := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "clear", Namespace: "jita", UID: types.UID("uid-cml")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationClearMaintenanceLease,
+			ClearMaintenanceLease: &v1alpha1.TalosClearMaintenanceLeaseSpec{
+				TargetUpgrade: "rehearse", LeaseUID: "lease-uid", Epoch: 3,
+			},
+		},
+	}
+	ar := testRequest("cml-req-1", "clear-maintenance-lease", "clear@uid-cml", v1alpha1.PhasePending, "release the held Lease")
+	ar.Spec.RequesterUID = "uid-agent-1"
+
+	e := newTestEnv(t, ac, testAccessProvider(), ap, held, cml, ar)
+	erin := e.session("sub-erin", time.Minute)
+	body := e.get("/requests/cml-req-1", erin).Body.String()
+	if !strings.Contains(body, "maintenance Lease evidence before approval") || strings.Contains(body, `name="planDigest"`) {
+		t.Fatalf("pending evidence: approval not blocked")
+	}
+
+	var live v1alpha1.TalosUpgrade
+	if err := e.c.Get(context.Background(), types.NamespacedName{Namespace: "jita", Name: "clear"}, &live); err != nil {
+		t.Fatal(err)
+	}
+	live.Status.ClearFence = &v1alpha1.TalosClearFenceEvidence{
+		TargetUpgrade: "rehearse", TargetUpgradeUID: "uid-held", TargetOperation: v1alpha1.TalosOperationNodeMaintenance,
+		TargetPhase: v1alpha1.TalosUpgradePhaseFailed, GatheredAt: now,
+		Maintenance: &v1alpha1.TalosMaintenanceClearEvidence{
+			Lease: held.Status.NodeMaintenance.Run.Lease, Epoch: 3, HolderLive: true, RunState: v1alpha1.TalosMaintenanceHeldUnknown,
+		},
+	}
+	if err := e.c.Status().Update(context.Background(), &live); err != nil {
+		t.Fatal(err)
+	}
+	body = e.get("/requests/cml-req-1", erin).Body.String()
+	for _, want := range []string{"Release a held maintenance Lease", "jita-system/jita-talos-maintenance (UID lease-uid) epoch 3", "Plan digest"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("Lease clear detail page missing %q", want)
+		}
+	}
+	if strings.Contains(body, "Fenced node") {
+		t.Error("Lease clear rendered dispatch-fence facts")
+	}
+}

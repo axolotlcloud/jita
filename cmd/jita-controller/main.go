@@ -8,8 +8,12 @@ import (
 	"strings"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -86,6 +90,7 @@ func main() {
 		talosCredNamespaces        string
 		talosCredCleanupNamespaces string
 		talosEtcdSnapshotDir       string
+		talosMaintenanceWrites     bool
 		leaderElect                bool
 		leaderElectionID           string
 		leaderElectionNamespace    string
@@ -100,6 +105,7 @@ func main() {
 	flag.BoolVar(&syncCatalogStatus, "sync-catalog-status", true, "Sync AccessProvider and IdentitySource registrations into AccessCatalog.status. Set false on dedicated secondary provider deployments.")
 	flag.StringVar(&talosCredNamespaces, "talos-credential-namespaces", "", "Optional comma-separated allowlist of requester namespaces where the talos provider may deliver credential Secrets (jita-system is forbidden).")
 	flag.StringVar(&talosCredCleanupNamespaces, "talos-credential-cleanup-namespaces", "", "Optional comma-separated list of retired requester namespaces kept in watch and orphan-cleanup scope until drained (jita-system is forbidden).")
+	flag.BoolVar(&talosMaintenanceWrites, "talos-maintenance-writes", false, "Allow the Tier 2 Talos controller to run node maintenance procedures (cordon, eviction of planned Pods, uncordon). Off by default; runs also need a maintenance grant, an open Lease window, a storage observer, and validated supervised evidence.")
 	flag.StringVar(&talosEtcdSnapshotDir, "talos-etcd-snapshot-dir", "", "Optional absolute directory path where the Tier 2 Talos controller stores approved etcd snapshots. Empty disables EtcdSnapshot operations.")
 	flag.BoolVar(&leaderElect, "leader-elect", true, "Enable Lease leader election for the controller manager.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "", "Lease name for leader election (defaults to jita-controller-<providers>).")
@@ -152,6 +158,19 @@ func main() {
 		setupLog.Error(err, "add jita v1alpha1 to scheme")
 		os.Exit(1)
 	}
+	// Read by the node maintenance planner and predicates through the
+	// uncached reader.
+	for name, add := range map[string]func(*runtime.Scheme) error{
+		"appsv1":                  appsv1.AddToScheme,
+		"policyv1":                policyv1.AddToScheme,
+		"admissionregistrationv1": admissionregistrationv1.AddToScheme,
+		"discoveryv1":             discoveryv1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			setupLog.Error(err, "add "+name+" to scheme")
+			os.Exit(1)
+		}
+	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
@@ -185,13 +204,14 @@ func main() {
 	for _, p := range providers {
 		if tp, ok := p.(*talosprovider.Provider); ok {
 			upgradeReconciler := &talosupgrade.Reconciler{
-				Client:           mgr.GetClient(),
-				APIReader:        mgr.GetAPIReader(),
-				KubeConfig:       mgr.GetConfig(),
-				UpgradeNamespace: namespace,
-				EtcdSnapshotDir:  talosEtcdSnapshotDir,
-				GrantVerifier:    reconciler,
-				TalosProvider:    tp,
+				Client:            mgr.GetClient(),
+				APIReader:         mgr.GetAPIReader(),
+				KubeConfig:        mgr.GetConfig(),
+				UpgradeNamespace:  namespace,
+				EtcdSnapshotDir:   talosEtcdSnapshotDir,
+				GrantVerifier:     reconciler,
+				MaintenanceWrites: talosMaintenanceWrites,
+				TalosProvider:     tp,
 				ClientFactory: &talosupgrade.LiveClientFactory{
 					APIReader:  mgr.GetAPIReader(),
 					CASecret:   tp.CASecret,

@@ -1,0 +1,181 @@
+# Narrows jita-talos-provider's maintenance writes inside kube-apiserver,
+# independently of the provider. The provider checks that both policies and
+# their Deny bindings match this file exactly before claiming the Lease and
+# before every send.
+#
+# jita-talos-maintenance-writes: a Node update may change only
+# spec.unschedulable and the jita.axolotl.cloud/maintenance-cordon annotation;
+# Node status writes and direct Pod creates and deletes are denied; no Pod in
+# rook-ceph, kube-system, or jita-system may be evicted.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jita-talos-maintenance-writes
+spec:
+  failurePolicy: Fail
+  matchConditions:
+    - name: is-talos-provider
+      expression: "request.userInfo.username == 'system:serviceaccount:jita-system:jita-talos-provider'"
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - UPDATE
+        resources:
+          - nodes
+          - nodes/status
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - DELETE
+        resources:
+          - pods
+          - pods/eviction
+  variables:
+    - name: marker
+      expression: "'jita.axolotl.cloud/maintenance-cordon'"
+    - name: isNode
+      expression: "request.resource.resource == 'nodes'"
+    - name: isEviction
+      expression: "request.resource.resource == 'pods' && request.?subResource.orValue('') == 'eviction'"
+    - name: newAnnotations
+      expression: "variables.isNode ? object.metadata.?annotations.orValue({}) : {}"
+    - name: oldAnnotations
+      expression: "variables.isNode ? oldObject.metadata.?annotations.orValue({}) : {}"
+  validations:
+    - expression: "!variables.isNode || request.?subResource.orValue('') == ''"
+      message: "jita-talos-provider may not write Node status"
+    - expression: "variables.isNode || variables.isEviction"
+      message: "jita-talos-provider may not create or delete Pods directly"
+    - expression: "!variables.isEviction || !(request.namespace in ['rook-ceph', 'kube-system', 'jita-system'])"
+      message: "jita-talos-provider may not evict Pods in rook-ceph, kube-system, or jita-system"
+    # Every writable Node field except spec.unschedulable and the marker.
+    - expression: |-
+        !variables.isNode || (
+          object.metadata.?labels == oldObject.metadata.?labels &&
+          object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
+          object.metadata.?finalizers == oldObject.metadata.?finalizers &&
+          variables.newAnnotations.all(k, k == variables.marker ||
+            (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+          variables.oldAnnotations.all(k, k == variables.marker || k in variables.newAnnotations) &&
+          object.spec.?podCIDR == oldObject.spec.?podCIDR &&
+          object.spec.?podCIDRs == oldObject.spec.?podCIDRs &&
+          object.spec.?providerID == oldObject.spec.?providerID &&
+          object.spec.?taints == oldObject.spec.?taints &&
+          object.spec.?configSource == oldObject.spec.?configSource &&
+          object.spec.?externalID == oldObject.spec.?externalID
+        )
+      message: "jita-talos-provider may change only spec.unschedulable and the maintenance-cordon annotation on a Node"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jita-talos-maintenance-writes
+spec:
+  policyName: jita-talos-maintenance-writes
+  validationActions:
+    - Deny
+---
+# jita-talos-maintenance-lease protects the maintenance Lease, and every Lease
+# labeled jita.axolotl.cloud/maintenance-lease, from every writer:
+# - only jita-talos-provider may change the holder, transition count,
+#   receipts, or fence annotation, and it may never create or delete the
+#   Lease or open the window;
+# - everyone else may change only the window annotation;
+# - nobody may set or change ownerReferences or finalizers, or remove the
+#   label;
+# - nobody may delete the Lease while it is held or carries a release
+#   receipt. Recovering from a lost Lease is a manual, out-of-band procedure
+#   that starts by removing this policy's binding.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jita-talos-maintenance-lease
+spec:
+  failurePolicy: Fail
+  matchConditions:
+    - name: is-maintenance-lease
+      expression: |-
+        (request.namespace == 'jita-system' && request.name == 'jita-talos-maintenance') ||
+        (request.operation != 'DELETE' && 'jita.axolotl.cloud/maintenance-lease' in object.metadata.?labels.orValue({})) ||
+        (request.operation != 'CREATE' && 'jita.axolotl.cloud/maintenance-lease' in oldObject.metadata.?labels.orValue({}))
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - coordination.k8s.io
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+          - DELETE
+        resources:
+          - leases
+  variables:
+    - name: window
+      expression: "'jita.axolotl.cloud/maintenance-window'"
+    - name: label
+      expression: "'jita.axolotl.cloud/maintenance-lease'"
+    - name: isProvider
+      expression: "request.userInfo.username == 'system:serviceaccount:jita-system:jita-talos-provider'"
+    - name: isUpdate
+      expression: "request.operation == 'UPDATE'"
+    - name: isDelete
+      expression: "request.operation == 'DELETE'"
+    - name: newAnnotations
+      expression: "variables.isDelete ? {} : object.metadata.?annotations.orValue({})"
+    - name: oldAnnotations
+      expression: "request.operation == 'CREATE' ? {} : oldObject.metadata.?annotations.orValue({})"
+  validations:
+    - expression: |-
+        !variables.isDelete || (
+          !variables.isProvider &&
+          oldObject.spec.?holderIdentity.orValue('') == '' &&
+          !variables.oldAnnotations.exists(k, k.startsWith('jita.axolotl.cloud/released-'))
+        )
+      message: "the maintenance Lease may not be deleted while it is held or carries a release receipt, and never by jita-talos-provider"
+    - expression: "variables.isDelete || variables.label in object.metadata.?labels.orValue({})"
+      message: "the maintenance Lease must keep the jita.axolotl.cloud/maintenance-lease label"
+    - expression: |-
+        variables.isDelete || (
+          request.operation == 'CREATE'
+            ? size(object.metadata.?ownerReferences.orValue([])) == 0 && size(object.metadata.?finalizers.orValue([])) == 0
+            : object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]) &&
+              object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([])
+        )
+      message: "nobody may set or change the maintenance Lease's ownerReferences or finalizers"
+    - expression: "variables.isDelete || variables.isUpdate || !variables.isProvider"
+      message: "jita-talos-provider may not create the maintenance Lease"
+    - expression: |-
+        variables.isDelete || !variables.isProvider || !(variables.window in variables.newAnnotations) ||
+        (variables.window in variables.oldAnnotations && variables.newAnnotations[variables.window] == variables.oldAnnotations[variables.window])
+      message: "jita-talos-provider may not open the maintenance window"
+    - expression: |-
+        variables.isProvider || !variables.isUpdate || (
+          object.spec == oldObject.spec &&
+          variables.newAnnotations.all(k, k == variables.window || !k.startsWith('jita.axolotl.cloud/') ||
+            (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+          variables.oldAnnotations.all(k, k == variables.window || !k.startsWith('jita.axolotl.cloud/') || k in variables.newAnnotations)
+        )
+      message: "only jita-talos-provider may change the maintenance Lease spec, holder, receipts, or fence"
+    - expression: |-
+        variables.isProvider || variables.isUpdate || variables.isDelete || (
+          object.spec.?holderIdentity.orValue('') == '' &&
+          variables.newAnnotations.all(k, k == variables.window || !k.startsWith('jita.axolotl.cloud/'))
+        )
+      message: "a new maintenance Lease must be free and carry no holder, receipt, or fence annotation"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jita-talos-maintenance-lease
+spec:
+  policyName: jita-talos-maintenance-lease
+  validationActions:
+    - Deny

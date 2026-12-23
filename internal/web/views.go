@@ -383,6 +383,13 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 					Mono:  true,
 				})
 			}
+			if cl := tu.Spec.ClearMaintenanceLease; cl != nil {
+				facts = append(facts, detailFact{
+					Label: "Target upgrade",
+					Value: fmt.Sprintf("%s (maintenance Lease %s epoch %d)", notify.Clean(cl.TargetUpgrade, 253), notify.Clean(cl.LeaseUID, 64), cl.Epoch),
+					Mono:  true,
+				})
+			}
 			facts = append(facts, detailFact{
 				Label: "Object UID",
 				Value: notify.Clean(string(tu.UID), 64),
@@ -392,6 +399,9 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
 				rv.GrantUnavailable = true
 				rv.GrantUnavailableReason = "Waiting for the Talos controller to gather read-only ClearFence evidence before approval."
+				if tu.Spec.ClearMaintenanceLease != nil {
+					rv.GrantUnavailableReason = "Waiting for the Talos controller to gather read-only maintenance Lease evidence before approval."
+				}
 			}
 			return
 		}
@@ -450,6 +460,18 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			}
 			return
 		}
+		if errors.Is(err, talos.ErrMaintenancePlanPending) {
+			rv.TargetDetails = []detailFact{
+				{Label: "Operation", Value: "Node maintenance (no reboot)", Mono: true},
+				{Label: "Maintenance procedure", Value: notify.Clean(string(tu.Spec.NodeMaintenance.Procedure), 64), Mono: true},
+				{Label: "Object UID", Value: notify.Clean(string(tu.UID), 64), Mono: true},
+			}
+			if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+				rv.GrantUnavailable = true
+				rv.GrantUnavailableReason = "Waiting for the Talos controller to gather the read-only maintenance plan before approval."
+			}
+			return
+		}
 		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = "Could not compute resolved TalosUpgrade plan: " + notify.Clean(err.Error(), 200)
@@ -471,6 +493,24 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		} else if !talos.IsFenceTargetEligible(&targetTU) {
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = fmt.Sprintf("Target TalosUpgrade %q no longer holds an active dispatch fence eligible to clear.", notify.Clean(tu.Spec.ClearFence.TargetUpgrade, 64))
+		}
+	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationClearMaintenanceLease && (ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending) {
+		name := tu.Spec.ClearMaintenanceLease.TargetUpgrade
+		var targetTU v1alpha1.TalosUpgrade
+		if err := s.store.API.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: name}, &targetTU); err != nil {
+			rv.GrantUnavailable = true
+			if apierrors.IsNotFound(err) {
+				rv.GrantUnavailableReason = fmt.Sprintf("Target maintenance run %q no longer exists.", notify.Clean(name, 64))
+			} else {
+				rv.GrantUnavailableReason = "Could not load the target maintenance run from the cluster."
+			}
+		} else if targetTU.UID != tu.Status.ClearFence.TargetUpgradeUID {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = fmt.Sprintf("Target TalosUpgrade %q UID does not match the gathered evidence UID.", notify.Clean(name, 64))
+		} else if err := talos.ValidateLeaseClearTarget(&tu, &targetTU); err != nil {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = "Target maintenance run: " + notify.Clean(err.Error(), 200)
 		}
 	}
 	if tu.Spec.Operation == v1alpha1.TalosOperationRollback && (ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending) {
@@ -504,8 +544,15 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 	}
 	rv.PlanDigest = plan.Digest
 
+	opLabel := notify.Clean(string(tu.Spec.Operation), 32)
+	if tu.Spec.NodeMaintenance != nil {
+		opLabel = "Node maintenance (no reboot)"
+	}
+	if tu.Spec.ClearMaintenanceLease != nil {
+		opLabel = "Release a held maintenance Lease"
+	}
 	facts := []detailFact{
-		{Label: "Operation", Value: notify.Clean(string(tu.Spec.Operation), 32), Mono: true},
+		{Label: "Operation", Value: opLabel, Mono: true},
 	}
 	switch tu.Spec.Operation {
 	case v1alpha1.TalosOperationUpgradeOS:
@@ -546,6 +593,8 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			}
 			facts = append(facts, detailFact{Label: "Mode", Value: mode})
 		}
+	case v1alpha1.TalosOperationNodeMaintenance:
+		facts = append(facts, formatMaintenanceFacts(&tu)...)
 	case v1alpha1.TalosOperationReboot:
 		facts = append(facts, detailFact{Label: "Nodes", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
 		if len(plan.EtcdEndpoints) > 0 {
@@ -562,6 +611,11 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		facts = append(facts, detailFact{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
 	case v1alpha1.TalosOperationClearFence:
 		facts = append(facts, formatClearFenceFacts(tu.Status.ClearFence)...)
+	case v1alpha1.TalosOperationClearMaintenanceLease:
+		facts = append(facts, formatClearFenceFacts(tu.Status.ClearFence)...)
+		if tu.Status.ClearFence != nil {
+			facts = append(facts, formatClearLeaseFacts(tu.Status.ClearFence.Maintenance)...)
+		}
 	case v1alpha1.TalosOperationRollback:
 		facts = append(facts, formatRollbackFacts(&tu, plan)...)
 	}
@@ -570,6 +624,74 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		detailFact{Label: "Plan digest", Value: notify.Clean(plan.Digest, 80), Mono: true},
 	)
 	rv.TargetDetails = facts
+}
+
+// formatMaintenanceFacts shows the frozen procedure and the pinned plan a
+// maintenance approval is bound to. It never presents the run as a reboot.
+func formatMaintenanceFacts(tu *v1alpha1.TalosUpgrade) []detailFact {
+	plan := tu.Status.NodeMaintenance.Plan
+	facts := []detailFact{
+		{Label: "Maintenance procedure", Value: notify.Clean(string(plan.Procedure), 64), Mono: true},
+		{Label: "Allowed actions", Value: "No reboot and no Talos call. " + joinActions(plan.Allowlist), Mono: true},
+		{Label: "Node", Value: fmt.Sprintf("%s (%s, UID %s, boot %s)", notify.Clean(plan.Node, 63), notify.Clean(plan.KubeNodeName, 253),
+			notify.Clean(string(plan.KubeNodeUID), 64), notify.Clean(plan.BootID, 64)), Mono: true},
+		{Label: "Plan gathered", Value: plan.GatheredAt.UTC().Format(time.RFC3339) + ", valid until " + plan.ValidUntil.UTC().Format(time.RFC3339), Mono: true},
+	}
+	pinned := make([]string, 0, len(plan.Pinned))
+	for _, p := range plan.Pinned {
+		pinned = append(pinned, notify.Clean(p.Namespace+"/"+p.Name, 300)+" ("+notify.Clean(p.OwnerKind+" "+p.OwnerName, 300)+")")
+	}
+	facts = append(facts, detailFact{Label: fmt.Sprintf("Pods to evict (%d)", len(pinned)), Value: strings.Join(pinned, ", "), Mono: true})
+	retained := make([]string, 0, len(plan.Retained))
+	for _, p := range plan.Retained {
+		retained = append(retained, notify.Clean(p.Namespace+"/"+p.Name, 300)+" ("+notify.Clean(p.Reason, 32)+")")
+	}
+	facts = append(facts, detailFact{Label: fmt.Sprintf("Pods left on the node (%d)", len(retained)), Value: strings.Join(retained, ", "), Mono: true})
+	storage := "not observed"
+	if b := plan.StorageBaseline; b != nil {
+		storage = fmt.Sprintf("fsid %s, OSDMap epoch %d, %d OSDs up and in, quorum %s", notify.Clean(b.FSID, 64), b.OSDMapEpoch, len(b.OSDs),
+			notify.Clean(strings.Join(b.QuorumNames, ","), 200))
+	}
+	facts = append(facts,
+		detailFact{Label: "Storage baseline", Value: storage, Mono: true},
+		detailFact{Label: "Drained grants", Value: notify.Clean(strings.Join(plan.ConflictingGrants, ", "), 2000), Mono: true},
+	)
+	for _, b := range plan.Blockers {
+		facts = append(facts, detailFact{Label: "Blocker", Value: notify.Clean(b, 256)})
+	}
+	return facts
+}
+
+func joinActions(actions []v1alpha1.TalosMaintenanceAction) string {
+	out := make([]string, len(actions))
+	for i, a := range actions {
+		out[i] = notify.Clean(string(a), 32)
+	}
+	return strings.Join(out, ", ")
+}
+
+func formatClearLeaseFacts(ev *v1alpha1.TalosMaintenanceClearEvidence) []detailFact {
+	if ev == nil {
+		return nil
+	}
+	facts := []detailFact{
+		{Label: "Maintenance Lease", Value: fmt.Sprintf("%s/%s (UID %s) epoch %d, held=%v, run %s",
+			notify.Clean(ev.Lease.Namespace, 63), notify.Clean(ev.Lease.Name, 253), notify.Clean(string(ev.Lease.UID), 64),
+			ev.Epoch, ev.HolderLive, notify.Clean(string(ev.RunState), 32)), Mono: true},
+		{Label: "Node", Value: fmt.Sprintf("UID %s at resourceVersion %s, own cordon=%v, unschedulable=%v",
+			notify.Clean(string(ev.KubeNodeUID), 64), notify.Clean(ev.NodeResourceVersion, 64), ev.OwnedCordon, ev.NodeUnschedulable), Mono: true},
+	}
+	for _, in := range ev.Intents {
+		facts = append(facts, detailFact{Label: fmt.Sprintf("Intent %d %s", in.Seq, notify.Clean(string(in.Action), 32)),
+			Value: fmt.Sprintf("%s, settled=%v: %s", notify.Clean(string(in.State), 32), in.Settled, notify.Clean(in.Reason, 512)), Mono: true})
+	}
+	for _, d := range ev.Dirty {
+		facts = append(facts, detailFact{Label: "Held because", Value: notify.Clean(d, 512)})
+	}
+	for _, b := range ev.Blockers {
+		facts = append(facts, detailFact{Label: "Blocker", Value: notify.Clean(b, 256)})
+	}
+	return facts
 }
 
 func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {

@@ -123,6 +123,35 @@ type Reconciler struct {
 	// pre-flight and post-node health gates. Defaults to true when nil.
 	CheckK8sNodes *bool
 
+	// MaintenanceWrites enables node maintenance runs
+	// (--talos-maintenance-writes). It is false by default; without it a
+	// maintenance TalosUpgrade gathers its read-only plan and then fails before
+	// claiming the Lease or writing anything.
+	MaintenanceWrites bool
+	// MaintenanceLease locates the shared maintenance Lease. It defaults to
+	// jita-system/jita-talos-maintenance.
+	MaintenanceLease types.NamespacedName
+	// StorageObserver supplies authoritative Ceph state. With none, every
+	// maintenance plan has a blocker and no run can arm.
+	StorageObserver StorageObserver
+	// MaintenanceClient sends maintenance writes. It defaults to Client.
+	MaintenanceClient client.Client
+
+	// supervised acknowledges checkpoints. It is nil in production, so every
+	// checkpoint refuses until its supervised evidence is defined and
+	// validated.
+	supervised supervisedGate
+
+	// retireCut is a test hook between lifecycle steps.
+	retireCut func(stage string) error
+	// sendHook is a test hook at the send edge: "recheck" runs before the
+	// recheck reads and can refuse the send; "before-sending" runs between the
+	// recheck and the Sending transition.
+	sendHook func(stage string, action v1alpha1.TalosMaintenanceAction) error
+
+	incarnationOnce sync.Once
+	incarnationID   string
+
 	mu                 sync.Mutex
 	active             map[cancelKey]context.CancelFunc
 	cancelled          map[cancelKey]time.Time
@@ -624,10 +653,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
-	// A NodeMaintenance TalosUpgrade never reaches a Talos executor, and a
+	// A NodeMaintenance TalosUpgrade never reaches a Talos executor: it runs
+	// only its frozen procedure, without any Talos call. A
 	// ClearMaintenanceLease never reaches the dispatch-fence path.
-	if u.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance || u.Spec.NodeMaintenance != nil || isMaintenanceLeaseClear(&u) {
-		return r.refuseMaintenance(ctx, &u)
+	if u.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance || u.Spec.NodeMaintenance != nil {
+		return r.reconcileMaintenance(ctx, &u)
+	}
+	if isMaintenanceLeaseClear(&u) {
+		return r.reconcileLeaseClear(ctx, &u)
 	}
 
 	if changesBootLineage(u.Spec.Operation) &&
@@ -856,6 +889,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		if errors.Is(execErr, errAwaitingValidation) {
 			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
+		}
+		if errors.Is(execErr, errAwaitingCheckpoint) || errors.Is(execErr, errAwaitingWrites) {
+			return ctrl.Result{RequeueAfter: checkpointRequeue}, nil
+		}
+		if errors.Is(execErr, errReleaseInProgress) {
+			return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
 		}
 		if errors.Is(execErr, errAnotherUpgradeActive) {
 			logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", execErr.Error())
@@ -2156,13 +2195,7 @@ func (r *Reconciler) reconcileClearFenceEvidence(ctx context.Context, u *v1alpha
 	if err := talos.ValidatePlainClearFenceTarget(&target); err != nil {
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 		u.Status.Message = truncateMessage(err.Error())
-		if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
-			if errors.Is(pErr, errStaleStatusWrite) {
-				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-			}
-			return ctrl.Result{}, pErr
-		}
-		return ctrl.Result{}, nil
+		return r.persistWaiting(ctx, u)
 	}
 	if !talos.IsFenceTargetEligible(&target) {
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
