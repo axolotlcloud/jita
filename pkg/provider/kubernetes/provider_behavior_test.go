@@ -727,7 +727,7 @@ func TestCleanupOrphansSelectsByRequestNameAndKeepsCurrentUID(t *testing.T) {
 		if err := behaviorProvider(c).CleanupOrphans(ctx, key, ""); err != nil {
 			t.Fatalf("CleanupOrphans(): %v", err)
 		}
-		if err := c.Get(ctx, key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(current), &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("binding still present after keep=\"\": %v", err)
 		}
 	})
