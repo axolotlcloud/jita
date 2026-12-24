@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -69,6 +71,12 @@ type App struct {
 	Stderr io.Writer
 
 	Now func() time.Time
+
+	// releaseRetryTimeout, releaseRetryBaseDelay, and releaseAttemptTimeout
+	// override release retry timing in tests.
+	releaseRetryTimeout   time.Duration
+	releaseRetryBaseDelay time.Duration
+	releaseAttemptTimeout time.Duration
 }
 
 func (a *App) now() time.Time {
@@ -431,7 +439,83 @@ func formatResult(ar *v1alpha1.AccessRequest) string {
 	}
 }
 
+const (
+	releaseRetryTimeout   = 60 * time.Second
+	releaseRetryBaseDelay = time.Second
+	releaseRetryMaxDelay  = 10 * time.Second
+	releaseAttemptTimeout = 15 * time.Second
+)
+
+func (a *App) releaseRetrySettings() (timeout, delay, attemptTimeout time.Duration) {
+	timeout = a.releaseRetryTimeout
+	if timeout <= 0 {
+		timeout = releaseRetryTimeout
+	}
+	delay = a.releaseRetryBaseDelay
+	if delay <= 0 {
+		delay = releaseRetryBaseDelay
+	}
+	attemptTimeout = a.releaseAttemptTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = releaseAttemptTimeout
+	}
+	return timeout, delay, attemptTimeout
+}
+
 func (a *App) releaseRequest(ctx context.Context, c client.Client, name string, skipIfTerminal bool) (alreadyReleased bool, err error) {
+	timeout, delay, attemptTimeout := a.releaseRetrySettings()
+	retryCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var lastErr error
+	for {
+		if retryCtx.Err() != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			if lastErr != nil {
+				return false, lastErr
+			}
+			return false, retryCtx.Err()
+		}
+
+		attemptCtx, cancelAttempt := context.WithTimeout(retryCtx, attemptTimeout)
+		already, err := a.tryReleaseRequest(attemptCtx, c, name, skipIfTerminal)
+		cancelAttempt()
+		if err == nil {
+			return already, nil
+		}
+		if !isTransientReleaseError(err) {
+			return false, err
+		}
+		lastErr = err
+		if retryCtx.Err() != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, lastErr
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-retryCtx.Done():
+			timer.Stop()
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, lastErr
+		}
+		if delay < releaseRetryMaxDelay {
+			delay *= 2
+			if delay > releaseRetryMaxDelay {
+				delay = releaseRetryMaxDelay
+			}
+		}
+	}
+}
+
+func (a *App) tryReleaseRequest(ctx context.Context, c client.Client, name string, skipIfTerminal bool) (alreadyReleased bool, err error) {
 	var ar v1alpha1.AccessRequest
 	if err := c.Get(ctx, types.NamespacedName{Namespace: a.namespace(), Name: name}, &ar); err != nil {
 		return false, err
@@ -444,6 +528,59 @@ func (a *App) releaseRequest(ctx context.Context, c client.Client, name string, 
 		return false, err
 	}
 	return false, nil
+}
+
+// isTransientReleaseError reports whether releasing a request may succeed on a
+// later attempt. NotFound and already-released requests are handled before
+// retrying; permanent admission and validation rejections stop immediately.
+func isTransientReleaseError(err error) bool {
+	if err == nil || apierrors.IsNotFound(err) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsConflict(err) ||
+		apierrors.IsInternalError(err) || apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsTooManyRequests(err) || apierrors.IsUnexpectedServerError(err) {
+		return true
+	}
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		if code := status.Status().Code; code >= 500 && code <= 599 {
+			return true
+		}
+	}
+	// A freshly restarted kube-apiserver can reject writes until its
+	// ValidatingAdmissionPolicy has loaded the AccessCatalog paramKind.
+	if apierrors.IsForbidden(err) &&
+		strings.Contains(err.Error(), "failed to configure policy: failed to find resource referenced by paramKind") {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	for _, errno := range []error{
+		syscall.ECONNREFUSED,
+		syscall.ECONNRESET,
+		syscall.ECONNABORTED,
+		syscall.EPIPE,
+		syscall.ETIMEDOUT,
+		syscall.EAGAIN,
+		syscall.ENETUNREACH,
+		syscall.EHOSTUNREACH,
+	} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
+
+func releaseWarning(name string, err error) string {
+	safeName := safe(name)
+	return fmt.Sprintf("jita: warning: failed to release %s: %v; release it manually with: jita release %s", safeName, err, safeName)
 }
 
 func (a *App) newRequestCmd() *cobra.Command {
@@ -541,10 +678,10 @@ func (a *App) newRunCmd() *cobra.Command {
 				if !shouldRelease {
 					return
 				}
-				relCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
+				relCtx, stopReleaseSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+				defer stopReleaseSignals()
 				if _, relErr := a.releaseRequest(relCtx, c, ar.Name, true); relErr != nil {
-					_, _ = fmt.Fprintf(a.Stderr, "jita: warning: failed to release %s: %v\n", safe(ar.Name), relErr)
+					_, _ = fmt.Fprintln(a.Stderr, releaseWarning(ar.Name, relErr))
 				}
 			}()
 
