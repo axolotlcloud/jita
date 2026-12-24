@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/axolotlcloud/jita/compare/v0.5.0...v0.5.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **cli:** retry transient release failures ([#48](https://github.com/axolotlcloud/jita/issues/48)) ([d676999](https://github.com/axolotlcloud/jita/commit/d6769991e151cb7ec441a9e9d0764546faa16d2a))
+
 ## [0.5.0](https://github.com/axolotlcloud/jita/compare/v0.4.1...v0.5.0) (2026-12-24)
 
 
