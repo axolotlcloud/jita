@@ -1,0 +1,56 @@
+# Unverified sample alerts for read-only maintenance checks only. Every rule
+# selects maintenance_check="true". Collapsing with max by (namespace, name)
+# keeps the rules correct when several kube-state-metrics targets export the
+# same object. See README.md before relying on them.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: jita-talos-maintenance-check
+  namespace: monitoring
+spec:
+  groups:
+    - name: jita-talos-maintenance-check
+      rules:
+        - alert: JitaMaintenanceCheckStuck
+          expr: |
+            max by (namespace, name) (jita_talosupgrade_phase{phase="Running", maintenance_check="true"}) == 1
+            and on (namespace, name)
+            (time() - max by (namespace, name) (jita_talosupgrade_started_timestamp_seconds{maintenance_check="true"})) > 600
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: Maintenance check {{ $labels.namespace }}/{{ $labels.name }} has run for more than 10 minutes.
+        - alert: JitaMaintenanceCheckFailed
+          expr: |
+            max by (namespace, name) (jita_talosupgrade_phase{phase=~"Failed|Cancelled", maintenance_check="true"}) == 1
+            and on (namespace, name)
+            (time() - max by (namespace, name) (jita_talosupgrade_completed_timestamp_seconds{maintenance_check="true"})) < 3600
+          labels:
+            severity: warning
+          annotations:
+            summary: Maintenance check {{ $labels.namespace }}/{{ $labels.name }} ended without a usable result.
+        - alert: JitaMaintenancePredicateObservedFailure
+          expr: |
+            max by (namespace, name, predicate) (jita_talosupgrade_maintenance_predicate_observed_subset_passed{maintenance_check="true"}) == 0
+          labels:
+            severity: info
+          annotations:
+            summary: Maintenance check {{ $labels.name }} observed a failing gate in {{ $labels.predicate }}.
+        - alert: JitaMaintenanceCheckMetricsMissing
+          # The custom resource collector exports nothing for maintenance
+          # checks, so the rules above cannot fire. Requires at least one
+          # maintenance check object to exist.
+          expr: absent(jita_talosupgrade_phase{maintenance_check="true"})
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: kube-state-metrics exports no TalosUpgrade maintenance check series.
+        - alert: JitaKubeStateMetricsDown
+          expr: absent(up{job="kube-state-metrics"} == 1)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: kube-state-metrics is down, so maintenance check alerts cannot fire.

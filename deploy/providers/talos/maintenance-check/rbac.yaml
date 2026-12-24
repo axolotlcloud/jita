@@ -1,0 +1,177 @@
+# Read-only access for jita-talos-provider's maintenance checks. A check reads
+# cluster state to evaluate the maintenance predicates. It never writes, never
+# execs into a Pod, and never reads Secrets.
+#
+# Listing Pods across namespaces exposes Pod specs (including plain env
+# values) to jita-talos-provider, which already holds the Talos signing CA.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-talos-provider-maintenance-check
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - nodes
+      - pods
+      - namespaces
+    verbs:
+      - get
+      - list
+  - apiGroups:
+      - policy
+    resources:
+      - poddisruptionbudgets
+    verbs:
+      - list
+  - apiGroups:
+      - certificates.k8s.io
+    resources:
+      - certificatesigningrequests
+    verbs:
+      - list
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - list
+  # Endpoint evidence counts only slices owned by the live Service (by UID).
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    verbs:
+      - get
+  - apiGroups:
+      - storage.k8s.io
+    resources:
+      - volumeattachments
+    verbs:
+      - list
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+      - statefulsets
+      - daemonsets
+    verbs:
+      - get
+  - apiGroups:
+      - apps
+    resources:
+      - replicasets
+    verbs:
+      - list
+  # Gate sources for the optional config.maintenance blocks. A missing API
+  # turns its gates Unknown; these rules grant nothing if the CRD is absent.
+  - apiGroups:
+      - ceph.rook.io
+    resources:
+      - cephclusters
+      - cephblockpools
+      - cephobjectstores
+      - cephfilesystems
+    verbs:
+      - list
+  - apiGroups:
+      - postgresql.cnpg.io
+    resources:
+      - clusters
+    verbs:
+      - list
+  - apiGroups:
+      - argoproj.io
+    resources:
+      - applications
+    verbs:
+      - list
+  - apiGroups:
+      - cilium.io
+    resources:
+      - ciliumbgpnodeconfigs
+    verbs:
+      - list
+  - apiGroups:
+      - kubevirt.io
+    resources:
+      - virtualmachineinstances
+    verbs:
+      - get
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jita-talos-provider-maintenance-check
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jita-talos-provider-maintenance-check
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system
+---
+# Prometheus instant queries through the API server's service proxy, scoped to
+# the configured Prometheus namespace. Kubernetes RBAC cannot restrict the
+# proxied URL suffix beyond resourceNames, so this grants GET on any path of
+# the named Service in monitoring. Update namespace and resourceNames if
+# config.maintenance.prometheus differs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-provider-maintenance-check-prometheus
+  namespace: monitoring
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - services/proxy
+    resourceNames:
+      - http:prometheus-k8s:web
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-talos-provider-maintenance-check-prometheus
+  namespace: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-talos-provider-maintenance-check-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system
+---
+# Reading a few bytes of a kube-system DaemonSet Pod's log proves the API
+# server can reach the target node's kubelet over serving TLS.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-provider-maintenance-check
+  namespace: kube-system
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - pods/log
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-talos-provider-maintenance-check
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-talos-provider-maintenance-check
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system

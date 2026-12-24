@@ -18,16 +18,20 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
+	"github.com/axolotlcloud/jita/pkg/provider/talos/maintenance"
 )
 
 // TalosUpgradeFinalizer retains a TalosUpgrade until the operation reaches
@@ -122,6 +126,16 @@ type Reconciler struct {
 	// CheckK8sNodes controls whether Kubernetes Node Ready checks run during
 	// pre-flight and post-node health gates. Defaults to true when nil.
 	CheckK8sNodes *bool
+	// PromQuerier and LogProber override the read-only sources of maintenance
+	// checks (tests). When nil, the Prometheus and log sources go through the
+	// API server with KubeConfig.
+	PromQuerier maintenance.PromQuerier
+	LogProber   maintenance.LogProber
+	// ProviderPod is this controller's own Pod (downward API), used by
+	// maintenance checks to verify placement off the target node.
+	ProviderPod *maintenance.PodIdentity
+	// publishHook runs before a maintenance result is published (tests).
+	publishHook func(context.Context) error
 
 	mu                 sync.Mutex
 	active             map[cancelKey]context.CancelFunc
@@ -578,14 +592,69 @@ func (r *Reconciler) registerActive(upgradeUID, accessRequestUID types.UID, pare
 	return opCtx, cleanup
 }
 
-// SetupWithManager registers the TalosUpgrade reconciler and maps AccessRequest
-// updates to their bound TalosUpgrade so approvals and revocations trigger
-// immediate reconciliation.
+// SetupWithManager registers two isolated controllers over TalosUpgrade:
+//   - "talosupgrade" runs with MaxConcurrentReconciles=1 and reconciles all
+//     fenced/mutating operations serially.
+//   - "talosupgrade-maintenance-check" runs read-only maintenance checks on a
+//     separate worker pool so a slow or blocked read-only source cannot starve
+//     fenced write reconciliations without raising write concurrency.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.TalosUpgrade{}).
+	isMaintObj := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		u, ok := obj.(*v1alpha1.TalosUpgrade)
+		return ok && isMaintenanceCheck(u)
+	})
+	isWriteObj := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		u, ok := obj.(*v1alpha1.TalosUpgrade)
+		return ok && !isMaintenanceCheck(u)
+	})
+
+	if err := ctrl.NewControllerManagedBy(mgr).
+		Named("talosupgrade").
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: 1}).
+		For(&v1alpha1.TalosUpgrade{}, builder.WithPredicates(isWriteObj)).
 		Watches(&v1alpha1.AccessRequest{}, handler.EnqueueRequestsFromMapFunc(r.mapAccessRequest)).
-		Complete(r)
+		Complete(reconcile.Func(r.reconcileWriteOnly)); err != nil {
+		return err
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("talosupgrade-maintenance-check").
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: 2}).
+		For(&v1alpha1.TalosUpgrade{}, builder.WithPredicates(isMaintObj)).
+		Watches(&v1alpha1.AccessRequest{}, handler.EnqueueRequestsFromMapFunc(r.mapAccessRequest)).
+		Complete(reconcile.Func(r.reconcileMaintenanceOnly))
+}
+
+// loadUpgrade reads the TalosUpgrade once, uncached. Each worker classifies
+// that single object and hands it to its own entry point, so a same-name
+// replacement between reads can never move an object to the other worker.
+func (r *Reconciler) loadUpgrade(ctx context.Context, req ctrl.Request) (*v1alpha1.TalosUpgrade, error) {
+	if r.UpgradeNamespace != "" && req.Namespace != r.UpgradeNamespace {
+		return nil, nil
+	}
+	var u v1alpha1.TalosUpgrade
+	if err := r.reader().Get(ctx, req.NamespacedName, &u); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *Reconciler) reconcileWriteOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	u, err := r.loadUpgrade(ctx, req)
+	if err != nil || u == nil || isMaintenanceCheck(u) {
+		return ctrl.Result{}, err
+	}
+	return r.reconcileWrite(ctx, u)
+}
+
+func (r *Reconciler) reconcileMaintenanceOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	u, err := r.loadUpgrade(ctx, req)
+	if err != nil || u == nil || !isMaintenanceCheck(u) {
+		return ctrl.Result{}, err
+	}
+	return r.reconcileMaintenance(ctx, u)
 }
 
 func (r *Reconciler) mapAccessRequest(_ context.Context, obj client.Object) []reconcile.Request {
@@ -608,21 +677,27 @@ func (r *Reconciler) mapAccessRequest(_ context.Context, obj client.Object) []re
 }
 
 // Reconcile drives a TalosUpgrade through authorization verification, health
-// gates, bounded execution, and terminal status reporting.
+// gates, bounded execution, and terminal status reporting. It reads the object
+// once and routes it by class like the two registered workers do.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
-
-	if r.UpgradeNamespace != "" && req.Namespace != r.UpgradeNamespace {
-		return ctrl.Result{}, nil
-	}
-
-	var u v1alpha1.TalosUpgrade
-	if err := r.reader().Get(ctx, req.NamespacedName, &u); err != nil {
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
+	u, err := r.loadUpgrade(ctx, req)
+	if err != nil || u == nil {
 		return ctrl.Result{}, err
 	}
+	if isMaintenanceCheck(u) {
+		return r.reconcileMaintenance(ctx, u)
+	}
+	return r.reconcileWrite(ctx, u)
+}
+
+// reconcileWrite is the write path for fenced and mutating operations. It
+// works only on the object it was given and refuses maintenance checks.
+func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	if isMaintenanceCheck(loaded) {
+		return ctrl.Result{}, nil
+	}
+	u := *loaded.DeepCopy()
 
 	if changesBootLineage(u.Spec.Operation) &&
 		(controllerutil.ContainsFinalizer(&u, TalosUpgradeFinalizer) ||
@@ -1079,7 +1154,7 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 
 	for i := range list.Items {
 		other := &list.Items[i]
-		if other.UID == u.UID || other.Spec.Operation == v1alpha1.TalosOperationClearFence {
+		if other.UID == u.UID || other.Spec.Operation == v1alpha1.TalosOperationClearFence || isMaintenanceCheck(other) {
 			continue
 		}
 		if other.Spec.Operation == v1alpha1.TalosOperationEtcdSnapshot && controllerutil.ContainsFinalizer(other, TalosUpgradeFinalizer) {
@@ -4441,10 +4516,16 @@ func (r *Reconciler) persistFailure(ctx context.Context, u *v1alpha1.TalosUpgrad
 }
 
 func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	return r.persistStatusBounded(context.WithoutCancel(ctx), u)
+}
+
+// persistStatusBounded is persistStatus without detaching from ctx: every
+// attempt and retry stops at ctx's deadline or cancellation.
+func (r *Reconciler) persistStatusBounded(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
 	if !u.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
 	}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	writeCtx, cancel := context.WithTimeout(ctx, statusPersistTimeout)
 	defer cancel()
 
 	// Use optimistic concurrency on u.ResourceVersion first so stale updates

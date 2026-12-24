@@ -87,6 +87,25 @@ spec:
                   returned to the requester because etcd snapshots contain cluster Secrets
                   including the Talos signing CA.
                 type: object
+              maintenance:
+                description: |-
+                  Maintenance turns the operation into a read-only node maintenance check.
+                  The controller evaluates the maintenance predicates (pre-disruption,
+                  degraded window, safe to uncordon, restored) for the single target node
+                  and records them in status.maintenance. It takes no lock, holds no
+                  dispatch fence, writes nothing outside this object's status, and never
+                  calls a mutating Talos RPC. Only dryRun: true is supported.
+                properties:
+                  dryRun:
+                    description: 'DryRun must be true: the check observes the cluster
+                      and changes nothing.'
+                    type: boolean
+                    x-kubernetes-validations:
+                    - message: 'only dryRun: true is supported'
+                      rule: self == true
+                required:
+                - dryRun
+                type: object
               nodes:
                 description: |-
                   Nodes lists the logical node names (matching keys in the grant's
@@ -282,6 +301,9 @@ spec:
                 && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
                 && !has(self.clearFence) && has(self.nodes) && size(self.nodes) ==
                 1)
+            - message: maintenance requires operation Reboot and exactly one node
+              rule: '!has(self.maintenance) || (self.operation == ''Reboot'' && has(self.nodes)
+                && size(self.nodes) == 1)'
           status:
             description: |-
               TalosUpgradeStatus records authorization binding, per-node progress, and
@@ -544,6 +566,162 @@ spec:
                 description: Grant is the AccessCatalog grant name used to authorize
                   this upgrade.
                 type: string
+              maintenance:
+                description: Maintenance records the predicates evaluated by a maintenance
+                  check.
+                properties:
+                  expired:
+                    description: Expired is true when the result expired before publication.
+                    type: boolean
+                  kubeNodeIP:
+                    type: string
+                  kubeNodeName:
+                    type: string
+                  kubeNodeUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                  node:
+                    type: string
+                  observedAt:
+                    description: |-
+                      ObservedAt is when the check's observation interval began and the common
+                      evaluation timestamp used for Prometheus instant queries.
+                    format: date-time
+                    type: string
+                  observedFinishedAt:
+                    description: |-
+                      ObservedFinishedAt is when the last read-only source finished during
+                      this check, forming the observation interval [observedAt,
+                      observedFinishedAt].
+                    format: date-time
+                    type: string
+                  pods:
+                    description: TalosMaintenancePodSummary classifies the Pods on
+                      the target node.
+                    properties:
+                      bare:
+                        description: Bare lists namespace/pod of Pods without a controller.
+                        items:
+                          type: string
+                        type: array
+                      daemonSets:
+                        type: integer
+                      mirror:
+                        type: integer
+                      rook:
+                        type: integer
+                      singletonCNPGPrimaries:
+                        description: |-
+                          SingletonCNPGPrimaries lists namespace/pod of single-instance
+                          CloudNativePG primaries on the node; each needs a supervised hand-off.
+                        items:
+                          type: string
+                        type: array
+                      vmis:
+                        description: VMIs lists namespace/name of VirtualMachineInstances
+                          on the node.
+                        items:
+                          type: string
+                        type: array
+                      workloads:
+                        type: integer
+                    required:
+                    - daemonSets
+                    - mirror
+                    - rook
+                    - workloads
+                    type: object
+                  predicates:
+                    items:
+                      description: TalosMaintenancePredicate records one evaluated
+                        predicate.
+                      properties:
+                        gates:
+                          items:
+                            description: TalosMaintenanceGate records one evaluated
+                              gate.
+                            properties:
+                              blocking:
+                                description: Blocking gates decide the predicate;
+                                  advisory gates are informational.
+                                type: boolean
+                              manual:
+                                description: |-
+                                  Manual marks a required runbook fact that jita has no read-only source
+                                  for. A manual gate is always blocking with result Unknown: a person must
+                                  verify it, so its predicate never reports Passed.
+                                type: boolean
+                              message:
+                                description: Message is a bounded summary of what
+                                  was observed.
+                                type: string
+                              name:
+                                type: string
+                              result:
+                                description: TalosMaintenanceGateResult is the outcome
+                                  of one gate.
+                                enum:
+                                - Pass
+                                - Fail
+                                - Unknown
+                                - Skipped
+                                type: string
+                            required:
+                            - blocking
+                            - name
+                            - result
+                            type: object
+                          type: array
+                        manualVerification:
+                          description: ManualVerification lists the manual gates a
+                            person still has to verify.
+                          items:
+                            type: string
+                          type: array
+                        name:
+                          description: TalosMaintenancePredicateName names one maintenance
+                            predicate.
+                          enum:
+                          - PreDisruption
+                          - Window
+                          - SafeToUncordon
+                          - Restored
+                          type: string
+                        observedSubsetPassed:
+                          description: |-
+                            ObservedSubsetPassed is true when every blocking gate that jita could
+                            observe passed. It says nothing about the manual gates and is not
+                            runbook readiness.
+                          type: boolean
+                        passed:
+                          description: |-
+                            Passed means runbook readiness: every blocking gate passed, including
+                            every required fact. It is false while any manual gate remains, and
+                            Unknown never passes.
+                          type: boolean
+                      required:
+                      - gates
+                      - name
+                      - observedSubsetPassed
+                      - passed
+                      type: object
+                    type: array
+                  validUntil:
+                    description: |-
+                      ValidUntil is when the oldest input behind this result exceeds its
+                      freshness limit. The result is a point-in-time observation: after
+                      ValidUntil it is history, not current readiness. A check whose result
+                      expires before it can be published ends Failed with every predicate
+                      reported as not passed.
+                    format: date-time
+                    type: string
+                required:
+                - node
+                - observedAt
+                type: object
               message:
                 description: |-
                   Message holds a bounded human-readable summary or error message. It never

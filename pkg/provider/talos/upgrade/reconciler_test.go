@@ -51,6 +51,8 @@ type fakeTalosCluster struct {
 	hardwareUUIDs  map[string]string
 	etcdEndpoints  [][]string
 	etcdHealth     EtcdHealth
+	etcdAlarms     []string
+	etcdAlarmsErr  error
 	serviceErr     map[string]error
 	skipBootRotate map[string]bool
 
@@ -155,6 +157,15 @@ func (c *fakeTalosClient) EtcdHealth(ctx context.Context, endpoints []string) (E
 		return hook(ctx, endpoints)
 	}
 	return health, nil
+}
+
+func (c *fakeTalosClient) EtcdAlarms(_ context.Context, endpoints []string) ([]string, error) {
+	c.cluster.mu.Lock()
+	defer c.cluster.mu.Unlock()
+	if c.cluster.etcdAlarmsErr != nil {
+		return nil, c.cluster.etcdAlarmsErr
+	}
+	return slices.Clone(c.cluster.etcdAlarms), nil
 }
 
 func (c *fakeTalosClient) ServicesHealthy(_ context.Context, endpoint string) error {
@@ -313,6 +324,7 @@ type fixtureOpts struct {
 	upgradeK8s      *v1alpha1.TalosUpgradeK8sSpec
 	reboot          *v1alpha1.TalosRebootSpec
 	snapshot        *v1alpha1.TalosEtcdSnapshotSpec
+	maintenance     *v1alpha1.TalosMaintenanceSpec
 	grantCfg        map[string]any
 	k8sNodes        []client.Object
 	etcdSnapshotDir string
@@ -400,6 +412,7 @@ func setupFixture(t *testing.T, opts fixtureOpts) (client.Client, *v1alpha1.Talo
 			UpgradeK8s:   opts.upgradeK8s,
 			Reboot:       opts.reboot,
 			EtcdSnapshot: opts.snapshot,
+			Maintenance:  opts.maintenance,
 		},
 		Status: v1alpha1.TalosUpgradeStatus{
 			Phase:             v1alpha1.TalosUpgradePhaseAuthorized,

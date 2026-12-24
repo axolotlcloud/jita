@@ -39,6 +39,21 @@ spec:
             - --web-notification-lease=
             - --health-probe-bind-address=:8081
             - --metrics-bind-address=0
+          # Read-only maintenance checks use the Pod's own identity to verify
+          # that jita-talos-provider does not run on the node being checked.
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
           ports:
             - name: healthz
               containerPort: 8081

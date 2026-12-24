@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider/talos/maintenance"
 )
 
 // ErrClearFenceEvidencePending indicates that a ClearFence TalosUpgrade is
@@ -135,6 +136,12 @@ type GrantConfig struct {
 	// MaxSnapshotBytes optionally overrides the maximum etcd snapshot size in
 	// bytes (operation EtcdSnapshot only). Defaults to 2 GiB, max 16 GiB.
 	MaxSnapshotBytes int64 `json:"maxSnapshotBytes,omitempty"`
+
+	// Maintenance enables read-only node maintenance checks (operation Reboot
+	// only). A grant with this block authorizes only TalosUpgrades that set
+	// spec.maintenance, and a TalosUpgrade with spec.maintenance needs such a
+	// grant. Every field is bound into the approved plan digest.
+	Maintenance *maintenance.Config `json:"maintenance,omitempty"`
 
 	// serverCAPEM holds the parsed, re-encoded CERTIFICATE-only PEM bundle from
 	// ServerCA so raw config bytes are never copied into credentials or clients.
@@ -253,8 +260,8 @@ func validateCertModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig) error
 	grantName := grant.Name
 	if cfg.Operation != "" || cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil ||
 		cfg.MaxVersion != "" || cfg.AllowPowercycle || cfg.RequireFullQuorum != nil ||
-		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 {
-		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes, etcdEndpoints)",
+		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 || cfg.Maintenance != nil {
+		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes, etcdEndpoints, maintenance)",
 			grantName, ModeCert)
 	}
 	switch {
@@ -294,6 +301,15 @@ func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig)
 	if len(cfg.EtcdEndpoints) > 0 {
 		if err := validateEndpointMap(grant.Name, "config.etcdEndpoints", cfg.EtcdEndpoints); err != nil {
 			return err
+		}
+	}
+
+	if cfg.Maintenance != nil {
+		if cfg.Operation != v1alpha1.TalosOperationReboot {
+			return fmt.Errorf("grant %q config.maintenance requires operation %s", grant.Name, v1alpha1.TalosOperationReboot)
+		}
+		if err := cfg.Maintenance.Validate(); err != nil {
+			return fmt.Errorf("grant %q has invalid config.maintenance: %w", grant.Name, err)
 		}
 	}
 
@@ -384,6 +400,19 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 	}
 	if tu.Spec.Operation != cfg.Operation {
 		return fmt.Errorf("TalosUpgrade operation %q does not match grant operation %q", tu.Spec.Operation, cfg.Operation)
+	}
+	switch {
+	case tu.Spec.Maintenance != nil && cfg.Maintenance == nil:
+		return errors.New("spec.maintenance requires a grant with config.maintenance")
+	case tu.Spec.Maintenance == nil && cfg.Maintenance != nil:
+		return errors.New("a grant with config.maintenance only authorizes TalosUpgrades with spec.maintenance")
+	case tu.Spec.Maintenance != nil:
+		if !tu.Spec.Maintenance.DryRun {
+			return errors.New("spec.maintenance supports only dryRun: true")
+		}
+		if tu.Spec.Operation != v1alpha1.TalosOperationReboot || len(tu.Spec.Nodes) != 1 {
+			return errors.New("spec.maintenance requires operation Reboot and exactly one node")
+		}
 	}
 
 	seen := make(map[string]struct{}, len(tu.Spec.Nodes))
@@ -707,7 +736,8 @@ func IsFenceTargetEligible(target *v1alpha1.TalosUpgrade) bool {
 }
 
 // UpgradePlan captures the exact resolved Talos API endpoints, selected
-// control-plane endpoint (for UpgradeK8s), etcd health endpoints, and
+// control-plane endpoint (for UpgradeK8s), etcd health endpoints (both the
+// sorted address list and the verified member-name-to-endpoint map), and
 // canonical SHA-256 plan digest for a TalosUpgrade evaluated against a
 // GrantConfig.
 type UpgradePlan struct {
@@ -716,6 +746,7 @@ type UpgradePlan struct {
 	ControlPlaneNode     string
 	ControlPlaneEndpoint string
 	EtcdEndpoints        []string
+	EtcdMemberEndpoints  map[string]string
 }
 
 // HasDurableSuccess reports whether tu is still non-terminal (Running) but all
@@ -835,6 +866,17 @@ type canonicalUpgradePlan struct {
 	MaxSnapshotBytes    int64                    `json:"maxSnapshotBytes,omitempty"`
 	ClearFence          *canonicalClearFencePlan `json:"clearFence,omitempty"`
 	Rollback            *canonicalRollbackPlan   `json:"rollback,omitempty"`
+	Maintenance         *canonicalMaintenance    `json:"maintenance,omitempty"`
+}
+
+// canonicalMaintenance binds a maintenance check's procedure, the sorted
+// effective (member name, endpoint) etcd bindings, and the complete effective
+// config.maintenance into the plan digest.
+type canonicalMaintenance struct {
+	Procedure     string              `json:"procedure"`
+	DryRun        bool                `json:"dryRun"`
+	EtcdEndpoints []canonicalPlanNode `json:"etcdEndpoints"`
+	Config        maintenance.Config  `json:"config"`
 }
 
 // ComputeUpgradePlan resolves the exact target and etcd endpoints for tu under
@@ -896,9 +938,14 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 	}
 
 	etcdMap := cfg.EffectiveEtcdEndpoints()
+	etcdMemberEndpoints := make(map[string]string, len(etcdMap))
+	etcdNodes := make([]canonicalPlanNode, 0, len(etcdMap))
 	etcdEps := make([]string, 0, len(etcdMap))
 	for _, n := range SortedEndpointNames(etcdMap) {
-		etcdEps = append(etcdEps, etcdMap[n])
+		ep := etcdMap[n]
+		etcdMemberEndpoints[n] = ep
+		etcdNodes = append(etcdNodes, canonicalPlanNode{Name: n, Endpoint: ep})
+		etcdEps = append(etcdEps, ep)
 	}
 	slices.Sort(etcdEps)
 
@@ -912,6 +959,17 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 		EtcdEndpoints:     etcdEps,
 		RequireFullQuorum: cfg.EffectiveRequireFullQuorum(),
 		AllowPowercycle:   cfg.AllowPowercycle,
+	}
+	if tu.Spec.Maintenance != nil || cfg.Maintenance != nil {
+		if tu.Spec.Maintenance == nil || cfg.Maintenance == nil {
+			return nil, errors.New("spec.maintenance and grant config.maintenance must both be set")
+		}
+		canon.Maintenance = &canonicalMaintenance{
+			Procedure:     maintenance.Procedure,
+			DryRun:        tu.Spec.Maintenance.DryRun,
+			EtcdEndpoints: etcdNodes,
+			Config:        *cfg.Maintenance,
+		}
 	}
 	switch tu.Spec.Operation {
 	case v1alpha1.TalosOperationUpgradeOS:
@@ -1105,6 +1163,7 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 		ControlPlaneNode:     cpNode,
 		ControlPlaneEndpoint: resolved[cpNode],
 		EtcdEndpoints:        etcdEps,
+		EtcdMemberEndpoints:  etcdMemberEndpoints,
 	}, nil
 }
 

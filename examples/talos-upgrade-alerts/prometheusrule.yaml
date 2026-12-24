@@ -1,0 +1,30 @@
+# Unverified sample alerts for TalosUpgrade operations other than read-only
+# maintenance checks. Collapsing with max by (namespace, name) keeps the rules
+# correct when several kube-state-metrics targets export the same object.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: jita-talos-upgrade
+  namespace: monitoring
+spec:
+  groups:
+    - name: jita-talos-upgrade
+      rules:
+        - alert: JitaTalosUpgradeStuck
+          expr: |
+            max by (namespace, name) (jita_talosupgrade_phase{phase="Running", maintenance_check!="true"}) == 1
+            and on (namespace, name)
+            (time() - max by (namespace, name) (jita_talosupgrade_started_timestamp_seconds{maintenance_check!="true"})) > 10800
+          labels:
+            severity: critical
+          annotations:
+            summary: TalosUpgrade {{ $labels.namespace }}/{{ $labels.name }} has been Running for more than 3 hours.
+        - alert: JitaTalosUpgradeFailed
+          expr: |
+            max by (namespace, name) (jita_talosupgrade_phase{phase=~"Failed|Cancelled", maintenance_check!="true"}) == 1
+            and on (namespace, name)
+            (time() - max by (namespace, name) (jita_talosupgrade_completed_timestamp_seconds{maintenance_check!="true"})) < 3600
+          labels:
+            severity: critical
+          annotations:
+            summary: TalosUpgrade {{ $labels.namespace }}/{{ $labels.name }} ended without succeeding.

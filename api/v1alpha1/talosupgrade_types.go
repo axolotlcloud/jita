@@ -97,6 +97,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) == 1)",message="EtcdSnapshot requires etcdSnapshot and exactly one node, and forbids other operation blocks"
 // +kubebuilder:validation:XValidation:rule="self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.rollback) && (!has(self.nodes) || size(self.nodes) == 0))",message="ClearFence requires clearFence, forbids nodes, and forbids other operation blocks"
 // +kubebuilder:validation:XValidation:rule="self.operation != 'Rollback' || (has(self.rollback) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) == 1)",message="Rollback requires rollback and exactly one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="!has(self.maintenance) || (self.operation == 'Reboot' && has(self.nodes) && size(self.nodes) == 1)",message="maintenance requires operation Reboot and exactly one node"
 type TalosUpgradeSpec struct {
 	// Requester is the ServiceAccount creating this TalosUpgrade. Admission
 	// enforces that it matches the calling ServiceAccount, and the Talos
@@ -164,6 +165,22 @@ type TalosUpgradeSpec struct {
 	// same namespace. Kubernetes rollbacks are not supported.
 	// +optional
 	Rollback *TalosRollbackSpec `json:"rollback,omitempty"`
+
+	// Maintenance turns the operation into a read-only node maintenance check.
+	// The controller evaluates the maintenance predicates (pre-disruption,
+	// degraded window, safe to uncordon, restored) for the single target node
+	// and records them in status.maintenance. It takes no lock, holds no
+	// dispatch fence, writes nothing outside this object's status, and never
+	// calls a mutating Talos RPC. Only dryRun: true is supported.
+	// +optional
+	Maintenance *TalosMaintenanceSpec `json:"maintenance,omitempty"`
+}
+
+// TalosMaintenanceSpec configures a node maintenance check.
+type TalosMaintenanceSpec struct {
+	// DryRun must be true: the check observes the cluster and changes nothing.
+	// +kubebuilder:validation:XValidation:rule="self == true",message="only dryRun: true is supported"
+	DryRun bool `json:"dryRun"`
 }
 
 // TalosUpgradeOSSpec configures an UpgradeOS operation.
@@ -327,6 +344,121 @@ type TalosFenceNodeEvidence struct {
 	KubeletVersion string       `json:"kubeletVersion,omitempty"`
 }
 
+// TalosMaintenancePredicateName names one maintenance predicate.
+//
+// +kubebuilder:validation:Enum=PreDisruption;Window;SafeToUncordon;Restored
+type TalosMaintenancePredicateName string
+
+const (
+	// TalosMaintenancePreDisruption holds when it is safe to start disrupting
+	// the target node.
+	TalosMaintenancePreDisruption TalosMaintenancePredicateName = "PreDisruption"
+	// TalosMaintenanceWindow holds while the target node is down if the
+	// surviving nodes still carry the cluster.
+	TalosMaintenanceWindow TalosMaintenancePredicateName = "Window"
+	// TalosMaintenanceSafeToUncordon holds when the returned target node can
+	// take workloads again.
+	TalosMaintenanceSafeToUncordon TalosMaintenancePredicateName = "SafeToUncordon"
+	// TalosMaintenanceRestored holds when the whole cluster has recovered.
+	TalosMaintenanceRestored TalosMaintenancePredicateName = "Restored"
+)
+
+// TalosMaintenanceGateResult is the outcome of one gate.
+//
+// +kubebuilder:validation:Enum=Pass;Fail;Unknown;Skipped
+type TalosMaintenanceGateResult string
+
+const (
+	TalosGatePass    TalosMaintenanceGateResult = "Pass"
+	TalosGateFail    TalosMaintenanceGateResult = "Fail"
+	TalosGateUnknown TalosMaintenanceGateResult = "Unknown"
+	TalosGateSkipped TalosMaintenanceGateResult = "Skipped"
+)
+
+// TalosMaintenanceGate records one evaluated gate.
+type TalosMaintenanceGate struct {
+	Name string `json:"name"`
+	// Blocking gates decide the predicate; advisory gates are informational.
+	Blocking bool                       `json:"blocking"`
+	Result   TalosMaintenanceGateResult `json:"result"`
+	// Message is a bounded summary of what was observed.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// Manual marks a required runbook fact that jita has no read-only source
+	// for. A manual gate is always blocking with result Unknown: a person must
+	// verify it, so its predicate never reports Passed.
+	// +optional
+	Manual bool `json:"manual,omitempty"`
+}
+
+// TalosMaintenancePredicate records one evaluated predicate.
+type TalosMaintenancePredicate struct {
+	Name TalosMaintenancePredicateName `json:"name"`
+	// Passed means runbook readiness: every blocking gate passed, including
+	// every required fact. It is false while any manual gate remains, and
+	// Unknown never passes.
+	Passed bool `json:"passed"`
+	// ObservedSubsetPassed is true when every blocking gate that jita could
+	// observe passed. It says nothing about the manual gates and is not
+	// runbook readiness.
+	ObservedSubsetPassed bool `json:"observedSubsetPassed"`
+	// ManualVerification lists the manual gates a person still has to verify.
+	// +optional
+	ManualVerification []string               `json:"manualVerification,omitempty"`
+	Gates              []TalosMaintenanceGate `json:"gates"`
+}
+
+// TalosMaintenancePodSummary classifies the Pods on the target node.
+type TalosMaintenancePodSummary struct {
+	Workloads  int `json:"workloads"`
+	DaemonSets int `json:"daemonSets"`
+	Mirror     int `json:"mirror"`
+	Rook       int `json:"rook"`
+	// VMIs lists namespace/name of VirtualMachineInstances on the node.
+	// +optional
+	VMIs []string `json:"vmis,omitempty"`
+	// SingletonCNPGPrimaries lists namespace/pod of single-instance
+	// CloudNativePG primaries on the node; each needs a supervised hand-off.
+	// +optional
+	SingletonCNPGPrimaries []string `json:"singletonCNPGPrimaries,omitempty"`
+	// Bare lists namespace/pod of Pods without a controller.
+	// +optional
+	Bare []string `json:"bare,omitempty"`
+}
+
+// TalosMaintenanceStatus records the result of a maintenance check.
+type TalosMaintenanceStatus struct {
+	Node string `json:"node"`
+	// +optional
+	KubeNodeName string `json:"kubeNodeName,omitempty"`
+	// +optional
+	KubeNodeUID types.UID `json:"kubeNodeUID,omitempty"`
+	// +optional
+	KubeNodeIP string `json:"kubeNodeIP,omitempty"`
+	// ObservedAt is when the check's observation interval began and the common
+	// evaluation timestamp used for Prometheus instant queries.
+	ObservedAt metav1.Time `json:"observedAt"`
+	// ObservedFinishedAt is when the last read-only source finished during
+	// this check, forming the observation interval [observedAt,
+	// observedFinishedAt].
+	// +optional
+	ObservedFinishedAt *metav1.Time `json:"observedFinishedAt,omitempty"`
+	// ValidUntil is when the oldest input behind this result exceeds its
+	// freshness limit. The result is a point-in-time observation: after
+	// ValidUntil it is history, not current readiness. A check whose result
+	// expires before it can be published ends Failed with every predicate
+	// reported as not passed.
+	// +optional
+	ValidUntil *metav1.Time `json:"validUntil,omitempty"`
+	// Expired is true when the result expired before publication.
+	// +optional
+	Expired bool `json:"expired,omitempty"`
+	// +optional
+	Pods *TalosMaintenancePodSummary `json:"pods,omitempty"`
+	// +optional
+	Predicates []TalosMaintenancePredicate `json:"predicates,omitempty"`
+}
+
 // TalosEtcdSnapshotStatus records safe metadata for a completed etcd snapshot
 // stored inside the controller's configured snapshot directory. Raw snapshot
 // bytes and full filesystem paths are never exposed here.
@@ -456,6 +588,10 @@ type TalosUpgradeStatus struct {
 	// gathered for a Rollback operation before human approval.
 	// +optional
 	Rollback *TalosRollbackEvidence `json:"rollback,omitempty"`
+
+	// Maintenance records the predicates evaluated by a maintenance check.
+	// +optional
+	Maintenance *TalosMaintenanceStatus `json:"maintenance,omitempty"`
 
 	// FenceCleared is set on a fenced TalosUpgrade when a human-approved
 	// ClearFence operation releases its dispatch fence.

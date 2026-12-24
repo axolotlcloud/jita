@@ -1,0 +1,20 @@
+# A read-only maintenance check for cp-2. Operation Reboot and the reboot block
+# are required by the TalosUpgrade schema; with spec.maintenance nothing is
+# rebooted. Create it as the requester, then request the grant for
+# "<name>@<uid>".
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: TalosUpgrade
+metadata:
+  name: maintenance-check-cp-2
+  namespace: jita
+spec:
+  requester:
+    namespace: agents
+    name: upgrader
+  requesterUID: "<ServiceAccount UID>"
+  operation: Reboot
+  nodes:
+    - cp-2
+  reboot: {}
+  maintenance:
+    dryRun: true

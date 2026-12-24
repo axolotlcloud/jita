@@ -68,13 +68,20 @@ const (
 
 // EtcdHealth summarizes etcd cluster voting membership and healthy voter count.
 type EtcdHealth struct {
-	Members          int
-	HealthyMembers   int
-	MemberDetails    []string
-	EndpointStatus   map[string]string
-	Errors           []string
-	VoterHostnames   map[string]struct{}
-	HealthyHostnames map[string]struct{}
+	Members             int
+	HealthyMembers      int
+	MemberDetails       []string
+	EndpointStatus      map[string]string
+	Errors              []string
+	VoterHostnames      map[string]struct{}
+	HealthyHostnames    map[string]struct{}
+	AgreedLeader        uint64
+	VoterHostnamesByID  map[uint64]string
+	EndpointMemberID    map[string]uint64
+	EndpointLeaderID    map[string]uint64
+	MemberListSucceeded map[string]bool
+	MemberListErrors    map[string]string
+	StatusErrors        map[string]string
 }
 
 // UpgradeK8sRequest parameterizes a bounded cluster-wide Kubernetes upgrade.
@@ -127,6 +134,9 @@ type Client interface {
 	NodeVersion(ctx context.Context, endpoint string) (string, error)
 	NodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error)
 	EtcdHealth(ctx context.Context, endpoints []string) (EtcdHealth, error)
+	// EtcdAlarms lists active etcd alarms reported by each endpoint, as
+	// "<endpoint>: member <id> <alarm>" strings. Read-only (os:reader).
+	EtcdAlarms(ctx context.Context, endpoints []string) ([]string, error)
 	ServicesHealthy(ctx context.Context, endpoint string) error
 	UpgradeOS(ctx context.Context, endpoint, image string, rebootMode v1alpha1.TalosRebootMode) error
 	Rollback(ctx context.Context, endpoint string) error
@@ -514,6 +524,7 @@ var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
 		"/machine.MachineService/SystemStat":     {},
 		"/machine.MachineService/EtcdMemberList": {},
 		"/machine.MachineService/EtcdStatus":     {},
+		"/machine.MachineService/EtcdAlarmList":  {},
 		"/machine.MachineService/ServiceList":    {},
 		"/cosi.resource.State/Get":               {},
 	},
@@ -1195,10 +1206,13 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 	var expectedVoterHostnamesByID map[uint64]string
 	var memberDetails []string
 	var memberErrs []string
+	memberListSucceeded := make(map[string]bool, len(endpoints))
+	memberListErrors := make(map[string]string)
 	for _, ep := range endpoints {
 		nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(ep))
 		membersResp, err := c.raw.EtcdMemberList(nodeCtx, &machineapi.EtcdMemberListRequest{QueryLocal: true})
 		if err != nil {
+			memberListErrors[ep] = err.Error()
 			memberErrs = append(memberErrs, fmt.Sprintf("%s: %v", ep, err))
 			continue
 		}
@@ -1210,8 +1224,12 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 				if m.GetId() != 0 && !m.GetIsLearner() {
 					voters[m.GetId()] = struct{}{}
 					label := fmt.Sprintf("id=%x", m.GetId())
-					if h := strings.TrimSpace(m.GetHostname()); h != "" {
-						hostnamesByID[m.GetId()] = h
+					h := strings.TrimSpace(m.GetHostname())
+					if prev, exists := hostnamesByID[m.GetId()]; exists && prev != h {
+						return EtcdHealth{}, fmt.Errorf("etcd member %x hostname disagreement within %s: %q vs %q", m.GetId(), ep, prev, h)
+					}
+					hostnamesByID[m.GetId()] = h
+					if h != "" {
 						label = fmt.Sprintf("%s(id=%x)", h, m.GetId())
 					}
 					details = append(details, label)
@@ -1219,9 +1237,11 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 			}
 		}
 		if len(voters) == 0 {
+			memberListErrors[ep] = "reported 0 voting etcd members"
 			memberErrs = append(memberErrs, fmt.Sprintf("%s: reported 0 voting etcd members", ep))
 			continue
 		}
+		memberListSucceeded[ep] = true
 		if expectedVoters == nil {
 			expectedVoters = voters
 			expectedVoterHostnamesByID = hostnamesByID
@@ -1231,9 +1251,11 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 			if !uint64SetsEqual(expectedVoters, voters) {
 				return EtcdHealth{}, fmt.Errorf("etcd voting membership disagreement detected at %s", ep)
 			}
-			for id, h := range hostnamesByID {
-				if expectedVoterHostnamesByID[id] == "" {
-					expectedVoterHostnamesByID[id] = h
+			for id := range expectedVoters {
+				prev := expectedVoterHostnamesByID[id]
+				h := hostnamesByID[id]
+				if prev != h {
+					return EtcdHealth{}, fmt.Errorf("etcd member %x hostname disagreement detected at %s: %q vs %q", id, ep, prev, h)
 				}
 			}
 		}
@@ -1249,12 +1271,18 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 		}
 	}
 	health := EtcdHealth{
-		Members:          len(expectedVoters),
-		MemberDetails:    memberDetails,
-		EndpointStatus:   make(map[string]string, len(endpoints)),
-		Errors:           memberErrs,
-		VoterHostnames:   voterHostnames,
-		HealthyHostnames: make(map[string]struct{}, len(expectedVoters)),
+		Members:             len(expectedVoters),
+		MemberDetails:       memberDetails,
+		EndpointStatus:      make(map[string]string, len(endpoints)),
+		Errors:              memberErrs,
+		VoterHostnames:      voterHostnames,
+		HealthyHostnames:    make(map[string]struct{}, len(expectedVoters)),
+		VoterHostnamesByID:  expectedVoterHostnamesByID,
+		EndpointMemberID:    make(map[string]uint64, len(endpoints)),
+		EndpointLeaderID:    make(map[string]uint64, len(endpoints)),
+		MemberListSucceeded: memberListSucceeded,
+		MemberListErrors:    memberListErrors,
+		StatusErrors:        make(map[string]string),
 	}
 	healthyVoterIDs := make(map[uint64]struct{}, len(expectedVoters))
 	var agreedLeader uint64
@@ -1263,6 +1291,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 		nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(ep))
 		statusResp, sErr := c.raw.EtcdStatus(nodeCtx)
 		if sErr != nil {
+			health.StatusErrors[ep] = sErr.Error()
 			health.EndpointStatus[ep] = fmt.Sprintf("unhealthy: %v", sErr)
 			health.Errors = append(health.Errors, fmt.Sprintf("%s: %v", ep, sErr))
 			continue
@@ -1275,6 +1304,7 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 			}
 			if len(ms.GetErrors()) > 0 {
 				errText := strings.Join(ms.GetErrors(), "; ")
+				health.StatusErrors[ep] = errText
 				health.EndpointStatus[ep] = fmt.Sprintf("unhealthy: %s", errText)
 				health.Errors = append(health.Errors, fmt.Sprintf("%s: %s", ep, errText))
 				continue
@@ -1282,12 +1312,14 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 			if ms.GetMemberId() == 0 || ms.GetLeader() == 0 || ms.GetIsLearner() {
 				errText := fmt.Sprintf("non-voting or leaderless etcd member (id=%d leader=%d learner=%v)",
 					ms.GetMemberId(), ms.GetLeader(), ms.GetIsLearner())
+				health.StatusErrors[ep] = errText
 				health.EndpointStatus[ep] = "unhealthy: " + errText
 				health.Errors = append(health.Errors, fmt.Sprintf("%s: %s", ep, errText))
 				continue
 			}
 			if _, known := expectedVoters[ms.GetMemberId()]; !known {
 				errText := fmt.Sprintf("unexpected etcd member ID %d not in cluster member list", ms.GetMemberId())
+				health.StatusErrors[ep] = errText
 				health.EndpointStatus[ep] = "unhealthy: " + errText
 				health.Errors = append(health.Errors, fmt.Sprintf("%s: %s", ep, errText))
 				continue
@@ -1297,7 +1329,12 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 			} else if agreedLeader != ms.GetLeader() {
 				return EtcdHealth{}, fmt.Errorf("etcd leader disagreement: %d vs %d at %s", agreedLeader, ms.GetLeader(), ep)
 			}
+			if prevID := health.EndpointMemberID[ep]; prevID != 0 && prevID != ms.GetMemberId() {
+				return EtcdHealth{}, fmt.Errorf("etcd status returned multiple member IDs (%x vs %x) at %s", prevID, ms.GetMemberId(), ep)
+			}
 			healthyVoterIDs[ms.GetMemberId()] = struct{}{}
+			health.EndpointMemberID[ep] = ms.GetMemberId()
+			health.EndpointLeaderID[ep] = ms.GetLeader()
 			if h := expectedVoterHostnamesByID[ms.GetMemberId()]; h != "" {
 				health.HealthyHostnames[h] = struct{}{}
 			}
@@ -1308,14 +1345,49 @@ func (c *liveClient) EtcdHealth(ctx context.Context, endpoints []string) (EtcdHe
 			health.EndpointStatus[ep] = fmt.Sprintf("healthy (%s, id=%x)", role, ms.GetMemberId())
 			matched = true
 		}
-		if !matched && len(statusResp.GetMessages()) == 0 {
+		if !matched && health.StatusErrors[ep] == "" {
+			health.StatusErrors[ep] = "empty EtcdStatus response"
 			health.EndpointStatus[ep] = "unhealthy: empty EtcdStatus response"
 			health.Errors = append(health.Errors, fmt.Sprintf("%s: empty EtcdStatus response", ep))
 		}
 	}
 
+	health.AgreedLeader = agreedLeader
 	health.HealthyMembers = len(healthyVoterIDs)
 	return health, nil
+}
+
+// EtcdAlarms queries EtcdAlarmList on every endpoint and returns each active
+// alarm. Any endpoint that cannot be queried makes the whole call fail so a
+// missing answer is never reported as "no alarms".
+func (c *liveClient) EtcdAlarms(ctx context.Context, endpoints []string) ([]string, error) {
+	if c.guard != nil {
+		defer c.guard.withOperation(rpcOpRead, nil)()
+	}
+	if len(endpoints) == 0 {
+		return nil, errors.New("no endpoints configured for etcd alarm check")
+	}
+	var alarms []string
+	for _, ep := range endpoints {
+		nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(ep))
+		resp, err := c.raw.EtcdAlarmList(nodeCtx)
+		if err != nil {
+			return nil, fmt.Errorf("list etcd alarms on %s: %w", ep, err)
+		}
+		if len(resp.GetMessages()) == 0 {
+			return nil, fmt.Errorf("empty etcd alarm response from %s", ep)
+		}
+		for _, msg := range resp.GetMessages() {
+			for _, a := range msg.GetMemberAlarms() {
+				if a.GetAlarm() == machineapi.EtcdMemberAlarm_NONE {
+					continue
+				}
+				alarms = append(alarms, fmt.Sprintf("%s: member %x %s", ep, a.GetMemberId(), a.GetAlarm()))
+			}
+		}
+	}
+	slices.Sort(alarms)
+	return slices.Compact(alarms), nil
 }
 
 func uint64SetsEqual(a, b map[uint64]struct{}) bool {
