@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.0](https://github.com/axolotlcloud/jita/compare/v0.4.1...v0.5.0) (2026-12-24)
+
+
+### Features
+
+* **talos:** add read-only node maintenance check ([#41](https://github.com/axolotlcloud/jita/issues/41)) ([05543a7](https://github.com/axolotlcloud/jita/commit/05543a7c415965b58d53deee345859d9b022dc56))
+
+
+### Bug Fixes
+
+* **talos:** count running services without a health check as healthy ([#39](https://github.com/axolotlcloud/jita/issues/39)) ([a7b7b80](https://github.com/axolotlcloud/jita/commit/a7b7b80e9d02f4c6bd95a1de8adbc963bdaf7e33))
+* **web:** create the notification lease from jita-controller ([#38](https://github.com/axolotlcloud/jita/issues/38)) ([9715ce4](https://github.com/axolotlcloud/jita/commit/9715ce460fbbdc46e52c9b2b118a13a0f8731c75))
+
 ## [0.4.1](https://github.com/axolotlcloud/jita/compare/v0.4.0...v0.4.1) (2026-12-19)
 
 
