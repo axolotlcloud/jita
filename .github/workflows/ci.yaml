@@ -63,6 +63,13 @@ jobs:
 
   envtest:
     name: test (Kubernetes ${{ matrix.kubernetes }})
+    # release-please PRs only bump versions and the changelog, so their Go code
+    # already passed envtest on main. Skip only same-repo release bot PRs.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      !startsWith(github.head_ref, 'release-please--') ||
+      github.event.pull_request.user.login != 'axolotl-release-agent[bot]'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -117,9 +124,13 @@ jobs:
         env:
           CHECKS: ${{ needs.checks.result }}
           ENVTEST: ${{ needs.envtest.result }}
+          # Must match the envtest job's if condition.
+          SKIP_ENVTEST: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-please--') && github.event.pull_request.user.login == 'axolotl-release-agent[bot]' }}
         run: |
           echo "checks: $CHECKS, envtest: $ENVTEST"
-          [ "$CHECKS" = success ] && [ "$ENVTEST" = success ]
+          [ "$CHECKS" = success ] || exit 1
+          [ "$ENVTEST" = success ] && exit 0
+          [ "$SKIP_ENVTEST" = true ] && [ "$ENVTEST" = skipped ]
 
   nix:
     name: nix build
