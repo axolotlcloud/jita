@@ -895,7 +895,7 @@ func formatConfigPatchFacts(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessReques
 		return facts
 	}
 	facts = append(facts,
-		detailFact{Label: "Talos version", Value: notify.Clean(p.TalosVersion, 16), Mono: true},
+		detailFact{Label: "Talos release line", Value: notify.Clean(p.TalosReleaseLine, 8), Mono: true},
 		detailFact{Label: "Node evidence", Value: notify.Clean(p.NodeEvidenceSHA256, 80), Mono: true},
 	)
 	for _, c := range p.Changes {

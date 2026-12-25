@@ -3700,7 +3700,7 @@ func publishTestPreview(t *testing.T, ac *v1alpha1.AccessCatalog, tu *v1alpha1.T
 		AccessRequestUID:   ar.UID,
 		Node:               "cp-1",
 		Endpoint:           "10.0.0.1:50000",
-		TalosVersion:       "v1.11.6",
+		TalosReleaseLine:   "v1.11",
 		NodeEvidenceSHA256: "sha256:" + strings.Repeat("c", 64),
 		BaselineSHA256:     "sha256:" + strings.Repeat("a", 64),
 		CandidateSHA256:    "sha256:" + strings.Repeat("b", 64),
@@ -3738,7 +3738,8 @@ func TestTalosConfigPatchPreviewIsShownButNotApprovable(t *testing.T) {
 		"preview-only",
 		"/cluster/scheduler/extraArgs/v: 2 -&gt; 3",
 		"cp-1 (10.0.0.1:50000)",
-		"v1.11.6",
+		"Talos release line",
+		"v1.11",
 		"sha256:" + strings.Repeat("c", 64),
 		"sha256:" + strings.Repeat("a", 64),
 		tu.Status.ConfigPatch.PlanDigest,
@@ -3779,14 +3780,24 @@ func TestTalosConfigPatchPreviewWebShowsOnlyVerifiedValues(t *testing.T) {
 		catalog  func(ac *v1alpha1.AccessCatalog)
 		want     string
 	}{
-		// A node-reported version is shown only in normalized form; any
-		// other string in status is never rendered.
-		"canary in the reported Talos version": {
+		// Only a provider-owned release-line literal is rendered; any
+		// other string in status is never shown.
+		"canary in the Talos release line": {
 			change: withheld,
 			at:     testNow.Add(-time.Minute),
 			edit: func(_, after *v1alpha1.TalosConfigPatchPreview) {
 				if after != nil {
-					after.TalosVersion = "v1.11.6-" + canary
+					after.TalosReleaseLine = "v1.11-" + canary
+				}
+			},
+			want: stale,
+		},
+		"full patch version in the Talos release line": {
+			change: withheld,
+			at:     testNow.Add(-time.Minute),
+			edit: func(_, after *v1alpha1.TalosConfigPatchPreview) {
+				if after != nil {
+					after.TalosReleaseLine = "v1.11.99"
 				}
 			},
 			want: stale,
@@ -3877,8 +3888,8 @@ func TestTalosConfigPatchPreviewWebShowsOnlyVerifiedValues(t *testing.T) {
 			if !strings.Contains(detail, tc.want) {
 				t.Fatalf("detail page missing %q:\n%s", tc.want, detail)
 			}
-			if strings.Contains(detail, "SENTINEL") {
-				t.Fatal("detail page shows an unvetted old value")
+			if strings.Contains(detail, "SENTINEL") || strings.Contains(detail, "1.11.99") {
+				t.Fatal("detail page shows an unvetted value")
 			}
 			if tc.want != "" && !strings.Contains(tc.want, "-&gt;") && strings.Contains(detail, "-&gt; 3") {
 				t.Fatal("detail page shows changes from a preview that doesn't verify")

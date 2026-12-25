@@ -423,7 +423,9 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 	if ev.Before != ev.After || ev.Before.HardwareUUID == "" || ev.Before.Identity == "" {
 		return nil, none, fmt.Errorf("node %q changed identity or rebooted while its machine config was read", node)
 	}
-	talosVersion, err := talos.NormalizeConfigPatchTalosVersion(ev.TalosVersion)
+	// Only the provider-owned release-line literal is published; the full
+	// reported version goes into the evidence commitment.
+	releaseLine, err := talos.ConfigPatchTalosReleaseLine(ev.TalosVersion)
 	if err != nil {
 		return nil, none, fmt.Errorf("node %q: %w", node, err)
 	}
@@ -454,7 +456,7 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 		AccessRequestUID:  arUID,
 		Node:              node,
 		Endpoint:          endpoint,
-		TalosVersion:      talosVersion,
+		TalosReleaseLine:  releaseLine,
 		NodeEvidenceSHA256: talos.ConfigPatchNodeEvidenceSHA256(talos.ConfigPatchNodeEvidence{
 			TalosVersion: ev.TalosVersion,
 			Hostname:     ev.Before.Identity,

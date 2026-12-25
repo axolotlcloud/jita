@@ -973,7 +973,7 @@ func testPreview(ar *v1alpha1.AccessRequest, got *ConfigPatchCandidate) *v1alpha
 		AccessRequestUID:  ar.UID,
 		Node:              "cp-1",
 		Endpoint:          "10.0.0.11:50000",
-		TalosVersion:      "v1.11.6",
+		TalosReleaseLine:  "v1.11",
 		NodeEvidenceSHA256: ConfigPatchNodeEvidenceSHA256(ConfigPatchNodeEvidence{
 			TalosVersion: "v1.11.6", Hostname: "cp-1", HardwareUUID: "uuid-cp-1", BootProof: "boot-time:1700000000",
 		}, []byte("raw-config")),
@@ -1029,7 +1029,7 @@ func TestConfigPatchPlanDigestStable(t *testing.T) {
 		t.Fatalf("reordered grant config changed the digest: %s, %v", d, err)
 	}
 	// Pin the canonical form so refactors can't silently change it.
-	const golden = "sha256:33bc33b471c87bb08ed3b0254c67623fa47bab4bc846ab20b9755c7770b0af45"
+	const golden = "sha256:c8ebe99292246d030e9c941b2950eda82082f0a4bda9f900ee69cc6a6b5ad24d"
 	if digest != golden {
 		t.Errorf("canonical digest changed: got %s, want %s", digest, golden)
 	}
@@ -1068,8 +1068,8 @@ func TestConfigPatchPlanDigestStable(t *testing.T) {
 				TalosVersion: "v1.11.6", Hostname: "cp-1", HardwareUUID: "uuid-other", BootProof: "boot-time:1700000000",
 			}, []byte("raw-config"))
 		},
-		"talos version": func(_ *v1alpha1.TalosUpgrade, _ *v1alpha1.AccessRequest, _ *v1alpha1.AccessCatalog, p *v1alpha1.TalosConfigPatchPreview) {
-			p.TalosVersion = "v1.11.0"
+		"talos release line": func(_ *v1alpha1.TalosUpgrade, _ *v1alpha1.AccessRequest, _ *v1alpha1.AccessCatalog, p *v1alpha1.TalosConfigPatchPreview) {
+			p.TalosReleaseLine = "v1.10"
 		},
 		"valid until": func(_ *v1alpha1.TalosUpgrade, _ *v1alpha1.AccessRequest, _ *v1alpha1.AccessCatalog, p *v1alpha1.TalosConfigPatchPreview) {
 			p.ValidUntil = metav1.NewTime(p.ValidUntil.Add(-time.Minute))
@@ -1211,24 +1211,26 @@ func TestConfigPatchIsPreviewOnly(t *testing.T) {
 }
 
 // TestConfigPatchNodeEvidenceIsPrivate: node-reported strings reach status
-// only as a normalized version and a commitment that also covers the whole
-// raw config.
+// only as a provider-owned release-line literal and a commitment that also
+// covers the whole raw config.
 func TestConfigPatchNodeEvidenceIsPrivate(t *testing.T) {
-	for _, tag := range []string{"v1.11.6", "v1.10.9", "v1.10.0", "v1.11.0", "v1.11.99"} {
-		if got, err := NormalizeConfigPatchTalosVersion(tag); err != nil || got != tag {
-			t.Errorf("NormalizeConfigPatchTalosVersion(%q) = %q, %v", tag, got, err)
+	for tag, want := range map[string]string{
+		"v1.11.6": "v1.11", "v1.11.0": "v1.11", "v1.11.99": "v1.11", "v1.11.100": "v1.11",
+		"v1.10.9": "v1.10", "v1.10.0": "v1.10", "v1.10.4823": "v1.10",
+	} {
+		if got, err := ConfigPatchTalosReleaseLine(tag); err != nil || got != want {
+			t.Errorf("ConfigPatchTalosReleaseLine(%q) = %q, %v; want %q", tag, got, err, want)
 		}
 	}
 	const canary = "SENTINEL-version"
 	for _, tag := range []string{
 		"", "1.11.6", "v1.11", "v1.11.6-alpha.1", "v1.11.6+build", "v01.11.6", "v1.11.6\n", " v1.11.6", "v1.11.6-" + canary, "v12345.0.0",
-		// Well-formed tags of releases the preview doesn't support, or with a
-		// patch number long enough to carry an identifier.
-		"v0.0.0", "v12.345.6789", "v1.9.5", "v1.12.0", "v2.11.6", "v1.11.100", "v1.10.4823",
+		// Well-formed tags of release lines the preview doesn't support.
+		"v0.0.0", "v12.345.6789", "v1.9.5", "v1.12.0", "v2.11.6", "v1.1.10", "v11.0.0",
 	} {
-		got, err := NormalizeConfigPatchTalosVersion(tag)
+		got, err := ConfigPatchTalosReleaseLine(tag)
 		if err == nil || got != "" {
-			t.Errorf("NormalizeConfigPatchTalosVersion(%q) = %q, %v; want a refusal", tag, got, err)
+			t.Errorf("ConfigPatchTalosReleaseLine(%q) = %q, %v; want a refusal", tag, got, err)
 		}
 		if err != nil && strings.Contains(err.Error(), canary) {
 			t.Errorf("refusal echoes the reported version: %v", err)
@@ -1298,7 +1300,10 @@ func TestConfigPatchPreviewValidityWindow(t *testing.T) {
 	}
 	for name, mutate := range map[string]func(*v1alpha1.TalosConfigPatchPreview){
 		"raw hostname as evidence": func(p *v1alpha1.TalosConfigPatchPreview) { p.NodeEvidenceSHA256 = "cp-1" },
-		"suffixed version":         func(p *v1alpha1.TalosConfigPatchPreview) { p.TalosVersion = "v1.11.6-SENTINEL" },
+		"full version":             func(p *v1alpha1.TalosConfigPatchPreview) { p.TalosReleaseLine = "v1.11.6" },
+		"suffixed release line":    func(p *v1alpha1.TalosConfigPatchPreview) { p.TalosReleaseLine = "v1.11-SENTINEL" },
+		"unsupported release line": func(p *v1alpha1.TalosConfigPatchPreview) { p.TalosReleaseLine = "v1.12" },
+		"empty release line":       func(p *v1alpha1.TalosConfigPatchPreview) { p.TalosReleaseLine = "" },
 	} {
 		p := testPreview(ar, got)
 		mutate(p)

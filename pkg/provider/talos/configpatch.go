@@ -46,7 +46,7 @@ const (
 	maxMachineConfigNodes  = 200000
 	maxMachineConfigDepth  = 64
 	maxEditValueBytes      = 512
-	configPatchPlanVersion = 2
+	configPatchPlanVersion = 3
 )
 
 // configPatchPathRe accepts only canonical JSON pointers whose segments are
@@ -855,64 +855,66 @@ func (v *candidateVerifier) addedNode(n *yaml.Node, path string) bool {
 }
 
 type canonicalConfigPatchPlan struct {
-	Version         int                               `json:"version"`
-	Kind            string                            `json:"kind"`
-	CatalogUID      string                            `json:"catalogUID"`
-	Grant           v1alpha1.CatalogGrant             `json:"grant"`
-	Config          GrantConfig                       `json:"config"`
-	Namespace       string                            `json:"namespace"`
-	Name            string                            `json:"name"`
-	UID             string                            `json:"uid"`
-	Requester       v1alpha1.ServiceAccountReference  `json:"requester"`
-	RequesterUID    string                            `json:"requesterUID"`
-	RequestName     string                            `json:"requestName"`
-	RequestUID      string                            `json:"requestUID"`
-	Reason          string                            `json:"reason"`
-	Duration        string                            `json:"duration"`
-	Edits           []v1alpha1.TalosConfigPatchEdit   `json:"edits"`
-	Node            string                            `json:"node"`
-	Endpoint        string                            `json:"endpoint"`
-	TalosVersion    string                            `json:"talosVersion"`
-	NodeEvidence    string                            `json:"nodeEvidenceSHA256"`
-	ApplyMode       string                            `json:"applyMode"`
-	BaselineSHA256  string                            `json:"baselineSHA256"`
-	CandidateSHA256 string                            `json:"candidateSHA256"`
-	Changes         []v1alpha1.TalosConfigPatchChange `json:"changes"`
-	Revision        string                            `json:"revision"`
-	GatheredAt      string                            `json:"gatheredAt"`
-	ValidUntil      string                            `json:"validUntil"`
+	Version          int                               `json:"version"`
+	Kind             string                            `json:"kind"`
+	CatalogUID       string                            `json:"catalogUID"`
+	Grant            v1alpha1.CatalogGrant             `json:"grant"`
+	Config           GrantConfig                       `json:"config"`
+	Namespace        string                            `json:"namespace"`
+	Name             string                            `json:"name"`
+	UID              string                            `json:"uid"`
+	Requester        v1alpha1.ServiceAccountReference  `json:"requester"`
+	RequesterUID     string                            `json:"requesterUID"`
+	RequestName      string                            `json:"requestName"`
+	RequestUID       string                            `json:"requestUID"`
+	Reason           string                            `json:"reason"`
+	Duration         string                            `json:"duration"`
+	Edits            []v1alpha1.TalosConfigPatchEdit   `json:"edits"`
+	Node             string                            `json:"node"`
+	Endpoint         string                            `json:"endpoint"`
+	TalosReleaseLine string                            `json:"talosReleaseLine"`
+	NodeEvidence     string                            `json:"nodeEvidenceSHA256"`
+	ApplyMode        string                            `json:"applyMode"`
+	BaselineSHA256   string                            `json:"baselineSHA256"`
+	CandidateSHA256  string                            `json:"candidateSHA256"`
+	Changes          []v1alpha1.TalosConfigPatchChange `json:"changes"`
+	Revision         string                            `json:"revision"`
+	GatheredAt       string                            `json:"gatheredAt"`
+	ValidUntil       string                            `json:"validUntil"`
 }
 
 // configPatchTalosVersionRe is the only form of a node-reported Talos version
-// a preview publishes.
+// a preview accepts. The parsed numbers only select a release line; none of
+// them is published.
 var configPatchTalosVersionRe = regexp.MustCompile(`^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$`)
 
 var sha256DigestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// configPatchSupportedTalosReleases are the Talos release lines a preview
+// configPatchSupportedTalosReleaseLines are the Talos release lines a preview
 // supports, the ones whose machine config and API behavior the preview was
-// checked against (v1.10 and v1.11, through v1.11.6 as deployed). A preview
-// publishes a version only for one of their patch releases.
-var configPatchSupportedTalosReleases = []struct{ major, minor uint64 }{
-	{1, 10},
-	{1, 11},
+// checked against (v1.10 and v1.11, through v1.11.6 as deployed). line is the
+// provider-owned literal a preview publishes; nothing else about the reported
+// version leaves the provider.
+var configPatchSupportedTalosReleaseLines = []struct {
+	major, minor uint64
+	line         string
+}{
+	{1, 10, "v1.10"},
+	{1, 11, "v1.11"},
 }
 
-// configPatchMaxTalosPatch bounds the patch number of a published version,
-// so a well-formed tag can't carry a long numeric identifier.
-const configPatchMaxTalosPatch = 99
-
-// NormalizeConfigPatchTalosVersion returns the provider's own spelling of
-// the node-reported Talos version tag if it is exactly vMAJOR.MINOR.PATCH
-// for a patch release of a supported release line. Anything else, including
-// pre-release or build suffixes and well-formed tags of other releases, is
+// ConfigPatchTalosReleaseLine returns the provider-owned literal of the
+// supported release line ("v1.10" or "v1.11") that the node-reported Talos
+// version tag belongs to, if the tag is exactly vMAJOR.MINOR.PATCH. The
+// reported patch number is never part of the result. Anything else, including
+// pre-release or build suffixes and well-formed tags of other release lines, is
 // refused without echoing the value.
-func NormalizeConfigPatchTalosVersion(tag string) (string, error) {
+func ConfigPatchTalosReleaseLine(tag string) (string, error) {
 	m := configPatchTalosVersionRe.FindStringSubmatch(tag)
 	if m == nil {
 		return "", errors.New("the node reported a Talos version that is not a plain vMAJOR.MINOR.PATCH release")
 	}
-	var n [3]uint64
+	var n [2]uint64
 	for i := range n {
 		v, err := strconv.ParseUint(m[i+1], 10, 64)
 		if err != nil {
@@ -920,25 +922,29 @@ func NormalizeConfigPatchTalosVersion(tag string) (string, error) {
 		}
 		n[i] = v
 	}
-	if n[2] <= configPatchMaxTalosPatch {
-		for _, rel := range configPatchSupportedTalosReleases {
-			if n[0] == rel.major && n[1] == rel.minor {
-				return fmt.Sprintf("v%d.%d.%d", rel.major, rel.minor, n[2]), nil
-			}
+	for _, rel := range configPatchSupportedTalosReleaseLines {
+		if n[0] == rel.major && n[1] == rel.minor {
+			return rel.line, nil
 		}
 	}
-	return "", errors.New("the node reported a Talos version that is not a supported release for ConfigPatch previews")
+	return "", errors.New("the node reported a Talos version that is not on a supported release line for ConfigPatch previews")
 }
 
-// supportedConfigPatchTalosVersion reports whether v is a version a preview
-// may publish, in the provider's own spelling.
-func supportedConfigPatchTalosVersion(v string) bool {
-	got, err := NormalizeConfigPatchTalosVersion(v)
-	return err == nil && got == v
+// supportedConfigPatchTalosReleaseLine reports whether v is one of the
+// provider-owned release-line literals a preview may publish.
+func supportedConfigPatchTalosReleaseLine(v string) bool {
+	for _, rel := range configPatchSupportedTalosReleaseLines {
+		if v == rel.line {
+			return true
+		}
+	}
+	return false
 }
 
 // ConfigPatchNodeEvidence is what a preview observed about the node. None of
-// it is published; NodeEvidenceSHA256 commits to it.
+// it is published; NodeEvidenceSHA256 commits to it. TalosVersion is the full
+// tag the node reported, patch number included; only its release line is
+// published.
 type ConfigPatchNodeEvidence struct {
 	TalosVersion string
 	Hostname     string
@@ -1002,7 +1008,7 @@ func ConfigPatchPlanDigest(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest
 	if preview.Node != tu.Spec.Nodes[0] || preview.Endpoint == "" || preview.Endpoint != cfg.Endpoints[preview.Node] {
 		return "", errors.New("the ConfigPatch preview node or endpoint does not match the request and grant")
 	}
-	if !supportedConfigPatchTalosVersion(preview.TalosVersion) || !sha256DigestRe.MatchString(preview.NodeEvidenceSHA256) {
+	if !supportedConfigPatchTalosReleaseLine(preview.TalosReleaseLine) || !sha256DigestRe.MatchString(preview.NodeEvidenceSHA256) {
 		return "", errors.New("the ConfigPatch preview's node evidence is malformed")
 	}
 	duration := grant.DefaultDuration
@@ -1011,32 +1017,32 @@ func ConfigPatchPlanDigest(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest
 	}
 	grant.Config = nil
 	raw, err := json.Marshal(canonicalConfigPatchPlan{
-		Version:         configPatchPlanVersion,
-		Kind:            "TalosConfigPatch",
-		CatalogUID:      string(ac.UID),
-		Grant:           grant,
-		Config:          cfg,
-		Namespace:       tu.Namespace,
-		Name:            tu.Name,
-		UID:             string(tu.UID),
-		Requester:       ar.Spec.Requester,
-		RequesterUID:    ar.Spec.RequesterUID,
-		RequestName:     ar.Name,
-		RequestUID:      string(ar.UID),
-		Reason:          ar.Spec.Reason,
-		Duration:        duration.Duration.String(),
-		Edits:           tu.Spec.ConfigPatch.Edits,
-		Node:            preview.Node,
-		Endpoint:        preview.Endpoint,
-		TalosVersion:    preview.TalosVersion,
-		NodeEvidence:    preview.NodeEvidenceSHA256,
-		ApplyMode:       ConfigPatchApplyMode,
-		BaselineSHA256:  preview.BaselineSHA256,
-		CandidateSHA256: preview.CandidateSHA256,
-		Changes:         preview.Changes,
-		Revision:        preview.Revision,
-		GatheredAt:      canonicalTime(preview.GatheredAt),
-		ValidUntil:      canonicalTime(preview.ValidUntil),
+		Version:          configPatchPlanVersion,
+		Kind:             "TalosConfigPatch",
+		CatalogUID:       string(ac.UID),
+		Grant:            grant,
+		Config:           cfg,
+		Namespace:        tu.Namespace,
+		Name:             tu.Name,
+		UID:              string(tu.UID),
+		Requester:        ar.Spec.Requester,
+		RequesterUID:     ar.Spec.RequesterUID,
+		RequestName:      ar.Name,
+		RequestUID:       string(ar.UID),
+		Reason:           ar.Spec.Reason,
+		Duration:         duration.Duration.String(),
+		Edits:            tu.Spec.ConfigPatch.Edits,
+		Node:             preview.Node,
+		Endpoint:         preview.Endpoint,
+		TalosReleaseLine: preview.TalosReleaseLine,
+		NodeEvidence:     preview.NodeEvidenceSHA256,
+		ApplyMode:        ConfigPatchApplyMode,
+		BaselineSHA256:   preview.BaselineSHA256,
+		CandidateSHA256:  preview.CandidateSHA256,
+		Changes:          preview.Changes,
+		Revision:         preview.Revision,
+		GatheredAt:       canonicalTime(preview.GatheredAt),
+		ValidUntil:       canonicalTime(preview.ValidUntil),
 	})
 	if err != nil {
 		return "", fmt.Errorf("marshal canonical ConfigPatch plan: %w", err)

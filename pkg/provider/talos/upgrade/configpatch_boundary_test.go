@@ -77,8 +77,9 @@ func newLiveConfigPatchEnv(t *testing.T, ctx context.Context, pki testPKI, addr 
 
 // TestConfigPatchPreviewDoesNotPublishNodeReportedStrings: successful
 // Version, Hostname, SystemStat, and SystemInformation replies carry
-// canaries. Status and logs show the catalog's node name, a normalized
-// version, and a commitment, never the reported strings.
+// canaries. Status and logs show the catalog's node name, the provider-owned
+// release-line literal, and a commitment, never the reported strings or the
+// reported patch number.
 func TestConfigPatchPreviewDoesNotPublishNodeReportedStrings(t *testing.T) {
 	raw, _ := generatedMachineConfig(t, machinetype.TypeControlPlane)
 	const (
@@ -89,14 +90,21 @@ func TestConfigPatchPreviewDoesNotPublishNodeReportedStrings(t *testing.T) {
 		version  string
 		hostname string
 		uuid     string
-		publish  bool
+		// line is the published release line when the preview is published.
+		line string
 		// refusal is in the status message when the preview is refused.
 		refusal string
+		// private must appear in neither status nor logs.
+		private []string
 	}{
-		"hostname and hardware UUID": {version: "v1.11.6", hostname: hostCanary, uuid: uuidCanary, publish: true},
-		"suffixed version":           {version: "v1.11.6-SENTINEL-version", hostname: "cp-1", uuid: "uuid-cp-1", refusal: "vMAJOR.MINOR.PATCH"},
+		"hostname and hardware UUID": {version: "v1.11.6", hostname: hostCanary, uuid: uuidCanary, line: "v1.11", private: []string{"v1.11.6"}},
+		// A patch number the provider never vetted, within an allowed release
+		// line: only the line is published.
+		"unvetted patch in an allowed line": {version: "v1.11.99", hostname: "cp-1", uuid: "uuid-cp-1", line: "v1.11", private: []string{"1.11.99", ".99"}},
+		"long patch in an allowed line":     {version: "v1.10.4823", hostname: "cp-1", uuid: "uuid-cp-1", line: "v1.10", private: []string{"4823"}},
+		"suffixed version":                  {version: "v1.11.6-SENTINEL-version", hostname: "cp-1", uuid: "uuid-cp-1", refusal: "vMAJOR.MINOR.PATCH"},
 		// A private build identifier in release-tag syntax.
-		"well-formed unsupported version": {version: "v7.31.4823", hostname: "cp-1", uuid: "uuid-cp-1", refusal: "not a supported release"},
+		"well-formed unsupported version": {version: "v7.31.4823", hostname: "cp-1", uuid: "uuid-cp-1", refusal: "not on a supported release line", private: []string{"7.31", "4823"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -112,7 +120,7 @@ func TestConfigPatchPreviewDoesNotPublishNodeReportedStrings(t *testing.T) {
 				t.Fatal(err)
 			}
 			st := getConfigPatchStatus(t, fc, tu)
-			if tc.publish {
+			if tc.line != "" {
 				p := st.ConfigPatch
 				if p == nil {
 					t.Fatalf("no preview: %s", st.Message)
@@ -120,7 +128,7 @@ func TestConfigPatchPreviewDoesNotPublishNodeReportedStrings(t *testing.T) {
 				want := talos.ConfigPatchNodeEvidenceSHA256(talos.ConfigPatchNodeEvidence{
 					TalosVersion: tc.version, Hostname: tc.hostname, HardwareUUID: tc.uuid, BootProof: "boot-time:1700000000",
 				}, raw)
-				if p.Node != "cp-1" || p.Endpoint != addr || p.TalosVersion != "v1.11.6" || p.NodeEvidenceSHA256 != want {
+				if p.Node != "cp-1" || p.Endpoint != addr || p.TalosReleaseLine != tc.line || p.NodeEvidenceSHA256 != want {
 					t.Fatalf("unexpected preview identity: %+v (want evidence %s)", p, want)
 				}
 			} else if st.ConfigPatch != nil || !strings.Contains(st.Message, tc.refusal) {
@@ -131,8 +139,13 @@ func TestConfigPatchPreviewDoesNotPublishNodeReportedStrings(t *testing.T) {
 				t.Fatal(err)
 			}
 			for label, text := range map[string]string{"status": string(out), "logs": logs()} {
-				if strings.Contains(text, "SENTINEL") || strings.Contains(text, "7.31.4823") {
+				if strings.Contains(text, "SENTINEL") {
 					t.Fatalf("%s contains a node-reported canary: %s", label, text)
+				}
+				for _, private := range tc.private {
+					if strings.Contains(text, private) {
+						t.Fatalf("%s contains %q from the reported version: %s", label, private, text)
+					}
 				}
 			}
 		})
@@ -372,6 +385,12 @@ func TestConfigPatchPolicyChangeDuringBlockedProviderValidation(t *testing.T) {
 				if err := c.Update(ctx, &sa); err != nil {
 					t.Error(err)
 				}
+			},
+			want: "the requester ServiceAccount changed during the authorization check",
+		},
+		"requester ServiceAccount deletion started": {
+			change: func(t *testing.T, c client.Client) {
+				startServiceAccountDeletion(t, c)
 			},
 			want: "the requester ServiceAccount changed during the authorization check",
 		},
@@ -689,5 +708,71 @@ func TestConfigPatchInitialCheckErrorWithdrawsPublishedPreview(t *testing.T) {
 				t.Fatalf("machine config read %d times, want 2", n)
 			}
 		})
+	}
+}
+
+// startServiceAccountDeletion deletes the requester ServiceAccount behind a
+// finalizer, so it stays readable with a deletion timestamp.
+func startServiceAccountDeletion(t *testing.T, c client.Client) {
+	t.Helper()
+	ctx := context.Background()
+	var sa corev1.ServiceAccount
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "agents", Name: "upgrader"}, &sa); err != nil {
+		t.Error(err)
+		return
+	}
+	sa.Finalizers = append(sa.Finalizers, "example.com/keep")
+	if err := c.Update(ctx, &sa); err != nil {
+		t.Error(err)
+		return
+	}
+	if err := c.Delete(ctx, &sa); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestConfigPatchTerminatingRequesterSettles: a requester ServiceAccount
+// that is already terminating when the check first reads it, and stays that
+// way behind a finalizer, is a stable denial. The preview isn't published,
+// the node isn't read, and the controller doesn't recheck every second; it
+// settles until something it watches changes.
+func TestConfigPatchTerminatingRequesterSettles(t *testing.T) {
+	ctx := context.Background()
+	raw, _ := generatedMachineConfig(t, machinetype.TypeControlPlane)
+	fc, tu, _, cluster, rec := newConfigPatchFakeEnv(t, raw)
+	startServiceAccountDeletion(t, fc)
+	if t.Failed() {
+		t.FailNow()
+	}
+	var saReads atomic.Int32
+	rec.APIReader = interceptedClient(t, fc, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.ServiceAccount); ok {
+				saReads.Add(1)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	for pass := range 3 {
+		res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("pass %d: requeue after %v, want a settled denial", pass, res.RequeueAfter)
+		}
+		st := getConfigPatchStatus(t, fc, tu)
+		if st.ConfigPatch != nil || !strings.Contains(st.Message, "requester ServiceAccount agents/upgrader is being deleted") ||
+			strings.Contains(st.Message, "rechecking") {
+			t.Fatalf("pass %d: status = %+v, want no preview and a stable terminating-account denial", pass, st)
+		}
+	}
+	// One read per pass: the first read denies, without the second
+	// (dependency recheck) read.
+	if n := saReads.Load(); n != 3 {
+		t.Fatalf("requester ServiceAccount read %d times in 3 passes, want 3", n)
+	}
+	if n := configReads(cluster); n != 0 {
+		t.Fatalf("machine config read %d times, want 0", n)
 	}
 }

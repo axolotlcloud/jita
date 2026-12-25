@@ -497,7 +497,7 @@ func TestConfigPatchPreviewReconcile(t *testing.T) {
 	if got.Status.Phase != v1alpha1.TalosUpgradePhaseWaitingForApproval || got.Status.AccessRequestUID != "" {
 		t.Fatalf("preview changed authorization state: %+v", got.Status)
 	}
-	if p.AccessRequestUID != ar.UID || p.Node != "cp-1" || p.TalosVersion != "v1.11.6" || p.NodeEvidenceSHA256 == "" ||
+	if p.AccessRequestUID != ar.UID || p.Node != "cp-1" || p.TalosReleaseLine != "v1.11" || p.NodeEvidenceSHA256 == "" ||
 		p.BaselineSHA256 == "" || p.CandidateSHA256 == "" || p.Revision == "" || len(p.Changes) != 1 {
 		t.Fatalf("incomplete preview: %+v", p)
 	}
@@ -842,7 +842,7 @@ func TestTalosConfigPatchPreviewEnvtest(t *testing.T) {
 	if p == nil {
 		t.Fatalf("no preview published through the API server: %s", got.Status.Message)
 	}
-	if !strings.HasPrefix(p.NodeEvidenceSHA256, "sha256:") || p.TalosVersion != "v1.11.6" || len(p.Changes) != 1 ||
+	if !strings.HasPrefix(p.NodeEvidenceSHA256, "sha256:") || p.TalosReleaseLine != "v1.11" || len(p.Changes) != 1 ||
 		p.Changes[0].OldValueState != v1alpha1.TalosConfigPatchOldValueAbsent {
 		t.Fatalf("unexpected preview %+v", p)
 	}

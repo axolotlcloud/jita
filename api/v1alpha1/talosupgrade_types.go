@@ -297,13 +297,14 @@ type TalosConfigPatchPreview struct {
 	// reported.
 	Node     string `json:"node"`
 	Endpoint string `json:"endpoint"`
-	// TalosVersion is the node's Talos release, published only as
-	// vMAJOR.MINOR.PATCH for a patch release of a release line the preview
-	// supports (v1.10 or v1.11).
-	// +kubebuilder:validation:Pattern=`^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$`
-	TalosVersion string `json:"talosVersion"`
+	// TalosReleaseLine is the supported Talos release line the node's
+	// reported version belongs to, as the provider's own literal: v1.10 or
+	// v1.11. The full reported version, including its patch number, is never
+	// published; nodeEvidenceSHA256 commits to it.
+	// +kubebuilder:validation:Enum=v1.10;v1.11
+	TalosReleaseLine string `json:"talosReleaseLine"`
 	// NodeEvidenceSHA256 is sha256:<hex> over the node's reported hostname,
-	// hardware UUID, Talos version, and boot proof together with the whole raw
+	// hardware UUID, full Talos version, and boot proof together with the whole raw
 	// active machine config. It lets a later step check that it sees the same
 	// node, boot, and config without publishing what the node reported.
 	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`

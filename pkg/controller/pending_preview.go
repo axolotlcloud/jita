@@ -107,6 +107,13 @@ func (r *AccessRequestReconciler) VerifyLivePendingPreview(
 	if sa == nil {
 		return pendingDenied(msg), nil
 	}
+	// An account that is already terminating is a stable denial, not churn:
+	// a finalizer can keep it around unchanged, and nothing about it will
+	// make the request previewable again. Only a deletion that starts while
+	// this check runs counts as churn (previewDependenciesChanged).
+	if !sa.DeletionTimestamp.IsZero() {
+		return pendingDenied(fmt.Sprintf("requester ServiceAccount %s/%s is being deleted", sa.Namespace, sa.Name)), nil
+	}
 	ac, err := r.readCatalog(ctx)
 	if err != nil {
 		return LivePendingVerification{}, err
