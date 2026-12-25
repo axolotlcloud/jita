@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -164,6 +165,11 @@ func TestPassFlagsAcceptOnlyTheRunbookFlags(t *testing.T) {
 		expectGate(t, st, pre, "ceph-flags", v1alpha1.TalosGateFail, "OSD_FLAGS")
 		expectGate(t, st, restore, "ceph-flags", v1alpha1.TalosGateFail, "OSD_FLAGS")
 		expectGate(t, st, pre, "ceph-health", v1alpha1.TalosGateFail, "OSD_FLAGS")
+		expectGate(t, st, window, "ceph-health-checks", v1alpha1.TalosGatePass, "OSD_FLAGS")
+		expectGate(t, st, window, "ceph-noout-scope", v1alpha1.TalosGateUnknown, "only flag is noout on the target host")
+		if g := gateOf(t, st, window, "ceph-noout-scope"); !g.Manual || !g.Blocking {
+			t.Fatalf("ceph-noout-scope = %+v, want a blocking manual gate", g)
+		}
 	})
 	t.Run("gauge disagreeing with the CephCluster is Unknown", func(t *testing.T) {
 		f := passFlagFixture("noout")
@@ -180,19 +186,6 @@ func TestPassFlagsAcceptOnlyTheRunbookFlags(t *testing.T) {
 		setClusterFlags(f, []string{"noout"})
 		f.prom.samples[cq("ceph_osd_flag_nodeep_scrub")] = []Sample{{Labels: cephSrcLabels(), Value: 1}}
 		expectGate(t, f.run(t), pre, "ceph-flags", v1alpha1.TalosGateUnknown, "nodeep-scrub")
-	})
-	t.Run("missing gauge is Unknown", func(t *testing.T) {
-		f := passFlagFixture("noout")
-		setClusterFlags(f, []string{"noout"})
-		delete(f.prom.samples, cq("ceph_osd_flag_noup"))
-		f.prom.errs[cq("ceph_osd_flag_noup")] = errContext("no such series")
-		expectGate(t, f.run(t), pre, "ceph-flags", v1alpha1.TalosGateUnknown, "no such series")
-	})
-	t.Run("unparseable CephCluster message is Unknown", func(t *testing.T) {
-		f := passFlagFixture("noout")
-		setClusterFlags(f, []string{"noout"})
-		setCephCheckMessage(f, "OSDMAP_FLAGS", "noout is set")
-		expectGate(t, f.run(t), pre, "ceph-flags", v1alpha1.TalosGateUnknown, "does not list flags")
 	})
 	t.Run("without passFlags noout fails as before and reads no gauge", func(t *testing.T) {
 		f := newFixture()
@@ -215,6 +208,108 @@ func TestPassFlagsAcceptOnlyTheRunbookFlags(t *testing.T) {
 		setClusterFlags(f, []string{"noout"})
 		expectGate(t, f.run(t), pre, "ceph-flags", v1alpha1.TalosGateFail, "not exactly ceph.passFlags nodeep-scrub,noout")
 	})
+}
+
+func TestPassFlagsRequireCorroboratedTelemetry(t *testing.T) {
+	noup := cq("ceph_osd_flag_noup")
+	for _, tc := range []struct {
+		name   string
+		want   string
+		mutate func(*fixture)
+	}{
+		{"missing flag gauge", "returned no samples", func(f *fixture) {
+			f.prom.samples[noup] = nil
+		}},
+		{"stale flag gauge", "61s old", func(f *fixture) {
+			f.prom.samples["timestamp("+noup+")"] = []Sample{
+				{Labels: cephSrcLabels(), Value: float64(testNow.Add(-61 * time.Second).Unix())},
+			}
+		}},
+		{"wrong exporter flag gauge", "not the ceph_health_status exporter", func(f *fixture) {
+			f.prom.samples[noup] = []Sample{{Labels: cephSrcLabels("job", "other-mgr"), Value: 0}}
+		}},
+		{"out of domain flag gauge", "out-of-domain value 2", func(f *fixture) {
+			f.prom.samples[noup] = []Sample{{Labels: cephSrcLabels(), Value: 2}}
+		}},
+		{"missing flag message", "does not list flags", func(f *fixture) {
+			eachObj(f, func(u *unstructured.Unstructured) {
+				if u.GroupVersionKind() == gvkCephCluster {
+					unstructured.RemoveNestedField(u.Object, "status", "ceph", "details", "OSDMAP_FLAGS", "message")
+				}
+			})
+		}},
+		{"empty flag message", "does not list flags", func(f *fixture) {
+			setCephCheckMessage(f, "OSDMAP_FLAGS", "")
+		}},
+		{"unparseable flag message", "does not list flags", func(f *fixture) {
+			setCephCheckMessage(f, "OSDMAP_FLAGS", "noout is set")
+		}},
+		{"stale CephCluster status", "CephCluster status is 2m1s old", func(f *fixture) {
+			eachObj(f, func(u *unstructured.Unstructured) {
+				if u.GroupVersionKind() == gvkCephCluster {
+					ts := testNow.Add(-121 * time.Second).Format(time.RFC3339)
+					_ = unstructured.SetNestedField(u.Object, ts, "status", "ceph", "lastChecked")
+				}
+			})
+		}},
+		{"missing health details", "reported 0 active checks", func(f *fixture) {
+			f.prom.samples[cq("ceph_health_detail")] = nil
+		}},
+		{"conflicting health details", "disagree with CephCluster", func(f *fixture) {
+			setCephClusterHealth(f, "HEALTH_WARN", "OSDMAP_FLAGS", "OSD_FULL")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := passFlagFixture("noout")
+			setClusterFlags(f, []string{"noout"})
+			tc.mutate(f)
+			st := f.run(t)
+			for _, g := range passFlagGates {
+				expectGate(t, st, g.pred, g.gate, v1alpha1.TalosGateUnknown, tc.want)
+			}
+		})
+	}
+}
+
+func TestPassFlagsDoNotMaskCephHealthErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		missingGauge bool
+	}{
+		{"corroborated flags", false},
+		{"missing flag gauge", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := passFlagFixture("noout")
+			setClusterFlags(f, []string{"noout"}, "OSD_FULL")
+			f.prom.samples[cq("ceph_health_status")][0].Value = 2
+			setCephClusterHealth(f, "HEALTH_ERR", "OSDMAP_FLAGS", "OSD_FULL")
+			setCephCheckMessage(f, "OSDMAP_FLAGS", "noout flag(s) set")
+			if tc.missingGauge {
+				f.prom.samples[cq("ceph_osd_flag_noup")] = nil
+			}
+			st := f.run(t)
+			for _, g := range passFlagGates {
+				want, msg := v1alpha1.TalosGateFail, ""
+				switch g.gate {
+				case "ceph-health":
+					msg = "ceph_health_status=2"
+				case "ceph-cluster-status":
+					msg = "HEALTH_ERR"
+				case "ceph-health-checks", "ceph-flags":
+					switch {
+					case tc.missingGauge:
+						want, msg = v1alpha1.TalosGateUnknown, "returned no samples"
+					case g.gate == "ceph-flags":
+						want, msg = v1alpha1.TalosGatePass, "pass-wide flags noout"
+					default:
+						msg = "OSD_FULL"
+					}
+				}
+				expectGate(t, st, g.pred, g.gate, want, msg)
+			}
+		})
+	}
 }
 
 // moveCNPGPrimaryToTarget puts the singleton primary db/postgres-1 on the
@@ -277,6 +372,29 @@ func TestCNPGHandOffAfterPDBRemoval(t *testing.T) {
 		f.objs = append(f.objs, b)
 		expectGate(t, f.run(t), pre, "target-cnpg-handoff", v1alpha1.TalosGateFail, "covered by PDB everything")
 	})
+	t.Run("a nil-selector PDB does not cover the primary", func(t *testing.T) {
+		f := newFixture()
+		moveCNPGPrimaryToTarget(f)
+		setEnablePDB(f, false)
+		b := cnpgPrimaryPDB()
+		b.Spec.Selector = nil
+		f.objs = append(f.objs, b)
+		st := f.run(t)
+		expectGate(t, st, pre, "target-cnpg-handoff", v1alpha1.TalosGatePass, "restarts on another node")
+		expectGate(t, st, pre, "target-pods", v1alpha1.TalosGatePass, "")
+	})
+	t.Run("a bare Pod with singleton primary labels still blocks disruption", func(t *testing.T) {
+		f := newFixture()
+		moveCNPGPrimaryToTarget(f)
+		setEnablePDB(f, false)
+		findPod(f, "db", "postgres-1").OwnerReferences = nil
+		st := f.run(t)
+		expectGate(t, st, pre, "target-pods", v1alpha1.TalosGateFail, "db/postgres-1 has no controller")
+		expectGate(t, st, pre, "target-cnpg-handoff", v1alpha1.TalosGatePass, "no single-instance CloudNativePG primary on cp-2")
+		if predicate(t, st, pre).ObservedSubsetPassed {
+			t.Fatal("PreDisruption observed subset passed with a bare Pod")
+		}
+	})
 	t.Run("enablePDB unset or true fails even without a PDB", func(t *testing.T) {
 		f := newFixture()
 		moveCNPGPrimaryToTarget(f)
@@ -329,7 +447,7 @@ func setNodeImage(f *fixture, name, image string) {
 }
 
 func TestNodesAcrossARollingOSPass(t *testing.T) {
-	const from, to = "Talos (v1.11.5)", "Talos (v1.12.1)"
+	const from, to, other = "Talos (v1.11.5)", "Talos (v1.12.1)", "Talos (v1.10.9)"
 	t.Run("one OS image passes with or without a pass pair", func(t *testing.T) {
 		f := newFixture()
 		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGatePass, from)
@@ -352,9 +470,24 @@ func TestNodesAcrossARollingOSPass(t *testing.T) {
 	t.Run("a third image fails", func(t *testing.T) {
 		f := newFixture()
 		setNodeImage(f, "cp-1", to)
-		setNodeImage(f, "cp-3", "Talos (v1.10.9)")
+		setNodeImage(f, "cp-3", other)
 		f.target.OSImages = []string{from, to}
 		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGateFail, `cp-3 runs OS image "Talos (v1.10.9)"`)
+	})
+	t.Run("an OS image outside the pair fails even without three images", func(t *testing.T) {
+		f := newFixture()
+		setNodeImage(f, "cp-1", other)
+		f.target.OSImages = []string{from, to}
+		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGateFail, "cp-1 runs OS image")
+		eachObj(f, func(n *corev1.Node) { n.Status.NodeInfo.OSImage = other })
+		expectGate(t, f.run(t), restore, "nodes", v1alpha1.TalosGateFail, "runs OS image")
+	})
+	t.Run("one allowed image requires every node to run it", func(t *testing.T) {
+		f := newFixture()
+		f.target.OSImages = []string{from}
+		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGatePass, from)
+		setNodeImage(f, "cp-1", to)
+		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGateFail, "cp-1 runs OS image")
 	})
 	t.Run("mixed kubelets fail even with a pass pair", func(t *testing.T) {
 		f := newFixture()
@@ -367,19 +500,21 @@ func TestNodesAcrossARollingOSPass(t *testing.T) {
 		f.target.OSImages = []string{from, to}
 		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGateFail, "nodes disagree on versions")
 	})
-	t.Run("a maintenance-cordon marker fails even on a schedulable node", func(t *testing.T) {
-		f := newFixture()
-		eachObj(f, func(n *corev1.Node) {
-			if n.Name == "cp-3" {
-				n.Annotations = map[string]string{MaintenanceCordonAnnotation: "tu-uid"}
-			}
+	for name, value := range map[string]string{"with UID": "tu-uid", "with empty value": ""} {
+		t.Run("a maintenance-cordon marker "+name+" fails", func(t *testing.T) {
+			f := newFixture()
+			eachObj(f, func(n *corev1.Node) {
+				if n.Name == "cp-3" {
+					n.Annotations = map[string]string{MaintenanceCordonAnnotation: value}
+				}
+			})
+			st := f.run(t)
+			expectGate(t, st, pre, "nodes", v1alpha1.TalosGateFail, "cp-3 carries the jita.axolotl.cloud/maintenance-cordon marker")
+			expectGate(t, st, restore, "nodes", v1alpha1.TalosGateFail, "maintenance-cordon")
 		})
-		st := f.run(t)
-		expectGate(t, st, pre, "nodes", v1alpha1.TalosGateFail, "cp-3 carries the jita.axolotl.cloud/maintenance-cordon marker")
-		expectGate(t, st, restore, "nodes", v1alpha1.TalosGateFail, "maintenance-cordon")
-	})
+	}
 	t.Run("an invalid pass pair is Unknown", func(t *testing.T) {
-		for _, imgs := range [][]string{{from, to, "Talos (v1.13.0)"}, {from, from}, {""}} {
+		for _, imgs := range [][]string{{from, to, other}, {from, from}, {""}, {" "}, {from + " ", to}} {
 			f := newFixture()
 			f.target.OSImages = imgs
 			expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGateUnknown, "one or two distinct")

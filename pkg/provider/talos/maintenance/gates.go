@@ -295,8 +295,8 @@ func gateNodes(s *snapshot) outcome {
 		return fail("%v", err)
 	}
 	allowed := s.t.OSImages
-	if len(allowed) > 2 || slices.Contains(allowed, "") || (len(allowed) == 2 && allowed[0] == allowed[1]) {
-		return unknown(fmt.Errorf("target OS images %q must be one or two distinct non-empty values", allowed))
+	if err := validateOSImages(allowed); err != nil {
+		return unknown(fmt.Errorf("target OS images: %w", err))
 	}
 	var bad []string
 	kubelets := map[string]bool{}
@@ -325,6 +325,15 @@ func gateNodes(s *snapshot) outcome {
 		return fail("nodes disagree on versions: kubelet %v, OS image %v", keys(kubelets), keys(images))
 	}
 	return pass("%d nodes Ready and schedulable on %s, %s", len(nodes), keys(kubelets)[0], strings.Join(keys(images), " and "))
+}
+
+func validateOSImages(images []string) error {
+	if len(images) > 2 || (len(images) == 2 && images[0] == images[1]) || slices.ContainsFunc(images, func(image string) bool {
+		return image == "" || strings.TrimSpace(image) != image
+	}) {
+		return fmt.Errorf("%q must contain one or two distinct non-empty values without surrounding whitespace", images)
+	}
+	return nil
 }
 
 func gateOtherNodesReady(s *snapshot) outcome {
@@ -701,21 +710,27 @@ func gateCephHealth(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
-	if code != 0 {
-		checks, cerr := activeHealthChecks(s)
-		if cerr != nil {
-			return fail("ceph_health_status=%d (0 is HEALTH_OK); health-detail telemetry unavailable: %v", code, cerr)
+	if code == 0 {
+		return pass("HEALTH_OK")
+	}
+	checks, err := activeHealthChecks(s)
+	if code == 1 && len(s.cfg.Ceph.PassFlags) > 0 {
+		if err != nil {
+			return unknown(err)
 		}
 		pf, err := checkPassFlags(s, checks, false)
 		if err != nil {
 			return unknown(err)
 		}
-		if code == 1 && pf.accepted && len(pf.rest) == 0 {
+		if pf.accepted && len(pf.rest) == 0 {
 			return pass("HEALTH_WARN only for the pass-wide flags %s (ceph.passFlags)", strings.Join(pf.flags, ","))
 		}
 		return fail("ceph_health_status=%d (0 is HEALTH_OK); active checks: %s%s", code, summarize(checks), pf.suffix())
 	}
-	return pass("HEALTH_OK")
+	if err != nil {
+		return fail("ceph_health_status=%d (0 is HEALTH_OK); health-detail telemetry unavailable: %v", code, err)
+	}
+	return fail("ceph_health_status=%d (0 is HEALTH_OK); active checks: %s", code, summarize(checks))
 }
 
 // activeHealthChecks verifies fresh, single-source ceph_health_detail series

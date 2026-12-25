@@ -423,10 +423,10 @@ func podClassOf(s *snapshot, p *corev1.Pod, singletonClusters map[string]bool) p
 		return classDaemonSet
 	case s.cfg.Ceph != nil && p.Namespace == s.cfg.Ceph.Namespace && rookHostDaemons[p.Labels["app"]]:
 		return classRook
-	case isCNPGPrimary(p) && singletonClusters[p.Namespace+"/"+p.Labels["cnpg.io/cluster"]]:
-		return classCNPGSingleton
 	case len(p.OwnerReferences) == 0:
 		return classBare
+	case isCNPGPrimary(p) && singletonClusters[p.Namespace+"/"+p.Labels["cnpg.io/cluster"]]:
+		return classCNPGSingleton
 	}
 	return classWorkload
 }

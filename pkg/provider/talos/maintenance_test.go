@@ -257,6 +257,39 @@ func TestMaintenancePlanDigestChangesWithConfig(t *testing.T) {
 		})
 	}
 
+	t.Run("ceph pass flags bind their set into the digest", func(t *testing.T) {
+		digest := func(flags ...string) string {
+			t.Helper()
+			raw := maintenanceGrantConfig(t)
+			ceph := map[string]any{
+				"osds":           map[string][]int{"cp-1": {0}},
+				"mons":           map[string]string{"a": "cp-1"},
+				"pools":          []string{"p"},
+				"metricSelector": map[string]string{"cluster": "test"},
+			}
+			if flags != nil {
+				ceph["passFlags"] = flags
+			}
+			raw["maintenance"].(map[string]any)["ceph"] = ceph
+			cfg, err := ParseConfig(maintenanceGrant(t, raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := ComputeUpgradePlan(tu, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return plan.Digest
+		}
+		withFlags := digest("noout", "noscrub")
+		if withFlags == digest() {
+			t.Fatal("adding ceph.passFlags did not change the digest")
+		}
+		if withFlags != digest("noscrub", "noout") {
+			t.Fatal("reordering ceph.passFlags changed the digest")
+		}
+	})
+
 	t.Run("swapping etcd member addresses while preserving address set changes planDigest", func(t *testing.T) {
 		raw := maintenanceGrantConfig(t)
 		raw["etcdEndpoints"] = map[string]string{
