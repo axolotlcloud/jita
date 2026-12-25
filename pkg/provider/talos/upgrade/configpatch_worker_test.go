@@ -19,6 +19,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
@@ -85,8 +88,8 @@ func TestConfigPatchRunsOnlyOnThePreviewWorker(t *testing.T) {
 }
 
 // TestConfigPatchWorkerIgnoresOtherOperations: the preview worker drops an
-// ordinary upgrade or a maintenance check it is handed (for example through
-// the shared AccessRequest watch) without touching it.
+// ordinary upgrade or a maintenance check it is handed (for example after
+// a same-name replacement) without touching it.
 func TestConfigPatchWorkerIgnoresOtherOperations(t *testing.T) {
 	for name, opts := range map[string]fixtureOpts{
 		"reboot": {
@@ -186,6 +189,83 @@ func TestAuthorizedConfigPatchFailsClosed(t *testing.T) {
 	}
 }
 
+func TestConfigPatchWorkerLeavesStrayFinalizersToWriteWorker(t *testing.T) {
+	ctx := context.Background()
+	const otherFinalizer = "example.com/keep"
+	for _, tt := range []struct {
+		name        string
+		before      v1alpha1.TalosUpgradePhase
+		want        v1alpha1.TalosUpgradePhase
+		deleting    bool
+		verifyLive  controller.LiveGrantVerification
+		wantMessage string
+	}{
+		{name: "deleting", deleting: true},
+		{name: "already terminal", before: v1alpha1.TalosUpgradePhaseFailed, want: v1alpha1.TalosUpgradePhaseFailed},
+		{
+			name: "revoked", want: v1alpha1.TalosUpgradePhaseCancelled, wantMessage: "test revocation",
+			verifyLive: controller.LiveGrantVerification{Revoked: true, RevokeMessage: "test revocation"},
+		},
+		{name: "invalid binding", want: v1alpha1.TalosUpgradePhaseFailed, wantMessage: "is not bound"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fc, tu, ar, cluster, rec := newConfigPatchFakeEnv(t, nil)
+			tu.Finalizers = []string{TalosUpgradeFinalizer, otherFinalizer}
+			if err := fc.Update(ctx, tu); err != nil {
+				t.Fatal(err)
+			}
+			tu.Status.Phase = tt.before
+			tu.Status.AccessRequestName, tu.Status.AccessRequestUID = ar.Name, ar.UID
+			if err := fc.Status().Update(ctx, tu); err != nil {
+				t.Fatal(err)
+			}
+			if tt.deleting {
+				if err := fc.Delete(ctx, tu); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec.GrantVerifier = stubLiveGrantVerifier{fn: func(context.Context, client.ObjectKey, types.UID, provider.Provider) (controller.LiveGrantVerification, error) {
+				ver := tt.verifyLive
+				ver.Request = ar
+				if ver.Revoked {
+					ver.Request = ar.DeepCopy()
+					ver.Request.Status.Phase = v1alpha1.PhaseGranted
+				}
+				return ver, nil
+			}}
+			spy := &writeSpy{Client: fc}
+			rec.Client = spy
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}
+			if _, err := rec.reconcileConfigPatchOnly(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			if len(spy.writes) != 0 {
+				t.Fatalf("preview worker made non-status writes: %v", spy.writes)
+			}
+			var live v1alpha1.TalosUpgrade
+			if err := fc.Get(ctx, req.NamespacedName, &live); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(live.Finalizers, []string{TalosUpgradeFinalizer, otherFinalizer}) ||
+				live.Status.Phase != tt.want || !strings.Contains(live.Status.Message, tt.wantMessage) {
+				t.Fatalf("after preview reconcile: finalizers %v, phase %q, message %q", live.Finalizers, live.Status.Phase, live.Status.Message)
+			}
+			if _, err := rec.reconcileWriteOnly(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			if err := fc.Get(ctx, req.NamespacedName, &live); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(live.Finalizers, []string{otherFinalizer}) || live.Status.Phase != tt.want {
+				t.Fatalf("after write worker cleanup: finalizers %v, phase %q", live.Finalizers, live.Status.Phase)
+			}
+			if n := len(cluster.rolesUsed()); n != 0 {
+				t.Fatalf("workers minted %d Talos clients", n)
+			}
+		})
+	}
+}
+
 // TestConfigPatchSlowReadKeepsTheNodeCooldown: a read that runs as long as
 // the preview timeout must not let a second requester-created preview read
 // the same node the moment it ends; the interval starts when the read ends.
@@ -247,6 +327,9 @@ func TestMapConfigPatchRequesterEnqueuesItsWaitingPreviews(t *testing.T) {
 	other.ResourceVersion, other.Name, other.UID = "", "patch-other-requester", "tu-uid-other"
 	other.Spec.Requester.Name, other.Spec.RequesterUID = "someone-else", "sa-uid-other"
 	other.Status = v1alpha1.TalosUpgradeStatus{}
+	otherNamespace := tu.DeepCopy()
+	otherNamespace.ResourceVersion, otherNamespace.Name, otherNamespace.UID = "", "patch-other-namespace", "tu-uid-elsewhere"
+	otherNamespace.Spec.Requester.Namespace = "elsewhere"
 	done := tu.DeepCopy()
 	done.ResourceVersion, done.Name, done.UID = "", "patch-done", "tu-uid-done"
 	done.Status = v1alpha1.TalosUpgradeStatus{}
@@ -256,7 +339,7 @@ func TestMapConfigPatchRequesterEnqueuesItsWaitingPreviews(t *testing.T) {
 			Requester: tu.Spec.Requester, Operation: v1alpha1.TalosOperationReboot, Nodes: []string{"cp-1"},
 		},
 	}
-	for _, obj := range []client.Object{other, done, reboot} {
+	for _, obj := range []client.Object{other, otherNamespace, done, reboot} {
 		if err := fc.Create(ctx, obj); err != nil {
 			t.Fatal(err)
 		}
@@ -265,6 +348,16 @@ func TestMapConfigPatchRequesterEnqueuesItsWaitingPreviews(t *testing.T) {
 	if err := fc.Status().Update(ctx, done); err != nil {
 		t.Fatal(err)
 	}
+	rec.Client = interceptor.NewClient(fc.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			options := (&client.ListOptions{}).ApplyOptions(opts)
+			if options.Namespace != tu.Namespace || options.FieldSelector == nil ||
+				!strings.HasPrefix(options.FieldSelector.String(), configPatchRequesterIndex+"=agents/") {
+				t.Fatalf("requester lookup is not scoped by namespace and requester index: %+v", options)
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
 	names := func(reqs []ctrl.Request) []string {
 		var out []string
 		for _, r := range reqs {
@@ -281,6 +374,86 @@ func TestMapConfigPatchRequesterEnqueuesItsWaitingPreviews(t *testing.T) {
 	}
 	if got := rec.mapConfigPatchRequester(ctx, &corev1.ConfigMap{ObjectMeta: sa.ObjectMeta}); len(got) != 0 {
 		t.Fatalf("a non-ServiceAccount enqueued %v", names(got))
+	}
+}
+
+func TestConfigPatchRequesterWatchLifecycle(t *testing.T) {
+	p := configPatchRequesterLifecycle()
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{UID: "original"}}
+	changed := sa.DeepCopy()
+	changed.Labels = map[string]string{"unrelated": "change"}
+	deleting := sa.DeepCopy()
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+	replacement := sa.DeepCopy()
+	replacement.UID = "replacement"
+	if p.Create(event.CreateEvent{Object: sa, IsInInitialList: true}) || !p.Create(event.CreateEvent{Object: sa}) {
+		t.Error("only ServiceAccount creates after startup should wake previews")
+	}
+	if p.Update(event.UpdateEvent{ObjectOld: sa, ObjectNew: changed}) ||
+		p.Update(event.UpdateEvent{ObjectOld: deleting, ObjectNew: deleting.DeepCopy()}) {
+		t.Error("updates without a lifecycle change should not wake previews")
+	}
+	if !p.Update(event.UpdateEvent{ObjectOld: sa, ObjectNew: deleting}) ||
+		!p.Update(event.UpdateEvent{ObjectOld: sa, ObjectNew: replacement}) ||
+		!p.Delete(event.DeleteEvent{Object: deleting}) {
+		t.Error("deletion start, replacement, and final deletion must wake previews")
+	}
+}
+
+func TestAccessRequestWatchOnlyEnqueuesTargetWorker(t *testing.T) {
+	ctx := context.Background()
+	newUpgrade := func(name string, op v1alpha1.TalosUpgradeOperation) *v1alpha1.TalosUpgrade {
+		return &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "jita", Name: name, UID: types.UID(name + "-uid")},
+			Spec:       v1alpha1.TalosUpgradeSpec{Operation: op},
+		}
+	}
+	write := newUpgrade("write", v1alpha1.TalosOperationReboot)
+	maintenance := newUpgrade("check", v1alpha1.TalosOperationReboot)
+	maintenance.Spec.Maintenance = &v1alpha1.TalosMaintenanceSpec{DryRun: true}
+	preview := newUpgrade("preview", v1alpha1.TalosOperationConfigPatch)
+	rec := &Reconciler{
+		Client:           fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(write, maintenance, preview).Build(),
+		APIReader:        fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build(),
+		UpgradeNamespace: "jita",
+	}
+	for _, tt := range []struct {
+		name   string
+		target *v1alpha1.TalosUpgrade
+		bound  bool
+		stale  bool
+		worker upgradeWorker
+	}{
+		{name: "write", target: write, bound: true, worker: workerWrite},
+		{name: "maintenance", target: maintenance, bound: true, worker: workerMaintenance},
+		{name: "pending preview", target: preview, worker: workerConfigPatch},
+		{name: "same name replaced", target: preview, stale: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			key, uid := client.ObjectKeyFromObject(tt.target), tt.target.UID
+			if tt.stale {
+				uid = "old-uid"
+			}
+			ar := &v1alpha1.AccessRequest{
+				ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace},
+				Spec:       v1alpha1.AccessRequestSpec{Target: talos.FormatControllerTarget(key.Name, uid)},
+			}
+			if tt.bound {
+				ar.Status.Provider = talos.ProviderName
+				ar.Status.GrantRef = talos.ControllerGrantRef(key.Namespace, key.Name, uid)
+				ar.Spec.Target = talos.FormatControllerTarget(preview.Name, preview.UID)
+			}
+			for _, worker := range []upgradeWorker{workerWrite, workerMaintenance, workerConfigPatch} {
+				var want []ctrl.Request
+				if !tt.stale && worker == tt.worker {
+					want = []ctrl.Request{{NamespacedName: key}}
+				}
+				if got := rec.accessRequestMapper(worker)(ctx, ar); !slices.Equal(got, want) {
+					t.Errorf("worker %d got %v, want %v", worker, got, want)
+				}
+			}
+		})
 	}
 }
 

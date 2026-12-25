@@ -19,7 +19,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/uuid"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
@@ -55,7 +54,7 @@ func isConfigPatchPreview(u *v1alpha1.TalosUpgrade) bool {
 }
 
 // reconcileConfigPatch is the preview worker's entry point. It never takes
-// part in mutual exclusion, never adds the fence finalizer, and never
+// part in mutual exclusion, never touches finalizers, and never
 // reaches the write path's RPC code: a pending request drives the read-only
 // preview, and an authorized one is failed before any Talos client.
 func (r *Reconciler) reconcileConfigPatch(ctx context.Context, loaded *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
@@ -64,20 +63,11 @@ func (r *Reconciler) reconcileConfigPatch(ctx context.Context, loaded *v1alpha1.
 	}
 	u := loaded.DeepCopy()
 	if !u.DeletionTimestamp.IsZero() {
-		return r.reconcileDeleting(ctx, u)
+		r.CancelActiveOnly(u.UID, u.Status.AccessRequestUID)
+		return ctrl.Result{}, nil
 	}
 	if u.Status.Phase.IsTerminal() {
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
-		// The preview never adds the fence finalizer; drop one that got
-		// here some other way, as the write worker would.
-		if controllerutil.ContainsFinalizer(u, TalosUpgradeFinalizer) && !talos.HasActiveFence(u) {
-			if err := r.removeFinalizer(ctx, u); err != nil {
-				if errors.Is(err, errStaleStatusWrite) {
-					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-				}
-				return ctrl.Result{}, err
-			}
-		}
 		return ctrl.Result{}, nil
 	}
 	if _, err := r.verifyLiveAuthorization(ctx, u); err != nil {
@@ -88,10 +78,10 @@ func (r *Reconciler) reconcileConfigPatch(ctx context.Context, loaded *v1alpha1.
 			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
 		case errors.Is(err, errRequestCancelled):
 			log.FromContext(ctx).Info("cancelling TalosUpgrade", "reason", err.Error())
-			return r.finishConfigPatch(ctx, u, v1alpha1.TalosUpgradePhaseCancelled, err.Error())
+			return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseCancelled, err.Error())
 		case errors.Is(err, errValidationFailed):
 			log.FromContext(ctx).Info("failing TalosUpgrade authorization", "reason", err.Error())
-			return r.finishConfigPatch(ctx, u, v1alpha1.TalosUpgradePhaseFailed, err.Error())
+			return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseFailed, err.Error())
 		default:
 			return ctrl.Result{}, err
 		}
@@ -102,17 +92,7 @@ func (r *Reconciler) reconcileConfigPatch(ctx context.Context, loaded *v1alpha1.
 // refuseConfigPatchExecution fails an authorized ConfigPatch: jita has no
 // apply path, so it never creates a Talos client for one.
 func (r *Reconciler) refuseConfigPatchExecution(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
-	return r.finishConfigPatch(ctx, u, v1alpha1.TalosUpgradePhaseFailed, talos.ErrConfigPatchPreviewOnly.Error())
-}
-
-func (r *Reconciler) finishConfigPatch(ctx context.Context, u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string) (ctrl.Result, error) {
-	if err := r.finishTerminal(ctx, u, phase, msg); err != nil {
-		if errors.Is(err, errStaleStatusWrite) {
-			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-		}
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
+	return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseFailed, talos.ErrConfigPatchPreviewOnly.Error())
 }
 
 // configPatchReadSlot is one endpoint's read state: a read in flight, or

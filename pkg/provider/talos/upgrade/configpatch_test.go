@@ -457,6 +457,7 @@ func newConfigPatchFakeEnvAt(t *testing.T, endpoint string, serverCA []byte, con
 	}
 	fc := fake.NewClientBuilder().WithScheme(newTestScheme(t)).
 		WithStatusSubresource(&v1alpha1.TalosUpgrade{}, &v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+		WithIndex(&v1alpha1.TalosUpgrade{}, configPatchRequesterIndex, configPatchRequesterKeys).
 		WithObjects(tu, ar, ac, sa, ap).Build()
 	versions := map[string]string{}
 	for ep := range configs {

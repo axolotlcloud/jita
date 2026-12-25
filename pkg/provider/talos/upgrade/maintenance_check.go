@@ -58,9 +58,9 @@ func (r *Reconciler) reconcileMaintenance(ctx context.Context, loaded *v1alpha1.
 		case errors.Is(err, errAwaitingValidation):
 			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
 		case errors.Is(err, errRequestCancelled):
-			return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseCancelled, policyText(ctx, "authorization", err))
+			return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseCancelled, policyText(ctx, "authorization", err))
 		case errors.Is(err, errValidationFailed):
-			return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseFailed, policyText(ctx, "authorization", err))
+			return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseFailed, policyText(ctx, "authorization", err))
 		}
 		return ctrl.Result{}, err
 	}
@@ -73,7 +73,7 @@ func (r *Reconciler) reconcileMaintenance(ctx context.Context, loaded *v1alpha1.
 // fenced, which is when an observer is most useful.
 func (r *Reconciler) reconcileMaintenanceCheck(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) (ctrl.Result, error) {
 	if auth.cfg.Maintenance == nil {
-		return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseFailed, "grant has no config.maintenance")
+		return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseFailed, "grant has no config.maintenance")
 	}
 	if u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
 		now := metav1.NewTime(r.now())
@@ -108,7 +108,7 @@ func (r *Reconciler) reconcileMaintenanceCheck(ctx context.Context, u *v1alpha1.
 		liveAuth.plan == nil || auth.plan == nil ||
 		liveAuth.plan.Digest != auth.plan.Digest ||
 		!r.now().Before(liveAuth.expiresAt) {
-		return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseCancelled,
+		return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseCancelled,
 			fmt.Sprintf("%v: live authorization drifted or expired before publishing maintenance check result", errRequestCancelled))
 	}
 
@@ -121,7 +121,7 @@ func (r *Reconciler) reconcileMaintenanceCheck(ctx context.Context, u *v1alpha1.
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
 			u.Status.Nodes[i].Message = "maintenance check only; no Talos operation was dispatched"
 		}
-		return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseFailed,
+		return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseFailed,
 			"maintenance check result expired before publication: "+maintenance.Summary(st))
 	}
 
@@ -147,7 +147,7 @@ func (r *Reconciler) publishMaintenanceSuccess(ctx, opCtx context.Context, u *v1
 	published := u.DeepCopy()
 	published.Status.Maintenance = st
 	markNodesSkipped(published)
-	setMaintenanceTerminal(published, v1alpha1.TalosUpgradePhaseSucceeded, maintenance.Summary(st), r.now())
+	setReadOnlyTerminal(published, v1alpha1.TalosUpgradePhaseSucceeded, maintenance.Summary(st), r.now())
 
 	// Measure the remaining time on the reconciler's clock, then bound the
 	// request by it.
@@ -171,7 +171,7 @@ func (r *Reconciler) publishMaintenanceSuccess(ctx, opCtx context.Context, u *v1
 		phase = v1alpha1.TalosUpgradePhaseCancelled
 		reason = "maintenance check authorization ended before its result was published"
 	}
-	return r.finishOrRequeue(ctx, before, phase, reason+": "+maintenance.Summary(expired))
+	return r.finishReadOnly(ctx, before, phase, reason+": "+maintenance.Summary(expired))
 }
 
 // publishStatus is the bounded status writer for a successful result. Tests
@@ -198,18 +198,16 @@ func (r *Reconciler) finishMaintenanceError(ctx context.Context, u *v1alpha1.Tal
 	if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, auth.request.UID) || errors.Is(err, context.Canceled) {
 		phase = v1alpha1.TalosUpgradePhaseCancelled
 	}
-	return r.finishOrRequeue(ctx, u, phase, failureText(ctx, "maintenance check", "", err))
+	return r.finishReadOnly(ctx, u, phase, failureText(ctx, "maintenance check", "", err))
 }
 
-// finishOrRequeue records a maintenance check's terminal phase. Unlike the
-// write path's finishTerminal it has no finalizer or durable-success branch:
-// a check holds no fence and dispatches nothing.
-func (r *Reconciler) finishOrRequeue(ctx context.Context, u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string) (ctrl.Result, error) {
+// finishReadOnly records a terminal phase without touching finalizers.
+func (r *Reconciler) finishReadOnly(ctx context.Context, u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string) (ctrl.Result, error) {
 	if u.Status.Phase.IsTerminal() {
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 		return ctrl.Result{}, nil
 	}
-	setMaintenanceTerminal(u, phase, msg, r.now())
+	setReadOnlyTerminal(u, phase, msg, r.now())
 	if err := r.persistStatus(ctx, u); err != nil {
 		return r.statusWriteResult(u, err)
 	}
@@ -217,7 +215,7 @@ func (r *Reconciler) finishOrRequeue(ctx context.Context, u *v1alpha1.TalosUpgra
 	return ctrl.Result{}, nil
 }
 
-func setMaintenanceTerminal(u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string, at time.Time) {
+func setReadOnlyTerminal(u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string, at time.Time) {
 	now := metav1.NewTime(at)
 	u.Status.Phase = phase
 	u.Status.CurrentNode = ""
