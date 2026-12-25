@@ -3589,6 +3589,20 @@ func TestTalosNodeMaintenanceApprovalUI(t *testing.T) {
 	if strings.Contains(body, "boot-proof") {
 		t.Fatalf("boot-proof is supplied by the run, not attested:\n%s", body)
 	}
+	// An omitted block's gate can't be attested; dynamic manual gates are.
+	attests := body[strings.Index(body, "Requester attests"):]
+	unconfigured := strings.Index(attests, "Unconfigured gates")
+	if unconfigured < 0 {
+		t.Fatalf("node maintenance detail page missing the unconfigured gates:\n%s", body)
+	}
+	if a := attests[:unconfigured]; strings.Contains(a, "-unconfigured") ||
+		!strings.Contains(a, "ceph-noout-scope (when Ceph reports OSD_FLAGS)") ||
+		!strings.Contains(a, "target-apiserver-readyz (when the target is an etcd member)") {
+		t.Fatalf("requester attests the wrong gates:\n%s", a)
+	}
+	if !strings.Contains(attests[unconfigured:], "cnpg-unconfigured") {
+		t.Fatalf("unconfigured gates missing cnpg-unconfigured:\n%s", attests[unconfigured:])
+	}
 
 	planPrefix := `name="planDigest" value="`
 	idx := strings.Index(body, planPrefix)

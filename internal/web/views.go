@@ -685,15 +685,57 @@ func formatNodeMaintenanceFacts(tu *v1alpha1.TalosUpgrade, cfg talos.GrantConfig
 	}
 	if cfg.Maintenance != nil {
 		facts = append(facts, detailFact{Label: "Gate config", Value: formatMaintenanceConfig(cfg.Maintenance), Mono: true})
-		if manual := maintenance.ManualGates(*cfg.Maintenance, "boot-proof"); len(manual) > 0 {
+		// The run supplies boot-proof itself.
+		skip := []string{"boot-proof"}
+		if !targetIsEtcdMember(tu, plan) {
+			skip = append(skip, "target-apiserver-readyz")
+		}
+		if manual := maintenance.ManualGates(*cfg.Maintenance, skip...); len(manual) > 0 {
+			names := make([]string, 0, len(manual))
+			for _, g := range manual {
+				if g.When != "" {
+					names = append(names, g.Name+" ("+g.When+")")
+				} else {
+					names = append(names, g.Name)
+				}
+			}
 			facts = append(facts, detailFact{
 				Label: "Requester attests",
-				Value: strings.Join(manual, ", ") + " (manual gates jita can't observe; checked by the requester before filing)",
+				Value: strings.Join(names, ", ") + " (manual gates jita can't observe; the requester checks them)",
+				Mono:  true,
+			})
+		}
+		if unconfigured := maintenance.UnconfiguredGates(*cfg.Maintenance); len(unconfigured) > 0 {
+			facts = append(facts, detailFact{
+				Label: "Unconfigured gates",
+				Value: strings.Join(unconfigured, ", ") + " (config.maintenance omits these blocks, so jita checks nothing there; a run refuses them, and attesting doesn't help)",
 				Mono:  true,
 			})
 		}
 	}
 	return facts
+}
+
+// targetIsEtcdMember reports whether the NodeMaintenance target is one of the
+// plan's etcd members, by name or endpoint.
+func targetIsEtcdMember(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) bool {
+	if len(tu.Spec.Nodes) == 0 {
+		return false
+	}
+	target := tu.Spec.Nodes[0]
+	if _, ok := plan.EtcdMemberEndpoints[target]; ok {
+		return true
+	}
+	ep, ok := plan.Endpoints[target]
+	if !ok {
+		return false
+	}
+	for _, member := range plan.EtcdMemberEndpoints {
+		if member == ep {
+			return true
+		}
+	}
+	return false
 }
 
 func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {
