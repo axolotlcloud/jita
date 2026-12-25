@@ -398,20 +398,22 @@ Controller-mode grants must use `target: Required` (pinning `<talosupgrade-name>
 | Config field (`mode: controller`) | Required | Description |
 | --- | --- | --- |
 | `mode` | Yes | Must be `"controller"` (default `"cert"` issues Tier 1 `os:reader` `talosconfig` Secrets). |
-| `operation` | Yes | One of `UpgradeOS`, `UpgradeK8s`, `Reboot`, `EtcdSnapshot`, `ClearFence`, `Rollback`. Must match `TalosUpgrade.spec.operation`. |
+| `operation` | Yes | One of `UpgradeOS`, `UpgradeK8s`, `Reboot`, `EtcdSnapshot`, `ClearFence`, `Rollback`, `NodeMaintenance`. Must match `TalosUpgrade.spec.operation`. |
 | `endpoints` | Yes | Map of allowed node names to Talos `apid` addresses. Every node in `TalosUpgrade.spec.nodes` must exist in `endpoints`. For `UpgradeK8s` (which is cluster-wide), `endpoints` must cover every Kubernetes node in the cluster. For `ClearFence`, `endpoints` defines the read-only `os:reader` nodes the controller is allowed to probe when gathering evidence. For `Rollback`, `endpoints` includes the target node and peer nodes probed for health before dispatch. |
 | `etcdEndpoints` | No | Optional map of control-plane etcd endpoints used for quorum health probes (defaults to `endpoints`). Set this when targeting worker nodes or when `endpoints` contains non-etcd nodes. |
-| `allowedImagePattern` | `UpgradeOS` | Anchored (`^...$`) RE2 regex every `UpgradeOS` installer image must match (required for `UpgradeOS`). Always pin the exact Image Factory schematic ID rather than wildcarding it (for example `[0-9a-f]{64}`), because a schematic ID encodes kernel arguments and system extensions that a wildcard would allow requesters to change. |
+| `allowedImagePattern` | `UpgradeOS` | Anchored (`^...$`) RE2 regex every `UpgradeOS` installer image must match (required for `UpgradeOS`, and for `NodeMaintenance` when `nodeMaintenance.allowedActions` includes `UpgradeOS`). Always pin the exact Image Factory schematic ID rather than wildcarding it (for example `[0-9a-f]{64}`), because a schematic ID encodes kernel arguments and system extensions that a wildcard would allow requesters to change. |
 | `maxMinorStep` | No | Maximum allowed minor version jump (`0` or `1`; `1` by default; `UpgradeOS` and `UpgradeK8s` only). Downgrades and major jumps are always rejected. |
 | `maxVersion` | No | Optional upper semver bound (`vX.Y.Z` or `X.Y.Z`) for `UpgradeOS` and `UpgradeK8s`. |
 | `allowPowercycle` | No | Required (`true`) before `UpgradeOS` or `Reboot` accepts `powercycle` reboot mode (default `false`). |
 | `requireFullQuorum` | No | Require every distinct voting etcd member across `etcdEndpoints` (or `endpoints`) to be healthy with an agreed leader and membership, and every target Kubernetes node to be `Ready` (default `true`). |
 | `maxSnapshotBytes` | No | Maximum streamed etcd snapshot size in bytes for `EtcdSnapshot` (default 2 GiB, maximum 16 GiB). |
 | `serverCA` | No | PEM-encoded `CERTIFICATE`-only CA bundle used by the controller to verify `apid`'s server certificate (overrides `ca.crt` in `jita-system/jita-talos-ca`). |
-| `maintenance` | No | Read-only node maintenance check configuration (`operation: Reboot` only). A grant with `config.maintenance` pairs strictly with `TalosUpgrade` objects that set `spec.maintenance`; every effective field is bound into the approved `planDigest`. See [Read-only maintenance checks](#read-only-maintenance-checks-specmaintenance). |
+| `maintenance` | No | Read-only node maintenance check configuration (`operation: Reboot`), or the gate configuration of a `NodeMaintenance` grant, where it's required. A `Reboot` grant with `config.maintenance` pairs strictly with `TalosUpgrade` objects that set `spec.maintenance`; every effective field is bound into the approved `planDigest`. See [Read-only maintenance checks](#read-only-maintenance-checks-specmaintenance). |
+| `nodeMaintenance` | `NodeMaintenance` | `allowedActions` (required, a non-empty subset of `Reboot` and `UpgradeOS`); `allowedVMIs` (up to 16 `{namespace, name}` VMIs the run may live-migrate off the node; any other VMI on the node fails the preflight); `migrationTimeout` (default `10m`), `drainTimeout` (default `15m`), `windowTimeout` (default `10m`), and `restoreTimeout` (default `20m`), each at most `1h`; and `minGrantRemaining` (default `60m`, between `15m` and `2h`), the grant lifetime a run needs left at preflight. See [Node maintenance](#node-maintenance-nodemaintenance). |
 
 Controller flags for Tier 2:
 
+- `--talos-node-maintenance` (default `false`): kill switch for `NodeMaintenance`. This release runs no `NodeMaintenance` either way; see [Node maintenance](#node-maintenance-nodemaintenance).
 - `--talos-etcd-snapshot-dir`: controller-local absolute directory (for example a mounted backup PVC) where `EtcdSnapshot` atomically writes `0600` snapshot files. Requesters cannot choose paths or read snapshot bytes back; if empty, `EtcdSnapshot` fails closed.
 
 **Single controller per Talos cluster:** Exactly one Talos upgrade controller — watching one upgrade namespace and holding one leader-election `Lease` — must manage each Talos cluster. Cluster-wide mutual exclusion and post-operation dispatch fences are coordinated across `TalosUpgrade` objects in that controller's namespace under a single leader-election `Lease`; running multiple independent controllers or separate namespaces against the same Talos cluster bypasses mutual exclusion.
@@ -536,9 +538,46 @@ Limitations:
 
 Until every step passes, treat maintenance checks as an observer preview: use their results only alongside the manual runbook.
 
+#### Node maintenance (`NodeMaintenance`)
+
+`NodeMaintenance` is the planned way to take one node out of service, run one disruptive Talos action on it, and bring it back: preflight gates, live-migrate the grant's `allowedVMIs` off the node with `VirtualMachineInstanceMigration`s, cordon, drain like `kubectl drain --ignore-daemonsets --delete-emptydir-data` (PodDisruptionBudgets enforced by the API server, full termination grace), window gates, `Reboot` or `UpgradeOS` with boot proof, safe-to-uncordon gates, uncordon, and restored gates. The provider refuses to run it on the node that runs `jita-talos-provider` itself. Pass-wide Ceph `noout` stays a manual step around the whole pass.
+
+**This release accepts `NodeMaintenance` requests but runs none of them.** It adds the API, the grant, the plan digest, the approval view, and an executor that refuses: with `--talos-node-maintenance=false` (the default), every request fails with "node maintenance is not enabled"; with the flag on, it fails with "this jita release accepts NodeMaintenance requests but does not run them", or with a policy error if the live `jita-talosupgrade` policy doesn't match the shipped one. The refusal happens before approval, writes only the request's status, and never adds a finalizer, so no one approves a request that can't run. A request that a newer release has already started is left alone.
+
+The request:
+
+```yaml
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: TalosUpgrade
+metadata:
+  name: maint-cp-2
+  namespace: jita
+spec:
+  requester: {namespace: agents, name: upgrader}
+  requesterUID: <service account UID>
+  operation: NodeMaintenance
+  nodes: [cp-2]
+  nodeMaintenance:
+    action: UpgradeOS          # or Reboot
+    upgradeOS:
+      image: factory.talos.dev/installer/<schematic>:v1.12.1
+```
+
+The schema requires exactly one node, `spec.nodeMaintenance` with this operation and only with it, `upgradeOS` exactly when the action is `UpgradeOS`, `reboot` (optional) only with `Reboot`, and none of the other operation blocks or `spec.maintenance`. The grant sets `operation: NodeMaintenance`, `config.maintenance` (the gate configuration the run evaluates), and `config.nodeMaintenance`; for `UpgradeOS` it also needs `allowedImagePattern` and the usual version bounds. The `planDigest` covers the procedure version, node and endpoint, action, image, reboot mode, allowed actions, image bounds, allowed VMIs, timeouts, the grant lifetime floor, etcd member bindings, and the complete gate configuration. A grant's `defaultDuration` should exceed `minGrantRemaining` with room for approval (for example `90m` with a `2h` `maxDuration`). The approval view lists the steps and the gates the requester must attest by hand because no automated check exists for them.
+
+**Finalizer.** A running `NodeMaintenance` holds its own finalizer, `jita.axolotl.cloud/talos-maintenance`, and never `jita.axolotl.cloud/talos-upgrade-fence`: every controller path that adds, checks, or removes a finalizer picks it by operation. The `jita-talosupgrade` policy lets only `jita-talos-provider` add it and lets nobody remove it while the request isn't terminal or holds a dispatch fence. Once it's terminal and unfenced (or its fence was cleared), anyone allowed to update the object can remove it, and the provider removes it itself, even with the flag off. That's the only finalizer write this release makes for `NodeMaintenance`.
+
+**Revocation.** Revoking or releasing the `AccessRequest` cancels a run's in-flight work but doesn't write `Cancelled` from the revocation path: the serialized reconciler writes the run's outcome once its work has stopped, so the status can't hide a cordon or a held fence.
+
+**Cordon marker.** A run marks the node it cordons with the annotation `jita.axolotl.cloud/maintenance-cordon` (the run's UID). A run that stops before its dispatch, or after it but before uncordoning, leaves the node cordoned and drained with no fence for a person to finish. While any node carries the marker, the controller holds every other `Reboot`, `UpgradeOS`, live `UpgradeK8s`, `Rollback`, and `NodeMaintenance` run in `Authorized` until a person uncordons the node and removes the marker. This check is already active in this release.
+
+**ClearFence and Rollback.** `ClearFence` accepts a fenced `NodeMaintenance` target: it records `status.fenceCleared`, then removes `jita.axolotl.cloud/talos-maintenance`. It doesn't uncordon the node or remove the marker. `Rollback` doesn't accept a `NodeMaintenance` target yet.
+
+**Backing out.** Don't downgrade jita, or roll back the `TalosUpgrade` CRD or the `jita-talosupgrade` policy, while any `NodeMaintenance` is non-terminal or holds a dispatch fence. A v0.5.1 CRD rejects `NodeMaintenance` objects outright, and an older provider fails an unknown operation with a status-only write, but an older policy doesn't protect the maintenance finalizer.
+
 #### `TalosUpgrade` lifecycle and hardcoded guardrails
 
-1. An agent creates a `TalosUpgrade` in `jita` specifying `operation`, `nodes` (unique logical names; omitted for `UpgradeK8s` and `ClearFence`, exactly one for `EtcdSnapshot`, `Rollback`, and maintenance checks), and the matching spec block (`upgradeOS`, `upgradeK8s`, `reboot`, `etcdSnapshot`, `clearFence`, `rollback`, or `maintenance`). The `jita-talosupgrade` `ValidatingAdmissionPolicy` (`deploy/providers/talos/validatingadmissionpolicy.yaml`) requires `spec.requester` and `spec.requesterUID` to match the creating `ServiceAccount`, forbids `metadata.ownerReferences` on create (preventing indirect garbage-collection deletion), makes `spec` immutable after creation, and restricts `status` updates and adding/removing `jita.axolotl.cloud/talos-upgrade-fence` strictly to `jita-talos-provider`. Before starting a fenced operation, the controller attaches `jita.axolotl.cloud/talos-upgrade-fence` and removes it only when the operation reaches `Succeeded`, has no dispatched RPC, or is explicitly cleared by an approved `ClearFence` operation.
+1. An agent creates a `TalosUpgrade` in `jita` specifying `operation`, `nodes` (unique logical names; omitted for `UpgradeK8s` and `ClearFence`, exactly one for `EtcdSnapshot`, `Rollback`, `NodeMaintenance`, and maintenance checks), and the matching spec block (`upgradeOS`, `upgradeK8s`, `reboot`, `etcdSnapshot`, `clearFence`, `rollback`, `maintenance`, or `nodeMaintenance`). The `jita-talosupgrade` `ValidatingAdmissionPolicy` (`deploy/providers/talos/validatingadmissionpolicy.yaml`) requires `spec.requester` and `spec.requesterUID` to match the creating `ServiceAccount`, forbids `metadata.ownerReferences` on create (preventing indirect garbage-collection deletion), makes `spec` immutable after creation, and restricts `status` updates and adding/removing `jita.axolotl.cloud/talos-upgrade-fence` strictly to `jita-talos-provider`. Before starting a fenced operation, the controller attaches `jita.axolotl.cloud/talos-upgrade-fence` and removes it only when the operation reaches `Succeeded`, has no dispatched RPC, or is explicitly cleared by an approved `ClearFence` operation.
 2. The agent requests the corresponding `mode: controller` grant via `jita request` with `--target <talosupgrade-name>@<uid>`. Both `jita-web` and the controller reject bare names, missing objects, or UID mismatches.
 3. Before every cluster check, right at the RPC dispatch boundary for `UpgradeOS`, `Rollback`, `Reboot`, and `EtcdSnapshot`, and at every mutating Talos RPC boundary in live `UpgradeK8s`, the `TalosUpgrade` controller reuses core `AccessRequestReconciler.VerifyLiveGrant` to perform a full uncached live authorization check verifying:
    - the `AccessRequest` is `PhaseGranted`, unreleased, unexpired, and owned by `talos`;
