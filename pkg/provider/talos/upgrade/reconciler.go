@@ -2608,15 +2608,51 @@ func (r *Reconciler) rebootNode(ctx context.Context, u *v1alpha1.TalosUpgrade, i
 	return r.sendReboot(ctx, u, i, mode, endpoint, preProof, liveAuth, metav1.NewTime(r.now()), nil)
 }
 
-// sendBoundary is a caller's bound on a send. Everything before the RPC (the
-// lineage and fence writes, client setup, the final authorization, and check)
-// runs within by, which is checked again right before the RPC; check runs last,
-// on the sending client. A failure leaves the RPC unsent. The RPC and the wait
-// after it are bounded by the caller's context instead.
+// sendBoundary is a caller's bound on a send. Everything up to and including
+// the mutating RPC (the lineage and fence writes, client setup, the final
+// authorization, check, and the RPC context itself) runs within by; check runs
+// last before the RPC, on the sending client. A pre-RPC failure leaves the RPC
+// unsent; a timeout after invocation is ambiguous and keeps the fence. The
+// read-only wait after a sent RPC is bounded by the caller's context instead.
 type sendBoundary struct {
 	by         time.Time
 	timeoutMsg string
 	check      func(ctx context.Context, cli Client) error
+}
+
+// callRPCContext builds the mutating RPC context bounded by opCtx (carrying
+// the caller's WaitDeadline and initial grant expiry), the final live grant
+// expiry, and b.by (the persisted Dispatch StepDeadline capped by Window
+// ValidUntil). It also returns the grant-only parent context so callers can
+// distinguish a send-boundary timeout from grant or wait expiry.
+func (r *Reconciler) callRPCContext(opCtx context.Context, grantExpiresAt time.Time, b *sendBoundary) (context.Context, context.Context, func(), error) {
+	grantCtx, grantCancel, err := r.grantDeadlineContext(opCtx, grantExpiresAt)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	rpcCtx, boundaryCancel, err := r.beforeSend(grantCtx, b)
+	if err != nil {
+		grantCancel()
+		return nil, nil, nil, err
+	}
+	return grantCtx, rpcCtx, func() {
+		boundaryCancel()
+		grantCancel()
+	}, nil
+}
+
+// classifyRPCSendErr classifies a post-invocation mutating RPC error that
+// timed out at b.by (while the grant and wait deadline were still open) as an
+// ambiguous stop so the caller keeps the dispatch fence without blaming the
+// wait deadline.
+func (r *Reconciler) classifyRPCSendErr(grantCtx, rpcCtx context.Context, grantExpiresAt time.Time, b *sendBoundary, err error) error {
+	if err == nil || b == nil || b.by.IsZero() || grantCtx.Err() != nil || (!grantExpiresAt.IsZero() && !r.now().Before(grantExpiresAt)) {
+		return err
+	}
+	if errors.Is(rpcCtx.Err(), context.DeadlineExceeded) || !r.now().Before(b.by) {
+		return stopf("%s (dispatch outcome is ambiguous; the dispatch fence is held): %v", b.timeoutMsg, err)
+	}
+	return err
 }
 
 // beforeSend bounds ctx by b.by. A nil b leaves ctx as it is.
@@ -4553,12 +4589,13 @@ func (r *Reconciler) callUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade
 	if err := r.atSendBoundary(preCtx, b, cli); err != nil {
 		return false, r.sendErr(b, err)
 	}
-	rpcCtx, rpcCancel, err := r.grantDeadlineContext(opCtx, liveAuth.expiresAt)
+	grantCtx, rpcCtx, rpcCancel, err := r.callRPCContext(opCtx, liveAuth.expiresAt, b)
 	if err != nil {
 		return false, err
 	}
 	defer rpcCancel()
-	return true, cli.UpgradeOS(rpcCtx, endpoint, image, mode)
+	err = cli.UpgradeOS(rpcCtx, endpoint, image, mode)
+	return true, r.classifyRPCSendErr(grantCtx, rpcCtx, liveAuth.expiresAt, b, err)
 }
 
 func (r *Reconciler) callUpgradeK8s(
@@ -4715,12 +4752,13 @@ func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, n
 	if err := r.atSendBoundary(preCtx, b, cli); err != nil {
 		return false, r.sendErr(b, err)
 	}
-	rpcCtx, rpcCancel, err := r.grantDeadlineContext(opCtx, liveAuth.expiresAt)
+	grantCtx, rpcCtx, rpcCancel, err := r.callRPCContext(opCtx, liveAuth.expiresAt, b)
 	if err != nil {
 		return false, err
 	}
 	defer rpcCancel()
-	return true, cli.Reboot(rpcCtx, endpoint, mode)
+	err = cli.Reboot(rpcCtx, endpoint, mode)
+	return true, r.classifyRPCSendErr(grantCtx, rpcCtx, liveAuth.expiresAt, b, err)
 }
 
 // checkClusterHealth checks etcd quorum and Kubernetes node readiness. The

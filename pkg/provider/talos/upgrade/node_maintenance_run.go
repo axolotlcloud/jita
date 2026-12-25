@@ -301,6 +301,9 @@ func truncateNodeMessage(msg string) string {
 }
 
 func (r *Reconciler) stepDeadline(st *v1alpha1.TalosNodeMaintenanceNodeStatus, d time.Duration) time.Time {
+	if st.StepDeadline != nil && !st.StepDeadline.IsZero() {
+		return st.StepDeadline.Time
+	}
 	if st.StepStartedAt == nil {
 		return r.now().Add(d)
 	}
@@ -1579,9 +1582,16 @@ func (r *Reconciler) nmSend(ctx context.Context, u *v1alpha1.TalosUpgrade, auth 
 		return stopf("%s", timeoutMsg)
 	}
 
-	// The step deadline stays in force up to the RPC; only a sent RPC moves
-	// to the wait deadline.
-	b := &sendBoundary{by: deadline, timeoutMsg: timeoutMsg, check: func(c context.Context, cli Client) error {
+	// The persisted step deadline and Window validity stay in force up to and
+	// through the mutating RPC; only read-only verification after a sent RPC
+	// uses the wait deadline.
+	sendBy := deadline
+	sendTimeoutMsg := timeoutMsg
+	if !v.validUntil.IsZero() && v.validUntil.Before(sendBy) {
+		sendBy = v.validUntil
+		sendTimeoutMsg = fmt.Sprintf("the Window verdict expired at %s before the send", v.validUntil.UTC().Format(time.RFC3339))
+	}
+	b := &sendBoundary{by: sendBy, timeoutMsg: sendTimeoutMsg, check: func(c context.Context, cli Client) error {
 		if err := checkSendTarget(c, cli, endpoint, nodeName, bound, target != nil); err != nil {
 			return err
 		}
