@@ -53,8 +53,13 @@ type Event struct {
 	// DecidedByName is the display name the identity provider reported for
 	// DecidedBy. It's untrusted and only shown next to DecidedBy.
 	DecidedByName string
-	URL           string
-	Time          time.Time
+	// Automatic is true when the grant's provider controller approved the
+	// request under the grant's autoApprove opt-in (DecidedBy is
+	// system:jita:auto), and AutoReason is the reason it recorded.
+	Automatic  bool
+	AutoReason string
+	URL        string
+	Time       time.Time
 	// DeliveryID is a stable identifier reused across retries of the same
 	// event (sent as X-Jita-Delivery by generic webhooks). When empty,
 	// Dispatcher generates one per event before starting delivery attempts.

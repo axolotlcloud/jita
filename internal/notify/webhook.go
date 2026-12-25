@@ -62,6 +62,10 @@ type WebhookDecision struct {
 	Outcome       string `json:"outcome"`
 	DecidedBy     string `json:"decidedBy,omitempty"`
 	DecidedByName string `json:"decidedByName,omitempty"`
+	// Automatic is true for an approval recorded by the grant's provider
+	// controller under the grant's autoApprove opt-in; Reason is its reason.
+	Automatic bool   `json:"automatic,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 // WebhookBody builds the webhook body for ev.
@@ -86,6 +90,10 @@ func WebhookBody(ev Event) ([]byte, error) {
 	}
 	if ev.Kind == EventDecided {
 		p.Decision = &WebhookDecision{Outcome: ev.Outcome, DecidedBy: ev.DecidedBy, DecidedByName: ev.DecidedByName}
+		if ev.Automatic {
+			p.Decision.Automatic = true
+			p.Decision.Reason = Clean(ev.AutoReason, 256)
+		}
 	}
 	return json.Marshal(p)
 }

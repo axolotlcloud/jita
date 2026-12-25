@@ -3630,3 +3630,45 @@ func TestTalosNodeMaintenanceApprovalUI(t *testing.T) {
 		t.Fatalf("stale digest recorded approvals: %+v", got)
 	}
 }
+
+func TestAutomaticApprovalNotificationAndView(t *testing.T) {
+	e := newTestEnv(t)
+	pending := testRequest("talos-auto", "pod-exec", "app", v1alpha1.PhasePending, "read node services")
+	e.srv.OnRequestEvent(nil, pending, false)
+	approved := pending.DeepCopy()
+	approved.Status.Phase = v1alpha1.PhaseApproved
+	approved.Status.Approvals = []v1alpha1.Approval{{
+		By:         v1alpha1.AutoApproveBy,
+		At:         metav1.NewTime(testNow),
+		Entry:      v1alpha1.AutoApproveEntry,
+		RecordedBy: "system:serviceaccount:jita-system:jita-talos-provider",
+		Reason:     "read-only grant pod-exec opts in to autoApprove; duration 30m0s is within 30m0s",
+		Claims: map[string]v1alpha1.ClaimRecord{
+			"grant":   {Matched: "pod-exec"},
+			"subject": {Matched: "build-agent"},
+		},
+	}}
+	e.srv.OnRequestEvent(pending, approved, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	e.srv.StopNotifications(ctx)
+	e.disp.Close(ctx)
+
+	e.rec.mu.Lock()
+	events := append([]notify.Event(nil), e.rec.events...)
+	e.rec.mu.Unlock()
+	if len(events) != 2 || events[0].Kind != notify.EventCreated {
+		t.Fatalf("got notifications %+v, want created then decided", events)
+	}
+	decided := events[1]
+	if decided.Kind != notify.EventDecided || decided.Outcome != "Approved" || decided.DecidedBy != v1alpha1.AutoApproveBy ||
+		!decided.Automatic || !strings.Contains(decided.AutoReason, "autoApprove") || decided.DecidedByName != "" {
+		t.Fatalf("decided event = %+v", decided)
+	}
+
+	rv := e.srv.viewRequest(context.Background(), approved, nil, nil, nil, 200)
+	if !rv.AutoApproved || len(rv.Approvals) != 1 || !rv.Approvals[0].Automatic ||
+		!strings.Contains(rv.Approvals[0].Reason, "autoApprove") || rv.Approvals[0].Claims != "" {
+		t.Fatalf("view = %+v", rv)
+	}
+}

@@ -74,6 +74,10 @@ type approvalView struct {
 	At          time.Time
 	Claims      string
 	IsSelf      bool
+	// Automatic marks an approval the grant's provider controller recorded
+	// under the grant's autoApprove opt-in; Reason is the reason it gave.
+	Automatic bool
+	Reason    string
 }
 
 // detailFact is a resolved label/value pair shown to approvers (for example
@@ -120,7 +124,9 @@ type requestView struct {
 	ApprovedBy string
 	// ApproverName is the display name the identity provider reported. It's
 	// only ever shown next to ApprovedBy, never instead of it.
-	ApproverName       string
+	ApproverName string
+	// AutoApproved is true when the latest approval was automatic.
+	AutoApproved       bool
 	ApprovedClaims     string
 	MatchedClaims      string
 	DecidedBy          string
@@ -236,6 +242,12 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 			Claims:      notify.Clean(catalog.FormatClaims(rec.Claims), 300),
 			IsSelf:      isSelf,
 		}
+		if catalog.IsAutoApproval(rec) {
+			av.Automatic = true
+			av.Reason = notify.Clean(rec.Reason, 256)
+			av.DisplayName = ""
+			av.Claims = ""
+		}
 		if isSelf {
 			av.By, av.DisplayName = "you", ""
 		}
@@ -247,6 +259,7 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 		rv.ApprovedAt = &t
 		rv.ApprovedBy = last.By
 		rv.ApproverName = last.DisplayName
+		rv.AutoApproved = last.Automatic
 		rv.ApprovedClaims = last.Claims
 	}
 	if ar.Status.ExpiresAt != nil {

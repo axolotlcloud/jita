@@ -259,6 +259,11 @@ func (s *Server) event(ctx context.Context, kind notify.EventKind, ar *v1alpha1.
 			last := ar.Status.Approvals[n-1]
 			ev.DecidedBy = last.By
 			ev.DecidedByName = last.DisplayName
+			if catalog.IsAutoApproval(last) {
+				ev.Automatic = true
+				ev.AutoReason = last.Reason
+				ev.DecidedByName = ""
+			}
 		}
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseRevoked:
 		if ar.Status.Decision != nil {
