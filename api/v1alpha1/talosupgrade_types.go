@@ -297,8 +297,9 @@ type TalosConfigPatchPreview struct {
 	// reported.
 	Node     string `json:"node"`
 	Endpoint string `json:"endpoint"`
-	// TalosVersion is the node's Talos release, published only in the
-	// normalized form vMAJOR.MINOR.PATCH.
+	// TalosVersion is the node's Talos release, published only as
+	// vMAJOR.MINOR.PATCH for a patch release of a release line the preview
+	// supports (v1.10 or v1.11).
 	// +kubebuilder:validation:Pattern=`^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$`
 	TalosVersion string `json:"talosVersion"`
 	// NodeEvidenceSHA256 is sha256:<hex> over the node's reported hostname,

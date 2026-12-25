@@ -517,22 +517,30 @@ func (r *AccessRequestReconciler) checkGrantAccepted(
 // cannot pin a ServiceAccount UID, so this check guards against a deleted and
 // recreated ServiceAccount inheriting a pending request or active grant.
 func (r *AccessRequestReconciler) checkRequesterUID(ctx context.Context, ar *v1alpha1.AccessRequest) (bool, string, error) {
+	sa, msg, err := r.requesterServiceAccount(ctx, ar)
+	return sa != nil, msg, err
+}
+
+// requesterServiceAccount is checkRequesterUID that also returns the
+// ServiceAccount it read when the check passes, so a caller can detect a
+// later change to it.
+func (r *AccessRequestReconciler) requesterServiceAccount(ctx context.Context, ar *v1alpha1.AccessRequest) (*corev1.ServiceAccount, string, error) {
 	if ar.Spec.RequesterUID == "" {
-		return false, "spec.requesterUID is empty", nil
+		return nil, "spec.requesterUID is empty", nil
 	}
 	var sa corev1.ServiceAccount
 	key := types.NamespacedName{Namespace: ar.Spec.Requester.Namespace, Name: ar.Spec.Requester.Name}
 	err := r.reader().Get(ctx, key, &sa)
 	if apierrors.IsNotFound(err) {
-		return false, fmt.Sprintf("requester ServiceAccount %s/%s no longer exists", key.Namespace, key.Name), nil
+		return nil, fmt.Sprintf("requester ServiceAccount %s/%s no longer exists", key.Namespace, key.Name), nil
 	}
 	if err != nil {
-		return false, "", err
+		return nil, "", err
 	}
 	if string(sa.UID) != ar.Spec.RequesterUID {
-		return false, fmt.Sprintf("requester ServiceAccount %s/%s was replaced (UID mismatch)", key.Namespace, key.Name), nil
+		return nil, fmt.Sprintf("requester ServiceAccount %s/%s was replaced (UID mismatch)", key.Namespace, key.Name), nil
 	}
-	return true, "", nil
+	return &sa, "", nil
 }
 
 // reconcileProvisioned handles a request whose grant p started provisioning.

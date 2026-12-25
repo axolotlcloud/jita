@@ -19,6 +19,7 @@ import (
 	taloshw "github.com/siderolabs/talos/pkg/machinery/resources/hardware"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -415,8 +416,9 @@ func startHandoffProxy(t *testing.T, first, second string) string {
 
 // TestConfigPatchEvidenceFailsOnBackendHandoff: two machines that report the
 // same identity sit behind one address. The first drains its connection
-// right after serving the config, so later reads reconnect to the second.
-// Equal identity readings must not make that a valid preview.
+// right after serving the config. The preview client never reconnects, so
+// the later reads fail instead of reaching the second machine, and equal
+// identity readings can't make that a valid preview.
 func TestConfigPatchEvidenceFailsOnBackendHandoff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -451,25 +453,28 @@ func TestConfigPatchEvidenceFailsOnBackendHandoff(t *testing.T) {
 	addr := startHandoffProxy(t, addrA, addrB)
 
 	factory := newLiveFactory(t, pki, nil)
-	admin, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:configpatch-handoff", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	admin, cleanup, err := factory.ForConfigPatchPreview(ctx, "jita:configpatch-handoff", time.Now().Add(time.Minute), addr, pki.caCertPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
 	ev, err := admin.ReadConfigPatchEvidence(ctx, addr, allowConfigRead)
 	if err == nil {
-		t.Fatalf("evidence from two machines accepted: %+v", ev.Before)
+		t.Fatalf("evidence across a lost connection accepted: %+v", ev.Before)
 	}
-	if !errors.Is(err, errSessionChanged) {
-		t.Fatalf("got %v, want %v", err, errSessionChanged)
+	if !errors.Is(err, errTransportLost) {
+		t.Fatalf("got %v, want %v", err, errTransportLost)
 	}
 	if ev.Config != nil {
 		t.Fatal("config bytes returned on failure")
 	}
+	if n := len(cosiA.recorded()); n == 0 {
+		t.Fatal("the first machine served nothing")
+	}
 	svcB.mu.Lock()
 	defer svcB.mu.Unlock()
-	if len(svcB.calledMethods) == 0 {
-		t.Fatal("the test did not hand the connection off to the second machine")
+	if len(svcB.calledMethods) != 0 || len(cosiB.recorded()) != 0 {
+		t.Fatalf("the preview client reconnected to the second machine: %v %v", svcB.calledMethods, cosiB.recorded())
 	}
 }
 
@@ -608,8 +613,8 @@ func TestConfigPatchConfigGetIsGatedAtSendTime(t *testing.T) {
 }
 
 // TestConfigPatchHandoffDuringPreludeSendsNoConfigGet: when the connection
-// moves to another machine during the identity reads, the session check at
-// the config Get boundary stops the Get on both machines.
+// is lost during the identity reads, the rest of the prelude fails instead
+// of reconnecting, and neither machine gets a config Get.
 func TestConfigPatchHandoffDuringPreludeSendsNoConfigGet(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -648,18 +653,18 @@ func TestConfigPatchHandoffDuringPreludeSendsNoConfigGet(t *testing.T) {
 	addr := startHandoffProxy(t, addrA, addrB)
 
 	factory := newLiveFactory(t, pki, nil)
-	admin, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:configpatch-prelude-handoff", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	admin, cleanup, err := factory.ForConfigPatchPreview(ctx, "jita:configpatch-prelude-handoff", time.Now().Add(time.Minute), addr, pki.caCertPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
 	gateCalls := 0
 	_, err = admin.ReadConfigPatchEvidence(ctx, addr, func(context.Context) error { gateCalls++; return nil })
-	if !errors.Is(err, errSessionChanged) {
-		t.Fatalf("got %v, want %v", err, errSessionChanged)
+	if !errors.Is(err, errTransportLost) {
+		t.Fatalf("got %v, want %v", err, errTransportLost)
 	}
 	if gateCalls != 0 {
-		t.Fatal("the authorization gate ran after the session had already changed")
+		t.Fatal("the authorization gate ran after the connection was lost")
 	}
 	for label, cosi := range map[string]*recordingCOSIState{"A": cosiA, "B": cosiB} {
 		for _, g := range cosi.recorded() {
@@ -670,8 +675,156 @@ func TestConfigPatchHandoffDuringPreludeSendsNoConfigGet(t *testing.T) {
 	}
 	svcB.mu.Lock()
 	defer svcB.mu.Unlock()
-	if len(svcB.calledMethods) == 0 {
-		t.Fatal("the test did not hand the connection off during the prelude")
+	if len(svcB.calledMethods) != 0 || len(cosiB.recorded()) != 0 {
+		t.Fatalf("the preview client reconnected to the second machine: %v %v", svcB.calledMethods, cosiB.recorded())
+	}
+}
+
+// TestConfigPatchConnectionLossBeforeConfigGetSendsNoGet: the first machine
+// drops the connection while the send-time authorization gate runs, after
+// the prelude and before the config Get. The preview client doesn't
+// reconnect, so neither that machine nor the one a reconnect would reach
+// gets the Get. "noticed" waits until the client sees the connection closed
+// before the gate returns, so the transport check refuses the Get; in
+// "unnoticed" the gate returns at once, so the Get may get past the check
+// and must then fail on the closed connection without a redial.
+func TestConfigPatchConnectionLossBeforeConfigGetSendsNoGet(t *testing.T) {
+	for _, wait := range []bool{true, false} {
+		name := "unnoticed"
+		if wait {
+			name = "noticed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			pki := newTestPKI(t)
+			raw, _ := generatedMachineConfig(t, machinetype.TypeControlPlane)
+			startBackend := func(svc *fakeMachineServer, cosi *recordingCOSIState) (*grpc.Server, string) {
+				lis, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(pki.srvTLS)))
+				machine.RegisterMachineServiceServer(srv, svc)
+				cosiapi.RegisterStateServer(srv, sensitiveCOSIState{cosi})
+				go func() { _ = srv.Serve(lis) }()
+				t.Cleanup(srv.Stop)
+				return srv, lis.Addr().String()
+			}
+			svcA := &fakeMachineServer{version: "v1.11.6", hostname: "cp-1", bootTime: 1700000000}
+			svcB := &fakeMachineServer{version: "v1.11.6", hostname: "cp-1", bootTime: 1700000000}
+			cosiA := newConfigPatchCOSIState(t, ctx, raw, "uuid-cp-1")
+			cosiB := newConfigPatchCOSIState(t, ctx, raw, "uuid-cp-1")
+			srvA, addrA := startBackend(svcA, cosiA)
+			_, addrB := startBackend(svcB, cosiB)
+			addr := startHandoffProxy(t, addrA, addrB)
+
+			factory := newLiveFactory(t, pki, nil)
+			admin, cleanup, err := factory.ForConfigPatchPreview(ctx, "jita:configpatch-drop-before-get", time.Now().Add(time.Minute), addr, pki.caCertPEM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			conn := admin.(*liveClient).raw.Conn()
+			gateCalls := 0
+			_, err = admin.ReadConfigPatchEvidence(ctx, addr, func(gctx context.Context) error {
+				gateCalls++
+				// A stops: its connection closes and the proxy would send any
+				// new connection to B.
+				srvA.Stop()
+				if wait {
+					for conn.GetState() == connectivity.Ready {
+						if !conn.WaitForStateChange(gctx, connectivity.Ready) {
+							return gctx.Err()
+						}
+					}
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("evidence read across a dropped connection")
+			}
+			if gateCalls != 1 {
+				t.Fatalf("gate ran %d times, want 1", gateCalls)
+			}
+			if wait && !errors.Is(err, errTransportLost) {
+				t.Fatalf("got %v, want %v", err, errTransportLost)
+			}
+			for label, cosi := range map[string]*recordingCOSIState{"A": cosiA, "B": cosiB} {
+				for _, g := range cosi.recorded() {
+					if strings.HasPrefix(g, taloscfg.MachineConfigType+"/") {
+						t.Fatalf("machine %s served a config Get: %v", label, cosi.recorded())
+					}
+				}
+			}
+			svcB.mu.Lock()
+			defer svcB.mu.Unlock()
+			if len(svcB.calledMethods) != 0 || len(cosiB.recorded()) != 0 {
+				t.Fatalf("the preview client reconnected to the second machine: %v %v", svcB.calledMethods, cosiB.recorded())
+			}
+		})
+	}
+}
+
+// TestSingleTransportDialsOnce: the preview dialer opens one connection, only
+// to the pinned endpoint, and refuses every later dial.
+func TestSingleTransportDialsOnce(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var accepted []net.Conn
+	t.Cleanup(func() {
+		_ = lis.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+	})
+	go func() {
+		for {
+			c, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			accepted = append(accepted, c)
+			mu.Unlock()
+		}
+	}()
+	want, err := talos.ConfigPatchEndpoint(lis.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	foreign := &singleTransport{want: want}
+	if c, err := foreign.dial(ctx, "127.0.0.2:1"); err == nil {
+		_ = c.Close()
+		t.Fatal("dialed an address other than the pinned endpoint")
+	}
+
+	st := &singleTransport{want: want}
+	c, err := st.dial(ctx, lis.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.lost() {
+		t.Fatal("an open connection reported lost")
+	}
+	if c2, err := st.dial(ctx, lis.Addr().String()); !errors.Is(err, errTransportLost) {
+		if c2 != nil {
+			_ = c2.Close()
+		}
+		t.Fatalf("second dial: %v, want %v", err, errTransportLost)
+	}
+	if !st.lost() {
+		t.Fatal("a refused redial was not reported")
+	}
+	_ = c.Close()
+	if err := st.current(nil, c.LocalAddr().String()); !errors.Is(err, errTransportLost) {
+		t.Fatalf("closed transport is current: %v", err)
 	}
 }
 
@@ -687,7 +840,7 @@ func TestConfigPatchGateStopsTheLiveGet(t *testing.T) {
 	svc := &fakeMachineServer{version: "v1.11.6", hostname: "cp-1", bootTime: 1700000000}
 	addr := startFakeTalosServerWithCOSI(t, pki, svc, cosi)
 	factory := newLiveFactory(t, pki, nil)
-	admin, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:configpatch-gate", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	admin, cleanup, err := factory.ForConfigPatchPreview(ctx, "jita:configpatch-gate", time.Now().Add(time.Minute), addr, pki.caCertPEM)
 	if err != nil {
 		t.Fatal(err)
 	}

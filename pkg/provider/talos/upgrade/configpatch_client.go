@@ -6,12 +6,15 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 
 	cosiapi "github.com/cosi-project/runtime/api/v1alpha1"
 	configpb "github.com/siderolabs/talos/pkg/machinery/api/resource/config"
 	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -47,7 +50,9 @@ type sessionBinding struct {
 	calls   int
 	session []byte
 	leaf    [sha256.Size]byte
-	err     error
+	// local is the client side of the connection the first read used.
+	local string
+	err   error
 }
 
 type sessionBindingKey struct{}
@@ -89,13 +94,24 @@ func (b *sessionBinding) observe(p *peer.Peer) {
 		return
 	}
 	leaf := sha256.Sum256(info.State.PeerCertificates[0].Raw)
+	local := ""
+	if p.LocalAddr != nil {
+		local = p.LocalAddr.String()
+	}
 	if b.calls == 0 {
-		b.session, b.leaf = session, leaf
-	} else if !bytes.Equal(session, b.session) || leaf != b.leaf {
+		b.session, b.leaf, b.local = session, leaf, local
+	} else if !bytes.Equal(session, b.session) || leaf != b.leaf || local != b.local {
 		b.err = errSessionChanged
 		return
 	}
 	b.calls++
+}
+
+// localAddr returns the client side of the connection the first read used.
+func (b *sessionBinding) localAddr() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.local
 }
 
 func (b *sessionBinding) check() error {
@@ -106,6 +122,80 @@ func (b *sessionBinding) check() error {
 	}
 	if b.calls == 0 {
 		return errors.New("no read was observed")
+	}
+	return nil
+}
+
+// errTransportLost means the preview client's one connection closed, or
+// gRPC tried to open another, before the reads were done. The client never
+// reconnects, so no later read was sent on a new connection.
+var errTransportLost = errors.New("the Talos API connection closed between reads; the preview does not reconnect")
+
+// singleTransport is the dialer of a ConfigPatch preview client. It hands
+// out exactly one TCP connection, to the pinned endpoint, and fails every
+// later dial, so gRPC can't reconnect or transparently retry onto a new
+// transport (and TLS session) after the connection is lost.
+type singleTransport struct {
+	want netip.AddrPort
+
+	mu     sync.Mutex
+	dials  int
+	conn   net.Conn
+	closed bool
+}
+
+func (s *singleTransport) dial(ctx context.Context, addr string) (net.Conn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dials++
+	if s.dials > 1 {
+		return nil, errTransportLost
+	}
+	got, err := netip.ParseAddrPort(addr)
+	if err != nil || got.Addr().Unmap() != s.want.Addr() || got.Port() != s.want.Port() {
+		return nil, errors.New("the preview client may only dial its pinned endpoint")
+	}
+	var d net.Dialer
+	c, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	s.conn = &singleTransportConn{Conn: c, owner: s}
+	return s.conn, nil
+}
+
+// singleTransportConn records when gRPC closes the preview's connection.
+type singleTransportConn struct {
+	net.Conn
+	owner *singleTransport
+}
+
+func (c *singleTransportConn) Close() error {
+	c.owner.mu.Lock()
+	c.owner.closed = true
+	c.owner.mu.Unlock()
+	return c.Conn.Close()
+}
+
+// lost reports whether the one connection was opened and then closed, or a
+// second one was attempted.
+func (s *singleTransport) lost() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conn != nil && (s.closed || s.dials > 1)
+}
+
+// current checks that the earlier reads' connection, the one with client
+// address local, is still the client's only connection, is open, and is
+// ready to carry the next RPC.
+func (s *singleTransport) current(cc *grpc.ClientConn, local string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn == nil || s.closed || s.dials != 1 || local == "" || s.conn.LocalAddr().String() != local {
+		return errTransportLost
+	}
+	if cc == nil || cc.GetState() != connectivity.Ready {
+		return errTransportLost
 	}
 	return nil
 }
@@ -135,20 +225,24 @@ func configPatchStepError(step string, err error) error {
 
 // ReadConfigPatchEvidence reads the version, identity, boot proof, and
 // active machine config of the node at endpoint, then the identity and boot
-// proof again, on this os:admin client's one connection. The config Get is
-// gated at send time by the session check and gate. No read carries node
-// routing metadata, so apid on the pinned endpoint serves them itself rather
-// than forwarding them. The guard allows only those read-only unary RPCs,
-// and every reply must come from the same TLS session to the pinned address.
-// On any failure the config bytes are cleared and the error names only the
-// step and gRPC code.
+// proof again, on this os:admin preview client's one connection. The client
+// must come from ForConfigPatchPreview: its dialer never opens a second
+// connection, so if the first one is lost the remaining reads fail instead
+// of reaching another machine. The config Get is gated at send time by the
+// session check, the caller's gate, and a check that the connection is still
+// the one the earlier reads used. No read carries node routing metadata, so
+// apid on the pinned endpoint serves them itself rather than forwarding
+// them. The guard allows only those read-only unary RPCs, and every reply
+// must come from the same TLS session to the pinned address. On any failure
+// the config bytes are cleared and the error names only the step and gRPC
+// code.
 func (c *liveClient) ReadConfigPatchEvidence(ctx context.Context, endpoint string, gate func(context.Context) error) (ConfigPatchEvidence, error) {
-	if c.role != talos.RoleAdmin || c.guard == nil || gate == nil {
-		return ConfigPatchEvidence{}, errors.New("a ConfigPatch preview requires a guarded os:admin client and an authorization gate")
+	if c.role != talos.RoleAdmin || c.guard == nil || c.transport == nil || gate == nil {
+		return ConfigPatchEvidence{}, errors.New("a ConfigPatch preview requires a guarded single-connection os:admin client and an authorization gate")
 	}
 	pinned, err := talos.ConfigPatchEndpoint(endpoint)
-	if err != nil {
-		return ConfigPatchEvidence{}, errors.New("the endpoint is not a pinned node address")
+	if err != nil || pinned != c.transport.want {
+		return ConfigPatchEvidence{}, errors.New("the endpoint is not the preview client's pinned node address")
 	}
 	defer c.guard.withOperation(rpcOpConfigPatchPreview, nil)()
 	binding := &sessionBinding{want: pinned}
@@ -157,6 +251,11 @@ func (c *liveClient) ReadConfigPatchEvidence(ctx context.Context, endpoint strin
 	var ev ConfigPatchEvidence
 	fail := func(step string, err error) (ConfigPatchEvidence, error) {
 		clear(ev.Config)
+		// A read that fails because the one connection is gone has no peer;
+		// report the lost connection rather than the missing peer.
+		if c.transport.lost() {
+			return ConfigPatchEvidence{}, fmt.Errorf("%s failed: %w", step, errTransportLost)
+		}
 		if bErr := binding.check(); bErr != nil {
 			return ConfigPatchEvidence{}, fmt.Errorf("%s failed: %w", step, bErr)
 		}
@@ -170,7 +269,11 @@ func (c *liveClient) ReadConfigPatchEvidence(ctx context.Context, endpoint strin
 	}
 	// The guard runs this gate immediately before sending the Get: first the
 	// session check for the earlier reads, then the caller's live
-	// authorization. Either failure means the Get is never sent.
+	// authorization, then a check that the connection the earlier reads used
+	// is still the client's only one and is ready. The authorization can take
+	// seconds, so the connection is checked after it. Any failure means the
+	// Get is never sent. If the connection is lost after the last check, the
+	// Get fails, because the dialer refuses to open another.
 	var gateErr error
 	readCtx := withConfigReadGate(ctx, func(gctx context.Context) error {
 		if err := binding.check(); err != nil {
@@ -178,6 +281,10 @@ func (c *liveClient) ReadConfigPatchEvidence(ctx context.Context, endpoint strin
 			return err
 		}
 		if err := gate(gctx); err != nil {
+			gateErr = err
+			return err
+		}
+		if err := c.transport.current(c.raw.Conn(), binding.localAddr()); err != nil {
 			gateErr = err
 			return err
 		}

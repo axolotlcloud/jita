@@ -314,7 +314,7 @@ func TestReadConfigPatchEvidenceReturnsWireBytes(t *testing.T) {
 	addr := startFakeTalosServerWithCOSI(t, pki, svc, cosi)
 	factory := newLiveFactory(t, pki, nil)
 
-	admin, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:configpatch-read", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	admin, cleanup, err := factory.ForConfigPatchPreview(ctx, "jita:configpatch-read", time.Now().Add(time.Minute), addr, pki.caCertPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,6 +350,15 @@ func TestReadConfigPatchEvidenceReturnsWireBytes(t *testing.T) {
 	defer cleanupReader()
 	if _, err := reader.ReadConfigPatchEvidence(ctx, addr, allowConfigRead); err == nil {
 		t.Fatal("os:reader client read the machine config")
+	}
+	// An ordinary os:admin client can reconnect, so it can't read evidence.
+	reconnecting, cleanupReconnecting, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:configpatch-read-reconnecting", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupReconnecting()
+	if _, err := reconnecting.ReadConfigPatchEvidence(ctx, addr, allowConfigRead); err == nil {
+		t.Fatal("a reconnecting os:admin client read the machine config")
 	}
 	svc.mu.Lock()
 	defer svc.mu.Unlock()

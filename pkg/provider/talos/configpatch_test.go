@@ -1214,13 +1214,18 @@ func TestConfigPatchIsPreviewOnly(t *testing.T) {
 // only as a normalized version and a commitment that also covers the whole
 // raw config.
 func TestConfigPatchNodeEvidenceIsPrivate(t *testing.T) {
-	for _, tag := range []string{"v1.11.6", "v1.10.9", "v0.0.0", "v12.345.6789"} {
+	for _, tag := range []string{"v1.11.6", "v1.10.9", "v1.10.0", "v1.11.0", "v1.11.99"} {
 		if got, err := NormalizeConfigPatchTalosVersion(tag); err != nil || got != tag {
 			t.Errorf("NormalizeConfigPatchTalosVersion(%q) = %q, %v", tag, got, err)
 		}
 	}
 	const canary = "SENTINEL-version"
-	for _, tag := range []string{"", "1.11.6", "v1.11", "v1.11.6-alpha.1", "v1.11.6+build", "v01.11.6", "v1.11.6\n", " v1.11.6", "v1.11.6-" + canary, "v12345.0.0"} {
+	for _, tag := range []string{
+		"", "1.11.6", "v1.11", "v1.11.6-alpha.1", "v1.11.6+build", "v01.11.6", "v1.11.6\n", " v1.11.6", "v1.11.6-" + canary, "v12345.0.0",
+		// Well-formed tags of releases the preview doesn't support, or with a
+		// patch number long enough to carry an identifier.
+		"v0.0.0", "v12.345.6789", "v1.9.5", "v1.12.0", "v2.11.6", "v1.11.100", "v1.10.4823",
+	} {
 		got, err := NormalizeConfigPatchTalosVersion(tag)
 		if err == nil || got != "" {
 			t.Errorf("NormalizeConfigPatchTalosVersion(%q) = %q, %v; want a refusal", tag, got, err)

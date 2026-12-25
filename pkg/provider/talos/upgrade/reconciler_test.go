@@ -88,6 +88,10 @@ func (f *fakeTalosCluster) ForRole(_ context.Context, role, _ string, expiresAt 
 	return &fakeTalosClient{cluster: f, role: role}, func() {}, nil
 }
 
+func (f *fakeTalosCluster) ForConfigPatchPreview(ctx context.Context, cn string, expiresAt time.Time, endpoint string, ca []byte) (Client, func(), error) {
+	return f.ForRole(ctx, talos.RoleAdmin, cn, expiresAt, []string{endpoint}, ca)
+}
+
 func (f *fakeTalosCluster) rolesUsed() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

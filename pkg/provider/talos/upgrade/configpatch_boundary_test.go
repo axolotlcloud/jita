@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -89,9 +90,13 @@ func TestConfigPatchPreviewDoesNotPublishNodeReportedStrings(t *testing.T) {
 		hostname string
 		uuid     string
 		publish  bool
+		// refusal is in the status message when the preview is refused.
+		refusal string
 	}{
 		"hostname and hardware UUID": {version: "v1.11.6", hostname: hostCanary, uuid: uuidCanary, publish: true},
-		"suffixed version":           {version: "v1.11.6-SENTINEL-version", hostname: "cp-1", uuid: "uuid-cp-1"},
+		"suffixed version":           {version: "v1.11.6-SENTINEL-version", hostname: "cp-1", uuid: "uuid-cp-1", refusal: "vMAJOR.MINOR.PATCH"},
+		// A private build identifier in release-tag syntax.
+		"well-formed unsupported version": {version: "v7.31.4823", hostname: "cp-1", uuid: "uuid-cp-1", refusal: "not a supported release"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -118,7 +123,7 @@ func TestConfigPatchPreviewDoesNotPublishNodeReportedStrings(t *testing.T) {
 				if p.Node != "cp-1" || p.Endpoint != addr || p.TalosVersion != "v1.11.6" || p.NodeEvidenceSHA256 != want {
 					t.Fatalf("unexpected preview identity: %+v (want evidence %s)", p, want)
 				}
-			} else if st.ConfigPatch != nil || !strings.Contains(st.Message, "vMAJOR.MINOR.PATCH") {
+			} else if st.ConfigPatch != nil || !strings.Contains(st.Message, tc.refusal) {
 				t.Fatalf("status = %+v, want no preview and a version refusal", st)
 			}
 			out, err := json.Marshal(st)
@@ -126,7 +131,7 @@ func TestConfigPatchPreviewDoesNotPublishNodeReportedStrings(t *testing.T) {
 				t.Fatal(err)
 			}
 			for label, text := range map[string]string{"status": string(out), "logs": logs()} {
-				if strings.Contains(text, "SENTINEL") {
+				if strings.Contains(text, "SENTINEL") || strings.Contains(text, "7.31.4823") {
 					t.Fatalf("%s contains a node-reported canary: %s", label, text)
 				}
 			}
@@ -191,7 +196,7 @@ func TestConfigPatchPreviewReadsAreServedLocally(t *testing.T) {
 	cosi := newConfigPatchCOSIState(t, ctx, raw, "uuid-cp-1")
 	addr, routed := startRoutingAwareTalosServer(t, pki, pinned, cosi)
 	factory := newLiveFactory(t, pki, nil)
-	admin, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:configpatch-local", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
+	admin, cleanup, err := factory.ForConfigPatchPreview(ctx, "jita:configpatch-local", time.Now().Add(time.Minute), addr, pki.caCertPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,6 +311,118 @@ func TestConfigPatchReleaseDuringBlockedProviderValidation(t *testing.T) {
 				t.Fatalf("machine config read %d times, want %d", n, tc.wantReads)
 			}
 		})
+	}
+}
+
+// TestConfigPatchPolicyChangeDuringBlockedProviderValidation: the catalog,
+// the requester ServiceAccount, or the AccessProvider changes while a live
+// check waits on provider validation's TalosUpgrade read, after it has read
+// them. The request itself doesn't change. The send-time gate sends no config
+// Get, the pre-publication check publishes nothing, and the preview is
+// retried promptly instead of settling.
+func TestConfigPatchPolicyChangeDuringBlockedProviderValidation(t *testing.T) {
+	ctx := context.Background()
+	raw, _ := generatedMachineConfig(t, machinetype.TypeControlPlane)
+	boundaries := map[string]struct {
+		arm       func(cluster *fakeTalosCluster, armed *atomic.Bool)
+		wantReads int
+	}{
+		"send-time gate": {
+			arm: func(cluster *fakeTalosCluster, armed *atomic.Bool) {
+				cluster.nodeVersionHook = func(context.Context, string) (string, error) {
+					armed.Store(true)
+					return "v1.11.6", nil
+				}
+			},
+			wantReads: 0,
+		},
+		"pre-publication check": {
+			arm: func(cluster *fakeTalosCluster, armed *atomic.Bool) {
+				cluster.configReadHook = func(context.Context, string) { armed.Store(true) }
+			},
+			wantReads: 1,
+		},
+	}
+	changes := map[string]struct {
+		change func(t *testing.T, c client.Client)
+		want   string
+	}{
+		"catalog subject removed": {
+			change: func(t *testing.T, c client.Client) {
+				var ac v1alpha1.AccessCatalog
+				if err := c.Get(ctx, types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &ac); err != nil {
+					t.Error(err)
+					return
+				}
+				ac.Spec.Subjects[0].When[0].Values = []string{"system:serviceaccount:agents:someone-else"}
+				if err := c.Update(ctx, &ac); err != nil {
+					t.Error(err)
+				}
+			},
+			want: "the AccessCatalog changed during the authorization check",
+		},
+		"requester ServiceAccount changed": {
+			change: func(t *testing.T, c client.Client) {
+				var sa corev1.ServiceAccount
+				if err := c.Get(ctx, types.NamespacedName{Namespace: "agents", Name: "upgrader"}, &sa); err != nil {
+					t.Error(err)
+					return
+				}
+				sa.Labels = map[string]string{"changed": "true"}
+				if err := c.Update(ctx, &sa); err != nil {
+					t.Error(err)
+				}
+			},
+			want: "the requester ServiceAccount changed during the authorization check",
+		},
+		"AccessProvider status changed": {
+			change: func(t *testing.T, c client.Client) {
+				var ap v1alpha1.AccessProvider
+				if err := c.Get(ctx, types.NamespacedName{Name: talos.ProviderName}, &ap); err != nil {
+					t.Error(err)
+					return
+				}
+				ap.Status.Grants[0].Conditions[0].Message = "revalidated by test"
+				if err := c.Status().Update(ctx, &ap); err != nil {
+					t.Error(err)
+				}
+			},
+			want: "the AccessProvider changed during the authorization check",
+		},
+	}
+	for bName, b := range boundaries {
+		for cName, ch := range changes {
+			t.Run(bName+"/"+cName, func(t *testing.T) {
+				fc, tu, _, cluster, rec := newConfigPatchFakeEnv(t, raw)
+				var armed, changed atomic.Bool
+				b.arm(cluster, &armed)
+				rec.APIReader = interceptedClient(t, fc, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*v1alpha1.TalosUpgrade); ok && armed.Load() && changed.CompareAndSwap(false, true) {
+							ch.change(t, fc)
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+				res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !changed.Load() {
+					t.Fatal("the test did not change the policy during provider validation")
+				}
+				st := getConfigPatchStatus(t, fc, tu)
+				if st.ConfigPatch != nil || !strings.Contains(st.Message, ch.want) {
+					t.Fatalf("status = %+v, want no preview and %q", st, ch.want)
+				}
+				if res.RequeueAfter != configPatchChurnRetry {
+					t.Fatalf("requeue after %v, want a prompt retry (%v)", res.RequeueAfter, configPatchChurnRetry)
+				}
+				if n := configReads(cluster); n != b.wantReads {
+					t.Fatalf("machine config read %d times, want %d", n, b.wantReads)
+				}
+			})
+		}
 	}
 }
 
@@ -495,5 +612,82 @@ func TestConfigPatchGateRetriesTransientAPIErrors(t *testing.T) {
 	}
 	if st := getConfigPatchStatus(t, fc, tu); st.ConfigPatch == nil {
 		t.Fatalf("no preview after the API recovered: %s", st.Message)
+	}
+}
+
+// TestConfigPatchInitialCheckErrorWithdrawsPublishedPreview: once a preview
+// is published, a Kubernetes API error in the first authorization check of a
+// later pass (listing requests, or reading the requester ServiceAccount)
+// withdraws it with a fixed message and retries, instead of leaving it up or
+// reporting the API error text.
+func TestConfigPatchInitialCheckErrorWithdrawsPublishedPreview(t *testing.T) {
+	raw, _ := generatedMachineConfig(t, machinetype.TypeControlPlane)
+	for name, fail := range map[string]interceptor.Funcs{
+		"AccessRequest list": {
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*v1alpha1.AccessRequestList); ok {
+					return apierrors.NewServiceUnavailable("SENTINEL-apiserver-text")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		},
+		"requester ServiceAccount read": {
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.ServiceAccount); ok {
+					return apierrors.NewServiceUnavailable("SENTINEL-apiserver-text")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, logs := captureLogs(context.Background())
+			fc, tu, _, cluster, rec := newConfigPatchFakeEnv(t, raw)
+			now := configPatchTestClock
+			rec.Clock = func() time.Time { return now }
+			key := client.ObjectKeyFromObject(tu)
+			if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatal(err)
+			}
+			if st := getConfigPatchStatus(t, fc, tu); st.ConfigPatch == nil {
+				t.Fatalf("no preview to withdraw: %s", st.Message)
+			}
+
+			good := rec.APIReader
+			rec.APIReader = interceptedClient(t, fc, fail)
+			res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			if err != nil {
+				t.Fatalf("the API error reached controller-runtime: %v", err)
+			}
+			st := getConfigPatchStatus(t, fc, tu)
+			if res.RequeueAfter != configPatchRetryDelay || st.ConfigPatch != nil || !strings.Contains(st.Message, "retrying") {
+				t.Fatalf("RequeueAfter = %v, status = %+v; want the preview withdrawn and a retry", res.RequeueAfter, st)
+			}
+			out, err := json.Marshal(st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for label, text := range map[string]string{"status": string(out), "logs": logs()} {
+				if strings.Contains(text, "SENTINEL") {
+					t.Fatalf("%s carries API error text: %s", label, text)
+				}
+			}
+			// An unchanged withdrawal still returns the retry.
+			if res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil || res.RequeueAfter != configPatchRetryDelay {
+				t.Fatalf("second failing pass: RequeueAfter = %v, err = %v", res.RequeueAfter, err)
+			}
+
+			rec.APIReader = good
+			now = now.Add(configPatchRetryDelay)
+			if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatal(err)
+			}
+			if st := getConfigPatchStatus(t, fc, tu); st.ConfigPatch == nil {
+				t.Fatalf("no preview after the API recovered: %s", st.Message)
+			}
+			if n := configReads(cluster); n != 2 {
+				t.Fatalf("machine config read %d times, want 2", n)
+			}
+		})
 	}
 }

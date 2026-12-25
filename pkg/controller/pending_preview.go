@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,6 +33,11 @@ type LivePendingVerification struct {
 	// yet. The request may become previewable without changing, so callers
 	// should retry until its pending deadline.
 	AwaitingValidation bool
+	// Churned is set with Denied when the requester ServiceAccount, the
+	// AccessCatalog, or the AccessProvider changed while the check ran. The
+	// check can't tell whether the new state still authorizes the request,
+	// so callers should withdraw anything derived from it and retry promptly.
+	Churned bool
 }
 
 func pendingDenied(reason string) LivePendingVerification {
@@ -63,12 +69,18 @@ func (r *AccessRequestReconciler) pendingPreviewDenial(live *v1alpha1.AccessRequ
 // the recorded UID, its grant is in the catalog for provider p and Accepted
 // for the current catalog generation, the requester still matches the
 // subject entry (which the core controller only checks once an approval
-// arrives), and p.Validate accepts it. The request is read again last, after
-// every dependency, and must be unchanged (same resourceVersion), so a
+// arrives), and p.Validate accepts it. After provider validation, which can
+// take a while, the requester ServiceAccount, the AccessCatalog, and the
+// AccessProvider are read again and must be unchanged (same UID and
+// resourceVersion), so a policy change while validation was in flight denies
+// with Churned set instead of passing on the old snapshot. The request is
+// read again last, after every dependency, and must be unchanged too, so a
 // release, approval, or edit while a dependency read was in flight denies
 // instead of passing on the first snapshot. It returns an error only for
 // transient API failures. Callers must recheck right before each privileged
-// read and again before publishing anything derived from it.
+// read and again before publishing anything derived from it. The checks
+// narrow the windows; they don't make a Kubernetes check and a remote read
+// atomic.
 func (r *AccessRequestReconciler) VerifyLivePendingPreview(
 	ctx context.Context,
 	key client.ObjectKey,
@@ -88,9 +100,11 @@ func (r *AccessRequestReconciler) VerifyLivePendingPreview(
 	if reason := r.pendingPreviewDenial(&live, uid); reason != "" {
 		return pendingDenied(reason), nil
 	}
-	if ok, msg, err := r.checkRequesterUID(ctx, &live); err != nil {
+	sa, msg, err := r.requesterServiceAccount(ctx, &live)
+	if err != nil {
 		return LivePendingVerification{}, err
-	} else if !ok {
+	}
+	if sa == nil {
 		return pendingDenied(msg), nil
 	}
 	ac, err := r.readCatalog(ctx)
@@ -126,6 +140,15 @@ func (r *AccessRequestReconciler) VerifyLivePendingPreview(
 		}
 		return pendingDenied(err.Error()), nil
 	}
+	// Provider validation can block on its own reads; the policy inputs read
+	// before it must still be current.
+	if reason, err := r.previewDependenciesChanged(ctx, &live, sa, ac, ap); err != nil {
+		return LivePendingVerification{}, err
+	} else if reason != "" {
+		v := pendingDenied(reason)
+		v.Churned = true
+		return v, nil
+	}
 	// Read the request last: every check above used the first snapshot.
 	var last v1alpha1.AccessRequest
 	if err := r.reader().Get(ctx, key, &last); err != nil {
@@ -146,4 +169,43 @@ func (r *AccessRequestReconciler) VerifyLivePendingPreview(
 		Grant:           effective,
 		PendingDeadline: r.pendingDeadline(&last),
 	}, nil
+}
+
+// previewDependenciesChanged reads the requester ServiceAccount, the
+// AccessCatalog, and the AccessProvider again and returns a fixed reason if
+// any of them is gone, replaced, or changed (different UID, resourceVersion,
+// or, for the catalog, generation) since the snapshot the check used.
+func (r *AccessRequestReconciler) previewDependenciesChanged(
+	ctx context.Context,
+	ar *v1alpha1.AccessRequest,
+	sa *corev1.ServiceAccount,
+	ac *v1alpha1.AccessCatalog,
+	ap *v1alpha1.AccessProvider,
+) (string, error) {
+	var nowSA corev1.ServiceAccount
+	key := types.NamespacedName{Namespace: ar.Spec.Requester.Namespace, Name: ar.Spec.Requester.Name}
+	if err := r.reader().Get(ctx, key, &nowSA); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return "", err
+		}
+		return "the requester ServiceAccount changed during the authorization check", nil
+	}
+	if nowSA.UID != sa.UID || nowSA.ResourceVersion != sa.ResourceVersion || !nowSA.DeletionTimestamp.IsZero() {
+		return "the requester ServiceAccount changed during the authorization check", nil
+	}
+	nowAC, err := r.readCatalog(ctx)
+	if err != nil {
+		return "", err
+	}
+	if nowAC == nil || nowAC.UID != ac.UID || nowAC.ResourceVersion != ac.ResourceVersion || nowAC.Generation != ac.Generation {
+		return "the AccessCatalog changed during the authorization check", nil
+	}
+	nowAP, err := r.readAccessProvider(ctx, ap.Name)
+	if err != nil {
+		return "", err
+	}
+	if nowAP == nil || nowAP.UID != ap.UID || nowAP.ResourceVersion != ap.ResourceVersion {
+		return "the AccessProvider changed during the authorization check", nil
+	}
+	return "", nil
 }

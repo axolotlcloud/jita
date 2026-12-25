@@ -146,7 +146,8 @@ type Client interface {
 	EtcdSnapshot(ctx context.Context, endpoint string, dst io.Writer, maxBytes int64) (int64, error)
 	// ReadConfigPatchEvidence reads the node's Talos version, its identity
 	// and boot proof before and after, and the raw bytes of its active machine
-	// config, all on one TLS session to the pinned endpoint. The config bytes
+	// config, all on one TLS session to the pinned endpoint. Only a client
+	// from ForConfigPatchPreview, which never reconnects, can do it. The config bytes
 	// contain every machine secret: keep them in memory only and clear them.
 	// gate runs on the same connection immediately before the config Get,
 	// after the earlier reads' session check; if it returns an error, the Get
@@ -208,6 +209,44 @@ func (f *LiveClientFactory) ForRole(
 	endpoints []string,
 	serverCAPEM []byte,
 ) (Client, func(), error) {
+	return f.forRole(ctx, role, commonName, expiresAt, endpoints, serverCAPEM, nil)
+}
+
+// ConfigPatchPreviewClientFactory creates the os:admin client for a
+// ConfigPatch preview. Only such a client can read machine config evidence.
+type ConfigPatchPreviewClientFactory interface {
+	ForConfigPatchPreview(ctx context.Context, commonName string, expiresAt time.Time, endpoint string, serverCAPEM []byte) (Client, func(), error)
+}
+
+// ForConfigPatchPreview is ForRole for os:admin and the one pinned endpoint,
+// on a client that never reconnects: its dialer hands out exactly one
+// connection, to that endpoint, and fails every redial, and gRPC retries
+// are disabled. If the connection closes, later RPCs fail instead of moving
+// to a new transport, so a read can't land on a different machine behind
+// the same address.
+func (f *LiveClientFactory) ForConfigPatchPreview(
+	ctx context.Context,
+	commonName string,
+	expiresAt time.Time,
+	endpoint string,
+	serverCAPEM []byte,
+) (Client, func(), error) {
+	pinned, err := talos.ConfigPatchEndpoint(endpoint)
+	if err != nil {
+		return nil, nil, errors.New("the endpoint is not a pinned node address")
+	}
+	return f.forRole(ctx, talos.RoleAdmin, commonName, expiresAt, []string{endpoint}, serverCAPEM, &singleTransport{want: pinned})
+}
+
+func (f *LiveClientFactory) forRole(
+	ctx context.Context,
+	role string,
+	commonName string,
+	expiresAt time.Time,
+	endpoints []string,
+	serverCAPEM []byte,
+	transport *singleTransport,
+) (Client, func(), error) {
 	if !isAllowedInternalRole(role) {
 		return nil, nil, fmt.Errorf("unsupported internal Talos role %q", role)
 	}
@@ -253,12 +292,21 @@ func (f *LiveClientFactory) ForRole(
 	}
 	guard := newRPCGuard(role, allowedHosts)
 
-	dialOpts := make([]grpc.DialOption, 0, len(f.DialOptions)+2)
+	dialOpts := make([]grpc.DialOption, 0, len(f.DialOptions)+5)
 	dialOpts = append(dialOpts, f.DialOptions...)
 	dialOpts = append(dialOpts,
 		grpc.WithChainUnaryInterceptor(guard.unaryInterceptor),
 		grpc.WithChainStreamInterceptor(guard.streamInterceptor),
 	)
+	if transport != nil {
+		// Last, so no factory option can replace the dialer or turn retries
+		// back on. A resolver-provided service config could enable retries.
+		dialOpts = append(dialOpts,
+			grpc.WithContextDialer(transport.dial),
+			grpc.WithDisableRetry(),
+			grpc.WithDisableServiceConfig(),
+		)
+	}
 
 	rawClient, err := talosclient.New(
 		ctx,
@@ -283,6 +331,7 @@ func (f *LiveClientFactory) ForRole(
 		serverCAPEM:                  append([]byte(nil), caBundle...),
 		allowedHosts:                 allowedHosts,
 		guard:                        guard,
+		transport:                    transport,
 		dialOpts:                     dialOpts,
 		kubeConfig:                   f.KubeConfig,
 		convergencePollInterval:      f.ConvergencePollInterval,
@@ -1111,16 +1160,18 @@ func (s *guardedClientStream) RecvMsg(m any) error {
 }
 
 type liveClient struct {
-	raw                          *talosclient.Client
-	tlsCfg                       *tls.Config
-	privKey                      ed25519.PrivateKey
-	factory                      *LiveClientFactory
-	role                         string
-	commonName                   string
-	expiresAt                    time.Time
-	serverCAPEM                  []byte
-	allowedHosts                 map[string]struct{}
-	guard                        *rpcGuard
+	raw          *talosclient.Client
+	tlsCfg       *tls.Config
+	privKey      ed25519.PrivateKey
+	factory      *LiveClientFactory
+	role         string
+	commonName   string
+	expiresAt    time.Time
+	serverCAPEM  []byte
+	allowedHosts map[string]struct{}
+	guard        *rpcGuard
+	// transport is set only on a ConfigPatch preview client.
+	transport                    *singleTransport
 	dialOpts                     []grpc.DialOption
 	kubeConfig                   *rest.Config
 	convergencePollInterval      time.Duration

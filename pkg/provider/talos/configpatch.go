@@ -889,14 +889,52 @@ var configPatchTalosVersionRe = regexp.MustCompile(`^v(0|[1-9][0-9]{0,3})\.(0|[1
 
 var sha256DigestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// NormalizeConfigPatchTalosVersion returns the node-reported Talos version
-// tag if it is exactly vMAJOR.MINOR.PATCH. Anything else, including
-// pre-release or build suffixes, is refused without echoing the value.
+// configPatchSupportedTalosReleases are the Talos release lines a preview
+// supports, the ones whose machine config and API behavior the preview was
+// checked against (v1.10 and v1.11, through v1.11.6 as deployed). A preview
+// publishes a version only for one of their patch releases.
+var configPatchSupportedTalosReleases = []struct{ major, minor uint64 }{
+	{1, 10},
+	{1, 11},
+}
+
+// configPatchMaxTalosPatch bounds the patch number of a published version,
+// so a well-formed tag can't carry a long numeric identifier.
+const configPatchMaxTalosPatch = 99
+
+// NormalizeConfigPatchTalosVersion returns the provider's own spelling of
+// the node-reported Talos version tag if it is exactly vMAJOR.MINOR.PATCH
+// for a patch release of a supported release line. Anything else, including
+// pre-release or build suffixes and well-formed tags of other releases, is
+// refused without echoing the value.
 func NormalizeConfigPatchTalosVersion(tag string) (string, error) {
-	if !configPatchTalosVersionRe.MatchString(tag) {
+	m := configPatchTalosVersionRe.FindStringSubmatch(tag)
+	if m == nil {
 		return "", errors.New("the node reported a Talos version that is not a plain vMAJOR.MINOR.PATCH release")
 	}
-	return tag, nil
+	var n [3]uint64
+	for i := range n {
+		v, err := strconv.ParseUint(m[i+1], 10, 64)
+		if err != nil {
+			return "", errors.New("the node reported a Talos version that is not a plain vMAJOR.MINOR.PATCH release")
+		}
+		n[i] = v
+	}
+	if n[2] <= configPatchMaxTalosPatch {
+		for _, rel := range configPatchSupportedTalosReleases {
+			if n[0] == rel.major && n[1] == rel.minor {
+				return fmt.Sprintf("v%d.%d.%d", rel.major, rel.minor, n[2]), nil
+			}
+		}
+	}
+	return "", errors.New("the node reported a Talos version that is not a supported release for ConfigPatch previews")
+}
+
+// supportedConfigPatchTalosVersion reports whether v is a version a preview
+// may publish, in the provider's own spelling.
+func supportedConfigPatchTalosVersion(v string) bool {
+	got, err := NormalizeConfigPatchTalosVersion(v)
+	return err == nil && got == v
 }
 
 // ConfigPatchNodeEvidence is what a preview observed about the node. None of
@@ -964,7 +1002,7 @@ func ConfigPatchPlanDigest(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest
 	if preview.Node != tu.Spec.Nodes[0] || preview.Endpoint == "" || preview.Endpoint != cfg.Endpoints[preview.Node] {
 		return "", errors.New("the ConfigPatch preview node or endpoint does not match the request and grant")
 	}
-	if !configPatchTalosVersionRe.MatchString(preview.TalosVersion) || !sha256DigestRe.MatchString(preview.NodeEvidenceSHA256) {
+	if !supportedConfigPatchTalosVersion(preview.TalosVersion) || !sha256DigestRe.MatchString(preview.NodeEvidenceSHA256) {
 		return "", errors.New("the ConfigPatch preview's node evidence is malformed")
 	}
 	duration := grant.DefaultDuration

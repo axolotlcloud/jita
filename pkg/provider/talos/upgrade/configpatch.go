@@ -31,10 +31,15 @@ const (
 	configPatchPreviewTimeout  = 30 * time.Second
 	configPatchPreviewCertLife = 2 * time.Minute
 	configPatchRetryDelay      = time.Minute
-	// configPatchGateTimeout bounds the Kubernetes reads of the send-time
-	// gate, so a slow dependency read abandons the config Get instead of
-	// approving it on old inputs much later.
+	// configPatchGateTimeout bounds the Kubernetes reads of each live
+	// authorization check (pre-mint, send-time gate, pre-publication), so a
+	// slow dependency read abandons the config Get or the publication instead
+	// of approving it on old inputs much later.
 	configPatchGateTimeout = 10 * time.Second
+	// configPatchChurnRetry is how soon a preview rechecks after its
+	// requester ServiceAccount, AccessCatalog, or AccessProvider changed
+	// during a live check. The node's read rate limit still applies.
+	configPatchChurnRetry = time.Second
 	// configPatchMinReadInterval bounds how often any number of pending
 	// ConfigPatch requests can make the controller read one node's machine
 	// config with os:admin.
@@ -100,6 +105,9 @@ type configPatchDenial struct {
 	// awaiting means the provider hasn't validated the current catalog
 	// generation yet; retry instead of settling.
 	awaiting bool
+	// churn means a policy input changed while the check ran; retry
+	// promptly instead of settling.
+	churn bool
 }
 
 func (d configPatchDenial) denied() bool { return d.reason != "" }
@@ -136,12 +144,14 @@ type configPatchAuth struct {
 // and the ConfigPatch binding to u. A denial means the request may not drive
 // a preview now; err is only for transient API failures.
 func (r *Reconciler) authorizeConfigPatchPreview(ctx context.Context, u *v1alpha1.TalosUpgrade, key client.ObjectKey, uid types.UID) (*configPatchAuth, configPatchDenial, error) {
+	ctx, cancel := context.WithTimeout(ctx, configPatchGateTimeout)
+	defer cancel()
 	v, err := r.pendingVerifier(u.Namespace).VerifyLivePendingPreview(ctx, key, uid, r.talosProvider())
 	if err != nil {
 		return nil, configPatchDenial{}, err
 	}
 	if v.Denied {
-		return nil, configPatchDenial{reason: v.Reason, awaiting: v.AwaitingValidation}, nil
+		return nil, configPatchDenial{reason: v.Reason, awaiting: v.AwaitingValidation, churn: v.Churned}, nil
 	}
 	ar := v.Request
 	if ar.Spec.Target != talos.FormatControllerTarget(u.Name, u.UID) || ar.Spec.Requester != u.Spec.Requester ||
@@ -192,7 +202,10 @@ func (r *Reconciler) withdrawConfigPatchPreview(ctx context.Context, u *v1alpha1
 func (r *Reconciler) reconcileConfigPatchPreview(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
 	auth, denial, err := r.findPendingConfigPatchRequest(ctx, u)
 	if err != nil {
-		return ctrl.Result{}, err
+		// Like the later checks: withdraw with a fixed message and retry,
+		// never leave an old preview up or report the API error text.
+		log.FromContext(ctx).Info("ConfigPatch preview authorization check failed", "reason", errConfigPatchAuthCheck.Error())
+		return r.withdrawConfigPatchPreview(ctx, u, errConfigPatchAuthCheck.Error(), configPatchRetryDelay)
 	}
 	if auth == nil {
 		return r.withdrawForDenial(ctx, u, denial)
@@ -251,12 +264,15 @@ func (r *Reconciler) publishConfigPatchStatus(ctx context.Context, u *v1alpha1.T
 }
 
 // withdrawForDenial withdraws any preview with the denial's reason. A
-// request that waits only for provider validation is retried; any other
+// request that waits only for provider validation is retried, and one whose
+// policy inputs changed during the check is retried promptly; any other
 // denial settles until the request, catalog, or provider changes.
 func (r *Reconciler) withdrawForDenial(ctx context.Context, u *v1alpha1.TalosUpgrade, denial configPatchDenial) (ctrl.Result, error) {
 	switch {
 	case !denial.denied():
 		return r.withdrawConfigPatchPreview(ctx, u, "waiting for a pending ConfigPatch AccessRequest to preview the machine config change", 0)
+	case denial.churn:
+		return r.withdrawConfigPatchPreview(ctx, u, "rechecking authorization for the machine config preview: "+denial.reason, configPatchChurnRetry)
 	case denial.awaiting:
 		return r.withdrawConfigPatchPreview(ctx, u, "waiting to preview the machine config change: "+denial.reason, configPatchAwaitRetry)
 	default:
@@ -314,6 +330,11 @@ func (r *Reconciler) findPendingConfigPatchRequest(ctx context.Context, u *v1alp
 		if auth != nil {
 			return auth, configPatchDenial{}, nil
 		}
+		if denial.churn {
+			// Don't fall through to a newer request while the oldest one's
+			// policy inputs are moving; recheck it promptly instead.
+			return nil, denial, nil
+		}
 		if !first.denied() {
 			first = denial
 		}
@@ -335,8 +356,9 @@ func (r *Reconciler) findPendingConfigPatchRequest(ctx context.Context, u *v1alp
 // best-effort cleanup, not zeroization of every copy in memory.
 func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *configPatchAuth) (*v1alpha1.TalosConfigPatchPreview, configPatchDenial, error) {
 	none := configPatchDenial{}
-	if r.ClientFactory == nil {
-		return nil, none, errors.New("the Talos client factory is not configured")
+	factory, ok := r.ClientFactory.(ConfigPatchPreviewClientFactory)
+	if !ok {
+		return nil, none, errors.New("the Talos client factory can't create a single-connection preview client")
 	}
 	arKey, arUID := client.ObjectKeyFromObject(auth.ar), auth.ar.UID
 	// Recheck before minting a client.
@@ -363,16 +385,14 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 	gatherCtx, cancel := context.WithTimeout(ctx, configPatchPreviewTimeout)
 	defer cancel()
 
-	admin, cleanup, err := r.ClientFactory.ForRole(gatherCtx, talos.RoleAdmin,
-		r.commonName(u, arUID, "configpatch-preview"), r.now().Add(configPatchPreviewCertLife), []string{endpoint}, auth.cfg.ServerCAPEM())
+	admin, cleanup, err := factory.ForConfigPatchPreview(gatherCtx,
+		r.commonName(u, arUID, "configpatch-preview"), r.now().Add(configPatchPreviewCertLife), endpoint, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return nil, none, errors.New("could not create the os:admin Talos client")
 	}
 	// The send-time gate: runs on the guarded connection immediately before
 	// the active machine config Get, after the prelude's session check.
 	gate := func(gctx context.Context) error {
-		gctx, cancel := context.WithTimeout(gctx, configPatchGateTimeout)
-		defer cancel()
 		now, denial, err := r.authorizeConfigPatchPreview(gctx, u, arKey, arUID)
 		if err != nil {
 			return errConfigPatchAuthCheck
