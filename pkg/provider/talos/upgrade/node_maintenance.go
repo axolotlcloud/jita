@@ -30,8 +30,8 @@ const MaintenanceFinalizer = "jita.axolotl.cloud/talos-maintenance"
 const TalosUpgradePolicyName = "jita-talosupgrade"
 
 const (
-	msgNodeMaintenanceDisabled       = "node maintenance is not enabled: the controller runs with --talos-node-maintenance=false"
-	msgNodeMaintenanceNotImplemented = "this jita release accepts NodeMaintenance requests but does not run them"
+	msgNodeMaintenanceDisabled = "node maintenance is not enabled: the controller runs with --talos-node-maintenance=false"
+	msgNodeMaintenanceMisused  = "spec.nodeMaintenance is only allowed with operation NodeMaintenance"
 )
 
 // finalizerFor names the finalizer the controller manages on u. NodeMaintenance
@@ -48,7 +48,6 @@ func isNodeMaintenance(u *v1alpha1.TalosUpgrade) bool {
 }
 
 // nodeMaintenanceStarted reports whether an executor already began u's run.
-// This release never starts one, so such a run comes from a newer release.
 func nodeMaintenanceStarted(u *v1alpha1.TalosUpgrade) bool {
 	if u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning || u.Status.NodeMaintenance != nil {
 		return true
@@ -76,23 +75,22 @@ func (r *Reconciler) checkNodeMaintenanceAdmission(ctx context.Context) error {
 	return matchShippedPolicy(TalosUpgradePolicyName, &policy, &binding)
 }
 
-// refuseNodeMaintenance ends a NodeMaintenance TalosUpgrade Failed before any
-// Talos or Kubernetes write. It writes only this object: its status, and
-// MaintenanceFinalizer once the object is terminal and unfenced. It leaves
-// terminal, fenced, and already started objects as they are, so a backout
-// from a release that runs maintenance keeps that run's fence and record. A
-// deleted, unfenced object that holds MaintenanceFinalizer ends Cancelled and
-// loses the finalizer, so it can't stay Terminating.
+// refuseNodeMaintenance ends a NodeMaintenance TalosUpgrade Failed while the
+// kill switch is off, or when the object misuses spec.nodeMaintenance. Its only
+// writes are to this object: a run already under way stops where it is, with
+// no further Kubernetes or Talos write and its fence kept. It never adds a
+// finalizer. A terminal, unfenced object loses MaintenanceFinalizer; a
+// deleted, unfenced object that holds it ends Cancelled and loses it, so it
+// can't stay Terminating. Terminal and fenced objects otherwise stay as they
+// are.
 func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
 	if ctx.Err() != nil {
 		return ctrl.Result{}, errControllerStopping
 	}
 	if u.Status.Phase.IsTerminal() {
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
-		// The only finalizer write here, as in finishTerminal: a terminal run
-		// that holds no fence keeps nothing, so its own finalizer goes.
 		if controllerutil.ContainsFinalizer(u, MaintenanceFinalizer) && !talos.HasActiveFence(u) {
-			if err := r.removeFinalizer(ctx, u); err != nil {
+			if err := r.removeNamedFinalizer(ctx, u, MaintenanceFinalizer); err != nil {
 				if errors.Is(err, errStaleStatusWrite) {
 					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 				}
@@ -102,33 +100,31 @@ func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.Talo
 		return ctrl.Result{}, nil
 	}
 	if !u.DeletionTimestamp.IsZero() {
-		// A deleted run from a newer release that holds its finalizer but no
-		// fence ends Cancelled, then drops the finalizer: the policy keeps it
+		// A deleted run that holds its finalizer but no fence ends Cancelled,
+		// then drops the finalizer: the policy keeps it
 		// while non-terminal, so leaving it would strand the object. Nothing is
 		// dispatched or undone; a fenced run and any cordon marker stay.
 		if controllerutil.ContainsFinalizer(u, MaintenanceFinalizer) && !talos.HasActiveFence(u) {
-			log.FromContext(ctx).Info("ending a deleted, unfenced NodeMaintenance run before removing its finalizer; this release does not run node maintenance",
+			log.FromContext(ctx).Info("ending a deleted, unfenced NodeMaintenance run before removing its finalizer; node maintenance is disabled",
 				"name", u.Name, "namespace", u.Namespace, "phase", u.Status.Phase)
 			return r.reconcileDeleting(ctx, u)
 		}
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 		return ctrl.Result{}, nil
 	}
-	if nodeMaintenanceStarted(u) {
-		log.FromContext(ctx).Info("leaving a started NodeMaintenance run untouched; this release does not run node maintenance",
-			"name", u.Name, "namespace", u.Namespace, "phase", u.Status.Phase)
-		return ctrl.Result{}, nil
-	}
 
 	msg := msgNodeMaintenanceDisabled
-	if r.NodeMaintenance {
-		msg = msgNodeMaintenanceNotImplemented
-		if err := r.checkNodeMaintenanceAdmission(ctx); err != nil {
-			if ctx.Err() != nil {
-				return ctrl.Result{}, errControllerStopping
-			}
-			msg = "node maintenance refused: " + policyText(ctx, "admission check", err)
+	switch {
+	case r.NodeMaintenance:
+		msg = msgNodeMaintenanceMisused
+	case nodeMaintenanceStarted(u):
+		step := v1alpha1.TalosNodeMaintenanceStepPending
+		if nm := u.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 {
+			step = nm.Nodes[0].Step
 		}
+		msg = fmt.Sprintf("%s; the run stopped at step %s with no further writes: %s", msgNodeMaintenanceDisabled, step, stopRecovery(step))
+		log.FromContext(ctx).Info("stopping a NodeMaintenance run because node maintenance is disabled",
+			"name", u.Name, "namespace", u.Namespace, "step", step)
 	}
 	if ctx.Err() != nil {
 		return ctrl.Result{}, errControllerStopping
@@ -136,6 +132,7 @@ func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.Talo
 	now := metav1.NewTime(r.now())
 	u.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
 	u.Status.CompletedAt = &now
+	u.Status.CurrentNode = ""
 	u.Status.Message = truncateMessage(msg)
 	meta.SetStatusCondition(&u.Status.Conditions, metav1.Condition{
 		Type:               v1alpha1.ConditionTalosUpgradeComplete,

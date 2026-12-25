@@ -1041,6 +1041,12 @@ spec:
                           description: DoneAt is when the node reached step Done.
                           format: date-time
                           type: string
+                        kubeNodeName:
+                          description: |-
+                            KubeNodeName is the Kubernetes Node that preflight matched to the
+                            node's Talos endpoint.
+                          maxLength: 253
+                          type: string
                         kubeNodeUID:
                           description: |-
                             KubeNodeUID is the Kubernetes Node UID read at preflight. Every Node

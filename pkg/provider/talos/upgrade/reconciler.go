@@ -165,11 +165,18 @@ type Reconciler struct {
 	// NodeMaintenance is the --talos-node-maintenance kill switch. While it is
 	// off, a NodeMaintenance TalosUpgrade ends Failed with a status-only write.
 	NodeMaintenance bool
+	// NodeDrainMinter mints NodeMaintenance's Kubernetes write identity. When
+	// nil, a run stops before its first Kubernetes write.
+	NodeDrainMinter NodeDrainMinter
 	// publishHook runs before a maintenance result is published (tests).
 	publishHook func(context.Context) error
 	// sourceErrorHook sees each Talos client error a Reconcile records
 	// (tests).
 	sourceErrorHook func(error)
+	// drainClientHook builds the client for a minted drain identity (tests).
+	drainClientHook func(*rest.Config) (client.Client, error)
+	// predicateHook replaces maintenance predicate evaluation (tests).
+	predicateHook func(context.Context, *v1alpha1.TalosUpgrade, v1alpha1.TalosMaintenancePredicateName) (*v1alpha1.TalosMaintenancePredicate, error)
 
 	mu                 sync.Mutex
 	active             map[cancelKey]context.CancelFunc
@@ -979,13 +986,13 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 	}
 	u := *loaded.DeepCopy()
 
-	// This release refuses every NodeMaintenance before any lineage, finalizer,
-	// authorization, or Talos step.
-	if isNodeMaintenance(&u) {
+	// With the kill switch off, a NodeMaintenance stops with a status-only
+	// write before any lineage, finalizer, authorization, or Talos step.
+	if isNodeMaintenance(&u) && (!r.NodeMaintenance || u.Spec.Operation != v1alpha1.TalosOperationNodeMaintenance) {
 		return r.refuseNodeMaintenance(ctx, &u)
 	}
 
-	if changesBootLineage(u.Spec.Operation) &&
+	if changesBootLineage(&u) &&
 		(controllerutil.ContainsFinalizer(&u, finalizerFor(&u)) ||
 			u.Status.Phase == v1alpha1.TalosUpgradePhaseAuthorized || u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning) {
 		if err := r.settleBootLineage(ctx); err != nil {
@@ -1183,6 +1190,20 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 	// Attach the controller fence finalizer before transitioning to Running or
 	// dispatching any mutating RPC so deleting a cancelled or failed upgrade
 	// cannot remove its mutual-exclusion fence before human-approved clearance.
+	// A NodeMaintenance starts only while the jita-talosupgrade policy that
+	// guards its finalizer matches the shipped one.
+	if isNodeMaintenance(&u) && !controllerutil.ContainsFinalizer(&u, MaintenanceFinalizer) {
+		if err := r.checkNodeMaintenanceAdmission(ctx); err != nil {
+			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, "node maintenance refused: "+err.Error()); fErr != nil {
+				if errors.Is(fErr, errStaleStatusWrite) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				return ctrl.Result{}, fErr
+			}
+			return ctrl.Result{}, nil
+		}
+	}
+
 	if talos.OperationRequiresFence(u.Spec.Operation) {
 		if ctx.Err() != nil {
 			return ctrl.Result{}, errControllerStopping
@@ -1273,6 +1294,8 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		execErr = r.executeClearFence(opCtx, &u, auth)
 	case v1alpha1.TalosOperationRollback:
 		execErr = r.executeRollback(opCtx, &u, auth)
+	case v1alpha1.TalosOperationNodeMaintenance:
+		execErr = r.executeNodeMaintenance(opCtx, &u, auth)
 	default:
 		execErr = fmt.Errorf("%w: unsupported operation %q", errValidationFailed, u.Spec.Operation)
 	}
@@ -1996,6 +2019,14 @@ func (r *Reconciler) upgradeOSNode(ctx context.Context, u *v1alpha1.TalosUpgrade
 		return r.persistFailure(ctx, u, err)
 	}
 
+	if currentVer.Compare(targetVer) == 0 && isNodeMaintenance(u) {
+		// The node is drained for a reboot that a no-op UpgradeOS would skip.
+		err := fmt.Errorf("node %s already runs %s; NodeMaintenance refuses an UpgradeOS that would not reboot it", nodeName, targetVer)
+		r.setPreFlightCondition(u, false, err.Error())
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = err.Error()
+		return r.persistFailure(ctx, u, err)
+	}
 	if currentVer.Compare(targetVer) == 0 {
 		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (already at %s)", nodeName, targetVer))
 		done := metav1.NewTime(r.now())
@@ -2053,13 +2084,18 @@ func (r *Reconciler) upgradeOSNode(ctx context.Context, u *v1alpha1.TalosUpgrade
 	if err := r.checkMutualExclusion(ctx, u); err != nil {
 		return err
 	}
+	if isNodeMaintenance(u) {
+		if err := r.beforeNodeMaintenanceDispatch(ctx, u, i, preProof); err != nil {
+			return err
+		}
+	}
 
 	now := metav1.NewTime(r.now())
 	if _, err := r.recordBootLineage(ctx, u, nil, nodeName, talos.BootLineageEntry{
 		HardwareUUID:    preProof.HardwareUUID,
 		NodeIdentity:    preProof.Identity,
 		TalosUpgradeUID: u.UID,
-		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		Operation:       u.Spec.Operation,
 		DispatchedAt:    now.UTC(),
 	}); err != nil {
 		return fmt.Errorf("%w: record boot lineage: %w", errStatusPersist, err)
@@ -2452,6 +2488,11 @@ func (r *Reconciler) rebootNode(ctx context.Context, u *v1alpha1.TalosUpgrade, i
 	}
 	if err := r.checkMutualExclusion(ctx, u); err != nil {
 		return err
+	}
+	if isNodeMaintenance(u) {
+		if err := r.beforeNodeMaintenanceDispatch(ctx, u, i, preProof); err != nil {
+			return err
+		}
 	}
 
 	now := metav1.NewTime(r.now())
@@ -4528,20 +4569,28 @@ func (r *Reconciler) checkClusterHealth(ctx context.Context, u *v1alpha1.TalosUp
 				}
 			}
 		}
-		if err := r.checkK8sNodesReady(opCtx, expected); err != nil {
+		if err := r.checkK8sNodesReady(opCtx, u, expected); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Reconciler) checkK8sNodesReady(ctx context.Context, expectedTargets map[string]string) error {
+// checkK8sNodesReady requires every Node Ready and each expected target
+// found by IP. For a node-disrupting run it also refuses any maintenance
+// cordon marker except a NodeMaintenance run's own marker on its own Node.
+func (r *Reconciler) checkK8sNodesReady(ctx context.Context, u *v1alpha1.TalosUpgrade, expectedTargets map[string]string) error {
 	var nodes corev1.NodeList
 	if err := r.reader().List(ctx, &nodes); err != nil {
 		return fmt.Errorf("list Kubernetes nodes for health check: %w", err)
 	}
 	if len(nodes.Items) == 0 {
 		return errors.New("kubernetes node readiness check failed: 0 nodes returned")
+	}
+	if u != nil && disruptsNodes(u) {
+		if err := checkCordonMarkers(u, nodes.Items); err != nil {
+			return err
+		}
 	}
 
 	readyIPs := make(map[string]struct{}, len(nodes.Items))
@@ -4725,7 +4774,7 @@ func (r *Reconciler) checkNodePostOp(
 	}
 
 	if r.checkK8sNodes() {
-		if err := r.checkK8sNodesReady(opCtx, map[string]string{nodeName: endpoint}); err != nil {
+		if err := r.checkK8sNodesReady(opCtx, u, map[string]string{nodeName: endpoint}); err != nil {
 			return err
 		}
 	}
@@ -5080,6 +5129,9 @@ func sameFenceStatus(latest, expected *v1alpha1.TalosUpgradeStatus) bool {
 		return false
 	}
 	if !sameSnapshotStatus(latest.EtcdSnapshot, expected.EtcdSnapshot) {
+		return false
+	}
+	if !equality.Semantic.DeepEqual(latest.NodeMaintenance, expected.NodeMaintenance) {
 		return false
 	}
 	if len(latest.Nodes) != len(expected.Nodes) {

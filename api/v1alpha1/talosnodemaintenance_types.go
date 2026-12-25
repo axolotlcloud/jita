@@ -80,6 +80,11 @@ type TalosNodeMaintenanceStatus struct {
 type TalosNodeMaintenanceNodeStatus struct {
 	Name string                   `json:"name"`
 	Step TalosNodeMaintenanceStep `json:"step"`
+	// KubeNodeName is the Kubernetes Node that preflight matched to the
+	// node's Talos endpoint.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	KubeNodeName string `json:"kubeNodeName,omitempty"`
 	// KubeNodeUID is the Kubernetes Node UID read at preflight. Every Node
 	// write tests it.
 	// +optional

@@ -30,8 +30,16 @@ type pendingBootLineage struct {
 	Previous  string                 `json:"previous,omitempty"`
 }
 
-func changesBootLineage(op v1alpha1.TalosUpgradeOperation) bool {
-	return op == v1alpha1.TalosOperationUpgradeOS || op == v1alpha1.TalosOperationRollback
+// changesBootLineage reports whether u's dispatch changes the node's boot
+// entry: UpgradeOS, Rollback, and a NodeMaintenance whose action is UpgradeOS.
+func changesBootLineage(u *v1alpha1.TalosUpgrade) bool {
+	switch u.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationRollback:
+		return true
+	case v1alpha1.TalosOperationNodeMaintenance:
+		return u.Spec.NodeMaintenance != nil && u.Spec.NodeMaintenance.Action == v1alpha1.TalosNodeMaintenanceUpgradeOS
+	}
+	return false
 }
 
 func (r *Reconciler) recordBootLineage(ctx context.Context, u, target *v1alpha1.TalosUpgrade, node string, entry talos.BootLineageEntry) (lineageErr, apiErr error) {
@@ -109,7 +117,7 @@ func (r *Reconciler) settleBootLineage(ctx context.Context) error {
 }
 
 func (r *Reconciler) restoreUnsentBootLineage(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int) error {
-	if !changesBootLineage(u.Spec.Operation) || idx < 0 || idx >= len(u.Status.Nodes) {
+	if !changesBootLineage(u) || idx < 0 || idx >= len(u.Status.Nodes) {
 		return nil
 	}
 	return r.resolveBootLineage(ctx, func(p pendingBootLineage) bool {
