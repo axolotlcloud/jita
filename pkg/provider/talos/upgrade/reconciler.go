@@ -1711,218 +1711,229 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 		rebootMode = v1alpha1.TalosRebootModeDefault
 	}
 
-	for i, nodeName := range u.Spec.Nodes {
-		if u.Status.Nodes[i].Phase == v1alpha1.TalosNodePhaseSucceeded {
-			continue
-		}
-
-		// Dispatch fence: if UpgradeOS was already dispatched for this node
-		// before a controller restart or failed status write, NEVER replay the
-		// mutating RPC. Resume waiting if already in WaitingForReady, or verify
-		// read-only until the persisted deadline and fail closed if ambiguous.
-		if u.Status.Nodes[i].DispatchedAt != nil {
-			if err := r.resumeOrFailDispatchedNode(ctx, u, i, nodeName, &targetVer); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Re-verify live authorization before every node.
-		liveAuth, err := r.verifyLiveAuthorization(ctx, u)
-		if err != nil {
-			return err
-		}
-		endpoint, err := resolvePinnedNodeEndpoint(u, i, liveAuth, nodeName)
-		if err != nil {
-			return err
-		}
-		u.Status.CurrentNode = nodeName
-		u.Status.Nodes[i].Endpoint = endpoint
-		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhasePreFlight
-		u.Status.Nodes[i].Message = "running pre-flight health checks"
-		if err := r.persistStatus(ctx, u); err != nil {
-			return err
-		}
-
-		if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
-			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
-			if errors.Is(err, errRequestCancelled) {
-				return err
-			}
-			r.setPreFlightCondition(u, false, failureText(ctx, "pre-flight cluster health check", nodeName, err))
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = failureText(ctx, "pre-flight cluster health check", nodeName, err)
-			return r.persistFailure(ctx, u, err)
-		}
-
-		// Query current version and pre-reboot boot proof using os:reader only.
-		currentRaw, err := r.readNodeVersion(ctx, u, liveAuth, endpoint)
-		if err != nil {
-			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
-			if errors.Is(err, errRequestCancelled) {
-				return err
-			}
-			r.setPreFlightCondition(u, false, failureText(ctx, "read Talos version", nodeName, err))
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = failureText(ctx, "read Talos version", nodeName, err)
-			return r.persistFailure(ctx, u, err)
-		}
-		currentVer, err := talos.ParseSemver(currentRaw)
-		if err != nil {
-			r.setPreFlightCondition(u, false, failureText(ctx, "parse current Talos version", nodeName, err))
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = failureText(ctx, "parse current Talos version", nodeName, err)
-			return r.persistFailure(ctx, u, err)
-		}
-		if u.Status.CurrentVersion == "" {
-			u.Status.CurrentVersion = currentVer.String()
-		}
-		u.Status.Nodes[i].FromVersion = currentVer.String()
-		u.Status.Nodes[i].ToVersion = targetVer.String()
-
-		if err := talos.ValidateVersionStep(currentVer, targetVer, liveAuth.cfg.EffectiveMaxMinorStep(), liveAuth.cfg.EffectiveMaxVersion()); err != nil {
-			r.setPreFlightCondition(u, false, err.Error())
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
-			return r.persistFailure(ctx, u, err)
-		}
-
-		if currentVer.Compare(targetVer) == 0 {
-			r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (already at %s)", nodeName, targetVer))
-			done := metav1.NewTime(r.now())
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSucceeded
-			u.Status.Nodes[i].CompletedAt = &done
-			u.Status.Nodes[i].Message = "already at target version"
-			if err := r.persistStatus(ctx, u); err != nil {
-				return err
-			}
-			continue
-		}
-
-		preProof, err := r.readNodeBootProof(ctx, u, liveAuth, endpoint)
-		if err != nil {
-			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
-			if errors.Is(err, errRequestCancelled) {
-				return err
-			}
-			r.setPreFlightCondition(u, false, failureText(ctx, "read boot proof", nodeName, err))
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = failureText(ctx, "read boot proof", nodeName, err)
-			return r.persistFailure(ctx, u, err)
-		}
-		if preProof.Identity == "" {
-			err := fmt.Errorf("empty node identity reported by %s (%s)", nodeName, endpoint)
-			r.setPreFlightCondition(u, false, err.Error())
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
-			return r.persistFailure(ctx, u, err)
-		}
-		if preProof.HardwareUUID == "" {
-			err := fmt.Errorf("empty hardware UUID reported by %s (%s)", nodeName, endpoint)
-			r.setPreFlightCondition(u, false, err.Error())
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
-			return r.persistFailure(ctx, u, err)
-		}
-		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (%s -> %s)", nodeName, currentVer, targetVer))
-
-		// Re-verify live authorization right before persisting the dispatch
-		// fence and minting os:admin, failing closed if the approved endpoint
-		// drifted after pre-flight checks.
-		liveAuth, err = r.verifyLiveAuthorization(ctx, u)
-		if err != nil {
-			return err
-		}
-		finalEndpoint, err := resolvePinnedNodeEndpoint(u, i, liveAuth, nodeName)
-		if err != nil {
-			return err
-		}
-		if finalEndpoint != endpoint {
-			return fmt.Errorf("%w: endpoint for node %q changed between pre-flight (%s) and dispatch (%s)",
-				errRequestCancelled, nodeName, endpoint, finalEndpoint)
-		}
-		if err := r.checkMutualExclusion(ctx, u); err != nil {
-			return err
-		}
-
-		now := metav1.NewTime(r.now())
-		if _, err := r.recordBootLineage(ctx, u, nil, nodeName, talos.BootLineageEntry{
-			HardwareUUID:    preProof.HardwareUUID,
-			NodeIdentity:    preProof.Identity,
-			TalosUpgradeUID: u.UID,
-			Operation:       v1alpha1.TalosOperationUpgradeOS,
-			DispatchedAt:    now.UTC(),
-		}); err != nil {
-			return fmt.Errorf("%w: record boot lineage: %w", errStatusPersist, err)
-		}
-		u.Status.Nodes[i].Endpoint = endpoint
-		u.Status.Nodes[i].PreBootID = preProof.BootID
-		u.Status.Nodes[i].NodeIdentity = preProof.Identity
-		u.Status.Nodes[i].HardwareUUID = preProof.HardwareUUID
-		u.Status.Nodes[i].DispatchedAt = &now
-		u.Status.Nodes[i].WaitDeadline = r.dispatchWaitDeadline(now)
-		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseUpgrading
-		u.Status.Nodes[i].StartedAt = &now
-		u.Status.Nodes[i].Message = fmt.Sprintf("upgrading %s -> %s", currentVer, targetVer)
-		u.Status.Message = fmt.Sprintf("upgrading node %s (%d/%d)", nodeName, i+1, len(u.Spec.Nodes))
-		if err := r.persistBootDispatch(ctx, u); err != nil {
-			return err
-		}
-
-		dispatched, err := r.callUpgradeOS(ctx, u, i, nodeName, liveAuth, endpoint, u.Spec.UpgradeOS.Image, rebootMode)
-		if dispatched {
-			if pErr := r.settleBootLineage(ctx); pErr != nil {
-				return pErr
-			}
-		}
-		if err != nil {
-			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
-			if !dispatched {
-				clearMsg := "UpgradeOS RPC was not dispatched"
-				if errors.Is(err, errAwaitingValidation) {
-					clearMsg = "awaiting catalog validation before UpgradeOS dispatch"
-				}
-				if pErr := r.clearNotDispatchedFence(ctx, u, i, clearMsg); pErr != nil {
-					return pErr
-				}
-				if errors.Is(err, errAwaitingValidation) {
-					return err
-				}
-			}
-			if errors.Is(err, errRequestCancelled) {
-				return err
-			}
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = failureText(ctx, "UpgradeOS RPC", nodeName, err)
-			return r.persistFailure(ctx, u, err)
-		}
-
-		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseWaitingForReady
-		u.Status.Nodes[i].Message = "waiting for reboot completion, target version, services, and cluster health"
-		if err := r.persistStatus(ctx, u); err != nil {
-			return err
-		}
-
-		if err := r.waitForNodeHealthy(ctx, u, i, nodeName, u.Status.Nodes[i].PreBootID, u.Status.Nodes[i].NodeIdentity, u.Status.Nodes[i].HardwareUUID, &targetVer); err != nil {
-			if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
-				return err
-			}
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = failureText(ctx, "post-upgrade verification", nodeName, err)
-			return r.persistFailure(ctx, u, err)
-		}
-
-		done := metav1.NewTime(r.now())
-		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSucceeded
-		u.Status.Nodes[i].CompletedAt = &done
-		u.Status.Nodes[i].Message = fmt.Sprintf("upgraded to %s", targetVer)
-		if err := r.persistStatus(ctx, u); err != nil {
+	for i := range u.Spec.Nodes {
+		if err := r.upgradeOSNode(ctx, u, i, u.Spec.UpgradeOS.Image, targetVer, rebootMode); err != nil {
 			return err
 		}
 	}
 
 	u.Status.CurrentNode = ""
 	u.Status.Message = fmt.Sprintf("upgraded %d node(s) to %s", len(u.Spec.Nodes), targetVer)
+	return nil
+}
+
+// upgradeOSNode runs UpgradeOS on u.Spec.Nodes[i]: pre-flight checks, the
+// fenced dispatch, and the post-boot proof. A node that is already dispatched
+// resumes without replay, and a Succeeded node is left alone.
+func (r *Reconciler) upgradeOSNode(ctx context.Context, u *v1alpha1.TalosUpgrade, i int, image string, targetVer talos.Semver, rebootMode v1alpha1.TalosRebootMode) error {
+	nodeName := u.Spec.Nodes[i]
+	if u.Status.Nodes[i].Phase == v1alpha1.TalosNodePhaseSucceeded {
+		return nil
+	}
+
+	// Dispatch fence: if UpgradeOS was already dispatched for this node
+	// before a controller restart or failed status write, NEVER replay the
+	// mutating RPC. Resume waiting if already in WaitingForReady, or verify
+	// read-only until the persisted deadline and fail closed if ambiguous.
+	if u.Status.Nodes[i].DispatchedAt != nil {
+		if err := r.resumeOrFailDispatchedNode(ctx, u, i, nodeName, &targetVer); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	// Re-verify live authorization before every node.
+	liveAuth, err := r.verifyLiveAuthorization(ctx, u)
+	if err != nil {
+		return err
+	}
+	endpoint, err := resolvePinnedNodeEndpoint(u, i, liveAuth, nodeName)
+	if err != nil {
+		return err
+	}
+	u.Status.CurrentNode = nodeName
+	u.Status.Nodes[i].Endpoint = endpoint
+	u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhasePreFlight
+	u.Status.Nodes[i].Message = "running pre-flight health checks"
+	if err := r.persistStatus(ctx, u); err != nil {
+		return err
+	}
+
+	if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
+		r.setPreFlightCondition(u, false, failureText(ctx, "pre-flight cluster health check", nodeName, err))
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = failureText(ctx, "pre-flight cluster health check", nodeName, err)
+		return r.persistFailure(ctx, u, err)
+	}
+
+	// Query current version and pre-reboot boot proof using os:reader only.
+	currentRaw, err := r.readNodeVersion(ctx, u, liveAuth, endpoint)
+	if err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
+		r.setPreFlightCondition(u, false, failureText(ctx, "read Talos version", nodeName, err))
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = failureText(ctx, "read Talos version", nodeName, err)
+		return r.persistFailure(ctx, u, err)
+	}
+	currentVer, err := talos.ParseSemver(currentRaw)
+	if err != nil {
+		r.setPreFlightCondition(u, false, failureText(ctx, "parse current Talos version", nodeName, err))
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = failureText(ctx, "parse current Talos version", nodeName, err)
+		return r.persistFailure(ctx, u, err)
+	}
+	if u.Status.CurrentVersion == "" {
+		u.Status.CurrentVersion = currentVer.String()
+	}
+	u.Status.Nodes[i].FromVersion = currentVer.String()
+	u.Status.Nodes[i].ToVersion = targetVer.String()
+
+	if err := talos.ValidateVersionStep(currentVer, targetVer, liveAuth.cfg.EffectiveMaxMinorStep(), liveAuth.cfg.EffectiveMaxVersion()); err != nil {
+		r.setPreFlightCondition(u, false, err.Error())
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = err.Error()
+		return r.persistFailure(ctx, u, err)
+	}
+
+	if currentVer.Compare(targetVer) == 0 {
+		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (already at %s)", nodeName, targetVer))
+		done := metav1.NewTime(r.now())
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSucceeded
+		u.Status.Nodes[i].CompletedAt = &done
+		u.Status.Nodes[i].Message = "already at target version"
+		if err := r.persistStatus(ctx, u); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	preProof, err := r.readNodeBootProof(ctx, u, liveAuth, endpoint)
+	if err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
+		r.setPreFlightCondition(u, false, failureText(ctx, "read boot proof", nodeName, err))
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = failureText(ctx, "read boot proof", nodeName, err)
+		return r.persistFailure(ctx, u, err)
+	}
+	if preProof.Identity == "" {
+		err := fmt.Errorf("empty node identity reported by %s (%s)", nodeName, endpoint)
+		r.setPreFlightCondition(u, false, err.Error())
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = err.Error()
+		return r.persistFailure(ctx, u, err)
+	}
+	if preProof.HardwareUUID == "" {
+		err := fmt.Errorf("empty hardware UUID reported by %s (%s)", nodeName, endpoint)
+		r.setPreFlightCondition(u, false, err.Error())
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = err.Error()
+		return r.persistFailure(ctx, u, err)
+	}
+	r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (%s -> %s)", nodeName, currentVer, targetVer))
+
+	// Re-verify live authorization right before persisting the dispatch
+	// fence and minting os:admin, failing closed if the approved endpoint
+	// drifted after pre-flight checks.
+	liveAuth, err = r.verifyLiveAuthorization(ctx, u)
+	if err != nil {
+		return err
+	}
+	finalEndpoint, err := resolvePinnedNodeEndpoint(u, i, liveAuth, nodeName)
+	if err != nil {
+		return err
+	}
+	if finalEndpoint != endpoint {
+		return fmt.Errorf("%w: endpoint for node %q changed between pre-flight (%s) and dispatch (%s)",
+			errRequestCancelled, nodeName, endpoint, finalEndpoint)
+	}
+	if err := r.checkMutualExclusion(ctx, u); err != nil {
+		return err
+	}
+
+	now := metav1.NewTime(r.now())
+	if _, err := r.recordBootLineage(ctx, u, nil, nodeName, talos.BootLineageEntry{
+		HardwareUUID:    preProof.HardwareUUID,
+		NodeIdentity:    preProof.Identity,
+		TalosUpgradeUID: u.UID,
+		Operation:       v1alpha1.TalosOperationUpgradeOS,
+		DispatchedAt:    now.UTC(),
+	}); err != nil {
+		return fmt.Errorf("%w: record boot lineage: %w", errStatusPersist, err)
+	}
+	u.Status.Nodes[i].Endpoint = endpoint
+	u.Status.Nodes[i].PreBootID = preProof.BootID
+	u.Status.Nodes[i].NodeIdentity = preProof.Identity
+	u.Status.Nodes[i].HardwareUUID = preProof.HardwareUUID
+	u.Status.Nodes[i].DispatchedAt = &now
+	u.Status.Nodes[i].WaitDeadline = r.dispatchWaitDeadline(now)
+	u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseUpgrading
+	u.Status.Nodes[i].StartedAt = &now
+	u.Status.Nodes[i].Message = fmt.Sprintf("upgrading %s -> %s", currentVer, targetVer)
+	u.Status.Message = fmt.Sprintf("upgrading node %s (%d/%d)", nodeName, i+1, len(u.Spec.Nodes))
+	if err := r.persistBootDispatch(ctx, u); err != nil {
+		return err
+	}
+
+	dispatched, err := r.callUpgradeOS(ctx, u, i, nodeName, liveAuth, endpoint, image, rebootMode)
+	if dispatched {
+		if pErr := r.settleBootLineage(ctx); pErr != nil {
+			return pErr
+		}
+	}
+	if err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if !dispatched {
+			clearMsg := "UpgradeOS RPC was not dispatched"
+			if errors.Is(err, errAwaitingValidation) {
+				clearMsg = "awaiting catalog validation before UpgradeOS dispatch"
+			}
+			if pErr := r.clearNotDispatchedFence(ctx, u, i, clearMsg); pErr != nil {
+				return pErr
+			}
+			if errors.Is(err, errAwaitingValidation) {
+				return err
+			}
+		}
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = failureText(ctx, "UpgradeOS RPC", nodeName, err)
+		return r.persistFailure(ctx, u, err)
+	}
+
+	u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseWaitingForReady
+	u.Status.Nodes[i].Message = "waiting for reboot completion, target version, services, and cluster health"
+	if err := r.persistStatus(ctx, u); err != nil {
+		return err
+	}
+
+	if err := r.waitForNodeHealthy(ctx, u, i, nodeName, u.Status.Nodes[i].PreBootID, u.Status.Nodes[i].NodeIdentity, u.Status.Nodes[i].HardwareUUID, &targetVer); err != nil {
+		if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
+			return err
+		}
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = failureText(ctx, "post-upgrade verification", nodeName, err)
+		return r.persistFailure(ctx, u, err)
+	}
+
+	done := metav1.NewTime(r.now())
+	u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSucceeded
+	u.Status.Nodes[i].CompletedAt = &done
+	u.Status.Nodes[i].Message = fmt.Sprintf("upgraded to %s", targetVer)
+	if err := r.persistStatus(ctx, u); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -2156,148 +2167,159 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 		mode = v1alpha1.TalosRebootModeDefault
 	}
 
-	for i, nodeName := range u.Spec.Nodes {
-		if u.Status.Nodes[i].Phase == v1alpha1.TalosNodePhaseSucceeded {
-			continue
-		}
-
-		if u.Status.Nodes[i].DispatchedAt != nil {
-			if err := r.resumeOrFailDispatchedNode(ctx, u, i, nodeName, nil); err != nil {
-				return err
-			}
-			continue
-		}
-
-		liveAuth, err := r.verifyLiveAuthorization(ctx, u)
-		if err != nil {
-			return err
-		}
-		endpoint, err := resolvePinnedNodeEndpoint(u, i, liveAuth, nodeName)
-		if err != nil {
-			return err
-		}
-		u.Status.CurrentNode = nodeName
-		u.Status.Nodes[i].Endpoint = endpoint
-		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhasePreFlight
-		u.Status.Nodes[i].Message = "running pre-flight health checks"
-		if err := r.persistStatus(ctx, u); err != nil {
-			return err
-		}
-
-		if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
-			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
-			if errors.Is(err, errRequestCancelled) {
-				return err
-			}
-			r.setPreFlightCondition(u, false, failureText(ctx, "pre-flight cluster health check", nodeName, err))
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = failureText(ctx, "pre-flight cluster health check", nodeName, err)
-			return r.persistFailure(ctx, u, err)
-		}
-
-		preProof, err := r.readNodeBootProof(ctx, u, liveAuth, endpoint)
-		if err != nil {
-			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
-			if errors.Is(err, errRequestCancelled) {
-				return err
-			}
-			r.setPreFlightCondition(u, false, failureText(ctx, "read boot proof", nodeName, err))
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = failureText(ctx, "read boot proof", nodeName, err)
-			return r.persistFailure(ctx, u, err)
-		}
-		if preProof.HardwareUUID == "" {
-			err := fmt.Errorf("empty hardware UUID reported by %s (%s)", nodeName, endpoint)
-			r.setPreFlightCondition(u, false, err.Error())
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
-			return r.persistFailure(ctx, u, err)
-		}
-		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy before rebooting %s", nodeName))
-
-		// Re-verify live authorization right before persisting the dispatch
-		// fence and minting os:operator, failing closed if the approved
-		// endpoint drifted after pre-flight checks.
-		liveAuth, err = r.verifyLiveAuthorization(ctx, u)
-		if err != nil {
-			return err
-		}
-		finalEndpoint, err := resolvePinnedNodeEndpoint(u, i, liveAuth, nodeName)
-		if err != nil {
-			return err
-		}
-		if finalEndpoint != endpoint {
-			return fmt.Errorf("%w: endpoint for node %q changed between pre-flight (%s) and dispatch (%s)",
-				errRequestCancelled, nodeName, endpoint, finalEndpoint)
-		}
-		if err := r.checkMutualExclusion(ctx, u); err != nil {
-			return err
-		}
-
-		now := metav1.NewTime(r.now())
-		u.Status.Nodes[i].Endpoint = endpoint
-		u.Status.Nodes[i].PreBootID = preProof.BootID
-		u.Status.Nodes[i].NodeIdentity = preProof.Identity
-		u.Status.Nodes[i].HardwareUUID = preProof.HardwareUUID
-		u.Status.Nodes[i].DispatchedAt = &now
-		u.Status.Nodes[i].WaitDeadline = r.dispatchWaitDeadline(now)
-		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseRebooting
-		u.Status.Nodes[i].StartedAt = &now
-		u.Status.Nodes[i].Message = fmt.Sprintf("rebooting (%s)", mode)
-		u.Status.Message = fmt.Sprintf("rebooting node %s (%d/%d)", nodeName, i+1, len(u.Spec.Nodes))
-		if err := r.persistStatus(ctx, u); err != nil {
-			return err
-		}
-
-		dispatched, err := r.callReboot(ctx, u, i, nodeName, liveAuth, endpoint, mode)
-		if err != nil {
-			err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
-			if !dispatched {
-				clearMsg := "Reboot RPC was not dispatched"
-				if errors.Is(err, errAwaitingValidation) {
-					clearMsg = "awaiting catalog validation before Reboot dispatch"
-				}
-				if pErr := r.clearNotDispatchedFence(ctx, u, i, clearMsg); pErr != nil {
-					return pErr
-				}
-				if errors.Is(err, errAwaitingValidation) {
-					return err
-				}
-			}
-			if errors.Is(err, errRequestCancelled) {
-				return err
-			}
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = failureText(ctx, "Reboot RPC", nodeName, err)
-			return r.persistFailure(ctx, u, err)
-		}
-
-		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseWaitingForReady
-		u.Status.Nodes[i].Message = "waiting for reboot completion, services, and cluster health"
-		if err := r.persistStatus(ctx, u); err != nil {
-			return err
-		}
-
-		if err := r.waitForNodeHealthy(ctx, u, i, nodeName, u.Status.Nodes[i].PreBootID, u.Status.Nodes[i].NodeIdentity, u.Status.Nodes[i].HardwareUUID, nil); err != nil {
-			if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
-				return err
-			}
-			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = failureText(ctx, "post-reboot verification", nodeName, err)
-			return r.persistFailure(ctx, u, err)
-		}
-
-		done := metav1.NewTime(r.now())
-		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSucceeded
-		u.Status.Nodes[i].CompletedAt = &done
-		u.Status.Nodes[i].Message = fmt.Sprintf("rebooted (%s)", mode)
-		if err := r.persistStatus(ctx, u); err != nil {
+	for i := range u.Spec.Nodes {
+		if err := r.rebootNode(ctx, u, i, mode); err != nil {
 			return err
 		}
 	}
 
 	u.Status.CurrentNode = ""
 	u.Status.Message = fmt.Sprintf("rebooted %d node(s) (%s)", len(u.Spec.Nodes), mode)
+	return nil
+}
+
+// rebootNode runs Reboot on u.Spec.Nodes[i]: pre-flight checks, the fenced
+// dispatch, and the post-boot proof. A node that is already dispatched resumes
+// without replay, and a Succeeded node is left alone.
+func (r *Reconciler) rebootNode(ctx context.Context, u *v1alpha1.TalosUpgrade, i int, mode v1alpha1.TalosRebootMode) error {
+	nodeName := u.Spec.Nodes[i]
+	if u.Status.Nodes[i].Phase == v1alpha1.TalosNodePhaseSucceeded {
+		return nil
+	}
+
+	if u.Status.Nodes[i].DispatchedAt != nil {
+		if err := r.resumeOrFailDispatchedNode(ctx, u, i, nodeName, nil); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	liveAuth, err := r.verifyLiveAuthorization(ctx, u)
+	if err != nil {
+		return err
+	}
+	endpoint, err := resolvePinnedNodeEndpoint(u, i, liveAuth, nodeName)
+	if err != nil {
+		return err
+	}
+	u.Status.CurrentNode = nodeName
+	u.Status.Nodes[i].Endpoint = endpoint
+	u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhasePreFlight
+	u.Status.Nodes[i].Message = "running pre-flight health checks"
+	if err := r.persistStatus(ctx, u); err != nil {
+		return err
+	}
+
+	if err := r.checkClusterHealth(ctx, u, liveAuth); err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
+		r.setPreFlightCondition(u, false, failureText(ctx, "pre-flight cluster health check", nodeName, err))
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = failureText(ctx, "pre-flight cluster health check", nodeName, err)
+		return r.persistFailure(ctx, u, err)
+	}
+
+	preProof, err := r.readNodeBootProof(ctx, u, liveAuth, endpoint)
+	if err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
+		r.setPreFlightCondition(u, false, failureText(ctx, "read boot proof", nodeName, err))
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = failureText(ctx, "read boot proof", nodeName, err)
+		return r.persistFailure(ctx, u, err)
+	}
+	if preProof.HardwareUUID == "" {
+		err := fmt.Errorf("empty hardware UUID reported by %s (%s)", nodeName, endpoint)
+		r.setPreFlightCondition(u, false, err.Error())
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = err.Error()
+		return r.persistFailure(ctx, u, err)
+	}
+	r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy before rebooting %s", nodeName))
+
+	// Re-verify live authorization right before persisting the dispatch
+	// fence and minting os:operator, failing closed if the approved
+	// endpoint drifted after pre-flight checks.
+	liveAuth, err = r.verifyLiveAuthorization(ctx, u)
+	if err != nil {
+		return err
+	}
+	finalEndpoint, err := resolvePinnedNodeEndpoint(u, i, liveAuth, nodeName)
+	if err != nil {
+		return err
+	}
+	if finalEndpoint != endpoint {
+		return fmt.Errorf("%w: endpoint for node %q changed between pre-flight (%s) and dispatch (%s)",
+			errRequestCancelled, nodeName, endpoint, finalEndpoint)
+	}
+	if err := r.checkMutualExclusion(ctx, u); err != nil {
+		return err
+	}
+
+	now := metav1.NewTime(r.now())
+	u.Status.Nodes[i].Endpoint = endpoint
+	u.Status.Nodes[i].PreBootID = preProof.BootID
+	u.Status.Nodes[i].NodeIdentity = preProof.Identity
+	u.Status.Nodes[i].HardwareUUID = preProof.HardwareUUID
+	u.Status.Nodes[i].DispatchedAt = &now
+	u.Status.Nodes[i].WaitDeadline = r.dispatchWaitDeadline(now)
+	u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseRebooting
+	u.Status.Nodes[i].StartedAt = &now
+	u.Status.Nodes[i].Message = fmt.Sprintf("rebooting (%s)", mode)
+	u.Status.Message = fmt.Sprintf("rebooting node %s (%d/%d)", nodeName, i+1, len(u.Spec.Nodes))
+	if err := r.persistStatus(ctx, u); err != nil {
+		return err
+	}
+
+	dispatched, err := r.callReboot(ctx, u, i, nodeName, liveAuth, endpoint, mode)
+	if err != nil {
+		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
+		if !dispatched {
+			clearMsg := "Reboot RPC was not dispatched"
+			if errors.Is(err, errAwaitingValidation) {
+				clearMsg = "awaiting catalog validation before Reboot dispatch"
+			}
+			if pErr := r.clearNotDispatchedFence(ctx, u, i, clearMsg); pErr != nil {
+				return pErr
+			}
+			if errors.Is(err, errAwaitingValidation) {
+				return err
+			}
+		}
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = failureText(ctx, "Reboot RPC", nodeName, err)
+		return r.persistFailure(ctx, u, err)
+	}
+
+	u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseWaitingForReady
+	u.Status.Nodes[i].Message = "waiting for reboot completion, services, and cluster health"
+	if err := r.persistStatus(ctx, u); err != nil {
+		return err
+	}
+
+	if err := r.waitForNodeHealthy(ctx, u, i, nodeName, u.Status.Nodes[i].PreBootID, u.Status.Nodes[i].NodeIdentity, u.Status.Nodes[i].HardwareUUID, nil); err != nil {
+		if errors.Is(err, errAwaitingValidation) || errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
+			return err
+		}
+		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[i].Message = failureText(ctx, "post-reboot verification", nodeName, err)
+		return r.persistFailure(ctx, u, err)
+	}
+
+	done := metav1.NewTime(r.now())
+	u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSucceeded
+	u.Status.Nodes[i].CompletedAt = &done
+	u.Status.Nodes[i].Message = fmt.Sprintf("rebooted (%s)", mode)
+	if err := r.persistStatus(ctx, u); err != nil {
+		return err
+	}
 	return nil
 }
 
