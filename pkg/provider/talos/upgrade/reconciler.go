@@ -903,6 +903,32 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		case errors.Is(err, errAwaitingValidation):
 			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
 		case errors.Is(err, errRequestCancelled):
+			var expiredErr *grantExpiredError
+			if errors.As(err, &expiredErr) {
+				if idx, ok := talos.PendingResumeVerificationNode(&u); ok {
+					grantExpiry := expiredErr.expiresAt
+					if grantExpiry.IsZero() && u.Status.ExpiresAt != nil {
+						grantExpiry = u.Status.ExpiresAt.Time
+					}
+					deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
+					if evaluateResumeCutoff(r.now(), deadline, grantExpiry) == resumeCutoffWaitDeadline {
+						msg := r.resumeDeadlineFailedMessage(&u.Status.Nodes[idx], deadline, nil)
+						u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
+						u.Status.Nodes[idx].Message = msg
+						logger.Info("failing TalosUpgrade after verification wait deadline passed before grant expiry",
+							"node", u.Status.Nodes[idx].Name,
+							"waitDeadline", deadline.UTC().Format(time.RFC3339),
+							"grantExpiry", grantExpiry.UTC().Format(time.RFC3339))
+						if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, msg); fErr != nil {
+							if errors.Is(fErr, errStaleStatusWrite) {
+								return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+							}
+							return ctrl.Result{}, fErr
+						}
+						return ctrl.Result{}, nil
+					}
+				}
+			}
 			logger.Info("cancelling TalosUpgrade", "reason", err.Error())
 			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, err.Error()); fErr != nil {
 				if errors.Is(fErr, errStaleStatusWrite) {
@@ -2069,6 +2095,9 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 			announced = true
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		now = r.now()
 		if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
 			return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
@@ -2085,16 +2114,25 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 		}
 	}
 
-	msg := fmt.Sprintf("ambiguous dispatch outcome on node %s (dispatchedAt %s): refusing to replay operation",
-		nodeName, u.Status.Nodes[idx].DispatchedAt.UTC().Format(time.RFC3339))
-	if lastErr != nil {
-		msg = truncateMessage(fmt.Sprintf("%s; not verified by %s: %v", msg, deadline.UTC().Format(time.RFC3339), lastErr))
-	} else if u.Status.Nodes[idx].PreBootID != "" && !r.now().Before(deadline) {
-		msg = truncateMessage(fmt.Sprintf("%s; wait deadline %s passed", msg, deadline.UTC().Format(time.RFC3339)))
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	msg := r.resumeDeadlineFailedMessage(&u.Status.Nodes[idx], deadline, lastErr)
 	u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 	u.Status.Nodes[idx].Message = msg
 	return r.persistFailure(ctx, u, errors.New(msg))
+}
+
+func (r *Reconciler) resumeDeadlineFailedMessage(n *v1alpha1.TalosUpgradeNodeStatus, deadline time.Time, lastErr error) string {
+	msg := fmt.Sprintf("ambiguous dispatch outcome on node %s (dispatchedAt %s): refusing to replay operation",
+		n.Name, n.DispatchedAt.UTC().Format(time.RFC3339))
+	if lastErr != nil {
+		return truncateMessage(fmt.Sprintf("%s; not verified by %s: %v", msg, deadline.UTC().Format(time.RFC3339), lastErr))
+	}
+	if n.PreBootID != "" && !r.now().Before(deadline) {
+		return truncateMessage(fmt.Sprintf("%s; wait deadline %s passed", msg, deadline.UTC().Format(time.RFC3339)))
+	}
+	return msg
 }
 
 func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, _ *authorizedContext) error {

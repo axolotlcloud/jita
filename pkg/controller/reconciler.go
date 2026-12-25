@@ -208,7 +208,7 @@ func (r *AccessRequestReconciler) revokeAndTerminate(
 	reason, msg string,
 ) (ctrl.Result, error) {
 	r.recordForcedRevoke(ar.UID, phase, reason, msg)
-	if err := r.rollbackRevoke(ctx, p, ar); err != nil {
+	if err := r.rollbackRevoke(provider.WithRevokePhase(ctx, phase), p, ar); err != nil {
 		r.persistRevocationDueFallback(ctx, ar)
 		return ctrl.Result{}, err
 	}
@@ -2061,7 +2061,7 @@ func (r *AccessRequestReconciler) reconcileTerminal(ctx context.Context, ar *v1a
 	if ar.Status.Provider == p.Name() {
 		grantRef = ar.Status.GrantRef
 	}
-	if err := r.revokeWithRef(ctx, p, ar, grantRef); err != nil {
+	if err := r.revokeWithRef(provider.WithRevokePhase(ctx, ar.Status.Phase), p, ar, grantRef); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.clearGrantIntent(ar.UID)

@@ -12,12 +12,16 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/controller"
+	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
@@ -86,6 +90,51 @@ func rebootResumeFixture(t *testing.T) (client.Client, *v1alpha1.TalosUpgrade, *
 	clk := &steppingClock{now: baseTime}
 	rec.Clock = clk.Now
 	return fc, tu, ac, cluster, rec, clk
+}
+
+func rebootResumeProviderFixture(
+	t *testing.T,
+	onRevoke func(rec *Reconciler, upgradeUID, arUID types.UID),
+) (client.Client, *v1alpha1.TalosUpgrade, *v1alpha1.AccessRequest, *controller.AccessRequestReconciler, *talos.Provider, *fakeTalosCluster, *Reconciler, *steppingClock) {
+	t.Helper()
+	fc, tu, ar, _, _, cluster, rec, baseTime := setupFixture(t, fixtureOpts{
+		operation: v1alpha1.TalosOperationReboot,
+		nodes:     []string{"cp-1"},
+		reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+		grantCfg: map[string]any{
+			"mode":      "controller",
+			"operation": "Reboot",
+			"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+		},
+	})
+	if err := rbacv1.AddToScheme(fc.Scheme()); err != nil {
+		t.Fatal(err)
+	}
+	clk := &steppingClock{now: baseTime}
+	rec.Clock = clk.Now
+
+	revokeHook := rec.Cancel
+	if onRevoke != nil {
+		revokeHook = func(upgradeUID, arUID types.UID) {
+			onRevoke(rec, upgradeUID, arUID)
+		}
+	}
+	tp := &talos.Provider{
+		Client:                fc,
+		APIReader:             fc,
+		Clock:                 clk.Now,
+		OnRevokeUpgrade:       revokeHook,
+		OnCancelActiveUpgrade: rec.CancelActiveOnly,
+	}
+	arRec := &controller.AccessRequestReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Providers: []provider.Provider{tp},
+		Clock:     clk.Now,
+	}
+	rec.GrantVerifier = arRec
+	rec.TalosProvider = tp
+	return fc, tu, ar, arRec, tp, cluster, rec, clk
 }
 
 // seedDispatched writes a Running status whose only node was dispatched at
@@ -655,6 +704,175 @@ func TestResumeDispatchedNodeVerifiesUntilDeadline(t *testing.T) {
 		}
 		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseFailed || !talos.HasActiveFence(&got) {
 			t.Fatalf("waitDeadline expiry during reauthorization must fail closed with fence held, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("revocation during progress write before waitDeadline cancels without marking node Failed", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		rec.PollInterval = time.Millisecond
+		start := clk.Now()
+		// waitDeadline is at +10m; grant expires at +30m.
+		deadline := start.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		hookClient := &resumeHookClient{
+			Client: fc,
+			onStatusUpdate: func(obj client.Object) {
+				if u, ok := obj.(*v1alpha1.TalosUpgrade); ok && len(u.Status.Nodes) > 0 &&
+					strings.Contains(u.Status.Nodes[0].Message, "verifying dispatched outcome read-only until") {
+					// Cancel runs before waitDeadline while the progress write is in flight,
+					// and the write returns after waitDeadline but before grant expiry.
+					rec.Cancel(tu.UID, tu.Status.AccessRequestUID)
+					clk.Advance(2 * time.Minute)
+				}
+			},
+		}
+		rec.Client = hookClient
+		rec.APIReader = hookClient
+
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			clk.Advance(9 * time.Minute)
+			return NodeBootProof{}, errNodeDown
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled when revoked during progress write, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting || !talos.HasActiveFence(&got) {
+			t.Fatalf("revocation during progress write must keep the fence and leave the node unjudged (not Failed), got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("provider natural expiry after earlier waitDeadline fails closed when AccessRequestReconciler runs first", func(t *testing.T) {
+		fc, tu, ar, arRec, _, cluster, rec, clk := rebootResumeProviderFixture(t, nil)
+		baseTime := clk.Now()
+
+		// waitDeadline is at +10m; grant expires at +30m.
+		deadline := baseTime.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, baseTime, &deadline)
+
+		// Advance past both cutoffs and let AccessRequestReconciler expire the grant
+		// before the TalosUpgrade reconciler runs.
+		clk.Advance(35 * time.Minute)
+		if _, err := arRec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+			t.Fatalf("AccessRequestReconciler.Reconcile: %v", err)
+		}
+		var gotAR v1alpha1.AccessRequest
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(ar), &gotAR); err != nil {
+			t.Fatal(err)
+		}
+		if gotAR.Status.Phase != v1alpha1.PhaseExpired {
+			t.Fatalf("expected AccessRequest Expired, got %s", gotAR.Status.Phase)
+		}
+
+		// TalosUpgrade reconciler owns the cutoff decision and must report Failed.
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed when waitDeadline elapsed before natural grant expiry, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseFailed || !talos.HasActiveFence(&got) {
+			t.Fatalf("expected node Failed with fence held, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("provider natural expiry during delayed resume loop after earlier waitDeadline fails closed", func(t *testing.T) {
+		fc, tu, ar, arRec, _, cluster, rec, clk := rebootResumeProviderFixture(t, nil)
+		baseTime := clk.Now()
+		rec.PollInterval = time.Millisecond
+
+		// waitDeadline is at +10m; grant expires at +30m.
+		deadline := baseTime.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, baseTime, &deadline)
+
+		// First probe fails at +9m; while the progress write is in flight, time
+		// advances past both cutoffs and AccessRequestReconciler expires the grant.
+		hookClient := &resumeHookClient{
+			Client: fc,
+			onStatusUpdate: func(obj client.Object) {
+				if u, ok := obj.(*v1alpha1.TalosUpgrade); ok && len(u.Status.Nodes) > 0 &&
+					strings.Contains(u.Status.Nodes[0].Message, "verifying dispatched outcome read-only until") {
+					clk.Advance(25 * time.Minute)
+					if _, err := arRec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+						t.Errorf("AccessRequestReconciler.Reconcile: %v", err)
+					}
+				}
+			},
+		}
+		rec.Client = hookClient
+		rec.APIReader = hookClient
+
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			clk.Advance(9 * time.Minute)
+			return NodeBootProof{}, errNodeDown
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed when natural expiry ran after earlier waitDeadline during resume loop, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseFailed || !talos.HasActiveFence(&got) {
+			t.Fatalf("expected node Failed with fence held, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("provider natural expiry before waitDeadline cancels with fence held and node unjudged", func(t *testing.T) {
+		fc, tu, ar, arRec, _, cluster, rec, clk := rebootResumeProviderFixture(t, nil)
+		baseTime := clk.Now()
+
+		// Grant expires at +30m; waitDeadline is later at +40m.
+		deadline := baseTime.Add(40 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, baseTime, &deadline)
+
+		clk.Advance(35 * time.Minute)
+		if _, err := arRec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+			t.Fatalf("AccessRequestReconciler.Reconcile: %v", err)
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled when natural grant expiry preceded waitDeadline, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting || !talos.HasActiveFence(&got) {
+			t.Fatalf("expected node unjudged with fence held, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("explicit release still cancels immediately via provider Revoke even with pending resume verification", func(t *testing.T) {
+		var cancelCalls int
+		fc, tu, ar, arRec, _, cluster, _, clk := rebootResumeProviderFixture(t, func(rec *Reconciler, upgradeUID, arUID types.UID) {
+			cancelCalls++
+			rec.Cancel(upgradeUID, arUID)
+		})
+		baseTime := clk.Now()
+
+		deadline := baseTime.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, baseTime, &deadline)
+
+		ar.Spec.Released = true
+		if err := fc.Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := arRec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+			t.Fatalf("AccessRequestReconciler.Reconcile: %v", err)
+		}
+		if cancelCalls != 1 {
+			t.Fatalf("expected immediate OnRevokeUpgrade on explicit release, got %d calls", cancelCalls)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled on explicit release, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting || !talos.HasActiveFence(&got) {
+			t.Fatalf("expected node unjudged with fence held on explicit release, got %+v", got.Status.Nodes[0])
 		}
 		assertNoMutatingRPC(t, cluster)
 	})

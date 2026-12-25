@@ -792,6 +792,16 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 		return nil
 	}
 
+	// Natural expiry while a per-node operation is awaiting read-only resume
+	// verification defers the terminal outcome to the TalosUpgrade reconciler,
+	// which owns comparing waitDeadline against grant expiry. Explicit
+	// revocation, release, or deletion still cancels immediately below.
+	if isNaturalExpiryRevoke(ctx, req) {
+		if _, ok := PendingResumeVerificationNode(&tu); ok {
+			return nil
+		}
+	}
+
 	if p.OnRevokeUpgrade != nil && req.UID != "" {
 		p.OnRevokeUpgrade(tu.UID, req.UID)
 	}
@@ -824,6 +834,13 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 		return err
 	}
 	return nil
+}
+
+func isNaturalExpiryRevoke(ctx context.Context, req *v1alpha1.AccessRequest) bool {
+	if phase, ok := provider.RevokePhase(ctx); ok {
+		return phase == v1alpha1.PhaseExpired
+	}
+	return req != nil && req.Status.Phase == v1alpha1.PhaseExpired
 }
 
 func (p *Provider) isActiveController(ctx context.Context, gctx provider.GrantContext, cfg GrantConfig) (bool, error) {
