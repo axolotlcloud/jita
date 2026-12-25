@@ -208,6 +208,17 @@ func TestNodeMaintenanceOverlayRBAC(t *testing.T) {
 			continue
 		}
 		kinds[u.GetKind()]++
+		wave := u.GetAnnotations()["argocd.argoproj.io/sync-wave"]
+		switch u.GetKind() {
+		case "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding":
+			if wave != "-1" {
+				t.Fatalf("%s %s must sync before drain RBAC and prune after it, got wave %q", u.GetKind(), u.GetName(), wave)
+			}
+		case "RoleBinding", "ClusterRoleBinding":
+			if u.GetName() != "jita-talos-provider-node-maintenance" && wave != "2" {
+				t.Fatalf("%s %s must sync after admission and prune before it, got wave %q", u.GetKind(), u.GetName(), wave)
+			}
+		}
 		if u.GetKind() == "ServiceAccount" {
 			if v, _, _ := unstructured.NestedBool(u.Object, "automountServiceAccountToken"); v || u.GetName() != NodeDrainServiceAccountName || u.GetNamespace() != NodeDrainServiceAccountNamespace {
 				t.Fatalf("unexpected ServiceAccount %s/%s (automount must be false)", u.GetNamespace(), u.GetName())

@@ -40,7 +40,7 @@ var vmimGVR = schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", R
 const drainPolicyDenial = "ValidatingAdmissionPolicy 'jita-talos-node-drain'"
 
 // applyRendered creates every object in a rendered manifest stream.
-func applyRendered(t *testing.T, ctx context.Context, dyn dynamic.Interface, mapper func(schema.GroupVersionKind) schema.GroupVersionResource, raw []byte) {
+func applyRendered(t *testing.T, ctx context.Context, dyn dynamic.Interface, raw []byte, include func(*unstructured.Unstructured) bool) {
 	t.Helper()
 	dec := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
 	for {
@@ -51,10 +51,10 @@ func applyRendered(t *testing.T, ctx context.Context, dyn dynamic.Interface, map
 			}
 			t.Fatalf("decode rendered manifest: %v", err)
 		}
-		if len(u.Object) == 0 {
+		if len(u.Object) == 0 || !include(&u) {
 			continue
 		}
-		gvr := mapper(u.GroupVersionKind())
+		gvr := renderedGVR(u.GroupVersionKind())
 		var ri dynamic.ResourceInterface = dyn.Resource(gvr)
 		if ns := u.GetNamespace(); ns != "" {
 			ri = dyn.Resource(gvr).Namespace(ns)
@@ -120,7 +120,7 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 	}
 	adminCS := kubernetes.NewForConfigOrDie(cfg)
 	adminDyn := dynamic.NewForConfigOrDie(cfg)
-	for _, ns := range []string{"jita", "jita-system", "devbox", "rook-ceph", "kube-system"} {
+	for _, ns := range []string{"jita", "jita-system", "devbox", "rook-ceph", "kube-system", "monitoring"} {
 		if err := admin.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil && !apierrors.IsAlreadyExists(err) {
 			t.Fatal(err)
 		}
@@ -130,8 +130,30 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 		filepath.Join(deployRoot, "rbac", "controller_rbac.yaml"),
 		filepath.Join(deployRoot, "providers", "talos", "rbac.yaml"),
 		filepath.Join(deployRoot, "providers", "talos", "validatingadmissionpolicy.yaml"),
+		filepath.Join(deployRoot, "providers", "talos", "maintenance-check", "rbac.yaml"),
 	)
-	applyRendered(t, ctx, adminDyn, renderedGVR, renderKustomizeDir(t, filepath.Join(deployRoot, "providers", "talos", "node-maintenance")))
+	waveTwo := func(obj *unstructured.Unstructured) bool {
+		return obj.GetAnnotations()["argocd.argoproj.io/sync-wave"] == "2"
+	}
+	overlay := renderKustomizeDir(t, filepath.Join(deployRoot, "providers", "talos", "node-maintenance"))
+	applyRendered(t, ctx, adminDyn, overlay, func(obj *unstructured.Unstructured) bool { return !waveTwo(obj) })
+	accessAllowed := func(user string, attr authzv1.ResourceAttributes) bool {
+		t.Helper()
+		sar, err := adminCS.AuthorizationV1().SubjectAccessReviews().Create(ctx, &authzv1.SubjectAccessReview{
+			Spec: authzv1.SubjectAccessReviewSpec{User: user, ResourceAttributes: &attr},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sar.Status.Allowed
+	}
+	const providerUsername = "system:serviceaccount:jita-system:jita-talos-provider"
+	impersonate := authzv1.ResourceAttributes{Verb: "impersonate", Resource: "serviceaccounts", Namespace: NodeDrainServiceAccountNamespace, Name: NodeDrainServiceAccountName}
+	patch := authzv1.ResourceAttributes{Verb: "patch", Resource: "nodes"}
+	if accessAllowed(providerUsername, impersonate) || accessAllowed(NodeDrainUsername, patch) {
+		t.Fatal("admission rollout phase installed drain access early")
+	}
+	applyRendered(t, ctx, adminDyn, overlay, waveTwo)
 	for _, sa := range []struct{ ns, name string }{
 		{"jita-system", "jita-talos-provider"},
 		{"jita-system", "jita-controller"},
@@ -362,6 +384,7 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 			msg  string
 		}{
 			"label":                             {"n-free", types.JSONPatchType, jsonPatch(cordon, mark, `{"op":"add","path":"/metadata/labels/x","value":"y"}`), "may change only"},
+			"generateName":                      {"n-free", types.JSONPatchType, jsonPatch(cordon, mark, `{"op":"add","path":"/metadata/generateName","value":"changed-"}`), "may change only"},
 			"other annotation":                  {"n-free", types.JSONPatchType, jsonPatch(cordon, mark, `{"op":"add","path":"/metadata/annotations/x","value":"y"}`), "may change only"},
 			"remove annotation":                 {"n-free", types.JSONPatchType, jsonPatch(cordon, mark, `{"op":"remove","path":"/metadata/annotations/keep"}`), "may change only"},
 			"taint":                             {"n-free", types.JSONPatchType, jsonPatch(cordon, mark, `{"op":"add","path":"/spec/taints","value":[{"key":"k","effect":"NoExecute"}]}`), "may change only"},
@@ -387,6 +410,16 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 			if err := patchNode(drainCS, tc.node, tc.pt, tc.body); !isDrainPolicyDenial(err, tc.msg) {
 				t.Errorf("node %s: want policy denial %q, got %v", name, tc.msg, err)
 			}
+		}
+		owned := mkNode("n-ssa", false, "")
+		// Taking ownership of an unchanged label must not ride along with a
+		// valid transition. Dry-run ensures this fixture is never modified.
+		ssa := fmt.Sprintf(`{"apiVersion":"v1","kind":"Node","metadata":{"name":%q,"labels":{"role":"worker"},"annotations":{"jita.axolotl.cloud/maintenance-cordon":%q}},"spec":{"unschedulable":true}}`, owned.Name, runUID)
+		force := true
+		if _, err := drainCS.CoreV1().Nodes().Patch(ctx, owned.Name, types.ApplyPatchType, []byte(ssa), metav1.PatchOptions{
+			FieldManager: NodeDrainServiceAccountName, Force: &force, DryRun: []string{metav1.DryRunAll},
+		}); !isDrainPolicyDenial(err, "may not change ownership of unrelated") {
+			t.Errorf("SSA cordon claiming existing label ownership: want policy denial, got %v", err)
 		}
 		if _, err := drainCS.CoreV1().Nodes().Patch(ctx, "n-free", types.MergePatchType, []byte(`{"status":{"capacity":{"pods":"1"}}}`), metav1.PatchOptions{}, "status"); !isDrainPolicyDenial(err, "may only cordon or uncordon") {
 			t.Errorf("nodes/status: want policy denial, got %v", err)
@@ -510,6 +543,9 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 			edit(m)
 			return m
 		}
+		labels := func(edit func(map[string]any)) map[string]any {
+			return meta(func(m map[string]any) { edit(m["labels"].(map[string]any)) })
+		}
 		vmimDenials := map[string]*unstructured.Unstructured{
 			"wrong generateName": vmim(meta(func(m map[string]any) { m["generateName"] = "kubevirt-evacuation-" }), map[string]any{"vmiName": "devbox"}),
 			"fixed name": vmim(meta(func(m map[string]any) {
@@ -523,6 +559,13 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 			"sendTo":                  vmim(kubevirtMeta(), map[string]any{"vmiName": "devbox", "sendTo": map[string]any{"connectURL": "x"}}),
 			"receive":                 vmim(kubevirtMeta(), map[string]any{"vmiName": "devbox", "receive": map[string]any{"migrationID": "x"}}),
 			"priority":                vmim(kubevirtMeta(), map[string]any{"vmiName": "devbox", "priority": "system-critical"}),
+			"extra label":             vmim(labels(func(l map[string]any) { l["unrelated"] = "value" }), map[string]any{"vmiName": "devbox"}),
+			"selector mismatch":       vmim(labels(func(l map[string]any) { l[nodeDrainVMILabel] = "other" }), map[string]any{"vmiName": "devbox"}),
+			"missing run ID":          vmim(labels(func(l map[string]any) { delete(l, nodeDrainRunLabel) }), map[string]any{"vmiName": "devbox"}),
+			"invalid run ID":          vmim(labels(func(l map[string]any) { l[nodeDrainRunLabel] = "not-a-uid" }), map[string]any{"vmiName": "devbox"}),
+			"unrelated annotation": vmim(meta(func(m map[string]any) {
+				m["annotations"] = map[string]any{"some.example/controller": "ignore"}
+			}), map[string]any{"vmiName": "devbox"}),
 			"ownerReferences": vmim(meta(func(m map[string]any) {
 				m["ownerReferences"] = []any{map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "name": "x", "uid": runUID}}
 			}), map[string]any{"vmiName": "devbox"}),
@@ -539,7 +582,7 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 			t.Fatalf("clean VMIM create: %v", err)
 		}
 		// Also without KubeVirt's webhook, as a cluster without it sends it.
-		if err := createVMIM(drainDyn, "devbox", vmim(map[string]any{"generateName": "jita-maint-migrate-"}, map[string]any{"vmiName": "devbox"})); err != nil {
+		if err := createVMIM(drainDyn, "devbox", vmim(meta(func(m map[string]any) { delete(m, "finalizers") }), map[string]any{"vmiName": "devbox"})); err != nil {
 			t.Fatalf("clean VMIM create without KubeVirt's mutations: %v", err)
 		}
 		list, err := adminDyn.Resource(vmimGVR).Namespace("devbox").List(ctx, metav1.ListOptions{})
@@ -554,8 +597,7 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 		if _, err := drainDyn.Resource(vmimGVR).Namespace("devbox").Update(ctx, &created, metav1.UpdateOptions{}); !isDrainPolicyDenial(err, "may only cordon or uncordon") {
 			t.Errorf("VMIM update: want policy denial, got %v", err)
 		}
-		vmi := map[string]any{"apiVersion": "kubevirt.io/v1", "kind": "VirtualMachineInstanceMigration", "metadata": map[string]any{"generateName": "jita-maint-migrate-"}, "spec": map[string]any{"vmiName": "devbox"}}
-		if _, err := drainDyn.Resource(vmimGVR).Namespace("devbox").Create(ctx, &unstructured.Unstructured{Object: vmi}, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}); err != nil {
+		if _, err := drainDyn.Resource(vmimGVR).Namespace("devbox").Create(ctx, vmim(kubevirtMeta(), map[string]any{"vmiName": "devbox"}), metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}); err != nil {
 			t.Fatalf("dry-run VMIM create: %v", err)
 		}
 	})
@@ -690,16 +732,25 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 		}
 	})
 
-	// ---- 5. The mint on the real API server. ----
-	t.Run("mint", func(t *testing.T) {
+	// ---- 5. The guarded writer on the real API server. ----
+	t.Run("writer", func(t *testing.T) {
+		node := mkNode("cp-1", false, "")
+		other := mkNode("n-mint-other", false, "")
+		providerReader, err := client.New(providerCfg, client.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatal(err)
+		}
 		grant := v1alpha1.CatalogGrant{
 			Name: "talos-node-maintenance", Provider: talos.ProviderName, Target: v1alpha1.TargetRequired,
 			DefaultDuration: metav1.Duration{Duration: 90 * time.Minute}, MaxDuration: metav1.Duration{Duration: 2 * time.Hour},
 			Config: makeRawJSON(t, map[string]any{
 				"mode": "controller", "operation": "NodeMaintenance",
-				"endpoints":       map[string]string{"cp-1": "10.0.0.1:50000"},
-				"maintenance":     map[string]any{"prometheus": map[string]any{}, "minMemAvailableGiB": 15},
-				"nodeMaintenance": map[string]any{"allowedActions": []string{"Reboot"}},
+				"endpoints":   map[string]string{"cp-1": "10.0.0.1:50000"},
+				"maintenance": map[string]any{"prometheus": map[string]any{}, "minMemAvailableGiB": 15},
+				"nodeMaintenance": map[string]any{
+					"allowedActions": []string{"Reboot"},
+					"allowedVMIs":    []map[string]string{{"namespace": "devbox", "name": "devbox"}},
+				},
 			}),
 		}
 		parsed, err := talos.ParseConfig(grant)
@@ -707,6 +758,17 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 			t.Fatal(err)
 		}
 		tu := nodeMaintenanceTU("nm")
+		tu.UID = ""
+		tu.Spec.Requester = v1alpha1.ServiceAccountReference{Namespace: devboxPod.Namespace, Name: "devbox"}
+		sa, err := adminCS.CoreV1().ServiceAccounts(devboxPod.Namespace).Get(ctx, "devbox", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tu.Spec.RequesterUID = string(sa.UID)
+		requester := clientAs(t, cfg, scheme, "system:serviceaccount:devbox:devbox", tu.Spec.RequesterUID, "system:masters")
+		if err := requester.Create(ctx, tu); err != nil {
+			t.Fatal(err)
+		}
 		plan, err := talos.ComputeUpgradePlan(tu, parsed)
 		if err != nil {
 			t.Fatal(err)
@@ -714,7 +776,12 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 		tu.Status = v1alpha1.TalosUpgradeStatus{
 			Phase: v1alpha1.TalosUpgradePhaseRunning, AccessRequestName: "ar-1", AccessRequestUID: "ar-uid-1",
 			ApprovedPlanDigest: plan.Digest, ApprovedEndpoints: plan.Endpoints, ApprovedEtcdEndpoints: plan.EtcdEndpoints,
-			NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepCordon}}},
+			NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{
+				Name: node.Name, Step: v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, KubeNodeUID: node.UID,
+			}}},
+		}
+		if err := providerReader.Status().Update(ctx, tu); err != nil {
+			t.Fatal(err)
 		}
 		expiresAt := time.Now().Add(time.Hour)
 		verifier := stubLiveGrantVerifier{fn: func(context.Context, client.ObjectKey, types.UID, provider.Provider) (controller.LiveGrantVerification, error) {
@@ -733,36 +800,162 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 		rec := func(kc *rest.Config, pod *corev1.Pod) *Reconciler {
 			return &Reconciler{
 				KubeConfig: kc, UpgradeNamespace: "jita", GrantVerifier: verifier, ValidationWaitTimeout: 50 * time.Millisecond,
+				APIReader:       providerReader,
 				NodeMaintenance: true,
 				ProviderPod:     &maintenance.PodIdentity{Namespace: pod.Namespace, Name: pod.Name, UID: string(pod.UID)},
 			}
 		}
-		mint := func(r *Reconciler) (*rest.Config, error) {
-			return r.mintNodeDrainConfig(ctx, tu, "cp-1", v1alpha1.TalosNodeMaintenanceStepCordon, expiresAt)
+		mint := func(r *Reconciler) (*nodeDrainWriter, error) {
+			return r.newNodeDrainWriter(ctx, tu, node.Name, tu.Status.NodeMaintenance.Nodes[0].Step, expiresAt)
+		}
+		setStep := func(step v1alpha1.TalosNodeMaintenanceStep) {
+			t.Helper()
+			tu.Status.NodeMaintenance.Nodes[0].Step = step
+			if err := providerReader.Status().Update(ctx, tu); err != nil {
+				t.Fatal(err)
+			}
 		}
 
-		// Wait for the restored binding, then mint and cordon with the result.
-		mkNode("n-mint", false, "")
-		var drain *rest.Config
+		// Digests matching is not enough: wait for the real dry-run denial.
+		var writer *nodeDrainWriter
 		deadline := time.Now().Add(30 * time.Second)
-		for i := 0; ; i++ {
-			drain, err = mint(rec(providerCfg, providerPod))
-			if err != nil {
-				t.Fatalf("mint as the provider: %v", err)
-			}
-			err = patchNode(kubernetes.NewForConfigOrDie(drain), "n-mint", types.MergePatchType, []byte(fmt.Sprintf(`{"metadata":{"labels":{"probe":"p%d"}}}`, i)))
-			if isDrainPolicyDenial(err, "may change only") {
+		for {
+			writer, err = mint(rec(providerCfg, providerPod))
+			if err == nil {
 				break
 			}
-			if (err != nil && !isDrainPolicyDenial(err, "")) || time.Now().After(deadline) {
+			if !strings.Contains(err.Error(), "admission is not ready") || time.Now().After(deadline) {
 				t.Fatalf("restored drain policy not enforced: %v", err)
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		if err := patchNode(kubernetes.NewForConfigOrDie(drain), "n-mint", types.MergePatchType,
-			[]byte(`{"spec":{"unschedulable":true},"metadata":{"annotations":{"jita.axolotl.cloud/maintenance-cordon":"`+runUID+`"}}}`)); err != nil {
-			t.Fatalf("cordon with a minted drain config: %v", err)
+		vmiResource := adminDyn.Resource(nodeDrainKubeVirtVersion.WithResource("virtualmachineinstances")).Namespace("devbox")
+		createVMI := func(name, placement string) *unstructured.Unstructured {
+			t.Helper()
+			vmi, err := vmiResource.Create(ctx, &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "kubevirt.io/v1", "kind": "VirtualMachineInstance",
+				"metadata": map[string]any{"name": name},
+				"status": map[string]any{"nodeName": placement, "phase": "Running",
+					"conditions": []any{map[string]any{"type": "LiveMigratable", "status": "True"}}},
+			}}, metav1.CreateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return vmi
 		}
+		vmi := createVMI("devbox", other.Name)
+		vmiKey := client.ObjectKeyFromObject(vmi)
+		if _, err := writer.createMigration(vmiKey, vmi.GetUID()); err == nil || !strings.Contains(err.Error(), "not live-migratable on Node cp-1") {
+			t.Fatalf("migrated an approved VMI from another Node: %v", err)
+		}
+		if err := unstructured.SetNestedField(vmi.Object, node.Name, "status", "nodeName"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := vmiResource.Update(ctx, vmi, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		unapproved := createVMI("not-approved", node.Name)
+		if _, err := writer.createMigration(client.ObjectKeyFromObject(unapproved), unapproved.GetUID()); err == nil || !strings.Contains(err.Error(), "not in the approved") {
+			t.Fatalf("migrated an unapproved VMI: %v", err)
+		}
+		migration, err := writer.createMigration(vmiKey, vmi.GetUID())
+		if err != nil {
+			t.Fatalf("create migration: %v", err)
+		}
+		ref := &v1alpha1.TalosNodeMaintenanceMigration{Namespace: vmiKey.Namespace, Name: migration.GetName(), VMIName: vmiKey.Name, UID: migration.GetUID()}
+		tu.Status.NodeMaintenance.Nodes[0].Migration = ref
+		setStep(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs)
+		if got, err := writer.resumeMigration(); err != nil || got.GetUID() != ref.UID {
+			t.Fatalf("resume migration: %v, %v", got, err)
+		}
+		labels := migration.GetLabels()
+		labels[nodeDrainRunLabel] = runUID
+		migration.SetLabels(labels)
+		if _, err := adminDyn.Resource(vmimGVR).Namespace(vmiKey.Namespace).Update(ctx, migration, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.resumeMigration(); err == nil || !strings.Contains(err.Error(), "does not match the recorded UID, VMI") {
+			t.Fatalf("resumed a migration with a different run label: %v", err)
+		}
+
+		setStep(v1alpha1.TalosNodeMaintenanceStepCordon)
+		writer, err = mint(rec(providerCfg, providerPod))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.cordon(); err != nil {
+			t.Fatalf("cordon with the guarded writer: %v", err)
+		}
+		readNode := func(name string) *corev1.Node {
+			t.Helper()
+			got, err := adminCS.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		if got := readNode(node.Name); !got.Spec.Unschedulable || got.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != string(tu.UID) ||
+			got.Labels["role"] != "worker" || got.Annotations["keep"] != "me" {
+			t.Fatalf("cordon did not preserve the Node metadata and mark it with the real run UID: %+v", got)
+		}
+		if readNode(other.Name).Spec.Unschedulable {
+			t.Fatal("cordon changed a different Node")
+		}
+		if err := writer.uncordon(); err == nil || !strings.Contains(err.Error(), "bound to Cordon") {
+			t.Fatalf("Cordon writer accepted Uncordon: %v", err)
+		}
+		setStep(v1alpha1.TalosNodeMaintenanceStepDrain)
+		if err := writer.cordon(); err == nil || !strings.Contains(err.Error(), `at step "Drain"`) {
+			t.Fatalf("Cordon writer survived a live step change: %v", err)
+		}
+		writer, err = mint(rec(providerCfg, providerPod))
+		if err != nil {
+			t.Fatal(err)
+		}
+		createPod := func(name, placement string) *corev1.Pod {
+			t.Helper()
+			pod, err := adminCS.CoreV1().Pods("devbox").Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+				Spec: corev1.PodSpec{NodeName: placement,
+					Containers: []corev1.Container{{Name: "c", Image: "example.invalid/c"}}},
+			}, metav1.CreateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return pod
+		}
+		offNode, onNode := createPod("off-node", other.Name), createPod("on-node", node.Name)
+		if err := writer.evict(client.ObjectKeyFromObject(offNode), offNode.UID); err == nil || !strings.Contains(err.Error(), "placement on Node cp-1") {
+			t.Fatalf("Drain writer accepted a Pod on another Node: %v", err)
+		}
+		if err := writer.evict(client.ObjectKeyFromObject(onNode), offNode.UID); err == nil || !strings.Contains(err.Error(), "requested UID") {
+			t.Fatalf("Drain writer accepted a different Pod UID: %v", err)
+		}
+		if err := writer.evict(client.ObjectKeyFromObject(onNode), onNode.UID); err != nil {
+			t.Fatalf("evict on the target Node: %v", err)
+		}
+		if got, err := adminCS.CoreV1().Pods(onNode.Namespace).Get(ctx, onNode.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) && (err != nil || got.DeletionTimestamp == nil) {
+			t.Fatalf("target Pod not evicted: %v, %v", got, err)
+		}
+
+		setStep(v1alpha1.TalosNodeMaintenanceStepUncordon)
+		writer, err = mint(rec(providerCfg, providerPod))
+		if err != nil {
+			t.Fatal(err)
+		}
+		setMarker := func(marker string) {
+			t.Helper()
+			current := readNode(node.Name)
+			current.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] = marker
+			if _, err := adminCS.CoreV1().Nodes().Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setMarker(runUID)
+		if err := writer.uncordon(); err == nil || !strings.Contains(err.Error(), "not cordoned by this run") {
+			t.Fatalf("Uncordon writer accepted another run's marker: %v", err)
+		}
+		setMarker(string(tu.UID))
 
 		// The flag off.
 		r := rec(providerCfg, providerPod)
@@ -786,6 +979,12 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 		if err := admin.Update(ctx, live); err != nil {
 			t.Fatal(err)
 		}
+		if err := writer.uncordon(); err == nil || !strings.Contains(err.Error(), "does not match the shipped policy") {
+			t.Fatalf("existing writer dispatched with a drifted drain policy: %v", err)
+		}
+		if !readNode(node.Name).Spec.Unschedulable {
+			t.Fatal("a drifted writer uncordoned the Node")
+		}
 		if cfg, err := mint(rec(providerCfg, providerPod)); err == nil || cfg != nil || !strings.Contains(err.Error(), "does not match the shipped policy") {
 			t.Fatalf("mint with a drifted drain policy: want refusal, got %v", err)
 		}
@@ -796,8 +995,18 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 		if err := admin.Update(ctx, original); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := mint(rec(providerCfg, providerPod)); err != nil {
-			t.Fatalf("mint after restoring the policy: %v", err)
+		if err := writer.uncordon(); err == nil || !strings.Contains(err.Error(), "stopped after") {
+			t.Fatalf("writer reused after observing policy drift: %v", err)
+		}
+		writer, err = mint(rec(providerCfg, providerPod))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.uncordon(); err != nil {
+			t.Fatalf("uncordon after restoring the policy: %v", err)
+		}
+		if got := readNode(node.Name); got.Spec.Unschedulable || got.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != "" || got.Annotations["keep"] != "me" {
+			t.Fatalf("uncordon did not preserve unrelated metadata: %+v", got)
 		}
 
 		// The devbox SA can't mint, even running this code with its own Pod.
@@ -817,7 +1026,7 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 		}
 		deadline = time.Now().Add(30 * time.Second)
 		for {
-			_, err := kubernetes.NewForConfigOrDie(drain).CoreV1().Nodes().Get(ctx, "n-mint", metav1.GetOptions{})
+			_, err := drainCS.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
 			if apierrors.IsUnauthorized(err) {
 				break
 			}
@@ -828,6 +1037,36 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 		}
 		if cfg, err := mint(rec(providerCfg, providerPod)); err == nil || cfg != nil {
 			t.Fatal("mint after the provider Pod was deleted succeeded")
+		}
+	})
+
+	t.Run("rollback revokes access before removing admission", func(t *testing.T) {
+		for _, err := range []error{
+			adminCS.RbacV1().RoleBindings("devbox").Delete(ctx, "jita-talos-node-drain-migrate", metav1.DeleteOptions{}),
+			adminCS.RbacV1().RoleBindings("jita-system").Delete(ctx, "jita-talos-provider-node-drain", metav1.DeleteOptions{}),
+			adminCS.RbacV1().ClusterRoleBindings().Delete(ctx, NodeDrainServiceAccountName, metav1.DeleteOptions{}),
+		} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		migrate := authzv1.ResourceAttributes{Verb: "create", Group: "kubevirt.io", Resource: "virtualmachineinstancemigrations", Namespace: "devbox"}
+		deadline := time.Now().Add(30 * time.Second)
+		for accessAllowed(providerUsername, impersonate) || accessAllowed(NodeDrainUsername, patch) || accessAllowed(NodeDrainUsername, migrate) {
+			if time.Now().After(deadline) {
+				t.Fatal("drain access remained after deleting the RBAC bindings")
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		bindings := adminCS.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()
+		if _, err := bindings.Get(ctx, NodeDrainPolicyName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("admission was removed before checking that RBAC was revoked: %v", err)
+		}
+		if err := bindings.Delete(ctx, NodeDrainPolicyName, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if accessAllowed(providerUsername, impersonate) || accessAllowed(NodeDrainUsername, patch) || accessAllowed(NodeDrainUsername, migrate) {
+			t.Fatal("drain access after removing admission")
 		}
 	})
 }

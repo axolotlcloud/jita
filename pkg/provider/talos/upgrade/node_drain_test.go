@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,9 +20,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/pkg/controller"
@@ -34,13 +35,18 @@ import (
 // shipped (or mutated) policies, answers SelfSubjectReview with a configured
 // user, and records every other request's impersonation headers.
 type drainAPI struct {
-	mu        sync.Mutex
-	policies  map[string]*admissionv1.ValidatingAdmissionPolicy
-	bindings  map[string]*admissionv1.ValidatingAdmissionPolicyBinding
-	user      authenticationv1.UserInfo
-	onPolicy  func()
-	reviews   atomic.Int32
-	impersona []string
+	mu           sync.Mutex
+	policies     map[string]*admissionv1.ValidatingAdmissionPolicy
+	bindings     map[string]*admissionv1.ValidatingAdmissionPolicyBinding
+	user         authenticationv1.UserInfo
+	onPolicy     func()
+	onWrite      func(*http.Request)
+	reviews      atomic.Int32
+	admitting    bool
+	impersona    []string
+	writePath    string
+	writeBody    []byte
+	writeHeaders http.Header
 }
 
 func newDrainAPI(t *testing.T) *drainAPI {
@@ -71,8 +77,11 @@ func (a *drainAPI) reset(t *testing.T) {
 		},
 	}
 	a.onPolicy = nil
+	a.onWrite = nil
 	a.reviews.Store(0)
+	a.admitting = true
 	a.impersona = nil
+	a.writePath, a.writeBody, a.writeHeaders = "", nil, nil
 }
 
 func (a *drainAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -107,13 +116,24 @@ func (a *drainAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			TypeMeta: metav1.TypeMeta{APIVersion: "authentication.k8s.io/v1", Kind: "SelfSubjectReview"},
 			Status:   authenticationv1.SelfSubjectReviewStatus{UserInfo: a.user},
 		})
+	case r.Method == http.MethodPatch && r.URL.Query().Get("dryRun") == metav1.DryRunAll && a.admitting:
+		w.WriteHeader(http.StatusForbidden)
+		status := apierrors.NewForbidden(corev1.Resource("nodes"), "cp-1",
+			errors.New(drainPolicyDenial+" may only cordon a schedulable, unmarked Node")).Status()
+		status.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}
+		_ = json.NewEncoder(w).Encode(status)
 	default:
+		a.writePath, a.writeHeaders = r.URL.Path, r.Header.Clone()
+		a.writeBody, _ = io.ReadAll(r.Body)
 		a.impersona = append(a.impersona, r.Header.Get("Impersonate-User")+"|"+strings.Join(r.Header.Values("Impersonate-Group"), ",")+"|"+r.Header.Get("User-Agent"))
+		if a.onWrite != nil {
+			a.onWrite(r)
+		}
 		_ = json.NewEncoder(w).Encode(&corev1.Node{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Node"}, ObjectMeta: metav1.ObjectMeta{Name: "cp-1"}})
 	}
 }
 
-func TestMintNodeDrainConfig(t *testing.T) {
+func TestNodeDrainWriter(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	api := newDrainAPI(t)
@@ -165,7 +185,7 @@ func TestMintNodeDrainConfig(t *testing.T) {
 			ApprovedEndpoints:     plan.Endpoints,
 			ApprovedEtcdEndpoints: plan.EtcdEndpoints,
 			NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{
-				{Name: "cp-1", Step: step},
+				{Name: "cp-1", Step: step, KubeNodeUID: "node-uid"},
 			}},
 		}
 		return tu
@@ -213,10 +233,21 @@ func TestMintNodeDrainConfig(t *testing.T) {
 			ProviderPod:           &maintenance.PodIdentity{Namespace: "jita-system", Name: "jita-talos-provider-abc", UID: "pod-uid-1"},
 		}
 	}
-	mint := func(r *Reconciler, tu *v1alpha1.TalosUpgrade, step v1alpha1.TalosNodeMaintenanceStep) (*rest.Config, error) {
-		return r.mintNodeDrainConfig(ctx, tu, "cp-1", step, grantExp)
+	fixtureNode := func() *corev1.Node {
+		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "cp-1", UID: "node-uid", Annotations: map[string]string{"keep": "me"}}}
 	}
-	refused := func(t *testing.T, cfg *rest.Config, err error, want string) {
+	fixtureReader := func(t *testing.T, objects ...client.Object) client.Client {
+		t.Helper()
+		return fake.NewClientBuilder().WithScheme(nodeMaintenanceScheme(t)).
+			WithStatusSubresource(&v1alpha1.TalosUpgrade{}).WithObjects(objects...).Build()
+	}
+	mint := func(r *Reconciler, tu *v1alpha1.TalosUpgrade, step v1alpha1.TalosNodeMaintenanceStep) (*nodeDrainWriter, error) {
+		if tu != nil && r.APIReader == nil {
+			r.APIReader = fixtureReader(t, fixtureNode(), tu.DeepCopy())
+		}
+		return r.newNodeDrainWriter(ctx, tu, "cp-1", step, grantExp)
+	}
+	refused := func(t *testing.T, cfg *nodeDrainWriter, err error, want string) {
 		t.Helper()
 		if err == nil || cfg != nil {
 			t.Fatalf("expected refusal containing %q, got cfg=%v err=%v", want, cfg != nil, err)
@@ -230,12 +261,9 @@ func TestMintNodeDrainConfig(t *testing.T) {
 		for _, step := range nodeDrainWriteSteps {
 			api.reset(t)
 			setClock(now)
-			cfg, err := mint(newRec(verifierUntil(grantExp)), makeRun(step), step)
+			_, err := mint(newRec(verifierUntil(grantExp)), makeRun(step), step)
 			if err != nil {
 				t.Fatalf("step %s: %v", step, err)
-			}
-			if cfg.Impersonate.UserName != NodeDrainUsername || len(cfg.Impersonate.Groups) != 0 || cfg.Impersonate.UID != "" || len(cfg.Impersonate.Extra) != 0 {
-				t.Fatalf("step %s: impersonation %+v, want only the drain user", step, cfg.Impersonate)
 			}
 			if api.reviews.Load() != 1 {
 				t.Fatalf("step %s: %d SelfSubjectReviews, want 1 per mint", step, api.reviews.Load())
@@ -279,7 +307,7 @@ func TestMintNodeDrainConfig(t *testing.T) {
 		cfg, err = mint(r, makeRun(v1alpha1.TalosNodeMaintenanceStepCordon), v1alpha1.TalosNodeMaintenanceStepUncordon)
 		refused(t, cfg, err, `node cp-1 is at step "Cordon"`)
 
-		cfg, err = r.mintNodeDrainConfig(ctx, makeRun(v1alpha1.TalosNodeMaintenanceStepCordon), "cp-2", v1alpha1.TalosNodeMaintenanceStepCordon, grantExp)
+		cfg, err = r.newNodeDrainWriter(ctx, makeRun(v1alpha1.TalosNodeMaintenanceStepCordon), "cp-2", v1alpha1.TalosNodeMaintenanceStepCordon, grantExp)
 		refused(t, cfg, err, "does not name")
 
 		noStatus := makeRun(v1alpha1.TalosNodeMaintenanceStepCordon)
@@ -485,38 +513,46 @@ func TestMintNodeDrainConfig(t *testing.T) {
 		refused(t, cfg, err, "already impersonates")
 	})
 
-	t.Run("the config sends only the drain user and stops at its cutoff", func(t *testing.T) {
+	t.Run("the writer sends only a fixed patch as the drain user and stops at its cutoff", func(t *testing.T) {
 		api.reset(t)
 		setClock(now)
 		r := newRec(verifierUntil(grantExp))
-		cfg, err := mint(r, makeRun(v1alpha1.TalosNodeMaintenanceStepCordon), v1alpha1.TalosNodeMaintenanceStepCordon)
+		tu := makeRun(v1alpha1.TalosNodeMaintenanceStepCordon)
+		writer, err := mint(r, tu, v1alpha1.TalosNodeMaintenanceStepCordon)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if r.KubeConfig.Impersonate.UserName != "" || r.KubeConfig.WrapTransport != nil {
 			t.Fatal("minting changed the provider's own config")
 		}
-		cs, err := kubernetes.NewForConfig(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := cs.CoreV1().Nodes().Get(ctx, "cp-1", metav1.GetOptions{}); err != nil {
+		// Exact specs can be visible even when the API server's admission
+		// cache is not enforcing. The writer still only sends its fixed patch.
+		api.mu.Lock()
+		api.admitting = false
+		api.mu.Unlock()
+		if err := writer.cordon(); err != nil {
 			t.Fatalf("request before cutoff: %v", err)
 		}
 		api.mu.Lock()
 		got := append([]string(nil), api.impersona...)
+		path, body, hdr := api.writePath, string(api.writeBody), api.writeHeaders
 		api.mu.Unlock()
 		if len(got) != 1 || got[0] != NodeDrainUsername+"||"+NodeDrainServiceAccountName {
 			t.Fatalf("drain request headers %q, want only Impersonate-User %s and User-Agent %s", got, NodeDrainUsername, NodeDrainServiceAccountName)
 		}
+		wantBody := `[{"op":"test","path":"/metadata/uid","value":"node-uid"},{"op":"test","path":"/metadata/resourceVersion","value":"999"},` +
+			`{"op":"add","path":"/spec/unschedulable","value":true},{"op":"add","path":"/metadata/annotations/jita.axolotl.cloud~1maintenance-cordon","value":"uid-nm"}]`
+		if path != "/api/v1/nodes/cp-1" || hdr.Get("Content-Type") != string(types.JSONPatchType) || body != wantBody {
+			t.Fatalf("cordon request: %s %s %s", path, hdr.Get("Content-Type"), body)
+		}
 
 		setClock(now.Add(nodeDrainConfigLifetime - time.Second))
-		if _, err := cs.CoreV1().Nodes().Get(ctx, "cp-1", metav1.GetOptions{}); err != nil {
+		if err := writer.cordon(); err != nil {
 			t.Fatalf("request just before cutoff: %v", err)
 		}
 		setClock(now.Add(nodeDrainConfigLifetime))
-		if _, err := cs.CoreV1().Nodes().Get(ctx, "cp-1", metav1.GetOptions{}); !errors.Is(err, errDrainConfigExpired) {
-			t.Fatalf("request at cutoff: want errDrainConfigExpired, got %v", err)
+		if err := writer.cordon(); !errors.Is(err, errDrainWriterExpired) {
+			t.Fatalf("request at cutoff: want errDrainWriterExpired, got %v", err)
 		}
 		api.mu.Lock()
 		sent := len(api.impersona)
@@ -526,24 +562,152 @@ func TestMintNodeDrainConfig(t *testing.T) {
 		}
 		setClock(now)
 	})
-}
 
-func TestNodeDrainRestConfigCutoffIsTheEarlierDeadline(t *testing.T) {
-	// The mint passes min(now+10m, grant expiry); the transport honors it.
-	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-	cur := now
-	cfg := nodeDrainRestConfig(&rest.Config{Host: "https://example.invalid"}, now.Add(time.Minute), func() time.Time { return cur })
-	rt, err := rest.TransportFor(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cur = now.Add(time.Minute)
-	req, _ := http.NewRequest(http.MethodGet, "https://example.invalid/api/v1/nodes", nil)
-	resp, err := rt.RoundTrip(req)
-	if resp != nil {
-		_ = resp.Body.Close()
-	}
-	if !errors.Is(err, errDrainConfigExpired) {
-		t.Fatalf("want errDrainConfigExpired at cutoff, got %v", err)
-	}
+	t.Run("requires admission readiness even when the policy objects match", func(t *testing.T) {
+		api.reset(t)
+		api.admitting = false
+		writer, err := mint(newRec(verifierUntil(grantExp)), makeRun(v1alpha1.TalosNodeMaintenanceStepCordon), v1alpha1.TalosNodeMaintenanceStepCordon)
+		refused(t, writer, err, "dry-run probe was not denied")
+		api.mu.Lock()
+		body := string(api.writeBody)
+		api.mu.Unlock()
+		if body != `[{"op":"test","path":"/metadata/name","value":"cp-1"}]` {
+			t.Fatalf("readiness probe was not a dry-run name test: %s", body)
+		}
+	})
+
+	t.Run("revocation cancels the dispatch context of an in-flight write", func(t *testing.T) {
+		api.reset(t)
+		tu := makeRun(v1alpha1.TalosNodeMaintenanceStepCordon)
+		r := newRec(verifierUntil(grantExp))
+		r.APIReader = fixtureReader(t, fixtureNode(), tu.DeepCopy())
+		runCtx, cleanup := r.registerActive(tu.UID, tu.Status.AccessRequestUID, ctx)
+		defer cleanup()
+		writer, err := r.newNodeDrainWriter(runCtx, tu, "cp-1", v1alpha1.TalosNodeMaintenanceStepCordon, grantExp)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		started, cancelled := make(chan struct{}), make(chan struct{})
+		api.mu.Lock()
+		api.onWrite = func(req *http.Request) {
+			close(started)
+			<-req.Context().Done()
+			close(cancelled)
+		}
+		api.mu.Unlock()
+		result := make(chan error, 1)
+		go func() { result <- writer.cordon() }()
+		select {
+		case <-started:
+		case err := <-result:
+			t.Fatalf("write failed before dispatch: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("write never reached the server")
+		}
+		r.Cancel(tu.UID, tu.Status.AccessRequestUID)
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("want context cancellation, got %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("revocation did not cancel the HTTP request")
+		}
+		select {
+		case <-cancelled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server did not observe context cancellation")
+		}
+	})
+
+	t.Run("refuses stale, out-of-step, cancelled, and drifted writes", func(t *testing.T) {
+		step := v1alpha1.TalosNodeMaintenanceStepCordon
+		for _, tc := range []struct {
+			name, want string
+			mutate     func(*testing.T, *Reconciler, client.Client, *v1alpha1.TalosUpgrade, context.CancelFunc)
+			write      func(*nodeDrainWriter) error
+		}{
+			{name: "wrong method", want: "bound to Cordon", write: (*nodeDrainWriter).uncordon},
+			{name: "moved step", want: `at step "Drain"`, mutate: func(t *testing.T, _ *Reconciler, c client.Client, live *v1alpha1.TalosUpgrade, _ context.CancelFunc) {
+				live.Status.NodeMaintenance.Nodes[0].Step = v1alpha1.TalosNodeMaintenanceStepDrain
+				if err := c.Status().Update(ctx, live); err != nil {
+					t.Fatal(err)
+				}
+			}},
+			{name: "ended run", want: `phase is "Failed"`, mutate: func(t *testing.T, _ *Reconciler, c client.Client, live *v1alpha1.TalosUpgrade, _ context.CancelFunc) {
+				live.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
+				if err := c.Status().Update(ctx, live); err != nil {
+					t.Fatal(err)
+				}
+			}},
+			{name: "replacement run", want: "no longer matches the bound run", mutate: func(t *testing.T, _ *Reconciler, c client.Client, live *v1alpha1.TalosUpgrade, _ context.CancelFunc) {
+				if err := c.Delete(ctx, live); err != nil {
+					t.Fatal(err)
+				}
+				live.ResourceVersion, live.UID = "", "replacement"
+				if err := c.Create(ctx, live); err != nil {
+					t.Fatal(err)
+				}
+			}},
+			{name: "replacement Node", want: "no longer the preflight Node", mutate: func(t *testing.T, _ *Reconciler, c client.Client, _ *v1alpha1.TalosUpgrade, _ context.CancelFunc) {
+				var live corev1.Node
+				if err := c.Get(ctx, client.ObjectKey{Name: "cp-1"}, &live); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Delete(ctx, &live); err != nil {
+					t.Fatal(err)
+				}
+				live.ResourceVersion, live.UID = "", "replacement"
+				if err := c.Create(ctx, &live); err != nil {
+					t.Fatal(err)
+				}
+			}},
+			{name: "run context cancelled", want: "context canceled", mutate: func(_ *testing.T, _ *Reconciler, _ client.Client, _ *v1alpha1.TalosUpgrade, cancel context.CancelFunc) {
+				cancel()
+			}},
+			{name: "live grant revoked", want: "released", mutate: func(_ *testing.T, r *Reconciler, _ client.Client, _ *v1alpha1.TalosUpgrade, _ context.CancelFunc) {
+				r.GrantVerifier = stubLiveGrantVerifier{fn: func(context.Context, client.ObjectKey, types.UID, provider.Provider) (controller.LiveGrantVerification, error) {
+					return controller.LiveGrantVerification{Revoked: true, RevokeMessage: "released"}, nil
+				}}
+			}},
+			{name: "binding removed", want: "required ValidatingAdmissionPolicyBinding", mutate: func(_ *testing.T, _ *Reconciler, _ client.Client, _ *v1alpha1.TalosUpgrade, _ context.CancelFunc) {
+				api.mu.Lock()
+				delete(api.bindings, NodeDrainPolicyName)
+				api.mu.Unlock()
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				api.reset(t)
+				runCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				tu := makeRun(step)
+				reader := fixtureReader(t, fixtureNode(), tu.DeepCopy())
+				r := newRec(verifierUntil(grantExp))
+				r.APIReader = reader
+				writer, err := r.newNodeDrainWriter(runCtx, tu, "cp-1", step, grantExp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var live v1alpha1.TalosUpgrade
+				if err := reader.Get(ctx, client.ObjectKeyFromObject(tu), &live); err != nil {
+					t.Fatal(err)
+				}
+				if tc.mutate != nil {
+					tc.mutate(t, r, reader, &live, cancel)
+				}
+				write := tc.write
+				if write == nil {
+					write = (*nodeDrainWriter).cordon
+				}
+				refused(t, nil, write(writer), tc.want)
+				api.mu.Lock()
+				sent, body := len(api.impersona), string(api.writeBody)
+				api.mu.Unlock()
+				if sent != 0 {
+					t.Fatalf("refused write reached the server: %s", body)
+				}
+			})
+		}
+	})
 }

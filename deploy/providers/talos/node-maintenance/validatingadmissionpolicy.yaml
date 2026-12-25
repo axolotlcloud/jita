@@ -1,6 +1,6 @@
 # Narrows every write by jita-talos-node-drain inside kube-apiserver,
 # independently of jita-talos-provider, which checks that this policy and its
-# Deny binding match this file exactly before every write step. The identity
+# Deny binding match this file exactly before every write. The identity
 # may only:
 # - cordon a schedulable Node that carries no maintenance-cordon marker, adding
 #   the marker (a run's TalosUpgrade UID) in the same write;
@@ -14,6 +14,8 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: jita-talos-node-drain
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
 spec:
   failurePolicy: Fail
   matchConditions:
@@ -54,12 +56,19 @@ spec:
       expression: "variables.marker in variables.oldAnnotations"
     - name: newMarked
       expression: "variables.marker in variables.newAnnotations"
+    - name: oldNodeOwners
+      expression: "variables.isNodeUpdate ? oldObject.metadata.?managedFields.orValue([]) : []"
+    - name: newNodeOwners
+      expression: "variables.isNodeUpdate ? object.metadata.?managedFields.orValue([]) : []"
+    - name: migrationLabels
+      expression: "variables.isMigration ? object.metadata.?labels.orValue({}) : {}"
   validations:
     - expression: "variables.isNodeUpdate || variables.isEviction || variables.isMigration"
       message: "jita-talos-node-drain may only cordon or uncordon a Node, evict a Pod, or create a VirtualMachineInstanceMigration"
     # Nodes: every field but spec.unschedulable and the marker stays as it was.
     - expression: |-
         !variables.isNodeUpdate || (
+          object.metadata.?generateName.orValue('') == oldObject.metadata.?generateName.orValue('') &&
           object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
           object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]) &&
           object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
@@ -71,6 +80,45 @@ spec:
           oldObject.?spec.orValue({}).all(k, k == 'unschedulable' || k in object.?spec.orValue({}))
         )
       message: "jita-talos-node-drain may change only spec.unschedulable and the maintenance-cordon annotation on a Node"
+    # Compare unrelated ownership in both directions. Ignore timestamps and
+    # the annotations map's structural '.' entry, not its unrelated keys.
+    - expression: |-
+        !variables.isNodeUpdate ||
+        [[variables.oldNodeOwners, variables.newNodeOwners], [variables.newNodeOwners, variables.oldNodeOwners]].all(pair,
+          pair[0].all(owner,
+            [owner.?fieldsV1.orValue({})].all(fields,
+              [fields[?'f:metadata'].orValue({})].all(meta,
+                [meta[?'f:annotations'].orValue({})].all(annotations,
+                  [fields[?'f:spec'].orValue({})].all(spec,
+                    (fields.all(k, k in ['f:metadata', 'f:spec']) &&
+                     meta.all(k, k == 'f:annotations') &&
+                     annotations.all(k, k in ['.', 'f:' + variables.marker]) &&
+                     spec.all(k, k == 'f:unschedulable')) ||
+                    pair[1].exists(other,
+                      owner.manager == other.manager && owner.operation == other.operation &&
+                      owner.apiVersion == other.apiVersion &&
+                      owner.?subresource.orValue('') == other.?subresource.orValue('') &&
+                      owner.?fieldsType.orValue('') == other.?fieldsType.orValue('') &&
+                      [other.?fieldsV1.orValue({})].all(otherFields,
+                        [otherFields[?'f:metadata'].orValue({})].all(otherMeta,
+                          [otherMeta[?'f:annotations'].orValue({})].all(otherAnnotations,
+                            [otherFields[?'f:spec'].orValue({})].all(otherSpec,
+                              fields.all(k, k in ['f:metadata', 'f:spec'] || (k in otherFields && fields[k] == otherFields[k])) &&
+                              meta.all(k, k == 'f:annotations' || (k in otherMeta && meta[k] == otherMeta[k])) &&
+                              annotations.all(k, k in ['.', 'f:' + variables.marker] || (k in otherAnnotations && annotations[k] == otherAnnotations[k])) &&
+                              spec.all(k, k == 'f:unschedulable' || (k in otherSpec && spec[k] == otherSpec[k]))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      message: "jita-talos-node-drain may not change ownership of unrelated Node fields"
     - expression: |-
         !variables.isNodeUpdate || (
           !variables.oldCordoned && variables.newCordoned && !variables.oldMarked && variables.newMarked &&
@@ -93,20 +141,27 @@ spec:
     # mutating webhook adds its own finalizer before this policy runs.
     - expression: |-
         !variables.isMigration || (
-          object.metadata.?generateName.orValue('').startsWith('jita-maint-migrate-') &&
+          object.metadata.?generateName.orValue('') == 'jita-maint-migrate-' &&
           object.metadata.?name.orValue('').startsWith('jita-maint-migrate-') &&
           size(object.metadata.?ownerReferences.orValue([])) == 0 &&
+          size(object.metadata.?annotations.orValue({})) == 0 &&
+          size(object.metadata.?finalizers.orValue([])) <= 1 &&
           object.metadata.?finalizers.orValue([]).all(f, f == 'kubevirt.io/migrationJobFinalize') &&
           has(object.spec) &&
           object.spec.all(k, k == 'vmiName') &&
-          object.spec.?vmiName.orValue('') != ''
+          object.spec.?vmiName.orValue('') != '' &&
+          size(variables.migrationLabels) == 2 &&
+          variables.migrationLabels[?'kubevirt.io/vmi-name'].orValue('') == object.spec.vmiName &&
+          variables.migrationLabels[?'jita.axolotl.cloud/talos-upgrade-uid'].orValue('').matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
         )
-      message: "jita-talos-node-drain may only create a VirtualMachineInstanceMigration with generateName jita-maint-migrate-, spec.vmiName and no other spec field, no ownerReferences, and no finalizer but KubeVirt's"
+      message: "jita-talos-node-drain may only create a VirtualMachineInstanceMigration with the maintenance prefix, VMI selector and run UID labels, only spec.vmiName, no annotations or ownerReferences, and no finalizer but KubeVirt's"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: jita-talos-node-drain
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
 spec:
   policyName: jita-talos-node-drain
   validationActions:
