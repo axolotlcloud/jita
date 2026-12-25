@@ -1,0 +1,1336 @@
+package upgrade
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
+	"github.com/axolotlcloud/jita/pkg/provider/talos/maintenance"
+)
+
+const nmTestImage = "factory.talos.dev/installer/abc:v1.12.0"
+
+func nmRunGrantCfg() map[string]any {
+	return map[string]any{
+		"mode":                "controller",
+		"operation":           "NodeMaintenance",
+		"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"},
+		"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+		"maxMinorStep":        1,
+		"maxVersion":          "v1.12.9",
+		"maintenance":         map[string]any{},
+		"nodeMaintenance": map[string]any{
+			"allowedActions":    []string{"Reboot", "UpgradeOS"},
+			"allowedVMIs":       []map[string]string{{"namespace": "devbox", "name": "devbox"}},
+			"minGrantRemaining": "15m",
+		},
+	}
+}
+
+// fakeDrainMinter stands in for PR 4's drain identity.
+type fakeDrainMinter struct {
+	mu    sync.Mutex
+	mints int
+	err   error
+}
+
+func (m *fakeDrainMinter) MintNodeDrainConfig(_ context.Context, _, _ time.Time) (*rest.Config, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mints++
+	if m.err != nil {
+		return nil, m.err
+	}
+	return &rest.Config{Host: "https://drain.invalid"}, nil
+}
+
+func (m *fakeDrainMinter) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.mints
+}
+
+// nmEnv is a NodeMaintenance run against a fake cluster and a fake Talos
+// server. Every write the run makes with its drain identity is recorded.
+type nmEnv struct {
+	t       *testing.T
+	fc      client.Client
+	tu      *v1alpha1.TalosUpgrade
+	cluster *fakeTalosCluster
+	rec     *Reconciler
+	minter  *fakeDrainMinter
+
+	mu     sync.Mutex
+	now    time.Time
+	writes []string
+	// evict decides an eviction; nil evicts.
+	evict func(p *corev1.Pod) error
+	// onCreate runs after the drain identity creates an object.
+	onCreate func(obj client.Object)
+	// preds overrides a predicate; missing ones pass.
+	preds     map[v1alpha1.TalosMaintenancePredicateName]func() *v1alpha1.TalosMaintenancePredicate
+	predCalls []v1alpha1.TalosMaintenancePredicateName
+}
+
+type nmOpts struct {
+	action    v1alpha1.TalosNodeMaintenanceAction
+	image     string
+	grantCfg  map[string]any
+	extraObjs []client.Object
+	nodes     []client.Object
+}
+
+func nmNodeObj(name, ip string) *corev1.Node {
+	n := readyNodeWithIP(name, ip)
+	n.UID = types.UID("node-uid-" + name)
+	n.Status.NodeInfo.OSImage = "Talos (v1.11.5)"
+	return n
+}
+
+func newNMEnv(t *testing.T, o nmOpts) *nmEnv {
+	t.Helper()
+	if o.action == "" {
+		o.action = v1alpha1.TalosNodeMaintenanceReboot
+	}
+	spec := &v1alpha1.TalosNodeMaintenanceSpec{Action: o.action}
+	if o.action == v1alpha1.TalosNodeMaintenanceUpgradeOS {
+		if o.image == "" {
+			o.image = nmTestImage
+		}
+		spec.UpgradeOS = &v1alpha1.TalosUpgradeOSSpec{Image: o.image}
+	}
+	if o.grantCfg == nil {
+		o.grantCfg = nmRunGrantCfg()
+	}
+	if o.nodes == nil {
+		o.nodes = []client.Object{nmNodeObj("cp-1", "10.0.0.1"), nmNodeObj("cp-2", "10.0.0.2")}
+	}
+	policy, binding, err := loadShippedPolicy(TalosUpgradePolicyName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, binding = policy.DeepCopy(), binding.DeepCopy()
+	policy.ResourceVersion, binding.ResourceVersion = "", ""
+	provider := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "jita-system", Name: "jita-talos-provider-0", UID: "provider-uid",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "jita-talos-provider", Controller: ptrTo(true)}}},
+		Spec:   corev1.PodSpec{NodeName: "cp-2"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	extra := append([]client.Object{policy, binding, provider}, o.extraObjs...)
+	fc, tu, _, _, _, cluster, rec, base := setupFixture(t, fixtureOpts{
+		operation:       v1alpha1.TalosOperationNodeMaintenance,
+		nodes:           []string{"cp-1"},
+		nodeMaintenance: spec,
+		grantCfg:        o.grantCfg,
+		k8sNodes:        o.nodes,
+		extraObjs:       extra,
+	})
+	e := &nmEnv{t: t, fc: fc, tu: tu, cluster: cluster, rec: rec, minter: &fakeDrainMinter{}, now: base,
+		preds: map[v1alpha1.TalosMaintenancePredicateName]func() *v1alpha1.TalosMaintenancePredicate{}}
+	rec.Clock = e.clock
+	rec.NodeMaintenance = true
+	rec.NodeDrainMinter = e.minter
+	rec.ProviderPod = &maintenance.PodIdentity{Namespace: "jita-system", Name: "jita-talos-provider-0", UID: "provider-uid"}
+	rec.drainClientHook = func(*rest.Config) (client.Client, error) { return e.drainClient(), nil }
+	rec.predicateHook = e.predicate
+	return e
+}
+
+func ptrTo[T any](v T) *T { return &v }
+
+func (e *nmEnv) clock() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.now
+}
+
+func (e *nmEnv) advance(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.now = e.now.Add(d)
+}
+
+func (e *nmEnv) record(w string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.writes = append(e.writes, w)
+}
+
+func (e *nmEnv) recorded() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.writes)
+}
+
+func (e *nmEnv) drainClient() client.Client {
+	return interceptor.NewClient(e.fc.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if obj.GetUID() == "" {
+				obj.SetUID(types.UID(fmt.Sprintf("uid-%s-%d", obj.GetGenerateName(), len(e.recorded()))))
+			}
+			if err := c.Create(ctx, obj, opts...); err != nil {
+				return err
+			}
+			e.record("create " + obj.GetObjectKind().GroupVersionKind().Kind + " " + obj.GetNamespace() + "/" + obj.GetName())
+			if e.onCreate != nil {
+				e.onCreate(obj)
+			}
+			return nil
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			e.record("patch " + obj.GetName())
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			e.record("update " + obj.GetName())
+			return c.Update(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			e.record("delete " + obj.GetName())
+			return c.Delete(ctx, obj, opts...)
+		},
+		SubResourceCreate: func(ctx context.Context, c client.Client, sub string, obj client.Object, subObj client.Object, opts ...client.SubResourceCreateOption) error {
+			if sub != "eviction" {
+				return fmt.Errorf("unexpected subresource %s", sub)
+			}
+			ev := subObj.(*policyv1.Eviction)
+			if ev.DeleteOptions == nil || ev.DeleteOptions.Preconditions == nil || ev.DeleteOptions.Preconditions.UID == nil || ev.DeleteOptions.GracePeriodSeconds != nil {
+				return fmt.Errorf("eviction of %s without a UID precondition or with a grace override", obj.GetName())
+			}
+			var p corev1.Pod
+			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &p); err != nil {
+				return err
+			}
+			if p.UID != *ev.DeleteOptions.Preconditions.UID {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, p.Name, errors.New("uid precondition"))
+			}
+			e.record("evict " + obj.GetNamespace() + "/" + obj.GetName())
+			if e.evict != nil {
+				if err := e.evict(&p); err != nil {
+					return err
+				}
+			}
+			return c.Delete(ctx, &p)
+		},
+	})
+}
+
+func (e *nmEnv) predicate(_ context.Context, _ *v1alpha1.TalosUpgrade, name v1alpha1.TalosMaintenancePredicateName) (*v1alpha1.TalosMaintenancePredicate, error) {
+	e.mu.Lock()
+	e.predCalls = append(e.predCalls, name)
+	f := e.preds[name]
+	e.mu.Unlock()
+	if f != nil {
+		return f(), nil
+	}
+	return passingPredicate(name), nil
+}
+
+func passingPredicate(name v1alpha1.TalosMaintenancePredicateName) *v1alpha1.TalosMaintenancePredicate {
+	p := &v1alpha1.TalosMaintenancePredicate{Name: name, Passed: true, Gates: []v1alpha1.TalosMaintenanceGate{{Name: "nodes", Blocking: true, Result: v1alpha1.TalosGatePass}}}
+	if name == v1alpha1.TalosMaintenanceSafeToUncordon {
+		p.Passed = false
+		p.Gates = append(p.Gates, v1alpha1.TalosMaintenanceGate{Name: gateBootProof, Blocking: true, Result: v1alpha1.TalosGateUnknown, Manual: true})
+	}
+	return p
+}
+
+func failingPredicate(name v1alpha1.TalosMaintenancePredicateName, gate string) *v1alpha1.TalosMaintenancePredicate {
+	return &v1alpha1.TalosMaintenancePredicate{Name: name, Gates: []v1alpha1.TalosMaintenanceGate{{Name: gate, Blocking: true, Result: v1alpha1.TalosGateFail, Message: gate + " failed"}}}
+}
+
+func (e *nmEnv) reconcile() ctrl.Result {
+	e.t.Helper()
+	res, err := e.rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(e.tu)})
+	if err != nil {
+		e.t.Fatalf("Reconcile: %v", err)
+	}
+	return res
+}
+
+func (e *nmEnv) get() *v1alpha1.TalosUpgrade {
+	e.t.Helper()
+	var u v1alpha1.TalosUpgrade
+	if err := e.fc.Get(context.Background(), client.ObjectKeyFromObject(e.tu), &u); err != nil {
+		e.t.Fatal(err)
+	}
+	return &u
+}
+
+func (e *nmEnv) node(name string) *corev1.Node {
+	e.t.Helper()
+	var n corev1.Node
+	if err := e.fc.Get(context.Background(), client.ObjectKey{Name: name}, &n); err != nil {
+		e.t.Fatal(err)
+	}
+	return &n
+}
+
+func (e *nmEnv) podExists(ns, name string) bool {
+	e.t.Helper()
+	var p corev1.Pod
+	err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: name}, &p)
+	if err != nil && !apierrors.IsNotFound(err) {
+		e.t.Fatal(err)
+	}
+	return err == nil
+}
+
+func nmStep(u *v1alpha1.TalosUpgrade) v1alpha1.TalosNodeMaintenanceStep {
+	if u.Status.NodeMaintenance == nil || len(u.Status.NodeMaintenance.Nodes) == 0 {
+		return ""
+	}
+	return u.Status.NodeMaintenance.Nodes[0].Step
+}
+
+func ownedPod(ns, name, node, kind string) *corev1.Pod {
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: types.UID("pod-uid-" + name), Labels: map[string]string{"app": name}},
+		Spec:       corev1.PodSpec{NodeName: node},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	if kind != "" {
+		p.OwnerReferences = []metav1.OwnerReference{{Kind: kind, Name: name, Controller: ptrTo(true)}}
+	}
+	return p
+}
+
+func pdbFor(ns, name string, sel map[string]string) *policyv1.PodDisruptionBudget {
+	one := intstr.FromInt32(1)
+	return &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		Spec:       policyv1.PodDisruptionBudgetSpec{MaxUnavailable: &one, Selector: &metav1.LabelSelector{MatchLabels: sel}},
+	}
+}
+
+func vmiObj(ns, name, node string, mutate func(map[string]any)) *unstructured.Unstructured {
+	v := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{"namespace": ns, "name": name, "uid": "vmi-uid-" + name, "labels": map[string]any{"kubevirt.io/nodeName": node}},
+		"status": map[string]any{
+			"phase":    "Running",
+			"nodeName": node,
+			"conditions": []any{
+				map[string]any{"type": "Ready", "status": "True"},
+				map[string]any{"type": "LiveMigratable", "status": "True"},
+				map[string]any{"type": "AgentConnected", "status": "True"},
+			},
+			// A finished earlier migration must not count for this one.
+			"migrationState": map[string]any{"migrationUid": "earlier-migration", "completed": true},
+		},
+	}}
+	v.SetGroupVersionKind(gvkVMI)
+	if mutate != nil {
+		mutate(v.Object)
+	}
+	return v
+}
+
+// workloadObjs is a node's worth of Pods: a Deployment Pod behind a PDB, an
+// emptyDir Pod, a no-PDB CloudNativePG singleton, a DaemonSet Pod, a mirror
+// Pod, and the finished source virt-launcher Pod of an earlier migration.
+func workloadObjs() []client.Object {
+	web := ownedPod("apps", "web-0", "cp-1", "ReplicaSet")
+	scratch := ownedPod("apps", "scratch-0", "cp-1", "ReplicaSet")
+	scratch.Spec.Volumes = []corev1.Volume{{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+	pg := ownedPod("db", "pg-1", "cp-1", "Cluster")
+	ds := ownedPod("kube-system", "cilium-x", "cp-1", "DaemonSet")
+	mirror := ownedPod("kube-system", "kube-apiserver-cp-1", "cp-1", "Node")
+	mirror.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "x"}
+	launcher := ownedPod("devbox", "virt-launcher-old", "cp-1", "VirtualMachineInstance")
+	launcher.Status.Phase = corev1.PodSucceeded
+	return []client.Object{web, scratch, pg, ds, mirror, launcher, pdbFor("apps", "web", map[string]string{"app": "web-0"})}
+}
+
+func TestNodeMaintenanceRebootRunsEverySteps(t *testing.T) {
+	e := newNMEnv(t, nmOpts{extraObjs: workloadObjs()})
+	var cordonedAtDispatch bool
+	e.cluster.rebootHook = func(_ context.Context, _ string, _ v1alpha1.TalosRebootMode) error {
+		n := e.node("cp-1")
+		cordonedAtDispatch = n.Spec.Unschedulable && n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] == string(e.tu.UID)
+		if e.podExists("apps", "web-0") || e.podExists("db", "pg-1") {
+			t.Error("dispatched before the drain finished")
+		}
+		return nil
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDone {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if !talos.NodeMaintenanceDone(u) || u.Status.Nodes[0].DispatchedAt == nil || u.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseSucceeded {
+		t.Fatalf("status %+v", u.Status)
+	}
+	if !cordonedAtDispatch {
+		t.Fatal("the node was not cordoned with this run's marker at dispatch")
+	}
+	n := e.node("cp-1")
+	if n.Spec.Unschedulable || n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != "" {
+		t.Fatalf("node left cordoned: %+v", n)
+	}
+	for _, kept := range [][2]string{{"kube-system", "cilium-x"}, {"kube-system", "kube-apiserver-cp-1"}, {"devbox", "virt-launcher-old"}, {"jita-system", "jita-talos-provider-0"}} {
+		if !e.podExists(kept[0], kept[1]) {
+			t.Errorf("%s/%s was evicted", kept[0], kept[1])
+		}
+	}
+	want := []string{"patch cp-1", "evict apps/scratch-0", "evict apps/web-0", "evict db/pg-1", "patch cp-1"}
+	if got := e.recorded(); !slices.Equal(got, want) {
+		t.Fatalf("drain writes = %v, want %v", got, want)
+	}
+	if !slices.Equal(e.cluster.events, []string{"reboot:10.0.0.1:50000:" + string(v1alpha1.TalosRebootModeDefault)}) {
+		t.Fatalf("talos events = %v", e.cluster.events)
+	}
+	for _, role := range e.cluster.rolesUsed() {
+		if role == talos.RoleAdmin {
+			t.Fatal("a Reboot run minted os:admin")
+		}
+	}
+	wantPreds := []v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceSafeToUncordon, v1alpha1.TalosMaintenanceRestored}
+	if !slices.Equal(e.predCalls, wantPreds) {
+		t.Fatalf("predicates = %v", e.predCalls)
+	}
+	st := u.Status.NodeMaintenance.Nodes[0]
+	if st.KubeNodeName != "cp-1" || st.KubeNodeUID != "node-uid-cp-1" || st.Marker != string(e.tu.UID) || st.CordonedAt == nil || st.UncordonedAt == nil || st.DoneAt == nil {
+		t.Fatalf("node status = %+v", st)
+	}
+	if !strings.Contains(u.Status.Message, "rebooted") {
+		t.Fatalf("message = %q", u.Status.Message)
+	}
+}
+
+func TestNodeMaintenanceUpgradeOSRecordsLineageForRollback(t *testing.T) {
+	e := newNMEnv(t, nmOpts{action: v1alpha1.TalosNodeMaintenanceUpgradeOS, extraObjs: workloadObjs()})
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDone {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if u.Status.TargetVersion != "v1.12.0" || u.Status.Nodes[0].FromVersion != "v1.11.5" || u.Status.Nodes[0].ToVersion != "v1.12.0" {
+		t.Fatalf("versions: target=%q nodes=%+v", u.Status.TargetVersion, u.Status.Nodes[0])
+	}
+	if !slices.Equal(e.cluster.events, []string{"upgrade:10.0.0.1:50000"}) {
+		t.Fatalf("talos events = %v", e.cluster.events)
+	}
+	var cm corev1.ConfigMap
+	if err := e.fc.Get(context.Background(), talos.BootLineageKey(), &cm); err != nil {
+		t.Fatalf("boot lineage: %v", err)
+	}
+	entry, ok, err := talos.GetBootLineageEntry(&cm, u.Status.Nodes[0].HardwareUUID)
+	if err != nil || !ok || entry.Operation != v1alpha1.TalosOperationNodeMaintenance || entry.TalosUpgradeUID != u.UID {
+		t.Fatalf("lineage entry = %+v ok=%v err=%v", entry, ok, err)
+	}
+
+	rb := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb", Namespace: u.Namespace, UID: "uid-rb"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Operation: v1alpha1.TalosOperationRollback,
+			Nodes:     []string{"cp-1"},
+			Rollback:  &v1alpha1.TalosRollbackSpec{TargetUpgrade: u.Name, ToVersion: "v1.11.5", Reason: "regression"},
+		},
+	}
+	cfg := talos.GrantConfig{Mode: talos.ModeController, Operation: v1alpha1.TalosOperationRollback, Endpoints: map[string]string{"cp-1": "10.0.0.1:50000"}}
+	if _, err := talos.ValidateRollbackTarget(rb, u, cfg); err != nil {
+		t.Fatalf("Rollback refused the NodeMaintenance target: %v", err)
+	}
+	if err := talos.ValidateRollbackBootLineage(rb, u, &cm); err != nil {
+		t.Fatalf("Rollback lineage check: %v", err)
+	}
+}
+
+// A crash between the lineage write and the dispatch marker leaves a pending
+// NodeMaintenance entry; the next settle drops it if the marker never landed
+// and commits it if it did.
+func TestNodeMaintenanceUpgradeOSSettlesPendingLineage(t *testing.T) {
+	reboot := &v1alpha1.TalosUpgrade{Spec: v1alpha1.TalosUpgradeSpec{Operation: v1alpha1.TalosOperationNodeMaintenance,
+		NodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{Action: v1alpha1.TalosNodeMaintenanceReboot}}}
+	if changesBootLineage(reboot) {
+		t.Fatal("NodeMaintenance Reboot changes boot lineage")
+	}
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marker=%v", marked), func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{action: v1alpha1.TalosNodeMaintenanceUpgradeOS})
+			ctx := context.Background()
+			u := e.get()
+			if !changesBootLineage(u) {
+				t.Fatal("NodeMaintenance UpgradeOS does not change boot lineage")
+			}
+			at := metav1.NewTime(e.clock())
+			entry := talos.BootLineageEntry{HardwareUUID: "uuid-10.0.0.1", NodeIdentity: "node-10.0.0.1", TalosUpgradeUID: u.UID,
+				Operation: v1alpha1.TalosOperationNodeMaintenance, DispatchedAt: at.UTC()}
+			if _, err := e.rec.recordBootLineage(ctx, u, nil, "cp-1", entry); err != nil {
+				t.Fatal(err)
+			}
+			if marked {
+				u.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+				u.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", HardwareUUID: entry.HardwareUUID, DispatchedAt: &at}}
+				if err := e.fc.Status().Update(ctx, u); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := e.rec.settleBootLineage(ctx); err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			var cm corev1.ConfigMap
+			if err := e.fc.Get(ctx, talos.BootLineageKey(), &cm); err != nil {
+				t.Fatal(err)
+			}
+			if _, pending := cm.Data[pendingBootLineageKey]; pending {
+				t.Fatal("pending entry left")
+			}
+			got, found, err := talos.GetBootLineageEntry(&cm, entry.HardwareUUID)
+			if err != nil || found != marked || (marked && got.Operation != v1alpha1.TalosOperationNodeMaintenance) {
+				t.Fatalf("entry = %+v found=%v err=%v", got, found, err)
+			}
+		})
+	}
+}
+
+func TestNodeMaintenanceRefusesSameVersionUpgradeOS(t *testing.T) {
+	e := newNMEnv(t, nmOpts{action: v1alpha1.TalosNodeMaintenanceUpgradeOS, image: "factory.talos.dev/installer/abc:v1.11.5", extraObjs: workloadObjs()})
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(u.Status.Message, "already runs v1.11.5") || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepPreflight {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if w := e.recorded(); len(w) != 0 || e.minter.count() != 0 || len(e.cluster.events) != 0 {
+		t.Fatalf("writes=%v mints=%d events=%v", w, e.minter.count(), e.cluster.events)
+	}
+}
+
+// Every preflight refusal leaves the cluster untouched: no drain identity,
+// no Kubernetes write, no Talos write.
+func TestNodeMaintenancePreflightRefusals(t *testing.T) {
+	localPV := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-local"}, Spec: corev1.PersistentVolumeSpec{
+		PersistentVolumeSource: corev1.PersistentVolumeSource{Local: &corev1.LocalVolumeSource{Path: "/var/mnt"}}}}
+	hostPV := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-host"}, Spec: corev1.PersistentVolumeSpec{
+		PersistentVolumeSource: corev1.PersistentVolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/lib/rook"}}}}
+	claim := func(name, pv string) *corev1.PersistentVolumeClaim {
+		return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: name}, Spec: corev1.PersistentVolumeClaimSpec{VolumeName: pv}}
+	}
+	withClaim := func(p *corev1.Pod, c string) *corev1.Pod {
+		p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: c}}})
+		return p
+	}
+	cordoned := nmNodeObj("cp-2", "10.0.0.2")
+	cordoned.Spec.Unschedulable = true
+	marked := nmNodeObj("cp-2", "10.0.0.2")
+	marked.Annotations = map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: "uid-other-run"}
+	shortGrant := nmRunGrantCfg()
+	shortGrant["nodeMaintenance"].(map[string]any)["minGrantRemaining"] = "45m"
+
+	for name, tc := range map[string]struct {
+		opts  nmOpts
+		setup func(*nmEnv)
+		want  string
+	}{
+		"bare pod":         {opts: nmOpts{extraObjs: []client.Object{ownedPod("apps", "bare", "cp-1", "")}}, want: "apps/bare has no controller"},
+		"local pv":         {opts: nmOpts{extraObjs: []client.Object{localPV, claim("data", "pv-local"), withClaim(ownedPod("apps", "db-0", "cp-1", "StatefulSet"), "data")}}, want: "uses local PersistentVolume pv-local"},
+		"overlapping pdbs": {opts: nmOpts{extraObjs: []client.Object{ownedPod("apps", "web-0", "cp-1", "ReplicaSet"), pdbFor("apps", "a", map[string]string{"app": "web-0"}), pdbFor("apps", "b", map[string]string{"app": "web-0"})}}, want: "more than one PodDisruptionBudget (a, b)"},
+		"vmi not allowed":  {opts: nmOpts{extraObjs: []client.Object{vmiObj("devbox", "other", "cp-1", nil)}}, want: "devbox/other"},
+		"vmi not migratable": {opts: nmOpts{extraObjs: []client.Object{vmiObj("devbox", "devbox", "cp-1", func(o map[string]any) {
+			o["status"].(map[string]any)["conditions"] = []any{map[string]any{"type": "LiveMigratable", "status": "False"}}
+		})}}, want: "LiveMigratable"},
+		"vmi evacuating": {opts: nmOpts{extraObjs: []client.Object{vmiObj("devbox", "devbox", "cp-1", func(o map[string]any) {
+			o["status"].(map[string]any)["evacuationNodeName"] = "cp-1"
+		})}}, want: "evacuation"},
+		"short grant":  {opts: nmOpts{grantCfg: shortGrant}, want: "less than minGrantRemaining 45m"},
+		"human cordon": {opts: nmOpts{nodes: []client.Object{nmNodeObj("cp-1", "10.0.0.1"), cordoned}}, want: "Node cp-2 is cordoned"},
+		"provider on target": {setup: func(e *nmEnv) {
+			e.rec.ProviderPod = &maintenance.PodIdentity{Namespace: "jita-system", Name: "jita-talos-provider-1", UID: "provider-uid-1"}
+			p := ownedPod("jita-system", "jita-talos-provider-1", "cp-1", "ReplicaSet")
+			p.UID = "provider-uid-1"
+			if err := e.fc.Create(context.Background(), p); err != nil {
+				t.Fatal(err)
+			}
+		}, want: "refuses the provider's own node"},
+		"provider identity unset": {setup: func(e *nmEnv) { e.rec.ProviderPod = nil }, want: "provider Pod identity is not configured"},
+		"unconfigured gate": {setup: func(e *nmEnv) {
+			e.preds[v1alpha1.TalosMaintenancePreDisruption] = func() *v1alpha1.TalosMaintenancePredicate {
+				p := passingPredicate(v1alpha1.TalosMaintenancePreDisruption)
+				p.Gates = append(p.Gates, v1alpha1.TalosMaintenanceGate{Name: "ceph-unconfigured", Blocking: true, Result: v1alpha1.TalosGateUnknown, Manual: true})
+				return p
+			}
+		}, want: "PreDisruption did not pass: ceph-unconfigured"},
+		"unexpected manual fallback": {setup: func(e *nmEnv) {
+			e.preds[v1alpha1.TalosMaintenancePreDisruption] = func() *v1alpha1.TalosMaintenancePredicate {
+				p := passingPredicate(v1alpha1.TalosMaintenancePreDisruption)
+				// Allowed in Window, not in PreDisruption.
+				p.Gates = append(p.Gates, v1alpha1.TalosMaintenanceGate{Name: "ceph-noout-scope", Blocking: true, Result: v1alpha1.TalosGateUnknown, Manual: true})
+				return p
+			}
+		}, want: "ceph-noout-scope"},
+		"failing gate": {setup: func(e *nmEnv) {
+			e.preds[v1alpha1.TalosMaintenancePreDisruption] = func() *v1alpha1.TalosMaintenancePredicate {
+				return failingPredicate(v1alpha1.TalosMaintenancePreDisruption, "provider-placement")
+			}
+		}, want: "provider-placement"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newNMEnv(t, tc.opts)
+			if tc.setup != nil {
+				tc.setup(e)
+			}
+			e.reconcile()
+			u := e.get()
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(u.Status.Message, tc.want) {
+				t.Fatalf("phase=%s message=%q, want %q", u.Status.Phase, u.Status.Message, tc.want)
+			}
+			if !strings.Contains(u.Status.Message, "nothing was changed") {
+				t.Fatalf("message does not say what the stop left: %q", u.Status.Message)
+			}
+			if w := e.recorded(); len(w) != 0 || e.minter.count() != 0 || len(e.cluster.events) != 0 {
+				t.Fatalf("writes=%v mints=%d events=%v", w, e.minter.count(), e.cluster.events)
+			}
+			if n := e.node("cp-1"); n.Spec.Unschedulable || len(n.Annotations) != 0 {
+				t.Fatalf("node changed: %+v", n)
+			}
+		})
+	}
+
+	// Another run's marker fails this run before it starts.
+	e := newNMEnv(t, nmOpts{nodes: []client.Object{nmNodeObj("cp-1", "10.0.0.1"), marked}})
+	e.reconcile()
+	if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(u.Status.Message, "uid-other-run") ||
+		len(u.Finalizers) != 0 || len(e.recorded()) != 0 || e.minter.count() != 0 {
+		t.Fatalf("phase=%s message=%q finalizers=%v writes=%v", u.Status.Phase, u.Status.Message, u.Finalizers, e.recorded())
+	}
+
+	// A Rook hostPath PV and a devbox emptyDir don't count as local storage.
+	e = newNMEnv(t, nmOpts{extraObjs: []client.Object{hostPV, claim("rook", "pv-host"), withClaim(ownedPod("apps", "osd-0", "cp-1", "ReplicaSet"), "rook")}})
+	e.reconcile()
+	if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("hostPath PV refused: %q", u.Status.Message)
+	}
+}
+
+// With no evaluation hook, a gate configuration without sources leaves
+// `*-unconfigured` manual gates, and preflight fails closed on them.
+func TestNodeMaintenanceUnconfiguredGatesFailPreflight(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.rec.predicateHook = nil
+	e.rec.LogProber = maintenanceLogProber{}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(u.Status.Message, "PreDisruption did not pass") {
+		t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+	}
+	if w := e.recorded(); len(w) != 0 || e.minter.count() != 0 {
+		t.Fatalf("writes=%v mints=%d", w, e.minter.count())
+	}
+}
+
+// kubevirtSim plays KubeVirt for one VMI: a created migration moves it to
+// cp-2. stale holds the VMI's earlier migrationState for that many reads.
+type kubevirtSim struct {
+	e      *nmEnv
+	fail   bool
+	hang   bool
+	stale  int
+	reads  int
+	vmim   types.UID
+	moved  bool
+	broken string
+}
+
+func (k *kubevirtSim) install() {
+	k.e.onCreate = func(obj client.Object) {
+		if obj.GetObjectKind().GroupVersionKind().Kind != "VirtualMachineInstanceMigration" {
+			return
+		}
+		k.vmim = obj.GetUID()
+		if k.hang {
+			return
+		}
+		phase := "Succeeded"
+		if k.fail {
+			phase = "Failed"
+		}
+		m := obj.(*unstructured.Unstructured).DeepCopy()
+		_ = unstructured.SetNestedField(m.Object, phase, "status", "phase")
+		if err := k.e.fc.Update(context.Background(), m); err != nil {
+			k.e.t.Error(err)
+		}
+		if k.fail {
+			return
+		}
+		k.moveVMI(false)
+	}
+	reader := k.e.rec.APIReader
+	k.e.rec.APIReader = interceptor.NewClient(reader.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if u, ok := obj.(*unstructured.Unstructured); ok && u.GetKind() == "VirtualMachineInstanceMigration" && k.hang {
+				// Each poll of a stuck migration takes a minute.
+				k.e.advance(time.Minute)
+			}
+			if u, ok := obj.(*unstructured.Unstructured); ok && u.GetKind() == "VirtualMachineInstance" && k.moved {
+				k.reads++
+				if k.reads == k.stale+1 {
+					if n := k.e.node("cp-1"); n.Spec.Unschedulable {
+						k.broken = "cordoned before the migration's own migrationState completed"
+					}
+					k.moveVMI(true)
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+func (k *kubevirtSim) moveVMI(settle bool) {
+	var v unstructured.Unstructured
+	v.SetGroupVersionKind(gvkVMI)
+	if err := k.e.fc.Get(context.Background(), client.ObjectKey{Namespace: "devbox", Name: "devbox"}, &v); err != nil {
+		k.e.t.Error(err)
+		return
+	}
+	_ = unstructured.SetNestedField(v.Object, "cp-2", "status", "nodeName")
+	v.SetLabels(map[string]string{"kubevirt.io/nodeName": "cp-2"})
+	if settle || k.stale == 0 {
+		_ = unstructured.SetNestedMap(v.Object, map[string]any{"migrationUid": string(k.vmim), "completed": true}, "status", "migrationState")
+	}
+	k.moved = true
+	if err := k.e.fc.Update(context.Background(), &v); err != nil {
+		k.e.t.Error(err)
+	}
+}
+
+func (e *nmEnv) migrations() []unstructured.Unstructured {
+	e.t.Helper()
+	var list unstructured.UnstructuredList
+	list.SetGroupVersionKind(gvkVMIM.GroupVersion().WithKind("VirtualMachineInstanceMigrationList"))
+	if err := e.fc.List(context.Background(), &list, client.InNamespace("devbox")); err != nil {
+		e.t.Fatal(err)
+	}
+	return list.Items
+}
+
+func TestNodeMaintenanceMigratesVMIBeforeCordon(t *testing.T) {
+	objs := append(workloadObjs(), vmiObj("devbox", "devbox", "cp-1", nil))
+	e := newNMEnv(t, nmOpts{extraObjs: objs})
+	sim := &kubevirtSim{e: e, stale: 2}
+	sim.install()
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+	}
+	if sim.broken != "" {
+		t.Fatal(sim.broken)
+	}
+	w := e.recorded()
+	if len(w) < 2 || !strings.HasPrefix(w[0], "create VirtualMachineInstanceMigration devbox/"+NodeMaintenanceMigrationPrefix) || w[1] != "patch cp-1" {
+		t.Fatalf("writes = %v: the migration must come before the cordon", w)
+	}
+	migs := e.migrations()
+	if len(migs) != 1 || migs[0].GetLabels()[NodeMaintenanceUIDLabel] != string(e.tu.UID) || vmimVMIName(&migs[0]) != "devbox" {
+		t.Fatalf("migrations = %+v", migs)
+	}
+}
+
+func TestNodeMaintenanceMigrationFailureLeavesNodeUncordoned(t *testing.T) {
+	for name, sim := range map[string]*kubevirtSim{"failed": {fail: true}, "timeout": {hang: true}} {
+		t.Run(name, func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{extraObjs: []client.Object{vmiObj("devbox", "devbox", "cp-1", nil)}})
+			sim.e = e
+			sim.install()
+			e.reconcile()
+			u := e.get()
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs ||
+				!strings.Contains(u.Status.Message, "the node is still uncordoned") {
+				t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+			}
+			if n := e.node("cp-1"); n.Spec.Unschedulable || len(n.Annotations) != 0 {
+				t.Fatalf("node changed: %+v", n)
+			}
+			var v unstructured.Unstructured
+			v.SetGroupVersionKind(gvkVMI)
+			if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: "devbox", Name: "devbox"}, &v); err != nil {
+				t.Fatal(err)
+			}
+			if evac, _, _ := unstructured.NestedString(v.Object, "status", "evacuationNodeName"); evac != "" {
+				t.Fatalf("evacuationNodeName = %q", evac)
+			}
+			if len(e.cluster.events) != 0 {
+				t.Fatalf("talos events = %v", e.cluster.events)
+			}
+		})
+	}
+}
+
+// seed puts the run at step as a stopped controller would have left it,
+// with the cluster to match.
+func (e *nmEnv) seed(step v1alpha1.TalosNodeMaintenanceStep, cordoned bool, mutate func(*v1alpha1.TalosUpgrade)) {
+	e.t.Helper()
+	u := e.get()
+	started := metav1.NewTime(e.clock())
+	u.Finalizers = []string{MaintenanceFinalizer}
+	if err := e.fc.Update(context.Background(), u); err != nil {
+		e.t.Fatal(err)
+	}
+	u.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+	u.Status.StartedAt = &started
+	u.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+		Name: "cp-1", Endpoint: "10.0.0.1:50000", Phase: v1alpha1.TalosNodePhasePending,
+		PreBootID: "boot-1-cp1", NodeIdentity: "node-10.0.0.1", HardwareUUID: "uuid-10.0.0.1",
+	}}
+	u.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{
+		Name: "cp-1", Step: step, StepStartedAt: &started, KubeNodeName: "cp-1", KubeNodeUID: "node-uid-cp-1", Marker: string(u.UID),
+	}}}
+	if mutate != nil {
+		mutate(u)
+	}
+	if err := e.fc.Status().Update(context.Background(), u); err != nil {
+		e.t.Fatal(err)
+	}
+	if cordoned {
+		n := e.node("cp-1")
+		n.Spec.Unschedulable = true
+		n.Annotations = map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: string(u.UID)}
+		if err := e.fc.Update(context.Background(), n); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// A restarted controller resumes at the persisted step and repeats no write
+// a step before it already made.
+func TestNodeMaintenanceResumesAtEveryStep(t *testing.T) {
+	dispatched := func(u *v1alpha1.TalosUpgrade) {
+		at := metav1.NewTime(time.Date(2026, 12, 12, 11, 59, 0, 0, time.UTC))
+		u.Status.Nodes[0].DispatchedAt = &at
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseRebooting
+	}
+	booted := func(u *v1alpha1.TalosUpgrade) {
+		dispatched(u)
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSucceeded
+	}
+	for _, tc := range []struct {
+		step     v1alpha1.TalosNodeMaintenanceStep
+		cordoned bool
+		mutate   func(*v1alpha1.TalosUpgrade)
+		writes   []string
+		events   int
+	}{
+		{step: v1alpha1.TalosNodeMaintenanceStepPreflight, writes: []string{"patch cp-1", "evict apps/web-0", "patch cp-1"}, events: 1},
+		{step: v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, writes: []string{"patch cp-1", "evict apps/web-0", "patch cp-1"}, events: 1},
+		{step: v1alpha1.TalosNodeMaintenanceStepCordon, writes: []string{"patch cp-1", "evict apps/web-0", "patch cp-1"}, events: 1},
+		// The cordon landed but its step change didn't.
+		{step: v1alpha1.TalosNodeMaintenanceStepCordon, cordoned: true, writes: []string{"evict apps/web-0", "patch cp-1"}, events: 1},
+		{step: v1alpha1.TalosNodeMaintenanceStepDrain, cordoned: true, writes: []string{"evict apps/web-0", "patch cp-1"}, events: 1},
+		{step: v1alpha1.TalosNodeMaintenanceStepWindow, cordoned: true, writes: []string{"evict apps/web-0", "patch cp-1"}, events: 1},
+		{step: v1alpha1.TalosNodeMaintenanceStepDispatch, cordoned: true, writes: []string{"evict apps/web-0", "patch cp-1"}, events: 1},
+		// Mid-dispatch: the fence is held, so the reboot is never sent again.
+		{step: v1alpha1.TalosNodeMaintenanceStepDispatch, cordoned: true, mutate: dispatched, writes: []string{"patch cp-1"}},
+		{step: v1alpha1.TalosNodeMaintenanceStepSafeToUncordon, cordoned: true, mutate: booted, writes: []string{"patch cp-1"}},
+		{step: v1alpha1.TalosNodeMaintenanceStepUncordon, cordoned: true, mutate: booted, writes: []string{"patch cp-1"}},
+		// The uncordon landed but its step change didn't.
+		{step: v1alpha1.TalosNodeMaintenanceStepUncordon, mutate: booted},
+		{step: v1alpha1.TalosNodeMaintenanceStepRestored, mutate: booted},
+	} {
+		name := string(tc.step)
+		if tc.cordoned {
+			name += "/cordoned"
+		}
+		if tc.mutate != nil {
+			name += "/dispatched"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{extraObjs: []client.Object{ownedPod("apps", "web-0", "cp-1", "ReplicaSet")}})
+			if tc.mutate != nil {
+				// The node already rebooted.
+				e.cluster.bootIDs["10.0.0.1:50000"] = "boot-2-cp1"
+			}
+			e.seed(tc.step, tc.cordoned, tc.mutate)
+			if tc.step == v1alpha1.TalosNodeMaintenanceStepDispatch && tc.mutate != nil {
+				// The Pod went away with the reboot.
+				if err := e.fc.Delete(context.Background(), ownedPod("apps", "web-0", "cp-1", "ReplicaSet")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.step >= v1alpha1.TalosNodeMaintenanceStepSafeToUncordon && tc.mutate != nil {
+				_ = e.fc.Delete(context.Background(), ownedPod("apps", "web-0", "cp-1", "ReplicaSet"))
+			}
+			e.reconcile()
+			u := e.get()
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDone {
+				t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+			}
+			if got := e.recorded(); !slices.Equal(got, tc.writes) {
+				t.Fatalf("writes = %v, want %v", got, tc.writes)
+			}
+			if len(e.cluster.events) != tc.events {
+				t.Fatalf("talos events = %v", e.cluster.events)
+			}
+			if n := e.node("cp-1"); n.Spec.Unschedulable || len(n.Annotations) != 0 {
+				t.Fatalf("node left cordoned: %+v", n)
+			}
+		})
+	}
+}
+
+// A resumed migration step adopts the run's own in-flight migration instead
+// of creating a second one.
+func TestNodeMaintenanceResumeAdoptsInFlightMigration(t *testing.T) {
+	for _, recorded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recorded=%v", recorded), func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{extraObjs: []client.Object{vmiObj("devbox", "devbox", "cp-1", nil)}})
+			sim := &kubevirtSim{e: e}
+			sim.install()
+			m := newMigration(e.tu, "devbox", "devbox")
+			m.SetName("jita-maint-migrate-abcde")
+			m.SetUID("vmim-uid-1")
+			_ = unstructured.SetNestedField(m.Object, "Running", "status", "phase")
+			if err := e.fc.Create(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			e.seed(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, false, func(u *v1alpha1.TalosUpgrade) {
+				if recorded {
+					u.Status.NodeMaintenance.Nodes[0].Migration = &v1alpha1.TalosNodeMaintenanceMigration{
+						Namespace: "devbox", Name: m.GetName(), VMIName: "devbox", UID: m.GetUID(),
+					}
+				}
+			})
+			// KubeVirt finishes the migration while the controller is down.
+			sim.vmim = m.GetUID()
+			_ = unstructured.SetNestedField(m.Object, "Succeeded", "status", "phase")
+			if err := e.fc.Update(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			if recorded {
+				sim.moveVMI(true)
+			}
+			e.reconcile()
+			u := e.get()
+			if recorded {
+				if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+					t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+				}
+				if migs := e.migrations(); len(migs) != 1 {
+					t.Fatalf("migrations = %d", len(migs))
+				}
+				return
+			}
+			// Unrecorded and already finished: the VMI is still on the node,
+			// so a new migration is the only way forward.
+			if migs := e.migrations(); len(migs) != 2 {
+				t.Fatalf("migrations = %d", len(migs))
+			}
+		})
+	}
+}
+
+func TestNodeMaintenanceDrainRetriesBlockedEvictions(t *testing.T) {
+	e := newNMEnv(t, nmOpts{extraObjs: workloadObjs()})
+	blocked := 3
+	e.evict = func(p *corev1.Pod) error {
+		if p.Name == "web-0" && blocked > 0 {
+			blocked--
+			return apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0)
+		}
+		return nil
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+	}
+	n := 0
+	for _, w := range e.recorded() {
+		if w == "evict apps/web-0" {
+			n++
+		}
+	}
+	if n != 4 {
+		t.Fatalf("web-0 evictions = %d, want 4 (%v)", n, e.recorded())
+	}
+}
+
+// A lost eviction response retries with the same UID precondition; once the
+// Pod is gone or replaced, nothing more is sent for it.
+func TestNodeMaintenanceDrainLostEvictionResponse(t *testing.T) {
+	e := newNMEnv(t, nmOpts{extraObjs: []client.Object{ownedPod("apps", "web-0", "cp-1", "ReplicaSet")}})
+	lost := true
+	e.evict = func(p *corev1.Pod) error {
+		if lost {
+			lost = false
+			// The eviction lands, but the response is lost.
+			if err := e.fc.Delete(context.Background(), p); err != nil {
+				t.Fatal(err)
+			}
+			return apierrors.NewTimeoutError("request timed out", 1)
+		}
+		return nil
+	}
+	e.reconcile()
+	if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+	}
+	if got := e.recorded(); !slices.Equal(got, []string{"patch cp-1", "evict apps/web-0", "patch cp-1"}) {
+		t.Fatalf("writes = %v", got)
+	}
+}
+
+func TestNodeMaintenanceDrainTimeoutLeavesNodeCordoned(t *testing.T) {
+	e := newNMEnv(t, nmOpts{extraObjs: workloadObjs()})
+	e.evict = func(p *corev1.Pod) error {
+		if p.Name == "web-0" {
+			e.advance(time.Minute)
+			return apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0)
+		}
+		return nil
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDrain ||
+		!strings.Contains(u.Status.Message, "drain did not finish within 15m0s") || !strings.Contains(u.Status.Message, "apps/web-0") {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if n := e.node("cp-1"); !n.Spec.Unschedulable || n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != string(e.tu.UID) {
+		t.Fatalf("node = %+v", n)
+	}
+	if talos.HasActiveFence(u) || len(e.cluster.events) != 0 {
+		t.Fatalf("fence=%v events=%v", talos.HasActiveFence(u), e.cluster.events)
+	}
+	if !strings.Contains(u.Status.Message, "uncordon it by hand") {
+		t.Fatalf("message lacks recovery: %q", u.Status.Message)
+	}
+}
+
+func TestNodeMaintenanceWindowTimeout(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.preds[v1alpha1.TalosMaintenanceWindow] = func() *v1alpha1.TalosMaintenancePredicate {
+		e.advance(time.Minute)
+		return failingPredicate(v1alpha1.TalosMaintenanceWindow, "ceph-pgs")
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepWindow ||
+		!strings.Contains(u.Status.Message, "Window did not pass within 10m0s") {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if n := e.node("cp-1"); !n.Spec.Unschedulable || len(e.cluster.events) != 0 {
+		t.Fatalf("unschedulable=%v events=%v", n.Spec.Unschedulable, e.cluster.events)
+	}
+	if st := u.Status.NodeMaintenance.Nodes[0]; st.LastGate == nil || st.LastGate.Predicate != v1alpha1.TalosMaintenanceWindow || !slices.Contains(st.LastGate.Failing, "ceph-pgs") {
+		t.Fatalf("last gate = %+v", st.LastGate)
+	}
+}
+
+// An evictable Pod that lands on the cordoned node after the drain sends the
+// run back to Drain before the dispatch, a bounded number of times.
+func TestNodeMaintenanceDispatchBouncesToDrain(t *testing.T) {
+	for _, landings := range []int{1, maxDispatchBounces + 1} {
+		t.Run(fmt.Sprint(landings), func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{})
+			left := landings
+			e.preds[v1alpha1.TalosMaintenanceWindow] = func() *v1alpha1.TalosMaintenancePredicate {
+				if left > 0 {
+					left--
+					p := ownedPod("apps", fmt.Sprintf("late-%d", left), "cp-1", "ReplicaSet")
+					if err := e.fc.Create(context.Background(), p); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return passingPredicate(v1alpha1.TalosMaintenanceWindow)
+			}
+			e.reconcile()
+			u := e.get()
+			if landings <= maxDispatchBounces {
+				if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || len(e.cluster.events) != 1 {
+					t.Fatalf("phase=%s message=%q events=%v", u.Status.Phase, u.Status.Message, e.cluster.events)
+				}
+				return
+			}
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDispatch || len(e.cluster.events) != 0 {
+				t.Fatalf("phase=%s step=%s message=%q events=%v", u.Status.Phase, nmStep(u), u.Status.Message, e.cluster.events)
+			}
+		})
+	}
+}
+
+// A dispatch whose outcome is unknown holds the fence; only ClearFence
+// releases it, and the node stays cordoned.
+func TestNodeMaintenanceAmbiguousDispatchHoldsFence(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.cluster.rebootHook = func(context.Context, string, v1alpha1.TalosRebootMode) error {
+		return errors.New("connection reset by peer")
+	}
+	e.cluster.skipBootRotate["10.0.0.1:50000"] = true
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDispatch {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if !talos.HasActiveFence(u) || !slices.Equal(u.Finalizers, []string{MaintenanceFinalizer}) {
+		t.Fatalf("fence=%v finalizers=%v", talos.HasActiveFence(u), u.Finalizers)
+	}
+	if !talos.IsFenceTargetEligible(u) {
+		t.Fatal("the fenced run is not a ClearFence target")
+	}
+	if n := e.node("cp-1"); !n.Spec.Unschedulable {
+		t.Fatal("node uncordoned after an ambiguous dispatch")
+	}
+	if !strings.Contains(u.Status.Message, "approve a ClearFence first") {
+		t.Fatalf("message lacks recovery: %q", u.Status.Message)
+	}
+}
+
+// The uncordon re-reads the Node when its patch loses a race.
+func TestNodeMaintenanceUncordonConflictRereads(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	raced := false
+	e.preds[v1alpha1.TalosMaintenanceSafeToUncordon] = func() *v1alpha1.TalosMaintenancePredicate {
+		if !raced {
+			raced = true
+			// Another writer changes the Node after the run read it.
+			n := e.node("cp-1")
+			n.Labels = map[string]string{"touched": "yes"}
+			defer func() {
+				if err := e.fc.Update(context.Background(), n); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		return passingPredicate(v1alpha1.TalosMaintenanceSafeToUncordon)
+	}
+	e.reconcile()
+	if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+	}
+	if n := e.node("cp-1"); n.Spec.Unschedulable || n.Labels["touched"] != "yes" {
+		t.Fatalf("node = %+v", n)
+	}
+}
+
+// At Step 7 with less than 10m15s of grant left, no token is minted and the
+// node stays cordoned.
+func TestNodeMaintenanceUncordonNeedsTokenLifetime(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.preds[v1alpha1.TalosMaintenanceSafeToUncordon] = func() *v1alpha1.TalosMaintenancePredicate {
+		e.advance(20 * time.Minute)
+		return passingPredicate(v1alpha1.TalosMaintenanceSafeToUncordon)
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepUncordon {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	// Only the cordon minted: there was nothing to evict.
+	if e.minter.count() != 1 {
+		t.Fatalf("mints = %d", e.minter.count())
+	}
+	if n := e.node("cp-1"); !n.Spec.Unschedulable {
+		t.Fatal("uncordoned without a token")
+	}
+	if !strings.Contains(u.Status.Message, "verify its health, then uncordon it by hand") {
+		t.Fatalf("message = %q", u.Status.Message)
+	}
+}
+
+// Without PR 4's drain identity, a run stops before its first Kubernetes
+// write.
+func TestNodeMaintenanceWithoutDrainIdentityStops(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.rec.NodeDrainMinter = nil
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepCordon || !strings.Contains(u.Status.Message, errNoNodeDrainMinter.Error()) {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if n := e.node("cp-1"); n.Spec.Unschedulable || len(e.recorded()) != 0 {
+		t.Fatalf("node=%+v writes=%v", n.Spec, e.recorded())
+	}
+}
+
+// Revoking the AccessRequest at any step cancels the run where it is.
+func TestNodeMaintenanceRevocationAtEveryStep(t *testing.T) {
+	for _, step := range []v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceSafeToUncordon, v1alpha1.TalosMaintenanceRestored} {
+		t.Run(string(step), func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{})
+			e.preds[step] = func() *v1alpha1.TalosMaintenancePredicate {
+				var ar v1alpha1.AccessRequest
+				if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: "jita", Name: "ar-1"}, &ar); err != nil {
+					t.Fatal(err)
+				}
+				ar.Status.Phase = v1alpha1.PhaseRevoked
+				if err := e.fc.Status().Update(context.Background(), &ar); err != nil {
+					t.Fatal(err)
+				}
+				if step == v1alpha1.TalosMaintenancePreDisruption {
+					// The next step's live check sees the revocation.
+					return passingPredicate(step)
+				}
+				return failingPredicate(step, "waiting")
+			}
+			e.reconcile()
+			u := e.get()
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled || !strings.Contains(u.Status.Message, "stopped at step") {
+				t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+			}
+			if step == v1alpha1.TalosMaintenancePreDisruption && (len(e.recorded()) != 0 || e.minter.count() != 0) {
+				t.Fatalf("writes=%v", e.recorded())
+			}
+		})
+	}
+}
+
+// The provider's Revoke cancels the active run; it ends Cancelled with the
+// node as the stop left it.
+func TestNodeMaintenanceProviderRevokeCancels(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.preds[v1alpha1.TalosMaintenanceWindow] = func() *v1alpha1.TalosMaintenancePredicate {
+		e.rec.Cancel(e.tu.UID, "ar-uid-1")
+		return failingPredicate(v1alpha1.TalosMaintenanceWindow, "waiting")
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled || !strings.Contains(u.Status.Message, "stopped at step Window") {
+		t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+	}
+	if n := e.node("cp-1"); !n.Spec.Unschedulable || len(e.cluster.events) != 0 {
+		t.Fatalf("unschedulable=%v events=%v", n.Spec.Unschedulable, e.cluster.events)
+	}
+}
+
+// Turning the flag off mid-run stops the run with a status-only write at
+// its step: the node stays as it is and the fence stays held.
+func TestNodeMaintenanceFlagOffMidRun(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.seed(v1alpha1.TalosNodeMaintenanceStepDrain, true, nil)
+	e.rec.NodeMaintenance = false
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(u.Status.Message, "stopped at step Drain") {
+		t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+	}
+	if !slices.Equal(u.Finalizers, []string{MaintenanceFinalizer}) || len(e.recorded()) != 0 || e.minter.count() != 0 || len(e.cluster.rolesUsed()) != 0 {
+		t.Fatalf("finalizers=%v writes=%v mints=%d roles=%v", u.Finalizers, e.recorded(), e.minter.count(), e.cluster.rolesUsed())
+	}
+	if n := e.node("cp-1"); !n.Spec.Unschedulable {
+		t.Fatal("the stop uncordoned the node")
+	}
+
+	// The kill switch is also checked right before the dispatch.
+	e = newNMEnv(t, nmOpts{})
+	e.preds[v1alpha1.TalosMaintenanceWindow] = func() *v1alpha1.TalosMaintenancePredicate {
+		e.rec.NodeMaintenance = false
+		return passingPredicate(v1alpha1.TalosMaintenanceWindow)
+	}
+	e.reconcile()
+	if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || len(e.cluster.events) != 0 || !strings.Contains(u.Status.Message, msgNodeMaintenanceDisabled) {
+		t.Fatalf("phase=%s message=%q events=%v", u.Status.Phase, u.Status.Message, e.cluster.events)
+	}
+}
+
+// A verified boot is not success: the run is durable only at Done.
+func TestNodeMaintenanceBootAloneIsNotDurable(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.seed(v1alpha1.TalosNodeMaintenanceStepSafeToUncordon, true, func(u *v1alpha1.TalosUpgrade) {
+		at := metav1.NewTime(time.Date(2026, 12, 12, 11, 59, 0, 0, time.UTC))
+		u.Status.Nodes[0].DispatchedAt = &at
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSucceeded
+	})
+	if talos.HasDurableSuccess(e.get()) {
+		t.Fatal("a booted node counts as durable success before Done")
+	}
+}
+
+// A peer node with unhealthy Talos services fails Restored.
+func TestNodeMaintenancePeerUnhealthyFailsRestored(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.preds[v1alpha1.TalosMaintenanceRestored] = func() *v1alpha1.TalosMaintenancePredicate {
+		e.advance(time.Minute)
+		e.cluster.mu.Lock()
+		e.cluster.serviceErr["10.0.0.2:50000"] = errors.New("service etcd is not healthy")
+		e.cluster.mu.Unlock()
+		return passingPredicate(v1alpha1.TalosMaintenanceRestored)
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepRestored ||
+		!strings.Contains(u.Status.Message, "peer-talos-services") || !strings.Contains(u.Status.Message, "cp-2") {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if !strings.Contains(u.Status.Message, "recovery is unverified") {
+		t.Fatalf("message = %q", u.Status.Message)
+	}
+}
+
+// Plain disruptions wait while any Node carries a marker, but a
+// NodeMaintenance health check accepts its own marker on its own Node only.
+func TestNodeMaintenanceOwnMarkerOnlyOnTarget(t *testing.T) {
+	own := &v1alpha1.TalosUpgrade{ObjectMeta: metav1.ObjectMeta{UID: "uid-run"}, Spec: v1alpha1.TalosUpgradeSpec{Operation: v1alpha1.TalosOperationNodeMaintenance, Nodes: []string{"cp-1"}}}
+	own.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{Name: "cp-1", KubeNodeName: "cp-1", KubeNodeUID: "node-uid-cp-1"}}}
+	mark := func(name, uid string) corev1.Node {
+		n := nmNodeObj(name, "10.0.0.9")
+		if name != "cp-1" {
+			n.UID = "node-uid-other"
+		}
+		n.Annotations = map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: uid}
+		return *n
+	}
+	if err := checkCordonMarkers(own, []corev1.Node{mark("cp-1", "uid-run")}); err != nil {
+		t.Fatalf("own marker on the target: %v", err)
+	}
+	if err := checkCordonMarkers(own, []corev1.Node{mark("cp-2", "uid-run")}); err == nil {
+		t.Fatal("own marker on another node passed")
+	}
+	if err := checkCordonMarkers(own, []corev1.Node{mark("cp-1", "uid-other")}); err == nil {
+		t.Fatal("a foreign marker on the target passed")
+	}
+	reboot := &v1alpha1.TalosUpgrade{ObjectMeta: metav1.ObjectMeta{UID: "uid-run"}, Spec: v1alpha1.TalosUpgradeSpec{Operation: v1alpha1.TalosOperationReboot}}
+	if err := checkCordonMarkers(reboot, []corev1.Node{mark("cp-1", "uid-run")}); err == nil {
+		t.Fatal("a Reboot passed a marker")
+	}
+}
+
+func TestJudgePredicate(t *testing.T) {
+	manual := func(name string) v1alpha1.TalosMaintenanceGate {
+		return v1alpha1.TalosMaintenanceGate{Name: name, Blocking: true, Result: v1alpha1.TalosGateUnknown, Manual: true}
+	}
+	for name, tc := range map[string]struct {
+		pred    *v1alpha1.TalosMaintenancePredicate
+		expired bool
+		boot    bool
+		pass    bool
+	}{
+		"nil":                       {pred: nil},
+		"all pass":                  {pred: passingPredicate(v1alpha1.TalosMaintenanceWindow), pass: true},
+		"advisory fail":             {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenanceWindow, Gates: []v1alpha1.TalosMaintenanceGate{{Name: "x", Result: v1alpha1.TalosGateFail}}}, pass: true},
+		"allowlisted manual":        {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenanceWindow, Gates: []v1alpha1.TalosMaintenanceGate{manual("rgw-data-path")}}, pass: true},
+		"manual in wrong predicate": {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenanceRestored, Gates: []v1alpha1.TalosMaintenanceGate{manual("ceph-noout-scope")}}},
+		"unconfigured":              {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenancePreDisruption, Gates: []v1alpha1.TalosMaintenanceGate{manual("prometheus-unconfigured")}}},
+		"allowlisted but not manual": {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenanceWindow, Gates: []v1alpha1.TalosMaintenanceGate{
+			{Name: "rgw-data-path", Blocking: true, Result: v1alpha1.TalosGateUnknown}}}},
+		"boot proof without boot": {pred: passingPredicate(v1alpha1.TalosMaintenanceSafeToUncordon)},
+		"boot proof with boot":    {pred: passingPredicate(v1alpha1.TalosMaintenanceSafeToUncordon), boot: true, pass: true},
+		"boot proof elsewhere":    {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenanceRestored, Gates: []v1alpha1.TalosMaintenanceGate{manual(gateBootProof)}}, boot: true},
+		"expired":                 {pred: passingPredicate(v1alpha1.TalosMaintenanceWindow), expired: true},
+		// ObservedSubsetPassed never counts.
+		"observed subset": {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenanceWindow, ObservedSubsetPassed: true, Gates: []v1alpha1.TalosMaintenanceGate{manual("ceph-pgs")}}},
+	} {
+		if got := judgePredicate(tc.pred, tc.expired, tc.boot); got.passed != tc.pass {
+			t.Errorf("%s: passed=%v (%+v)", name, got.passed, got)
+		}
+	}
+}
