@@ -99,6 +99,9 @@ type requestView struct {
 	TargetLabel            string
 	TargetDetails          []detailFact
 	PlanDigest             string
+	PlanRevision           string
+	RequestUID             string
+	EvidenceRequired       bool
 	Duration               string
 	DurationSeconds        int64
 	Reason                 string
@@ -156,6 +159,7 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 	rv.BreakGlass = ar.Status.IsBreakGlass() || talos.IsBreakGlass(grant)
 	rv.GrantMissing = !found
 	rv.Provider = grant.Provider
+	rv.EvidenceRequired = talos.RequiresEvidenceApproval(grant) || ar.Status.Plan != nil
 	var ap *v1alpha1.AccessProvider
 	if found && providers != nil {
 		ap = providers[grant.Provider]
@@ -185,7 +189,7 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 			rv.GrantUnavailable = true
 			rv.GrantUnavailableReason = "This break-glass grant is no longer available."
 		} else {
-			s.populateTalosUpgradeDetails(ctx, ar, grant, &rv)
+			s.populateTalosUpgradeDetails(ctx, ar, ac, grant, &rv)
 		}
 	}
 	if rv.BreakGlass && planErr != nil {
@@ -315,7 +319,7 @@ func formatGrantUnavailableReason(provider, reason, message string) string {
 // TalosUpgrade object (<name>@<uid>) from the API server so approvers see the
 // exact operation, nodes/endpoints, image/version, mode, and UID before
 // approving, and blocks approval if the bound object is missing or replaced.
-func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant, rv *requestView) {
+func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, grant v1alpha1.CatalogGrant, rv *requestView) {
 	if grant.Provider != talos.ProviderName {
 		return
 	}
@@ -503,7 +507,24 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			}
 		}
 	}
-	rv.PlanDigest = plan.Digest
+	evidenceMatches := false
+	now := s.now()
+	if rv.EvidenceRequired {
+		evidenceMatches = talos.CheckEvidencePlan(&tu, ar, ac) == nil
+		if evidenceMatches && talos.EvidenceReadyForApproval(ar.Status.Plan, now) {
+			rv.PlanDigest = ar.Status.Plan.Digest
+			rv.PlanRevision = ar.Status.Plan.Revision
+			rv.RequestUID = string(ar.UID)
+		} else if !rv.GrantUnavailable && (ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending) {
+			rv.GrantUnavailable = true
+			rv.GrantUnavailableReason = "Waiting for a fresh, published Talos evidence revision. Review the new evidence before approving."
+			if evidenceMatches && talos.EvidenceFresh(ar.Status.Plan, now) {
+				rv.GrantUnavailableReason = "Less than two minutes of evidence validity remain. Reload and review the refreshed evidence before approving."
+			}
+		}
+	} else {
+		rv.PlanDigest = plan.Digest
+	}
 
 	opLabel := notify.Clean(string(tu.Spec.Operation), 32)
 	opMono := true
@@ -593,10 +614,20 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 	case v1alpha1.TalosOperationRollback:
 		facts = append(facts, formatRollbackFacts(&tu, plan)...)
 	}
-	facts = append(facts,
-		detailFact{Label: "Object UID", Value: notify.Clean(string(tu.UID), 64), Mono: true},
-		detailFact{Label: "Plan digest", Value: notify.Clean(plan.Digest, 80), Mono: true},
-	)
+	facts = append(facts, detailFact{Label: "Object UID", Value: notify.Clean(string(tu.UID), 64), Mono: true})
+	if rv.PlanDigest != "" {
+		facts = append(facts, detailFact{Label: "Plan digest", Value: notify.Clean(rv.PlanDigest, 80), Mono: true})
+	}
+	if evidenceMatches {
+		expiry := ar.Status.Plan.ValidUntil.UTC().Format(time.RFC3339)
+		if remaining := ar.Status.Plan.ValidUntil.Sub(now); remaining > 0 {
+			expiry = fmt.Sprintf("%s (expires in %s)", expiry, remaining.Round(time.Second))
+		}
+		facts = append(facts,
+			detailFact{Label: "Evidence revision", Value: notify.Clean(ar.Status.Plan.Revision, 64), Mono: true},
+			detailFact{Label: "Evidence valid until", Value: expiry, Mono: true},
+		)
+	}
 	rv.TargetDetails = facts
 }
 

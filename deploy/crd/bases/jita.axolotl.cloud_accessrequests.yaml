@@ -298,6 +298,11 @@ spec:
                       maxLength: 128
                       pattern: ^sha256:[0-9a-f]{64}$
                       type: string
+                    planRevision:
+                      description: PlanRevision identifies the exact published evidence
+                        snapshot confirmed by the approver.
+                      maxLength: 64
+                      type: string
                     recordedBy:
                       description: |-
                         RecordedBy is the Kubernetes username of the API client that appended
@@ -509,6 +514,37 @@ spec:
                 - Revoked
                 - Expired
                 type: string
+              plan:
+                description: Plan is the provider-published evidence revision for
+                  ClearFence or Rollback.
+                properties:
+                  gatheredAt:
+                    format: date-time
+                    type: string
+                  planDigest:
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
+                  revision:
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  targetUID:
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  validUntil:
+                    format: date-time
+                    type: string
+                required:
+                - gatheredAt
+                - planDigest
+                - revision
+                - targetUID
+                - validUntil
+                type: object
+                x-kubernetes-validations:
+                - message: validUntil must be after gatheredAt
+                  rule: self.gatheredAt < self.validUntil
               provider:
                 description: |-
                   Provider is the provider that provisions the grant. Only the controller

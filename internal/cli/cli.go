@@ -38,6 +38,7 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/pkg/provider/credential"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
 // ExitError carries a specific process exit code without necessarily printing
@@ -898,6 +899,9 @@ func (a *App) newApproveCmd() *cobra.Command {
 			if ar.Status.IsBreakGlass() {
 				return fmt.Errorf("BREAK-GLASS request %s requires fresh sign-in and confirmation through jita-web", safe(ar.Name))
 			}
+			if ar.Status.Plan != nil {
+				return fmt.Errorf("request %s requires evidence confirmation through jita-web", safe(ar.Name))
+			}
 
 			approvedBy := catalog.ApprovedBy(catalog.KubernetesSource, ui.Username)
 			for _, existing := range ar.Status.Approvals {
@@ -914,6 +918,9 @@ func (a *App) newApproveCmd() *cobra.Command {
 			targetLabel := grantTargetDisplayName(cmd.Context(), c, ac, ar.Spec.Grant)
 			if ac != nil {
 				if g, found := catalog.FindGrant(ac, ar.Spec.Grant); found {
+					if talos.RequiresEvidenceApproval(g) {
+						return fmt.Errorf("request %s requires evidence confirmation through jita-web", safe(ar.Name))
+					}
 					if ap := loadAccessProvider(cmd.Context(), c, g.Provider); ap != nil {
 						if ok, _, msg := catalog.GrantAccepted(ap, g, ac); !ok {
 							return fmt.Errorf("grant %q is unavailable: %s", safe(ar.Spec.Grant), safe(msg))

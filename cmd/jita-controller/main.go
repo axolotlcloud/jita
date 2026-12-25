@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -137,6 +138,10 @@ func main() {
 	}
 
 	scheme := runtime.NewScheme()
+	if err := admissionv1.AddToScheme(scheme); err != nil {
+		setupLog.Error(err, "add admissionregistration v1 to scheme")
+		os.Exit(1)
+	}
 	if err := corev1.AddToScheme(scheme); err != nil {
 		setupLog.Error(err, "add corev1 to scheme")
 		os.Exit(1)

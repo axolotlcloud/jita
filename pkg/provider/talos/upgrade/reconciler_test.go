@@ -17,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -28,8 +30,10 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
@@ -290,7 +294,7 @@ func makeRawJSON(t *testing.T, v any) *apiextensionsv1.JSON {
 func newTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, v1alpha1.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, admissionv1.AddToScheme, v1alpha1.AddToScheme} {
 		if err := add(s); err != nil {
 			t.Fatal(err)
 		}
@@ -487,7 +491,7 @@ func setupFixture(t *testing.T, opts fixtureOpts) (client.Client, *v1alpha1.Talo
 		objs = append(objs, opts.k8sNodes...)
 	}
 
-	fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tu, ar, ap).WithObjects(objs...).Build()
+	fc := buildEvidenceTestClient(t, fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tu, ar, ap).WithObjects(objs...), ac, baseTime)
 	cluster := &fakeTalosCluster{
 		versions: map[string]string{
 			"10.0.0.1:50000": "v1.11.5",
@@ -4295,7 +4299,7 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		},
 	}
 
-	newRollbackEnv := func(t *testing.T, target *v1alpha1.TalosUpgrade, cp1Ready bool) (client.Client, *v1alpha1.TalosUpgrade, *v1alpha1.AccessRequest, *fakeTalosCluster, *Reconciler) {
+	newRollbackEnv := func(t *testing.T, target *v1alpha1.TalosUpgrade, cp1Ready bool) (client.WithWatch, *v1alpha1.TalosUpgrade, *v1alpha1.AccessRequest, *fakeTalosCluster, *Reconciler) {
 		t.Helper()
 		rbTU := &v1alpha1.TalosUpgrade{
 			ObjectMeta: metav1.ObjectMeta{Name: "rb-cp-1", Namespace: "jita", UID: "tu-uid-rb-1"},
@@ -4312,7 +4316,7 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 			},
 		}
 		ar := &v1alpha1.AccessRequest{
-			ObjectMeta: metav1.ObjectMeta{Name: "ar-rb-1", Namespace: "jita", UID: "ar-uid-rb-1"},
+			ObjectMeta: metav1.ObjectMeta{Name: "ar-rb-1", Namespace: "jita", UID: "ar-uid-rb-1", CreationTimestamp: metav1.NewTime(clk)},
 			Spec: v1alpha1.AccessRequestSpec{
 				Grant:        "talos-rollback",
 				Target:       talos.FormatControllerTarget(rbTU.Name, rbTU.UID),
@@ -4362,9 +4366,13 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 			}
 			initObjs = append(initObjs, lineageCM)
 		}
-		fc := fake.NewClientBuilder().WithScheme(newTestScheme(t)).
+		scheme := newTestScheme(t)
+		if err := rbacv1.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		fc := buildEvidenceTestClient(t, fake.NewClientBuilder().WithScheme(scheme).
 			WithStatusSubresource(&v1alpha1.TalosUpgrade{}, &v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
-			WithObjects(initObjs...).Build()
+			WithObjects(initObjs...), initObjs[1].(*v1alpha1.AccessCatalog), clk)
 
 		cluster := &fakeTalosCluster{
 			versions: map[string]string{
@@ -4416,6 +4424,98 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		return fc, rbTU, ar, cluster, rec
 	}
 
+	t.Run("transient evidence errors do not quarantine, deny or cancel", func(t *testing.T) {
+		for _, kind := range []string{"policy read", "dry-run conflict"} {
+			t.Run(kind, func(t *testing.T) {
+				ctx := context.Background()
+				fc, rbTU, ar, cluster, rec := newRollbackEnv(t, targetUpg, true)
+				armed := true
+				skipProbes := 0
+				shouldFail := func() bool {
+					if !armed {
+						return false
+					}
+					if skipProbes > 0 {
+						skipProbes--
+						return false
+					}
+					armed = false
+					return true
+				}
+				c := interceptor.NewClient(fc, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, policy := obj.(*admissionv1.ValidatingAdmissionPolicy); policy && key.Name == "jita-accessrequest" &&
+							kind == "policy read" && shouldFail() {
+							return apierrors.NewTimeoutError("temporary API read timeout", 0)
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+					SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if _, request := obj.(*v1alpha1.AccessRequest); request && kind == "dry-run conflict" &&
+							len((&client.SubResourcePatchOptions{}).ApplyOptions(opts).DryRun) > 0 && shouldFail() {
+							return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("accessrequests").GroupResource(), obj.GetName(), errors.New("competing status write"))
+						}
+						return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+					},
+				})
+				p := &talos.Provider{Client: c, APIReader: c, Clock: rec.Clock}
+				rec.TalosProvider = p
+				arRec := &controller.AccessRequestReconciler{Client: c, APIReader: c, Namespace: "jita", Providers: []provider.Provider{p}, Clock: rec.Clock}
+				upgradeKey := client.ObjectKeyFromObject(rbTU)
+				requestKey := client.ObjectKeyFromObject(ar)
+				if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: upgradeKey}); err == nil || armed {
+					t.Fatalf("expected the injected probe error to remain retryable, got %v", err)
+				}
+				if err := fc.Get(ctx, upgradeKey, rbTU); err != nil || rbTU.Status.Phase.IsTerminal() {
+					t.Fatalf("uncertain admission quarantined the target: %s (%v)", rbTU.Status.Phase, err)
+				}
+				if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: upgradeKey}); err != nil {
+					t.Fatal(err)
+				}
+				confirmFixtureEvidence(t, fc, ar)
+				ar.Status.Provider = ""
+				if err := fc.Status().Update(ctx, ar); err != nil {
+					t.Fatal(err)
+				}
+				armed = true
+				if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: requestKey}); errors.Is(err, provider.ErrRejected) || armed {
+					t.Fatalf("approval validation did not treat the probe error as transient: %v", err)
+				}
+				if err := fc.Get(ctx, requestKey, ar); err != nil || ar.Status.Phase != v1alpha1.PhasePending {
+					t.Fatalf("transient approval validation did not leave the request pending: %s (%v)", ar.Status.Phase, err)
+				}
+				if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: requestKey}); err != nil {
+					t.Fatal(err)
+				}
+				armed = true
+				skipProbes = 1 // Pass Approved validation; fail the provisioning probe.
+				if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: requestKey}); errors.Is(err, provider.ErrPermanent) || armed {
+					t.Fatalf("grant validation did not treat the probe error as transient: %v", err)
+				}
+				if err := fc.Get(ctx, requestKey, ar); err != nil || ar.Status.Phase != v1alpha1.PhaseApproved {
+					t.Fatalf("transient grant validation did not leave the request approved: %s (%v)", ar.Status.Phase, err)
+				}
+				if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: requestKey}); err != nil {
+					t.Fatal(err)
+				}
+				armed = true
+				if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: requestKey}); err != nil || !armed {
+					t.Fatalf("the granted-state check must not probe: %v", err)
+				}
+				if err := fc.Get(ctx, requestKey, ar); err != nil || ar.Status.Phase != v1alpha1.PhaseGranted {
+					t.Fatalf("expected the grant to remain granted: %s (%v)", ar.Status.Phase, err)
+				}
+				result, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: upgradeKey})
+				if err != nil || result.RequeueAfter == 0 || armed {
+					t.Fatalf("expected a retry for an uncertain dispatch probe: %+v (%v)", result, err)
+				}
+				if err := fc.Get(ctx, upgradeKey, rbTU); err != nil || rbTU.Status.Phase.IsTerminal() || talos.HasActiveFence(rbTU) || len(cluster.events) != 0 {
+					t.Fatalf("transient dispatch probe sent an RPC or left a terminal/fenced target: %+v (%v)", rbTU.Status, err)
+				}
+			})
+		}
+	})
+
 	t.Run("evidence gathering succeeds with unhealthy target node and executes Rollback to Succeeded", func(t *testing.T) {
 		fc, rbTU, ar, cluster, rec := newRollbackEnv(t, targetUpg, false)
 		cluster.rollbackHook = func(ctx context.Context, _ string) error {
@@ -4464,14 +4564,7 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		ar.Status.GrantRef = talos.ControllerGrantRef("jita", rbTU.Name, rbTU.UID)
 		ar.Status.GrantedAt = &granted
 		ar.Status.ExpiresAt = &expires
-		ar.Status.Approvals = []v1alpha1.Approval{{
-			By:         "kubernetes:alice",
-			RecordedBy: "alice",
-			Entry:      "alice",
-			At:         granted,
-			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
-			PlanDigest: plan.Digest,
-		}}
+		confirmFixtureEvidence(t, fc, ar)
 		if err := fc.Status().Update(context.Background(), ar); err != nil {
 			t.Fatal(err)
 		}
@@ -4600,6 +4693,62 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		}
 	})
 
+	t.Run("evidence expires while queued behind an active upgrade", func(t *testing.T) {
+		fc, rollback, ar, cluster, rec := newRollbackEnv(t, targetUpg, true)
+		ctx := context.Background()
+		now := clk
+		rec.Clock = func() time.Time { return now }
+		key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rollback)}
+		if _, err := rec.Reconcile(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+		confirmFixtureEvidence(t, fc, ar)
+		granted := metav1.NewTime(now)
+		expires := metav1.NewTime(now.Add(30 * time.Minute))
+		ar.Status.Phase = v1alpha1.PhaseApproved
+		if err := fc.Status().Update(ctx, ar); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.talosProvider().Grant(ctx, provider.GrantContext{Request: ar, Grant: ac.Spec.Grants[0], ExpiresAt: expires.Time}); err != nil {
+			t.Fatal(err)
+		}
+		ar.Status.Phase = v1alpha1.PhaseGranted
+		ar.Status.GrantedAt, ar.Status.ExpiresAt = &granted, &expires
+		ar.Status.GrantRef = talos.ControllerGrantRef(rollback.Namespace, rollback.Name, rollback.UID)
+		if err := fc.Status().Update(ctx, ar); err != nil {
+			t.Fatal(err)
+		}
+		peer := targetUpg.DeepCopy()
+		peer.Name, peer.UID = "active-peer-upgrade", "active-peer-uid"
+		peerStatus := peer.Status.DeepCopy()
+		peerStatus.Phase = v1alpha1.TalosUpgradePhaseRunning
+		if err := fc.Create(ctx, peer); err != nil {
+			t.Fatal(err)
+		}
+		peer.Status = *peerStatus
+		if err := fc.Status().Update(ctx, peer); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := rec.Reconcile(ctx, key); err != nil || result.RequeueAfter == 0 || len(cluster.events) != 0 {
+			t.Fatalf("expected valid rollback to wait behind active peer, got %v, %v, calls=%v", result, err, cluster.events)
+		}
+		now = ar.Status.Plan.ValidUntil.Time
+		if err := fc.Delete(ctx, peer); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Reconcile(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Get(ctx, key.NamespacedName, rollback); err != nil {
+			t.Fatal(err)
+		}
+		if rollback.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled ||
+			!strings.Contains(rollback.Status.Message, "evidence expired") || len(cluster.events) != 0 ||
+			slices.Contains(rollback.Finalizers, TalosUpgradeFinalizer) || slices.Contains(cluster.rolesUsed(), talos.RoleAdmin) {
+			t.Fatalf("expired rollback did not stop cleanly: %+v, calls=%v", rollback.Status, cluster.events)
+		}
+	})
+
 	t.Run("dispatched Rollback does not replay RPC on restart and retains fence until ClearFence", func(t *testing.T) {
 		fc, rbTU, ar, cluster, rec := newRollbackEnv(t, targetUpg, true)
 		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
@@ -4623,14 +4772,7 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		ar.Status.GrantRef = talos.ControllerGrantRef("jita", rbTU.Name, rbTU.UID)
 		ar.Status.GrantedAt = &granted
 		ar.Status.ExpiresAt = &expires
-		ar.Status.Approvals = []v1alpha1.Approval{{
-			By:         "kubernetes:alice",
-			RecordedBy: "alice",
-			Entry:      "alice",
-			At:         granted,
-			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
-			PlanDigest: plan.Digest,
-		}}
+		confirmFixtureEvidence(t, fc, ar)
 		if err := fc.Status().Update(context.Background(), ar); err != nil {
 			t.Fatal(err)
 		}
@@ -4733,14 +4875,7 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		ar.Status.GrantRef = talos.ControllerGrantRef("jita", rbTU.Name, rbTU.UID)
 		ar.Status.GrantedAt = &granted
 		ar.Status.ExpiresAt = &expires
-		ar.Status.Approvals = []v1alpha1.Approval{{
-			By:         "kubernetes:alice",
-			RecordedBy: "alice",
-			Entry:      "alice",
-			At:         granted,
-			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
-			PlanDigest: plan.Digest,
-		}}
+		confirmFixtureEvidence(t, fc, ar)
 		if err := fc.Status().Update(context.Background(), ar); err != nil {
 			t.Fatal(err)
 		}
@@ -4954,14 +5089,7 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		ar.Status.GrantRef = talos.ControllerGrantRef("jita", rbTU.Name, rbTU.UID)
 		ar.Status.GrantedAt = &granted
 		ar.Status.ExpiresAt = &expires
-		ar.Status.Approvals = []v1alpha1.Approval{{
-			By:         "kubernetes:alice",
-			RecordedBy: "alice",
-			Entry:      "alice",
-			At:         granted,
-			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
-			PlanDigest: plan.Digest,
-		}}
+		confirmFixtureEvidence(t, fc, ar)
 		if err := fc.Status().Update(context.Background(), ar); err != nil {
 			t.Fatal(err)
 		}
@@ -5199,14 +5327,7 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		ar2.Status.GrantRef = talos.ControllerGrantRef("jita", rbTU2.Name, rbTU2.UID)
 		ar2.Status.GrantedAt = &granted
 		ar2.Status.ExpiresAt = &expires
-		ar2.Status.Approvals = []v1alpha1.Approval{{
-			By:         "kubernetes:alice",
-			RecordedBy: "alice",
-			Entry:      "alice",
-			At:         granted,
-			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
-			PlanDigest: plan.Digest,
-		}}
+		confirmFixtureEvidence(t, fc2, ar2)
 		if err := fc2.Status().Update(context.Background(), ar2); err != nil {
 			t.Fatal(err)
 		}
@@ -5346,6 +5467,9 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
 			PlanDigest: plan.Digest,
 		}}
+		if talos.RequiresEvidence(tu.Spec.Operation) {
+			confirmFixtureEvidence(t, fc, &liveAR)
+		}
 		if err := fc.Status().Update(ctx, &liveAR); err != nil {
 			t.Fatal(err)
 		}
@@ -5427,9 +5551,9 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 		for _, n := range nodes {
 			objs = append(objs, n)
 		}
-		fc := fake.NewClientBuilder().WithScheme(newTestScheme(t)).
+		fc := buildEvidenceTestClient(t, fake.NewClientBuilder().WithScheme(newTestScheme(t)).
 			WithStatusSubresource(&v1alpha1.TalosUpgrade{}, &v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
-			WithObjects(objs...).Build()
+			WithObjects(objs...), ac, clk)
 
 		cluster := &fakeTalosCluster{
 			versions: map[string]string{
@@ -6011,10 +6135,7 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 		arRB.Status.GrantRef = talos.ControllerGrantRef("jita", rb.Name, rb.UID)
 		arRB.Status.GrantedAt = &granted
 		arRB.Status.ExpiresAt = &expires
-		arRB.Status.Approvals = []v1alpha1.Approval{{
-			By: "kubernetes:alice", RecordedBy: "alice", Entry: "alice", At: granted,
-			Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}}, PlanDigest: rbPlan.Digest,
-		}}
+		confirmFixtureEvidence(t, fc, arRB)
 		if err := fc.Status().Update(ctx, arRB); err != nil {
 			t.Fatal(err)
 		}
@@ -8039,14 +8160,7 @@ func runApprovedClearFence(
 	ar.Status.GrantRef = talos.ControllerGrantRef("jita", cf.Name, cf.UID)
 	ar.Status.GrantedAt = &authAt
 	ar.Status.ExpiresAt = &exp
-	ar.Status.Approvals = []v1alpha1.Approval{{
-		By:         "kubernetes:alice",
-		RecordedBy: "alice",
-		Entry:      "alice",
-		At:         authAt,
-		Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
-		PlanDigest: plan.Digest,
-	}}
+	confirmFixtureEvidence(t, fc, ar)
 	if err := fc.Status().Update(context.Background(), ar); err != nil {
 		t.Fatal(err)
 	}
@@ -8230,10 +8344,6 @@ func TestClearFenceOperation(t *testing.T) {
 		}
 
 		// Approval with tampered planDigest must fail validation; matching planDigest succeeds.
-		plan, err := talos.ComputeUpgradePlan(&cfWithEv, cfg)
-		if err != nil {
-			t.Fatalf("ComputeUpgradePlan: %v", err)
-		}
 		arBad := ar.DeepCopy()
 		arBad.Status.Approvals = []v1alpha1.Approval{{
 			By:         "kubernetes:alice",
@@ -8252,14 +8362,7 @@ func TestClearFenceOperation(t *testing.T) {
 		exp := metav1.NewTime(clk.Add(15 * time.Minute))
 		ar.Status.GrantedAt = &grantedAt
 		ar.Status.ExpiresAt = &exp
-		ar.Status.Approvals = []v1alpha1.Approval{{
-			By:         "kubernetes:alice",
-			RecordedBy: "alice",
-			Entry:      "alice",
-			At:         grantedAt,
-			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
-			PlanDigest: plan.Digest,
-		}}
+		confirmFixtureEvidence(t, fc, ar)
 		if err := fc.Status().Update(context.Background(), ar); err != nil {
 			t.Fatal(err)
 		}
@@ -8439,14 +8542,7 @@ func TestClearFenceOperation(t *testing.T) {
 		ar.Status.GrantRef = talos.ControllerGrantRef("jita", cf.Name, cf.UID)
 		ar.Status.GrantedAt = &authAt
 		ar.Status.ExpiresAt = &exp
-		ar.Status.Approvals = []v1alpha1.Approval{{
-			By:         "kubernetes:alice",
-			RecordedBy: "alice",
-			Entry:      "alice",
-			At:         authAt,
-			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
-			PlanDigest: plan.Digest,
-		}}
+		confirmFixtureEvidence(t, fc, ar)
 		if err := fc.Status().Update(context.Background(), ar); err != nil {
 			t.Fatal(err)
 		}
@@ -8605,14 +8701,7 @@ func TestClearFenceOperation(t *testing.T) {
 		ar.Status.GrantRef = talos.ControllerGrantRef("jita", cf.Name, cf.UID)
 		ar.Status.GrantedAt = &authAt
 		ar.Status.ExpiresAt = &exp
-		ar.Status.Approvals = []v1alpha1.Approval{{
-			By:         "kubernetes:alice",
-			RecordedBy: "alice",
-			Entry:      "alice",
-			At:         authAt,
-			Claims:     map[string]v1alpha1.ClaimRecord{"username": {Matched: "alice"}},
-			PlanDigest: plan.Digest,
-		}}
+		confirmFixtureEvidence(t, fc, ar)
 		if err := fc.Status().Update(context.Background(), ar); err != nil {
 			t.Fatal(err)
 		}

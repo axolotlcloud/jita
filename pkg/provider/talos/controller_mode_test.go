@@ -1414,8 +1414,8 @@ func TestClearFenceValidationAndPlanDigest(t *testing.T) {
 	}
 	arApproved := ar.DeepCopy()
 	arApproved.Status.Approvals = []v1alpha1.Approval{{By: "alice", PlanDigest: plan1.Digest}}
-	if err := p.Validate(context.Background(), arApproved, cfGrant); err != nil {
-		t.Fatalf("expected ClearFence with matching evidence-bound planDigest to pass Validate, got %v", err)
+	if err := p.Validate(context.Background(), arApproved, cfGrant); !errors.Is(err, provider.ErrRejected) {
+		t.Fatalf("expected ClearFence with only a legacy digest to be rejected, got %v", err)
 	}
 }
 

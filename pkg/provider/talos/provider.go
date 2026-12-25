@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -73,8 +74,9 @@ type Options struct {
 // (mode "cert") and authorizes bounded in-cluster TalosUpgrade objects (mode
 // "controller").
 type Provider struct {
-	Client    client.Client
-	APIReader client.Reader
+	Client          client.Client
+	APIReader       client.Reader
+	APIServerConfig *rest.Config
 
 	CASecret              types.NamespacedName
 	Store                 credential.SecretStore
@@ -264,6 +266,14 @@ func (p *Provider) validateControllerRequest(ctx context.Context, req *v1alpha1.
 	if err := ValidateUpgradeBinding(&tu, req, cfg, p.EtcdSnapshotDir); err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrRejected, err)
 	}
+	// Granted operations check evidence at the mutating boundary, not during
+	// live-grant polling, when a dispatched node may be rebooting an apiserver.
+	if RequiresEvidence(tu.Spec.Operation) && req.Status.Phase != v1alpha1.PhaseGranted &&
+		(len(req.Status.Approvals) > 0 || req.Status.Phase == v1alpha1.PhaseApproved) {
+		if err := p.VerifyEvidenceApproval(ctx, &tu, req); err != nil {
+			return err
+		}
+	}
 	if tu.Spec.Operation == v1alpha1.TalosOperationClearFence {
 		if err := p.validateClearFenceTarget(ctx, &tu, provider.ErrRejected); err != nil {
 			return err
@@ -403,13 +413,17 @@ func ValidateUpgradeBinding(tu *v1alpha1.TalosUpgrade, req *v1alpha1.AccessReque
 	if err != nil {
 		return err
 	}
+	approvalDigest := plan.Digest
+	if RequiresEvidence(tu.Spec.Operation) && req.Status.Plan != nil {
+		approvalDigest = req.Status.Plan.Digest
+	}
 	for _, ap := range req.Status.Approvals {
 		if ap.PlanDigest == "" {
 			return errors.New("recorded approval is missing resolved TalosUpgrade planDigest; request fresh approval")
 		}
-		if ap.PlanDigest != plan.Digest {
+		if ap.PlanDigest != approvalDigest {
 			return fmt.Errorf("resolved TalosUpgrade plan changed since approval (%s != %s); request fresh approval",
-				plan.Digest, ap.PlanDigest)
+				approvalDigest, ap.PlanDigest)
 		}
 	}
 	if tu.Status.AccessRequestUID != "" && tu.Status.AccessRequestUID == req.UID {
@@ -651,6 +665,14 @@ func (p *Provider) grantController(ctx context.Context, gctx provider.GrantConte
 	}
 	if err := ValidateUpgradeBinding(&tu, gctx.Request, cfg, p.EtcdSnapshotDir); err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+	}
+	if RequiresEvidence(tu.Spec.Operation) {
+		if err := p.VerifyEvidenceApproval(ctx, &tu, gctx.Request); err != nil {
+			if errors.Is(err, provider.ErrRejected) {
+				return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
+			}
+			return err
+		}
 	}
 	if tu.Spec.Operation == v1alpha1.TalosOperationClearFence {
 		if err := p.validateClearFenceTarget(ctx, &tu, provider.ErrPermanent); err != nil {
@@ -960,6 +982,7 @@ func (p *Provider) SetupWatch(b *builder.Builder, mgr ctrl.Manager, enqueue func
 	if p.APIReader == nil {
 		p.APIReader = mgr.GetAPIReader()
 	}
+	p.APIServerConfig = mgr.GetConfig()
 	if err := p.store().SetupWatch(b, mgr, enqueue); err != nil {
 		return err
 	}

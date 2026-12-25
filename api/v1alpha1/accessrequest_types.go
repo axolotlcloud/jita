@@ -106,6 +106,10 @@ type AccessRequestStatus struct {
 	// +kubebuilder:validation:MaxItems=8
 	Approvals []Approval `json:"approvals,omitempty"`
 
+	// Plan is the provider-published evidence revision for ClearFence or Rollback.
+	// +optional
+	Plan *AccessRequestPlan `json:"plan,omitempty"`
+
 	// Decision records an approver's Deny or Revoke decision. Empty when the
 	// controller ended the request.
 	// +optional
@@ -297,6 +301,26 @@ type Approval struct {
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
 	PlanDigest string `json:"planDigest,omitempty"`
+
+	// PlanRevision identifies the exact published evidence snapshot confirmed by the approver.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	PlanRevision string `json:"planRevision,omitempty"`
+}
+
+// AccessRequestPlan references evidence retained on the provider-owned TalosUpgrade.
+// +kubebuilder:validation:XValidation:rule="self.gatheredAt < self.validUntil",message="validUntil must be after gatheredAt"
+type AccessRequestPlan struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	TargetUID string `json:"targetUID"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	Revision string `json:"revision"`
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	Digest     string      `json:"planDigest"`
+	GatheredAt metav1.Time `json:"gatheredAt"`
+	ValidUntil metav1.Time `json:"validUntil"`
 }
 
 // Decision records an approver's Deny or Revoke decision.

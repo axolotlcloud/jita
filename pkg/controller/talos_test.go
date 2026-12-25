@@ -70,13 +70,13 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "serviceaccount.yaml"), &provSA, &manifestSyncSA)
 
 	var (
-		jitaRole, jitaCredRole, sysRole, webLineageRole, k8sInspectRole, upgradeReqRole rbacv1.Role
-		jitaRB, jitaCredRB, sysRB, webLineageRB, k8sInspectRB, syncKubeSystemRB         rbacv1.RoleBinding
-		provCR, syncClusterCR, syncKubeSystemCR                                         rbacv1.ClusterRole
-		provCRB, syncClusterCRB                                                         rbacv1.ClusterRoleBinding
+		jitaRole, admissionRole, jitaCredRole, sysRole, webLineageRole, k8sInspectRole, upgradeReqRole rbacv1.Role
+		jitaRB, admissionRB, jitaCredRB, sysRB, webLineageRB, k8sInspectRB, syncKubeSystemRB           rbacv1.RoleBinding
+		provCR, syncClusterCR, syncKubeSystemCR                                                        rbacv1.ClusterRole
+		provCRB, syncClusterCRB                                                                        rbacv1.ClusterRoleBinding
 	)
 	applyManifestYAML(t, ctx, adminClient, filepath.Join("..", "..", "deploy", "providers", "talos", "rbac.yaml"),
-		&jitaRole, &jitaRB, &jitaCredRole, &jitaCredRB, &sysRole, &sysRB, &webLineageRole, &webLineageRB,
+		&jitaRole, &jitaRB, &admissionRole, &admissionRB, &jitaCredRole, &jitaCredRB, &sysRole, &sysRB, &webLineageRole, &webLineageRB,
 		&provCR, &provCRB, &k8sInspectRole, &k8sInspectRB,
 		&syncClusterCR, &syncClusterCRB, &syncKubeSystemCR, &syncKubeSystemRB,
 		&upgradeReqRole)

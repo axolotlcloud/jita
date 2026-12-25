@@ -66,6 +66,12 @@ spec:
         variables.matchingGrants.size() == 1 &&
         variables.matchingGrants[0].provider == 'talos' &&
         dyn(variables.matchingGrants[0]).?config.?breakGlass.orValue(false) == true
+    - name: requiresEvidence
+      expression: |-
+        variables.matchingGrants.size() == 1 &&
+        variables.matchingGrants[0].provider == 'talos' &&
+        dyn(variables.matchingGrants[0]).?config.?mode.orValue('') == 'controller' &&
+        dyn(variables.matchingGrants[0]).?config.?operation.orValue('') in ['ClearFence', 'Rollback']
     # Keep this equal to the controller's --pending-timeout.
     - name: pendingTimeout
       expression: "duration('1h')"
@@ -226,6 +232,8 @@ spec:
         object.?status.?conditions != oldObject.?status.?conditions
     - name: oldApprovals
       expression: "request.operation == 'UPDATE' ? oldObject.?status.?approvals.orValue([]) : []"
+    - name: planChanged
+      expression: "object.?status.?plan != oldObject.?status.?plan"
     - name: newApprovals
       expression: "object.?status.?approvals.orValue([])"
     - name: approvalsChanged
@@ -262,6 +270,7 @@ spec:
         object.?status.?breakGlass == oldObject.?status.?breakGlass &&
         object.?status.?breakGlassNodes == oldObject.?status.?breakGlassNodes &&
         !variables.approvalsChanged &&
+        !variables.planChanged &&
         !variables.decisionFieldsChanged
     - name: isDecision
       expression: |-
@@ -537,6 +546,30 @@ spec:
       message: "the requester may only update an AccessRequest to set spec.released from false to true"
     - expression: "!variables.isStatus || !variables.approvalsChanged || (!variables.isRegisteredProvider && variables.isApprovalAppend)"
       message: "approvers may only append a single approval for their own identity and cannot edit or remove prior approvals"
+    - expression: "!variables.isStatus || !object.?status.?conditions.orValue([]).exists(c, c.type == 'EvidenceAdmissionProbe')"
+      message: "evidence admission probe denied"
+    - expression: |-
+        !variables.isStatus || !variables.planChanged ||
+        (variables.isController && variables.requiresEvidence &&
+         request.userInfo.username == 'system:serviceaccount:jita-system:jita-talos-provider' &&
+         variables.oldPhase == 'Pending' && variables.newPhase == 'Pending' &&
+         variables.oldApprovals.size() == 0 && variables.newApprovals.size() == 0 &&
+         !oldObject.spec.?released.orValue(false))
+      message: "only the Talos provider may change a pending evidence plan before approval"
+    - expression: |-
+        !variables.isApprovalAppend ||
+        !(variables.requiresEvidence || oldObject.?status.?plan.hasValue()) ||
+        (oldObject.?status.?plan.hasValue() && !variables.planChanged &&
+         variables.addedApprovals[0].?planDigest.orValue('') == oldObject.status.plan.planDigest &&
+         variables.addedApprovals[0].?planRevision.orValue('') == oldObject.status.plan.revision &&
+         timestamp(variables.addedApprovals[0].at) >= timestamp(oldObject.status.plan.gatheredAt) &&
+         timestamp(variables.addedApprovals[0].at) + duration('2m') < timestamp(oldObject.status.plan.validUntil))
+      message: "approval must confirm the pending evidence plan digest and revision within its validity window"
+    - expression: |-
+        !variables.isApprovalAppend ||
+        !(variables.requiresEvidence || oldObject.?status.?plan.hasValue()) ||
+        (variables.isIdentitySource && request.userInfo.username == 'system:serviceaccount:jita-system:jita-web')
+      message: "evidence-bound approvals must come from jita-web"
     # The policy has no clock, so it checks the approval time the approver
     # records. The controller also refuses approvals it sees after the deadline.
     - expression: |-

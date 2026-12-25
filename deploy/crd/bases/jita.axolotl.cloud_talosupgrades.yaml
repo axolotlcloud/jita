@@ -527,6 +527,53 @@ spec:
                 - sha256
                 - sizeBytes
                 type: object
+              evidencePlan:
+                description: EvidencePlan pins the evidence on this object to one
+                  AccessRequest and admission configuration.
+                properties:
+                  admissionRevision:
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
+                  plan:
+                    description: AccessRequestPlan references evidence retained on
+                      the provider-owned TalosUpgrade.
+                    properties:
+                      gatheredAt:
+                        format: date-time
+                        type: string
+                      planDigest:
+                        pattern: ^sha256:[0-9a-f]{64}$
+                        type: string
+                      revision:
+                        maxLength: 64
+                        minLength: 1
+                        type: string
+                      targetUID:
+                        maxLength: 64
+                        minLength: 1
+                        type: string
+                      validUntil:
+                        format: date-time
+                        type: string
+                    required:
+                    - gatheredAt
+                    - planDigest
+                    - revision
+                    - targetUID
+                    - validUntil
+                    type: object
+                    x-kubernetes-validations:
+                    - message: validUntil must be after gatheredAt
+                      rule: self.gatheredAt < self.validUntil
+                  requestUID:
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                required:
+                - admissionRevision
+                - plan
+                - requestUID
+                type: object
               expiresAt:
                 description: ExpiresAt is the expiry of the authorizing AccessRequest.
                 format: date-time
