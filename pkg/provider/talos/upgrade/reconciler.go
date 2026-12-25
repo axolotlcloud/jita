@@ -51,10 +51,12 @@ const (
 	defaultNodeWaitTimeout       = 10 * time.Minute
 	defaultValidationWaitTimeout = 15 * time.Second
 	statusPersistTimeout         = 10 * time.Second
-	clearFenceEvidenceTimeout    = 30 * time.Second
-	validationRetryDelay         = 200 * time.Millisecond
-	cancelledTombstoneTTL        = 10 * time.Minute
-	maxCancelledEntries          = 1024
+	// defaultLoadTimeout bounds the uncached read of the reconciled object.
+	defaultLoadTimeout        = 30 * time.Second
+	clearFenceEvidenceTimeout = 30 * time.Second
+	validationRetryDelay      = 200 * time.Millisecond
+	cancelledTombstoneTTL     = 10 * time.Minute
+	maxCancelledEntries       = 1024
 )
 
 var (
@@ -151,6 +153,9 @@ type Reconciler struct {
 	PollInterval          time.Duration
 	NodeWaitTimeout       time.Duration
 	ValidationWaitTimeout time.Duration
+	// LoadTimeout bounds the uncached read of the reconciled object; zero
+	// means defaultLoadTimeout.
+	LoadTimeout time.Duration
 	// CheckK8sNodes controls whether Kubernetes Node Ready checks run during
 	// pre-flight and post-node health gates. Defaults to true when nil.
 	CheckK8sNodes *bool
@@ -177,6 +182,8 @@ type Reconciler struct {
 	drainClientHook func(*rest.Config) (client.Client, error)
 	// predicateHook replaces maintenance predicate evaluation (tests).
 	predicateHook func(context.Context, *v1alpha1.TalosUpgrade, v1alpha1.TalosMaintenancePredicateName) (*v1alpha1.TalosMaintenancePredicate, error)
+	// predicateValidFor gives predicateHook verdicts a validUntil (tests).
+	predicateValidFor time.Duration
 
 	mu                 sync.Mutex
 	active             map[cancelKey]context.CancelFunc
@@ -210,6 +217,13 @@ func (r *Reconciler) pollInterval() time.Duration {
 		return r.PollInterval
 	}
 	return defaultPollInterval
+}
+
+func (r *Reconciler) loadTimeout() time.Duration {
+	if r.LoadTimeout > 0 {
+		return r.LoadTimeout
+	}
+	return defaultLoadTimeout
 }
 
 func (r *Reconciler) nodeWaitTimeout() time.Duration {
@@ -793,8 +807,12 @@ func (r *Reconciler) loadUpgrade(ctx context.Context, req ctrl.Request) (*v1alph
 	if r.UpgradeNamespace != "" && req.Namespace != r.UpgradeNamespace {
 		return nil, nil
 	}
+	// The persisted step and grant deadlines aren't known until this read
+	// returns, so it has its own short bound; an error requeues with backoff.
+	getCtx, cancel := context.WithTimeout(ctx, r.loadTimeout())
+	defer cancel()
 	var u v1alpha1.TalosUpgrade
-	if err := r.reader().Get(ctx, req.NamespacedName, &u); err != nil {
+	if err := r.reader().Get(getCtx, req.NamespacedName, &u); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
@@ -2117,14 +2135,6 @@ func (r *Reconciler) upgradeOSNode(ctx context.Context, u *v1alpha1.TalosUpgrade
 		return r.persistFailure(ctx, u, err)
 	}
 
-	if currentVer.Compare(targetVer) == 0 && isNodeMaintenance(u) {
-		// The node is drained for a reboot that a no-op UpgradeOS would skip.
-		err := fmt.Errorf("node %s already runs %s; NodeMaintenance refuses an UpgradeOS that would not reboot it", nodeName, targetVer)
-		r.setPreFlightCondition(u, false, err.Error())
-		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[i].Message = err.Error()
-		return r.persistFailure(ctx, u, err)
-	}
 	if currentVer.Compare(targetVer) == 0 {
 		r.setPreFlightCondition(u, true, fmt.Sprintf("pre-flight healthy on %s (already at %s)", nodeName, targetVer))
 		done := metav1.NewTime(r.now())
@@ -2182,13 +2192,15 @@ func (r *Reconciler) upgradeOSNode(ctx context.Context, u *v1alpha1.TalosUpgrade
 	if err := r.checkMutualExclusion(ctx, u); err != nil {
 		return err
 	}
-	if isNodeMaintenance(u) {
-		if err := r.beforeNodeMaintenanceDispatch(ctx, u, i, preProof, liveAuth); err != nil {
-			return err
-		}
-	}
+	return r.sendUpgradeOS(ctx, u, i, image, currentVer, targetVer, rebootMode, endpoint, preProof, liveAuth, metav1.NewTime(r.now()), nil)
+}
 
-	now := metav1.NewTime(r.now())
+// sendUpgradeOS records boot lineage, persists the dispatch fence for
+// u.Spec.Nodes[i] at now, sends UpgradeOS, and waits for the boot proof and
+// target version. The caller has run its pre-flight checks; guard, if set,
+// runs right before the send.
+func (r *Reconciler) sendUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, i int, image string, currentVer, targetVer talos.Semver, rebootMode v1alpha1.TalosRebootMode, endpoint string, preProof NodeBootProof, liveAuth *authorizedContext, now metav1.Time, guard dispatchGuard) error {
+	nodeName := u.Spec.Nodes[i]
 	if _, err := r.recordBootLineage(ctx, u, nil, nodeName, talos.BootLineageEntry{
 		HardwareUUID:    preProof.HardwareUUID,
 		NodeIdentity:    preProof.Identity,
@@ -2212,7 +2224,7 @@ func (r *Reconciler) upgradeOSNode(ctx context.Context, u *v1alpha1.TalosUpgrade
 		return err
 	}
 
-	dispatched, err := r.callUpgradeOS(ctx, u, i, nodeName, liveAuth, endpoint, image, rebootMode)
+	dispatched, err := r.callUpgradeOS(ctx, u, i, nodeName, liveAuth, endpoint, image, rebootMode, guard)
 	if dispatched {
 		if pErr := r.settleBootLineage(ctx); pErr != nil {
 			return pErr
@@ -2587,13 +2599,19 @@ func (r *Reconciler) rebootNode(ctx context.Context, u *v1alpha1.TalosUpgrade, i
 	if err := r.checkMutualExclusion(ctx, u); err != nil {
 		return err
 	}
-	if isNodeMaintenance(u) {
-		if err := r.beforeNodeMaintenanceDispatch(ctx, u, i, preProof, liveAuth); err != nil {
-			return err
-		}
-	}
+	return r.sendReboot(ctx, u, i, mode, endpoint, preProof, liveAuth, metav1.NewTime(r.now()), nil)
+}
 
-	now := metav1.NewTime(r.now())
+// dispatchGuard runs at the RPC boundary, after the dispatch fence and the
+// final live authorization, right before the send. An error leaves the RPC
+// unsent.
+type dispatchGuard func(ctx context.Context) error
+
+// sendReboot persists the dispatch fence for u.Spec.Nodes[i] at now, sends
+// Reboot, and waits for the boot proof. The caller has run its pre-flight
+// checks; guard, if set, runs right before the send.
+func (r *Reconciler) sendReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, i int, mode v1alpha1.TalosRebootMode, endpoint string, preProof NodeBootProof, liveAuth *authorizedContext, now metav1.Time, guard dispatchGuard) error {
+	nodeName := u.Spec.Nodes[i]
 	u.Status.Nodes[i].Endpoint = endpoint
 	u.Status.Nodes[i].PreBootID = preProof.BootID
 	u.Status.Nodes[i].NodeIdentity = preProof.Identity
@@ -2608,7 +2626,7 @@ func (r *Reconciler) rebootNode(ctx context.Context, u *v1alpha1.TalosUpgrade, i
 		return err
 	}
 
-	dispatched, err := r.callReboot(ctx, u, i, nodeName, liveAuth, endpoint, mode)
+	dispatched, err := r.callReboot(ctx, u, i, nodeName, liveAuth, endpoint, mode, guard)
 	if err != nil {
 		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
 		if !dispatched {
@@ -4457,7 +4475,7 @@ func (r *Reconciler) readNodeBootProof(ctx context.Context, u *v1alpha1.TalosUpg
 	return cli.NodeBootProof(opCtx, endpoint)
 }
 
-func (r *Reconciler) callUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, nodeIdx int, nodeName string, auth *authorizedContext, endpoint, image string, mode v1alpha1.TalosRebootMode) (bool, error) {
+func (r *Reconciler) callUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, nodeIdx int, nodeName string, auth *authorizedContext, endpoint, image string, mode v1alpha1.TalosRebootMode, guard dispatchGuard) (bool, error) {
 	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
 	if err != nil {
 		return false, err
@@ -4476,8 +4494,8 @@ func (r *Reconciler) callUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade
 	if err != nil {
 		return false, err
 	}
-	if isNodeMaintenance(u) {
-		if err := r.checkOwnCordon(opCtx, nmNode(u)); err != nil {
+	if guard != nil {
+		if err := guard(opCtx); err != nil {
 			return false, err
 		}
 	}
@@ -4616,7 +4634,7 @@ func (r *Reconciler) mintManifestSyncConfig(ctx context.Context, u *v1alpha1.Tal
 	return mintManifestSyncRestConfig(ctx, r.kubeConfig(), now, liveAuth.expiresAt)
 }
 
-func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, nodeIdx int, nodeName string, auth *authorizedContext, endpoint string, mode v1alpha1.TalosRebootMode) (bool, error) {
+func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, nodeIdx int, nodeName string, auth *authorizedContext, endpoint string, mode v1alpha1.TalosRebootMode, guard dispatchGuard) (bool, error) {
 	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
 	if err != nil {
 		return false, err
@@ -4635,8 +4653,8 @@ func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, n
 	if err != nil {
 		return false, err
 	}
-	if isNodeMaintenance(u) {
-		if err := r.checkOwnCordon(opCtx, nmNode(u)); err != nil {
+	if guard != nil {
+		if err := guard(opCtx); err != nil {
 			return false, err
 		}
 	}

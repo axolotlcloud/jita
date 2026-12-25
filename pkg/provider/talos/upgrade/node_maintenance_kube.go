@@ -467,7 +467,7 @@ func (r *Reconciler) checkNoInFlightVMIM(ctx context.Context, namespace, name st
 	}
 	for i := range migs {
 		if vmimVMIName(&migs[i]) == name && !vmimFinished(&migs[i]) {
-			return fmt.Errorf("VMI %s/%s already has migration %s in flight", namespace, name, migs[i].GetName())
+			return fmt.Errorf("%w: VMI %s/%s already has migration %s in flight", errNodeMaintenanceStop, namespace, name, migs[i].GetName())
 		}
 	}
 	return nil
@@ -486,12 +486,14 @@ func (r *Reconciler) checkVMIMigratable(ctx context.Context, v *unstructured.Uns
 // errMigrationPending means a migration hasn't finished yet.
 var errMigrationPending = errors.New("migration in progress")
 
-// checkMigrationDone reports whether migration m of VMI vmiName finished
-// off node: VMIM Succeeded, and the VMI Running on another node, Ready,
-// LiveMigratable, AgentConnected, with no pending evacuation and a completed
-// migrationState for this very migration. It returns errMigrationPending
-// while the migration runs and errNodeMaintenanceStop when it failed.
-func (r *Reconciler) checkMigrationDone(ctx context.Context, mig *v1alpha1.TalosNodeMaintenanceMigration, node string) error {
+// checkMigrationDone reports whether migration mig of the VMI with UID vmiUID
+// finished off node: VMIM Succeeded, and the VMI Running on another node,
+// Ready, LiveMigratable, AgentConnected, with no pending evacuation and a
+// completed migrationState for this very migration. It returns
+// errMigrationPending while the migration runs and errNodeMaintenanceStop
+// when it failed. Target Pods are listed only while the migration runs; for a
+// finished one the VMI is the last read, so callers get the freshest proof.
+func (r *Reconciler) checkMigrationDone(ctx context.Context, mig *v1alpha1.TalosNodeMaintenanceMigration, node string, vmiUID types.UID) error {
 	var m unstructured.Unstructured
 	m.SetGroupVersionKind(gvkVMIM)
 	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: mig.Namespace, Name: mig.Name}, &m); err != nil {
@@ -503,31 +505,24 @@ func (r *Reconciler) checkMigrationDone(ctx context.Context, mig *v1alpha1.Talos
 	if m.GetUID() != mig.UID {
 		return fmt.Errorf("%w: VirtualMachineInstanceMigration %s/%s was replaced", errNodeMaintenanceStop, mig.Namespace, mig.Name)
 	}
-	if vmimPhase(&m) == "Failed" {
+	phase := vmimPhase(&m)
+	if phase == "Failed" {
 		return fmt.Errorf("%w: VirtualMachineInstanceMigration %s/%s failed", errNodeMaintenanceStop, mig.Namespace, mig.Name)
 	}
-	var v unstructured.Unstructured
-	v.SetGroupVersionKind(gvkVMI)
-	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: mig.Namespace, Name: mig.VMIName}, &v); err != nil {
-		if apierrors.IsNotFound(err) {
-			return fmt.Errorf("%w: VMI %s/%s disappeared during its migration", errNodeMaintenanceStop, mig.Namespace, mig.VMIName)
+	if phase != "Succeeded" {
+		if _, err := r.migratingVMI(ctx, mig, vmiUID); err != nil {
+			return err
 		}
+		if err := r.checkMigrationTargetScheduling(ctx, mig); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: migration %s is %q", errMigrationPending, mig.Name, phase)
+	}
+	v, err := r.migratingVMI(ctx, mig, vmiUID)
+	if err != nil {
 		return err
 	}
 	id := mig.Namespace + "/" + mig.VMIName
-	phase, _, _ := unstructured.NestedString(v.Object, "status", "phase")
-	if phase != "Running" || v.GetDeletionTimestamp() != nil {
-		return fmt.Errorf("%w: VMI %s stopped during its migration (phase %q)", errNodeMaintenanceStop, id, phase)
-	}
-	if vmiCondition(&v, "LiveMigratable") == "False" {
-		return fmt.Errorf("%w: VMI %s stopped being LiveMigratable", errNodeMaintenanceStop, id)
-	}
-	if err := r.checkMigrationTargetScheduling(ctx, mig); err != nil {
-		return err
-	}
-	if vmimPhase(&m) != "Succeeded" {
-		return fmt.Errorf("%w: migration %s is %q", errMigrationPending, mig.Name, vmimPhase(&m))
-	}
 	state, _, _ := unstructured.NestedMap(v.Object, "status", "migrationState")
 	stateUID, _ := state["migrationUid"].(string)
 	completed, _ := state["completed"].(bool)
@@ -546,7 +541,7 @@ func (r *Reconciler) checkMigrationDone(ctx context.Context, mig *v1alpha1.Talos
 		pending = append(pending, "evacuationNodeName is "+evac)
 	}
 	for _, c := range []string{"Ready", "LiveMigratable", "AgentConnected"} {
-		if vmiCondition(&v, c) != "True" {
+		if vmiCondition(v, c) != "True" {
 			pending = append(pending, c+" is not True")
 		}
 	}
@@ -557,6 +552,30 @@ func (r *Reconciler) checkMigrationDone(ctx context.Context, mig *v1alpha1.Talos
 		return fmt.Errorf("%w: VMI %s: %s", errMigrationPending, id, strings.Join(pending, "; "))
 	}
 	return nil
+}
+
+// migratingVMI reads the VMI of mig uncached and stops if it is gone,
+// replaced, stopped, or no longer LiveMigratable.
+func (r *Reconciler) migratingVMI(ctx context.Context, mig *v1alpha1.TalosNodeMaintenanceMigration, vmiUID types.UID) (*unstructured.Unstructured, error) {
+	id := mig.Namespace + "/" + mig.VMIName
+	v, err := r.getVMI(ctx, mig.Namespace, mig.VMIName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: VMI %s disappeared during its migration", errNodeMaintenanceStop, id)
+		}
+		return nil, err
+	}
+	if vmiUID != "" && v.GetUID() != vmiUID {
+		return nil, fmt.Errorf("%w: VMI %s was replaced (UID %s, preflight bound %s)", errNodeMaintenanceStop, id, v.GetUID(), vmiUID)
+	}
+	phase, _, _ := unstructured.NestedString(v.Object, "status", "phase")
+	if phase != "Running" || v.GetDeletionTimestamp() != nil {
+		return nil, fmt.Errorf("%w: VMI %s stopped during its migration (phase %q)", errNodeMaintenanceStop, id, phase)
+	}
+	if vmiCondition(v, "LiveMigratable") == "False" {
+		return nil, fmt.Errorf("%w: VMI %s stopped being LiveMigratable", errNodeMaintenanceStop, id)
+	}
+	return v, nil
 }
 
 // checkMigrationTargetScheduling fails a migration whose target

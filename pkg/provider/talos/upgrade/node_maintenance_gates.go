@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -37,6 +38,9 @@ type predicateVerdict struct {
 	// attested names the accepted manual gates.
 	attested []string
 	detail   string
+	// validUntil is when the evaluation's freshest input goes stale; zero
+	// when unknown.
+	validUntil time.Time
 }
 
 // judgePredicate applies the run's acceptance rule to pred: every blocking
@@ -82,8 +86,9 @@ func judgePredicate(pred *v1alpha1.TalosMaintenancePredicate, expired, bootProve
 // with read-only sources and judges it.
 func (r *Reconciler) evaluateNodeMaintenancePredicate(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, name v1alpha1.TalosMaintenancePredicateName, osImages []string, bootProven bool) (predicateVerdict, error) {
 	var (
-		pred    *v1alpha1.TalosMaintenancePredicate
-		expired bool
+		pred       *v1alpha1.TalosMaintenancePredicate
+		expired    bool
+		validUntil time.Time
 	)
 	if r.predicateHook != nil {
 		p, err := r.predicateHook(ctx, u, name)
@@ -91,19 +96,27 @@ func (r *Reconciler) evaluateNodeMaintenancePredicate(ctx context.Context, u *v1
 			return predicateVerdict{}, err
 		}
 		pred = p
+		if r.predicateValidFor > 0 {
+			validUntil = r.now().Add(r.predicateValidFor)
+		}
 	} else {
 		st, err := r.evaluateMaintenanceTarget(ctx, u, auth, osImages)
 		if err != nil {
 			return predicateVerdict{}, err
 		}
 		expired = st.Expired || st.ValidUntil == nil || !r.now().Before(st.ValidUntil.Time)
+		if st.ValidUntil != nil {
+			validUntil = st.ValidUntil.Time
+		}
 		for i := range st.Predicates {
 			if st.Predicates[i].Name == name {
 				pred = &st.Predicates[i]
 			}
 		}
 	}
-	return judgePredicate(pred, expired, bootProven), nil
+	v := judgePredicate(pred, expired, bootProven)
+	v.validUntil = validUntil
+	return v, nil
 }
 
 // evaluateMaintenanceTarget is evaluateMaintenance with the run's OS image
