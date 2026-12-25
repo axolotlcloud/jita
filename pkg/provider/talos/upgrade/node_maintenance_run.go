@@ -228,6 +228,12 @@ func (r *Reconciler) nmActiveStepDeadline(u *v1alpha1.TalosUpgrade, cfg *talos.N
 		return time.Time{}, ""
 	}
 	st := &u.Status.NodeMaintenance.Nodes[0]
+	if st.Step == v1alpha1.TalosNodeMaintenanceStepDispatch && len(u.Status.Nodes) > 0 &&
+		(u.Status.Nodes[0].Phase == v1alpha1.TalosNodePhaseSucceeded || u.Status.Nodes[0].DispatchedAt != nil) {
+		// A sent Dispatch is past its unsent budget: a verified boot only
+		// moves on, and an unverified one has its wait deadline.
+		return time.Time{}, ""
+	}
 	timeout := nmStepTimeout(cfg, st.Step)
 	if timeout <= 0 || st.StepStartedAt == nil {
 		return time.Time{}, ""
@@ -1269,6 +1275,22 @@ func podNames(pods []corev1.Pod) string {
 }
 
 // checkOwnCordon requires the node to still carry this run's cordon.
+// checkEndpointBinding requires the approved endpoint's address to still
+// identify the Node bound at preflight.
+func (r *Reconciler) checkEndpointBinding(ctx context.Context, st *v1alpha1.TalosNodeMaintenanceNodeStatus, endpoint string) error {
+	n, _, err := r.kubeNodeForEndpoint(ctx, endpoint)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return stopf("endpoint %s no longer identifies Node %s: %v", endpoint, st.KubeNodeName, err)
+	}
+	if n.Name != st.KubeNodeName || n.UID != st.KubeNodeUID {
+		return stopf("endpoint %s now identifies Node %s (UID %s), but preflight bound %s (UID %s)", endpoint, n.Name, n.UID, st.KubeNodeName, st.KubeNodeUID)
+	}
+	return nil
+}
+
 func (r *Reconciler) checkOwnCordon(ctx context.Context, st *v1alpha1.TalosNodeMaintenanceNodeStatus) error {
 	n, err := r.getBoundNode(ctx, st)
 	if err != nil {
@@ -1522,9 +1544,8 @@ func (r *Reconciler) nmSend(ctx context.Context, u *v1alpha1.TalosUpgrade, auth 
 		return fail(fmt.Errorf("read boot proof of %s: %w", nodeName, err))
 	}
 	bound := u.Status.Nodes[0]
-	if proof.HardwareUUID != bound.HardwareUUID || proof.Identity != bound.NodeIdentity || proof.BootID != bound.PreBootID {
-		return stopf("node %s changed since preflight (hardware UUID %q, identity %q, boot %q; preflight bound %q, %q, %q)",
-			nodeName, proof.HardwareUUID, proof.Identity, proof.BootID, bound.HardwareUUID, bound.NodeIdentity, bound.PreBootID)
+	if err := checkBootBinding(nodeName, bound, proof); err != nil {
+		return err
 	}
 	var current talos.Semver
 	if target != nil {
@@ -1532,8 +1553,8 @@ func (r *Reconciler) nmSend(ctx context.Context, u *v1alpha1.TalosUpgrade, auth 
 		if err != nil {
 			return fail(fmt.Errorf("read Talos version of %s: %w", nodeName, err))
 		}
-		if current, err = talos.ParseSemver(raw); err != nil || current.String() != bound.FromVersion {
-			return stopf("node %s reports Talos %q, but preflight saw %s", nodeName, raw, bound.FromVersion)
+		if current, err = checkVersionBinding(nodeName, bound, raw); err != nil {
+			return err
 		}
 	}
 
@@ -1550,7 +1571,7 @@ func (r *Reconciler) nmSend(ctx context.Context, u *v1alpha1.TalosUpgrade, auth 
 	if !v.passed {
 		return stopf("Window no longer passes before dispatch: %s", v.detail)
 	}
-	guard := r.nmSendGuard(u, v.validUntil)
+	guard := r.nmSendGuard(u, endpoint, v.validUntil)
 	if err := guard(pctx, true); err != nil {
 		return fail(err)
 	}
@@ -1558,29 +1579,80 @@ func (r *Reconciler) nmSend(ctx context.Context, u *v1alpha1.TalosUpgrade, auth 
 		return stopf("%s", timeoutMsg)
 	}
 
+	// The step deadline stays in force up to the RPC; only a sent RPC moves
+	// to the wait deadline.
+	b := &sendBoundary{by: deadline, timeoutMsg: timeoutMsg, check: func(c context.Context, cli Client) error {
+		if err := checkSendTarget(c, cli, endpoint, nodeName, bound, target != nil); err != nil {
+			return err
+		}
+		return guard(c, false)
+	}}
 	dispatchedAt := metav1.NewTime(r.now())
 	mode := nodeMaintenanceRebootMode(u.Spec.NodeMaintenance)
-	rpcGuard := func(c context.Context) error { return guard(c, false) }
 	return r.nmFenced(ctx, live.expiresAt, r.dispatchWaitDeadline(dispatchedAt).Time, func(c context.Context) error {
 		if target == nil {
-			return r.sendReboot(c, u, 0, mode, endpoint, proof, live, dispatchedAt, rpcGuard)
+			return r.sendReboot(c, u, 0, mode, endpoint, proof, live, dispatchedAt, b)
 		}
-		return r.sendUpgradeOS(c, u, 0, u.Spec.NodeMaintenance.UpgradeOS.Image, current, *target, mode, endpoint, proof, live, dispatchedAt, rpcGuard)
+		return r.sendUpgradeOS(c, u, 0, u.Spec.NodeMaintenance.UpgradeOS.Image, current, *target, mode, endpoint, proof, live, dispatchedAt, b)
 	})
+}
+
+func checkBootBinding(nodeName string, bound v1alpha1.TalosUpgradeNodeStatus, proof NodeBootProof) error {
+	if proof.HardwareUUID != bound.HardwareUUID || proof.Identity != bound.NodeIdentity || proof.BootID != bound.PreBootID {
+		return stopf("node %s changed since preflight (hardware UUID %q, identity %q, boot %q; preflight bound %q, %q, %q)",
+			nodeName, proof.HardwareUUID, proof.Identity, proof.BootID, bound.HardwareUUID, bound.NodeIdentity, bound.PreBootID)
+	}
+	return nil
+}
+
+func checkVersionBinding(nodeName string, bound v1alpha1.TalosUpgradeNodeStatus, raw string) (talos.Semver, error) {
+	current, err := talos.ParseSemver(raw)
+	if err != nil || current.String() != bound.FromVersion {
+		return talos.Semver{}, stopf("node %s reports Talos %q, but preflight saw %s", nodeName, raw, bound.FromVersion)
+	}
+	return current, nil
+}
+
+// checkSendTarget reads, on the sending client, the boot proof of the machine
+// at endpoint and, for UpgradeOS, its Talos version, and requires the
+// preflight binding: the machine and boot that preflight and the drain
+// covered. It doesn't pin the connection to that machine: the RPC can still
+// reach another machine if the address moves between this read and the send.
+func checkSendTarget(ctx context.Context, cli Client, endpoint, nodeName string, bound v1alpha1.TalosUpgradeNodeStatus, upgrade bool) error {
+	proof, err := cli.NodeBootProof(ctx, endpoint)
+	if err != nil {
+		return fmt.Errorf("read boot proof of %s at the RPC boundary: %w", nodeName, err)
+	}
+	if err := checkBootBinding(nodeName, bound, proof); err != nil {
+		return err
+	}
+	if !upgrade {
+		return nil
+	}
+	raw, err := cli.NodeVersion(ctx, endpoint)
+	if err != nil {
+		return fmt.Errorf("read Talos version of %s at the RPC boundary: %w", nodeName, err)
+	}
+	_, err = checkVersionBinding(nodeName, bound, raw)
+	return err
 }
 
 // nmSendGuard returns the checks that run last before the dispatch fence and
 // again at the RPC boundary: the kill switch, the provider off the node, the
-// run's cordon, no VMI, nothing left to drain, and an unexpired Window
-// verdict. Before the fence a late evictable Pod sends the run back to Drain
-// (bounce); at the RPC boundary it stops the run with the RPC unsent.
-func (r *Reconciler) nmSendGuard(u *v1alpha1.TalosUpgrade, windowValidUntil time.Time) func(ctx context.Context, bounce bool) error {
+// endpoint still on the bound Node, the run's cordon, no VMI, nothing left to
+// drain, and an unexpired Window verdict. Before the fence a late evictable
+// Pod sends the run back to Drain (bounce); at the RPC boundary it stops the
+// run with the RPC unsent.
+func (r *Reconciler) nmSendGuard(u *v1alpha1.TalosUpgrade, endpoint string, windowValidUntil time.Time) func(ctx context.Context, bounce bool) error {
 	return func(ctx context.Context, bounce bool) error {
 		if !r.NodeMaintenance {
 			return stopf("%s", msgNodeMaintenanceDisabled)
 		}
 		st := nmNode(u)
 		if err := r.checkProviderOffNode(ctx, st.KubeNodeName); err != nil {
+			return err
+		}
+		if err := r.checkEndpointBinding(ctx, st, endpoint); err != nil {
 			return err
 		}
 		if err := r.checkOwnCordon(ctx, st); err != nil {

@@ -1013,7 +1013,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 	if changesBootLineage(&u) &&
 		(controllerutil.ContainsFinalizer(&u, finalizerFor(&u)) ||
 			u.Status.Phase == v1alpha1.TalosUpgradePhaseAuthorized || u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning) {
-		if err := r.settleBootLineage(ctx); err != nil {
+		if err := r.settleOnResume(ctx, &u); err != nil {
 			if ctx.Err() != nil {
 				return ctrl.Result{}, errControllerStopping
 			}
@@ -2197,18 +2197,24 @@ func (r *Reconciler) upgradeOSNode(ctx context.Context, u *v1alpha1.TalosUpgrade
 
 // sendUpgradeOS records boot lineage, persists the dispatch fence for
 // u.Spec.Nodes[i] at now, sends UpgradeOS, and waits for the boot proof and
-// target version. The caller has run its pre-flight checks; guard, if set,
-// runs right before the send.
-func (r *Reconciler) sendUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, i int, image string, currentVer, targetVer talos.Semver, rebootMode v1alpha1.TalosRebootMode, endpoint string, preProof NodeBootProof, liveAuth *authorizedContext, now metav1.Time, guard dispatchGuard) error {
+// target version. The caller has run its pre-flight checks; b, if set, bounds
+// the send.
+func (r *Reconciler) sendUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, i int, image string, currentVer, targetVer talos.Semver, rebootMode v1alpha1.TalosRebootMode, endpoint string, preProof NodeBootProof, liveAuth *authorizedContext, now metav1.Time, b *sendBoundary) error {
 	nodeName := u.Spec.Nodes[i]
-	if _, err := r.recordBootLineage(ctx, u, nil, nodeName, talos.BootLineageEntry{
+	lctx, cancelLineage, err := r.beforeSend(ctx, b)
+	if err != nil {
+		return err
+	}
+	_, err = r.recordBootLineage(lctx, u, nil, nodeName, talos.BootLineageEntry{
 		HardwareUUID:    preProof.HardwareUUID,
 		NodeIdentity:    preProof.Identity,
 		TalosUpgradeUID: u.UID,
 		Operation:       u.Spec.Operation,
 		DispatchedAt:    now.UTC(),
-	}); err != nil {
-		return fmt.Errorf("%w: record boot lineage: %w", errStatusPersist, err)
+	})
+	cancelLineage()
+	if err != nil {
+		return r.sendErr(b, fmt.Errorf("%w: record boot lineage: %w", errStatusPersist, err))
 	}
 	u.Status.Nodes[i].Endpoint = endpoint
 	u.Status.Nodes[i].PreBootID = preProof.BootID
@@ -2224,7 +2230,7 @@ func (r *Reconciler) sendUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade
 		return err
 	}
 
-	dispatched, err := r.callUpgradeOS(ctx, u, i, nodeName, liveAuth, endpoint, image, rebootMode, guard)
+	dispatched, err := r.callUpgradeOS(ctx, u, i, nodeName, liveAuth, endpoint, image, rebootMode, b)
 	if dispatched {
 		if pErr := r.settleBootLineage(ctx); pErr != nil {
 			return pErr
@@ -2602,15 +2608,60 @@ func (r *Reconciler) rebootNode(ctx context.Context, u *v1alpha1.TalosUpgrade, i
 	return r.sendReboot(ctx, u, i, mode, endpoint, preProof, liveAuth, metav1.NewTime(r.now()), nil)
 }
 
-// dispatchGuard runs at the RPC boundary, after the dispatch fence and the
-// final live authorization, right before the send. An error leaves the RPC
-// unsent.
-type dispatchGuard func(ctx context.Context) error
+// sendBoundary is a caller's bound on a send. Everything before the RPC (the
+// lineage and fence writes, client setup, the final authorization, and check)
+// runs within by, which is checked again right before the RPC; check runs last,
+// on the sending client. A failure leaves the RPC unsent. The RPC and the wait
+// after it are bounded by the caller's context instead.
+type sendBoundary struct {
+	by         time.Time
+	timeoutMsg string
+	check      func(ctx context.Context, cli Client) error
+}
+
+// beforeSend bounds ctx by b.by. A nil b leaves ctx as it is.
+func (r *Reconciler) beforeSend(ctx context.Context, b *sendBoundary) (context.Context, context.CancelFunc, error) {
+	if b == nil || b.by.IsZero() {
+		return ctx, func() {}, nil
+	}
+	rem := b.by.Sub(r.now())
+	if rem <= 0 {
+		return nil, nil, stopf("%s", b.timeoutMsg)
+	}
+	c, cancel := context.WithTimeout(ctx, rem)
+	return c, cancel, nil
+}
+
+// sendErr reports a pre-send failure past b.by as the send's timeout.
+func (r *Reconciler) sendErr(b *sendBoundary, err error) error {
+	if b == nil || b.by.IsZero() || err == nil || r.now().Before(b.by) ||
+		errors.Is(err, errNodeMaintenanceStop) || errors.Is(err, errRequestCancelled) {
+		return err
+	}
+	return stopf("%s: %v", b.timeoutMsg, err)
+}
+
+// atSendBoundary runs b's check on the sending client, then requires b.by
+// not to have passed: nothing reads between it and the RPC.
+func (r *Reconciler) atSendBoundary(ctx context.Context, b *sendBoundary, cli Client) error {
+	if b == nil {
+		return nil
+	}
+	if b.check != nil {
+		if err := b.check(ctx, cli); err != nil {
+			return err
+		}
+	}
+	if !b.by.IsZero() && !r.now().Before(b.by) {
+		return stopf("%s", b.timeoutMsg)
+	}
+	return nil
+}
 
 // sendReboot persists the dispatch fence for u.Spec.Nodes[i] at now, sends
 // Reboot, and waits for the boot proof. The caller has run its pre-flight
-// checks; guard, if set, runs right before the send.
-func (r *Reconciler) sendReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, i int, mode v1alpha1.TalosRebootMode, endpoint string, preProof NodeBootProof, liveAuth *authorizedContext, now metav1.Time, guard dispatchGuard) error {
+// checks; b, if set, bounds the send.
+func (r *Reconciler) sendReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, i int, mode v1alpha1.TalosRebootMode, endpoint string, preProof NodeBootProof, liveAuth *authorizedContext, now metav1.Time, b *sendBoundary) error {
 	nodeName := u.Spec.Nodes[i]
 	u.Status.Nodes[i].Endpoint = endpoint
 	u.Status.Nodes[i].PreBootID = preProof.BootID
@@ -2626,7 +2677,7 @@ func (r *Reconciler) sendReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, i
 		return err
 	}
 
-	dispatched, err := r.callReboot(ctx, u, i, nodeName, liveAuth, endpoint, mode, guard)
+	dispatched, err := r.callReboot(ctx, u, i, nodeName, liveAuth, endpoint, mode, b)
 	if err != nil {
 		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
 		if !dispatched {
@@ -4475,29 +4526,32 @@ func (r *Reconciler) readNodeBootProof(ctx context.Context, u *v1alpha1.TalosUpg
 	return cli.NodeBootProof(opCtx, endpoint)
 }
 
-func (r *Reconciler) callUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, nodeIdx int, nodeName string, auth *authorizedContext, endpoint, image string, mode v1alpha1.TalosRebootMode, guard dispatchGuard) (bool, error) {
+func (r *Reconciler) callUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade, nodeIdx int, nodeName string, auth *authorizedContext, endpoint, image string, mode v1alpha1.TalosRebootMode, b *sendBoundary) (bool, error) {
 	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
 	if err != nil {
 		return false, err
 	}
 	defer cancel()
-	cn := r.commonName(u, auth.request.UID, "upgrade-os")
-	cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleAdmin, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	preCtx, cancelPre, err := r.beforeSend(opCtx, b)
 	if err != nil {
 		return false, err
+	}
+	defer cancelPre()
+	cn := r.commonName(u, auth.request.UID, "upgrade-os")
+	cli, cleanup, err := r.talosClients(preCtx).ForRole(preCtx, talos.RoleAdmin, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	if err != nil {
+		return false, r.sendErr(b, err)
 	}
 	defer cleanup()
 
 	// Final live recheck at the RPC boundary after status fence persistence
 	// and ephemeral client setup.
-	liveAuth, err := r.authorizeRPCBoundary(opCtx, u, nodeIdx, nodeName, endpoint)
+	liveAuth, err := r.authorizeRPCBoundary(preCtx, u, nodeIdx, nodeName, endpoint)
 	if err != nil {
-		return false, err
+		return false, r.sendErr(b, err)
 	}
-	if guard != nil {
-		if err := guard(opCtx); err != nil {
-			return false, err
-		}
+	if err := r.atSendBoundary(preCtx, b, cli); err != nil {
+		return false, r.sendErr(b, err)
 	}
 	rpcCtx, rpcCancel, err := r.grantDeadlineContext(opCtx, liveAuth.expiresAt)
 	if err != nil {
@@ -4634,29 +4688,32 @@ func (r *Reconciler) mintManifestSyncConfig(ctx context.Context, u *v1alpha1.Tal
 	return mintManifestSyncRestConfig(ctx, r.kubeConfig(), now, liveAuth.expiresAt)
 }
 
-func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, nodeIdx int, nodeName string, auth *authorizedContext, endpoint string, mode v1alpha1.TalosRebootMode, guard dispatchGuard) (bool, error) {
+func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, nodeIdx int, nodeName string, auth *authorizedContext, endpoint string, mode v1alpha1.TalosRebootMode, b *sendBoundary) (bool, error) {
 	opCtx, cancel, err := r.grantDeadlineContext(ctx, auth.expiresAt)
 	if err != nil {
 		return false, err
 	}
 	defer cancel()
-	cn := r.commonName(u, auth.request.UID, "reboot")
-	cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleOperator, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	preCtx, cancelPre, err := r.beforeSend(opCtx, b)
 	if err != nil {
 		return false, err
+	}
+	defer cancelPre()
+	cn := r.commonName(u, auth.request.UID, "reboot")
+	cli, cleanup, err := r.talosClients(preCtx).ForRole(preCtx, talos.RoleOperator, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	if err != nil {
+		return false, r.sendErr(b, err)
 	}
 	defer cleanup()
 
 	// Final live recheck at the RPC boundary after status fence persistence
 	// and ephemeral client setup.
-	liveAuth, err := r.authorizeRPCBoundary(opCtx, u, nodeIdx, nodeName, endpoint)
+	liveAuth, err := r.authorizeRPCBoundary(preCtx, u, nodeIdx, nodeName, endpoint)
 	if err != nil {
-		return false, err
+		return false, r.sendErr(b, err)
 	}
-	if guard != nil {
-		if err := guard(opCtx); err != nil {
-			return false, err
-		}
+	if err := r.atSendBoundary(preCtx, b, cli); err != nil {
+		return false, r.sendErr(b, err)
 	}
 	rpcCtx, rpcCancel, err := r.grantDeadlineContext(opCtx, liveAuth.expiresAt)
 	if err != nil {
