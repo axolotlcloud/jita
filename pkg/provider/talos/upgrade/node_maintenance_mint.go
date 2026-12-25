@@ -47,7 +47,8 @@ var nodeDrainWriteSteps = []v1alpha1.TalosNodeMaintenanceStep{
 // drainClient is a minted drain identity and when it was minted.
 type drainClient struct {
 	client.Client
-	mintedAt time.Time
+	mintedAt       time.Time
+	grantExpiresAt time.Time
 }
 
 // mintNodeDrainClient is the single door to NodeMaintenance's Kubernetes
@@ -87,7 +88,7 @@ func (r *Reconciler) mintNodeDrainClient(ctx context.Context, u *v1alpha1.TalosU
 	if err != nil {
 		return nil, fmt.Errorf("node-drain client: %w", err)
 	}
-	return &drainClient{Client: c, mintedAt: now}, nil
+	return &drainClient{Client: c, mintedAt: now, grantExpiresAt: auth.expiresAt}, nil
 }
 
 func (r *Reconciler) newDrainClient(cfg *rest.Config) (client.Client, error) {

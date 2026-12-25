@@ -47,6 +47,9 @@ func judgePredicate(pred *v1alpha1.TalosMaintenancePredicate, expired, bootProve
 	if pred == nil {
 		return predicateVerdict{failing: []string{"predicate-missing"}, detail: "predicate was not evaluated"}
 	}
+	if len(pred.Gates) == 0 {
+		return predicateVerdict{failing: []string{"predicate-empty"}, detail: "predicate reported no gates"}
+	}
 	allowed := manualGateAllowlist[pred.Name]
 	v := predicateVerdict{passed: true}
 	var details []string

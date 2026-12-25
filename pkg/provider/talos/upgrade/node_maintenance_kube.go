@@ -172,6 +172,20 @@ func (r *Reconciler) podsOnNode(ctx context.Context, nodeName string) ([]corev1.
 	return out, nil
 }
 
+// launcherPod is a running virt-launcher Pod and the VMI that owns it.
+type launcherPod struct {
+	pod string
+	vmi talos.NamespacedName
+}
+
+func launcherNames(launchers []launcherPod) []string {
+	out := make([]string, len(launchers))
+	for i, l := range launchers {
+		out[i] = l.pod
+	}
+	return out
+}
+
 // drainPlan is what a kubectl-style drain would do on a node now.
 type drainPlan struct {
 	// evict lists the Pods to evict.
@@ -183,7 +197,7 @@ type drainPlan struct {
 	refused []string
 	// launchers lists running virt-launcher Pods, whose VMIs belong to the
 	// migration step.
-	launchers []string
+	launchers []launcherPod
 }
 
 func (p drainPlan) pending() int { return len(p.evict) + len(p.terminating) }
@@ -218,7 +232,10 @@ func (r *Reconciler) planDrain(ctx context.Context, nodeName string) (drainPlan,
 			continue
 		}
 		if ctrl.Kind == "VirtualMachineInstance" && p.DeletionTimestamp == nil {
-			plan.launchers = append(plan.launchers, id)
+			plan.launchers = append(plan.launchers, launcherPod{
+				pod: id,
+				vmi: talos.NamespacedName{Namespace: p.Namespace, Name: ctrl.Name},
+			})
 			continue
 		}
 		onLocal, err := r.podUsesLocalPV(ctx, p, localPV)
@@ -503,19 +520,17 @@ func (r *Reconciler) checkMigrationTargetScheduling(ctx context.Context, mig *v1
 	return nil
 }
 
-// findRunMigration returns an unfinished migration of vmi this run created,
-// if any.
-func (r *Reconciler) findRunMigration(ctx context.Context, u *v1alpha1.TalosUpgrade, namespace, vmi string) (*unstructured.Unstructured, error) {
-	migs, _, err := listKubeVirt(ctx, r.reader(), gvkVMIM, client.InNamespace(namespace), client.MatchingLabels{NodeMaintenanceUIDLabel: string(u.UID)})
+// listRunMigrations returns every VirtualMachineInstanceMigration this run
+// created across all namespaces, ordered by namespace and name.
+func (r *Reconciler) listRunMigrations(ctx context.Context, u *v1alpha1.TalosUpgrade) ([]unstructured.Unstructured, error) {
+	migs, _, err := listKubeVirt(ctx, r.reader(), gvkVMIM, client.MatchingLabels{NodeMaintenanceUIDLabel: string(u.UID)})
 	if err != nil {
 		return nil, err
 	}
-	for i := range migs {
-		if vmimVMIName(&migs[i]) == vmi && !vmimFinished(&migs[i]) {
-			return &migs[i], nil
-		}
-	}
-	return nil, nil
+	slices.SortFunc(migs, func(a, b unstructured.Unstructured) int {
+		return strings.Compare(a.GetNamespace()+"/"+a.GetName(), b.GetNamespace()+"/"+b.GetName())
+	})
+	return migs, nil
 }
 
 func newMigration(u *v1alpha1.TalosUpgrade, namespace, vmi string) *unstructured.Unstructured {

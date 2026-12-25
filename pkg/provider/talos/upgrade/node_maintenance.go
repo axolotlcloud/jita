@@ -112,6 +112,19 @@ func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.Talo
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 		return ctrl.Result{}, nil
 	}
+	if talos.HasDurableSuccess(u) {
+		msg := u.Status.Message
+		if msg == "" {
+			msg = "node maintenance completed before node maintenance was disabled"
+		}
+		if err := r.finishTerminal(ctx, u, v1alpha1.TalosUpgradePhaseSucceeded, msg); err != nil {
+			if errors.Is(err, errStaleStatusWrite) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
 
 	msg := msgNodeMaintenanceDisabled
 	switch {
