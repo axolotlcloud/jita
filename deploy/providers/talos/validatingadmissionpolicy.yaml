@@ -29,6 +29,17 @@ spec:
       expression: "request.userInfo.username == variables.controllerUsername"
     - name: fenceFinalizer
       expression: "'jita.axolotl.cloud/talos-upgrade-fence'"
+    - name: maintenanceFinalizer
+      expression: "'jita.axolotl.cloud/talos-maintenance'"
+    # oldHeld mirrors HasActiveFence plus non-terminal: while it holds, the
+    # maintenance finalizer stays, whoever writes and whatever release runs.
+    - name: oldHeld
+      expression: |-
+        request.operation == 'UPDATE' && (
+          !(oldObject.?status.?phase.orValue('') in ['Succeeded', 'Failed', 'Cancelled']) || (
+            oldObject.status.phase != 'Succeeded' &&
+            !oldObject.status.?fenceCleared.hasValue() &&
+            oldObject.status.?nodes.orValue([]).exists(n, has(n.dispatchedAt) && n.phase != 'Succeeded')))
     - name: requesterUsername
       expression: |-
         has(object.spec.requester)
@@ -49,6 +60,10 @@ spec:
       message: "non-controller callers may not add or remove the jita fence finalizer on TalosUpgrade"
     - expression: "variables.isStatus || variables.isController || !has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0"
       message: "non-controller callers may not set ownerReferences on TalosUpgrade"
+    - expression: "!variables.isUpdate || variables.isController || !(variables.maintenanceFinalizer in object.metadata.?finalizers.orValue([])) || variables.maintenanceFinalizer in oldObject.metadata.?finalizers.orValue([])"
+      message: "non-controller callers may not add the jita maintenance finalizer on TalosUpgrade"
+    - expression: "!variables.isUpdate || !variables.oldHeld || !(variables.maintenanceFinalizer in oldObject.metadata.?finalizers.orValue([])) || variables.maintenanceFinalizer in object.metadata.?finalizers.orValue([])"
+      message: "the jita maintenance finalizer stays while the TalosUpgrade holds a dispatch fence or is not terminal"
     - expression: "!variables.isStatus || variables.isController"
       message: "only jita-talos-provider may update TalosUpgrade status"
     - expression: "!variables.isStatus || !object.?status.?conditions.orValue([]).exists(c, c.type == 'EvidenceAdmissionProbe')"

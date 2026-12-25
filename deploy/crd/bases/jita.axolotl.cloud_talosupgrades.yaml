@@ -106,13 +106,74 @@ spec:
                 required:
                 - dryRun
                 type: object
+              nodeMaintenance:
+                description: |-
+                  NodeMaintenance configures a NodeMaintenance operation on exactly one
+                  node.
+                properties:
+                  action:
+                    description: Action is the Talos action to take once the node
+                      is drained.
+                    enum:
+                    - Reboot
+                    - UpgradeOS
+                    type: string
+                  reboot:
+                    description: |-
+                      Reboot optionally configures the reboot when action is Reboot. Omitted
+                      means mode default.
+                    properties:
+                      mode:
+                        description: |-
+                          Mode optionally selects "default" or "powercycle". Defaults to "default".
+                          Powercycle requires allowPowercycle: true in the grant config.
+                        enum:
+                        - default
+                        - powercycle
+                        type: string
+                    type: object
+                  upgradeOS:
+                    description: |-
+                      UpgradeOS configures the OS upgrade when action is UpgradeOS. The grant's
+                      allowedImagePattern, maxMinorStep, maxVersion, and allowPowercycle apply
+                      as they do to an UpgradeOS operation.
+                    properties:
+                      image:
+                        description: |-
+                          Image is the Talos installer image reference (for example a pinned Image
+                          Factory SecureBoot schematic image with a semver tag). Digest-pinned
+                          references (@...) are rejected.
+                        maxLength: 512
+                        minLength: 1
+                        pattern: ^[^@\s]+$
+                        type: string
+                      rebootMode:
+                        description: |-
+                          RebootMode optionally selects "default" or "powercycle". Defaults to
+                          "default". Powercycle requires allowPowercycle: true in the grant config.
+                        enum:
+                        - default
+                        - powercycle
+                        type: string
+                    required:
+                    - image
+                    type: object
+                required:
+                - action
+                type: object
+                x-kubernetes-validations:
+                - message: upgradeOS is required for and only allowed with action
+                    UpgradeOS
+                  rule: (self.action == 'UpgradeOS') == has(self.upgradeOS)
+                - message: reboot is only allowed with action Reboot
+                  rule: '!has(self.reboot) || self.action == ''Reboot'''
               nodes:
                 description: |-
                   Nodes lists the logical node names (matching keys in the grant's
                   config.endpoints) to operate on sequentially, one node at a time.
                   Required for UpgradeOS and Reboot; must contain exactly one node for
-                  EtcdSnapshot and Rollback; optional for UpgradeK8s; forbidden for
-                  ClearFence.
+                  EtcdSnapshot, Rollback, and NodeMaintenance; optional for UpgradeK8s;
+                  forbidden for ClearFence.
                 items:
                   maxLength: 63
                   minLength: 1
@@ -123,7 +184,8 @@ spec:
               operation:
                 description: |-
                   Operation selects the bounded Talos action to run: UpgradeOS,
-                  UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, or Rollback.
+                  UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback, or
+                  NodeMaintenance.
                 enum:
                 - UpgradeOS
                 - UpgradeK8s
@@ -131,6 +193,7 @@ spec:
                 - EtcdSnapshot
                 - ClearFence
                 - Rollback
+                - NodeMaintenance
                 type: string
               reboot:
                 description: Reboot configures a rolling node reboot (default or powercycle).
@@ -304,6 +367,15 @@ spec:
             - message: maintenance requires operation Reboot and exactly one node
               rule: '!has(self.maintenance) || (self.operation == ''Reboot'' && has(self.nodes)
                 && size(self.nodes) == 1)'
+            - message: nodeMaintenance is required for and only allowed with operation
+                NodeMaintenance
+              rule: has(self.nodeMaintenance) == (self.operation == 'NodeMaintenance')
+            - message: NodeMaintenance requires exactly one node and forbids other
+                operation blocks
+              rule: self.operation != 'NodeMaintenance' || (!has(self.upgradeOS) &&
+                !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
+                && !has(self.clearFence) && !has(self.rollback) && has(self.nodes)
+                && size(self.nodes) == 1)
           status:
             description: |-
               TalosUpgradeStatus records authorization binding, per-node progress, and
@@ -405,6 +477,7 @@ spec:
                     - EtcdSnapshot
                     - ClearFence
                     - Rollback
+                    - NodeMaintenance
                     type: string
                   targetPhase:
                     description: TalosUpgradePhase is the lifecycle state of a TalosUpgrade.
@@ -774,6 +847,127 @@ spec:
                   Message holds a bounded human-readable summary or error message. It never
                   contains private keys, certificates, kubeconfigs, or machine configs.
                 type: string
+              nodeMaintenance:
+                description: NodeMaintenance records a NodeMaintenance run's per-node
+                  steps.
+                properties:
+                  nodes:
+                    items:
+                      description: TalosNodeMaintenanceNodeStatus records one node's
+                        maintenance progress.
+                      properties:
+                        cordonedAt:
+                          format: date-time
+                          type: string
+                        doneAt:
+                          description: DoneAt is when the node reached step Done.
+                          format: date-time
+                          type: string
+                        kubeNodeUID:
+                          description: |-
+                            KubeNodeUID is the Kubernetes Node UID read at preflight. Every Node
+                            write tests it.
+                          type: string
+                        lastGate:
+                          description: LastGate summarizes the last predicate evaluated
+                            for this node.
+                          properties:
+                            failing:
+                              description: Failing lists the blocking gates that did
+                                not pass.
+                              items:
+                                maxLength: 63
+                                type: string
+                              maxItems: 16
+                              type: array
+                            observedAt:
+                              format: date-time
+                              type: string
+                            passed:
+                              type: boolean
+                            predicate:
+                              description: TalosMaintenancePredicateName names one
+                                maintenance predicate.
+                              enum:
+                              - PreDisruption
+                              - Window
+                              - SafeToUncordon
+                              - Restored
+                              type: string
+                          required:
+                          - observedAt
+                          - passed
+                          - predicate
+                          type: object
+                        marker:
+                          description: |-
+                            Marker is the cordon marker value this run set on the Node: the
+                            TalosUpgrade UID.
+                          type: string
+                        message:
+                          maxLength: 1024
+                          type: string
+                        migration:
+                          description: |-
+                            Migration names the VirtualMachineInstanceMigration this run created
+                            and is waiting on, if any.
+                          properties:
+                            name:
+                              maxLength: 253
+                              type: string
+                            namespace:
+                              maxLength: 63
+                              type: string
+                            uid:
+                              description: |-
+                                UID is a type that holds unique ID values, including UUIDs.  Because we
+                                don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                                intent and helps make sure that UIDs and names do not get conflated.
+                              type: string
+                            vmiName:
+                              maxLength: 253
+                              type: string
+                          required:
+                          - name
+                          - namespace
+                          - uid
+                          - vmiName
+                          type: object
+                        name:
+                          type: string
+                        step:
+                          description: |-
+                            TalosNodeMaintenanceStep is a NodeMaintenance run's progress on one node.
+                            A stopped run keeps the step it stopped at. Preflight refuses a node that
+                            runs jita-talos-provider, and MigrateVMIs moves live-migratable VMIs off the
+                            node with VirtualMachineInstanceMigrations before the cordon.
+                          enum:
+                          - Pending
+                          - Preflight
+                          - MigrateVMIs
+                          - Cordon
+                          - Drain
+                          - Window
+                          - Dispatch
+                          - SafeToUncordon
+                          - Uncordon
+                          - Restored
+                          - Done
+                          type: string
+                        stepStartedAt:
+                          description: StepStartedAt is when the current step began.
+                          format: date-time
+                          type: string
+                        uncordonedAt:
+                          format: date-time
+                          type: string
+                      required:
+                      - name
+                      - step
+                      type: object
+                    maxItems: 3
+                    type: array
+                type: object
               nodes:
                 description: Nodes tracks sequential one-node-at-a-time operation
                   progress.

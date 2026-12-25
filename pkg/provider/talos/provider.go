@@ -754,6 +754,15 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 	if tu.Status.AccessRequestUID != req.UID {
 		return nil
 	}
+	// A NodeMaintenance run owns its terminal outcome: revocation cancels its
+	// in-flight work, and the serialized reconciler writes the result once
+	// that work has stopped, so a cordon or fence isn't hidden by Cancelled.
+	if tu.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance {
+		if p.OnRevokeUpgrade != nil && req.UID != "" {
+			p.OnRevokeUpgrade(tu.UID, req.UID)
+		}
+		return nil
+	}
 	if tu.Status.Phase.IsTerminal() {
 		return nil
 	}

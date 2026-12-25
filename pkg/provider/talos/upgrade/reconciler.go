@@ -62,6 +62,10 @@ var (
 	errStaleStatusWrite     = errors.New("stale TalosUpgrade status write superseded by newer state")
 	errAlreadyTerminal      = fmt.Errorf("%w: live TalosUpgrade is already terminal", errStaleStatusWrite)
 	errStatusPersist        = errors.New("persist TalosUpgrade status")
+	// errMaintenanceCordonHeld fails a node-disrupting run: a marked Node was
+	// left cordoned and drained, and waiting would arm the run to fire the
+	// moment a person uncordons it.
+	errMaintenanceCordonHeld = errors.New("a Node carries a maintenance cordon marker")
 )
 
 type cancelKey struct {
@@ -134,6 +138,9 @@ type Reconciler struct {
 	// ProviderPod is this controller's own Pod (downward API), used by
 	// maintenance checks to verify placement off the target node.
 	ProviderPod *maintenance.PodIdentity
+	// NodeMaintenance is the --talos-node-maintenance kill switch. While it is
+	// off, a NodeMaintenance TalosUpgrade ends Failed with a status-only write.
+	NodeMaintenance bool
 	// publishHook runs before a maintenance result is published (tests).
 	publishHook func(context.Context) error
 
@@ -699,8 +706,14 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 	}
 	u := *loaded.DeepCopy()
 
+	// This release refuses every NodeMaintenance before any lineage, finalizer,
+	// authorization, or Talos step.
+	if isNodeMaintenance(&u) {
+		return r.refuseNodeMaintenance(ctx, &u)
+	}
+
 	if changesBootLineage(u.Spec.Operation) &&
-		(controllerutil.ContainsFinalizer(&u, TalosUpgradeFinalizer) ||
+		(controllerutil.ContainsFinalizer(&u, finalizerFor(&u)) ||
 			u.Status.Phase == v1alpha1.TalosUpgradePhaseAuthorized || u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning) {
 		if err := r.settleBootLineage(ctx); err != nil {
 			return ctrl.Result{}, err
@@ -721,7 +734,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 
 	if u.Status.Phase.IsTerminal() {
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
-		if controllerutil.ContainsFinalizer(&u, TalosUpgradeFinalizer) && !talos.HasActiveFence(&u) {
+		if controllerutil.ContainsFinalizer(&u, finalizerFor(&u)) && !talos.HasActiveFence(&u) {
 			if err := r.removeFinalizer(ctx, &u); err != nil {
 				if errors.Is(err, errStaleStatusWrite) {
 					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
@@ -828,6 +841,16 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 			if errors.Is(err, errAnotherUpgradeActive) {
 				logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", err.Error())
 				return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
+			}
+			if errors.Is(err, errMaintenanceCordonHeld) {
+				logger.Info("failing TalosUpgrade on a maintenance cordon marker", "reason", err.Error())
+				if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, err.Error()); fErr != nil {
+					if errors.Is(fErr, errStaleStatusWrite) {
+						return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+					}
+					return ctrl.Result{}, fErr
+				}
+				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{}, err
 		}
@@ -989,7 +1012,8 @@ func upgradePrecedes(a, b *v1alpha1.TalosUpgrade) bool {
 }
 
 func (r *Reconciler) ensureFinalizer(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
-	if controllerutil.ContainsFinalizer(u, TalosUpgradeFinalizer) {
+	finalizer := finalizerFor(u)
+	if controllerutil.ContainsFinalizer(u, finalizer) {
 		return nil
 	}
 	if !u.DeletionTimestamp.IsZero() {
@@ -1000,7 +1024,7 @@ func (r *Reconciler) ensureFinalizer(ctx context.Context, u *v1alpha1.TalosUpgra
 
 	candidate := u.DeepCopy()
 	base := candidate.DeepCopy()
-	controllerutil.AddFinalizer(candidate, TalosUpgradeFinalizer)
+	controllerutil.AddFinalizer(candidate, finalizer)
 	err := r.Patch(writeCtx, candidate, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	if err == nil {
 		u.Finalizers = slices.Clone(candidate.Finalizers)
@@ -1031,7 +1055,11 @@ func (r *Reconciler) ensureFinalizer(ctx context.Context, u *v1alpha1.TalosUpgra
 }
 
 func (r *Reconciler) removeFinalizer(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
-	if !controllerutil.ContainsFinalizer(u, TalosUpgradeFinalizer) {
+	return r.removeNamedFinalizer(ctx, u, finalizerFor(u))
+}
+
+func (r *Reconciler) removeNamedFinalizer(ctx context.Context, u *v1alpha1.TalosUpgrade, finalizer string) error {
+	if !controllerutil.ContainsFinalizer(u, finalizer) {
 		return nil
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
@@ -1039,13 +1067,13 @@ func (r *Reconciler) removeFinalizer(ctx context.Context, u *v1alpha1.TalosUpgra
 
 	candidate := u.DeepCopy()
 	for attempt := 0; attempt < 3; attempt++ {
-		if !controllerutil.ContainsFinalizer(candidate, TalosUpgradeFinalizer) {
+		if !controllerutil.ContainsFinalizer(candidate, finalizer) {
 			u.Finalizers = slices.Clone(candidate.Finalizers)
 			u.ResourceVersion = candidate.ResourceVersion
 			return nil
 		}
 		base := candidate.DeepCopy()
-		controllerutil.RemoveFinalizer(candidate, TalosUpgradeFinalizer)
+		controllerutil.RemoveFinalizer(candidate, finalizer)
 		err := r.Patch(writeCtx, candidate, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 		if err == nil {
 			u.Finalizers = slices.Clone(candidate.Finalizers)
@@ -1079,18 +1107,22 @@ func (r *Reconciler) reconcileDeleting(ctx context.Context, u *v1alpha1.TalosUpg
 	r.CancelActiveOnly(u.UID, u.Status.AccessRequestUID)
 	r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 
-	if !controllerutil.ContainsFinalizer(u, TalosUpgradeFinalizer) {
+	if !controllerutil.ContainsFinalizer(u, finalizerFor(u)) {
 		return ctrl.Result{}, nil
 	}
-	if talos.HasActiveFence(u) {
-		if !u.Status.Phase.IsTerminal() {
-			if err := r.markDeletingFencedCancelled(ctx, u); err != nil {
-				if errors.Is(err, errStaleStatusWrite) {
-					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-				}
-				return ctrl.Result{}, err
+	fenced := talos.HasActiveFence(u)
+	// End the object before touching its finalizer: the jita-talosupgrade
+	// policy keeps MaintenanceFinalizer while the object is non-terminal,
+	// fenced or not.
+	if !u.Status.Phase.IsTerminal() {
+		if err := r.markDeletingTerminal(ctx, u, fenced); err != nil {
+			if errors.Is(err, errStaleStatusWrite) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 			}
+			return ctrl.Result{}, err
 		}
+	}
+	if fenced {
 		logger.Info("retaining TalosUpgrade finalizer until dispatch fence is cleared by an approved ClearFence operation",
 			"name", u.Name, "namespace", u.Namespace)
 		return ctrl.Result{}, nil
@@ -1105,27 +1137,43 @@ func (r *Reconciler) reconcileDeleting(ctx context.Context, u *v1alpha1.TalosUpg
 	return ctrl.Result{}, nil
 }
 
-func (r *Reconciler) markDeletingFencedCancelled(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+// markDeletingTerminal ends a deleted, non-terminal TalosUpgrade with a direct
+// status write: Cancelled, or Succeeded when all its work already succeeded
+// and only the terminal write was lost.
+func (r *Reconciler) markDeletingTerminal(ctx context.Context, u *v1alpha1.TalosUpgrade, fenced bool) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
 	defer cancel()
 
 	now := metav1.NewTime(r.now())
 	candidate := u.DeepCopy()
-	candidate.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
+	phase := v1alpha1.TalosUpgradePhaseCancelled
+	condStatus := metav1.ConditionFalse
+	switch {
+	case fenced:
+		candidate.Status.Message = "TalosUpgrade deleted while holding an active dispatch fence; clear the fence with an approved ClearFence operation"
+	case talos.HasDurableSuccess(u):
+		phase = v1alpha1.TalosUpgradePhaseSucceeded
+		condStatus = metav1.ConditionTrue
+	default:
+		candidate.Status.Message = "TalosUpgrade deleted before it finished"
+	}
+	candidate.Status.Phase = phase
 	candidate.Status.CurrentNode = ""
 	candidate.Status.CompletedAt = &now
-	candidate.Status.Message = "TalosUpgrade deleted while holding an active dispatch fence; clear the fence with an approved ClearFence operation"
-	for i := range candidate.Status.Nodes {
-		if candidate.Status.Nodes[i].Phase == v1alpha1.TalosNodePhasePending {
-			candidate.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
-			candidate.Status.Nodes[i].Message = "skipped: TalosUpgrade deleted"
+	candidate.Status.Message = truncateMessage(candidate.Status.Message)
+	if phase == v1alpha1.TalosUpgradePhaseCancelled {
+		for i := range candidate.Status.Nodes {
+			if candidate.Status.Nodes[i].Phase == v1alpha1.TalosNodePhasePending {
+				candidate.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
+				candidate.Status.Nodes[i].Message = "skipped: TalosUpgrade deleted"
+			}
 		}
 	}
 	meta.SetStatusCondition(&candidate.Status.Conditions, metav1.Condition{
 		Type:               v1alpha1.ConditionTalosUpgradeComplete,
-		Status:             metav1.ConditionFalse,
+		Status:             condStatus,
 		ObservedGeneration: candidate.Generation,
-		Reason:             string(v1alpha1.TalosUpgradePhaseCancelled),
+		Reason:             string(phase),
 		Message:            candidate.Status.Message,
 	})
 	if err := r.Status().Update(writeCtx, candidate); err != nil {
@@ -1179,7 +1227,59 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 			}
 		}
 	}
+	if disruptsNodes(u) {
+		return r.checkMaintenanceCordons(ctx, u)
+	}
 	return nil
+}
+
+// disruptsNodes reports whether u reboots, upgrades, or restarts node or
+// control-plane components. Read-only checks and dry runs don't.
+func disruptsNodes(u *v1alpha1.TalosUpgrade) bool {
+	if isMaintenanceCheck(u) {
+		return false
+	}
+	if u.Spec.Operation == v1alpha1.TalosOperationUpgradeK8s && u.Spec.UpgradeK8s != nil && u.Spec.UpgradeK8s.DryRun {
+		return false
+	}
+	return talos.OperationRequiresFence(u.Spec.Operation)
+}
+
+// checkMaintenanceCordons fails u while any Node carries a NodeMaintenance
+// cordon marker. A run that stopped before or after its dispatch fence can
+// leave a node cordoned and drained with no fence; another disruption then
+// would take down a second node's Ceph OSDs and mon. It runs after the
+// active-run checks, so a run still waits behind a NodeMaintenance that is
+// Running. Only a NodeMaintenance run's own marker on its own target passes.
+func (r *Reconciler) checkMaintenanceCordons(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	var nodes corev1.NodeList
+	if err := r.reader().List(ctx, &nodes); err != nil {
+		return fmt.Errorf("list Nodes for maintenance cordon markers: %w", err)
+	}
+	for i := range nodes.Items {
+		if owner, ok := nodes.Items[i].Annotations[v1alpha1.TalosMaintenanceCordonAnnotation]; ok && !ownsMaintenanceCordon(u, &nodes.Items[i], owner) {
+			return fmt.Errorf("%w: Node %s carries the maintenance cordon marker of TalosUpgrade UID %q; uncordon it, remove %s, and file a new request",
+				errMaintenanceCordonHeld, nodes.Items[i].Name, owner, v1alpha1.TalosMaintenanceCordonAnnotation)
+		}
+	}
+	return nil
+}
+
+// ownsMaintenanceCordon reports whether owner, the marker on n, is u's own
+// cordon of its own target: u is a NodeMaintenance run, the marker is its
+// non-empty UID, and n is the Node it recorded at preflight for one of its
+// nodes. No other operation ever sets a marker.
+func ownsMaintenanceCordon(u *v1alpha1.TalosUpgrade, n *corev1.Node, owner string) bool {
+	if u.Spec.Operation != v1alpha1.TalosOperationNodeMaintenance || u.UID == "" || owner != string(u.UID) ||
+		n.UID == "" || u.Status.NodeMaintenance == nil {
+		return false
+	}
+	for _, s := range u.Status.NodeMaintenance.Nodes {
+		if s.KubeNodeUID == n.UID && slices.Contains(u.Spec.Nodes, s.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Reconciler) talosProvider() *talos.Provider {
@@ -2619,6 +2719,9 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 
 	r.CancelActiveOnly(clearedTarget.UID, clearedTarget.Status.AccessRequestUID)
 	r.clearUpgradeState(clearedTarget.UID, clearedTarget.Status.AccessRequestUID)
+	// For a NodeMaintenance target this is its own finalizer, which the
+	// jita-talosupgrade policy lets go only now that the fence is cleared. Its
+	// cordon marker, if any, stays until a person uncordons the node.
 	if err := r.removeFinalizer(ctx, clearedTarget); err != nil {
 		return err
 	}
@@ -4254,7 +4357,7 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 			if err := retryLineage(); err != nil {
 				return err
 			}
-			if !talos.HasActiveFence(&latest) && controllerutil.ContainsFinalizer(&latest, TalosUpgradeFinalizer) {
+			if !talos.HasActiveFence(&latest) && controllerutil.ContainsFinalizer(&latest, finalizerFor(&latest)) {
 				if fErr := r.removeFinalizer(ctx, &latest); fErr != nil {
 					return fErr
 				}

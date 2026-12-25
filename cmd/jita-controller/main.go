@@ -88,6 +88,7 @@ func main() {
 		talosCredNamespaces        string
 		talosCredCleanupNamespaces string
 		talosEtcdSnapshotDir       string
+		talosNodeMaintenance       bool
 		leaderElect                bool
 		leaderElectionID           string
 		leaderElectionNamespace    string
@@ -102,6 +103,7 @@ func main() {
 	flag.BoolVar(&syncCatalogStatus, "sync-catalog-status", true, "Sync AccessProvider and IdentitySource registrations into AccessCatalog.status. Set false on dedicated secondary provider deployments.")
 	flag.StringVar(&talosCredNamespaces, "talos-credential-namespaces", "", "Optional comma-separated allowlist of requester namespaces where the talos provider may deliver credential Secrets (jita-system is forbidden).")
 	flag.StringVar(&talosCredCleanupNamespaces, "talos-credential-cleanup-namespaces", "", "Optional comma-separated list of retired requester namespaces kept in watch and orphan-cleanup scope until drained (jita-system is forbidden).")
+	flag.BoolVar(&talosNodeMaintenance, "talos-node-maintenance", false, "Kill switch for Tier 2 Talos NodeMaintenance operations (off by default). This release runs none either way: each NodeMaintenance TalosUpgrade ends Failed with a status-only write.")
 	flag.StringVar(&talosEtcdSnapshotDir, "talos-etcd-snapshot-dir", "", "Optional absolute directory path where the Tier 2 Talos controller stores approved etcd snapshots. Empty disables EtcdSnapshot operations.")
 	flag.BoolVar(&leaderElect, "leader-elect", true, "Enable Lease leader election for the controller manager.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "", "Lease name for leader election (defaults to jita-controller-<providers>).")
@@ -199,6 +201,7 @@ func main() {
 				GrantVerifier:    reconciler,
 				TalosProvider:    tp,
 				ProviderPod:      providerPodIdentity(),
+				NodeMaintenance:  talosNodeMaintenance,
 				ClientFactory: &talosupgrade.LiveClientFactory{
 					APIReader:  mgr.GetAPIReader(),
 					CASecret:   tp.CASecret,

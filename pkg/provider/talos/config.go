@@ -143,6 +143,11 @@ type GrantConfig struct {
 	// grant. Every field is bound into the approved plan digest.
 	Maintenance *maintenance.Config `json:"maintenance,omitempty"`
 
+	// NodeMaintenance holds the allowed actions and step timeouts of a
+	// NodeMaintenance grant (operation NodeMaintenance only). Its gates come
+	// from Maintenance.
+	NodeMaintenance *NodeMaintenanceConfig `json:"nodeMaintenance,omitempty"`
+
 	// serverCAPEM holds the parsed, re-encoded CERTIFICATE-only PEM bundle from
 	// ServerCA so raw config bytes are never copied into credentials or clients.
 	serverCAPEM    []byte
@@ -260,8 +265,8 @@ func validateCertModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig) error
 	grantName := grant.Name
 	if cfg.Operation != "" || cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil ||
 		cfg.MaxVersion != "" || cfg.AllowPowercycle || cfg.RequireFullQuorum != nil ||
-		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 || cfg.Maintenance != nil {
-		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes, etcdEndpoints, maintenance)",
+		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 || cfg.Maintenance != nil || cfg.NodeMaintenance != nil {
+		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes, etcdEndpoints, maintenance, nodeMaintenance)",
 			grantName, ModeCert)
 	}
 	switch {
@@ -305,27 +310,22 @@ func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig)
 	}
 
 	if cfg.Maintenance != nil {
-		if cfg.Operation != v1alpha1.TalosOperationReboot {
-			return fmt.Errorf("grant %q config.maintenance requires operation %s", grant.Name, v1alpha1.TalosOperationReboot)
+		if cfg.Operation != v1alpha1.TalosOperationReboot && cfg.Operation != v1alpha1.TalosOperationNodeMaintenance {
+			return fmt.Errorf("grant %q config.maintenance requires operation %s or %s", grant.Name, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationNodeMaintenance)
 		}
 		if err := cfg.Maintenance.Validate(); err != nil {
 			return fmt.Errorf("grant %q has invalid config.maintenance: %w", grant.Name, err)
 		}
 	}
+	if cfg.NodeMaintenance != nil && cfg.Operation != v1alpha1.TalosOperationNodeMaintenance {
+		return fmt.Errorf("grant %q config.nodeMaintenance requires operation %s", grant.Name, v1alpha1.TalosOperationNodeMaintenance)
+	}
 
 	switch cfg.Operation {
 	case v1alpha1.TalosOperationUpgradeOS:
-		if cfg.AllowedImagePattern == "" {
-			return fmt.Errorf("grant %q with operation %s requires config.allowedImagePattern", grant.Name, cfg.Operation)
+		if err := compileAllowedImagePattern(grant.Name, cfg); err != nil {
+			return err
 		}
-		if !strings.HasPrefix(cfg.AllowedImagePattern, "^") || !strings.HasSuffix(cfg.AllowedImagePattern, "$") {
-			return fmt.Errorf("grant %q config.allowedImagePattern must be anchored with ^ and $", grant.Name)
-		}
-		re, err := regexp.Compile(cfg.AllowedImagePattern)
-		if err != nil {
-			return fmt.Errorf("grant %q has invalid config.allowedImagePattern: %w", grant.Name, err)
-		}
-		cfg.allowedImageRe = re
 		if err := validateVersionBounds(grant.Name, cfg); err != nil {
 			return err
 		}
@@ -366,9 +366,53 @@ func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig)
 			cfg.AllowPowercycle || cfg.MaxSnapshotBytes != 0 {
 			return fmt.Errorf("grant %q with operation %s forbids upgrade/reboot/snapshot config fields", grant.Name, cfg.Operation)
 		}
+	case v1alpha1.TalosOperationNodeMaintenance:
+		if err := validateNodeMaintenanceGrant(grant.Name, cfg); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback}, got %q",
+		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback, NodeMaintenance}, got %q",
 			grant.Name, ModeController, cfg.Operation)
+	}
+	return nil
+}
+
+// compileAllowedImagePattern requires an anchored config.allowedImagePattern
+// and compiles it into cfg.
+func compileAllowedImagePattern(grantName string, cfg *GrantConfig) error {
+	if cfg.AllowedImagePattern == "" {
+		return fmt.Errorf("grant %q with operation %s requires config.allowedImagePattern", grantName, cfg.Operation)
+	}
+	if !strings.HasPrefix(cfg.AllowedImagePattern, "^") || !strings.HasSuffix(cfg.AllowedImagePattern, "$") {
+		return fmt.Errorf("grant %q config.allowedImagePattern must be anchored with ^ and $", grantName)
+	}
+	re, err := regexp.Compile(cfg.AllowedImagePattern)
+	if err != nil {
+		return fmt.Errorf("grant %q has invalid config.allowedImagePattern: %w", grantName, err)
+	}
+	cfg.allowedImageRe = re
+	return nil
+}
+
+// validateInstallerImage applies the grant's image guardrails to an UpgradeOS
+// spec: no digest, allowedImagePattern, a semver tag within maxVersion, and the
+// powercycle policy.
+func validateInstallerImage(spec *v1alpha1.TalosUpgradeOSSpec, cfg GrantConfig) error {
+	if strings.Contains(spec.Image, "@") {
+		return fmt.Errorf("installer image %q must not contain a digest reference", spec.Image)
+	}
+	if cfg.allowedImageRe == nil || !cfg.allowedImageRe.MatchString(spec.Image) {
+		return fmt.Errorf("installer image %q does not match grant allowedImagePattern", spec.Image)
+	}
+	ver, err := ExtractInstallerImageVersion(spec.Image)
+	if err != nil {
+		return err
+	}
+	if cfg.maxSemver != nil && ver.Compare(*cfg.maxSemver) > 0 {
+		return fmt.Errorf("target Talos version %s exceeds grant maxVersion %s", ver, *cfg.maxSemver)
+	}
+	if spec.RebootMode == v1alpha1.TalosRebootModePowercycle && !cfg.AllowPowercycle {
+		return errors.New("rebootMode powercycle requires allowPowercycle: true in grant config")
 	}
 	return nil
 }
@@ -401,7 +445,13 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 	if tu.Spec.Operation != cfg.Operation {
 		return fmt.Errorf("TalosUpgrade operation %q does not match grant operation %q", tu.Spec.Operation, cfg.Operation)
 	}
+	if (tu.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance) != (tu.Spec.NodeMaintenance != nil) {
+		return errors.New("spec.nodeMaintenance is required for and only allowed with operation NodeMaintenance")
+	}
 	switch {
+	case tu.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance:
+		// A NodeMaintenance grant's config.maintenance is its gate config, not
+		// a read-only check.
 	case tu.Spec.Maintenance != nil && cfg.Maintenance == nil:
 		return errors.New("spec.maintenance requires a grant with config.maintenance")
 	case tu.Spec.Maintenance == nil && cfg.Maintenance != nil:
@@ -431,21 +481,8 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 		if tu.Spec.UpgradeOS == nil || len(tu.Spec.Nodes) == 0 {
 			return errors.New("UpgradeOS requires spec.upgradeOS and at least one node")
 		}
-		if strings.Contains(tu.Spec.UpgradeOS.Image, "@") {
-			return fmt.Errorf("installer image %q must not contain a digest reference", tu.Spec.UpgradeOS.Image)
-		}
-		if cfg.allowedImageRe == nil || !cfg.allowedImageRe.MatchString(tu.Spec.UpgradeOS.Image) {
-			return fmt.Errorf("installer image %q does not match grant allowedImagePattern", tu.Spec.UpgradeOS.Image)
-		}
-		ver, err := ExtractInstallerImageVersion(tu.Spec.UpgradeOS.Image)
-		if err != nil {
+		if err := validateInstallerImage(tu.Spec.UpgradeOS, cfg); err != nil {
 			return err
-		}
-		if cfg.maxSemver != nil && ver.Compare(*cfg.maxSemver) > 0 {
-			return fmt.Errorf("target Talos version %s exceeds grant maxVersion %s", ver, *cfg.maxSemver)
-		}
-		if tu.Spec.UpgradeOS.RebootMode == v1alpha1.TalosRebootModePowercycle && !cfg.AllowPowercycle {
-			return errors.New("rebootMode powercycle requires allowPowercycle: true in grant config")
 		}
 	case v1alpha1.TalosOperationUpgradeK8s:
 		if tu.Spec.UpgradeK8s == nil {
@@ -500,6 +537,10 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 		}
 		if _, err := ParseSemver(tu.Spec.Rollback.ToVersion); err != nil {
 			return fmt.Errorf("invalid Rollback toVersion %q: %w", tu.Spec.Rollback.ToVersion, err)
+		}
+	case v1alpha1.TalosOperationNodeMaintenance:
+		if err := validateNodeMaintenanceUpgrade(tu, cfg); err != nil {
+			return err
 		}
 	default:
 		return fmt.Errorf("unsupported TalosUpgrade operation %q", tu.Spec.Operation)
@@ -694,7 +735,8 @@ func ValidateRollbackTarget(tu, target *v1alpha1.TalosUpgrade, cfg GrantConfig) 
 // human-approved ClearFence operation.
 func OperationRequiresFence(op v1alpha1.TalosUpgradeOperation) bool {
 	switch op {
-	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationUpgradeK8s, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback:
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationUpgradeK8s, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback,
+		v1alpha1.TalosOperationNodeMaintenance:
 		return true
 	default:
 		return false
@@ -760,7 +802,8 @@ func HasDurableSuccess(tu *v1alpha1.TalosUpgrade) bool {
 		return false
 	}
 	switch tu.Spec.Operation {
-	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback:
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback,
+		v1alpha1.TalosOperationNodeMaintenance:
 		if len(tu.Spec.Nodes) == 0 || len(tu.Status.Nodes) != len(tu.Spec.Nodes) {
 			return false
 		}
@@ -769,7 +812,7 @@ func HasDurableSuccess(tu *v1alpha1.TalosUpgrade) bool {
 				return false
 			}
 		}
-		return true
+		return tu.Spec.Operation != v1alpha1.TalosOperationNodeMaintenance || NodeMaintenanceDone(tu)
 	case v1alpha1.TalosOperationUpgradeK8s:
 		return len(tu.Status.Nodes) > 0 && tu.Status.Nodes[0].Phase == v1alpha1.TalosNodePhaseSucceeded
 	case v1alpha1.TalosOperationEtcdSnapshot:
@@ -848,26 +891,27 @@ type canonicalRollbackPlan struct {
 }
 
 type canonicalUpgradePlan struct {
-	Namespace           string                   `json:"namespace"`
-	Name                string                   `json:"name"`
-	UID                 string                   `json:"uid"`
-	Operation           string                   `json:"operation"`
-	Nodes               []canonicalPlanNode      `json:"nodes"`
-	ControlPlaneNode    string                   `json:"controlPlaneNode,omitempty"`
-	EtcdEndpoints       []string                 `json:"etcdEndpoints"`
-	Image               string                   `json:"image,omitempty"`
-	KubernetesVersion   string                   `json:"kubernetesVersion,omitempty"`
-	RebootMode          string                   `json:"rebootMode,omitempty"`
-	DryRun              bool                     `json:"dryRun,omitempty"`
-	RequireFullQuorum   bool                     `json:"requireFullQuorum"`
-	AllowPowercycle     bool                     `json:"allowPowercycle"`
-	AllowedImagePattern string                   `json:"allowedImagePattern,omitempty"`
-	MaxMinorStep        *int                     `json:"maxMinorStep,omitempty"`
-	MaxVersion          string                   `json:"maxVersion,omitempty"`
-	MaxSnapshotBytes    int64                    `json:"maxSnapshotBytes,omitempty"`
-	ClearFence          *canonicalClearFencePlan `json:"clearFence,omitempty"`
-	Rollback            *canonicalRollbackPlan   `json:"rollback,omitempty"`
-	Maintenance         *canonicalMaintenance    `json:"maintenance,omitempty"`
+	Namespace           string                    `json:"namespace"`
+	Name                string                    `json:"name"`
+	UID                 string                    `json:"uid"`
+	Operation           string                    `json:"operation"`
+	Nodes               []canonicalPlanNode       `json:"nodes"`
+	ControlPlaneNode    string                    `json:"controlPlaneNode,omitempty"`
+	EtcdEndpoints       []string                  `json:"etcdEndpoints"`
+	Image               string                    `json:"image,omitempty"`
+	KubernetesVersion   string                    `json:"kubernetesVersion,omitempty"`
+	RebootMode          string                    `json:"rebootMode,omitempty"`
+	DryRun              bool                      `json:"dryRun,omitempty"`
+	RequireFullQuorum   bool                      `json:"requireFullQuorum"`
+	AllowPowercycle     bool                      `json:"allowPowercycle"`
+	AllowedImagePattern string                    `json:"allowedImagePattern,omitempty"`
+	MaxMinorStep        *int                      `json:"maxMinorStep,omitempty"`
+	MaxVersion          string                    `json:"maxVersion,omitempty"`
+	MaxSnapshotBytes    int64                     `json:"maxSnapshotBytes,omitempty"`
+	ClearFence          *canonicalClearFencePlan  `json:"clearFence,omitempty"`
+	Rollback            *canonicalRollbackPlan    `json:"rollback,omitempty"`
+	Maintenance         *canonicalMaintenance     `json:"maintenance,omitempty"`
+	NodeMaintenance     *canonicalNodeMaintenance `json:"nodeMaintenance,omitempty"`
 }
 
 // canonicalMaintenance binds a maintenance check's procedure, the sorted
@@ -961,7 +1005,7 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 		RequireFullQuorum: cfg.EffectiveRequireFullQuorum(),
 		AllowPowercycle:   cfg.AllowPowercycle,
 	}
-	if tu.Spec.Maintenance != nil || cfg.Maintenance != nil {
+	if tu.Spec.Operation != v1alpha1.TalosOperationNodeMaintenance && (tu.Spec.Maintenance != nil || cfg.Maintenance != nil) {
 		if tu.Spec.Maintenance == nil || cfg.Maintenance == nil {
 			return nil, errors.New("spec.maintenance and grant config.maintenance must both be set")
 		}
@@ -1012,6 +1056,12 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 		}
 	case v1alpha1.TalosOperationEtcdSnapshot:
 		canon.MaxSnapshotBytes = cfg.EffectiveMaxSnapshotBytes()
+	case v1alpha1.TalosOperationNodeMaintenance:
+		nm, err := canonicalizeNodeMaintenance(tu, cfg, etcdNodes)
+		if err != nil {
+			return nil, err
+		}
+		canon.NodeMaintenance = nm
 	case v1alpha1.TalosOperationClearFence:
 		if tu.Spec.ClearFence == nil || tu.Spec.ClearFence.TargetUpgrade == "" {
 			return nil, errors.New("ClearFence requires spec.clearFence.targetUpgrade")
