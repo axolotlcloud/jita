@@ -882,7 +882,7 @@ func PendingResumeVerificationNode(tu *v1alpha1.TalosUpgrade) (int, bool) {
 		return -1, false
 	}
 	switch tu.Spec.Operation {
-	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback:
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback, v1alpha1.TalosOperationNodeMaintenance:
 	default:
 		return -1, false
 	}

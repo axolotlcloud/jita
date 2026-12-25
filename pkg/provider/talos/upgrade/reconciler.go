@@ -1156,6 +1156,13 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 			return ctrl.Result{RequeueAfter: delay}, nil
 		case errors.Is(err, errNodeMaintenanceStop):
 			reason := strings.TrimPrefix(err.Error(), errNodeMaintenanceStop.Error()+": ")
+			if idx, ok := talos.PendingResumeVerificationNode(&u); ok {
+				deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
+				nodeMsg := r.resumeDeadlineFailedMessage(ctx, &u.Status.Nodes[idx], deadline, nil)
+				u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
+				u.Status.Nodes[idx].Message = nodeMsg
+				reason = nodeMsg
+			}
 			msg := formatNodeMaintenanceTerminal(&u, reason)
 			nmNode(&u).Message = truncateNodeMessage(msg)
 			logger.Info("stopping NodeMaintenance on persisted step budget", "reason", msg)
@@ -1167,31 +1174,8 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 			}
 			return ctrl.Result{}, nil
 		case errors.Is(err, errRequestCancelled):
-			var expiredErr *grantExpiredError
-			if errors.As(err, &expiredErr) {
-				if idx, ok := talos.PendingResumeVerificationNode(&u); ok {
-					grantExpiry := expiredErr.expiresAt
-					if grantExpiry.IsZero() && u.Status.ExpiresAt != nil {
-						grantExpiry = u.Status.ExpiresAt.Time
-					}
-					deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
-					if evaluateResumeCutoff(r.now(), deadline, grantExpiry) == resumeCutoffWaitDeadline {
-						msg := r.resumeDeadlineFailedMessage(ctx, &u.Status.Nodes[idx], deadline, nil)
-						u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
-						u.Status.Nodes[idx].Message = msg
-						logger.Info("failing TalosUpgrade after verification wait deadline passed before grant expiry",
-							"node", u.Status.Nodes[idx].Name,
-							"waitDeadline", deadline.UTC().Format(time.RFC3339),
-							"grantExpiry", grantExpiry.UTC().Format(time.RFC3339))
-						if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, msg); fErr != nil {
-							if errors.Is(fErr, errStaleStatusWrite) {
-								return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-							}
-							return ctrl.Result{}, fErr
-						}
-						return ctrl.Result{}, nil
-					}
-				}
+			if handled, res, fErr := r.failIfResumeWaitDeadlinePrecededExpiry(ctx, &u, err); handled {
+				return res, fErr
 			}
 			logger.Info("cancelling TalosUpgrade", "reason", policyText(ctx, "authorization", err))
 			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, policyText(ctx, "authorization", err)); fErr != nil {
@@ -1257,6 +1241,9 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 				return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
 			}
 			if errors.Is(exclErr, errRequestCancelled) {
+				if handled, res, fErr := r.failIfResumeWaitDeadlinePrecededExpiry(ctx, &u, exclErr); handled {
+					return res, fErr
+				}
 				logger.Info("cancelling TalosUpgrade during mutual exclusion check", "reason", policyText(ctx, "mutual exclusion", exclErr))
 				if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, policyText(ctx, "mutual exclusion", exclErr)); fErr != nil {
 					if errors.Is(fErr, errStaleStatusWrite) {
@@ -1268,6 +1255,13 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 			}
 			if errors.Is(exclErr, errNodeMaintenanceStop) {
 				reason := strings.TrimPrefix(exclErr.Error(), errNodeMaintenanceStop.Error()+": ")
+				if idx, ok := talos.PendingResumeVerificationNode(&u); ok {
+					deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
+					nodeMsg := r.resumeDeadlineFailedMessage(ctx, &u.Status.Nodes[idx], deadline, nil)
+					u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
+					u.Status.Nodes[idx].Message = nodeMsg
+					reason = nodeMsg
+				}
 				msg := formatNodeMaintenanceTerminal(&u, reason)
 				nmNode(&u).Message = truncateNodeMessage(msg)
 				logger.Info("stopping NodeMaintenance during mutual exclusion check", "reason", msg)
@@ -2314,6 +2308,49 @@ func resumeRemaining(now, waitDeadline, grantExpiry time.Time) time.Duration {
 		}
 	}
 	return remaining
+}
+
+func (r *Reconciler) failIfResumeWaitDeadlinePrecededExpiry(
+	ctx context.Context,
+	u *v1alpha1.TalosUpgrade,
+	err error,
+) (bool, ctrl.Result, error) {
+	if r.isCancelled(u.UID, u.Status.AccessRequestUID) {
+		return false, ctrl.Result{}, nil
+	}
+	var expiredErr *grantExpiredError
+	if !errors.As(err, &expiredErr) {
+		return false, ctrl.Result{}, nil
+	}
+	idx, ok := talos.PendingResumeVerificationNode(u)
+	if !ok {
+		return false, ctrl.Result{}, nil
+	}
+	grantExpiry := expiredErr.expiresAt
+	if grantExpiry.IsZero() && u.Status.ExpiresAt != nil {
+		grantExpiry = u.Status.ExpiresAt.Time
+	}
+	deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
+	if evaluateResumeCutoff(r.now(), deadline, grantExpiry) != resumeCutoffWaitDeadline {
+		return false, ctrl.Result{}, nil
+	}
+	msg := r.resumeDeadlineFailedMessage(ctx, &u.Status.Nodes[idx], deadline, nil)
+	u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
+	u.Status.Nodes[idx].Message = msg
+	if isNodeMaintenance(u) {
+		nmNode(u).Message = truncateNodeMessage(formatNodeMaintenanceTerminal(u, msg))
+	}
+	log.FromContext(ctx).Info("failing TalosUpgrade after verification wait deadline passed before grant expiry",
+		"node", u.Status.Nodes[idx].Name,
+		"waitDeadline", deadline.UTC().Format(time.RFC3339),
+		"grantExpiry", grantExpiry.UTC().Format(time.RFC3339))
+	if fErr := r.finishTerminal(ctx, u, v1alpha1.TalosUpgradePhaseFailed, msg); fErr != nil {
+		if errors.Is(fErr, errStaleStatusWrite) {
+			return true, ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		}
+		return true, ctrl.Result{}, fErr
+	}
+	return true, ctrl.Result{}, nil
 }
 
 // resumeOrFailDispatchedNode handles a node whose DispatchedAt fence is already

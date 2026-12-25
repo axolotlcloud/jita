@@ -730,7 +730,7 @@ func TestKubernetesReadErrorsRecordedAtPreflightSinks(t *testing.T) {
 	}
 	ctx := rec.withSourceErrors(context.Background())
 
-	err := rec.checkK8sNodesReady(ctx, map[string]string{"cp-1": "10.0.0.1:50000"})
+	err := rec.checkK8sNodesReady(ctx, nil, map[string]string{"cp-1": "10.0.0.1:50000"})
 	if err == nil || !strings.Contains(err.Error(), sinkCanary) {
 		t.Fatalf("checkK8sNodesReady error = %v, want original decode error preserved", err)
 	}

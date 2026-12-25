@@ -61,7 +61,10 @@ func stopWithRecovery(recovery, format string, args ...any) error {
 func (r *Reconciler) stepCallContext(parent context.Context, callCap time.Duration, stepDeadline, grantExpiresAt time.Time) (context.Context, context.CancelFunc, error) {
 	now := r.now()
 	if !grantExpiresAt.IsZero() && !now.Before(grantExpiresAt) {
-		return nil, nil, fmt.Errorf("%w: AccessRequest grant expired", errRequestCancelled)
+		return nil, nil, &grantExpiredError{
+			expiresAt: grantExpiresAt,
+			msg:       "AccessRequest grant expired",
+		}
 	}
 	d := callCap
 	if !grantExpiresAt.IsZero() {
@@ -285,7 +288,10 @@ func (r *Reconciler) classifyStepErr(parent, stepCtx context.Context, deadline, 
 		return err
 	}
 	if !grantExpiresAt.IsZero() && !r.now().Before(grantExpiresAt) && (errors.Is(err, context.DeadlineExceeded) || (stepCtx != nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded))) {
-		return fmt.Errorf("%w: AccessRequest grant expired: %w", errRequestCancelled, err)
+		return &grantExpiredError{
+			expiresAt: grantExpiresAt,
+			msg:       fmt.Sprintf("AccessRequest grant expired: %v", err),
+		}
 	}
 	if errors.Is(err, context.DeadlineExceeded) || (stepCtx != nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded)) || (!deadline.IsZero() && !r.now().Before(deadline)) {
 		return stopf("%s: %v", timeoutMsg, err)
