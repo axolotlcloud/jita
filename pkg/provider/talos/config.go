@@ -108,8 +108,8 @@ type GrantConfig struct {
 	ServerCA string `json:"serverCA,omitempty"`
 
 	// Operation selects which TalosUpgrade operation this controller grant
-	// authorizes (mode "controller" only): UpgradeOS, UpgradeK8s, Reboot, or
-	// EtcdSnapshot.
+	// authorizes (mode "controller" only): UpgradeOS, UpgradeK8s, Reboot,
+	// EtcdSnapshot, ClearFence, Rollback, or ConfigPatch.
 	Operation v1alpha1.TalosUpgradeOperation `json:"operation,omitempty"`
 
 	// AllowedImagePattern is an anchored regular expression (^...$) matching
@@ -147,6 +147,10 @@ type GrantConfig struct {
 	// NodeMaintenance grant (operation NodeMaintenance only). Its gates come
 	// from Maintenance.
 	NodeMaintenance *NodeMaintenanceConfig `json:"nodeMaintenance,omitempty"`
+
+	// ConfigPatch lists the machine config leaves a ConfigPatch grant may
+	// preview (operation ConfigPatch only).
+	ConfigPatch *ConfigPatchPolicy `json:"configPatch,omitempty"`
 
 	// serverCAPEM holds the parsed, re-encoded CERTIFICATE-only PEM bundle from
 	// ServerCA so raw config bytes are never copied into credentials or clients.
@@ -265,8 +269,8 @@ func validateCertModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig) error
 	grantName := grant.Name
 	if cfg.Operation != "" || cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil ||
 		cfg.MaxVersion != "" || cfg.AllowPowercycle || cfg.RequireFullQuorum != nil ||
-		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 || cfg.Maintenance != nil || cfg.NodeMaintenance != nil {
-		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes, etcdEndpoints, maintenance, nodeMaintenance)",
+		cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 || cfg.Maintenance != nil || cfg.NodeMaintenance != nil || cfg.ConfigPatch != nil {
+		return fmt.Errorf("grant %q in mode %q forbids controller-mode fields (operation, allowedImagePattern, maxMinorStep, maxVersion, allowPowercycle, requireFullQuorum, maxSnapshotBytes, etcdEndpoints, maintenance, nodeMaintenance, configPatch)",
 			grantName, ModeCert)
 	}
 	switch {
@@ -321,6 +325,10 @@ func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig)
 		return fmt.Errorf("grant %q config.nodeMaintenance requires operation %s", grant.Name, v1alpha1.TalosOperationNodeMaintenance)
 	}
 
+	if cfg.ConfigPatch != nil && cfg.Operation != v1alpha1.TalosOperationConfigPatch {
+		return fmt.Errorf("grant %q with operation %s forbids config.configPatch", grant.Name, cfg.Operation)
+	}
+
 	switch cfg.Operation {
 	case v1alpha1.TalosOperationUpgradeOS:
 		if err := compileAllowedImagePattern(grant.Name, cfg); err != nil {
@@ -370,8 +378,26 @@ func validateControllerModeConfig(grant v1alpha1.CatalogGrant, cfg *GrantConfig)
 		if err := validateNodeMaintenanceGrant(grant.Name, cfg); err != nil {
 			return err
 		}
+	case v1alpha1.TalosOperationConfigPatch:
+		if cfg.AllowedImagePattern != "" || cfg.MaxMinorStep != nil || cfg.MaxVersion != "" || cfg.AllowPowercycle ||
+			cfg.RequireFullQuorum != nil || cfg.MaxSnapshotBytes != 0 || len(cfg.EtcdEndpoints) > 0 {
+			return fmt.Errorf("grant %q with operation %s forbids upgrade/reboot/snapshot/etcd config fields", grant.Name, cfg.Operation)
+		}
+		// The admission policy recognizes ConfigPatch grants by the exact
+		// config.operation key, and Go's decoder matches keys case-insensitively.
+		if !configHasExactOperation(grant.Config.Raw, v1alpha1.TalosOperationConfigPatch) {
+			return fmt.Errorf("grant %q must use the exact config.operation key for %s", grant.Name, cfg.Operation)
+		}
+		for _, name := range SortedEndpointNames(cfg.Endpoints) {
+			if _, err := ConfigPatchEndpoint(cfg.Endpoints[name]); err != nil {
+				return fmt.Errorf("grant %q with operation %s: config.endpoints[%q]: %w", grant.Name, cfg.Operation, name, err)
+			}
+		}
+		if err := validateConfigPatchPolicy(grant.Name, cfg.ConfigPatch); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback, NodeMaintenance}, got %q",
+		return fmt.Errorf("grant %q in mode %q requires config.operation in {UpgradeOS, UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback, NodeMaintenance, ConfigPatch}, got %q",
 			grant.Name, ModeController, cfg.Operation)
 	}
 	return nil
@@ -540,6 +566,13 @@ func ValidateUpgradeAgainstConfig(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, et
 		}
 	case v1alpha1.TalosOperationNodeMaintenance:
 		if err := validateNodeMaintenanceUpgrade(tu, cfg); err != nil {
+			return err
+		}
+	case v1alpha1.TalosOperationConfigPatch:
+		if len(tu.Spec.Nodes) != 1 {
+			return errors.New("ConfigPatch requires exactly one node in spec.nodes")
+		}
+		if err := ValidateConfigPatchEdits(tu.Spec.ConfigPatch, cfg); err != nil {
 			return err
 		}
 	default:
@@ -984,6 +1017,9 @@ func ComputeUpgradePlan(tu *v1alpha1.TalosUpgrade, cfg GrantConfig) (*UpgradePla
 		} else {
 			cpNode = allNames[0]
 		}
+	case v1alpha1.TalosOperationConfigPatch:
+		// There is no executable ConfigPatch plan to approve.
+		return nil, ErrConfigPatchPreviewOnly
 	case v1alpha1.TalosOperationClearFence:
 		allNames := SortedEndpointNames(cfg.Endpoints)
 		if len(allNames) == 0 {

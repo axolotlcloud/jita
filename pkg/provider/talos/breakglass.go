@@ -33,6 +33,17 @@ func configHasBreakGlass(raw []byte) bool {
 	return json.Unmarshal(raw, &fields) == nil && string(fields["breakGlass"]) == "true"
 }
 
+// configHasExactOperation reports whether the raw config names op under the
+// exact, case-sensitive "operation" key, as the admission policy reads it.
+func configHasExactOperation(raw []byte, op v1alpha1.TalosUpgradeOperation) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false
+	}
+	var got string
+	return json.Unmarshal(fields["operation"], &got) == nil && got == string(op)
+}
+
 // ResolveBreakGlass returns the plan for a valid break-glass request, or nil
 // for a grant that does not request break-glass access.
 func ResolveBreakGlass(req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) (*BreakGlassPlan, error) {

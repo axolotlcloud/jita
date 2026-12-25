@@ -283,7 +283,7 @@ kubectl apply -k deploy/providers/talos
 
 Privileged Talos maintenance — OS upgrades (`UpgradeOS`), OS rollbacks (`Rollback`), Kubernetes upgrades (`UpgradeK8s`), node reboots including powercycle (`Reboot`), etcd snapshots (`EtcdSnapshot`), and dispatch fence clearance (`ClearFence`) — is never delegated to requesters as client certificates. Instead, an agent creates a `TalosUpgrade` object (`jita.axolotl.cloud/v1alpha1`) in the `jita` namespace, requests a `mode: "controller"` `talos` grant whose `spec.target` pins that exact object by `<name>@<uid>`, and waits for human approval. `jita-web` resolves the bound `TalosUpgrade` by UID, computes a SHA-256 `planDigest` over the exact operation, target nodes, resolved `apid`, `etcdEndpoints`, and `UpgradeK8s` control-plane endpoint addresses, image/version, reboot/dry-run mode, policy bounds (`allowedImagePattern`, `maxMinorStep`, `maxVersion`, `maxSnapshotBytes`), read-only `ClearFence`/`Rollback` evidence (including target upgrade name and UID), and UID, displays the complete resolved plan and `planDigest` visibly before confirmation, and records `planDigest` on the `AccessRequest` approval entry (`status.approvals[].planDigest`); missing or UID-mismatched objects block approval, and any post-confirmation endpoint or policy drift fails closed (returning HTTP 409 on confirmation drift and aborting before any RPC dispatch).
 
-When the `AccessRequest` becomes `Granted`, the `talos` provider's in-cluster `TalosUpgrade` controller executes the approved operation itself using ephemeral, per-call client certificates minted from `jita-system/jita-talos-ca` (capped at 5 minutes or the remaining grant lifetime, with least-privilege roles: `os:admin` for live `UpgradeOS`/`UpgradeK8s`/`Rollback`, `os:operator` for `Reboot`, `os:etcd:backup` for `EtcdSnapshot`, `os:reader` for health checks, read-only evidence gathering, and `UpgradeK8s` dry-run). Every RPC context is bounded by the grant's `expiresAt` deadline. Certificate private keys live only in controller memory, are never written to a `Secret` or exposed to any requester, and are explicitly zeroed (both PEM buffers and the controller-owned `ed25519.PrivateKey` slice) when the client closes.
+When the `AccessRequest` becomes `Granted`, the `talos` provider's in-cluster `TalosUpgrade` controller executes the approved operation itself using ephemeral, per-call client certificates minted from `jita-system/jita-talos-ca` (capped at 5 minutes or the remaining grant lifetime, with least-privilege roles: `os:admin` for live `UpgradeOS`/`UpgradeK8s`/`Rollback` and for the read-only evidence session of a `ConfigPatch` preview, `os:operator` for `Reboot`, `os:etcd:backup` for `EtcdSnapshot`, `os:reader` for health checks, read-only evidence gathering, and `UpgradeK8s` dry-run). Every RPC context is bounded by the grant's `expiresAt` deadline. Certificate private keys live only in controller memory, are never written to a `Secret` or exposed to any requester, and are explicitly zeroed (both PEM buffers and the controller-owned `ed25519.PrivateKey` slice) when the client closes.
 
 #### Controller-mode grant configuration
 
@@ -398,7 +398,7 @@ Controller-mode grants must use `target: Required` (pinning `<talosupgrade-name>
 | Config field (`mode: controller`) | Required | Description |
 | --- | --- | --- |
 | `mode` | Yes | Must be `"controller"` (default `"cert"` issues Tier 1 `os:reader` `talosconfig` Secrets). |
-| `operation` | Yes | One of `UpgradeOS`, `UpgradeK8s`, `Reboot`, `EtcdSnapshot`, `ClearFence`, `Rollback`, `NodeMaintenance`. Must match `TalosUpgrade.spec.operation`. |
+| `operation` | Yes | One of `UpgradeOS`, `UpgradeK8s`, `Reboot`, `EtcdSnapshot`, `ClearFence`, `Rollback`, `NodeMaintenance`, `ConfigPatch`. Must match `TalosUpgrade.spec.operation`. `ConfigPatch` must use this exact key spelling. |
 | `endpoints` | Yes | Map of allowed node names to Talos `apid` addresses. Every node in `TalosUpgrade.spec.nodes` must exist in `endpoints`. For `UpgradeK8s` (which is cluster-wide), `endpoints` must cover every Kubernetes node in the cluster. For `ClearFence`, `endpoints` defines the read-only `os:reader` nodes the controller is allowed to probe when gathering evidence. For `Rollback`, `endpoints` includes the target node and peer nodes probed for health before dispatch. |
 | `etcdEndpoints` | No | Optional map of control-plane etcd endpoints used for quorum health probes (defaults to `endpoints`). Set this when targeting worker nodes or when `endpoints` contains non-etcd nodes. |
 | `allowedImagePattern` | `UpgradeOS` | Anchored (`^...$`) RE2 regex every `UpgradeOS` installer image must match (required for `UpgradeOS`, and for `NodeMaintenance` when `nodeMaintenance.allowedActions` includes `UpgradeOS`). Always pin the exact Image Factory schematic ID rather than wildcarding it (for example `[0-9a-f]{64}`), because a schematic ID encodes kernel arguments and system extensions that a wildcard would allow requesters to change. |
@@ -407,6 +407,7 @@ Controller-mode grants must use `target: Required` (pinning `<talosupgrade-name>
 | `allowPowercycle` | No | Required (`true`) before `UpgradeOS` or `Reboot` accepts `powercycle` reboot mode (default `false`). |
 | `requireFullQuorum` | No | Require every distinct voting etcd member across `etcdEndpoints` (or `endpoints`) to be healthy with an agreed leader and membership, and every target Kubernetes node to be `Ready` (default `true`). |
 | `maxSnapshotBytes` | No | Maximum streamed etcd snapshot size in bytes for `EtcdSnapshot` (default 2 GiB, maximum 16 GiB). |
+| `configPatch.allowedEdits` | `ConfigPatch` | 1–16 `{path, valuePattern}` entries. `path` is an exact leaf from the [provider ceiling](#previewing-machine-config-patches-configpatch); `valuePattern` is an anchored (`^...$`) RE2 expression every new value must match in full (jita compiles it as `\A(?:...)\z`). `ConfigPatch` forbids every other policy field, including `etcdEndpoints`, and requires every `endpoints` value to be the node's own IP address (optionally with a port), not a DNS name. |
 | `serverCA` | No | PEM-encoded `CERTIFICATE`-only CA bundle used by the controller to verify `apid`'s server certificate (overrides `ca.crt` in `jita-system/jita-talos-ca`). |
 | `maintenance` | No | Read-only node maintenance check configuration (`operation: Reboot`), or the gate configuration of a `NodeMaintenance` grant, where it's required. A `Reboot` grant with `config.maintenance` pairs strictly with `TalosUpgrade` objects that set `spec.maintenance`; every effective field is bound into the approved `planDigest`. See [Read-only maintenance checks](#read-only-maintenance-checks-specmaintenance). |
 | `nodeMaintenance` | `NodeMaintenance` | `allowedActions` (required, a non-empty subset of `Reboot` and `UpgradeOS`); `allowedVMIs` (up to 16 `{namespace, name}` VMIs the run may live-migrate off the node; any other VMI on the node fails the preflight); `migrationTimeout` (default `10m`), `drainTimeout` (default `15m`), `windowTimeout` (default `10m`), and `restoreTimeout` (default `20m`), each at most `1h`; and `minGrantRemaining` (default `60m`, between `15m` and `2h`), the grant lifetime a run needs left at preflight. See [Node maintenance](#node-maintenance-nodemaintenance). |
@@ -609,6 +610,53 @@ For rollback, disable the flag and grant and wait for active runs to finish or s
 **ClearFence and Rollback.** `ClearFence` accepts a fenced `NodeMaintenance` target: it records `status.fenceCleared`, then removes `jita.axolotl.cloud/talos-maintenance`. It doesn't uncordon the node or remove the marker. `Rollback` doesn't accept a `NodeMaintenance` target yet.
 
 **Backing out.** Don't downgrade jita, or roll back the `TalosUpgrade` CRD or the `jita-talosupgrade` policy, while any `NodeMaintenance` is non-terminal or holds a dispatch fence. A v0.5.1 CRD rejects `NodeMaintenance` objects outright, and an older provider fails an unknown operation with a status-only write, but an older policy doesn't protect the maintenance finalizer.
+
+#### Previewing machine config patches (`ConfigPatch`)
+
+`ConfigPatch` shows what an allowlisted machine config edit would change on one node. **It is preview-only: jita has no apply path for it.** The provider refuses to authorize a `ConfigPatch`, the `jita-accessrequest` admission policy rejects every approval appended to a request for a `ConfigPatch` grant, `jita-web` shows the preview but returns 409 on approve, and the `TalosUpgrade` controller fails a `ConfigPatch` before any Talos client if it's ever authorized. Applying patches will come later, after the shared Talos write lock, the legacy and manual writer interlock, and offline recovery are in place.
+
+```yaml
+- name: talos-config-patch
+  provider: talos
+  defaultDuration: 15m
+  maxDuration: 30m
+  target: Required
+  config:
+    mode: controller
+    operation: ConfigPatch
+    endpoints:
+      cp-1: 10.0.0.11:50000
+    configPatch:
+      allowedEdits:
+        - path: /cluster/scheduler/extraArgs/v
+          valuePattern: '^[0-4]$'
+```
+
+```yaml
+apiVersion: jita.axolotl.cloud/v1alpha1
+kind: TalosUpgrade
+metadata:
+  name: scheduler-verbosity-cp-1
+  namespace: jita
+spec:
+  requester: {namespace: agents, name: upgrader}
+  requesterUID: <service-account-uid>
+  operation: ConfigPatch
+  nodes: [cp-1]
+  configPatch:
+    edits:
+      - op: add
+        path: /cluster/scheduler/extraArgs/v
+        value: "3"
+```
+
+- **Allowlist:** a grant can allow only exact leaves from a hardcoded provider ceiling. This pilot has one leaf: the scheduler's log verbosity, `/cluster/scheduler/extraArgs/v`, on control-plane nodes, with values `0` to `10`. etcd, the API server, the kubelet, trust material, and networking are out of scope. The built-in value check applies on top of the grant's `valuePattern`. Grant validation rejects any path outside the ceiling and any path that holds or contains secret material. A wider ceiling needs its own design review and runtime-effect testing before any apply path exists.
+- **Paths:** `path` is an RFC 6901 JSON pointer whose segments are plain identifiers (`[A-Za-z][A-Za-z0-9-]*`). Escapes (`~0`, `~1`), array indexes, `-`, empty segments, and anything else are rejected, so two spellings can't name the same leaf.
+- **Edits:** `add` sets a leaf that doesn't exist yet and creates missing parent mappings; `replace` changes an existing non-null scalar. Neither can edit a mapping, a sequence, or a value under a non-mapping parent, and a `replace` that changes nothing is rejected. At most 8 edits, each to a different path.
+- **Live authorization:** a request drives a preview only while uncached reads show it `Pending`, unreleased, and unapproved, before its pending deadline, with the same requester ServiceAccount UID, a requester that still matches its subject entry, a grant the `AccessProvider` accepts for the current catalog generation, and provider validation passing. The core controller checks subjects only once an approval arrives, so the preview checks them itself. The controller checks all of this on every pass and before it creates a Talos client. It checks again at send time: the client's RPC guard won't send the config `Get` until a gate on the same connection confirms that the earlier reads all used one TLS session and that a fresh live check still passes with the same request, catalog, grant, and endpoint. It checks once more before publishing. If any check fails, or the request or grant changes, the controller withdraws the preview instead of reading or publishing. Changes to the `AccessCatalog` or the `talos` `AccessProvider` wake every waiting `ConfigPatch` target, so a preview publishes as soon as the provider accepts the current catalog and is withdrawn promptly when policy changes. While the provider hasn't yet validated the current catalog generation, the controller also retries every 15 seconds until the request's pending deadline. After the deadline the request is denied and the core controller expires it.
+- **Reading the config:** the endpoint must be the node's own IP address. The controller mints one short-lived `os:admin` client whose RPC guard allows only `Version`, `Hostname`, `SystemStat`, and COSI `Get` of the active `MachineConfigs.config.talos.dev/v1alpha1`, `SystemInformation`, and `BootID` on that one node. It never allows `ApplyConfiguration`, not even as a dry run, because on Talos v1.10 and v1.11 even a dry-run `ApplyConfiguration` cancels a pending `TRY`-mode rollback before it checks `dry_run`. On that one connection it reads the version, the hardware UUID, hostname, and boot proof, then the config, then the identity and boot proof again. Every reply must come from the pinned address over the same TLS session (same exported keying material and server certificate), so a DNS change, load balancer, or reconnect to another machine fails the preview instead of mixing two machines' evidence. The controller takes the `YamlMarshalled` bytes straight from the COSI reply, without decoding them through Talos machinery. Each controller process reads the config at a given IP address and port at most once every 30 seconds, for all previews combined. A node configured under two addresses gets two slots.
+- **Building the preview:** the edits are applied to the generic YAML tree of the `v1alpha1` document. Configs with anchors, aliases, merge keys, custom tags, duplicate keys, non-mapping documents, or more than one `v1alpha1` document are rejected. The original and patched bytes are then decoded again independently and walked together: every node must match in kind, tag, key order, and value, and each requested edit must appear exactly once with the requested string. Talos machinery only validates copies of both configs and never produces the patched bytes.
+- **What is published:** `TalosUpgrade.status.configPatch` holds the node, endpoint, Talos version, node identity and hardware UUID, each edited leaf's new value and `oldValueState`, `sha256:` commitments over the whole raw current and patched config bytes, a `revision`, `gatheredAt`, `validUntil` (5 minutes later; the controller refreshes it while the request is pending), and a `planDigest`. `oldValueState` is `Absent` for a new leaf, `Shown` when the current value is one of the leaf's vetted public literals (`0` to `10`), which is then in `oldValue`, and `Withheld` for any other current value. An allowlisted path says nothing about what an operator actually stored there, so jita never copies, truncates, or summarizes an unvetted value. The digest is SHA-256 over a canonical envelope that binds the catalog UID, the effective grant (not its generation), the request, requester, reason, and duration, the target `<name>@<uid>`, the node identity, the edits and changes, both config commitments, and the only allowed apply mode (`NO_REBOOT`). `jita-web` shows a preview's values only while it is fresh and still verifies against the current catalog. Machine config bytes and secret values never reach status, logs, events, or the requester. A failed read reports only the step and the gRPC code, never the node's error message.
 
 #### `TalosUpgrade` lifecycle and hardcoded guardrails
 

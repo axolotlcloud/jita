@@ -72,6 +72,12 @@ spec:
         variables.matchingGrants[0].provider == 'talos' &&
         dyn(variables.matchingGrants[0]).?config.?mode.orValue('') == 'controller' &&
         dyn(variables.matchingGrants[0]).?config.?operation.orValue('') in ['ClearFence', 'Rollback']
+    # Talos ConfigPatch grants are preview-only; nothing may approve them.
+    - name: catalogConfigPatch
+      expression: |-
+        variables.matchingGrants.size() == 1 &&
+        variables.matchingGrants[0].provider == 'talos' &&
+        dyn(variables.matchingGrants[0]).?config.?operation.orValue('') == 'ConfigPatch'
     # Keep this equal to the controller's --pending-timeout.
     - name: pendingTimeout
       expression: "duration('1h')"
@@ -590,6 +596,8 @@ spec:
          !oldObject.?status.?breakGlass.orValue(false) &&
          !oldObject.?status.?breakGlassNodes.hasValue())
       message: "BREAK-GLASS approvals must come from an external identity source"
+    - expression: "variables.addedApprovals.size() == 0 || !variables.catalogConfigPatch"
+      message: "Talos ConfigPatch grants are preview-only and cannot be approved"
     - expression: |-
         !variables.isApprovalAppend || variables.isRegisteredProvider || variables.isIdentitySource ||
         variables.addedApprovalBy == 'kubernetes:' + request.userInfo.username

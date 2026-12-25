@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	authzv1 "k8s.io/api/authorization/v1"
@@ -143,6 +144,15 @@ type Client interface {
 	UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (fromVersion string, summary string, err error)
 	Reboot(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
 	EtcdSnapshot(ctx context.Context, endpoint string, dst io.Writer, maxBytes int64) (int64, error)
+	// ReadConfigPatchEvidence reads the node's Talos version, its identity
+	// and boot proof before and after, and the raw bytes of its active machine
+	// config, all on one TLS session to the pinned endpoint. The config bytes
+	// contain every machine secret: keep them in memory only and clear them.
+	// gate runs on the same connection immediately before the config Get,
+	// after the earlier reads' session check; if it returns an error, the Get
+	// is never sent and that error is returned as is. Other errors carry only
+	// the failed step and a gRPC code.
+	ReadConfigPatchEvidence(ctx context.Context, endpoint string, gate func(context.Context) error) (ConfigPatchEvidence, error)
 	Close() error
 }
 
@@ -500,6 +510,13 @@ const (
 	rpcOpUpgradeK8sDryRun       rpcOperation = "UpgradeK8s(dry-run)"
 	rpcOpUpgradeK8s             rpcOperation = "UpgradeK8s"
 	rpcOpUpgradeK8sManifestSync rpcOperation = "UpgradeK8s(manifest-sync)"
+	// rpcOpConfigPatchPreview reads one node's version, identity, boot proof,
+	// and active machine config, and nothing else. Every call must name
+	// exactly one target node. It never allows ApplyConfiguration, including
+	// dry runs: on Talos
+	// v1.10 and v1.11 even a dry-run ApplyConfiguration cancels a pending
+	// TRY-mode rollback before it checks dry_run.
+	rpcOpConfigPatchPreview rpcOperation = "ConfigPatch(preview)"
 )
 
 // allowedMethodsByOperation defines the exact per-operation gRPC method
@@ -554,6 +571,12 @@ var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
 	rpcOpUpgradeK8sManifestSync: {
 		"/cosi.resource.State/List": {},
 	},
+	rpcOpConfigPatchPreview: {
+		"/machine.MachineService/Version":    {},
+		"/machine.MachineService/Hostname":   {},
+		"/machine.MachineService/SystemStat": {},
+		"/cosi.resource.State/Get":           {},
+	},
 }
 
 var mutatingAllowedMethods = map[string]struct{}{
@@ -606,6 +629,13 @@ var allowedCOSIResources = map[rpcOperation]map[string]map[cosiResourceKey]struc
 	rpcOpUpgradeK8sManifestSync: {
 		"/cosi.resource.State/List": {
 			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.ManifestType}: {},
+		},
+	},
+	rpcOpConfigPatchPreview: {
+		"/cosi.resource.State/Get": {
+			{taloscfg.NamespaceName, taloscfg.MachineConfigType}:   {},
+			{talosruntime.NamespaceName, talosruntime.BootIDType}:  {},
+			{taloshw.NamespaceName, taloshw.SystemInformationType}: {},
 		},
 	},
 }
@@ -776,7 +806,8 @@ func roleAllowsOperation(role string, op rpcOperation) bool {
 	case talos.RoleEtcdBackup:
 		return op == rpcOpRead || op == rpcOpEtcdSnapshot
 	case talos.RoleAdmin:
-		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpRollback || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s || op == rpcOpUpgradeK8sManifestSync
+		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpRollback || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s || op == rpcOpUpgradeK8sManifestSync ||
+			op == rpcOpConfigPatchPreview
 	default:
 		return false
 	}
@@ -874,8 +905,14 @@ func (g *rpcGuard) checkAccess(ctx context.Context, method string, req any, veri
 	g.mu.Unlock()
 
 	mutating := isMutatingTalosMethod(method)
-	if mutating && readOnly {
+	if mutating && (readOnly || op == rpcOpConfigPatchPreview) {
 		return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden in read-only / dry-run mode", method)
+	}
+	if op == rpcOpConfigPatchPreview {
+		// Every preview read names exactly the one pinned node.
+		if _, err := singleTargetNodeHost(ctx, method); err != nil {
+			return rpcOpNone, err
+		}
 	}
 
 	if !roleAllowsOperation(g.role, op) {
@@ -908,8 +945,19 @@ func (g *rpcGuard) unaryInterceptor(
 	invoker grpc.UnaryInvoker,
 	opts ...grpc.CallOption,
 ) error {
-	if _, err := g.checkAccess(ctx, method, req, true); err != nil {
+	op, err := g.checkAccess(ctx, method, req, true)
+	if err != nil {
 		return err
+	}
+	if op == rpcOpConfigPatchPreview && isMachineConfigGet(method, req) {
+		// The secret read is authorized at send time, on this connection.
+		gate := configReadGateFrom(ctx)
+		if gate == nil {
+			return errors.New("the machine config Get requires a send-time authorization gate")
+		}
+		if err := gate(ctx); err != nil {
+			return err
+		}
 	}
 	if method == "/machine.MachineService/ApplyConfiguration" {
 		want, ok := ctx.Value(upgradeK8sApplyKey{}).(upgradeK8sApply)
@@ -942,6 +990,12 @@ func (g *rpcGuard) unaryInterceptor(
 			return status.Errorf(code, "ApplyConfiguration on %q failed", want.host)
 		}
 		return nil
+	}
+	if b := sessionBindingFrom(ctx); b != nil {
+		var p peer.Peer
+		err := invoker(ctx, method, req, reply, cc, append(opts, grpc.Peer(&p))...)
+		b.observe(&p)
+		return err
 	}
 	return invoker(ctx, method, req, reply, cc, opts...)
 }
@@ -980,6 +1034,9 @@ func (g *rpcGuard) streamInterceptor(
 	op, err := g.checkAccess(ctx, method, nil, false)
 	if err != nil {
 		return nil, err
+	}
+	if sessionBindingFrom(ctx) != nil {
+		return nil, fmt.Errorf("talos RPC %s is a stream, which a session-bound read can't verify", method)
 	}
 	if method == "/cosi.resource.State/Watch" || method == "/cosi.resource.State/List" {
 		g.mu.Lock()
@@ -1060,6 +1117,10 @@ func (c *liveClient) NodeVersion(ctx context.Context, endpoint string) (string, 
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpRead, nil)()
 	}
+	return c.nodeVersion(ctx, endpoint)
+}
+
+func (c *liveClient) nodeVersion(ctx context.Context, endpoint string) (string, error) {
 	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
 	resp, err := c.raw.Version(nodeCtx)
 	if err != nil {
@@ -1084,6 +1145,10 @@ func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBo
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpRead, nil)()
 	}
+	return c.nodeBootProof(ctx, endpoint)
+}
+
+func (c *liveClient) nodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error) {
 	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
 
 	var identity string
