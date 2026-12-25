@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -298,6 +299,78 @@ func TestNodeMaintenanceEnvtest(t *testing.T) {
 		setStatus(v, func(s *v1alpha1.TalosUpgradeStatus) { s.Phase = v1alpha1.TalosUpgradePhaseCancelled })
 		if err := patchFinalizers(requester, v, false); err != nil {
 			t.Fatalf("remove the finalizer of a terminal, unfenced run: %v", err)
+		}
+	})
+
+	// A deleted run that is non-terminal and unfenced ends Cancelled before its
+	// finalizer goes; removing the finalizer first is denied by the policy and
+	// would leave the object Terminating and Running for good. This release
+	// refuses NodeMaintenance before reconcileDeleting, so call it directly,
+	// as the release that runs maintenance will.
+	t.Run("deleting unfenced run", func(t *testing.T) {
+		done := metav1.NewTime(time.Now().Truncate(time.Second))
+		for _, tc := range []struct {
+			name   string
+			status v1alpha1.TalosUpgradeStatus
+			want   v1alpha1.TalosUpgradePhase
+			node   v1alpha1.TalosUpgradeNodePhase
+		}{
+			{"authorized", v1alpha1.TalosUpgradeStatus{
+				Phase: v1alpha1.TalosUpgradePhaseAuthorized,
+				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhasePending}},
+			}, v1alpha1.TalosUpgradePhaseCancelled, v1alpha1.TalosNodePhaseSkipped},
+			{"running", v1alpha1.TalosUpgradeStatus{
+				Phase: v1alpha1.TalosUpgradePhaseRunning,
+				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhasePending}},
+			}, v1alpha1.TalosUpgradePhaseCancelled, v1alpha1.TalosNodePhaseSkipped},
+			// All work finished and only the terminal write was lost.
+			{"done", v1alpha1.TalosUpgradeStatus{
+				Phase: v1alpha1.TalosUpgradePhaseRunning,
+				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseSucceeded, DispatchedAt: &done}},
+				NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{
+					{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDone},
+				}},
+			}, v1alpha1.TalosUpgradePhaseSucceeded, v1alpha1.TalosNodePhaseSucceeded},
+		} {
+			phase := tc.name
+			u := newTU("deleting-"+tc.name, nil)
+			if err := requester.Create(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+			var cur v1alpha1.TalosUpgrade
+			if err := admin.Get(ctx, client.ObjectKeyFromObject(u), &cur); err != nil {
+				t.Fatal(err)
+			}
+			base := cur.DeepCopy()
+			controllerutil.AddFinalizer(&cur, MaintenanceFinalizer)
+			if err := provider.Patch(ctx, &cur, client.MergeFrom(base)); err != nil {
+				t.Fatal(err)
+			}
+			cur.Status = tc.status
+			if err := provider.Status().Update(ctx, &cur); err != nil {
+				t.Fatal(err)
+			}
+			if err := admin.Delete(ctx, &cur); err != nil {
+				t.Fatal(err)
+			}
+			if err := admin.Get(ctx, client.ObjectKeyFromObject(u), &cur); err != nil {
+				t.Fatal(err)
+			}
+			if cur.DeletionTimestamp.IsZero() {
+				t.Fatalf("%s: deletion did not wait for the finalizer", phase)
+			}
+
+			r := &Reconciler{Client: provider, APIReader: provider}
+			res, err := r.reconcileDeleting(ctx, &cur)
+			if err != nil || res.RequeueAfter != 0 {
+				t.Fatalf("%s: reconcileDeleting = %+v, %v", phase, res, err)
+			}
+			if cur.Status.Phase != tc.want || cur.Status.CompletedAt == nil || cur.Status.Nodes[0].Phase != tc.node {
+				t.Errorf("%s: status = %+v, want %s with node %s", phase, cur.Status, tc.want, tc.node)
+			}
+			if err := admin.Get(ctx, client.ObjectKeyFromObject(u), &v1alpha1.TalosUpgrade{}); !apierrors.IsNotFound(err) {
+				t.Errorf("%s: object still present after its finalizer should have gone: %v", phase, err)
+			}
 		}
 	})
 

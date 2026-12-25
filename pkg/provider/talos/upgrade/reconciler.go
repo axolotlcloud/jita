@@ -1096,15 +1096,19 @@ func (r *Reconciler) reconcileDeleting(ctx context.Context, u *v1alpha1.TalosUpg
 	if !controllerutil.ContainsFinalizer(u, finalizerFor(u)) {
 		return ctrl.Result{}, nil
 	}
-	if talos.HasActiveFence(u) {
-		if !u.Status.Phase.IsTerminal() {
-			if err := r.markDeletingFencedCancelled(ctx, u); err != nil {
-				if errors.Is(err, errStaleStatusWrite) {
-					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-				}
-				return ctrl.Result{}, err
+	fenced := talos.HasActiveFence(u)
+	// End the object before touching its finalizer: the jita-talosupgrade
+	// policy keeps MaintenanceFinalizer while the object is non-terminal,
+	// fenced or not.
+	if !u.Status.Phase.IsTerminal() {
+		if err := r.markDeletingTerminal(ctx, u, fenced); err != nil {
+			if errors.Is(err, errStaleStatusWrite) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 			}
+			return ctrl.Result{}, err
 		}
+	}
+	if fenced {
 		logger.Info("retaining TalosUpgrade finalizer until dispatch fence is cleared by an approved ClearFence operation",
 			"name", u.Name, "namespace", u.Namespace)
 		return ctrl.Result{}, nil
@@ -1119,27 +1123,43 @@ func (r *Reconciler) reconcileDeleting(ctx context.Context, u *v1alpha1.TalosUpg
 	return ctrl.Result{}, nil
 }
 
-func (r *Reconciler) markDeletingFencedCancelled(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+// markDeletingTerminal ends a deleted, non-terminal TalosUpgrade with a direct
+// status write: Cancelled, or Succeeded when all its work already succeeded
+// and only the terminal write was lost.
+func (r *Reconciler) markDeletingTerminal(ctx context.Context, u *v1alpha1.TalosUpgrade, fenced bool) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
 	defer cancel()
 
 	now := metav1.NewTime(r.now())
 	candidate := u.DeepCopy()
-	candidate.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
+	phase := v1alpha1.TalosUpgradePhaseCancelled
+	condStatus := metav1.ConditionFalse
+	switch {
+	case fenced:
+		candidate.Status.Message = "TalosUpgrade deleted while holding an active dispatch fence; clear the fence with an approved ClearFence operation"
+	case talos.HasDurableSuccess(u):
+		phase = v1alpha1.TalosUpgradePhaseSucceeded
+		condStatus = metav1.ConditionTrue
+	default:
+		candidate.Status.Message = "TalosUpgrade deleted before it finished"
+	}
+	candidate.Status.Phase = phase
 	candidate.Status.CurrentNode = ""
 	candidate.Status.CompletedAt = &now
-	candidate.Status.Message = "TalosUpgrade deleted while holding an active dispatch fence; clear the fence with an approved ClearFence operation"
-	for i := range candidate.Status.Nodes {
-		if candidate.Status.Nodes[i].Phase == v1alpha1.TalosNodePhasePending {
-			candidate.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
-			candidate.Status.Nodes[i].Message = "skipped: TalosUpgrade deleted"
+	candidate.Status.Message = truncateMessage(candidate.Status.Message)
+	if phase == v1alpha1.TalosUpgradePhaseCancelled {
+		for i := range candidate.Status.Nodes {
+			if candidate.Status.Nodes[i].Phase == v1alpha1.TalosNodePhasePending {
+				candidate.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
+				candidate.Status.Nodes[i].Message = "skipped: TalosUpgrade deleted"
+			}
 		}
 	}
 	meta.SetStatusCondition(&candidate.Status.Conditions, metav1.Condition{
 		Type:               v1alpha1.ConditionTalosUpgradeComplete,
-		Status:             metav1.ConditionFalse,
+		Status:             condStatus,
 		ObservedGeneration: candidate.Generation,
-		Reason:             string(v1alpha1.TalosUpgradePhaseCancelled),
+		Reason:             string(phase),
 		Message:            candidate.Status.Message,
 	})
 	if err := r.Status().Update(writeCtx, candidate); err != nil {
