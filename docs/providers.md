@@ -177,6 +177,8 @@ The `talos` provider supports both `Required` and `None` target modes and sets `
 
 Ordinary grants can issue only `os:reader`. `os:admin` is allowed only as the sole role of an explicitly marked [break-glass grant](#break-glass-talos-administration). Grant validation and provisioning always reject `os:impersonator`, `os:etcd:backup`, and `os:operator`. The last two authorize `EtcdSnapshot`, which streams the raw etcd database containing every Kubernetes `Secret` (including `jita-system/jita-talos-ca`).
 
+A `cert` grant with `roles` exactly `[os:reader]` and no `breakGlass` can opt in to [automatic approval](catalog.md#automatic-approval) with `autoApprove`. The provider refuses the opt-in on every other grant.
+
 Use the in-cluster Tier 2 controller for routine reboots (including `--mode powercycle`), etcd snapshots, and OS or Kubernetes upgrades. It uses its own short-lived certificates rather than handing them to requesters.
 
 > **Mandatory cluster prerequisite (Talos RBAC):** Before enrolling the jita signing CA or issuing any credentials, verify that `machine.features.rbac: true` is enabled on **every** Talos node that trusts the jita CA **and every reachable `apid` forwarding destination** in the cluster. When Talos RBAC is disabled on a node, `apid` grants every role (including `os:admin`) to any accepted client certificate; moreover, when an ingress control-plane `apid` forwards a request to another node, it authenticates with its own TLS identity, so an RBAC-disabled destination injects all roles even if that destination never trusted the jita CA directly.
@@ -651,6 +653,7 @@ Optionally implement these interfaces in `pkg/provider`:
 | `provider.CredentialProvider` | Declare a `CredentialRef` (`secretRef`, `key`, optional `envVar`) persisted to `status.credential` before `Grant` so `jita request` and `jita run` can locate and expose a short-lived credential `Secret`. |
 | `provider.CredentialPublisher` | Separate staging (`Grant` -> `SecretStore.Stage`), preparatory I/O (`PreparePublish` -> `SecretStore.PreparePublish`), final read-binding creation (`Publish` -> `SecretStore.Publish`), and unverified-binding withdrawal (`Unpublish` -> `SecretStore.Unpublish`), so `RoleBinding` creation immediately follows a live uncached authorization check and unverified access is withdrawn on ambiguous errors or interrupted verification. |
 | `provider.GrantConfigValidator` | Validate catalog grant `config` ahead of time so `GrantStatusReconciler` publishes `Accepted` conditions on `AccessProvider.status`. |
+| `provider.AutoApproveValidator` | Prove a grant read-only so its `autoApprove` opt-in can hold (`AutoApprove` condition on `AccessProvider.status`). Return an error for anything you can't prove read-only, including configurations you don't recognize. Without it, every opt-in for your grants is refused. Note that the shipped admission policy only accepts automatic approvals for `talos` `os:reader` grants. |
 | `provider.WatchRegistrar` | Watch external or Kubernetes resources to detect premature deletion or label changes. |
 | `provider.OrphanCleaner` | Clean up grants left behind by deleted `AccessRequest` objects or reused request names. |
 | `provider.CacheConfigurer` | Attach filtered cache selectors to the controller-runtime manager. |

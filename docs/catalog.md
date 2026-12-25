@@ -209,9 +209,10 @@ Approvals and decisions always record the actor as `<source>:<identity>`:
 
 - **Approvals** are appended to `status.approvals` (up to 8 entries, keyed by `by`, at most one per identity). Each entry holds `by`, `at`, `entry`, `recordedBy` (the API client's authenticated username, verified against `request.userInfo.username`), `claims` (strictly the `{matched, absent}` evidence the entry relied on, never the person's full group list), and an optional informational `displayName`.
 - **CLI approvals** append `by: kubernetes:<username>` with claims from `SelfSubjectReview`. Bind both the shipped `jita-approver` `Role` and `ClusterRole` so the CLI can read the `default` `AccessCatalog` and `AccessProvider` objects; if it cannot read the catalog, it falls back to `username` alone and explains why if admission rejects it. The admission policy checks every recorded `matched` and `absent` value directly against `request.userInfo`, and CLI approvals cannot set `displayName`.
-- **External identity sources** append `by: <source>:<identity>` (for OIDC sources, `<source>:<sub>`), `entry`, `claims`, and optional `displayName`. Only the `ServiceAccount` registered in the `<source>` `IdentitySource` may record `<source>:<identity>`, and `kubernetes` cannot be registered as an `IdentitySource`.
+- **External identity sources** append `by: <source>:<identity>` (for OIDC sources, `<source>:<sub>`), `entry`, `claims`, and optional `displayName`. Only the `ServiceAccount` registered in the `<source>` `IdentitySource` may record `<source>:<identity>`, and `kubernetes` and `system` cannot be registered as an `IdentitySource`.
 - **`displayName`** is informational only and never used for matching or re-checks. UIs and notifications always show `by`, fall back to it when `displayName` is omitted, and display `displayName` only next to `by`; the approval confirmation screen also shows which claims matched.
 - **Denials and revocations** set `status.phase` (`Denied` or `Revoked`) and `status.decision` (`by`, `at`, `entry`, and optional `reason`).
+- **Automatic approvals** append `by: system:jita:auto` with a `reason`. Only the grant's provider controller can record one, and only for a grant that opts in with [`autoApprove`](#automatic-approval). No other approval may set `reason`.
 - **Phase transitions** to `Approved` are owned by `jita-controller`. Neither CLI approvers nor identity sources set `status.phase: Approved`; the controller moves a `Pending` request to `Approved` once `status.approvals` satisfies the requirement (currently one valid approval).
 
 ## Claim conditions
@@ -279,6 +280,7 @@ grants:
 | `defaultDuration` | Yes | Duration used when a request omits `spec.duration`. Must be positive and at most `maxDuration`. |
 | `maxDuration` | Yes | Maximum request duration. Must be positive and at most `24h`. |
 | `target` | Conditional | `Required` or `None`. Optional only when the grant's `AccessProvider` supports a single target mode. |
+| `autoApprove` | No | Opts a provably read-only grant in to [automatic approval](#automatic-approval). Off when omitted. |
 | `config` | Provider-specific | Opaque configuration object validated by the provider controller. |
 
 ### Target mode resolution
@@ -290,6 +292,46 @@ grants:
 Each provider controller validates the `config` of every catalog grant naming it and writes an `Accepted` condition to its `AccessProvider.status`. Readers check both the catalog UID and generation (summary and per-grant) so recreating the catalog with the same generation never qualifies stale status. Grants that are not `Accepted` show as unavailable in `jita grants`, `jita approve`, and `jita-web`, and the controller denies requests for them early (`GrantNotAccepted`).
 
 For `kubernetes` provider config options (`clusterRole` and `namespaceSelector`), see [Providers and identity sources](providers.md#the-kubernetes-provider).
+
+### Automatic approval
+
+A grant that only reads can opt in to automatic approval, so a request for it doesn't wait for a person:
+
+```yaml
+grants:
+  - name: talos-cluster-reader
+    provider: talos
+    target: None
+    defaultDuration: 15m
+    maxDuration: 1h
+    autoApprove:
+      maxDuration: 30m
+      subjects:
+        - devbox
+    config:
+      roles:
+        - os:reader
+      endpoints:
+        cp-1: 10.0.0.11
+```
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `autoApprove.maxDuration` | Yes | Longest request duration (`spec.duration`, or `defaultDuration` when omitted) approved automatically. Positive, at most `1h`, and at most the grant's `maxDuration`. Longer requests wait for a person as usual. |
+| `autoApprove.subjects` | No | Subject entry names whose requests qualify. When omitted or empty, every subject entry allowed to request the grant qualifies. Unknown names match nothing. |
+
+The grant's provider decides whether the opt-in holds and reports it in the grant's `AutoApprove` condition on its `AccessProvider.status`:
+
+- `AutoApproveAccepted` (`True`): the provider proved the grant read-only. Today only a `talos` grant in `cert` mode with `roles` exactly `[os:reader]` and no `breakGlass` qualifies.
+- `AutoApproveRefused` (`False`): the provider refused it, with the reason in the message. Every `kubernetes` grant is refused, because its `ClusterRole` can change after validation and read verbs can still run commands (`get` on `pods/exec`). `os:admin`, `os:operator`, `os:etcd:backup`, break-glass, and `mode: controller` Talos grants are refused, as is any configuration the provider doesn't recognize.
+- `AutoApproveUnsupported` (`False`): the provider doesn't implement `provider.AutoApproveValidator`, so it can't prove any grant read-only.
+- `GrantNotAccepted` (`False`): the grant itself isn't `Accepted`.
+
+A refused opt-in only turns automatic approval off. The grant keeps working with human approval, and its `Accepted` condition is unaffected.
+
+When a request qualifies, the grant's provider controller appends one approval with `by: system:jita:auto`, `entry: auto-approve`, `recordedBy` set to the provider's `ServiceAccount`, a `reason`, and `claims` recording the grant and subject entry. The request then moves through `Approved` and `Granted` like any other, and `jita-web` sends the same decision notification, titled **Request approved automatically**. The admission policy accepts this approval only from the grant's provider controller, only for a `Pending` request without other approvals, and only when the raw catalog grant is a Talos `cert` grant with `roles: [os:reader]`, no `breakGlass`, a listed subject, and a duration within `autoApprove.maxDuration`. `system` is a reserved source: no approver entry or `IdentitySource` can use it.
+
+Release, expiry, the pending deadline, and catalog checks apply as usual. The controller rechecks the automatic approval against the current catalog like any other approval: removing `autoApprove`, removing the request's subject from `autoApprove.subjects`, lowering `autoApprove.maxDuration` below the request's duration, or a configuration the provider no longer proves read-only denies a pending request and revokes an active grant with condition reason `AutoApprovalInvalid`.
 
 ## Wildcards and unknown references
 
