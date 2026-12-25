@@ -427,10 +427,10 @@ func vmimVMIName(m *unstructured.Unstructured) string {
 	return n
 }
 
-// checkVMIMigratable checks one VMI on the target before it migrates: in the
+// checkVMIEligible checks one VMI's own state before it migrates: in the
 // grant's allowlist, Running, LiveMigratable, not terminating, no pending
-// evacuation, and no migration in flight.
-func (r *Reconciler) checkVMIMigratable(ctx context.Context, v *unstructured.Unstructured, allowed []talos.NamespacedName) error {
+// evacuation, and no in-progress migrationState.
+func checkVMIEligible(v *unstructured.Unstructured, allowed []talos.NamespacedName) error {
 	id := v.GetNamespace() + "/" + v.GetName()
 	if !slices.Contains(allowed, talos.NamespacedName{Namespace: v.GetNamespace(), Name: v.GetName()}) {
 		return fmt.Errorf("VMI %s runs on the node and is not in the grant's config.nodeMaintenance.allowedVMIs", id)
@@ -447,16 +447,40 @@ func (r *Reconciler) checkVMIMigratable(ctx context.Context, v *unstructured.Uns
 	if vmiCondition(v, "LiveMigratable") != "True" {
 		return fmt.Errorf("VMI %s is not LiveMigratable", id)
 	}
-	migs, _, err := listKubeVirt(ctx, r.reader(), gvkVMIM, client.InNamespace(v.GetNamespace()))
+	if state, found, _ := unstructured.NestedMap(v.Object, "status", "migrationState"); found && len(state) > 0 {
+		completed, _, _ := unstructured.NestedBool(state, "completed")
+		failed, _, _ := unstructured.NestedBool(state, "failed")
+		if !completed && !failed {
+			uid, _, _ := unstructured.NestedString(state, "migrationUid")
+			return fmt.Errorf("VMI %s already has an in-progress migrationState (uid=%q)", id, uid)
+		}
+	}
+	return nil
+}
+
+// checkNoInFlightVMIM checks that no non-terminal VirtualMachineInstanceMigration
+// currently targets namespace/name.
+func (r *Reconciler) checkNoInFlightVMIM(ctx context.Context, namespace, name string) error {
+	migs, _, err := listKubeVirt(ctx, r.reader(), gvkVMIM, client.InNamespace(namespace))
 	if err != nil {
 		return err
 	}
 	for i := range migs {
-		if vmimVMIName(&migs[i]) == v.GetName() && !vmimFinished(&migs[i]) {
-			return fmt.Errorf("VMI %s already has migration %s in flight", id, migs[i].GetName())
+		if vmimVMIName(&migs[i]) == name && !vmimFinished(&migs[i]) {
+			return fmt.Errorf("VMI %s/%s already has migration %s in flight", namespace, name, migs[i].GetName())
 		}
 	}
 	return nil
+}
+
+// checkVMIMigratable checks one VMI on the target before it migrates: in the
+// grant's allowlist, Running, LiveMigratable, not terminating, no pending
+// evacuation, no in-progress migrationState, and no migration in flight.
+func (r *Reconciler) checkVMIMigratable(ctx context.Context, v *unstructured.Unstructured, allowed []talos.NamespacedName) error {
+	if err := checkVMIEligible(v, allowed); err != nil {
+		return err
+	}
+	return r.checkNoInFlightVMIM(ctx, v.GetNamespace(), v.GetName())
 }
 
 // errMigrationPending means a migration hasn't finished yet.

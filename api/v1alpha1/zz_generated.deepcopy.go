@@ -1151,6 +1151,10 @@ func (in *TalosNodeMaintenanceNodeStatus) DeepCopyInto(out *TalosNodeMaintenance
 		in, out := &in.StepStartedAt, &out.StepStartedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.StepDeadline != nil {
+		in, out := &in.StepDeadline, &out.StepDeadline
+		*out = (*in).DeepCopy()
+	}
 	if in.CordonedAt != nil {
 		in, out := &in.CordonedAt, &out.CordonedAt
 		*out = (*in).DeepCopy()

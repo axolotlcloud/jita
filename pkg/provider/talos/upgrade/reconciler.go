@@ -1068,7 +1068,31 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		return ctrl.Result{}, nil
 	}
 
-	auth, err := r.verifyLiveAuthorization(ctx, &u)
+	var persistedGrantExp, persistedStepExp time.Time
+	var persistedStepTimeoutMsg string
+	if u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning {
+		if u.Status.ExpiresAt != nil {
+			persistedGrantExp = u.Status.ExpiresAt.Time
+		}
+		persistedStepExp, persistedStepTimeoutMsg = r.persistedStepDeadline(&u)
+	}
+
+	var auth *authorizedContext
+	var err error
+	if u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning {
+		authCtx, cancelAuth, budgetErr := r.stepCallContext(ctx, 0, persistedStepExp, persistedGrantExp)
+		if budgetErr != nil {
+			err = r.classifyStepErr(ctx, nil, persistedStepExp, persistedGrantExp, budgetErr, persistedStepTimeoutMsg)
+		} else {
+			auth, err = r.verifyLiveAuthorization(authCtx, &u)
+			if err != nil {
+				err = r.classifyStepErr(ctx, authCtx, persistedStepExp, persistedGrantExp, err, persistedStepTimeoutMsg)
+			}
+			cancelAuth()
+		}
+	} else {
+		auth, err = r.verifyLiveAuthorization(ctx, &u)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctrl.Result{}, errControllerStopping
@@ -1102,7 +1126,31 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 			}
 			return ctrl.Result{}, nil
 		case errors.Is(err, errAwaitingValidation):
-			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
+			delay := validationRetryDelay
+			now := r.now()
+			for _, d := range []time.Time{persistedStepExp, persistedGrantExp} {
+				if !d.IsZero() {
+					if rem := d.Sub(now); rem < delay {
+						delay = rem
+					}
+				}
+			}
+			if delay < 10*time.Millisecond {
+				delay = 10 * time.Millisecond
+			}
+			return ctrl.Result{RequeueAfter: delay}, nil
+		case errors.Is(err, errNodeMaintenanceStop):
+			reason := strings.TrimPrefix(err.Error(), errNodeMaintenanceStop.Error()+": ")
+			msg := formatNodeMaintenanceTerminal(&u, reason)
+			nmNode(&u).Message = truncateNodeMessage(msg)
+			logger.Info("stopping NodeMaintenance on persisted step budget", "reason", msg)
+			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, msg); fErr != nil {
+				if errors.Is(fErr, errStaleStatusWrite) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				return ctrl.Result{}, fErr
+			}
+			return ctrl.Result{}, nil
 		case errors.Is(err, errRequestCancelled):
 			var expiredErr *grantExpiredError
 			if errors.As(err, &expiredErr) {
@@ -1165,17 +1213,37 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 	// overlap. ClearFence is exempt because it never calls mutating Talos RPCs
 	// and exists specifically to clear a held fence after human approval.
 	if u.Spec.Operation != v1alpha1.TalosOperationClearFence {
-		if err := r.checkMutualExclusion(ctx, &u); err != nil {
+		var exclErr error
+		if u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning {
+			grantExp := auth.expiresAt
+			if grantExp.IsZero() {
+				grantExp = persistedGrantExp
+			}
+			stepExp, stepTimeoutMsg := r.nmActiveStepDeadline(&u, auth.cfg.NodeMaintenance)
+			exclCtx, cancelExcl, budgetErr := r.stepCallContext(ctx, 0, stepExp, grantExp)
+			if budgetErr != nil {
+				exclErr = r.classifyStepErr(ctx, nil, stepExp, grantExp, budgetErr, stepTimeoutMsg)
+			} else {
+				exclErr = r.checkMutualExclusion(exclCtx, &u)
+				if exclErr != nil {
+					exclErr = r.classifyStepErr(ctx, exclCtx, stepExp, grantExp, exclErr, stepTimeoutMsg)
+				}
+				cancelExcl()
+			}
+		} else {
+			exclErr = r.checkMutualExclusion(ctx, &u)
+		}
+		if exclErr != nil {
 			if ctx.Err() != nil {
 				return ctrl.Result{}, errControllerStopping
 			}
-			if errors.Is(err, errAnotherUpgradeActive) {
-				logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", policyText(ctx, "mutual exclusion", err))
+			if errors.Is(exclErr, errAnotherUpgradeActive) {
+				logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", policyText(ctx, "mutual exclusion", exclErr))
 				return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
 			}
-			if errors.Is(err, errMaintenanceCordonHeld) {
-				logger.Info("failing TalosUpgrade on a maintenance cordon marker", "reason", failureText(ctx, "maintenance cordon check", "", err))
-				if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, failureText(ctx, "maintenance cordon check", "", err)); fErr != nil {
+			if errors.Is(exclErr, errRequestCancelled) {
+				logger.Info("cancelling TalosUpgrade during mutual exclusion check", "reason", policyText(ctx, "mutual exclusion", exclErr))
+				if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, policyText(ctx, "mutual exclusion", exclErr)); fErr != nil {
 					if errors.Is(fErr, errStaleStatusWrite) {
 						return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 					}
@@ -1183,7 +1251,30 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 				}
 				return ctrl.Result{}, nil
 			}
-			return ctrl.Result{}, err
+			if errors.Is(exclErr, errNodeMaintenanceStop) {
+				reason := strings.TrimPrefix(exclErr.Error(), errNodeMaintenanceStop.Error()+": ")
+				msg := formatNodeMaintenanceTerminal(&u, reason)
+				nmNode(&u).Message = truncateNodeMessage(msg)
+				logger.Info("stopping NodeMaintenance during mutual exclusion check", "reason", msg)
+				if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, msg); fErr != nil {
+					if errors.Is(fErr, errStaleStatusWrite) {
+						return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+					}
+					return ctrl.Result{}, fErr
+				}
+				return ctrl.Result{}, nil
+			}
+			if errors.Is(exclErr, errMaintenanceCordonHeld) {
+				logger.Info("failing TalosUpgrade on a maintenance cordon marker", "reason", failureText(ctx, "maintenance cordon check", "", exclErr))
+				if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, failureText(ctx, "maintenance cordon check", "", exclErr)); fErr != nil {
+					if errors.Is(fErr, errStaleStatusWrite) {
+						return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+					}
+					return ctrl.Result{}, fErr
+				}
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, exclErr
 		}
 	}
 
@@ -1194,7 +1285,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 	// guards its finalizer matches the shipped one.
 	if isNodeMaintenance(&u) && !controllerutil.ContainsFinalizer(&u, MaintenanceFinalizer) {
 		if err := r.checkNodeMaintenanceAdmission(ctx); err != nil {
-			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, "node maintenance refused: "+err.Error()); fErr != nil {
+			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, "node maintenance refused: "+policyText(ctx, "admission check", err)); fErr != nil {
 				if errors.Is(fErr, errStaleStatusWrite) {
 					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 				}
@@ -1232,6 +1323,10 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		now := metav1.NewTime(r.now())
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
 		u.Status.StartedAt = &now
+		if u.Status.ExpiresAt == nil && !auth.expiresAt.IsZero() {
+			exp := metav1.NewTime(auth.expiresAt)
+			u.Status.ExpiresAt = &exp
+		}
 		u.Status.Message = "authorized; starting operation"
 		u.Status.Nodes = initialNodeStatuses(u.Spec.Nodes, auth.approvedEndpoints)
 		if err := r.persistStatus(ctx, &u); err != nil {
@@ -2088,7 +2183,7 @@ func (r *Reconciler) upgradeOSNode(ctx context.Context, u *v1alpha1.TalosUpgrade
 		return err
 	}
 	if isNodeMaintenance(u) {
-		if err := r.beforeNodeMaintenanceDispatch(ctx, u, i, preProof); err != nil {
+		if err := r.beforeNodeMaintenanceDispatch(ctx, u, i, preProof, liveAuth); err != nil {
 			return err
 		}
 	}
@@ -2493,7 +2588,7 @@ func (r *Reconciler) rebootNode(ctx context.Context, u *v1alpha1.TalosUpgrade, i
 		return err
 	}
 	if isNodeMaintenance(u) {
-		if err := r.beforeNodeMaintenanceDispatch(ctx, u, i, preProof); err != nil {
+		if err := r.beforeNodeMaintenanceDispatch(ctx, u, i, preProof, liveAuth); err != nil {
 			return err
 		}
 	}
@@ -3368,7 +3463,18 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 		return err
 	}
 
-	u.Status.Message = fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s", targetKey.Namespace, targetKey.Name)
+	if isNodeMaintenance(clearedTarget) {
+		node := ""
+		if nm := clearedTarget.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 && nm.Nodes[0].KubeNodeName != "" {
+			node = nm.Nodes[0].KubeNodeName
+		} else if len(clearedTarget.Spec.Nodes) > 0 {
+			node = clearedTarget.Spec.Nodes[0]
+		}
+		u.Status.Message = fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s; verify node %s identity, health, and schedulability, uncordon it by hand if still cordoned, and remove annotation %s only if its value is %s",
+			targetKey.Namespace, targetKey.Name, node, v1alpha1.TalosMaintenanceCordonAnnotation, clearedTarget.UID)
+	} else {
+		u.Status.Message = fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s", targetKey.Namespace, targetKey.Name)
+	}
 	return nil
 }
 

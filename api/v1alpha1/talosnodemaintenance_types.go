@@ -105,6 +105,10 @@ type TalosNodeMaintenanceNodeStatus struct {
 	// StepStartedAt is when the current step began.
 	// +optional
 	StepStartedAt *metav1.Time `json:"stepStartedAt,omitempty"`
+	// StepDeadline is when the current step's budget expires, persisted so
+	// resumed reconciles bound their entry reads and validation backoff.
+	// +optional
+	StepDeadline *metav1.Time `json:"stepDeadline,omitempty"`
 	// +optional
 	CordonedAt *metav1.Time `json:"cordonedAt,omitempty"`
 	// +optional

@@ -1183,6 +1183,12 @@ spec:
                           - Restored
                           - Done
                           type: string
+                        stepDeadline:
+                          description: |-
+                            StepDeadline is when the current step's budget expires, persisted so
+                            resumed reconciles bound their entry reads and validation backoff.
+                          format: date-time
+                          type: string
                         stepStartedAt:
                           description: StepStartedAt is when the current step began.
                           format: date-time
