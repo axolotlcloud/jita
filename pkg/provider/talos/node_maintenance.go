@@ -235,8 +235,9 @@ func nodeMaintenanceRebootMode(spec *v1alpha1.TalosNodeMaintenanceSpec) v1alpha1
 }
 
 // canonicalNodeMaintenance binds a NodeMaintenance run's procedure, request,
-// grant block, gate config, and etcd member bindings into the plan digest. It
-// holds no live evidence: the preflight is the run's first step.
+// grant block, gate config, etcd member bindings, and every other endpoint the
+// run may dial into the plan digest. It holds no live evidence: the preflight
+// is the run's first step.
 type canonicalNodeMaintenance struct {
 	Procedure           string              `json:"procedure"`
 	Action              string              `json:"action"`
@@ -253,7 +254,10 @@ type canonicalNodeMaintenance struct {
 	RestoreTimeout      string              `json:"restoreTimeout"`
 	MinGrantRemaining   string              `json:"minGrantRemaining"`
 	EtcdEndpoints       []canonicalPlanNode `json:"etcdEndpoints"`
-	Gates               maintenance.Config  `json:"gates"`
+	// PeerEndpoints are the non-target config.endpoints, which the Restored
+	// step probes for Talos service health, as for Rollback.
+	PeerEndpoints []canonicalPlanNode `json:"peerEndpoints"`
+	Gates         maintenance.Config  `json:"gates"`
 }
 
 func canonicalizeNodeMaintenance(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, etcdNodes []canonicalPlanNode) (*canonicalNodeMaintenance, error) {
@@ -269,6 +273,12 @@ func canonicalizeNodeMaintenance(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, etc
 		actions = append(actions, string(a))
 	}
 	slices.Sort(actions)
+	peers := make([]canonicalPlanNode, 0, len(cfg.Endpoints))
+	for _, n := range SortedEndpointNames(cfg.Endpoints) {
+		if n != tu.Spec.Nodes[0] {
+			peers = append(peers, canonicalPlanNode{Name: n, Endpoint: cfg.Endpoints[n]})
+		}
+	}
 	c := &canonicalNodeMaintenance{
 		Procedure:         NodeMaintenanceProcedure,
 		Action:            string(spec.Action),
@@ -281,6 +291,7 @@ func canonicalizeNodeMaintenance(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, etc
 		RestoreTimeout:    cfg.NodeMaintenance.EffectiveRestoreTimeout().String(),
 		MinGrantRemaining: cfg.NodeMaintenance.EffectiveMinGrantRemaining().String(),
 		EtcdEndpoints:     etcdNodes,
+		PeerEndpoints:     peers,
 		Gates:             *cfg.Maintenance,
 	}
 	if spec.UpgradeOS != nil {

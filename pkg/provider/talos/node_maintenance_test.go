@@ -1,6 +1,7 @@
 package talos
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -330,6 +331,32 @@ func TestNodeMaintenancePlanDigest(t *testing.T) {
 			t.Errorf("changing %s gave the same digest as %s", name, prev)
 		}
 		seen[d] = name
+	}
+
+	// With etcdEndpoints set to the control plane, a worker in endpoints is
+	// in neither the target nor the etcd members, but the Restored step dials
+	// it: remapping or adding one changes the digest.
+	withWorkers := func(workers map[string]string) map[string]any {
+		c := nmGrantConfig()
+		eps := map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000", "cp-3": "10.0.0.3:50000"}
+		c["etcdEndpoints"] = maps.Clone(eps)
+		maps.Copy(eps, workers)
+		c["endpoints"] = eps
+		return c
+	}
+	peerSeen := map[string]string{}
+	for name, workers := range map[string]map[string]string{
+		"one worker":      {"w-1": "10.0.0.11:50000"},
+		"remapped worker": {"w-1": "10.0.0.12:50000"},
+		"two workers":     {"w-1": "10.0.0.11:50000", "w-2": "10.0.0.13:50000"},
+		"no workers":      {},
+		"renamed worker":  {"w-9": "10.0.0.11:50000"},
+	} {
+		d := digest(t, withWorkers(workers), nmUpgrade(v1alpha1.TalosNodeMaintenanceUpgradeOS))
+		if prev, dup := peerSeen[d]; dup {
+			t.Errorf("peer endpoints %s gave the same digest as %s", name, prev)
+		}
+		peerSeen[d] = name
 	}
 }
 
