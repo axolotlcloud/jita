@@ -303,6 +303,11 @@ type Approval struct {
 	// +kubebuilder:validation:MaxLength=256
 	Reason string `json:"reason,omitempty"`
 
+	// Automatic binds an automatic decision to one request and the lease and
+	// configuration approved for it. Human approvals must not set it.
+	// +optional
+	Automatic *AutomaticApprovalBinding `json:"automatic,omitempty"`
+
 	// Claims holds only the matched value and verified-absent values that
 	// satisfied the named AccessCatalog approver entry.
 	// +kubebuilder:validation:MinProperties=1
@@ -324,6 +329,16 @@ type Approval struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=64
 	PlanRevision string `json:"planRevision,omitempty"`
+}
+
+type AutomaticApprovalBinding struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	RequestUID string `json:"requestUID"`
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s') && duration(self) <= duration('1h')",message="automatic approval duration must be positive and at most 1h"
+	Duration metav1.Duration `json:"duration"`
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	GrantDigest string `json:"grantDigest"`
 }
 
 // AccessRequestPlan references evidence retained on the provider-owned TalosUpgrade.

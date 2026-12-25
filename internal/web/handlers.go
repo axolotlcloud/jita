@@ -294,6 +294,10 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 			s.conflict(w, r, action, &rv, "You already approved this request.")
 			return
 		}
+		if rv.AutoApproved {
+			s.conflict(w, r, action, &rv, "This request was already approved automatically.")
+			return
+		}
 		if rv.GrantUnavailable {
 			s.metrics.decisions.WithLabelValues(action, "unavailable").Inc()
 			title := "Grant unavailable"

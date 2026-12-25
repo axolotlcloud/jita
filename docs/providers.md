@@ -177,7 +177,7 @@ The `talos` provider supports both `Required` and `None` target modes and sets `
 
 Ordinary grants can issue only `os:reader`. `os:admin` is allowed only as the sole role of an explicitly marked [break-glass grant](#break-glass-talos-administration). Grant validation and provisioning always reject `os:impersonator`, `os:etcd:backup`, and `os:operator`. The last two authorize `EtcdSnapshot`, which streams the raw etcd database containing every Kubernetes `Secret` (including `jita-system/jita-talos-ca`).
 
-A `cert` grant with `roles` exactly `[os:reader]` and no `breakGlass` can opt in to [automatic approval](catalog.md#automatic-approval) with `autoApprove`. The provider refuses the opt-in on every other grant.
+A cluster-wide (`target: None`) `cert` grant with `roles` exactly `[os:reader]` can opt in to [automatic approval](catalog.md#automatic-approval). It requires the exact cert config schema and live verification of Talos RBAC over all configured endpoints and forwarding paths; the provider never reuses a positive probe result.
 
 Use the in-cluster Tier 2 controller for routine reboots (including `--mode powercycle`), etcd snapshots, and OS or Kubernetes upgrades. It uses its own short-lived certificates rather than handing them to requesters.
 
