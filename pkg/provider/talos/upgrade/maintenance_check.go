@@ -35,7 +35,7 @@ func isMaintenanceCheck(u *v1alpha1.TalosUpgrade) bool {
 // reaches the write path's RPC code. Its only write is this object's status,
 // which persistStatus pins to the loaded object's UID and resourceVersion.
 func (r *Reconciler) reconcileMaintenance(ctx context.Context, loaded *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
-	if !isMaintenanceCheck(loaded) {
+	if upgradeWorkerFor(loaded) != workerMaintenance {
 		return ctrl.Result{}, nil
 	}
 	u := loaded.DeepCopy()

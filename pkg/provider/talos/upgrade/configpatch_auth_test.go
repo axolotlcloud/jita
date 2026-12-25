@@ -509,14 +509,46 @@ func TestSessionBindingRejectsUnverifiedPeers(t *testing.T) {
 
 func TestConfigPatchReadLimitSharesEndpointSpellings(t *testing.T) {
 	rec := &Reconciler{Clock: func() time.Time { return configPatchTestClock }}
-	if wait := rec.reserveConfigPatchRead("10.0.0.11"); wait != 0 {
+	wait, release := rec.reserveConfigPatchRead("10.0.0.11")
+	if wait != 0 {
 		t.Fatalf("first read waits %v", wait)
 	}
-	if wait := rec.reserveConfigPatchRead("10.0.0.11:50000"); wait != configPatchMinReadInterval {
+	release()
+	if wait, _ := rec.reserveConfigPatchRead("10.0.0.11:50000"); wait != configPatchMinReadInterval {
 		t.Fatalf("same node with an explicit default port waits %v", wait)
 	}
-	if wait := rec.reserveConfigPatchRead("10.0.0.12:50000"); wait != 0 {
+	if wait, _ := rec.reserveConfigPatchRead("10.0.0.12:50000"); wait != 0 {
 		t.Fatalf("another node waits %v", wait)
+	}
+}
+
+// TestConfigPatchReadLimitRunsFromReadCompletion: a read that takes as long
+// as the interval (a stalled node, up to the preview timeout) must not free
+// the node for the next read the moment it ends. No second read starts
+// while one is in flight, and the full interval runs from when it finished.
+func TestConfigPatchReadLimitRunsFromReadCompletion(t *testing.T) {
+	now := configPatchTestClock
+	rec := &Reconciler{Clock: func() time.Time { return now }}
+	wait, release := rec.reserveConfigPatchRead("10.0.0.11:50000")
+	if wait != 0 {
+		t.Fatalf("first read waits %v", wait)
+	}
+	// The read stalls for the whole preview timeout and more.
+	now = now.Add(configPatchPreviewTimeout + time.Second)
+	if wait, _ := rec.reserveConfigPatchRead("10.0.0.11"); wait != configPatchMinReadInterval {
+		t.Fatalf("a second read of a node with a read in flight waits %v, want %v", wait, configPatchMinReadInterval)
+	}
+	release()
+	release() // idempotent: a second call doesn't move the stamp
+	now = now.Add(time.Second)
+	if wait, _ := rec.reserveConfigPatchRead("10.0.0.11"); wait != configPatchMinReadInterval-time.Second {
+		t.Fatalf("one second after a slow read finished: waits %v, want %v", wait, configPatchMinReadInterval-time.Second)
+	}
+	now = now.Add(configPatchMinReadInterval)
+	if wait, release := rec.reserveConfigPatchRead("10.0.0.11"); wait != 0 {
+		t.Fatalf("a full interval after the read finished: waits %v", wait)
+	} else {
+		release()
 	}
 }
 
@@ -854,8 +886,13 @@ func TestConfigPatchGateStopsTheLiveGet(t *testing.T) {
 	}
 	live := admin.(*liveClient)
 	restore := live.guard.withOperation(rpcOpConfigPatchPreview, nil)
-	_, err = live.readActiveMachineConfig(ctx)
+	_, unboundErr := live.readActiveMachineConfig(ctx)
+	// Session-bound but ungated, so only the gate requirement can stop it.
+	_, err = live.readActiveMachineConfig(withSessionBinding(ctx, &sessionBinding{want: live.transport.want}))
 	restore()
+	if unboundErr == nil || !strings.Contains(unboundErr.Error(), "TLS session binding") {
+		t.Fatalf("unbound config Get: %v", unboundErr)
+	}
 	if err == nil || !strings.Contains(err.Error(), "send-time authorization gate") {
 		t.Fatalf("ungated config Get: %v", err)
 	}

@@ -114,6 +114,14 @@ func (b *sessionBinding) localAddr() string {
 	return b.local
 }
 
+// observed reports whether at least one read reached the node and was
+// recorded, and the error recorded so far, if any.
+func (b *sessionBinding) observed() (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.calls > 0, b.err
+}
+
 func (b *sessionBinding) check() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -137,6 +145,9 @@ var errTransportLost = errors.New("the Talos API connection closed between reads
 // transport (and TLS session) after the connection is lost.
 type singleTransport struct {
 	want netip.AddrPort
+	// dialContext opens the TCP connection; nil means net.Dialer. Tests
+	// replace it.
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	mu     sync.Mutex
 	dials  int
@@ -144,24 +155,36 @@ type singleTransport struct {
 	closed bool
 }
 
+// dial claims the one dial under the lock, then connects without holding
+// it, so lost and current don't block behind a slow or blackholed connect
+// (gRPC bounds that with its own connect timeout, not the read's context).
+// A concurrent second dial is still refused, because the claim comes first.
 func (s *singleTransport) dial(ctx context.Context, addr string) (net.Conn, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.dials++
-	if s.dials > 1 {
+	first := s.dials == 1
+	s.mu.Unlock()
+	if !first {
 		return nil, errTransportLost
 	}
 	got, err := netip.ParseAddrPort(addr)
 	if err != nil || got.Addr().Unmap() != s.want.Addr() || got.Port() != s.want.Port() {
 		return nil, errors.New("the preview client may only dial its pinned endpoint")
 	}
-	var d net.Dialer
-	c, err := d.DialContext(ctx, "tcp", addr)
+	dialContext := s.dialContext
+	if dialContext == nil {
+		var d net.Dialer
+		dialContext = d.DialContext
+	}
+	c, err := dialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	s.conn = &singleTransportConn{Conn: c, owner: s}
-	return s.conn, nil
+	conn := &singleTransportConn{Conn: c, owner: s}
+	s.mu.Lock()
+	s.conn = conn
+	s.mu.Unlock()
+	return conn, nil
 }
 
 // singleTransportConn records when gRPC closes the preview's connection.
@@ -251,12 +274,15 @@ func (c *liveClient) ReadConfigPatchEvidence(ctx context.Context, endpoint strin
 	var ev ConfigPatchEvidence
 	fail := func(step string, err error) (ConfigPatchEvidence, error) {
 		clear(ev.Config)
+		read, bErr := binding.observed()
 		// A read that fails because the one connection is gone has no peer;
-		// report the lost connection rather than the missing peer.
-		if c.transport.lost() {
+		// report the lost connection rather than the missing peer. Before
+		// any read reached the node, a closed connection is just a failed
+		// dial or TLS handshake, which the gRPC code reports.
+		if read && c.transport.lost() {
 			return ConfigPatchEvidence{}, fmt.Errorf("%s failed: %w", step, errTransportLost)
 		}
-		if bErr := binding.check(); bErr != nil {
+		if bErr != nil {
 			return ConfigPatchEvidence{}, fmt.Errorf("%s failed: %w", step, bErr)
 		}
 		return ConfigPatchEvidence{}, configPatchStepError(step, err)

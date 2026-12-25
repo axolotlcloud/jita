@@ -176,7 +176,7 @@ func withSchedulerVerbosity(t *testing.T, raw []byte, literal string) []byte {
 
 func TestConfigPatchPreviewGuardAllowsOnlyEvidenceReads(t *testing.T) {
 	host := "10.0.0.11"
-	g := newRPCGuard(talos.RoleAdmin, map[string]struct{}{host: {}})
+	g := newConfigPatchPreviewGuard(map[string]struct{}{host: {}})
 	defer g.withOperation(rpcOpConfigPatchPreview, nil)()
 	// Preview reads are served by the dialed endpoint itself: no routing
 	// metadata.
@@ -1111,6 +1111,54 @@ func TestTalosConfigPatchPreviewEnvtest(t *testing.T) {
 	waitFor(configPatchAwaitRetry-5*time.Second, "the preview after provider acceptance", func(st v1alpha1.TalosUpgradeStatus) bool {
 		return st.ConfigPatch != nil && st.ConfigPatch.AccessRequestUID == ar2.UID
 	})
+
+	// Deleting the requester ServiceAccount behind a finalizer leaves the
+	// request Pending, but the ServiceAccount watch withdraws the preview
+	// long before it would expire. Let the passes the publication itself
+	// triggered finish first, so only the watch can wake the controller.
+	var settled v1alpha1.TalosUpgrade
+	for stable := 0; stable < 20; {
+		var cur v1alpha1.TalosUpgrade
+		if err := admin.Get(ctx, client.ObjectKeyFromObject(tu2), &cur); err != nil {
+			t.Fatal(err)
+		}
+		if cur.ResourceVersion == settled.ResourceVersion {
+			stable++
+		} else {
+			settled, stable = cur, 0
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if settled.Status.ConfigPatch == nil {
+		t.Fatalf("the preview went away before the requester changed: %+v", settled.Status)
+	}
+	var terminating corev1.ServiceAccount
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(agentSA), &terminating); err != nil {
+		t.Fatal(err)
+	}
+	terminating.Finalizers = append(terminating.Finalizers, "jita.axolotl.cloud/test-hold")
+	if err := admin.Update(ctx, &terminating); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		var sa corev1.ServiceAccount
+		if err := admin.Get(context.Background(), client.ObjectKeyFromObject(agentSA), &sa); err == nil {
+			sa.Finalizers = nil
+			_ = admin.Update(context.Background(), &sa)
+		}
+	}()
+	if err := admin.Delete(ctx, &terminating); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(10*time.Second, "the preview to be withdrawn for a terminating requester", func(st v1alpha1.TalosUpgradeStatus) bool {
+		return st.ConfigPatch == nil && strings.Contains(st.Message, "being deleted")
+	})
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(ar2), ar2); err != nil {
+		t.Fatal(err)
+	}
+	if ar2.Status.Phase != v1alpha1.PhasePending {
+		t.Fatalf("second request is %s; the withdrawal must not depend on the request changing", ar2.Status.Phase)
+	}
 
 	svc.mu.Lock()
 	defer svc.mu.Unlock()

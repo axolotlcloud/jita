@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/siderolabs/talos/pkg/machinery/config/configloader"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/uuid"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
@@ -46,11 +48,89 @@ const (
 	configPatchMinReadInterval = 30 * time.Second
 )
 
-// reserveConfigPatchRead returns zero and records the read when the node at
-// endpoint may be read now, or how long to wait. Endpoints are keyed by
-// their parsed IP address and port, so two spellings of one endpoint share a
-// slot. The limit is per controller process.
-func (r *Reconciler) reserveConfigPatchRead(endpoint string) time.Duration {
+// isConfigPatchPreview reports whether u is a ConfigPatch, which jita only
+// previews. The preview worker owns it; no other worker reads its node.
+func isConfigPatchPreview(u *v1alpha1.TalosUpgrade) bool {
+	return u != nil && u.Spec.Operation == v1alpha1.TalosOperationConfigPatch
+}
+
+// reconcileConfigPatch is the preview worker's entry point. It never takes
+// part in mutual exclusion, never adds the fence finalizer, and never
+// reaches the write path's RPC code: a pending request drives the read-only
+// preview, and an authorized one is failed before any Talos client.
+func (r *Reconciler) reconcileConfigPatch(ctx context.Context, loaded *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
+	if upgradeWorkerFor(loaded) != workerConfigPatch {
+		return ctrl.Result{}, nil
+	}
+	u := loaded.DeepCopy()
+	if !u.DeletionTimestamp.IsZero() {
+		return r.reconcileDeleting(ctx, u)
+	}
+	if u.Status.Phase.IsTerminal() {
+		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
+		// The preview never adds the fence finalizer; drop one that got
+		// here some other way, as the write worker would.
+		if controllerutil.ContainsFinalizer(u, TalosUpgradeFinalizer) && !talos.HasActiveFence(u) {
+			if err := r.removeFinalizer(ctx, u); err != nil {
+				if errors.Is(err, errStaleStatusWrite) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+	if _, err := r.verifyLiveAuthorization(ctx, u); err != nil {
+		switch {
+		case errors.Is(err, errWaitingApproval):
+			return r.reconcileConfigPatchPreview(ctx, u)
+		case errors.Is(err, errAwaitingValidation):
+			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
+		case errors.Is(err, errRequestCancelled):
+			log.FromContext(ctx).Info("cancelling TalosUpgrade", "reason", err.Error())
+			return r.finishConfigPatch(ctx, u, v1alpha1.TalosUpgradePhaseCancelled, err.Error())
+		case errors.Is(err, errValidationFailed):
+			log.FromContext(ctx).Info("failing TalosUpgrade authorization", "reason", err.Error())
+			return r.finishConfigPatch(ctx, u, v1alpha1.TalosUpgradePhaseFailed, err.Error())
+		default:
+			return ctrl.Result{}, err
+		}
+	}
+	return r.refuseConfigPatchExecution(ctx, u)
+}
+
+// refuseConfigPatchExecution fails an authorized ConfigPatch: jita has no
+// apply path, so it never creates a Talos client for one.
+func (r *Reconciler) refuseConfigPatchExecution(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
+	return r.finishConfigPatch(ctx, u, v1alpha1.TalosUpgradePhaseFailed, talos.ErrConfigPatchPreviewOnly.Error())
+}
+
+func (r *Reconciler) finishConfigPatch(ctx context.Context, u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string) (ctrl.Result, error) {
+	if err := r.finishTerminal(ctx, u, phase, msg); err != nil {
+		if errors.Is(err, errStaleStatusWrite) {
+			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+// configPatchReadSlot is one endpoint's read state: a read in flight, or
+// when the last one finished.
+type configPatchReadSlot struct {
+	inFlight bool
+	finished time.Time
+}
+
+// reserveConfigPatchRead claims the node at endpoint for one read and
+// returns zero and a release function, or how long to wait. The interval
+// runs from when the previous read finished, not when it started, and no
+// second read of the node starts while one is in flight, so a slow or
+// stalled node can't be read back to back. Call release once the read is
+// over, on every path; it is idempotent. Endpoints are keyed by their parsed
+// IP address and port, so two spellings of one endpoint share a slot. The
+// limit is per controller process.
+func (r *Reconciler) reserveConfigPatchRead(endpoint string) (time.Duration, func()) {
 	key := endpoint
 	if ap, err := talos.ConfigPatchEndpoint(endpoint); err == nil {
 		key = ap.String()
@@ -59,18 +139,31 @@ func (r *Reconciler) reserveConfigPatchRead(endpoint string) time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.configPatchReads == nil {
-		r.configPatchReads = map[string]time.Time{}
+		r.configPatchReads = map[string]configPatchReadSlot{}
 	}
-	for ep, at := range r.configPatchReads {
-		if now.Sub(at) >= configPatchMinReadInterval {
+	for ep, slot := range r.configPatchReads {
+		if !slot.inFlight && now.Sub(slot.finished) >= configPatchMinReadInterval {
 			delete(r.configPatchReads, ep)
 		}
 	}
-	if last, ok := r.configPatchReads[key]; ok {
-		return configPatchMinReadInterval - now.Sub(last)
+	if slot, ok := r.configPatchReads[key]; ok {
+		if slot.inFlight {
+			// It can finish no sooner than now, so the next read is at
+			// least a full interval away.
+			return configPatchMinReadInterval, func() {}
+		}
+		return configPatchMinReadInterval - now.Sub(slot.finished), func() {}
 	}
-	r.configPatchReads[key] = now
-	return 0
+	r.configPatchReads[key] = configPatchReadSlot{inFlight: true}
+	var once sync.Once
+	return 0, func() {
+		once.Do(func() {
+			finished := r.now()
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.configPatchReads[key] = configPatchReadSlot{finished: finished}
+		})
+	}
 }
 
 // LivePendingVerifier runs the core uncached authorization check for a
@@ -378,10 +471,13 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 		return nil, none, fmt.Errorf("node %q: %w", node, err)
 	}
 	// Charge the read to the endpoint this authorization pins; the gate
-	// below refuses any later change to it before the config Get.
-	if wait := r.reserveConfigPatchRead(endpoint); wait > 0 {
+	// below refuses any later change to it before the config Get. The
+	// interval starts when the read ends, however long it took.
+	wait, releaseRead := r.reserveConfigPatchRead(endpoint)
+	if wait > 0 {
 		return nil, none, &errConfigPatchReadWait{wait: wait}
 	}
+	defer releaseRead()
 	gatherCtx, cancel := context.WithTimeout(ctx, configPatchPreviewTimeout)
 	defer cancel()
 
@@ -407,6 +503,7 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 	}
 	ev, err := admin.ReadConfigPatchEvidence(gatherCtx, endpoint, gate)
 	cleanup()
+	releaseRead()
 	if err != nil {
 		var gateErr *errConfigPatchGate
 		if errors.As(err, &gateErr) {

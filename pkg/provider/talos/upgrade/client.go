@@ -291,6 +291,10 @@ func (f *LiveClientFactory) forRole(
 		allowedHosts[talos.EndpointHost(ep)] = struct{}{}
 	}
 	guard := newRPCGuard(role, allowedHosts)
+	if transport != nil {
+		// A preview client is read-only and preview-only for its whole life.
+		guard = newConfigPatchPreviewGuard(allowedHosts)
+	}
 
 	dialOpts := make([]grpc.DialOption, 0, len(f.DialOptions)+5)
 	dialOpts = append(dialOpts, f.DialOptions...)
@@ -891,6 +895,12 @@ func roleAllowsOperation(role string, op rpcOperation) bool {
 type rpcGuard struct {
 	role         string
 	allowedHosts map[string]struct{}
+	// previewOnly is set once, at construction, for the guard of a
+	// ConfigPatch preview client. Such a guard is read-only for good and
+	// refuses every operation but rpcOpConfigPatchPreview, and only such a
+	// guard allows that operation, so an unapproved os:admin preview
+	// certificate can't be used for anything else.
+	previewOnly bool
 
 	mu               sync.Mutex
 	op               rpcOperation
@@ -905,6 +915,19 @@ func newRPCGuard(role string, allowedHosts map[string]struct{}) *rpcGuard {
 		allowedHosts: allowedHosts,
 		op:           defaultOperationForRole(role),
 		readOnly:     role == talos.RoleReader,
+	}
+}
+
+// newConfigPatchPreviewGuard is the guard of a ConfigPatch preview's
+// os:admin client: permanently read-only, and closed until the preview
+// operation is selected.
+func newConfigPatchPreviewGuard(allowedHosts map[string]struct{}) *rpcGuard {
+	return &rpcGuard{
+		role:         talos.RoleAdmin,
+		allowedHosts: allowedHosts,
+		previewOnly:  true,
+		op:           rpcOpNone,
+		readOnly:     true,
 	}
 }
 
@@ -937,7 +960,7 @@ func (g *rpcGuard) withOperationPolicy(op rpcOperation, policy *upgradeK8sPayloa
 func (g *rpcGuard) setReadOnly(ro bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.readOnly = ro || g.role == talos.RoleReader
+	g.readOnly = ro || g.role == talos.RoleReader || g.previewOnly
 }
 
 func isMutatingTalosMethod(method string) bool {
@@ -975,6 +998,12 @@ func (g *rpcGuard) checkAccess(ctx context.Context, method string, req any, veri
 	upgradeK8sPolicy := g.upgradeK8sPolicy
 	g.mu.Unlock()
 
+	if g.previewOnly != (op == rpcOpConfigPatchPreview) {
+		if g.previewOnly {
+			return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden by controller guardrails (a ConfigPatch preview client can't run operation %s)", method, op)
+		}
+		return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden by controller guardrails (only a ConfigPatch preview client can run operation %s)", method, op)
+	}
 	mutating := isMutatingTalosMethod(method)
 	if mutating && (readOnly || op == rpcOpConfigPatchPreview) {
 		return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden in read-only / dry-run mode", method)
@@ -1019,6 +1048,11 @@ func (g *rpcGuard) unaryInterceptor(
 	if err != nil {
 		return err
 	}
+	binding := sessionBindingFrom(ctx)
+	if op == rpcOpConfigPatchPreview && binding == nil {
+		// Every preview read must be pinned to the one TLS session.
+		return fmt.Errorf("talos RPC %s under the ConfigPatch preview requires a TLS session binding", method)
+	}
 	if op == rpcOpConfigPatchPreview && isMachineConfigGet(method, req) {
 		// The secret read is authorized at send time, on this connection.
 		gate := configReadGateFrom(ctx)
@@ -1061,10 +1095,15 @@ func (g *rpcGuard) unaryInterceptor(
 		}
 		return nil
 	}
-	if b := sessionBindingFrom(ctx); b != nil {
+	if binding != nil {
 		var p peer.Peer
 		err := invoker(ctx, method, req, reply, cc, append(opts, grpc.Peer(&p))...)
-		b.observe(&p)
+		if err == nil || p.Addr != nil {
+			// A call that failed before reaching any connection (for
+			// example the initial dial or TLS handshake) has no peer to
+			// bind, and its gRPC code is the useful error.
+			binding.observe(&p)
+		}
 		return err
 	}
 	return invoker(ctx, method, req, reply, cc, opts...)
