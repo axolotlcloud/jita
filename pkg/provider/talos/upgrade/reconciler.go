@@ -12,6 +12,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -61,7 +62,11 @@ var (
 	errUpgradeReplaced      = errors.New("TalosUpgrade was deleted or replaced")
 	errStaleStatusWrite     = errors.New("stale TalosUpgrade status write superseded by newer state")
 	errAlreadyTerminal      = fmt.Errorf("%w: live TalosUpgrade is already terminal", errStaleStatusWrite)
-	errStatusPersist        = errors.New("persist TalosUpgrade status")
+	// errControllerStopping means the reconcile context ended (manager
+	// shutdown or lost leadership), so this process must not decide a
+	// terminal outcome. The next leader resumes from the stored status.
+	errControllerStopping = errors.New("controller stopping; leaving TalosUpgrade for the next leader")
+	errStatusPersist      = errors.New("persist TalosUpgrade status")
 	// errMaintenanceCordonHeld fails a node-disrupting run: a marked Node was
 	// left cordoned and drained, and waiting would arm the run to fire the
 	// moment a person uncordons it.
@@ -653,7 +658,16 @@ func (r *Reconciler) reconcileWriteOnly(ctx context.Context, req ctrl.Request) (
 	if err != nil || u == nil || isMaintenanceCheck(u) {
 		return ctrl.Result{}, err
 	}
-	return r.reconcileWrite(ctx, u)
+	return stoppingIsQuiet(r.reconcileWrite(ctx, u))
+}
+
+// stoppingIsQuiet drops errControllerStopping: shutdown isn't a reconcile
+// failure, and the next leader picks the object up from its initial list.
+func stoppingIsQuiet(res ctrl.Result, err error) (ctrl.Result, error) {
+	if errors.Is(err, errControllerStopping) {
+		return ctrl.Result{}, nil
+	}
+	return res, err
 }
 
 func (r *Reconciler) reconcileMaintenanceOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -694,7 +708,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if isMaintenanceCheck(u) {
 		return r.reconcileMaintenance(ctx, u)
 	}
-	return r.reconcileWrite(ctx, u)
+	return stoppingIsQuiet(r.reconcileWrite(ctx, u))
 }
 
 // reconcileWrite is the write path for fenced and mutating operations. It
@@ -936,6 +950,13 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 	}
 
 	if execErr != nil {
+		// opCtx is a child of ctx. If ctx itself ended, the cancellation is a
+		// manager shutdown or lost leadership, not a revocation (which cancels
+		// only opCtx): write no terminal status and touch no finalizer.
+		if ctx.Err() != nil {
+			logger.Info("controller stopping; leaving TalosUpgrade for the next leader", "reason", execErr.Error())
+			return ctrl.Result{}, errControllerStopping
+		}
 		if errors.Is(execErr, errAlreadyTerminal) {
 			r.clearUpgradeState(u.UID, auth.request.UID)
 			return ctrl.Result{}, nil
@@ -4152,6 +4173,11 @@ func (r *Reconciler) setPreFlightCondition(u *v1alpha1.TalosUpgrade, ok bool, ms
 }
 
 func (r *Reconciler) finishTerminal(ctx context.Context, u *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradePhase, msg string) error {
+	// A Failed or Cancelled outcome is never decided by a process whose
+	// reconcile context ended (shutdown or lost leadership).
+	if phase != v1alpha1.TalosUpgradePhaseSucceeded && ctx.Err() != nil {
+		return errControllerStopping
+	}
 	if u.Status.Phase.IsTerminal() {
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 		if !talos.HasActiveFence(u) {
@@ -4162,6 +4188,7 @@ func (r *Reconciler) finishTerminal(ctx context.Context, u *v1alpha1.TalosUpgrad
 	if phase != v1alpha1.TalosUpgradePhaseSucceeded && talos.HasDurableSuccess(u) {
 		return errStaleStatusWrite
 	}
+	base := u.Status.DeepCopy()
 	now := metav1.NewTime(r.now())
 	u.Status.Phase = phase
 	u.Status.CurrentNode = ""
@@ -4190,7 +4217,7 @@ func (r *Reconciler) finishTerminal(ctx context.Context, u *v1alpha1.TalosUpgrad
 		Message:            u.Status.Message,
 	})
 
-	if err := r.persistStatus(ctx, u); err != nil {
+	if err := r.persistStatusFrom(context.WithoutCancel(ctx), u, base); err != nil {
 		if errors.Is(err, errUpgradeReplaced) || apierrors.IsNotFound(err) || errors.Is(err, errAlreadyTerminal) {
 			r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 			return nil
@@ -4527,6 +4554,16 @@ func (r *Reconciler) persistStatus(ctx context.Context, u *v1alpha1.TalosUpgrade
 // persistStatusBounded is persistStatus without detaching from ctx: every
 // attempt and retry stops at ctx's deadline or cancellation.
 func (r *Reconciler) persistStatusBounded(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	return r.persistStatusFrom(ctx, u, nil)
+}
+
+// persistStatusFrom is persistStatusBounded for a write built from base, the
+// status u held before this change. On a conflict, a Failed or Cancelled
+// write replaces a Running status only if that status still equals base (a
+// metadata-only conflict). Any other Running status may be a newer leader's
+// progress or dispatch fence, so the write is refused with
+// errStaleStatusWrite. A nil base refuses every such conflict.
+func (r *Reconciler) persistStatusFrom(ctx context.Context, u *v1alpha1.TalosUpgrade, base *v1alpha1.TalosUpgradeStatus) error {
 	if !u.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("%w: %w: TalosUpgrade %s/%s (deleting)", errRequestCancelled, errUpgradeReplaced, u.Namespace, u.Name)
 	}
@@ -4599,29 +4636,16 @@ func (r *Reconciler) persistStatusBounded(ctx context.Context, u *v1alpha1.Talos
 			return errStaleStatusWrite
 		}
 
-		// When cancelling a Running upgrade after a conflict, preserve fresher
-		// child node progress and dispatch fences from latest, marking only
-		// Pending nodes as Skipped.
-		if desiredStatus.Phase == v1alpha1.TalosUpgradePhaseCancelled && latest.Status.Phase == v1alpha1.TalosUpgradePhaseRunning {
-			merged := *desiredStatus
-			if len(latest.Status.Nodes) > 0 {
-				merged.Nodes = slices.Clone(latest.Status.Nodes)
-				for i := range merged.Nodes {
-					if merged.Nodes[i].Phase == v1alpha1.TalosNodePhasePending {
-						merged.Nodes[i].Phase = v1alpha1.TalosNodePhaseSkipped
-						merged.Nodes[i].Message = "skipped: authorization ended"
-					}
-				}
-			}
-			if latest.Status.EtcdSnapshot != nil {
-				merged.EtcdSnapshot = latest.Status.EtcdSnapshot.DeepCopy()
-			}
-			if latest.Status.CurrentVersion != "" && merged.CurrentVersion == "" {
-				merged.CurrentVersion = latest.Status.CurrentVersion
-			}
-			latest.Status = merged
-			candidate = &latest
-			continue
+		// Never rebase Failed or Cancelled over a Running status this write
+		// wasn't built from: a deposed leader would otherwise end, or erase
+		// the dispatch fence of, the new leader's run. Requeue from a fresh
+		// read instead.
+		if (desiredStatus.Phase == v1alpha1.TalosUpgradePhaseFailed || desiredStatus.Phase == v1alpha1.TalosUpgradePhaseCancelled) &&
+			latest.Status.Phase == v1alpha1.TalosUpgradePhaseRunning &&
+			(base == nil || !equality.Semantic.DeepEqual(latest.Status, *base)) {
+			u.Status = latest.Status
+			u.ResourceVersion = latest.ResourceVersion
+			return errStaleStatusWrite
 		}
 
 		latest.Status = *desiredStatus
