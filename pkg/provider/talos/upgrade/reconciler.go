@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1466,6 +1468,14 @@ func (r *Reconciler) grantDeadlineContext(parent context.Context, expiresAt time
 	return opCtx, cancel, nil
 }
 
+func isDeadlineExceeded(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var grpcErr interface{ GRPCStatus() *status.Status }
+	return errors.As(err, &grpcErr) && grpcErr.GRPCStatus().Code() == codes.DeadlineExceeded
+}
+
 func (r *Reconciler) classifyDeadlineErr(u *v1alpha1.TalosUpgrade, expiresAt time.Time, err error) error {
 	if err == nil {
 		return nil
@@ -1473,7 +1483,7 @@ func (r *Reconciler) classifyDeadlineErr(u *v1alpha1.TalosUpgrade, expiresAt tim
 	if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
 		return fmt.Errorf("%w: %w", errRequestCancelled, err)
 	}
-	if errors.Is(err, context.DeadlineExceeded) && !r.now().Before(expiresAt) {
+	if isDeadlineExceeded(err) && !r.now().Before(expiresAt) {
 		return fmt.Errorf("%w: grant expired during Talos operation: %w", errRequestCancelled, err)
 	}
 	return err
@@ -1914,9 +1924,24 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 			return err
 		}
 
-		lastErr = r.checkNodePostOp(ctx, u, liveAuth, nodeName, endpoint, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, u.Status.Nodes[idx].HardwareUUID, expectedVersion)
+		remaining := deadline.Sub(r.now())
+		if remaining <= 0 {
+			break
+		}
+		grantExpiredFirst := !liveAuth.expiresAt.After(deadline)
+		probeCtx, probeCancel := context.WithTimeout(ctx, remaining)
+		lastErr = r.checkNodePostOp(probeCtx, u, liveAuth, nodeName, endpoint, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, u.Status.Nodes[idx].HardwareUUID, expectedVersion)
+		probeCancel()
 		if lastErr == nil {
-			done := metav1.NewTime(r.now())
+			now := r.now()
+			if !now.Before(deadline) {
+				if grantExpiredFirst && !now.Before(liveAuth.expiresAt) {
+					return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
+				}
+				lastErr = fmt.Errorf("verification completed after wait deadline %s", deadline.UTC().Format(time.RFC3339))
+				break
+			}
+			done := metav1.NewTime(now)
 			u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseSucceeded
 			u.Status.Nodes[idx].CompletedAt = &done
 			u.Status.Nodes[idx].Message = "operation outcome verified after controller restart"
@@ -1932,14 +1957,21 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 		if errors.Is(lastErr, errNodeIdentityMismatch) {
 			break
 		}
-		// Grant expiry or revocation ends the run as Cancelled with the
+		now := r.now()
+		// If the grant expired before the wait deadline (or while the wait
+		// deadline is still in the future), end the run as Cancelled with the
+		// fence held and leave the node phase unjudged regardless of the
+		// probe's error representation.
+		if !now.Before(liveAuth.expiresAt) && (grantExpiredFirst || now.Before(deadline)) {
+			return fmt.Errorf("%w: grant expired while verifying node %s: %w", errRequestCancelled, nodeName, lastErr)
+		}
+		if !now.Before(deadline) {
+			break
+		}
+		// Grant revocation or cancellation ends the run as Cancelled with the
 		// fence held and leaves the node phase unjudged.
 		if classified := r.classifyDeadlineErr(u, liveAuth.expiresAt, lastErr); errors.Is(classified, errRequestCancelled) {
 			return classified
-		}
-		now := r.now()
-		if !now.Before(deadline) {
-			break
 		}
 		if !announced {
 			u.Status.Nodes[idx].Message = fmt.Sprintf("verifying dispatched outcome read-only until %s", deadline.UTC().Format(time.RFC3339))

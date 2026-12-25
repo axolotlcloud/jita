@@ -3,12 +3,15 @@ package upgrade
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -420,6 +423,94 @@ func TestResumeDispatchedNodeVerifiesUntilDeadline(t *testing.T) {
 			t.Fatalf("grant expiry must keep the fence and leave the node unjudged, got %+v", got.Status.Nodes[0])
 		}
 		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("probe completing after waitDeadline fails closed and keeps the fence", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		deadline := start.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		var sawWaitBoundedCtx bool
+		cluster.bootProofHook = func(ctx context.Context, _ string) (NodeBootProof, error) {
+			if ctxDeadline, ok := ctx.Deadline(); ok {
+				// Bound must be at most ~10m (waitDeadline), not ~30m (grant expiry).
+				if time.Until(ctxDeadline) <= 11*time.Minute {
+					sawWaitBoundedCtx = true
+				}
+			}
+			clk.Advance(11 * time.Minute)
+			return NodeBootProof{BootID: "boot-2-cp1", Identity: "node-10.0.0.1", HardwareUUID: "uuid-10.0.0.1"}, nil
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if !sawWaitBoundedCtx {
+			t.Fatal("expected probe context deadline to be bounded by remaining waitDeadline")
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed when probe completes after waitDeadline, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseFailed || !talos.HasActiveFence(&got) {
+			t.Fatalf("late probe must fail closed with fence held, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("grant expiry before waitDeadline returning wrapped gRPC DeadlineExceeded cancels after both elapse", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		// The fixture's grant expires 30 minutes after start; waitDeadline is 5s later.
+		deadline := start.Add(30*time.Minute + 5*time.Second)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			clk.Advance(31 * time.Minute)
+			return NodeBootProof{}, fmt.Errorf("boot proof RPC: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded"))
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled when grant expired before waitDeadline, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting || !talos.HasActiveFence(&got) {
+			t.Fatalf("grant expiry must keep the fence and leave the node unjudged, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("waitDeadline before grant expiry fails closed when both elapse", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		// waitDeadline is 5s before the 30m grant expiry.
+		deadline := start.Add(29*time.Minute + 55*time.Second)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			clk.Advance(31 * time.Minute)
+			return NodeBootProof{}, fmt.Errorf("boot proof RPC: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded"))
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed when waitDeadline expired before grant, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseFailed || !talos.HasActiveFence(&got) {
+			t.Fatalf("waitDeadline expiry must fail closed with fence held, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("classifyDeadlineErr recognizes wrapped gRPC codes.DeadlineExceeded after grant expiry", func(t *testing.T) {
+		now := time.Date(2026, 12, 12, 12, 30, 0, 0, time.UTC)
+		rec := &Reconciler{Clock: func() time.Time { return now }}
+		u := &v1alpha1.TalosUpgrade{}
+		wrapped := fmt.Errorf("boot proof RPC: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded"))
+		if got := rec.classifyDeadlineErr(u, now, wrapped); !errors.Is(got, errRequestCancelled) {
+			t.Fatalf("expected errRequestCancelled after grant expiry, got %v", got)
+		}
+		if got := rec.classifyDeadlineErr(u, now.Add(time.Minute), wrapped); errors.Is(got, errRequestCancelled) {
+			t.Fatalf("did not expect errRequestCancelled before grant expiry, got %v", got)
+		}
 	})
 
 	t.Run("zero WaitDeadline falls back to DispatchedAt plus NodeWaitTimeout", func(t *testing.T) {
