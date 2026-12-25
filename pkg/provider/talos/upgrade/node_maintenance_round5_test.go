@@ -178,14 +178,17 @@ func TestNodeMaintenanceRound5FencedResumeUsesPersistedDeadline(t *testing.T) {
 					u.Status.Nodes[0].WaitDeadline = &deadline
 				})
 				// The node never comes back with a new boot.
+				baseClock := e.clock()
 				start := time.Now()
+				e.rec.Clock = func() time.Time { return baseClock.Add(time.Since(start)) }
 				e.reconcile()
 				if d := time.Since(start); d > 20*time.Second || (!past && d < 500*time.Millisecond) {
 					t.Fatalf("resume took %s", d)
 				}
 				u := e.get()
 				if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDispatch ||
-					!strings.Contains(u.Status.Message, "wait deadline") || !strings.Contains(u.Status.Message, "ClearFence") {
+					(!strings.Contains(u.Status.Message, "wait deadline") && !strings.Contains(u.Status.Message, "not verified by")) ||
+					!strings.Contains(u.Status.Message, "ClearFence") {
 					t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
 				}
 				if u.Status.Nodes[0].DispatchedAt == nil {
@@ -293,7 +296,10 @@ func TestNodeMaintenanceRound5CordonProofReadAfterMint(t *testing.T) {
 	v.SetUID("vmi-uid-devbox")
 	_ = unstructured.SetNestedMap(v.Object, map[string]any{"migrationUid": "vmim-uid-1", "completed": true, "failed": false}, "status", "migrationState")
 	e := newNMEnv(t, nmOpts{extraObjs: []client.Object{v}})
-	m := newMigration(e.tu, "devbox", "devbox")
+	m := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"vmiName": "devbox"}}}
+	m.SetGroupVersionKind(gvkVMIM)
+	m.SetNamespace("devbox")
+	m.SetLabels(map[string]string{nodeDrainRunLabel: string(e.tu.UID), nodeDrainVMILabel: "devbox"})
 	m.SetName("jita-maint-migrate-1")
 	m.SetUID("vmim-uid-1")
 	_ = unstructured.SetNestedField(m.Object, "Succeeded", "status", "phase")

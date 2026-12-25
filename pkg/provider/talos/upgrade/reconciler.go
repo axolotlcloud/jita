@@ -170,16 +170,13 @@ type Reconciler struct {
 	// NodeMaintenance is the --talos-node-maintenance kill switch. While it is
 	// off, a NodeMaintenance TalosUpgrade ends Failed with a status-only write.
 	NodeMaintenance bool
-	// NodeDrainMinter mints NodeMaintenance's Kubernetes write identity. When
-	// nil, a run stops before its first Kubernetes write.
-	NodeDrainMinter NodeDrainMinter
 	// publishHook runs before a maintenance result is published (tests).
 	publishHook func(context.Context) error
 	// sourceErrorHook sees each Talos client error a Reconcile records
 	// (tests).
 	sourceErrorHook func(error)
-	// drainClientHook builds the client for a minted drain identity (tests).
-	drainClientHook func(*rest.Config) (client.Client, error)
+	// drainWriterHook substitutes the guarded node-drain writer (tests).
+	drainWriterHook func(context.Context, *v1alpha1.TalosUpgrade, string, v1alpha1.TalosNodeMaintenanceStep, time.Time) (drainWriter, error)
 	// predicateHook replaces maintenance predicate evaluation (tests).
 	predicateHook func(context.Context, *v1alpha1.TalosUpgrade, v1alpha1.TalosMaintenancePredicateName) (*v1alpha1.TalosMaintenancePredicate, error)
 	// predicateValidFor gives predicateHook verdicts a validUntil (tests).
@@ -1303,6 +1300,9 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 	// guards its finalizer matches the shipped one.
 	if isNodeMaintenance(&u) && !controllerutil.ContainsFinalizer(&u, MaintenanceFinalizer) {
 		if err := r.checkNodeMaintenanceAdmission(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctrl.Result{}, errControllerStopping
+			}
 			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, "node maintenance refused: "+policyText(ctx, "admission check", err)); fErr != nil {
 				if errors.Is(fErr, errStaleStatusWrite) {
 					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil

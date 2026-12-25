@@ -2,7 +2,6 @@ package upgrade
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -32,8 +31,6 @@ const (
 	// VirtualMachineInstanceMigration a run creates.
 	NodeMaintenanceMigrationPrefix = "jita-maint-migrate-"
 
-	// kubeWriteTimeout bounds each Kubernetes write of a run.
-	kubeWriteTimeout = 15 * time.Second
 	// migrationUnschedulableLimit is how long a migration target Pod may stay
 	// unschedulable before the migration step fails.
 	migrationUnschedulableLimit = 2 * time.Minute
@@ -86,48 +83,6 @@ func (r *Reconciler) getBoundNode(ctx context.Context, st *v1alpha1.TalosNodeMai
 func cordonMarker(n *corev1.Node) (string, bool) {
 	v, ok := n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation]
 	return v, ok
-}
-
-func jsonPointerEscape(s string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(s, "~", "~0"), "/", "~1")
-}
-
-func jsonPatch(ops []map[string]any) (client.Patch, error) {
-	raw, err := json.Marshal(ops)
-	if err != nil {
-		return nil, err
-	}
-	return client.RawPatch(types.JSONPatchType, raw), nil
-}
-
-var markerPath = "/metadata/annotations/" + jsonPointerEscape(v1alpha1.TalosMaintenanceCordonAnnotation)
-
-// cordonPatch sets spec.unschedulable and the run's marker in one JSON Patch
-// that tests the Node UID and the resourceVersion n was read at.
-func cordonPatch(n *corev1.Node, marker string) (client.Patch, error) {
-	ops := []map[string]any{
-		{"op": "test", "path": "/metadata/uid", "value": string(n.UID)},
-		{"op": "test", "path": "/metadata/resourceVersion", "value": n.ResourceVersion},
-		{"op": "add", "path": "/spec/unschedulable", "value": true},
-	}
-	if n.Annotations == nil {
-		ops = append(ops, map[string]any{"op": "add", "path": "/metadata/annotations", "value": map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: marker}})
-	} else {
-		ops = append(ops, map[string]any{"op": "add", "path": markerPath, "value": marker})
-	}
-	return jsonPatch(ops)
-}
-
-// uncordonPatch clears spec.unschedulable and the run's marker, testing the
-// Node UID, resourceVersion, and the marker value.
-func uncordonPatch(n *corev1.Node, marker string) (client.Patch, error) {
-	return jsonPatch([]map[string]any{
-		{"op": "test", "path": "/metadata/uid", "value": string(n.UID)},
-		{"op": "test", "path": "/metadata/resourceVersion", "value": n.ResourceVersion},
-		{"op": "test", "path": markerPath, "value": marker},
-		{"op": "replace", "path": "/spec/unschedulable", "value": false},
-		{"op": "remove", "path": markerPath},
-	})
 }
 
 // isPatchPreconditionFailure reports whether a JSON Patch failed on a test
@@ -339,20 +294,6 @@ func (r *Reconciler) podUsesLocalPV(ctx context.Context, p *corev1.Pod, seen map
 		}
 	}
 	return "", nil
-}
-
-// evictPod sends one eviction with a UID precondition and no grace period
-// override, so the Pod keeps its own terminationGracePeriodSeconds.
-func evictPod(ctx context.Context, c client.Client, p *corev1.Pod) error {
-	uid := p.UID
-	ev := &policyv1.Eviction{
-		ObjectMeta:    metav1.ObjectMeta{Name: p.Name, Namespace: p.Namespace},
-		DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}},
-	}
-	wctx, cancel := context.WithTimeout(ctx, kubeWriteTimeout)
-	defer cancel()
-	target := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: p.Name, Namespace: p.Namespace}}
-	return c.SubResource("eviction").Create(wctx, target, ev)
 }
 
 func listKubeVirt(ctx context.Context, rd client.Reader, gvk schema.GroupVersionKind, opts ...client.ListOption) ([]unstructured.Unstructured, bool, error) {
@@ -608,14 +549,4 @@ func (r *Reconciler) listRunMigrations(ctx context.Context, u *v1alpha1.TalosUpg
 		return strings.Compare(a.GetNamespace()+"/"+a.GetName(), b.GetNamespace()+"/"+b.GetName())
 	})
 	return migs, nil
-}
-
-func newMigration(u *v1alpha1.TalosUpgrade, namespace, vmi string) *unstructured.Unstructured {
-	m := &unstructured.Unstructured{}
-	m.SetGroupVersionKind(gvkVMIM)
-	m.SetNamespace(namespace)
-	m.SetGenerateName(NodeMaintenanceMigrationPrefix)
-	m.SetLabels(map[string]string{NodeMaintenanceUIDLabel: string(u.UID)})
-	_ = unstructured.SetNestedField(m.Object, vmi, "spec", "vmiName")
-	return m
 }

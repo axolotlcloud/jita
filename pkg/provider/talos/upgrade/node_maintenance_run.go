@@ -853,29 +853,28 @@ func (r *Reconciler) createMigration(ctx context.Context, u *v1alpha1.TalosUpgra
 	if err := call(0, live.expiresAt, check); err != nil {
 		return err
 	}
-	var dc *drainClient
-	if err := call(0, live.expiresAt, func(c context.Context) error {
-		var err error
-		dc, err = r.mintNodeDrainClient(c, u, v1alpha1.TalosNodeMaintenanceStepMigrateVMIs)
-		return err
-	}); err != nil {
-		return err
-	}
-	if err := call(0, dc.grantExpiresAt, check); err != nil {
-		return err
-	}
-	m := newMigration(u, req.Namespace, req.Name)
-	wctx, cancel, err := r.stepCallContext(ctx, kubeWriteTimeout, deadline, dc.grantExpiresAt)
+	wctx, cancel, err := r.stepCallContext(ctx, 0, deadline, live.expiresAt)
 	if err != nil {
-		return r.classifyStepErr(ctx, nil, deadline, dc.grantExpiresAt, err, timeoutMsg)
+		return r.classifyStepErr(ctx, nil, deadline, live.expiresAt, err, timeoutMsg)
 	}
-	err = dc.Create(wctx, m)
-	cancel()
+	defer cancel()
+	dw, err := r.openDrainWriter(wctx, u, st.Name, v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, live.expiresAt)
+	if err != nil {
+		return r.classifyStepErr(ctx, wctx, deadline, live.expiresAt, err, timeoutMsg)
+	}
+	if err := call(0, live.expiresAt, check); err != nil {
+		return err
+	}
+	m, err := dw.createMigration(client.ObjectKey{Namespace: req.Namespace, Name: req.Name}, req.UID)
 	switch {
 	case err == nil:
-		return r.trackMigration(ctx, u, deadline, dc.grantExpiresAt, timeoutMsg, m)
+		return r.trackMigration(ctx, u, deadline, live.expiresAt, timeoutMsg, m)
 	case ctx.Err() != nil:
 		return ctx.Err()
+	case errors.Is(err, errRequestCancelled):
+		return err
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(wctx.Err(), context.DeadlineExceeded):
+		return r.classifyStepErr(ctx, wctx, deadline, live.expiresAt, err, timeoutMsg)
 	case apierrors.IsForbidden(err) || apierrors.IsInvalid(err):
 		return stopf("create VirtualMachineInstanceMigration for VMI %s/%s: %v", req.Namespace, req.Name, err)
 	default:
@@ -1018,39 +1017,36 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 		if attempt > maxNodePatchAttempts {
 			return stopWithRecovery(nothing, "Node %s kept changing; cordon gave up after %d attempts: %v", n.Name, maxNodePatchAttempts, lastErr)
 		}
-		var dc *drainClient
-		if err := r.nmCall(ctx, deadline, grant, timeoutMsg, func(c context.Context) error {
-			var err error
-			dc, err = r.mintNodeDrainClient(c, u, v1alpha1.TalosNodeMaintenanceStepCordon)
-			return err
-		}); err != nil {
-			if errors.Is(err, errNodeMaintenanceStop) {
-				return stopWithRecovery(nothing, "%s", strings.TrimPrefix(err.Error(), errNodeMaintenanceStop.Error()+": "))
-			}
-			return err
-		}
-		grant = dc.grantExpiresAt
-
-		// Read the Node and check again after the mint, right before the
-		// patch; the migration proof's VMI read is the last read.
-		if err := r.nmCall(ctx, deadline, grant, timeoutMsg, readNode(&n)); err != nil {
-			return err
-		}
-		if _, m := cordonMarker(n); m || n.Spec.Unschedulable {
-			continue
-		}
-		if err := r.nmCall(ctx, deadline, grant, timeoutMsg, func(c context.Context) error { return r.checkCordonPreconditions(c, st, n.Name) }); err != nil {
-			return err
-		}
-		patch, err := cordonPatch(n, st.Marker)
-		if err != nil {
-			return err
-		}
-		wctx, cancel, err := r.stepCallContext(ctx, kubeWriteTimeout, deadline, grant)
+		wctx, cancel, err := r.stepCallContext(ctx, 0, deadline, grant)
 		if err != nil {
 			return r.classifyStepErr(ctx, nil, deadline, grant, err, timeoutMsg)
 		}
-		err = dc.Patch(wctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: n.Name}}, patch)
+		dw, err := r.openDrainWriter(wctx, u, st.Name, v1alpha1.TalosNodeMaintenanceStepCordon, grant)
+		if err != nil {
+			cErr := r.classifyStepErr(ctx, wctx, deadline, grant, err, timeoutMsg)
+			cancel()
+			if ctx.Err() != nil || errors.Is(cErr, errRequestCancelled) {
+				return cErr
+			}
+			return stopWithRecovery(nothing, "%s", strings.TrimPrefix(cErr.Error(), errNodeMaintenanceStop.Error()+": "))
+		}
+
+		// Read the Node and check again after opening the writer, right before
+		// the patch; the migration proof's VMI read is the last read.
+		if err := r.nmCall(ctx, deadline, grant, timeoutMsg, readNode(&n)); err != nil {
+			cancel()
+			return err
+		}
+		if _, m := cordonMarker(n); m || n.Spec.Unschedulable {
+			cancel()
+			continue
+		}
+		if err := r.nmCall(ctx, deadline, grant, timeoutMsg, func(c context.Context) error { return r.checkCordonPreconditions(c, st, n.Name) }); err != nil {
+			cancel()
+			return err
+		}
+		err = dw.cordon()
+		wTimedOut := errors.Is(wctx.Err(), context.DeadlineExceeded)
 		cancel()
 		if err == nil || isPatchPreconditionFailure(err) {
 			// Read the Node again: done, or lost a race.
@@ -1059,6 +1055,12 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
+		if wTimedOut {
+			return r.classifyStepErr(ctx, wctx, deadline, grant, err, timeoutMsg)
 		}
 		// Read back in case the patch committed before the response was lost.
 		var after *corev1.Node
@@ -1080,7 +1082,13 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 func (r *Reconciler) nmDrain(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
 	timeout := auth.cfg.NodeMaintenance.EffectiveDrainTimeout()
 	knownGrantExpiresAt := auth.expiresAt
-	var dc *drainClient
+	var dw drainWriter
+	var drainCancel context.CancelFunc
+	defer func() {
+		if drainCancel != nil {
+			drainCancel()
+		}
+	}()
 	var lastPendingCount int
 	var lastPendingPods string
 	for {
@@ -1110,7 +1118,7 @@ func (r *Reconciler) nmDrain(ctx context.Context, u *v1alpha1.TalosUpgrade, auth
 		if err != nil {
 			return r.classifyStepErr(ctx, nil, deadline, live.expiresAt, err, timeoutMsg)
 		}
-		done, pendingCount, pendingPods, stepErr := r.nmDrainIter(ctx, stepCtx, u, st, live, deadline, timeout, timeoutMsg, &dc)
+		done, pendingCount, pendingPods, stepErr := r.nmDrainIter(ctx, stepCtx, u, st, live, deadline, timeout, timeoutMsg, &dw, &drainCancel)
 		cancelStep()
 		if pendingCount > 0 {
 			lastPendingCount = pendingCount
@@ -1133,7 +1141,8 @@ func (r *Reconciler) nmDrainIter(
 	deadline time.Time,
 	timeout time.Duration,
 	timeoutMsg string,
-	dc **drainClient,
+	dw *drainWriter,
+	drainCancel *context.CancelFunc,
 ) (bool, int, string, error) {
 	if err := r.checkOwnCordon(stepCtx, st); err != nil {
 		return false, 0, "", r.classifyStepErr(ctx, stepCtx, deadline, live.expiresAt, err, timeoutMsg)
@@ -1170,6 +1179,24 @@ func (r *Reconciler) nmDrainIter(
 	if pendingCount == 0 {
 		return true, 0, "", r.setStepBounded(ctx, u, deadline, live.expiresAt, v1alpha1.TalosNodeMaintenanceStepWindow, live.cfg.NodeMaintenance.EffectiveWindowTimeout(), "drained; waiting for the Window predicate", timeoutMsg, nil)
 	}
+	openWriter := func(grantExp time.Time) error {
+		wctx, cancel, err := r.stepCallContext(ctx, 0, deadline, grantExp)
+		if err != nil {
+			return err
+		}
+		w, err := r.openDrainWriter(wctx, u, st.Name, v1alpha1.TalosNodeMaintenanceStepDrain, grantExp)
+		if err != nil {
+			cErr := r.classifyStepErr(ctx, wctx, deadline, grantExp, err, timeoutMsg)
+			cancel()
+			return cErr
+		}
+		if *drainCancel != nil {
+			(*drainCancel)()
+		}
+		*drainCancel = cancel
+		*dw = w
+		return nil
+	}
 	var blocked []string
 	timedOut := false
 	for i := range plan.evict {
@@ -1184,7 +1211,7 @@ func (r *Reconciler) nmDrainIter(
 			break
 		}
 		// Verify live authorization and the run's cordon before every eviction,
-		// and recheck the exact cordon after minting or refreshing the drain client.
+		// and recheck the exact cordon after opening or refreshing the drain writer.
 		evAuth, err := r.verifyLiveAuthorization(stepCtx, u)
 		if err != nil {
 			return false, pendingCount, pendingPods, r.classifyStepErr(ctx, stepCtx, deadline, live.expiresAt, err, timeoutMsg)
@@ -1201,53 +1228,64 @@ func (r *Reconciler) nmDrainIter(
 			cancelEv()
 			return false, pendingCount, pendingPods, r.classifyStepErr(ctx, evCtx, deadline, evAuth.expiresAt, err, timeoutMsg)
 		}
-		if *dc, err = r.freshDrainClient(evCtx, u, v1alpha1.TalosNodeMaintenanceStepDrain, *dc); err != nil {
-			cancelEv()
-			return false, pendingCount, pendingPods, r.classifyStepErr(ctx, evCtx, deadline, evAuth.expiresAt, err, timeoutMsg)
-		}
-		grantExp := evAuth.expiresAt
-		if *dc != nil && !(*dc).grantExpiresAt.IsZero() && (*dc).grantExpiresAt.Before(grantExp) {
-			grantExp = (*dc).grantExpiresAt
-		}
-		if err := r.checkOwnCordon(evCtx, st); err != nil {
-			cancelEv()
-			return false, pendingCount, pendingPods, r.classifyStepErr(ctx, evCtx, deadline, grantExp, err, timeoutMsg)
+		if *dw == nil {
+			if err := openWriter(evAuth.expiresAt); err != nil {
+				cancelEv()
+				if errors.Is(err, context.DeadlineExceeded) {
+					timedOut = true
+					break
+				}
+				return false, pendingCount, pendingPods, err
+			}
+			if err := r.checkOwnCordon(evCtx, st); err != nil {
+				cancelEv()
+				return false, pendingCount, pendingPods, r.classifyStepErr(ctx, evCtx, deadline, evAuth.expiresAt, err, timeoutMsg)
+			}
 		}
 		cancelEv()
 		p := &plan.evict[i]
-		wctx, cancel, err := r.stepCallContext(ctx, kubeWriteTimeout, deadline, grantExp)
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				timedOut = true
-				break
+		key := client.ObjectKey{Namespace: p.Namespace, Name: p.Name}
+		err = (*dw).evict(key, p.UID)
+		if errors.Is(err, errDrainWriterExpired) {
+			*dw = nil
+			if openErr := openWriter(evAuth.expiresAt); openErr != nil {
+				if errors.Is(openErr, context.DeadlineExceeded) {
+					timedOut = true
+					break
+				}
+				return false, pendingCount, pendingPods, openErr
 			}
-			return false, pendingCount, pendingPods, err
+			err = (*dw).evict(key, p.UID)
 		}
-		err = evictPod(wctx, *dc, p)
-		wTimedOut := errors.Is(wctx.Err(), context.DeadlineExceeded)
-		cancel()
-		if err != nil && !r.now().Before(grantExp) && errors.Is(err, context.DeadlineExceeded) {
+		if err != nil && !r.now().Before(evAuth.expiresAt) && errors.Is(err, context.DeadlineExceeded) {
 			return false, pendingCount, pendingPods, fmt.Errorf("%w: grant expired during eviction of %s/%s: %w", errRequestCancelled, p.Namespace, p.Name, err)
 		}
 		switch {
-		case err == nil, apierrors.IsNotFound(err), apierrors.IsConflict(err):
+		case err == nil, apierrors.IsNotFound(err), apierrors.IsConflict(err), errors.Is(err, errDrainPodChanged):
 			// Evicted, already gone, or replaced by a Pod with another UID.
+		case errors.Is(err, errRequestCancelled):
+			return false, pendingCount, pendingPods, err
+		case ctx.Err() != nil:
+			return false, pendingCount, pendingPods, ctx.Err()
 		case apierrors.IsTooManyRequests(err):
 			blocked = append(blocked, p.Namespace+"/"+p.Name)
-		case apierrors.IsForbidden(err) || apierrors.IsInvalid(err):
+		case apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || errors.Is(err, errDrainWriterStopped) || errors.Is(err, errNodeMaintenanceStop):
 			return false, pendingCount, pendingPods, stopf("evict %s/%s: %v", p.Namespace, p.Name, err)
+		case !r.NodeMaintenance:
+			return false, pendingCount, pendingPods, stopf("%s", msgNodeMaintenanceDisabled)
+		case errors.Is(err, context.DeadlineExceeded) && !r.now().Before(deadline):
+			timedOut = true
 		default:
 			blocked = append(blocked, fmt.Sprintf("%s/%s (%v)", p.Namespace, p.Name, err))
+		}
+		if timedOut {
+			break
 		}
 		if err := ctx.Err(); err != nil {
 			return false, pendingCount, pendingPods, err
 		}
-		if !r.now().Before(grantExp) {
+		if !r.now().Before(evAuth.expiresAt) {
 			return false, pendingCount, pendingPods, fmt.Errorf("%w: AccessRequest grant expired", errRequestCancelled)
-		}
-		if wTimedOut && !r.now().Before(deadline) {
-			timedOut = true
-			break
 		}
 	}
 	if timedOut {
@@ -1477,15 +1515,24 @@ func (r *Reconciler) nmDispatch(ctx context.Context, u *v1alpha1.TalosUpgrade, a
 	var err error
 	switch n := &u.Status.Nodes[0]; {
 	case n.Phase == v1alpha1.TalosNodePhaseSucceeded:
-	case n.DispatchedAt != nil:
+	case n.DispatchedAt != nil && n.Phase == v1alpha1.TalosNodePhaseWaitingForReady:
 		err = r.nmFenced(ctx, auth.expiresAt, r.resumeWaitDeadline(n), func(c context.Context) error {
 			return r.resumeOrFailDispatchedNode(c, u, 0, u.Spec.Nodes[0], target)
 		})
+	case n.DispatchedAt != nil:
+		// Ambiguous dispatch relies directly on PR 1's resumeOrFailDispatchedNode
+		// for wait-deadline vs grant-expiry cutoff priority and fail-closed fencing.
+		err = r.resumeOrFailDispatchedNode(ctx, u, 0, u.Spec.Nodes[0], target)
 	default:
 		err = r.nmSend(ctx, u, auth, target)
 	}
 	if err != nil {
 		return err
+	}
+	if u.Status.Phase == v1alpha1.TalosUpgradePhaseFailed {
+		// PR 1's resumeOrFailDispatchedNode already persisted the fail-closed
+		// failure with formatNodeMaintenanceTerminal.
+		return nil
 	}
 	if !bootVerified(&u.Status.Nodes[0]) {
 		return stopf("the dispatch returned without a verified boot")
@@ -1764,27 +1811,21 @@ func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade, a
 		if attempt > maxNodePatchAttempts {
 			return stopWithRecovery(stillCordoned, "Node %s kept changing; uncordon gave up after %d attempts: %v", n.Name, maxNodePatchAttempts, lastErr)
 		}
-		var dc *drainClient
-		if err := r.nmCall(ctx, deadline, grant, timeoutMsg, func(c context.Context) error {
-			var err error
-			dc, err = r.mintNodeDrainClient(c, u, v1alpha1.TalosNodeMaintenanceStepUncordon)
-			return err
-		}); err != nil {
-			if errors.Is(err, errNodeMaintenanceStop) {
-				return stopWithRecovery(stillCordoned, "%s", strings.TrimPrefix(err.Error(), errNodeMaintenanceStop.Error()+": "))
-			}
-			return err
-		}
-		grant = dc.grantExpiresAt
-		patch, err := uncordonPatch(n, st.Marker)
-		if err != nil {
-			return err
-		}
-		wctx, cancel, err := r.stepCallContext(ctx, kubeWriteTimeout, deadline, grant)
+		wctx, cancel, err := r.stepCallContext(ctx, 0, deadline, grant)
 		if err != nil {
 			return r.classifyStepErr(ctx, nil, deadline, grant, err, timeoutMsg)
 		}
-		err = dc.Patch(wctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: n.Name}}, patch)
+		dw, err := r.openDrainWriter(wctx, u, st.Name, v1alpha1.TalosNodeMaintenanceStepUncordon, grant)
+		if err != nil {
+			cErr := r.classifyStepErr(ctx, wctx, deadline, grant, err, timeoutMsg)
+			cancel()
+			if ctx.Err() != nil || errors.Is(cErr, errRequestCancelled) {
+				return cErr
+			}
+			return stopWithRecovery(stillCordoned, "%s", strings.TrimPrefix(cErr.Error(), errNodeMaintenanceStop.Error()+": "))
+		}
+		err = dw.uncordon()
+		wTimedOut := errors.Is(wctx.Err(), context.DeadlineExceeded)
 		cancel()
 		if err == nil || isPatchPreconditionFailure(err) {
 			lastErr = err
@@ -1792,6 +1833,12 @@ func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade, a
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, errRequestCancelled) {
+			return err
+		}
+		if wTimedOut {
+			return r.classifyStepErr(ctx, wctx, deadline, grant, err, timeoutMsg)
 		}
 		// Read back in case the uncordon committed before the response was lost.
 		var after *corev1.Node

@@ -79,6 +79,16 @@ func (m *fakeDrainMinter) count() int {
 	return m.mints
 }
 
+// newMigration builds a run-owned VirtualMachineInstanceMigration fixture for tests.
+func newMigration(u *v1alpha1.TalosUpgrade, namespace, vmi string) *unstructured.Unstructured {
+	m := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"vmiName": vmi}}}
+	m.SetGroupVersionKind(gvkVMIM)
+	m.SetNamespace(namespace)
+	m.SetGenerateName(NodeMaintenanceMigrationPrefix)
+	m.SetLabels(map[string]string{NodeMaintenanceUIDLabel: string(u.UID), nodeDrainVMILabel: vmi})
+	return m
+}
+
 // nmEnv is a NodeMaintenance run against a fake cluster and a fake Talos
 // server. Every write the run makes with its drain identity is recorded.
 type nmEnv struct {
@@ -163,9 +173,8 @@ func newNMEnv(t *testing.T, o nmOpts) *nmEnv {
 		preds: map[v1alpha1.TalosMaintenancePredicateName]func() *v1alpha1.TalosMaintenancePredicate{}}
 	rec.Clock = e.clock
 	rec.NodeMaintenance = true
-	rec.NodeDrainMinter = e.minter
 	rec.ProviderPod = &maintenance.PodIdentity{Namespace: "jita-system", Name: "jita-talos-provider-0", UID: "provider-uid"}
-	rec.drainClientHook = func(*rest.Config) (client.Client, error) { return e.drainClient(), nil }
+	rec.drainWriterHook = e.openFakeDrainWriter
 	rec.predicateHook = e.predicate
 	return e
 }
@@ -196,65 +205,176 @@ func (e *nmEnv) recorded() []string {
 	return slices.Clone(e.writes)
 }
 
-func (e *nmEnv) drainClient() client.Client {
-	return interceptor.NewClient(e.fc.(client.WithWatch), interceptor.Funcs{
-		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-			if obj.GetUID() == "" {
-				obj.SetUID(types.UID(fmt.Sprintf("uid-%s-%d", obj.GetGenerateName(), len(e.recorded()))))
-			}
-			if err := c.Create(ctx, obj, opts...); err != nil {
-				return err
-			}
-			e.record("create " + obj.GetObjectKind().GroupVersionKind().Kind + " " + obj.GetNamespace() + "/" + obj.GetName())
-			if e.onCreate != nil {
-				e.onCreate(obj)
-			}
-			if e.createErr != nil {
-				return e.createErr(obj)
-			}
-			return nil
-		},
-		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-			e.record("patch " + obj.GetName())
-			if e.patch != nil {
-				if err := e.patch(obj); err != nil {
-					return err
-				}
-			}
-			return c.Patch(ctx, obj, patch, opts...)
-		},
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			e.record("update " + obj.GetName())
-			return c.Update(ctx, obj, opts...)
-		},
-		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			e.record("delete " + obj.GetName())
-			return c.Delete(ctx, obj, opts...)
-		},
-		SubResourceCreate: func(ctx context.Context, c client.Client, sub string, obj client.Object, subObj client.Object, opts ...client.SubResourceCreateOption) error {
-			if sub != "eviction" {
-				return fmt.Errorf("unexpected subresource %s", sub)
-			}
-			ev := subObj.(*policyv1.Eviction)
-			if ev.DeleteOptions == nil || ev.DeleteOptions.Preconditions == nil || ev.DeleteOptions.Preconditions.UID == nil || ev.DeleteOptions.GracePeriodSeconds != nil {
-				return fmt.Errorf("eviction of %s without a UID precondition or with a grace override", obj.GetName())
-			}
-			var p corev1.Pod
-			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &p); err != nil {
-				return err
-			}
-			if p.UID != *ev.DeleteOptions.Preconditions.UID {
-				return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, p.Name, errors.New("uid precondition"))
-			}
-			e.record("evict " + obj.GetNamespace() + "/" + obj.GetName())
-			if e.evict != nil {
-				if err := e.evict(&p); err != nil {
-					return err
-				}
-			}
-			return c.Delete(ctx, &p)
-		},
-	})
+func (e *nmEnv) openFakeDrainWriter(
+	runCtx context.Context,
+	u *v1alpha1.TalosUpgrade,
+	node string,
+	step v1alpha1.TalosNodeMaintenanceStep,
+	grantExpiresAt time.Time,
+) (drainWriter, error) {
+	progress, err := checkNodeDrainRun(u, node, step)
+	if err != nil {
+		return nil, err
+	}
+	if !e.rec.NodeMaintenance {
+		return nil, fmt.Errorf("%w: %s", errNodeMaintenanceStop, msgNodeMaintenanceDisabled)
+	}
+	liveAuth, err := e.rec.verifyLiveAuthorizationWithWait(runCtx, u, grantExpiresAt)
+	if err != nil {
+		return nil, err
+	}
+	now := e.clock()
+	if !now.Before(liveAuth.expiresAt) {
+		return nil, fmt.Errorf("%w: grant expired before acting as the node-drain identity", errRequestCancelled)
+	}
+	if rem := liveAuth.expiresAt.Sub(now); rem < nodeDrainConfigLifetime+nodeDrainConfigSkewFloor {
+		return nil, fmt.Errorf("%w: remaining grant lifetime (%s) is shorter than %s plus %s skew budget; refusing to act as the node-drain identity",
+			errNodeMaintenanceStop, rem.Truncate(time.Second), nodeDrainConfigLifetime, nodeDrainConfigSkewFloor)
+	}
+	if _, err := e.minter.MintNodeDrainConfig(runCtx, now, liveAuth.expiresAt); err != nil {
+		return nil, err
+	}
+	return &fakeDrainWriter{
+		e:        e,
+		runCtx:   runCtx,
+		u:        u,
+		runUID:   u.UID,
+		kubeNode: drainKubeNodeName(progress),
+		nodeUID:  progress.KubeNodeUID,
+		step:     step,
+		cutoff:   now.Add(nodeDrainConfigLifetime),
+	}, nil
+}
+
+type fakeDrainWriter struct {
+	e        *nmEnv
+	runCtx   context.Context
+	u        *v1alpha1.TalosUpgrade
+	runUID   types.UID
+	kubeNode string
+	nodeUID  types.UID
+	step     v1alpha1.TalosNodeMaintenanceStep
+	cutoff   time.Time
+}
+
+func (w *fakeDrainWriter) checkStep(step v1alpha1.TalosNodeMaintenanceStep) error {
+	if w.step != step {
+		return fmt.Errorf("node-drain writer is bound to %s, not %s", w.step, step)
+	}
+	if err := w.runCtx.Err(); err != nil {
+		return err
+	}
+	if !w.e.clock().Before(w.cutoff) {
+		return errDrainWriterExpired
+	}
+	return nil
+}
+
+func (w *fakeDrainWriter) cordon() error {
+	if err := w.checkStep(v1alpha1.TalosNodeMaintenanceStepCordon); err != nil {
+		return err
+	}
+	var n corev1.Node
+	if err := w.e.rec.APIReader.Get(w.runCtx, client.ObjectKey{Name: w.kubeNode}, &n); err != nil {
+		return err
+	}
+	if n.UID != w.nodeUID {
+		return fmt.Errorf("node %s is no longer the preflight Node", w.kubeNode)
+	}
+	w.e.record("patch " + n.Name)
+	if w.e.patch != nil {
+		if err := w.e.patch(&n); err != nil {
+			return err
+		}
+	}
+	if n.Spec.Unschedulable || n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != "" {
+		return fmt.Errorf("cannot cordon Node %s: already cordoned or marked", w.kubeNode)
+	}
+	n.Spec.Unschedulable = true
+	if n.Annotations == nil {
+		n.Annotations = map[string]string{}
+	}
+	n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] = string(w.runUID)
+	return w.e.fc.Update(w.runCtx, &n)
+}
+
+func (w *fakeDrainWriter) uncordon() error {
+	if err := w.checkStep(v1alpha1.TalosNodeMaintenanceStepUncordon); err != nil {
+		return err
+	}
+	var n corev1.Node
+	if err := w.e.rec.APIReader.Get(w.runCtx, client.ObjectKey{Name: w.kubeNode}, &n); err != nil {
+		return err
+	}
+	if n.UID != w.nodeUID {
+		return fmt.Errorf("node %s is no longer the preflight Node", w.kubeNode)
+	}
+	w.e.record("patch " + n.Name)
+	if w.e.patch != nil {
+		if err := w.e.patch(&n); err != nil {
+			return err
+		}
+	}
+	if !n.Spec.Unschedulable || n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != string(w.runUID) {
+		return fmt.Errorf("cannot uncordon Node %s: not cordoned by this run", w.kubeNode)
+	}
+	n.Spec.Unschedulable = false
+	delete(n.Annotations, v1alpha1.TalosMaintenanceCordonAnnotation)
+	return w.e.fc.Update(w.runCtx, &n)
+}
+
+func (w *fakeDrainWriter) evict(key client.ObjectKey, uid types.UID) error {
+	if err := w.checkStep(v1alpha1.TalosNodeMaintenanceStepDrain); err != nil {
+		return err
+	}
+	var n corev1.Node
+	if err := w.e.rec.APIReader.Get(w.runCtx, client.ObjectKey{Name: w.kubeNode}, &n); err != nil {
+		return err
+	}
+	if !n.Spec.Unschedulable || n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != string(w.runUID) {
+		return fmt.Errorf("cannot evict from Node %s: not cordoned by this run", w.kubeNode)
+	}
+	var p corev1.Pod
+	if err := w.e.rec.APIReader.Get(w.runCtx, key, &p); err != nil {
+		return err
+	}
+	if uid == "" || p.UID != uid || p.Spec.NodeName != w.kubeNode {
+		return fmt.Errorf("%w: pod %s on Node %s", errDrainPodChanged, key, w.kubeNode)
+	}
+	w.e.record("evict " + key.Namespace + "/" + key.Name)
+	if w.e.evict != nil {
+		if err := w.e.evict(&p); err != nil {
+			return err
+		}
+	}
+	return w.e.fc.Delete(w.runCtx, &p)
+}
+
+func (w *fakeDrainWriter) createMigration(key client.ObjectKey, uid types.UID) (*unstructured.Unstructured, error) {
+	if err := w.checkStep(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs); err != nil {
+		return nil, err
+	}
+	m := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"vmiName": key.Name}}}
+	m.SetGroupVersionKind(gvkVMIM)
+	m.SetNamespace(key.Namespace)
+	m.SetGenerateName(nodeDrainMigrationPrefix)
+	m.SetLabels(map[string]string{nodeDrainRunLabel: string(w.runUID), nodeDrainVMILabel: key.Name})
+	m.SetUID(types.UID(fmt.Sprintf("uid-%s-%d", m.GetGenerateName(), len(w.e.recorded()))))
+	if err := w.e.fc.Create(w.runCtx, m); err != nil {
+		return nil, err
+	}
+	w.e.record("create " + m.GetObjectKind().GroupVersionKind().Kind + " " + m.GetNamespace() + "/" + m.GetName())
+	if w.e.onCreate != nil {
+		w.e.onCreate(m)
+	}
+	if w.e.createErr != nil {
+		return nil, w.e.createErr(m)
+	}
+	return m, nil
+}
+
+func (w *fakeDrainWriter) resumeMigration() (*unstructured.Unstructured, error) {
+	return nil, nil
 }
 
 func (e *nmEnv) predicate(_ context.Context, _ *v1alpha1.TalosUpgrade, name v1alpha1.TalosMaintenancePredicateName) (*v1alpha1.TalosMaintenancePredicate, error) {
@@ -1210,14 +1330,14 @@ func TestNodeMaintenanceUncordonNeedsTokenLifetime(t *testing.T) {
 	}
 }
 
-// Without PR 4's drain identity, a run stops before its first Kubernetes
-// write.
+// Without a Kubernetes REST config for PR 4's drain writer, a run stops before
+// its first Kubernetes write.
 func TestNodeMaintenanceWithoutDrainIdentityStops(t *testing.T) {
 	e := newNMEnv(t, nmOpts{})
-	e.rec.NodeDrainMinter = nil
+	e.rec.drainWriterHook = nil
 	e.reconcile()
 	u := e.get()
-	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepCordon || !strings.Contains(u.Status.Message, errNoNodeDrainMinter.Error()) {
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepCordon || !strings.Contains(u.Status.Message, "REST config is required") {
 		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
 	}
 	if n := e.node("cp-1"); n.Spec.Unschedulable || len(e.recorded()) != 0 {
@@ -2076,11 +2196,14 @@ func TestNodeMaintenanceWholeStepDeadlines(t *testing.T) {
 		}
 	})
 
-	t.Run("MintNodeDrainConfig receives step-bounded context", func(t *testing.T) {
+	t.Run("openDrainWriter receives step-bounded context", func(t *testing.T) {
 		pod := ownedPod("apps", "web-0", "cp-1", "ReplicaSet")
 		e := newNMEnv(t, nmOpts{extraObjs: []client.Object{pod}})
 		capMinter := &ctxCapturingMinter{}
-		e.rec.NodeDrainMinter = capMinter
+		e.minter.onMint = func(ctx context.Context, now, exp time.Time) error {
+			_, err := capMinter.MintNodeDrainConfig(ctx, now, exp)
+			return err
+		}
 		started := metav1.NewTime(e.clock().Add(-14*time.Minute - 50*time.Second))
 		e.seed(v1alpha1.TalosNodeMaintenanceStepDrain, true, func(u *v1alpha1.TalosUpgrade) {
 			u.Status.NodeMaintenance.Nodes[0].StepStartedAt = &started
@@ -2246,7 +2369,7 @@ func TestNodeMaintenanceTerminalPathsIncludeRecovery(t *testing.T) {
 func TestNodeMaintenanceRecoveryAndPatchReadback(t *testing.T) {
 	t.Run("Cordon pre-patch refusal says nothing was cordoned", func(t *testing.T) {
 		e := newNMEnv(t, nmOpts{})
-		e.rec.NodeDrainMinter = nil
+		e.rec.drainWriterHook = nil
 		e.seed(v1alpha1.TalosNodeMaintenanceStepCordon, false, nil)
 		e.reconcile()
 		u := e.get()
