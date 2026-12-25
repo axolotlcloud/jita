@@ -60,6 +60,9 @@ type Config struct {
 	// MinMemAvailableGiB requires node_memory_MemAvailable_bytes on every
 	// non-target node to be at least this many GiB. 0 disables the gate.
 	MinMemAvailableGiB int `json:"minMemAvailableGiB,omitempty"`
+	// OSImages lists up to two allowed Node status.nodeInfo.osImage values.
+	// It is used only when the caller does not supply Target.OSImages.
+	OSImages []string `json:"osImages,omitempty"`
 
 	Ceph   *CephConfig   `json:"ceph,omitempty"`
 	CNPG   *CNPGConfig   `json:"cnpg,omitempty"`
@@ -118,7 +121,18 @@ type CephConfig struct {
 	// required: without it a replacement exporter in the same namespace could
 	// silently stand in for the configured cluster.
 	MetricSelector map[string]string `json:"metricSelector"`
+	// PassFlags are the cluster-wide OSD flags the runbook holds for a whole
+	// maintenance pass, for example [noout]. When set, PreDisruption and
+	// Window require exactly these flags, and every predicate accepts the
+	// OSDMAP_FLAGS health warning they raise. Empty keeps the per-host noout
+	// behavior: any cluster flag fails.
+	PassFlags []string `json:"passFlags,omitempty"`
 }
+
+// passFlagAllowlist are the cluster flags ceph.passFlags may name. Each has a
+// ceph_osd_flag_* gauge, and none stops client I/O, recovery, or failure
+// detection.
+var passFlagAllowlist = []string{"nodeep-scrub", "noout", "norebalance", "noscrub"}
 
 // CNPGConfig enables the CloudNativePG gates for every Cluster in the cluster.
 type CNPGConfig struct {
@@ -231,6 +245,13 @@ func (c *Config) Validate() error {
 	if c.MinMemAvailableGiB > 0 && c.Prometheus == nil {
 		return errors.New("minMemAvailableGiB requires prometheus")
 	}
+	if err := validateOSImages(c.OSImages); err != nil {
+		return fmt.Errorf("osImages: %w", err)
+	}
+	if len(c.OSImages) > 1 {
+		c.OSImages = slices.Clone(c.OSImages)
+		slices.Sort(c.OSImages)
+	}
 	if c.Ceph != nil {
 		if err := c.Ceph.validate(c.Prometheus != nil); err != nil {
 			return err
@@ -307,6 +328,15 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func validateOSImages(images []string) error {
+	if len(images) > 2 || (len(images) == 2 && images[0] == images[1]) || slices.ContainsFunc(images, func(image string) bool {
+		return image == "" || strings.TrimSpace(image) != image
+	}) {
+		return fmt.Errorf("%q must contain one or two distinct non-empty values without surrounding whitespace", images)
+	}
+	return nil
+}
+
 func (c *CephConfig) validate(hasPrometheus bool) error {
 	if !hasPrometheus {
 		return errors.New("ceph requires prometheus")
@@ -376,6 +406,20 @@ func (c *CephConfig) validate(hasPrometheus bool) error {
 			return fmt.Errorf("ceph.pools has an empty, padded, too long, or repeated name %q", name)
 		}
 		seenPools[name] = true
+	}
+	if len(c.PassFlags) > len(passFlagAllowlist) {
+		return fmt.Errorf("ceph.passFlags lists more than %d flags", len(passFlagAllowlist))
+	}
+	for i, f := range c.PassFlags {
+		if !slices.Contains(passFlagAllowlist, f) || slices.Contains(c.PassFlags[:i], f) {
+			return fmt.Errorf("ceph.passFlags has an unsupported or repeated flag %q (allowed: %s)", f, strings.Join(passFlagAllowlist, ", "))
+		}
+	}
+	if len(c.PassFlags) == 0 {
+		c.PassFlags = nil
+	} else {
+		c.PassFlags = slices.Clone(c.PassFlags)
+		slices.Sort(c.PassFlags)
 	}
 	sortedPools := slices.Clone(c.Pools)
 	slices.Sort(sortedPools)

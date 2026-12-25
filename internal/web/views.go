@@ -1201,8 +1201,12 @@ func formatMaintenanceConfig(c *maintenance.Config) string {
 		for _, ids := range c.Ceph.OSDs {
 			osds += len(ids)
 		}
-		parts = append(parts, fmt.Sprintf("ceph=%s/%s (%d hosts, %d OSDs, %d mons, pool size %d)",
-			notify.Clean(c.Ceph.Namespace, 63), notify.Clean(c.Ceph.Cluster, 253), len(c.Ceph.OSDs), osds, len(c.Ceph.Mons), c.Ceph.PoolSize))
+		passFlags := ""
+		if len(c.Ceph.PassFlags) > 0 {
+			passFlags = ", pass-wide flags " + notify.Clean(strings.Join(c.Ceph.PassFlags, ","), 100)
+		}
+		parts = append(parts, fmt.Sprintf("ceph=%s/%s (%d hosts, %d OSDs, %d mons, pool size %d%s)",
+			notify.Clean(c.Ceph.Namespace, 63), notify.Clean(c.Ceph.Cluster, 253), len(c.Ceph.OSDs), osds, len(c.Ceph.Mons), c.Ceph.PoolSize, passFlags))
 	}
 	if c.CNPG != nil {
 		parts = append(parts, "cnpg (backup age <= "+c.CNPG.MaxBackupAge.Duration.String()+")")
@@ -1218,6 +1222,9 @@ func formatMaintenanceConfig(c *maintenance.Config) string {
 	}
 	if c.MinMemAvailableGiB > 0 {
 		parts = append(parts, fmt.Sprintf("memory >= %d GiB", c.MinMemAvailableGiB))
+	}
+	if len(c.OSImages) > 0 {
+		parts = append(parts, "allowed OS images="+notify.Clean(strings.Join(c.OSImages, " or "), 300))
 	}
 	parts = append(parts, fmt.Sprintf("%d workloads, %d webhooks, %d node agents, %d VMIs",
 		len(c.Workloads), len(c.Webhooks), len(c.NodeAgents), len(c.LiveMigrateVMIs)))

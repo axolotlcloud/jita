@@ -238,6 +238,9 @@ func TestMaintenancePlanDigestChangesWithConfig(t *testing.T) {
 		"cnpg backups": func(m map[string]any) {
 			m["cnpg"] = map[string]any{"maxBackupAge": "12h"}
 		},
+		"os images": func(m map[string]any) {
+			m["osImages"] = []string{"Talos (v1.11.5)", "Talos (v1.12.1)"}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw := maintenanceGrantConfig(t)
@@ -256,6 +259,39 @@ func TestMaintenancePlanDigestChangesWithConfig(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("ceph pass flags bind their set into the digest", func(t *testing.T) {
+		digest := func(flags ...string) string {
+			t.Helper()
+			raw := maintenanceGrantConfig(t)
+			ceph := map[string]any{
+				"osds":           map[string][]int{"cp-1": {0}},
+				"mons":           map[string]string{"a": "cp-1"},
+				"pools":          []string{"p"},
+				"metricSelector": map[string]string{"cluster": "test"},
+			}
+			if flags != nil {
+				ceph["passFlags"] = flags
+			}
+			raw["maintenance"].(map[string]any)["ceph"] = ceph
+			cfg, err := ParseConfig(maintenanceGrant(t, raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := ComputeUpgradePlan(tu, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return plan.Digest
+		}
+		withFlags := digest("noout", "noscrub")
+		if withFlags == digest() {
+			t.Fatal("adding ceph.passFlags did not change the digest")
+		}
+		if withFlags != digest("noscrub", "noout") {
+			t.Fatal("reordering ceph.passFlags changed the digest")
+		}
+	})
 
 	t.Run("swapping etcd member addresses while preserving address set changes planDigest", func(t *testing.T) {
 		raw := maintenanceGrantConfig(t)
@@ -283,4 +319,14 @@ func TestMaintenancePlanDigestChangesWithConfig(t *testing.T) {
 			t.Fatalf("unexpected EtcdMemberEndpoints: %+v", swappedPlan.EtcdMemberEndpoints)
 		}
 	})
+}
+
+func TestMaintenanceGrantRejectsInvalidOSImages(t *testing.T) {
+	for _, images := range [][]string{{""}, {" "}, {"Talos (v1.11.5) "}, {"same", "same"}, {"a", "b", "c"}} {
+		raw := maintenanceGrantConfig(t)
+		raw["maintenance"].(map[string]any)["osImages"] = images
+		if _, err := ParseConfig(maintenanceGrant(t, raw)); err == nil || !strings.Contains(err.Error(), "osImages") {
+			t.Errorf("ParseConfig with osImages %q = %v, want an osImages error", images, err)
+		}
+	}
 }
