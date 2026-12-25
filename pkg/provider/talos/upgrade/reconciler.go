@@ -1569,6 +1569,9 @@ func (r *Reconciler) markDeletingTerminal(ctx context.Context, u *v1alpha1.Talos
 	default:
 		candidate.Status.Message = "TalosUpgrade deleted before it finished"
 	}
+	if phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		candidate.Status.Message = formatNodeMaintenanceTerminal(u, candidate.Status.Message)
+	}
 	candidate.Status.Phase = phase
 	candidate.Status.CurrentNode = ""
 	candidate.Status.CompletedAt = &now
@@ -4359,6 +4362,11 @@ func (r *Reconciler) callUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade
 	if err != nil {
 		return false, err
 	}
+	if isNodeMaintenance(u) {
+		if err := r.checkOwnCordon(opCtx, nmNode(u)); err != nil {
+			return false, err
+		}
+	}
 	rpcCtx, rpcCancel, err := r.grantDeadlineContext(opCtx, liveAuth.expiresAt)
 	if err != nil {
 		return false, err
@@ -4512,6 +4520,11 @@ func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, n
 	liveAuth, err := r.authorizeRPCBoundary(opCtx, u, nodeIdx, nodeName, endpoint)
 	if err != nil {
 		return false, err
+	}
+	if isNodeMaintenance(u) {
+		if err := r.checkOwnCordon(opCtx, nmNode(u)); err != nil {
+			return false, err
+		}
 	}
 	rpcCtx, rpcCancel, err := r.grantDeadlineContext(opCtx, liveAuth.expiresAt)
 	if err != nil {
@@ -4813,6 +4826,9 @@ func (r *Reconciler) finishTerminal(ctx context.Context, u *v1alpha1.TalosUpgrad
 	}
 	if phase != v1alpha1.TalosUpgradePhaseSucceeded && talos.HasDurableSuccess(u) {
 		return errStaleStatusWrite
+	}
+	if phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		msg = formatNodeMaintenanceTerminal(u, msg)
 	}
 	base := u.Status.DeepCopy()
 	now := metav1.NewTime(r.now())

@@ -93,6 +93,11 @@ type TalosNodeMaintenanceNodeStatus struct {
 	// TalosUpgrade UID.
 	// +optional
 	Marker string `json:"marker,omitempty"`
+	// MigrateVMIs lists the VMIs observed on the target node that Step 2 must
+	// migrate and verify healthy off the node before Cordon.
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	MigrateVMIs []TalosNodeMaintenanceVMI `json:"migrateVMIs,omitempty"`
 	// Migration names the VirtualMachineInstanceMigration this run created
 	// and is waiting on, if any.
 	// +optional
@@ -113,6 +118,18 @@ type TalosNodeMaintenanceNodeStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
 	Message string `json:"message,omitempty"`
+}
+
+// TalosNodeMaintenanceVMI identifies a VirtualMachineInstance that preflight
+// saw on the target node and Step 2 must verify migrated off it before Cordon.
+type TalosNodeMaintenanceVMI struct {
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace"`
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+	// UID is the VMI UID observed when the obligation was recorded.
+	// +optional
+	UID types.UID `json:"uid,omitempty"`
 }
 
 // TalosNodeMaintenanceMigration identifies one VirtualMachineInstanceMigration.

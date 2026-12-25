@@ -136,7 +136,19 @@ func isPatchPreconditionFailure(err error) bool {
 	if apierrors.IsConflict(err) {
 		return true
 	}
-	return apierrors.IsInvalid(err) || (apierrors.IsBadRequest(err) && strings.Contains(err.Error(), "test"))
+	var se *apierrors.StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	st := se.Status()
+	msg := strings.ToLower(st.Message)
+	if strings.Contains(msg, "test operation failed") || strings.Contains(msg, "test failed") {
+		return apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)
+	}
+	// Kubernetes apiserver maps jsonpatch.ErrTestFailed to HTTP 422 Invalid
+	// with no field validation causes and this generic message.
+	return apierrors.IsInvalid(err) && (st.Details == nil || len(st.Details.Causes) == 0) &&
+		strings.Contains(msg, "the server rejected our request due to an error in our request")
 }
 
 func isMirrorPod(p *corev1.Pod) bool {
@@ -174,8 +186,9 @@ func (r *Reconciler) podsOnNode(ctx context.Context, nodeName string) ([]corev1.
 
 // launcherPod is a running virt-launcher Pod and the VMI that owns it.
 type launcherPod struct {
-	pod string
-	vmi talos.NamespacedName
+	pod    string
+	vmi    talos.NamespacedName
+	vmiUID types.UID
 }
 
 func launcherNames(launchers []launcherPod) []string {
@@ -233,8 +246,9 @@ func (r *Reconciler) planDrain(ctx context.Context, nodeName string) (drainPlan,
 		}
 		if ctrl.Kind == "VirtualMachineInstance" && p.DeletionTimestamp == nil {
 			plan.launchers = append(plan.launchers, launcherPod{
-				pod: id,
-				vmi: talos.NamespacedName{Namespace: p.Namespace, Name: ctrl.Name},
+				pod:    id,
+				vmi:    talos.NamespacedName{Namespace: p.Namespace, Name: ctrl.Name},
+				vmiUID: ctrl.UID,
 			})
 			continue
 		}
@@ -279,19 +293,30 @@ func (r *Reconciler) planDrain(ctx context.Context, nodeName string) (drainPlan,
 }
 
 // podUsesLocalPV returns the name of a local PersistentVolume (spec.local)
-// one of p's claims is bound to, or "". hostPath and emptyDir volumes don't
-// count.
+// one of p's claims (including generic ephemeral volumeClaimTemplate claims)
+// is bound to, or "". hostPath and emptyDir volumes don't count.
 func (r *Reconciler) podUsesLocalPV(ctx context.Context, p *corev1.Pod, seen map[string]bool) (string, error) {
 	for _, v := range p.Spec.Volumes {
-		if v.PersistentVolumeClaim == nil {
+		var claimName string
+		var ephemeral bool
+		switch {
+		case v.PersistentVolumeClaim != nil:
+			claimName = v.PersistentVolumeClaim.ClaimName
+		case v.Ephemeral != nil && v.Ephemeral.VolumeClaimTemplate != nil:
+			claimName = p.Name + "-" + v.Name
+			ephemeral = true
+		default:
 			continue
 		}
 		var pvc corev1.PersistentVolumeClaim
-		if err := r.reader().Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: v.PersistentVolumeClaim.ClaimName}, &pvc); err != nil {
+		if err := r.reader().Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: claimName}, &pvc); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return "", fmt.Errorf("read PersistentVolumeClaim %s/%s: %w", p.Namespace, v.PersistentVolumeClaim.ClaimName, err)
+			return "", fmt.Errorf("read PersistentVolumeClaim %s/%s: %w", p.Namespace, claimName, err)
+		}
+		if ephemeral && !metav1.IsControlledBy(&pvc, p) {
+			continue
 		}
 		pvName := pvc.Spec.VolumeName
 		if pvName == "" {
@@ -340,6 +365,15 @@ func listKubeVirt(ctx context.Context, rd client.Reader, gvk schema.GroupVersion
 		return nil, false, fmt.Errorf("list %s: %w", gvk.Kind, err)
 	}
 	return list.Items, true, nil
+}
+
+func (r *Reconciler) getVMI(ctx context.Context, namespace, name string) (*unstructured.Unstructured, error) {
+	var v unstructured.Unstructured
+	v.SetGroupVersionKind(gvkVMI)
+	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &v); err != nil {
+		return nil, err
+	}
+	return &v, nil
 }
 
 // vmisOnNode lists the VMIs KubeVirt places on nodeName that haven't

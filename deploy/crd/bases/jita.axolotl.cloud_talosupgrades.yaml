@@ -1091,6 +1091,31 @@ spec:
                         message:
                           maxLength: 1024
                           type: string
+                        migrateVMIs:
+                          description: |-
+                            MigrateVMIs lists the VMIs observed on the target node that Step 2 must
+                            migrate and verify healthy off the node before Cordon.
+                          items:
+                            description: |-
+                              TalosNodeMaintenanceVMI identifies a VirtualMachineInstance that preflight
+                              saw on the target node and Step 2 must verify migrated off it before Cordon.
+                            properties:
+                              name:
+                                maxLength: 253
+                                type: string
+                              namespace:
+                                maxLength: 63
+                                type: string
+                              uid:
+                                description: UID is the VMI UID observed when the
+                                  obligation was recorded.
+                                type: string
+                            required:
+                            - name
+                            - namespace
+                            type: object
+                          maxItems: 16
+                          type: array
                         migration:
                           description: |-
                             Migration names the VirtualMachineInstanceMigration this run created

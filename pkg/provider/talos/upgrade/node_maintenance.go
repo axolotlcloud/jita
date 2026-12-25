@@ -135,7 +135,7 @@ func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.Talo
 		if nm := u.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 {
 			step = nm.Nodes[0].Step
 		}
-		msg = fmt.Sprintf("%s; the run stopped at step %s with no further writes: %s", msgNodeMaintenanceDisabled, step, stopRecovery(step))
+		msg = formatNodeMaintenanceTerminal(u, msgNodeMaintenanceDisabled)
 		log.FromContext(ctx).Info("stopping a NodeMaintenance run because node maintenance is disabled",
 			"name", u.Name, "namespace", u.Namespace, "step", step)
 	}

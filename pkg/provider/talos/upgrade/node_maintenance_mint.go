@@ -80,7 +80,12 @@ func (r *Reconciler) mintNodeDrainClient(ctx context.Context, u *v1alpha1.TalosU
 	if r.NodeDrainMinter == nil {
 		return nil, fmt.Errorf("%w: %w", errNodeMaintenanceStop, errNoNodeDrainMinter)
 	}
-	cfg, err := r.NodeDrainMinter.MintNodeDrainConfig(ctx, now, auth.expiresAt)
+	mintCtx, cancel, err := r.stepCallContext(ctx, 0, time.Time{}, auth.expiresAt)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	cfg, err := r.NodeDrainMinter.MintNodeDrainConfig(mintCtx, now, auth.expiresAt)
 	if err != nil {
 		return nil, fmt.Errorf("mint node-drain token: %w", err)
 	}
