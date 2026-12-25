@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -304,36 +305,25 @@ func TestNodeMaintenanceEnvtest(t *testing.T) {
 
 	// A deleted run that is non-terminal and unfenced ends Cancelled before its
 	// finalizer goes; removing the finalizer first is denied by the policy and
-	// would leave the object Terminating and Running for good. This release
-	// refuses NodeMaintenance before reconcileDeleting, so call it directly,
-	// as the release that runs maintenance will.
-	t.Run("deleting unfenced run", func(t *testing.T) {
+	// would leave the object Terminating and Running for good. Such a run can
+	// only come from a newer release, so this release's refusal must still end
+	// it, through the public reconcile path and with either flag setting,
+	// without dispatching or undoing anything: a fenced run keeps its finalizer
+	// and status, and a cordoned Node keeps its marker.
+	t.Run("deleting run", func(t *testing.T) {
 		done := metav1.NewTime(time.Now().Truncate(time.Second))
-		for _, tc := range []struct {
-			name   string
-			status v1alpha1.TalosUpgradeStatus
-			want   v1alpha1.TalosUpgradePhase
-			node   v1alpha1.TalosUpgradeNodePhase
-		}{
-			{"authorized", v1alpha1.TalosUpgradeStatus{
-				Phase: v1alpha1.TalosUpgradePhaseAuthorized,
-				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhasePending}},
-			}, v1alpha1.TalosUpgradePhaseCancelled, v1alpha1.TalosNodePhaseSkipped},
-			{"running", v1alpha1.TalosUpgradeStatus{
-				Phase: v1alpha1.TalosUpgradePhaseRunning,
-				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhasePending}},
-			}, v1alpha1.TalosUpgradePhaseCancelled, v1alpha1.TalosNodePhaseSkipped},
-			// All work finished and only the terminal write was lost.
-			{"done", v1alpha1.TalosUpgradeStatus{
-				Phase: v1alpha1.TalosUpgradePhaseRunning,
-				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseSucceeded, DispatchedAt: &done}},
-				NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{
-					{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDone},
-				}},
-			}, v1alpha1.TalosUpgradePhaseSucceeded, v1alpha1.TalosNodePhaseSucceeded},
-		} {
-			phase := tc.name
-			u := newTU("deleting-"+tc.name, nil)
+		marked := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "cp-1", Annotations: map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: "newer-release-run"}},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+		}
+		if err := admin.Create(ctx, marked); err != nil {
+			t.Fatal(err)
+		}
+		nodeRV := marked.ResourceVersion
+
+		create := func(name string, status v1alpha1.TalosUpgradeStatus) *v1alpha1.TalosUpgrade {
+			t.Helper()
+			u := newTU(name, nil)
 			if err := requester.Create(ctx, u); err != nil {
 				t.Fatal(err)
 			}
@@ -346,7 +336,7 @@ func TestNodeMaintenanceEnvtest(t *testing.T) {
 			if err := provider.Patch(ctx, &cur, client.MergeFrom(base)); err != nil {
 				t.Fatal(err)
 			}
-			cur.Status = tc.status
+			cur.Status = status
 			if err := provider.Status().Update(ctx, &cur); err != nil {
 				t.Fatal(err)
 			}
@@ -357,20 +347,93 @@ func TestNodeMaintenanceEnvtest(t *testing.T) {
 				t.Fatal(err)
 			}
 			if cur.DeletionTimestamp.IsZero() {
-				t.Fatalf("%s: deletion did not wait for the finalizer", phase)
+				t.Fatalf("%s: deletion did not wait for the finalizer", name)
+			}
+			return &cur
+		}
+
+		for _, enabled := range []bool{false, true} {
+			rec := &statusRecorder{Client: provider}
+			cluster := &fakeTalosCluster{}
+			r := &Reconciler{Client: rec, APIReader: provider, ClientFactory: cluster, NodeMaintenance: enabled}
+			defer func() {
+				if roles := cluster.rolesUsed(); len(roles) != 0 {
+					t.Errorf("enabled=%v: minted Talos clients: %v", enabled, roles)
+				}
+			}()
+			reconcile := func(u *v1alpha1.TalosUpgrade) {
+				t.Helper()
+				res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(u)})
+				if err != nil || res.RequeueAfter != 0 {
+					t.Fatalf("enabled=%v %s: Reconcile = %+v, %v", enabled, u.Name, res, err)
+				}
+			}
+			suffix := map[bool]string{false: "-off", true: "-on"}[enabled]
+
+			for _, tc := range []struct {
+				name   string
+				status v1alpha1.TalosUpgradeStatus
+				want   v1alpha1.TalosUpgradePhase
+				node   v1alpha1.TalosUpgradeNodePhase
+			}{
+				{"authorized", v1alpha1.TalosUpgradeStatus{
+					Phase: v1alpha1.TalosUpgradePhaseAuthorized,
+					Nodes: []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhasePending}},
+				}, v1alpha1.TalosUpgradePhaseCancelled, v1alpha1.TalosNodePhaseSkipped},
+				// Started by a newer release: cordoned and drained, not yet
+				// dispatched.
+				{"running", v1alpha1.TalosUpgradeStatus{
+					Phase: v1alpha1.TalosUpgradePhaseRunning,
+					Nodes: []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhasePending}},
+					NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{
+						{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepWindow, Marker: "newer-release-run"},
+					}},
+				}, v1alpha1.TalosUpgradePhaseCancelled, v1alpha1.TalosNodePhaseSkipped},
+				// All work finished and only the terminal write was lost.
+				{"done", v1alpha1.TalosUpgradeStatus{
+					Phase: v1alpha1.TalosUpgradePhaseRunning,
+					Nodes: []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseSucceeded, DispatchedAt: &done}},
+					NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{
+						{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDone},
+					}},
+				}, v1alpha1.TalosUpgradePhaseSucceeded, v1alpha1.TalosNodePhaseSucceeded},
+			} {
+				u := create("deleting-"+tc.name+suffix, tc.status)
+				reconcile(u)
+				var gone v1alpha1.TalosUpgrade
+				if err := admin.Get(ctx, client.ObjectKeyFromObject(u), &gone); !apierrors.IsNotFound(err) {
+					t.Errorf("enabled=%v %s: still present (phase %s, finalizers %v): %v", enabled, tc.name, gone.Status.Phase, gone.Finalizers, err)
+				}
+				st, ok := rec.last(u.Name)
+				if !ok || st.Phase != tc.want || st.CompletedAt == nil || len(st.Nodes) != 1 || st.Nodes[0].Phase != tc.node {
+					t.Errorf("enabled=%v %s: last status phase %q (written %v, nodes %+v), want %s with node %s", enabled, tc.name, st.Phase, ok, st.Nodes, tc.want, tc.node)
+				}
 			}
 
-			r := &Reconciler{Client: provider, APIReader: provider}
-			res, err := r.reconcileDeleting(ctx, &cur)
-			if err != nil || res.RequeueAfter != 0 {
-				t.Fatalf("%s: reconcileDeleting = %+v, %v", phase, res, err)
+			// A fenced run keeps its finalizer and record for ClearFence.
+			fenced := create("deleting-fenced"+suffix, v1alpha1.TalosUpgradeStatus{
+				Phase: v1alpha1.TalosUpgradePhaseRunning,
+				Nodes: []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseRebooting, DispatchedAt: &done}},
+				NodeMaintenance: &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{
+					{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDispatch, Marker: "newer-release-run"},
+				}},
+			})
+			reconcile(fenced)
+			var after v1alpha1.TalosUpgrade
+			if err := admin.Get(ctx, client.ObjectKeyFromObject(fenced), &after); err != nil {
+				t.Fatalf("enabled=%v: fenced run removed: %v", enabled, err)
 			}
-			if cur.Status.Phase != tc.want || cur.Status.CompletedAt == nil || cur.Status.Nodes[0].Phase != tc.node {
-				t.Errorf("%s: status = %+v, want %s with node %s", phase, cur.Status, tc.want, tc.node)
+			if after.ResourceVersion != fenced.ResourceVersion || !slices.Contains(after.Finalizers, MaintenanceFinalizer) {
+				t.Errorf("enabled=%v: fenced run written: phase %s, finalizers %v", enabled, after.Status.Phase, after.Finalizers)
 			}
-			if err := admin.Get(ctx, client.ObjectKeyFromObject(u), &v1alpha1.TalosUpgrade{}); !apierrors.IsNotFound(err) {
-				t.Errorf("%s: object still present after its finalizer should have gone: %v", phase, err)
-			}
+		}
+
+		var node corev1.Node
+		if err := admin.Get(ctx, client.ObjectKeyFromObject(marked), &node); err != nil {
+			t.Fatal(err)
+		}
+		if node.ResourceVersion != nodeRV || !node.Spec.Unschedulable || node.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != "newer-release-run" {
+			t.Errorf("cordoned Node changed: unschedulable=%v annotations=%v", node.Spec.Unschedulable, node.Annotations)
 		}
 	})
 
@@ -403,4 +466,43 @@ func TestNodeMaintenanceEnvtest(t *testing.T) {
 			}
 		}
 	})
+}
+
+// statusRecorder keeps the last status written for each TalosUpgrade, so a
+// test can read the terminal status of an object its finalizer removal let go.
+type statusRecorder struct {
+	client.Client
+	mu       sync.Mutex
+	statuses map[string]v1alpha1.TalosUpgradeStatus
+}
+
+func (s *statusRecorder) Status() client.SubResourceWriter {
+	return &recordingStatusWriter{SubResourceWriter: s.Client.Status(), rec: s}
+}
+
+func (s *statusRecorder) last(name string) (v1alpha1.TalosUpgradeStatus, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.statuses[name]
+	return st, ok
+}
+
+type recordingStatusWriter struct {
+	client.SubResourceWriter
+	rec *statusRecorder
+}
+
+func (w *recordingStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if err := w.SubResourceWriter.Update(ctx, obj, opts...); err != nil {
+		return err
+	}
+	if tu, ok := obj.(*v1alpha1.TalosUpgrade); ok {
+		w.rec.mu.Lock()
+		defer w.rec.mu.Unlock()
+		if w.rec.statuses == nil {
+			w.rec.statuses = map[string]v1alpha1.TalosUpgradeStatus{}
+		}
+		w.rec.statuses[tu.Name] = *tu.Status.DeepCopy()
+	}
+	return nil
 }

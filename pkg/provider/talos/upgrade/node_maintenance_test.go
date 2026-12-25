@@ -124,7 +124,7 @@ func TestNodeMaintenanceRefusedWhileDisabled(t *testing.T) {
 }
 
 // The refusal leaves alone any object it can't have started: terminal,
-// deleting, or started by a newer release. A backout must keep that run's
+// fenced, or started by a newer release. A backout must keep that run's
 // fence, finalizers, and status.
 func TestNodeMaintenanceRefusalLeavesOtherObjectsAlone(t *testing.T) {
 	now := metav1.Now()
@@ -144,8 +144,11 @@ func TestNodeMaintenanceRefusalLeavesOtherObjectsAlone(t *testing.T) {
 	dispatched.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseRebooting, DispatchedAt: &now}}
 	stepped := mk("stepped", v1alpha1.TalosUpgradePhaseAuthorized)
 	stepped.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{}
-	deleting := mk("deleting", v1alpha1.TalosUpgradePhaseAuthorized)
+	// A deleted run keeps a fence for ClearFence. Unfenced, it ends and loses
+	// its finalizer (TestNodeMaintenanceEnvtest "deleting run").
+	deleting := mk("deleting", v1alpha1.TalosUpgradePhaseRunning)
 	deleting.DeletionTimestamp = &now
+	deleting.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseRebooting, DispatchedAt: &now}}
 	// NodeMaintenance never touches the legacy finalizer.
 	legacy := mk("legacy", v1alpha1.TalosUpgradePhaseFailed)
 	legacy.Finalizers = []string{TalosUpgradeFinalizer}

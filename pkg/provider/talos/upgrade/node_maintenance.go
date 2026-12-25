@@ -77,10 +77,12 @@ func (r *Reconciler) checkNodeMaintenanceAdmission(ctx context.Context) error {
 }
 
 // refuseNodeMaintenance ends a NodeMaintenance TalosUpgrade Failed before any
-// Talos or Kubernetes write. Its only write is this object's status. It never
-// touches finalizers, and it leaves terminal, deleting, and already started
-// objects as they are, so a backout from a release that runs maintenance
-// keeps that run's fence and record.
+// Talos or Kubernetes write. It writes only this object: its status, and
+// MaintenanceFinalizer once the object is terminal and unfenced. It leaves
+// terminal, fenced, and already started objects as they are, so a backout
+// from a release that runs maintenance keeps that run's fence and record. A
+// deleted, unfenced object that holds MaintenanceFinalizer ends Cancelled and
+// loses the finalizer, so it can't stay Terminating.
 func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
 	if u.Status.Phase.IsTerminal() {
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
@@ -97,6 +99,15 @@ func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.Talo
 		return ctrl.Result{}, nil
 	}
 	if !u.DeletionTimestamp.IsZero() {
+		// A deleted run from a newer release that holds its finalizer but no
+		// fence ends Cancelled, then drops the finalizer: the policy keeps it
+		// while non-terminal, so leaving it would strand the object. Nothing is
+		// dispatched or undone; a fenced run and any cordon marker stay.
+		if controllerutil.ContainsFinalizer(u, MaintenanceFinalizer) && !talos.HasActiveFence(u) {
+			log.FromContext(ctx).Info("ending a deleted, unfenced NodeMaintenance run before removing its finalizer; this release does not run node maintenance",
+				"name", u.Name, "namespace", u.Namespace, "phase", u.Status.Phase)
+			return r.reconcileDeleting(ctx, u)
+		}
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 		return ctrl.Result{}, nil
 	}
