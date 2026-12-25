@@ -94,7 +94,7 @@ var secretSentinels = []string{
 	"SENTINEL-kubelet-arg",
 }
 
-// secretFixture is a Talos v1.10-style control-plane config with a value in
+// secretFixture is a Talos v1.11-style control-plane config with a value in
 // every field that Talos redacts, plus free-form fields that can carry secrets.
 func secretFixture() string {
 	return fmt.Sprintf(`version: v1alpha1
@@ -136,7 +136,7 @@ machine:
         https_proxy: http://user:SENTINEL-proxy-password@proxy:3128
     install:
         disk: /dev/sda
-        image: ghcr.io/siderolabs/installer:v1.10.9
+        image: ghcr.io/siderolabs/installer:v1.11.6
     registries:
         config:
             registry.example.com:
@@ -973,15 +973,16 @@ func testPreview(ar *v1alpha1.AccessRequest, got *ConfigPatchCandidate) *v1alpha
 		AccessRequestUID:  ar.UID,
 		Node:              "cp-1",
 		Endpoint:          "10.0.0.11:50000",
-		TalosVersion:      "v1.10.9",
-		NodeIdentity:      "cp-1",
-		HardwareUUID:      "uuid-cp-1",
-		BaselineSHA256:    got.BaselineSHA256,
-		CandidateSHA256:   got.CandidateSHA256,
-		Changes:           got.Changes,
-		Revision:          "rev-1",
-		GatheredAt:        metav1.NewTime(at),
-		ValidUntil:        metav1.NewTime(at.Add(ConfigPatchPreviewTTL)),
+		TalosVersion:      "v1.11.6",
+		NodeEvidenceSHA256: ConfigPatchNodeEvidenceSHA256(ConfigPatchNodeEvidence{
+			TalosVersion: "v1.11.6", Hostname: "cp-1", HardwareUUID: "uuid-cp-1", BootProof: "boot-time:1700000000",
+		}, []byte("raw-config")),
+		BaselineSHA256:  got.BaselineSHA256,
+		CandidateSHA256: got.CandidateSHA256,
+		Changes:         got.Changes,
+		Revision:        "rev-1",
+		GatheredAt:      metav1.NewTime(at),
+		ValidUntil:      metav1.NewTime(at.Add(ConfigPatchPreviewTTL)),
 	}
 }
 
@@ -1028,7 +1029,7 @@ func TestConfigPatchPlanDigestStable(t *testing.T) {
 		t.Fatalf("reordered grant config changed the digest: %s, %v", d, err)
 	}
 	// Pin the canonical form so refactors can't silently change it.
-	const golden = "sha256:bd0d74e3ebf7065f7b8c781d5011adda4a6f4a17507b1f776fe3de97bf7b6c81"
+	const golden = "sha256:33bc33b471c87bb08ed3b0254c67623fa47bab4bc846ab20b9755c7770b0af45"
 	if digest != golden {
 		t.Errorf("canonical digest changed: got %s, want %s", digest, golden)
 	}
@@ -1062,11 +1063,16 @@ func TestConfigPatchPlanDigestStable(t *testing.T) {
 		"gathered at": func(_ *v1alpha1.TalosUpgrade, _ *v1alpha1.AccessRequest, _ *v1alpha1.AccessCatalog, p *v1alpha1.TalosConfigPatchPreview) {
 			p.GatheredAt = metav1.NewTime(p.GatheredAt.Add(time.Second))
 		},
-		"hardware UUID": func(_ *v1alpha1.TalosUpgrade, _ *v1alpha1.AccessRequest, _ *v1alpha1.AccessCatalog, p *v1alpha1.TalosConfigPatchPreview) {
-			p.HardwareUUID = "uuid-other"
+		"node evidence": func(_ *v1alpha1.TalosUpgrade, _ *v1alpha1.AccessRequest, _ *v1alpha1.AccessCatalog, p *v1alpha1.TalosConfigPatchPreview) {
+			p.NodeEvidenceSHA256 = ConfigPatchNodeEvidenceSHA256(ConfigPatchNodeEvidence{
+				TalosVersion: "v1.11.6", Hostname: "cp-1", HardwareUUID: "uuid-other", BootProof: "boot-time:1700000000",
+			}, []byte("raw-config"))
 		},
 		"talos version": func(_ *v1alpha1.TalosUpgrade, _ *v1alpha1.AccessRequest, _ *v1alpha1.AccessCatalog, p *v1alpha1.TalosConfigPatchPreview) {
 			p.TalosVersion = "v1.11.0"
+		},
+		"valid until": func(_ *v1alpha1.TalosUpgrade, _ *v1alpha1.AccessRequest, _ *v1alpha1.AccessCatalog, p *v1alpha1.TalosConfigPatchPreview) {
+			p.ValidUntil = metav1.NewTime(p.ValidUntil.Add(-time.Minute))
 		},
 		"catalog UID": func(_ *v1alpha1.TalosUpgrade, _ *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, _ *v1alpha1.TalosConfigPatchPreview) {
 			ac.UID = "catalog-uid-2"
@@ -1201,5 +1207,98 @@ func TestConfigPatchIsPreviewOnly(t *testing.T) {
 	twoNodes.Spec.Nodes = []string{"cp-1", "cp-2"}
 	if err := ValidateUpgradeBinding(twoNodes, ar, cfg, ""); err == nil {
 		t.Fatal("ConfigPatch with two nodes accepted")
+	}
+}
+
+// TestConfigPatchNodeEvidenceIsPrivate: node-reported strings reach status
+// only as a normalized version and a commitment that also covers the whole
+// raw config.
+func TestConfigPatchNodeEvidenceIsPrivate(t *testing.T) {
+	for _, tag := range []string{"v1.11.6", "v1.10.9", "v0.0.0", "v12.345.6789"} {
+		if got, err := NormalizeConfigPatchTalosVersion(tag); err != nil || got != tag {
+			t.Errorf("NormalizeConfigPatchTalosVersion(%q) = %q, %v", tag, got, err)
+		}
+	}
+	const canary = "SENTINEL-version"
+	for _, tag := range []string{"", "1.11.6", "v1.11", "v1.11.6-alpha.1", "v1.11.6+build", "v01.11.6", "v1.11.6\n", " v1.11.6", "v1.11.6-" + canary, "v12345.0.0"} {
+		got, err := NormalizeConfigPatchTalosVersion(tag)
+		if err == nil || got != "" {
+			t.Errorf("NormalizeConfigPatchTalosVersion(%q) = %q, %v; want a refusal", tag, got, err)
+		}
+		if err != nil && strings.Contains(err.Error(), canary) {
+			t.Errorf("refusal echoes the reported version: %v", err)
+		}
+	}
+
+	base := ConfigPatchNodeEvidence{TalosVersion: "v1.11.6", Hostname: "cp-1", HardwareUUID: "uuid-cp-1", BootProof: "boot-time:1700000000"}
+	raw := []byte("machine: {}\n")
+	want := ConfigPatchNodeEvidenceSHA256(base, raw)
+	if !sha256DigestRe.MatchString(want) || ConfigPatchNodeEvidenceSHA256(base, raw) != want {
+		t.Fatalf("commitment %q is not a deterministic sha256:<hex>", want)
+	}
+	for name, ev := range map[string]ConfigPatchNodeEvidence{
+		"hostname":       {TalosVersion: "v1.11.6", Hostname: "cp-2", HardwareUUID: "uuid-cp-1", BootProof: "boot-time:1700000000"},
+		"hardware UUID":  {TalosVersion: "v1.11.6", Hostname: "cp-1", HardwareUUID: "uuid-cp-2", BootProof: "boot-time:1700000000"},
+		"version":        {TalosVersion: "v1.11.5", Hostname: "cp-1", HardwareUUID: "uuid-cp-1", BootProof: "boot-time:1700000000"},
+		"boot proof":     {TalosVersion: "v1.11.6", Hostname: "cp-1", HardwareUUID: "uuid-cp-1", BootProof: "boot-time:1700000001"},
+		"field boundary": {TalosVersion: "v1.11.6", Hostname: "cp-1uuid", HardwareUUID: "-cp-1", BootProof: "boot-time:1700000000"},
+	} {
+		if ConfigPatchNodeEvidenceSHA256(ev, raw) == want {
+			t.Errorf("%s did not change the commitment", name)
+		}
+	}
+	if ConfigPatchNodeEvidenceSHA256(base, []byte("machine: {a: b}\n")) == want {
+		t.Error("the raw config did not change the commitment")
+	}
+	if strings.Contains(want, "cp-1") || strings.Contains(want, "uuid") {
+		t.Errorf("commitment %q contains evidence text", want)
+	}
+}
+
+// TestConfigPatchPreviewValidityWindow: validUntil may be capped below the
+// TTL (at the pending deadline) but never extended past it, and malformed
+// node evidence never yields a digest.
+func TestConfigPatchPreviewValidityWindow(t *testing.T) {
+	_, cfg := mustConfigPatchConfig(t)
+	tu, ar, ac := configPatchObjects(t)
+	got, err := PreviewConfigPatch([]byte(withVerbosity(secretFixture(), `"2"`)), tu.Spec.ConfigPatch, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish := func(p *v1alpha1.TalosConfigPatchPreview) error {
+		d, err := ConfigPatchPlanDigest(tu, ar, ac, p)
+		if err != nil {
+			return err
+		}
+		p.PlanDigest = d
+		tu.Status.ConfigPatch = p
+		return CheckConfigPatchPreview(tu, ar, ac)
+	}
+	capped := testPreview(ar, got)
+	capped.ValidUntil = metav1.NewTime(capped.GatheredAt.Add(time.Minute))
+	if err := publish(capped); err != nil {
+		t.Fatalf("a preview capped at the pending deadline does not verify: %v", err)
+	}
+	for name, mutate := range map[string]func(*v1alpha1.TalosConfigPatchPreview){
+		"past the TTL": func(p *v1alpha1.TalosConfigPatchPreview) {
+			p.ValidUntil = metav1.NewTime(p.GatheredAt.Add(ConfigPatchPreviewTTL + time.Second))
+		},
+		"not after gathered": func(p *v1alpha1.TalosConfigPatchPreview) { p.ValidUntil = p.GatheredAt },
+	} {
+		p := testPreview(ar, got)
+		mutate(p)
+		if err := publish(p); err == nil {
+			t.Errorf("%s: preview verifies", name)
+		}
+	}
+	for name, mutate := range map[string]func(*v1alpha1.TalosConfigPatchPreview){
+		"raw hostname as evidence": func(p *v1alpha1.TalosConfigPatchPreview) { p.NodeEvidenceSHA256 = "cp-1" },
+		"suffixed version":         func(p *v1alpha1.TalosConfigPatchPreview) { p.TalosVersion = "v1.11.6-SENTINEL" },
+	} {
+		p := testPreview(ar, got)
+		mutate(p)
+		if _, err := ConfigPatchPlanDigest(tu, ar, ac, p); err == nil {
+			t.Errorf("%s: digest computed over malformed node evidence", name)
+		}
 	}
 }

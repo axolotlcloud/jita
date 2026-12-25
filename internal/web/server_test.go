@@ -3691,29 +3691,35 @@ func configPatchWebFixture(t *testing.T, endpoint string) (*v1alpha1.AccessCatal
 }
 
 // publishTestPreview sets a preview on tu whose digest is computed over
-// exactly the given change, gathered at "at".
-func publishTestPreview(t *testing.T, ac *v1alpha1.AccessCatalog, tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest, change v1alpha1.TalosConfigPatchChange, at time.Time) {
+// exactly the given change, gathered at "at". before runs on the preview
+// before the digest is computed, after runs on it afterward (to tamper).
+func publishTestPreview(t *testing.T, ac *v1alpha1.AccessCatalog, tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest, change v1alpha1.TalosConfigPatchChange, at time.Time, edits ...func(before, after *v1alpha1.TalosConfigPatchPreview)) {
 	t.Helper()
 	p := &v1alpha1.TalosConfigPatchPreview{
-		AccessRequestName: ar.Name,
-		AccessRequestUID:  ar.UID,
-		Node:              "cp-1",
-		Endpoint:          "10.0.0.1:50000",
-		TalosVersion:      "v1.10.9",
-		NodeIdentity:      "cp-1",
-		HardwareUUID:      "uuid-cp-1",
-		BaselineSHA256:    "sha256:" + strings.Repeat("a", 64),
-		CandidateSHA256:   "sha256:" + strings.Repeat("b", 64),
-		Changes:           []v1alpha1.TalosConfigPatchChange{change},
-		Revision:          "rev-1",
-		GatheredAt:        metav1.NewTime(at),
-		ValidUntil:        metav1.NewTime(at.Add(talos.ConfigPatchPreviewTTL)),
+		AccessRequestName:  ar.Name,
+		AccessRequestUID:   ar.UID,
+		Node:               "cp-1",
+		Endpoint:           "10.0.0.1:50000",
+		TalosVersion:       "v1.11.6",
+		NodeEvidenceSHA256: "sha256:" + strings.Repeat("c", 64),
+		BaselineSHA256:     "sha256:" + strings.Repeat("a", 64),
+		CandidateSHA256:    "sha256:" + strings.Repeat("b", 64),
+		Changes:            []v1alpha1.TalosConfigPatchChange{change},
+		Revision:           "rev-1",
+		GatheredAt:         metav1.NewTime(at),
+		ValidUntil:         metav1.NewTime(at.Add(talos.ConfigPatchPreviewTTL)),
+	}
+	for _, edit := range edits {
+		edit(p, nil)
 	}
 	digest, err := talos.ConfigPatchPlanDigest(tu, ar, ac, p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	p.PlanDigest = digest
+	for _, edit := range edits {
+		edit(nil, p)
+	}
 	tu.Status = v1alpha1.TalosUpgradeStatus{Phase: v1alpha1.TalosUpgradePhaseWaitingForApproval, ConfigPatch: p}
 }
 
@@ -3731,7 +3737,9 @@ func TestTalosConfigPatchPreviewIsShownButNotApprovable(t *testing.T) {
 	for _, want := range []string{
 		"preview-only",
 		"/cluster/scheduler/extraArgs/v: 2 -&gt; 3",
-		"uuid-cp-1",
+		"cp-1 (10.0.0.1:50000)",
+		"v1.11.6",
+		"sha256:" + strings.Repeat("c", 64),
 		"sha256:" + strings.Repeat("a", 64),
 		tu.Status.ConfigPatch.PlanDigest,
 	} {
@@ -3759,12 +3767,62 @@ func TestTalosConfigPatchPreviewWebShowsOnlyVerifiedValues(t *testing.T) {
 	const canary = "SENTINEL-web-canary"
 	const stale = "stale or no longer matches"
 	canaryValue := canary
+	withheld := v1alpha1.TalosConfigPatchChange{
+		Path: "/cluster/scheduler/extraArgs/v", Op: v1alpha1.TalosConfigPatchReplace,
+		OldValueState: v1alpha1.TalosConfigPatchOldValueWithheld, NewValue: "3",
+	}
 	for name, tc := range map[string]struct {
 		endpoint string
 		change   v1alpha1.TalosConfigPatchChange
 		at       time.Time
+		edit     func(before, after *v1alpha1.TalosConfigPatchPreview)
+		catalog  func(ac *v1alpha1.AccessCatalog)
 		want     string
 	}{
+		// A node-reported version is shown only in normalized form; any
+		// other string in status is never rendered.
+		"canary in the reported Talos version": {
+			change: withheld,
+			at:     testNow.Add(-time.Minute),
+			edit: func(_, after *v1alpha1.TalosConfigPatchPreview) {
+				if after != nil {
+					after.TalosVersion = "v1.11.6-" + canary
+				}
+			},
+			want: stale,
+		},
+		"validUntil capped at the pending deadline": {
+			change: withheld,
+			at:     testNow.Add(-time.Minute),
+			edit: func(before, _ *v1alpha1.TalosConfigPatchPreview) {
+				if before != nil {
+					before.ValidUntil = metav1.NewTime(testNow.Add(time.Minute))
+				}
+			},
+			want: "/cluster/scheduler/extraArgs/v: (current value withheld) -&gt; 3",
+		},
+		"validUntil past the preview TTL": {
+			change: withheld,
+			at:     testNow.Add(-time.Minute),
+			edit: func(before, _ *v1alpha1.TalosConfigPatchPreview) {
+				if before != nil {
+					before.ValidUntil = metav1.NewTime(before.GatheredAt.Add(talos.ConfigPatchPreviewTTL + time.Second))
+				}
+			},
+			want: stale,
+		},
+		"requester no longer matches its subject entry": {
+			change: withheld,
+			at:     testNow.Add(-time.Minute),
+			catalog: func(ac *v1alpha1.AccessCatalog) {
+				for i := range ac.Spec.Subjects {
+					if ac.Spec.Subjects[i].Name == "build-agent" {
+						ac.Spec.Subjects[i].When = []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:someone-else"}}}
+					}
+				}
+			},
+			want: "no longer matches its subject entry",
+		},
 		"withheld old value": {
 			change: v1alpha1.TalosConfigPatchChange{
 				Path: "/cluster/scheduler/extraArgs/v", Op: v1alpha1.TalosConfigPatchReplace,
@@ -3801,10 +3859,17 @@ func TestTalosConfigPatchPreviewWebShowsOnlyVerifiedValues(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ac, ap, tu, ar := configPatchWebFixture(t, "10.0.0.1:50000")
-			publishTestPreview(t, ac, tu, ar, tc.change, tc.at)
+			var edits []func(before, after *v1alpha1.TalosConfigPatchPreview)
+			if tc.edit != nil {
+				edits = append(edits, tc.edit)
+			}
+			publishTestPreview(t, ac, tu, ar, tc.change, tc.at, edits...)
 			if tc.endpoint != "" {
 				remapped, _, _, _ := configPatchWebFixture(t, tc.endpoint)
 				ac = remapped
+			}
+			if tc.catalog != nil {
+				tc.catalog(ac)
 			}
 			e := newTestEnv(t, ac, testAccessProvider(), ap, tu, ar)
 			erin := e.session("sub-erin", time.Minute)
@@ -3815,7 +3880,7 @@ func TestTalosConfigPatchPreviewWebShowsOnlyVerifiedValues(t *testing.T) {
 			if strings.Contains(detail, "SENTINEL") {
 				t.Fatal("detail page shows an unvetted old value")
 			}
-			if tc.want == stale && strings.Contains(detail, "-&gt; 3") {
+			if tc.want != "" && !strings.Contains(tc.want, "-&gt;") && strings.Contains(detail, "-&gt; 3") {
 				t.Fatal("detail page shows changes from a preview that doesn't verify")
 			}
 		})

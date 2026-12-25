@@ -511,10 +511,12 @@ const (
 	rpcOpUpgradeK8s             rpcOperation = "UpgradeK8s"
 	rpcOpUpgradeK8sManifestSync rpcOperation = "UpgradeK8s(manifest-sync)"
 	// rpcOpConfigPatchPreview reads one node's version, identity, boot proof,
-	// and active machine config, and nothing else. Every call must name
-	// exactly one target node. It never allows ApplyConfiguration, including
-	// dry runs: on Talos
-	// v1.10 and v1.11 even a dry-run ApplyConfiguration cancels a pending
+	// and active machine config, and nothing else. No call may carry node or
+	// nodes routing metadata, so apid on the pinned endpoint serves each read
+	// itself instead of forwarding it over a connection jita doesn't see.
+	// Every call is unary and each COSI Get names one exact resource. It
+	// never allows ApplyConfiguration, including dry runs: on Talos v1.10
+	// through v1.11.6 even a dry-run ApplyConfiguration cancels a pending
 	// TRY-mode rollback before it checks dry_run.
 	rpcOpConfigPatchPreview rpcOperation = "ConfigPatch(preview)"
 )
@@ -666,6 +668,21 @@ func extractTargetNodeHosts(ctx context.Context) []string {
 	return hosts
 }
 
+// hasNodeRoutingMetadata reports whether ctx carries Talos node or nodes
+// routing metadata, even with empty values.
+func hasNodeRoutingMetadata(ctx context.Context) bool {
+	md, ok := metadata.FromOutgoingContext(ctx)
+	return ok && (len(md.Get("node")) > 0 || len(md.Get("nodes")) > 0)
+}
+
+// configPatchPreviewCOSIIDs is the one resource ID a preview may Get for
+// each allowed COSI type.
+var configPatchPreviewCOSIIDs = map[cosiResourceKey]string{
+	{taloscfg.NamespaceName, taloscfg.MachineConfigType}:   taloscfg.ActiveID,
+	{talosruntime.NamespaceName, talosruntime.BootIDType}:  talosruntime.BootIDID,
+	{taloshw.NamespaceName, taloshw.SystemInformationType}: taloshw.SystemInformationID,
+}
+
 func singleTargetNodeHost(ctx context.Context, method string) (string, error) {
 	hosts := extractTargetNodeHosts(ctx)
 	if len(hosts) != 1 {
@@ -743,7 +760,12 @@ func checkRPCPayload(ctx context.Context, op rpcOperation, method string, req an
 			return fmt.Errorf("talos RPC %s resource %s/%s is forbidden by controller guardrails (not in allowlist for operation %s)",
 				method, key.namespace, key.resourceType, op)
 		}
-		if key.namespace == taloscfg.NamespaceName && key.resourceType == taloscfg.MachineConfigType {
+		if op == rpcOpConfigPatchPreview {
+			if want := configPatchPreviewCOSIIDs[key]; getReq.GetId() != want {
+				return fmt.Errorf("talos RPC %s %s id %q is forbidden by controller guardrails (only %q is allowed for operation %s)",
+					method, key.resourceType, getReq.GetId(), want, op)
+			}
+		} else if key.namespace == taloscfg.NamespaceName && key.resourceType == taloscfg.MachineConfigType {
 			if getReq.GetId() != taloscfg.ActiveID {
 				return fmt.Errorf("talos RPC %s MachineConfig id %q is forbidden by controller guardrails (only %q is allowed)",
 					method, getReq.GetId(), taloscfg.ActiveID)
@@ -908,11 +930,10 @@ func (g *rpcGuard) checkAccess(ctx context.Context, method string, req any, veri
 	if mutating && (readOnly || op == rpcOpConfigPatchPreview) {
 		return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden in read-only / dry-run mode", method)
 	}
-	if op == rpcOpConfigPatchPreview {
-		// Every preview read names exactly the one pinned node.
-		if _, err := singleTargetNodeHost(ctx, method); err != nil {
-			return rpcOpNone, err
-		}
+	if op == rpcOpConfigPatchPreview && hasNodeRoutingMetadata(ctx) {
+		// apid would forward a routed read to whatever the bare host resolves
+		// to on its own port, outside the TLS session jita checks.
+		return rpcOpNone, fmt.Errorf("talos RPC %s carries node routing metadata, which the ConfigPatch preview forbids (blocked by controller guardrails)", method)
 	}
 
 	if !roleAllowsOperation(g.role, op) {
@@ -1035,8 +1056,8 @@ func (g *rpcGuard) streamInterceptor(
 	if err != nil {
 		return nil, err
 	}
-	if sessionBindingFrom(ctx) != nil {
-		return nil, fmt.Errorf("talos RPC %s is a stream, which a session-bound read can't verify", method)
+	if op == rpcOpConfigPatchPreview || sessionBindingFrom(ctx) != nil {
+		return nil, fmt.Errorf("talos RPC %s is a stream, which a ConfigPatch preview or session-bound read can't verify", method)
 	}
 	if method == "/cosi.resource.State/Watch" || method == "/cosi.resource.State/List" {
 		g.mu.Lock()
@@ -1120,8 +1141,24 @@ func (c *liveClient) NodeVersion(ctx context.Context, endpoint string) (string, 
 	return c.nodeVersion(ctx, endpoint)
 }
 
+type localTalosReadKey struct{}
+
+// withLocalTalosRead marks reads made with ctx as served by the dialed
+// endpoint itself: they carry no node routing metadata.
+func withLocalTalosRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, localTalosReadKey{}, true)
+}
+
+// targetNode routes a read to endpoint's node, unless ctx is marked local.
+func targetNode(ctx context.Context, endpoint string) context.Context {
+	if local, _ := ctx.Value(localTalosReadKey{}).(bool); local {
+		return ctx
+	}
+	return talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
+}
+
 func (c *liveClient) nodeVersion(ctx context.Context, endpoint string) (string, error) {
-	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
+	nodeCtx := targetNode(ctx, endpoint)
 	resp, err := c.raw.Version(nodeCtx)
 	if err != nil {
 		return "", fmt.Errorf("query Talos version on %s: %w", endpoint, err)
@@ -1149,7 +1186,7 @@ func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBo
 }
 
 func (c *liveClient) nodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error) {
-	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
+	nodeCtx := targetNode(ctx, endpoint)
 
 	var identity string
 	if hostResp, err := c.raw.MachineClient.Hostname(nodeCtx, &emptypb.Empty{}); err == nil {

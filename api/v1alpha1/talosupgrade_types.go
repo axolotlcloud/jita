@@ -284,18 +284,29 @@ type TalosConfigPatchChange struct {
 }
 
 // TalosConfigPatchPreview is the read-only ConfigPatch plan for one pending
-// AccessRequest. It never contains machine config bytes or secret values; the
-// baseline and candidate are committed to by SHA-256 over their whole raw
-// bytes. Revision, planDigest, gatheredAt, and validUntil have the same meaning
-// as AccessRequest plan metadata.
+// AccessRequest. It never contains machine config bytes, secret values, or
+// free-form strings the node reported: the node is named by its catalog label
+// and endpoint, its reported identity and boot proof are committed to by
+// nodeEvidenceSHA256, and the baseline and candidate are committed to by
+// SHA-256 over their whole raw bytes. Revision, planDigest, gatheredAt, and
+// validUntil have the same meaning as AccessRequest plan metadata.
 type TalosConfigPatchPreview struct {
 	AccessRequestName string    `json:"accessRequestName"`
 	AccessRequestUID  types.UID `json:"accessRequestUID"`
-	Node              string    `json:"node"`
-	Endpoint          string    `json:"endpoint"`
-	TalosVersion      string    `json:"talosVersion"`
-	NodeIdentity      string    `json:"nodeIdentity"`
-	HardwareUUID      string    `json:"hardwareUUID"`
+	// Node is the node's name in the grant's endpoints, not a name the node
+	// reported.
+	Node     string `json:"node"`
+	Endpoint string `json:"endpoint"`
+	// TalosVersion is the node's Talos release, published only in the
+	// normalized form vMAJOR.MINOR.PATCH.
+	// +kubebuilder:validation:Pattern=`^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$`
+	TalosVersion string `json:"talosVersion"`
+	// NodeEvidenceSHA256 is sha256:<hex> over the node's reported hostname,
+	// hardware UUID, Talos version, and boot proof together with the whole raw
+	// active machine config. It lets a later step check that it sees the same
+	// node, boot, and config without publishing what the node reported.
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	NodeEvidenceSHA256 string `json:"nodeEvidenceSHA256"`
 	// BaselineSHA256 is sha256:<hex> of the active machine config bytes.
 	BaselineSHA256 string `json:"baselineSHA256"`
 	// CandidateSHA256 is sha256:<hex> of the patched machine config bytes.
@@ -304,7 +315,9 @@ type TalosConfigPatchPreview struct {
 	Revision        string                   `json:"revision"`
 	PlanDigest      string                   `json:"planDigest"`
 	GatheredAt      metav1.Time              `json:"gatheredAt"`
-	ValidUntil      metav1.Time              `json:"validUntil"`
+	// ValidUntil is gatheredAt plus the preview TTL, or the AccessRequest's
+	// pending deadline if that is earlier.
+	ValidUntil metav1.Time `json:"validUntil"`
 }
 
 // TalosUpgradeOSSpec configures an UpgradeOS operation.

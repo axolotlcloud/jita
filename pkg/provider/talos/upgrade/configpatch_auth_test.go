@@ -314,7 +314,7 @@ func TestConfigPatchPreviewSanitizesRemoteErrors(t *testing.T) {
 			defer cancel()
 			pki := newTestPKI(t)
 			cosi := newConfigPatchCOSIState(t, ctx, raw, "uuid-cp-1")
-			svc := &fakeMachineServer{version: "v1.10.9", hostname: "cp-1", bootTime: 1700000000}
+			svc := &fakeMachineServer{version: "v1.11.6", hostname: "cp-1", bootTime: 1700000000}
 			tc.setup(svc, cosi)
 			addr := startFakeTalosServerWithCOSI(t, pki, svc, cosi)
 			fc, tu, _, _, rec := newConfigPatchFakeEnvAt(t, addr, pki.caCertPEM, map[string][]byte{addr: raw})
@@ -435,8 +435,8 @@ func TestConfigPatchEvidenceFailsOnBackendHandoff(t *testing.T) {
 		t.Cleanup(srv.Stop)
 		return srv, lis.Addr().String()
 	}
-	svcA := &fakeMachineServer{version: "v1.10.9", hostname: "cp-1", bootTime: 1700000000}
-	svcB := &fakeMachineServer{version: "v1.10.9", hostname: "cp-1", bootTime: 1700000000}
+	svcA := &fakeMachineServer{version: "v1.11.6", hostname: "cp-1", bootTime: 1700000000}
+	svcB := &fakeMachineServer{version: "v1.11.6", hostname: "cp-1", bootTime: 1700000000}
 	cosiA := newConfigPatchCOSIState(t, ctx, raw, "uuid-cp-1")
 	cosiB := newConfigPatchCOSIState(t, ctx, raw, "uuid-cp-1")
 	srvA, addrA := startBackend(svcA, cosiA)
@@ -591,7 +591,7 @@ func TestConfigPatchConfigGetIsGatedAtSendTime(t *testing.T) {
 			var once sync.Once
 			cluster.nodeVersionHook = func(context.Context, string) (string, error) {
 				once.Do(func() { tc.mutate(t, fc) })
-				return "v1.10.9", nil
+				return "v1.11.6", nil
 			}
 			if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
 				t.Fatal(err)
@@ -627,8 +627,8 @@ func TestConfigPatchHandoffDuringPreludeSendsNoConfigGet(t *testing.T) {
 		t.Cleanup(srv.Stop)
 		return srv, lis.Addr().String()
 	}
-	svcA := &fakeMachineServer{version: "v1.10.9", hostname: "cp-1", bootTime: 1700000000}
-	svcB := &fakeMachineServer{version: "v1.10.9", hostname: "cp-1", bootTime: 1700000000}
+	svcA := &fakeMachineServer{version: "v1.11.6", hostname: "cp-1", bootTime: 1700000000}
+	svcB := &fakeMachineServer{version: "v1.11.6", hostname: "cp-1", bootTime: 1700000000}
 	cosiA := newConfigPatchCOSIState(t, ctx, raw, "uuid-cp-1")
 	cosiB := newConfigPatchCOSIState(t, ctx, raw, "uuid-cp-1")
 	srvA, addrA := startBackend(svcA, cosiA)
@@ -684,7 +684,7 @@ func TestConfigPatchGateStopsTheLiveGet(t *testing.T) {
 	pki := newTestPKI(t)
 	raw, _ := generatedMachineConfig(t, machinetype.TypeControlPlane)
 	cosi := newConfigPatchCOSIState(t, ctx, raw, "uuid-cp-1")
-	svc := &fakeMachineServer{version: "v1.10.9", hostname: "cp-1", bootTime: 1700000000}
+	svc := &fakeMachineServer{version: "v1.11.6", hostname: "cp-1", bootTime: 1700000000}
 	addr := startFakeTalosServerWithCOSI(t, pki, svc, cosi)
 	factory := newLiveFactory(t, pki, nil)
 	admin, cleanup, err := factory.ForRole(ctx, talos.RoleAdmin, "jita:configpatch-gate", time.Now().Add(time.Minute), []string{addr}, pki.caCertPEM)
@@ -701,7 +701,7 @@ func TestConfigPatchGateStopsTheLiveGet(t *testing.T) {
 	}
 	live := admin.(*liveClient)
 	restore := live.guard.withOperation(rpcOpConfigPatchPreview, nil)
-	_, err = live.readActiveMachineConfig(ctx, addr)
+	_, err = live.readActiveMachineConfig(ctx)
 	restore()
 	if err == nil || !strings.Contains(err.Error(), "send-time authorization gate") {
 		t.Fatalf("ungated config Get: %v", err)

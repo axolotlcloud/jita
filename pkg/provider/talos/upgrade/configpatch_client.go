@@ -11,7 +11,6 @@ import (
 
 	cosiapi "github.com/cosi-project/runtime/api/v1alpha1"
 	configpb "github.com/siderolabs/talos/pkg/machinery/api/resource/config"
-	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	taloscfg "github.com/siderolabs/talos/pkg/machinery/resources/config"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
@@ -137,10 +136,12 @@ func configPatchStepError(step string, err error) error {
 // ReadConfigPatchEvidence reads the version, identity, boot proof, and
 // active machine config of the node at endpoint, then the identity and boot
 // proof again, on this os:admin client's one connection. The config Get is
-// gated at send time by the session check and gate. The guard allows
-// only those read-only RPCs for the one pinned node, and every reply must
-// come from the same TLS session to the pinned address. On any failure the
-// config bytes are cleared and the error names only the step and gRPC code.
+// gated at send time by the session check and gate. No read carries node
+// routing metadata, so apid on the pinned endpoint serves them itself rather
+// than forwarding them. The guard allows only those read-only unary RPCs,
+// and every reply must come from the same TLS session to the pinned address.
+// On any failure the config bytes are cleared and the error names only the
+// step and gRPC code.
 func (c *liveClient) ReadConfigPatchEvidence(ctx context.Context, endpoint string, gate func(context.Context) error) (ConfigPatchEvidence, error) {
 	if c.role != talos.RoleAdmin || c.guard == nil || gate == nil {
 		return ConfigPatchEvidence{}, errors.New("a ConfigPatch preview requires a guarded os:admin client and an authorization gate")
@@ -151,7 +152,7 @@ func (c *liveClient) ReadConfigPatchEvidence(ctx context.Context, endpoint strin
 	}
 	defer c.guard.withOperation(rpcOpConfigPatchPreview, nil)()
 	binding := &sessionBinding{want: pinned}
-	ctx = withSessionBinding(ctx, binding)
+	ctx = withLocalTalosRead(withSessionBinding(ctx, binding))
 
 	var ev ConfigPatchEvidence
 	fail := func(step string, err error) (ConfigPatchEvidence, error) {
@@ -182,7 +183,7 @@ func (c *liveClient) ReadConfigPatchEvidence(ctx context.Context, endpoint strin
 		}
 		return nil
 	})
-	if ev.Config, err = c.readActiveMachineConfig(readCtx, endpoint); err != nil {
+	if ev.Config, err = c.readActiveMachineConfig(readCtx); err != nil {
 		if gateErr != nil {
 			return ConfigPatchEvidence{}, gateErr
 		}
@@ -201,10 +202,10 @@ func (c *liveClient) ReadConfigPatchEvidence(ctx context.Context, endpoint strin
 // readActiveMachineConfig issues one guarded COSI Get for
 // MachineConfigs.config.talos.dev/v1alpha1 and returns the YamlMarshalled
 // bytes from the reply, without decoding them with Talos machinery, so they
-// are exactly what the node serves.
-func (c *liveClient) readActiveMachineConfig(ctx context.Context, endpoint string) ([]byte, error) {
-	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
-	resp, err := cosiapi.NewStateClient(c.raw.Conn()).Get(nodeCtx, &cosiapi.GetRequest{
+// are exactly what the node serves. It is only for the preview, so it never
+// sends node routing metadata: the dialed endpoint serves the read itself.
+func (c *liveClient) readActiveMachineConfig(ctx context.Context) ([]byte, error) {
+	resp, err := cosiapi.NewStateClient(c.raw.Conn()).Get(ctx, &cosiapi.GetRequest{
 		Namespace: taloscfg.NamespaceName,
 		Type:      taloscfg.MachineConfigType,
 		Id:        taloscfg.ActiveID,

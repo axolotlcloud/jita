@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -21,8 +22,11 @@ type LivePendingVerification struct {
 	Request *v1alpha1.AccessRequest
 	Catalog *v1alpha1.AccessCatalog
 	Grant   v1alpha1.CatalogGrant
-	Denied  bool
-	Reason  string
+	// PendingDeadline is when the request stops being approvable. Anything
+	// derived from this check must not be shown as valid past it.
+	PendingDeadline time.Time
+	Denied          bool
+	Reason          string
 	// AwaitingValidation is set with Denied when the only problem is that
 	// the AccessProvider hasn't validated the current catalog generation
 	// yet. The request may become previewable without changing, so callers
@@ -34,6 +38,24 @@ func pendingDenied(reason string) LivePendingVerification {
 	return LivePendingVerification{Denied: true, Reason: reason}
 }
 
+// pendingPreviewDenial returns why live may not drive a preview based on its
+// own state, or "" if it may.
+func (r *AccessRequestReconciler) pendingPreviewDenial(live *v1alpha1.AccessRequest, uid types.UID) string {
+	switch {
+	case live.UID != uid || !live.DeletionTimestamp.IsZero():
+		return "the AccessRequest was deleted or replaced"
+	case live.Status.Phase != v1alpha1.PhasePending:
+		return fmt.Sprintf("the AccessRequest is %s, not Pending", live.Status.Phase)
+	case live.Spec.Released:
+		return "the AccessRequest was released"
+	case len(live.Status.Approvals) > 0:
+		return "the AccessRequest has approvals"
+	case !r.now().Before(r.pendingDeadline(live)):
+		return "the AccessRequest's pending deadline has passed"
+	}
+	return ""
+}
+
 // VerifyLivePendingPreview checks, from uncached reads, that the
 // AccessRequest identified by key and uid may still drive a read-only
 // preview: it exists with that UID, is Pending, unreleased, and unapproved,
@@ -41,7 +63,10 @@ func pendingDenied(reason string) LivePendingVerification {
 // the recorded UID, its grant is in the catalog for provider p and Accepted
 // for the current catalog generation, the requester still matches the
 // subject entry (which the core controller only checks once an approval
-// arrives), and p.Validate accepts it. It returns an error only for
+// arrives), and p.Validate accepts it. The request is read again last, after
+// every dependency, and must be unchanged (same resourceVersion), so a
+// release, approval, or edit while a dependency read was in flight denies
+// instead of passing on the first snapshot. It returns an error only for
 // transient API failures. Callers must recheck right before each privileged
 // read and again before publishing anything derived from it.
 func (r *AccessRequestReconciler) VerifyLivePendingPreview(
@@ -60,17 +85,8 @@ func (r *AccessRequestReconciler) VerifyLivePendingPreview(
 		}
 		return LivePendingVerification{}, err
 	}
-	switch {
-	case live.UID != uid || !live.DeletionTimestamp.IsZero():
-		return pendingDenied("the AccessRequest was deleted or replaced"), nil
-	case live.Status.Phase != v1alpha1.PhasePending:
-		return pendingDenied(fmt.Sprintf("the AccessRequest is %s, not Pending", live.Status.Phase)), nil
-	case live.Spec.Released:
-		return pendingDenied("the AccessRequest was released"), nil
-	case len(live.Status.Approvals) > 0:
-		return pendingDenied("the AccessRequest has approvals"), nil
-	case !r.now().Before(r.pendingDeadline(&live)):
-		return pendingDenied("the AccessRequest's pending deadline has passed"), nil
+	if reason := r.pendingPreviewDenial(&live, uid); reason != "" {
+		return pendingDenied(reason), nil
 	}
 	if ok, msg, err := r.checkRequesterUID(ctx, &live); err != nil {
 		return LivePendingVerification{}, err
@@ -110,8 +126,24 @@ func (r *AccessRequestReconciler) VerifyLivePendingPreview(
 		}
 		return pendingDenied(err.Error()), nil
 	}
-	if !r.now().Before(r.pendingDeadline(&live)) {
-		return pendingDenied("the AccessRequest's pending deadline has passed"), nil
+	// Read the request last: every check above used the first snapshot.
+	var last v1alpha1.AccessRequest
+	if err := r.reader().Get(ctx, key, &last); err != nil {
+		if apierrors.IsNotFound(err) {
+			return pendingDenied("the AccessRequest no longer exists"), nil
+		}
+		return LivePendingVerification{}, err
 	}
-	return LivePendingVerification{Request: &live, Catalog: ac, Grant: effective}, nil
+	if reason := r.pendingPreviewDenial(&last, uid); reason != "" {
+		return pendingDenied(reason), nil
+	}
+	if last.ResourceVersion != live.ResourceVersion {
+		return pendingDenied("the AccessRequest changed during the authorization check"), nil
+	}
+	return LivePendingVerification{
+		Request:         &last,
+		Catalog:         ac,
+		Grant:           effective,
+		PendingDeadline: r.pendingDeadline(&last),
+	}, nil
 }

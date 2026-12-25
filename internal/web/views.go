@@ -856,8 +856,11 @@ func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {
 }
 
 // formatConfigPatchFacts renders the requested edits and, only while it is
-// fresh, belongs to this pending request, and still verifies against the
-// current catalog, the published read-only preview.
+// fresh, belongs to this pending request whose requester still matches its
+// subject entry, and still verifies against the current catalog, the
+// published read-only preview. The node is shown by its catalog name and
+// endpoint; nothing the node reported about itself is displayed except a
+// normalized Talos version.
 func formatConfigPatchFacts(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, cfg talos.GrantConfig, now time.Time) []detailFact {
 	facts := []detailFact{
 		{Label: "Operation", Value: notify.Clean(string(tu.Spec.Operation), 32), Mono: true},
@@ -879,7 +882,9 @@ func formatConfigPatchFacts(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessReques
 		waiting = "Waiting for the Talos controller to read the node's machine config and build a preview."
 	case ar.Status.Phase != v1alpha1.PhasePending || ar.Spec.Released:
 		waiting = "This request is no longer pending, so its preview isn't shown."
-	case !talos.ConfigPatchPreviewFresh(p, now) || ac == nil || talos.CheckConfigPatchPreview(tu, ar, ac) != nil:
+	case ac == nil || !catalog.IsSubject(ac, ar.Spec.Grant, ar.Spec.Requester, ar.Spec.Subject):
+		waiting = "The requester no longer matches its subject entry, so the preview isn't shown."
+	case !talos.ConfigPatchPreviewFresh(p, now) || talos.CheckConfigPatchPreview(tu, ar, ac) != nil:
 		waiting = "The published preview is stale or no longer matches this request and grant; waiting for a fresh one."
 	}
 	if waiting != "" {
@@ -890,9 +895,8 @@ func formatConfigPatchFacts(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessReques
 		return facts
 	}
 	facts = append(facts,
-		detailFact{Label: "Talos version", Value: cleanOrUnknown(p.TalosVersion), Mono: true},
-		detailFact{Label: "Node identity", Value: cleanOrUnknown(p.NodeIdentity), Mono: true},
-		detailFact{Label: "Hardware UUID", Value: cleanOrUnknown(p.HardwareUUID), Mono: true},
+		detailFact{Label: "Talos version", Value: notify.Clean(p.TalosVersion, 16), Mono: true},
+		detailFact{Label: "Node evidence", Value: notify.Clean(p.NodeEvidenceSHA256, 80), Mono: true},
 	)
 	for _, c := range p.Changes {
 		var old string

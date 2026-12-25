@@ -12,6 +12,7 @@ import (
 	"github.com/siderolabs/talos/pkg/machinery/config/configloader"
 	"github.com/siderolabs/talos/pkg/machinery/config/validation"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -30,6 +31,10 @@ const (
 	configPatchPreviewTimeout  = 30 * time.Second
 	configPatchPreviewCertLife = 2 * time.Minute
 	configPatchRetryDelay      = time.Minute
+	// configPatchGateTimeout bounds the Kubernetes reads of the send-time
+	// gate, so a slow dependency read abandons the config Get instead of
+	// approving it on old inputs much later.
+	configPatchGateTimeout = 10 * time.Second
 	// configPatchMinReadInterval bounds how often any number of pending
 	// ConfigPatch requests can make the controller read one node's machine
 	// config with os:admin.
@@ -107,11 +112,24 @@ func (e *errConfigPatchGate) Error() string {
 	return "the request is no longer authorized for a preview: " + e.denial.reason
 }
 
+// errConfigPatchAuthCheck replaces a transient Kubernetes error from a live
+// authorization check. The preview is withdrawn and retried, not settled.
+var errConfigPatchAuthCheck = errors.New("the live authorization check could not complete; retrying")
+
+// errConfigPatchReadWait means the node's machine config was read too
+// recently; the preview waits instead of reading.
+type errConfigPatchReadWait struct{ wait time.Duration }
+
+func (e *errConfigPatchReadWait) Error() string {
+	return "waiting to read the node's machine config for a new ConfigPatch preview"
+}
+
 // configPatchAuth is a live authorization for one preview.
 type configPatchAuth struct {
-	ar  *v1alpha1.AccessRequest
-	ac  *v1alpha1.AccessCatalog
-	cfg talos.GrantConfig
+	ar       *v1alpha1.AccessRequest
+	ac       *v1alpha1.AccessCatalog
+	cfg      talos.GrantConfig
+	deadline time.Time
 }
 
 // authorizeConfigPatchPreview runs the live pending check for one request
@@ -137,7 +155,7 @@ func (r *Reconciler) authorizeConfigPatchPreview(ctx context.Context, u *v1alpha
 	if err := talos.ValidateUpgradeBinding(u, ar, cfg, r.EtcdSnapshotDir); err != nil {
 		return nil, configPatchDenial{reason: "the TalosUpgrade does not match the grant: " + err.Error()}, nil
 	}
-	return &configPatchAuth{ar: ar, ac: v.Catalog, cfg: cfg}, configPatchDenial{}, nil
+	return &configPatchAuth{ar: ar, ac: v.Catalog, cfg: cfg, deadline: v.PendingDeadline}, configPatchDenial{}, nil
 }
 
 // sameConfigPatchAuth reports whether two live authorizations of one request
@@ -185,18 +203,19 @@ func (r *Reconciler) reconcileConfigPatchPreview(ctx context.Context, u *v1alpha
 		return ctrl.Result{RequeueAfter: p.ValidUntil.Sub(now)}, nil
 	}
 
-	if wait := r.reserveConfigPatchRead(auth.cfg.Endpoints[u.Spec.Nodes[0]]); wait > 0 {
-		if u.Status.ConfigPatch == nil {
-			return ctrl.Result{RequeueAfter: wait}, nil
-		}
-		// Don't leave a stale or mismatched preview up while waiting.
-		return r.withdrawConfigPatchPreview(ctx, u, "waiting to read the node's machine config for a new ConfigPatch preview", wait)
-	}
 	preview, denial, err := r.gatherConfigPatchPreview(ctx, u, auth)
 	if err != nil {
+		var wait *errConfigPatchReadWait
+		if errors.As(err, &wait) {
+			if u.Status.ConfigPatch == nil {
+				return ctrl.Result{RequeueAfter: wait.wait}, nil
+			}
+			// Don't leave a stale or mismatched preview up while waiting.
+			return r.withdrawConfigPatchPreview(ctx, u, wait.Error(), wait.wait)
+		}
 		// Every error here is a fixed step name plus a gRPC code, or built
-		// from requester input and endpoint names; never from remote messages
-		// or machine config contents.
+		// from requester input and endpoint names; never from remote messages,
+		// node-reported strings, or machine config contents.
 		log.FromContext(ctx).Info("ConfigPatch preview failed", "reason", err.Error())
 		return r.withdrawConfigPatchPreview(ctx, u, "ConfigPatch preview failed: "+err.Error(), configPatchRetryDelay)
 	}
@@ -206,7 +225,29 @@ func (r *Reconciler) reconcileConfigPatchPreview(ctx context.Context, u *v1alpha
 	u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 	u.Status.ConfigPatch = preview
 	u.Status.Message = "ConfigPatch preview ready for review; jita cannot apply ConfigPatch in this release"
-	return r.persistConfigPatchStatus(ctx, u, max(time.Millisecond, preview.ValidUntil.Sub(r.now())))
+	return r.publishConfigPatchStatus(ctx, u, max(time.Millisecond, preview.ValidUntil.Sub(r.now())))
+}
+
+// publishConfigPatchStatus writes a new preview with one compare-and-swap
+// on the TalosUpgrade read at the start of this pass. On a conflict it
+// requeues so the next pass reruns every check, instead of rebasing a preview
+// built from inputs that may have changed.
+func (r *Reconciler) publishConfigPatchStatus(ctx context.Context, u *v1alpha1.TalosUpgrade, requeue time.Duration) (ctrl.Result, error) {
+	if !u.DeletionTimestamp.IsZero() || u.ResourceVersion == "" {
+		return ctrl.Result{}, nil
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	defer cancel()
+	candidate := u.DeepCopy()
+	if err := r.Status().Update(writeCtx, candidate); err != nil {
+		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("%w: %w", errStatusPersist, err)
+	}
+	u.Status = candidate.Status
+	u.ResourceVersion = candidate.ResourceVersion
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 // withdrawForDenial withdraws any preview with the denial's reason. A
@@ -300,8 +341,11 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 	arKey, arUID := client.ObjectKeyFromObject(auth.ar), auth.ar.UID
 	// Recheck before minting a client.
 	auth, denial, err := r.authorizeConfigPatchPreview(ctx, u, arKey, arUID)
-	if err != nil || denial.denied() {
-		return nil, denial, err
+	if err != nil {
+		return nil, none, errConfigPatchAuthCheck
+	}
+	if denial.denied() {
+		return nil, denial, nil
 	}
 	node := u.Spec.Nodes[0]
 	endpoint, ok := auth.cfg.Endpoints[node]
@@ -310,6 +354,11 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 	}
 	if _, err := talos.ConfigPatchEndpoint(endpoint); err != nil {
 		return nil, none, fmt.Errorf("node %q: %w", node, err)
+	}
+	// Charge the read to the endpoint this authorization pins; the gate
+	// below refuses any later change to it before the config Get.
+	if wait := r.reserveConfigPatchRead(endpoint); wait > 0 {
+		return nil, none, &errConfigPatchReadWait{wait: wait}
 	}
 	gatherCtx, cancel := context.WithTimeout(ctx, configPatchPreviewTimeout)
 	defer cancel()
@@ -322,9 +371,11 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 	// The send-time gate: runs on the guarded connection immediately before
 	// the active machine config Get, after the prelude's session check.
 	gate := func(gctx context.Context) error {
+		gctx, cancel := context.WithTimeout(gctx, configPatchGateTimeout)
+		defer cancel()
 		now, denial, err := r.authorizeConfigPatchPreview(gctx, u, arKey, arUID)
 		if err != nil {
-			return &errConfigPatchGate{denial: configPatchDenial{reason: "the live authorization check failed"}}
+			return errConfigPatchAuthCheck
 		}
 		if denial.denied() {
 			return &errConfigPatchGate{denial: denial}
@@ -341,11 +392,20 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 		if errors.As(err, &gateErr) {
 			return nil, gateErr.denial, nil
 		}
+		if errors.Is(err, errConfigPatchAuthCheck) {
+			return nil, none, errConfigPatchAuthCheck
+		}
 		return nil, none, fmt.Errorf("node %q: %w", node, err)
 	}
 	defer clear(ev.Config)
+	// The reported version, hostname, hardware UUID, and boot proof are
+	// compared and committed to, never published or logged.
 	if ev.Before != ev.After || ev.Before.HardwareUUID == "" || ev.Before.Identity == "" {
 		return nil, none, fmt.Errorf("node %q changed identity or rebooted while its machine config was read", node)
+	}
+	talosVersion, err := talos.NormalizeConfigPatchTalosVersion(ev.TalosVersion)
+	if err != nil {
+		return nil, none, fmt.Errorf("node %q: %w", node, err)
 	}
 
 	result, err := talos.PreviewConfigPatch(ev.Config, u.Spec.ConfigPatch, auth.cfg)
@@ -361,20 +421,32 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 	}
 
 	gatheredAt := r.now().UTC().Truncate(time.Second)
+	// A preview is never shown as valid past the request's pending deadline.
+	validUntil := gatheredAt.Add(talos.ConfigPatchPreviewTTL)
+	if deadline := auth.deadline.UTC().Truncate(time.Second); deadline.Before(validUntil) {
+		validUntil = deadline
+	}
+	if !validUntil.After(gatheredAt) {
+		return nil, configPatchDenial{reason: "the AccessRequest's pending deadline has passed"}, nil
+	}
 	preview := &v1alpha1.TalosConfigPatchPreview{
 		AccessRequestName: auth.ar.Name,
 		AccessRequestUID:  arUID,
 		Node:              node,
 		Endpoint:          endpoint,
-		TalosVersion:      ev.TalosVersion,
-		NodeIdentity:      ev.Before.Identity,
-		HardwareUUID:      ev.Before.HardwareUUID,
-		BaselineSHA256:    result.BaselineSHA256,
-		CandidateSHA256:   result.CandidateSHA256,
-		Changes:           result.Changes,
-		Revision:          string(uuid.NewUUID()),
-		GatheredAt:        metav1.NewTime(gatheredAt),
-		ValidUntil:        metav1.NewTime(gatheredAt.Add(talos.ConfigPatchPreviewTTL)),
+		TalosVersion:      talosVersion,
+		NodeEvidenceSHA256: talos.ConfigPatchNodeEvidenceSHA256(talos.ConfigPatchNodeEvidence{
+			TalosVersion: ev.TalosVersion,
+			Hostname:     ev.Before.Identity,
+			HardwareUUID: ev.Before.HardwareUUID,
+			BootProof:    ev.Before.BootID,
+		}, ev.Config),
+		BaselineSHA256:  result.BaselineSHA256,
+		CandidateSHA256: result.CandidateSHA256,
+		Changes:         result.Changes,
+		Revision:        string(uuid.NewUUID()),
+		GatheredAt:      metav1.NewTime(gatheredAt),
+		ValidUntil:      metav1.NewTime(validUntil),
 	}
 	digest, err := talos.ConfigPatchPlanDigest(u, auth.ar, auth.ac, preview)
 	if err != nil {
@@ -384,9 +456,16 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 
 	// Recheck before publication: a release, approval, subject or grant
 	// change, or catalog edit during the read withdraws the preview instead.
+	// The check reads the request last and requires it unchanged.
 	after, denial, err := r.authorizeConfigPatchPreview(ctx, u, arKey, arUID)
-	if err != nil || denial.denied() {
-		return nil, denial, err
+	if err != nil {
+		return nil, none, errConfigPatchAuthCheck
+	}
+	if denial.denied() {
+		return nil, denial, nil
+	}
+	if !sameConfigPatchAuth(auth, after, node) || !after.deadline.Equal(auth.deadline) {
+		return nil, configPatchDenial{reason: "the AccessRequest or grant changed while the machine config was read"}, nil
 	}
 	if d, err := talos.ConfigPatchPlanDigest(u, after.ar, after.ac, preview); err != nil || d != digest {
 		return nil, configPatchDenial{reason: "the AccessRequest or grant changed while the machine config was read"}, nil

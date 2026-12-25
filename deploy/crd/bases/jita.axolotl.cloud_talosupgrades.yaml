@@ -700,19 +700,33 @@ spec:
                   gatheredAt:
                     format: date-time
                     type: string
-                  hardwareUUID:
-                    type: string
                   node:
+                    description: |-
+                      Node is the node's name in the grant's endpoints, not a name the node
+                      reported.
                     type: string
-                  nodeIdentity:
+                  nodeEvidenceSHA256:
+                    description: |-
+                      NodeEvidenceSHA256 is sha256:<hex> over the node's reported hostname,
+                      hardware UUID, Talos version, and boot proof together with the whole raw
+                      active machine config. It lets a later step check that it sees the same
+                      node, boot, and config without publishing what the node reported.
+                    pattern: ^sha256:[0-9a-f]{64}$
                     type: string
                   planDigest:
                     type: string
                   revision:
                     type: string
                   talosVersion:
+                    description: |-
+                      TalosVersion is the node's Talos release, published only in the
+                      normalized form vMAJOR.MINOR.PATCH.
+                    pattern: ^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$
                     type: string
                   validUntil:
+                    description: |-
+                      ValidUntil is gatheredAt plus the preview TTL, or the AccessRequest's
+                      pending deadline if that is earlier.
                     format: date-time
                     type: string
                 required:
@@ -723,9 +737,8 @@ spec:
                 - changes
                 - endpoint
                 - gatheredAt
-                - hardwareUUID
                 - node
-                - nodeIdentity
+                - nodeEvidenceSHA256
                 - planDigest
                 - revision
                 - talosVersion

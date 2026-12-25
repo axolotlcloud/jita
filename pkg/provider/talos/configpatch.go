@@ -3,6 +3,7 @@ package talos
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -45,7 +46,7 @@ const (
 	maxMachineConfigNodes  = 200000
 	maxMachineConfigDepth  = 64
 	maxEditValueBytes      = 512
-	configPatchPlanVersion = 1
+	configPatchPlanVersion = 2
 )
 
 // configPatchPathRe accepts only canonical JSON pointers whose segments are
@@ -872,8 +873,7 @@ type canonicalConfigPatchPlan struct {
 	Node            string                            `json:"node"`
 	Endpoint        string                            `json:"endpoint"`
 	TalosVersion    string                            `json:"talosVersion"`
-	NodeIdentity    string                            `json:"nodeIdentity"`
-	HardwareUUID    string                            `json:"hardwareUUID"`
+	NodeEvidence    string                            `json:"nodeEvidenceSHA256"`
 	ApplyMode       string                            `json:"applyMode"`
 	BaselineSHA256  string                            `json:"baselineSHA256"`
 	CandidateSHA256 string                            `json:"candidateSHA256"`
@@ -881,6 +881,53 @@ type canonicalConfigPatchPlan struct {
 	Revision        string                            `json:"revision"`
 	GatheredAt      string                            `json:"gatheredAt"`
 	ValidUntil      string                            `json:"validUntil"`
+}
+
+// configPatchTalosVersionRe is the only form of a node-reported Talos version
+// a preview publishes.
+var configPatchTalosVersionRe = regexp.MustCompile(`^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$`)
+
+var sha256DigestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// NormalizeConfigPatchTalosVersion returns the node-reported Talos version
+// tag if it is exactly vMAJOR.MINOR.PATCH. Anything else, including
+// pre-release or build suffixes, is refused without echoing the value.
+func NormalizeConfigPatchTalosVersion(tag string) (string, error) {
+	if !configPatchTalosVersionRe.MatchString(tag) {
+		return "", errors.New("the node reported a Talos version that is not a plain vMAJOR.MINOR.PATCH release")
+	}
+	return tag, nil
+}
+
+// ConfigPatchNodeEvidence is what a preview observed about the node. None of
+// it is published; NodeEvidenceSHA256 commits to it.
+type ConfigPatchNodeEvidence struct {
+	TalosVersion string
+	Hostname     string
+	HardwareUUID string
+	BootProof    string
+}
+
+// ConfigPatchNodeEvidenceSHA256 returns "sha256:<hex>" over a versioned,
+// length-prefixed encoding of ev followed by the whole raw active machine
+// config. The config's secret material makes the commitment infeasible to
+// invert or confirm guesses against, so it can be published while the
+// reported strings stay private; anyone who reads the same config and the
+// same evidence again gets the same value.
+func ConfigPatchNodeEvidenceSHA256(ev ConfigPatchNodeEvidence, rawConfig []byte) string {
+	h := sha256.New()
+	write := func(b []byte) {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(b)))
+		h.Write(n[:])
+		h.Write(b)
+	}
+	write([]byte("jita.axolotl.cloud/configpatch-node-evidence/v1"))
+	for _, f := range []string{ev.TalosVersion, ev.Hostname, ev.HardwareUUID, ev.BootProof} {
+		write([]byte(f))
+	}
+	write(rawConfig)
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 // ConfigPatchPlanDigest computes the "sha256:<hex>" digest of the canonical
@@ -917,6 +964,9 @@ func ConfigPatchPlanDigest(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest
 	if preview.Node != tu.Spec.Nodes[0] || preview.Endpoint == "" || preview.Endpoint != cfg.Endpoints[preview.Node] {
 		return "", errors.New("the ConfigPatch preview node or endpoint does not match the request and grant")
 	}
+	if !configPatchTalosVersionRe.MatchString(preview.TalosVersion) || !sha256DigestRe.MatchString(preview.NodeEvidenceSHA256) {
+		return "", errors.New("the ConfigPatch preview's node evidence is malformed")
+	}
 	duration := grant.DefaultDuration
 	if ar.Spec.Duration != nil {
 		duration = *ar.Spec.Duration
@@ -941,8 +991,7 @@ func ConfigPatchPlanDigest(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest
 		Node:            preview.Node,
 		Endpoint:        preview.Endpoint,
 		TalosVersion:    preview.TalosVersion,
-		NodeIdentity:    preview.NodeIdentity,
-		HardwareUUID:    preview.HardwareUUID,
+		NodeEvidence:    preview.NodeEvidenceSHA256,
 		ApplyMode:       ConfigPatchApplyMode,
 		BaselineSHA256:  preview.BaselineSHA256,
 		CandidateSHA256: preview.CandidateSHA256,
@@ -972,7 +1021,7 @@ func CheckConfigPatchPreview(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessReque
 	if tu.Spec.ConfigPatch == nil || len(tu.Spec.Nodes) != 1 || p.Node != tu.Spec.Nodes[0] ||
 		p.AccessRequestUID != ar.UID || p.AccessRequestName != ar.Name ||
 		len(p.Changes) != len(tu.Spec.ConfigPatch.Edits) ||
-		!p.ValidUntil.Equal(ptrTime(metav1.NewTime(p.GatheredAt.Add(ConfigPatchPreviewTTL)))) {
+		!p.ValidUntil.After(p.GatheredAt.Time) || p.ValidUntil.After(p.GatheredAt.Add(ConfigPatchPreviewTTL)) {
 		return errors.New("the ConfigPatch preview does not match this request")
 	}
 	for i, e := range tu.Spec.ConfigPatch.Edits {
@@ -989,8 +1038,6 @@ func CheckConfigPatchPreview(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessReque
 	}
 	return nil
 }
-
-func ptrTime(t metav1.Time) *metav1.Time { return &t }
 
 // ConfigPatchPreviewFresh reports whether now is inside the preview's
 // validity window.
