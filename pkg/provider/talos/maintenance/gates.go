@@ -39,8 +39,8 @@ var (
 )
 
 // cephWindowHealthChecks are the Ceph health checks expected while one host
-// is down under Rook's per-host noout. A global noout (OSDMAP_FLAGS) is not
-// expected and fails the window predicate.
+// is down under Rook's per-host noout. A global flag (OSDMAP_FLAGS) fails the
+// window predicate unless it is exactly ceph.passFlags.
 var cephWindowHealthChecks = map[string]bool{
 	"OSD_FLAGS": true, "OSD_DOWN": true, "OSD_HOST_DOWN": true, "PG_DEGRADED": true, "MON_DOWN": true,
 }
@@ -283,6 +283,9 @@ func gateEtcdAlarms(s *snapshot) outcome {
 	return pass("no etcd alarms")
 }
 
+// MaintenanceCordonAnnotation marks a Node that node maintenance cordoned.
+const MaintenanceCordonAnnotation = "jita.axolotl.cloud/maintenance-cordon"
+
 func gateNodes(s *snapshot) outcome {
 	nodes, err := s.Nodes()
 	if err != nil {
@@ -290,6 +293,10 @@ func gateNodes(s *snapshot) outcome {
 	}
 	if _, err := s.TargetNode(); err != nil {
 		return fail("%v", err)
+	}
+	allowed := s.t.OSImages
+	if len(allowed) > 2 || slices.Contains(allowed, "") || (len(allowed) == 2 && allowed[0] == allowed[1]) {
+		return unknown(fmt.Errorf("target OS images %q must be one or two distinct non-empty values", allowed))
 	}
 	var bad []string
 	kubelets := map[string]bool{}
@@ -302,16 +309,22 @@ func gateNodes(s *snapshot) outcome {
 		if n.Spec.Unschedulable {
 			bad = append(bad, n.Name+" cordoned")
 		}
+		if _, ok := n.Annotations[MaintenanceCordonAnnotation]; ok {
+			bad = append(bad, n.Name+" carries the "+MaintenanceCordonAnnotation+" marker")
+		}
 		kubelets[n.Status.NodeInfo.KubeletVersion] = true
 		images[n.Status.NodeInfo.OSImage] = true
+		if len(allowed) > 0 && !slices.Contains(allowed, n.Status.NodeInfo.OSImage) {
+			bad = append(bad, fmt.Sprintf("%s runs OS image %q, not one of the pass's %q", n.Name, n.Status.NodeInfo.OSImage, allowed))
+		}
 	}
 	if len(bad) > 0 {
 		return fail("%s", summarize(bad))
 	}
-	if len(kubelets) != 1 || len(images) != 1 {
+	if len(kubelets) != 1 || (len(allowed) == 0 && len(images) != 1) {
 		return fail("nodes disagree on versions: kubelet %v, OS image %v", keys(kubelets), keys(images))
 	}
-	return pass("%d nodes Ready and schedulable on %s, %s", len(nodes), keys(kubelets)[0], keys(images)[0])
+	return pass("%d nodes Ready and schedulable on %s, %s", len(nodes), keys(kubelets)[0], strings.Join(keys(images), " and "))
 }
 
 func gateOtherNodesReady(s *snapshot) outcome {
@@ -693,7 +706,14 @@ func gateCephHealth(s *snapshot) outcome {
 		if cerr != nil {
 			return fail("ceph_health_status=%d (0 is HEALTH_OK); health-detail telemetry unavailable: %v", code, cerr)
 		}
-		return fail("ceph_health_status=%d (0 is HEALTH_OK); active checks: %s", code, summarize(checks))
+		pf, err := checkPassFlags(s, checks, false)
+		if err != nil {
+			return unknown(err)
+		}
+		if code == 1 && pf.accepted && len(pf.rest) == 0 {
+			return pass("HEALTH_WARN only for the pass-wide flags %s (ceph.passFlags)", strings.Join(pf.flags, ","))
+		}
+		return fail("ceph_health_status=%d (0 is HEALTH_OK); active checks: %s%s", code, summarize(checks), pf.suffix())
 	}
 	return pass("HEALTH_OK")
 }
@@ -1159,21 +1179,36 @@ func gateCephPGsActive(s *snapshot) outcome {
 	return pass("all %v PGs active", total)
 }
 
-func gateCephFlags(s *snapshot) outcome {
-	checks, err := activeHealthChecks(s)
-	if err != nil {
-		return unknown(err)
-	}
-	var flags []string
-	for _, c := range checks {
-		if c == "OSDMAP_FLAGS" || c == "OSD_FLAGS" {
-			flags = append(flags, c)
+// gateCephFlags fails on any global or per-host OSD flag, except that the
+// global flags may be exactly ceph.passFlags. With requirePass, those flags
+// must also be set, so a run starts only once the pass's Ceph prep is done.
+func gateCephFlags(requirePass bool) func(*snapshot) outcome {
+	return func(s *snapshot) outcome {
+		checks, err := activeHealthChecks(s)
+		if err != nil {
+			return unknown(err)
 		}
+		pf, err := checkPassFlags(s, checks, requirePass)
+		if err != nil {
+			return unknown(err)
+		}
+		var flags []string
+		for _, c := range pf.rest {
+			if c == "OSDMAP_FLAGS" || c == "OSD_FLAGS" {
+				flags = append(flags, c)
+			}
+		}
+		if len(flags) > 0 {
+			return fail("OSD flags are set (%s): a global or per-host noout/noin/... flag is active%s", strings.Join(flags, ", "), pf.suffix())
+		}
+		if pf.missing {
+			return fail("%s", pf.note)
+		}
+		if pf.accepted {
+			return pass("only the pass-wide flags %s (ceph.passFlags); no per-host OSD flags", strings.Join(pf.flags, ","))
+		}
+		return pass("no global or per-host OSD flags")
 	}
-	if len(flags) > 0 {
-		return fail("OSD flags are set (%s): a global or per-host noout/noin/... flag is active", strings.Join(flags, ", "))
-	}
-	return pass("no global or per-host OSD flags")
 }
 
 func gateCephWindowChecks(s *snapshot) outcome {
@@ -1181,16 +1216,116 @@ func gateCephWindowChecks(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
+	pf, err := checkPassFlags(s, checks, true)
+	if err != nil {
+		return unknown(err)
+	}
 	var unexpected []string
-	for _, c := range checks {
+	for _, c := range pf.rest {
 		if !cephWindowHealthChecks[c] {
 			unexpected = append(unexpected, c)
 		}
 	}
 	if len(unexpected) > 0 {
-		return fail("unexpected Ceph health checks: %s", summarize(unexpected))
+		return fail("unexpected Ceph health checks: %s%s", summarize(unexpected), pf.suffix())
 	}
-	return pass("health checks within the expected set: %s", summarize(checks))
+	if pf.missing {
+		return fail("%s", pf.note)
+	}
+	return pass("health checks within the expected set: %s%s", summarize(checks), pf.suffix())
+}
+
+// mgrOSDFlags are the cluster flags the Ceph mgr prometheus module exports as
+// ceph_osd_flag_<flag> gauges (hyphens become underscores).
+var mgrOSDFlags = []string{"noup", "nodown", "noout", "noin", "nobackfill", "norebalance", "norecover", "noscrub", "nodeep-scrub"}
+
+// osdmapFlagsSuffix ends Ceph's OSDMAP_FLAGS summary, as in "noout flag(s) set".
+const osdmapFlagsSuffix = " flag(s) set"
+
+// passFlagResult is how the active health checks relate to ceph.passFlags.
+type passFlagResult struct {
+	// rest is checks without OSDMAP_FLAGS when it was accepted.
+	rest []string
+	// flags is the exact cluster flag set, when OSDMAP_FLAGS was examined.
+	flags []string
+	// accepted means OSDMAP_FLAGS is active for exactly ceph.passFlags.
+	accepted bool
+	// missing means the flags were required but no cluster flag is set.
+	missing bool
+	note    string
+}
+
+func (r passFlagResult) suffix() string {
+	if r.note == "" {
+		return ""
+	}
+	return "; " + r.note
+}
+
+// checkPassFlags compares an active OSDMAP_FLAGS check with ceph.passFlags.
+// With no pass flags configured it changes nothing.
+func checkPassFlags(s *snapshot, checks []string, require bool) (passFlagResult, error) {
+	want := s.cfg.Ceph.PassFlags
+	r := passFlagResult{rest: checks}
+	if len(want) == 0 {
+		return r, nil
+	}
+	if !slices.Contains(checks, "OSDMAP_FLAGS") {
+		if require {
+			r.missing = true
+			r.note = fmt.Sprintf("ceph.passFlags expects the pass-wide flags %s, but no cluster flag is set; run the runbook's Ceph prep first", strings.Join(want, ","))
+		}
+		return r, nil
+	}
+	flags, err := cephClusterFlags(s)
+	if err != nil {
+		return r, err
+	}
+	r.flags = flags
+	if !slices.Equal(flags, want) {
+		r.note = fmt.Sprintf("cluster flags %s are not exactly ceph.passFlags %s", strings.Join(flags, ","), strings.Join(want, ","))
+		return r, nil
+	}
+	r.accepted = true
+	r.note = fmt.Sprintf("OSDMAP_FLAGS accepted for the pass-wide flags %s (ceph.passFlags)", strings.Join(flags, ","))
+	r.rest = slices.DeleteFunc(slices.Clone(checks), func(c string) bool { return c == "OSDMAP_FLAGS" })
+	return r, nil
+}
+
+// cephClusterFlags returns the sorted cluster flags behind OSDMAP_FLAGS. The
+// CephCluster's copy of Ceph's summary ("noout flag(s) set") lists every flag;
+// each ceph_osd_flag_* gauge must agree with it.
+func cephClusterFlags(s *snapshot) ([]string, error) {
+	_, _, details, err := cephClusterHealthCR(s)
+	if err != nil {
+		return nil, err
+	}
+	msg, _, _ := nestedString(details, "OSDMAP_FLAGS", "message")
+	list, ok := strings.CutSuffix(msg, osdmapFlagsSuffix)
+	if !ok || list == "" {
+		return nil, fmt.Errorf("CephCluster OSDMAP_FLAGS message %q does not list flags as \"<flags>%s\"", msg, osdmapFlagsSuffix)
+	}
+	var flags []string
+	for _, f := range strings.Split(list, ",") {
+		if f == "" || strings.TrimSpace(f) != f || slices.Contains(flags, f) {
+			return nil, fmt.Errorf("CephCluster OSDMAP_FLAGS message %q has an empty, padded, or repeated flag", msg)
+		}
+		flags = append(flags, f)
+	}
+	slices.Sort(flags)
+	for _, f := range mgrOSDFlags {
+		smp, err := cephFreshSingle(s, "ceph_osd_flag_"+strings.ReplaceAll(f, "-", "_"))
+		if err != nil {
+			return nil, err
+		}
+		if smp.Value != 0 && smp.Value != 1 {
+			return nil, fmt.Errorf("ceph_osd_flag gauge for %s has out-of-domain value %v (want 0 or 1)", f, smp.Value)
+		}
+		if set := smp.Value == 1; set != slices.Contains(flags, f) {
+			return nil, fmt.Errorf("ceph_osd_flag gauge for %s is %v, but CephCluster OSDMAP_FLAGS reports flags %s", f, smp.Value, strings.Join(flags, ","))
+		}
+	}
+	return flags, nil
 }
 
 // gateCephNooutScope accepts a window with no per-host OSD flags. When
@@ -1271,6 +1406,20 @@ func gateCephClusterStatus(s *snapshot) outcome {
 			return fail("CephCluster %s/%s not found", s.cfg.Ceph.Namespace, s.cfg.Ceph.Cluster)
 		}
 		return unknown(err)
+	}
+	if health == "HEALTH_WARN" && len(s.cfg.Ceph.PassFlags) > 0 {
+		checks, err := activeHealthChecks(s)
+		if err != nil {
+			return unknown(err)
+		}
+		pf, err := checkPassFlags(s, checks, false)
+		if err != nil {
+			return unknown(err)
+		}
+		if pf.accepted && len(pf.rest) == 0 {
+			return pass("CephCluster %s HEALTH_WARN only for the pass-wide flags %s (checked %s)", s.cfg.Ceph.Cluster, strings.Join(pf.flags, ","), checked)
+		}
+		return fail("CephCluster %s reports %s with checks %s%s", s.cfg.Ceph.Cluster, health, summarize(checks), pf.suffix())
 	}
 	if health != "HEALTH_OK" {
 		return fail("CephCluster %s reports %s", s.cfg.Ceph.Cluster, health)
@@ -1622,20 +1771,104 @@ func gateCNPGRWEndpoints(s *snapshot) outcome {
 	return pass("%d read-write Services have a verified off-target Ready endpoint", len(items))
 }
 
+// gateCNPGHandOff checks the single-instance primaries on the target. A drain
+// evicts one only when its Cluster sets spec.enablePDB: false and no PDB
+// covers the Pod; it then restarts on another node after its full shutdown.
+// Any other singleton primary needs a supervised hand-off or planned outage.
 func gateCNPGHandOff(s *snapshot) outcome {
 	target, err := s.TargetNode()
 	if err != nil {
 		return unknown(err)
 	}
-	sum, err := podSummary(s, target.Name)
+	pods, err := s.Pods()
 	if err != nil {
 		return unknown(err)
 	}
-	if len(sum.SingletonCNPGPrimaries) > 0 {
+	singletons, err := singletonCNPGClusters(s)
+	if err != nil {
+		return unknown(err)
+	}
+	var restarts, blocked []string
+	for i := range pods {
+		p := &pods[i]
+		if p.Spec.NodeName != target.Name || isTerminated(p) || podClassOf(s, p, singletons) != classCNPGSingleton {
+			continue
+		}
+		id := p.Namespace + "/" + p.Name
+		disabled, err := cnpgPDBDisabled(s, p.Namespace, p.Labels["cnpg.io/cluster"])
+		if err != nil {
+			return unknown(err)
+		}
+		if !disabled {
+			blocked = append(blocked, id+" (spec.enablePDB is not false)")
+			continue
+		}
+		covering, err := pdbsCovering(s, p)
+		if err != nil {
+			return unknown(err)
+		}
+		if len(covering) > 0 {
+			blocked = append(blocked, fmt.Sprintf("%s (covered by PDB %s)", id, strings.Join(covering, ", ")))
+			continue
+		}
+		restarts = append(restarts, id)
+	}
+	if len(blocked) > 0 {
 		return fail("single-instance CloudNativePG primaries on %s require a supervised hand-off or planned outage before draining: %s",
-			target.Name, summarize(slices.Clone(sum.SingletonCNPGPrimaries)))
+			target.Name, summarize(blocked))
+	}
+	if len(restarts) > 0 {
+		return pass("a drain evicts the single-instance CloudNativePG primaries on %s (spec.enablePDB: false, no PDB); each restarts on another node after a database outage of a few minutes: %s",
+			target.Name, summarize(restarts))
 	}
 	return pass("no single-instance CloudNativePG primary on %s", target.Name)
+}
+
+// cnpgPDBDisabled reports whether the named Cluster sets spec.enablePDB: false.
+func cnpgPDBDisabled(s *snapshot, namespace, name string) (bool, error) {
+	items, err := cnpgClusters(s)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range items {
+		if c.GetNamespace() != namespace || c.GetName() != name {
+			continue
+		}
+		v, found, err := unstructured.NestedFieldNoCopy(c.Object, "spec", "enablePDB")
+		if err != nil || !found {
+			return false, err
+		}
+		b, ok := v.(bool)
+		if !ok {
+			return false, fmt.Errorf("CloudNativePG Cluster %s/%s spec.enablePDB is %T, not a boolean", namespace, name, v)
+		}
+		return !b, nil
+	}
+	return false, fmt.Errorf("CloudNativePG Cluster %s/%s not found", namespace, name)
+}
+
+// pdbsCovering returns the sorted names of the PDBs whose selector matches p.
+func pdbsCovering(s *snapshot, p *corev1.Pod) ([]string, error) {
+	pdbs, err := s.PDBs()
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for i := range pdbs {
+		b := &pdbs[i]
+		if b.Namespace != p.Namespace || b.Spec.Selector == nil {
+			continue
+		}
+		sel, err := metav1.LabelSelectorAsSelector(b.Spec.Selector)
+		if err != nil {
+			return nil, fmt.Errorf("PDB %s/%s has an invalid selector: %w", b.Namespace, b.Name, err)
+		}
+		if sel.Matches(labels.Set(p.Labels)) {
+			out = append(out, b.Name)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // --- Argo CD ---
@@ -2384,7 +2617,7 @@ func gateTargetPods(s *snapshot) outcome {
 	for _, p := range targetPods {
 		cls := podClassOf(s, p, singletons)
 		switch cls {
-		case classMirror, classDaemonSet, classCNPGSingleton:
+		case classMirror, classDaemonSet:
 			continue
 		case classBare:
 			bad = append(bad, fmt.Sprintf("%s/%s has no controller", p.Namespace, p.Name))
@@ -2508,6 +2741,15 @@ func gateTargetVMIs(s *snapshot) outcome {
 		}
 		n++
 		id := v.GetNamespace() + "/" + v.GetName()
+		if phase, _, _ := nestedString(v.Object, "status", "phase"); phase != "Running" {
+			bad = append(bad, fmt.Sprintf("%s phase %q", id, phase))
+		}
+		if v.GetDeletionTimestamp() != nil {
+			bad = append(bad, id+" is terminating")
+		}
+		if ev, _, _ := nestedString(v.Object, "status", "evacuationNodeName"); ev != "" {
+			bad = append(bad, fmt.Sprintf("%s has a pending evacuation from %s", id, ev))
+		}
 		if es, _, _ := nestedString(v.Object, "spec", "evictionStrategy"); es != "LiveMigrate" {
 			bad = append(bad, fmt.Sprintf("%s evictionStrategy %q", id, es))
 		}

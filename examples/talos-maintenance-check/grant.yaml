@@ -38,6 +38,10 @@
         pools: [replicapool, .mgr]
         poolSize: 3
         maxUsedPercent: 70
+        # Uncomment when the runbook sets noout once for a whole pass: the
+        # check then requires exactly these cluster flags before and during
+        # the window and accepts the HEALTH_WARN they raise.
+        # passFlags: [noout]
       cnpg:
         maxBackupAge: 26h
       argocd:

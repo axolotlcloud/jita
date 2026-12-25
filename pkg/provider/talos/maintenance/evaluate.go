@@ -17,7 +17,7 @@ const maxGateMessageBytes = 512
 
 // Procedure identifies the predicate set evaluated by this package. It is
 // bound into the approved plan digest.
-const Procedure = "node-maintenance-check/v1"
+const Procedure = "node-maintenance-check/v2"
 
 type outcome struct {
 	result v1alpha1.TalosMaintenanceGateResult
@@ -213,7 +213,7 @@ func preDisruptionGates(cfg Config) []gate {
 			blocking("ceph-osds", gateCephOSDsAll),
 			blocking("ceph-mons", gateCephMonsAll),
 			blocking("ceph-pgs-clean", gateCephPGsClean),
-			blocking("ceph-flags", gateCephFlags),
+			blocking("ceph-flags", gateCephFlags(true)),
 			blocking("ceph-pools", gateCephPools),
 			blocking("ceph-cluster-status", gateCephClusterStatus),
 			blocking("rook-pdbs", gateRookPDBs),
@@ -321,7 +321,7 @@ func restoredGates(cfg Config) []gate {
 			blocking("ceph-osds", gateCephOSDsAll),
 			blocking("ceph-mons", gateCephMonsAll),
 			blocking("ceph-pgs-clean", gateCephPGsClean),
-			blocking("ceph-flags", gateCephFlags),
+			blocking("ceph-flags", gateCephFlags(false)),
 			blocking("ceph-cluster-status", gateCephClusterStatus),
 			blocking("rook-pdbs", gateRookPDBs),
 		)

@@ -36,6 +36,10 @@ type Target struct {
 	// EtcdEndpoints maps every etcd member's logical name to its Talos
 	// endpoint, including the target when it is a control-plane node.
 	EtcdEndpoints map[string]string
+	// OSImages are the Node status.nodeInfo.osImage values a rolling OS pass
+	// may mix, at most two (from and to). The caller sets them when it knows
+	// both versions; empty requires every node on one OS image.
+	OSImages []string
 }
 
 func (t Target) etcdNames() []string {
