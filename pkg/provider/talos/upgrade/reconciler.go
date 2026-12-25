@@ -1250,19 +1250,36 @@ func disruptsNodes(u *v1alpha1.TalosUpgrade) bool {
 // leave a node cordoned and drained with no fence; another disruption then
 // would take down a second node's Ceph OSDs and mon. It runs after the
 // active-run checks, so a run still waits behind a NodeMaintenance that is
-// Running. A run's own marker doesn't hold it.
+// Running. Only a NodeMaintenance run's own marker on its own target passes.
 func (r *Reconciler) checkMaintenanceCordons(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
 	var nodes corev1.NodeList
 	if err := r.reader().List(ctx, &nodes); err != nil {
 		return fmt.Errorf("list Nodes for maintenance cordon markers: %w", err)
 	}
 	for i := range nodes.Items {
-		if owner, ok := nodes.Items[i].Annotations[v1alpha1.TalosMaintenanceCordonAnnotation]; ok && owner != string(u.UID) {
+		if owner, ok := nodes.Items[i].Annotations[v1alpha1.TalosMaintenanceCordonAnnotation]; ok && !ownsMaintenanceCordon(u, &nodes.Items[i], owner) {
 			return fmt.Errorf("%w: Node %s carries the maintenance cordon marker of TalosUpgrade UID %q; uncordon it, remove %s, and file a new request",
 				errMaintenanceCordonHeld, nodes.Items[i].Name, owner, v1alpha1.TalosMaintenanceCordonAnnotation)
 		}
 	}
 	return nil
+}
+
+// ownsMaintenanceCordon reports whether owner, the marker on n, is u's own
+// cordon of its own target: u is a NodeMaintenance run, the marker is its
+// non-empty UID, and n is the Node it recorded at preflight for one of its
+// nodes. No other operation ever sets a marker.
+func ownsMaintenanceCordon(u *v1alpha1.TalosUpgrade, n *corev1.Node, owner string) bool {
+	if u.Spec.Operation != v1alpha1.TalosOperationNodeMaintenance || u.UID == "" || owner != string(u.UID) ||
+		n.UID == "" || u.Status.NodeMaintenance == nil {
+		return false
+	}
+	for _, s := range u.Status.NodeMaintenance.Nodes {
+		if s.KubeNodeUID == n.UID && slices.Contains(u.Spec.Nodes, s.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Reconciler) talosProvider() *talos.Provider {

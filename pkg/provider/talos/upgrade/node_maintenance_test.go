@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -479,20 +480,49 @@ func TestMaintenanceCordonMarkerBlocksDisruptiveOperations(t *testing.T) {
 		t.Fatalf("unmarked control did not start: phase=%s message=%q", started.Status.Phase, started.Status.Message)
 	}
 
-	// A run's own marker doesn't hold it.
+	// Only a NodeMaintenance run's own marker on the Node it recorded passes.
 	own := &Reconciler{Client: fc, APIReader: fc}
 	self := readyNodeWithIP("cp-3", "10.0.0.3")
-	self.Annotations = map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: string(tu.UID)}
+	self.UID = "node-uid-cp-3"
+	self.Annotations = map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: "uid-nm"}
 	if err := fc.Create(context.Background(), self); err != nil {
 		t.Fatal(err)
 	}
-	if err := own.checkMaintenanceCordons(context.Background(), tu); err != nil {
-		t.Fatalf("own marker held the run: %v", err)
+	nm := nodeMaintenanceTU("nm")
+	nm.Spec.Nodes = []string{"cp-3"}
+	nm.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{
+		{Name: "cp-3", Step: v1alpha1.TalosNodeMaintenanceStepDispatch, KubeNodeUID: self.UID, Marker: "uid-nm"},
+	}}
+	if err := own.checkMaintenanceCordons(context.Background(), nm); err != nil {
+		t.Fatalf("own marker on its own target held the run: %v", err)
 	}
-	other := tu.DeepCopy()
-	other.UID = "uid-other"
-	if err := own.checkMaintenanceCordons(context.Background(), other); err == nil {
-		t.Fatal("another run's marker did not hold")
+	for name, mutate := range map[string]func(*v1alpha1.TalosUpgrade){
+		"another run": func(u *v1alpha1.TalosUpgrade) { u.UID = "uid-other" },
+		"Reboot with its UID": func(u *v1alpha1.TalosUpgrade) {
+			u.Spec.Operation = v1alpha1.TalosOperationReboot
+			u.Spec.NodeMaintenance = nil
+		},
+		"nothing recorded": func(u *v1alpha1.TalosUpgrade) { u.Status.NodeMaintenance = nil },
+		"another Node":     func(u *v1alpha1.TalosUpgrade) { u.Status.NodeMaintenance.Nodes[0].KubeNodeUID = "node-uid-cp-1" },
+		"not its node":     func(u *v1alpha1.TalosUpgrade) { u.Spec.Nodes = []string{"cp-1"} },
+	} {
+		u := nm.DeepCopy()
+		mutate(u)
+		if err := own.checkMaintenanceCordons(context.Background(), u); !errors.Is(err, errMaintenanceCordonHeld) {
+			t.Errorf("%s: err = %v, want the marker to hold", name, err)
+		}
+	}
+	// An empty UID never matches, not even an empty marker.
+	self.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] = ""
+	if err := fc.Update(context.Background(), self); err != nil {
+		t.Fatal(err)
+	}
+	blank := nm.DeepCopy()
+	blank.UID = ""
+	for _, u := range []*v1alpha1.TalosUpgrade{blank, {Spec: v1alpha1.TalosUpgradeSpec{Operation: v1alpha1.TalosOperationReboot, Nodes: []string{"cp-2"}}}} {
+		if err := own.checkMaintenanceCordons(context.Background(), u); !errors.Is(err, errMaintenanceCordonHeld) {
+			t.Errorf("%s with an empty UID: err = %v, want the empty marker to hold", u.Spec.Operation, err)
+		}
 	}
 
 	// A dry-run UpgradeK8s only reads, so a marker doesn't hold it.
