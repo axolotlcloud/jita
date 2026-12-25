@@ -8,6 +8,7 @@ import (
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -337,8 +338,9 @@ func TestClearFenceAcceptsNodeMaintenanceTarget(t *testing.T) {
 }
 
 // While a Node carries a maintenance cordon marker, plain node-disrupting
-// operations wait: a NodeMaintenance that stopped without a fence can leave a
-// node cordoned and drained.
+// operations fail: a NodeMaintenance that stopped without a fence can leave a
+// node cordoned and drained. Waiting instead would wedge later snapshots and
+// dry runs behind the request and fire it the moment the node is uncordoned.
 func TestMaintenanceCordonMarkerBlocksDisruptiveOperations(t *testing.T) {
 	endpoints := map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"}
 	marked := readyNodeWithIP("cp-1", "10.0.0.1")
@@ -367,21 +369,98 @@ func TestMaintenanceCordonMarkerBlocksDisruptiveOperations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if res.RequeueAfter == 0 {
-				t.Fatal("did not wait for the marker to go")
+			if res.RequeueAfter != 0 {
+				t.Fatalf("requeued (%+v) instead of failing on the marker", res)
 			}
 			var got v1alpha1.TalosUpgrade
 			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got.Status.Phase != v1alpha1.TalosUpgradePhaseAuthorized || len(got.Finalizers) != 0 {
-				t.Fatalf("phase=%s finalizers=%v", got.Status.Phase, got.Finalizers)
+			if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || got.Status.CompletedAt == nil || len(got.Finalizers) != 0 ||
+				!strings.Contains(got.Status.Message, "Node cp-1 carries the maintenance cordon marker") {
+				t.Fatalf("phase=%s message=%q finalizers=%v", got.Status.Phase, got.Status.Message, got.Finalizers)
 			}
 			if roles := cluster.rolesUsed(); len(roles) != 0 || len(cluster.events) != 0 {
 				t.Fatalf("roles=%v events=%v", roles, cluster.events)
 			}
+
+			// A snapshot filed after it isn't held behind it.
+			snap := &v1alpha1.TalosUpgrade{
+				ObjectMeta: metav1.ObjectMeta{Name: "snap", Namespace: tu.Namespace, UID: "uid-snap", CreationTimestamp: metav1.NewTime(tu.CreationTimestamp.Add(time.Minute))},
+				Spec:       v1alpha1.TalosUpgradeSpec{Operation: v1alpha1.TalosOperationEtcdSnapshot, Nodes: []string{"cp-2"}},
+				Status:     v1alpha1.TalosUpgradeStatus{Phase: v1alpha1.TalosUpgradePhaseAuthorized},
+			}
+			if err := rec.checkMutualExclusion(context.Background(), snap); err != nil {
+				t.Fatalf("snapshot held behind the failed request: %v", err)
+			}
 		})
 	}
+
+	// A marker set after the run starts fails it at the dispatch check, before
+	// any reboot.
+	t.Run("at dispatch", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot, nodes: []string{"cp-2"}, reboot: &v1alpha1.TalosRebootSpec{},
+			grantCfg: map[string]any{"mode": "controller", "operation": "Reboot", "endpoints": endpoints},
+			k8sNodes: []client.Object{readyNodeWithIP("cp-1", "10.0.0.1"), readyNodeWithIP("cp-2", "10.0.0.2")},
+		})
+		var marked bool
+		rec.ClientFactory = &hookClientFactory{inner: rec.ClientFactory, onForRole: func(string) {
+			if marked {
+				return
+			}
+			marked = true
+			var n corev1.Node
+			if err := fc.Get(context.Background(), client.ObjectKey{Name: "cp-1"}, &n); err != nil {
+				t.Error(err)
+				return
+			}
+			n.Annotations = map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: "uid-stopped-run"}
+			if err := fc.Update(context.Background(), &n); err != nil {
+				t.Error(err)
+			}
+		}}
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("Reconcile = %+v, %v", res, err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !marked || got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "maintenance cordon marker") {
+			t.Fatalf("marked=%v phase=%s message=%q", marked, got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].DispatchedAt != nil || slices.ContainsFunc(cluster.events, func(e string) bool { return strings.HasPrefix(e, "reboot:") }) {
+			t.Fatalf("dispatched despite the marker: nodes=%+v events=%v", got.Status.Nodes, cluster.events)
+		}
+		if len(got.Finalizers) != 0 {
+			t.Fatalf("finalizers=%v", got.Finalizers)
+		}
+	})
+
+	// Behind a Running run, a request still waits: the marker check comes
+	// after the active-run checks.
+	t.Run("behind a running run", func(t *testing.T) {
+		running := nodeMaintenanceTU("running")
+		running.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		fc, tu, _, _, _, _, rec, _ := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationReboot, nodes: []string{"cp-2"}, reboot: &v1alpha1.TalosRebootSpec{},
+			grantCfg: map[string]any{"mode": "controller", "operation": "Reboot", "endpoints": endpoints},
+			k8sNodes: []client.Object{marked.DeepCopy(), readyNodeWithIP("cp-2", "10.0.0.2"), running},
+		})
+		res, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)})
+		if err != nil || res.RequeueAfter == 0 {
+			t.Fatalf("Reconcile = %+v, %v; want a requeue", res, err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseAuthorized {
+			t.Fatalf("phase=%s message=%q", got.Status.Phase, got.Status.Message)
+		}
+	})
 
 	// Without the marker the same Reboot proceeds.
 	fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{

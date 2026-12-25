@@ -62,6 +62,10 @@ var (
 	errStaleStatusWrite     = errors.New("stale TalosUpgrade status write superseded by newer state")
 	errAlreadyTerminal      = fmt.Errorf("%w: live TalosUpgrade is already terminal", errStaleStatusWrite)
 	errStatusPersist        = errors.New("persist TalosUpgrade status")
+	// errMaintenanceCordonHeld fails a node-disrupting run: a marked Node was
+	// left cordoned and drained, and waiting would arm the run to fire the
+	// moment a person uncordons it.
+	errMaintenanceCordonHeld = errors.New("a Node carries a maintenance cordon marker")
 )
 
 type cancelKey struct {
@@ -838,6 +842,16 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 				logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", err.Error())
 				return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
 			}
+			if errors.Is(err, errMaintenanceCordonHeld) {
+				logger.Info("failing TalosUpgrade on a maintenance cordon marker", "reason", err.Error())
+				if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, err.Error()); fErr != nil {
+					if errors.Is(fErr, errStaleStatusWrite) {
+						return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+					}
+					return ctrl.Result{}, fErr
+				}
+				return ctrl.Result{}, nil
+			}
 			return ctrl.Result{}, err
 		}
 	}
@@ -1231,11 +1245,12 @@ func disruptsNodes(u *v1alpha1.TalosUpgrade) bool {
 	return talos.OperationRequiresFence(u.Spec.Operation)
 }
 
-// checkMaintenanceCordons refuses while any Node carries a NodeMaintenance
+// checkMaintenanceCordons fails u while any Node carries a NodeMaintenance
 // cordon marker. A run that stopped before or after its dispatch fence can
 // leave a node cordoned and drained with no fence; another disruption then
-// would take down a second node's Ceph OSDs and mon. A run's own marker
-// doesn't hold it.
+// would take down a second node's Ceph OSDs and mon. It runs after the
+// active-run checks, so a run still waits behind a NodeMaintenance that is
+// Running. A run's own marker doesn't hold it.
 func (r *Reconciler) checkMaintenanceCordons(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
 	var nodes corev1.NodeList
 	if err := r.reader().List(ctx, &nodes); err != nil {
@@ -1243,8 +1258,8 @@ func (r *Reconciler) checkMaintenanceCordons(ctx context.Context, u *v1alpha1.Ta
 	}
 	for i := range nodes.Items {
 		if owner, ok := nodes.Items[i].Annotations[v1alpha1.TalosMaintenanceCordonAnnotation]; ok && owner != string(u.UID) {
-			return fmt.Errorf("%w: Node %s carries the maintenance cordon marker of TalosUpgrade UID %q; uncordon it and remove %s first",
-				errAnotherUpgradeActive, nodes.Items[i].Name, owner, v1alpha1.TalosMaintenanceCordonAnnotation)
+			return fmt.Errorf("%w: Node %s carries the maintenance cordon marker of TalosUpgrade UID %q; uncordon it, remove %s, and file a new request",
+				errMaintenanceCordonHeld, nodes.Items[i].Name, owner, v1alpha1.TalosMaintenanceCordonAnnotation)
 		}
 	}
 	return nil
