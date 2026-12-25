@@ -295,8 +295,11 @@ func gateNodes(s *snapshot) outcome {
 		return fail("%v", err)
 	}
 	allowed := s.t.OSImages
+	if len(allowed) == 0 {
+		allowed = s.cfg.OSImages
+	}
 	if err := validateOSImages(allowed); err != nil {
-		return unknown(fmt.Errorf("target OS images: %w", err))
+		return unknown(fmt.Errorf("allowed OS images: %w", err))
 	}
 	var bad []string
 	kubelets := map[string]bool{}
@@ -325,15 +328,6 @@ func gateNodes(s *snapshot) outcome {
 		return fail("nodes disagree on versions: kubelet %v, OS image %v", keys(kubelets), keys(images))
 	}
 	return pass("%d nodes Ready and schedulable on %s, %s", len(nodes), keys(kubelets)[0], strings.Join(keys(images), " and "))
-}
-
-func validateOSImages(images []string) error {
-	if len(images) > 2 || (len(images) == 2 && images[0] == images[1]) || slices.ContainsFunc(images, func(image string) bool {
-		return image == "" || strings.TrimSpace(image) != image
-	}) {
-		return fmt.Errorf("%q must contain one or two distinct non-empty values without surrounding whitespace", images)
-	}
-	return nil
 }
 
 func gateOtherNodesReady(s *snapshot) outcome {

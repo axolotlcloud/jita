@@ -17,6 +17,8 @@
         namespace: monitoring
         service: http:prometheus-k8s:web
       minMemAvailableGiB: 15
+      # For a rolling OS pass, use the exact source and destination OS images.
+      # osImages: ["Talos (v1.11.5)", "Talos (v1.12.1)"]
       ceph:
         namespace: rook-ceph
         cluster: rook-ceph

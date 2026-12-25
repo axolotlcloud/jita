@@ -1223,6 +1223,9 @@ func formatMaintenanceConfig(c *maintenance.Config) string {
 	if c.MinMemAvailableGiB > 0 {
 		parts = append(parts, fmt.Sprintf("memory >= %d GiB", c.MinMemAvailableGiB))
 	}
+	if len(c.OSImages) > 0 {
+		parts = append(parts, "allowed OS images="+notify.Clean(strings.Join(c.OSImages, " or "), 300))
+	}
 	parts = append(parts, fmt.Sprintf("%d workloads, %d webhooks, %d node agents, %d VMIs",
 		len(c.Workloads), len(c.Webhooks), len(c.NodeAgents), len(c.LiveMigrateVMIs)))
 	return strings.Join(parts, "; ")

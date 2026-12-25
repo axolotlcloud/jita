@@ -238,6 +238,9 @@ func TestMaintenancePlanDigestChangesWithConfig(t *testing.T) {
 		"cnpg backups": func(m map[string]any) {
 			m["cnpg"] = map[string]any{"maxBackupAge": "12h"}
 		},
+		"os images": func(m map[string]any) {
+			m["osImages"] = []string{"Talos (v1.11.5)", "Talos (v1.12.1)"}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw := maintenanceGrantConfig(t)
@@ -316,4 +319,14 @@ func TestMaintenancePlanDigestChangesWithConfig(t *testing.T) {
 			t.Fatalf("unexpected EtcdMemberEndpoints: %+v", swappedPlan.EtcdMemberEndpoints)
 		}
 	})
+}
+
+func TestMaintenanceGrantRejectsInvalidOSImages(t *testing.T) {
+	for _, images := range [][]string{{""}, {" "}, {"Talos (v1.11.5) "}, {"same", "same"}, {"a", "b", "c"}} {
+		raw := maintenanceGrantConfig(t)
+		raw["maintenance"].(map[string]any)["osImages"] = images
+		if _, err := ParseConfig(maintenanceGrant(t, raw)); err == nil || !strings.Contains(err.Error(), "osImages") {
+			t.Errorf("ParseConfig with osImages %q = %v, want an osImages error", images, err)
+		}
+	}
 }

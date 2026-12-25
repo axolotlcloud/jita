@@ -465,7 +465,28 @@ func TestNodesAcrossARollingOSPass(t *testing.T) {
 	t.Run("two images without a pass pair fail as before", func(t *testing.T) {
 		f := newFixture()
 		setNodeImage(f, "cp-1", to)
-		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGateFail, "nodes disagree on versions")
+		st := f.run(t)
+		expectGate(t, st, pre, "nodes", v1alpha1.TalosGateFail, "nodes disagree on versions")
+		expectGate(t, st, restore, "nodes", v1alpha1.TalosGateFail, "nodes disagree on versions")
+	})
+	t.Run("a standalone check uses the configured pass pair", func(t *testing.T) {
+		f := newFixture()
+		f.cfg.OSImages = []string{from, to}
+		setNodeImage(f, "cp-1", to)
+		st := f.run(t)
+		expectGate(t, st, pre, "nodes", v1alpha1.TalosGatePass, from+" and "+to)
+		expectGate(t, st, restore, "nodes", v1alpha1.TalosGatePass, from+" and "+to)
+		setNodeImage(f, "cp-1", other)
+		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGateFail, "cp-1 runs OS image")
+	})
+	t.Run("explicit target images override the configured pair", func(t *testing.T) {
+		f := newFixture()
+		f.cfg.OSImages = []string{from, other}
+		f.target.OSImages = []string{from, to}
+		setNodeImage(f, "cp-1", to)
+		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGatePass, from+" and "+to)
+		setNodeImage(f, "cp-1", other)
+		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGateFail, "cp-1 runs OS image")
 	})
 	t.Run("a third image fails", func(t *testing.T) {
 		f := newFixture()

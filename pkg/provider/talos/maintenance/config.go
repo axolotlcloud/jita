@@ -60,6 +60,9 @@ type Config struct {
 	// MinMemAvailableGiB requires node_memory_MemAvailable_bytes on every
 	// non-target node to be at least this many GiB. 0 disables the gate.
 	MinMemAvailableGiB int `json:"minMemAvailableGiB,omitempty"`
+	// OSImages lists up to two allowed Node status.nodeInfo.osImage values.
+	// It is used only when the caller does not supply Target.OSImages.
+	OSImages []string `json:"osImages,omitempty"`
 
 	Ceph   *CephConfig   `json:"ceph,omitempty"`
 	CNPG   *CNPGConfig   `json:"cnpg,omitempty"`
@@ -242,6 +245,13 @@ func (c *Config) Validate() error {
 	if c.MinMemAvailableGiB > 0 && c.Prometheus == nil {
 		return errors.New("minMemAvailableGiB requires prometheus")
 	}
+	if err := validateOSImages(c.OSImages); err != nil {
+		return fmt.Errorf("osImages: %w", err)
+	}
+	if len(c.OSImages) > 1 {
+		c.OSImages = slices.Clone(c.OSImages)
+		slices.Sort(c.OSImages)
+	}
 	if c.Ceph != nil {
 		if err := c.Ceph.validate(c.Prometheus != nil); err != nil {
 			return err
@@ -314,6 +324,15 @@ func (c *Config) Validate() error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func validateOSImages(images []string) error {
+	if len(images) > 2 || (len(images) == 2 && images[0] == images[1]) || slices.ContainsFunc(images, func(image string) bool {
+		return image == "" || strings.TrimSpace(image) != image
+	}) {
+		return fmt.Errorf("%q must contain one or two distinct non-empty values without surrounding whitespace", images)
 	}
 	return nil
 }
