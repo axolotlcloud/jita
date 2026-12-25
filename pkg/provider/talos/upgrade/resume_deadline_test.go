@@ -187,7 +187,7 @@ func TestResumeDispatchedNodeVerifiesUntilDeadline(t *testing.T) {
 		assertNoMutatingRPC(t, cluster)
 	})
 
-	t.Run("persisted deadline wins over a changed NodeWaitTimeout", func(t *testing.T) {
+	t.Run("persisted deadline wins over a changed NodeWaitTimeout and fails before polling", func(t *testing.T) {
 		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
 		start := clk.Now()
 		// Persisted at dispatch; a later process runs with a longer timeout.
@@ -198,15 +198,20 @@ func TestResumeDispatchedNodeVerifiesUntilDeadline(t *testing.T) {
 		polls := 0
 		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
 			polls++
-			return NodeBootProof{}, errNodeDown
+			// Even if the node would now report a new boot, an already-expired
+			// deadline must fail closed without polling.
+			return NodeBootProof{BootID: "boot-2-cp1", Identity: "node-10.0.0.1", HardwareUUID: "uuid-10.0.0.1"}, nil
 		}
 
 		got := reconcileAndGet(t, fc, rec, tu)
 		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "ambiguous dispatch") {
 			t.Fatalf("expected fenced Failed, got %s (%s)", got.Status.Phase, got.Status.Message)
 		}
-		if polls != 1 {
-			t.Fatalf("expected exactly one read-only check past the deadline, got %d", polls)
+		if polls != 0 {
+			t.Fatalf("expected no read-only check past an already-expired deadline, got %d", polls)
+		}
+		if !talos.HasActiveFence(&got) {
+			t.Fatal("expired deadline must keep the dispatch fence")
 		}
 		assertNoMutatingRPC(t, cluster)
 	})
@@ -393,6 +398,42 @@ func TestResumeDispatchedNodeVerifiesUntilDeadline(t *testing.T) {
 			t.Fatal("grant expiry must keep the dispatch fence")
 		}
 		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("grant expiry mid-check returning DeadlineExceeded cancels without judging the node", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		// The fixture's grant expires 30 minutes after start.
+		deadline := start.Add(time.Hour)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			clk.Advance(31 * time.Minute)
+			return NodeBootProof{}, context.DeadlineExceeded
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after grant expiry DeadlineExceeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting || !talos.HasActiveFence(&got) {
+			t.Fatalf("grant expiry must keep the fence and leave the node unjudged, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("zero WaitDeadline falls back to DispatchedAt plus NodeWaitTimeout", func(t *testing.T) {
+		rec := &Reconciler{NodeWaitTimeout: 5 * time.Minute}
+		dispatched := metav1.NewTime(time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC))
+		zero := metav1.Time{}
+		got := rec.resumeWaitDeadline(&v1alpha1.TalosUpgradeNodeStatus{
+			DispatchedAt: &dispatched,
+			WaitDeadline: &zero,
+		})
+		want := dispatched.Add(5 * time.Minute)
+		if !got.Equal(want) {
+			t.Fatalf("resumeWaitDeadline(zero) = %s, want %s", got.UTC(), want.UTC())
+		}
 	})
 
 	t.Run("UpgradeOS resume in Upgrading waits for the target version", func(t *testing.T) {

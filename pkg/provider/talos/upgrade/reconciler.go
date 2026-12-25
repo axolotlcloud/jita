@@ -58,6 +58,7 @@ var (
 	errAwaitingValidation   = errors.New("waiting for AccessProvider catalog validation")
 	errAnotherUpgradeActive = errors.New("another TalosUpgrade is active or holds an uncleared dispatch fence")
 	errRequestCancelled     = errors.New("AccessRequest authorization ended")
+	errNodeIdentityMismatch = fmt.Errorf("%w: node identity mismatch", errRequestCancelled)
 	errValidationFailed     = errors.New("TalosUpgrade failed live authorization validation")
 	errUpgradeReplaced      = errors.New("TalosUpgrade was deleted or replaced")
 	errStaleStatusWrite     = errors.New("stale TalosUpgrade status write superseded by newer state")
@@ -197,7 +198,7 @@ func (r *Reconciler) dispatchWaitDeadline(dispatchedAt metav1.Time) *metav1.Time
 // DispatchedAt plus nodeWaitTimeout for a fence written before waitDeadline
 // existed.
 func (r *Reconciler) resumeWaitDeadline(n *v1alpha1.TalosUpgradeNodeStatus) time.Time {
-	if n.WaitDeadline != nil {
+	if n.WaitDeadline != nil && !n.WaitDeadline.IsZero() {
 		return n.WaitDeadline.Time
 	}
 	return n.DispatchedAt.Add(r.nodeWaitTimeout())
@@ -1901,6 +1902,9 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if !r.now().Before(deadline) {
+			break
+		}
 		liveAuth, err := r.verifyLiveAuthorization(ctx, u)
 		if err != nil {
 			return err
@@ -1923,10 +1927,15 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// A different machine at the endpoint, or a grant that ran out
-		// mid-check, won't resolve by waiting.
-		if errors.Is(r.classifyDeadlineErr(u, liveAuth.expiresAt, lastErr), errRequestCancelled) {
+		// A different machine at the endpoint won't resolve by waiting;
+		// fail closed with the fence held.
+		if errors.Is(lastErr, errNodeIdentityMismatch) {
 			break
+		}
+		// Grant expiry or revocation ends the run as Cancelled with the
+		// fence held and leaves the node phase unjudged.
+		if classified := r.classifyDeadlineErr(u, liveAuth.expiresAt, lastErr); errors.Is(classified, errRequestCancelled) {
+			return classified
 		}
 		now := r.now()
 		if !now.Before(deadline) {
@@ -1959,6 +1968,8 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 		nodeName, u.Status.Nodes[idx].DispatchedAt.UTC().Format(time.RFC3339))
 	if lastErr != nil {
 		msg = truncateMessage(fmt.Sprintf("%s; not verified by %s: %v", msg, deadline.UTC().Format(time.RFC3339), lastErr))
+	} else if u.Status.Nodes[idx].PreBootID != "" && !r.now().Before(deadline) {
+		msg = truncateMessage(fmt.Sprintf("%s; wait deadline %s passed", msg, deadline.UTC().Format(time.RFC3339)))
 	}
 	u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 	u.Status.Nodes[idx].Message = msg
@@ -4272,11 +4283,11 @@ func (r *Reconciler) checkNodePostOp(
 		}
 		if preIdentity != "" && postProof.Identity != preIdentity {
 			return fmt.Errorf("%w: endpoint %s for node %s now identifies as %q (expected %q)",
-				errRequestCancelled, endpoint, nodeName, postProof.Identity, preIdentity)
+				errNodeIdentityMismatch, endpoint, nodeName, postProof.Identity, preIdentity)
 		}
 		if preHardwareUUID != "" && postProof.HardwareUUID != preHardwareUUID {
 			return fmt.Errorf("%w: endpoint %s for node %s now reports hardware UUID %q (expected %q)",
-				errRequestCancelled, endpoint, nodeName, postProof.HardwareUUID, preHardwareUUID)
+				errNodeIdentityMismatch, endpoint, nodeName, postProof.HardwareUUID, preHardwareUUID)
 		}
 		rebooted, err := bootProofIndicatesReboot(preBootID, postProof.BootID)
 		if err != nil {
