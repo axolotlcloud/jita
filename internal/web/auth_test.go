@@ -679,3 +679,131 @@ func TestOIDCStepUpFlowAndVerification(t *testing.T) {
 		t.Fatalf("issuance-second exp error = %v, want token is expired", err)
 	}
 }
+
+// callbackFromLogin runs GET /login and submits the sealed login state to the
+// callback with an authorization code, returning the callback response.
+func callbackFromLogin(t *testing.T, e *testEnv) *httptest.ResponseRecorder {
+	t.Helper()
+	loginRR := e.get("/login", nil)
+	if loginRR.Code != http.StatusFound {
+		t.Fatalf("GET /login = %d, want 302", loginRR.Code)
+	}
+	u, err := url.Parse(loginRR.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/callback/"+testSource+"?code=good-code&state="+url.QueryEscape(u.Query().Get("state")), nil)
+	for _, c := range loginRR.Result().Cookies() {
+		req.AddCookie(c)
+	}
+	return e.do(req)
+}
+
+func TestOIDCCallbackRejectsIDTokenIssuerAndEmptySubject(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		issuer string
+		sub    string
+	}{
+		{name: "mismatched issuer", issuer: "https://other-idp.example.com", sub: "sub-erin"},
+		{name: "empty subject", issuer: testIssuer, sub: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			e.auth.claims = idClaims{Issuer: tc.issuer, Subject: tc.sub, AuthTime: testNow.Unix()}
+			rr := callbackFromLogin(t, e)
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("callback = %d, want 400", rr.Code)
+			}
+			if !strings.Contains(rr.Body.String(), "The ID token came from an unexpected issuer.") {
+				t.Fatalf("callback body doesn't explain the rejected ID token: %s", rr.Body.String())
+			}
+			if e.auth.exchangeCalls != 1 {
+				t.Fatalf("Exchange calls = %d, want 1", e.auth.exchangeCalls)
+			}
+			for _, c := range rr.Result().Cookies() {
+				if c.Name == sessionCookie {
+					t.Fatalf("rejected ID token still set a session cookie: %+v", c)
+				}
+			}
+		})
+	}
+}
+
+func TestCallbackSessionCookieTrimmingAndOversize(t *testing.T) {
+	t.Run("trims checked values to fit", func(t *testing.T) {
+		all := []string{v1alpha1.WildcardAll}
+		ac := testCatalog()
+		ac.Spec.Approvers = []v1alpha1.Approver{{
+			Name:   "sso-large-claims",
+			Source: testSource,
+			When: []v1alpha1.ClaimCondition{
+				{Claim: "groups", Values: []string{"staff", strings.Repeat("g", 3500)}, NotValues: []string{"contractors"}},
+				{Claim: "dept", Values: []string{"eng", strings.Repeat("d", 3500)}},
+			},
+			Grants:   all,
+			Subjects: all,
+		}}
+		e := newTestEnv(t, ac, testAccessProvider())
+		e.auth.claims = idClaims{
+			Issuer:   testIssuer,
+			Subject:  "sub-erin",
+			AuthTime: testNow.Unix(),
+			Claims: map[string]catalog.ClaimData{
+				"sub":    {Values: []string{"sub-erin"}, Complete: true},
+				"groups": {Values: []string{"staff"}, Complete: true},
+				"dept":   {Values: []string{"eng"}, Complete: true},
+			},
+		}
+		rr := callbackFromLogin(t, e)
+		if rr.Code != http.StatusSeeOther {
+			t.Fatalf("callback = %d: %s", rr.Code, rr.Body.String())
+		}
+		var sc *http.Cookie
+		for _, c := range rr.Result().Cookies() {
+			if c.Name == sessionCookie {
+				sc = c
+			}
+		}
+		if sc == nil || len(sc.Value) > maxCookieBytes {
+			t.Fatalf("session cookie = %+v, want a sealed cookie within %d bytes", sc, maxCookieBytes)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.AddCookie(sc)
+		var sess session
+		if !readCookie(req, e.srv.sessions, sessionCookie, &sess) {
+			t.Fatal("failed to read trimmed session cookie")
+		}
+		groups := sess.Claims["groups"]
+		if len(groups.Values) != 1 || groups.Values[0] != "staff" || len(groups.Checked) != 1 || groups.Checked[0] != "contractors" || groups.Unknown != "" {
+			t.Fatalf("trimmed groups claim = %+v, want values [staff], checked [contractors]", groups)
+		}
+		dept := sess.Claims["dept"]
+		if len(dept.Values) != 1 || dept.Values[0] != "eng" || len(dept.Checked) != 0 || dept.Unknown != catalog.ClaimUnknownStale {
+			t.Fatalf("trimmed dept claim = %+v, want values [eng] and stale unknown", dept)
+		}
+	})
+
+	t.Run("returns 503 when still oversized", func(t *testing.T) {
+		e := newTestEnv(t)
+		hugeSub := strings.Repeat("s", 5000)
+		e.auth.claims = idClaims{
+			Issuer:   testIssuer,
+			Subject:  hugeSub,
+			AuthTime: testNow.Unix(),
+			Claims:   map[string]catalog.ClaimData{"sub": {Values: []string{hugeSub}, Complete: true}},
+		}
+		rr := callbackFromLogin(t, e)
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("callback = %d, want 503", rr.Code)
+		}
+		if !strings.Contains(rr.Body.String(), "too large for a session cookie") {
+			t.Fatalf("callback body doesn't explain the oversized session cookie: %s", rr.Body.String())
+		}
+		for _, c := range rr.Result().Cookies() {
+			if c.Name == sessionCookie {
+				t.Fatalf("oversized callback still set a session cookie: %+v", c)
+			}
+		}
+	})
+}

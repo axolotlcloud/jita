@@ -477,6 +477,53 @@ func TestCSRFAndOrigin(t *testing.T) {
 	}
 }
 
+func TestPostBodySizeCap(t *testing.T) {
+	e := newTestEnv(t)
+	erin := e.session("sub-erin", time.Minute)
+	form := confirmed(erin)
+	const maxBody = 16 << 10
+	padLen := maxBody - len(form.Encode()) - len("&pad=")
+	if padLen <= 0 {
+		t.Fatalf("form already uses %d bytes, no room to pad to %d", len(form.Encode()), maxBody)
+	}
+	encode := func(n int) string {
+		f := url.Values{}
+		for k, vs := range form {
+			f[k] = append([]string(nil), vs...)
+		}
+		f.Set("pad", strings.Repeat("x", n))
+		return f.Encode()
+	}
+	if got := len(encode(padLen)); got != maxBody {
+		t.Fatalf("exact-limit body length = %d, want %d", got, maxBody)
+	}
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/requests/pod-exec-a1/approve", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", testBaseURL)
+		req.AddCookie(e.cookie(erin))
+		return e.do(req)
+	}
+
+	// One byte over the 16 KiB cap is rejected before the handler runs.
+	rr := post(encode(padLen + 1))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("POST one byte over cap = %d, want 403", rr.Code)
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Approvals; len(got) != 0 {
+		t.Fatalf("oversized POST recorded approvals: %+v", got)
+	}
+
+	// A body exactly at the 16 KiB cap is accepted.
+	rr = post(encode(padLen))
+	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/?done=approve&r=pod-exec-a1" {
+		t.Fatalf("POST at cap = %d %q, want 303 to approval confirmation", rr.Code, rr.Header().Get("Location"))
+	}
+	if got := e.request(t, "pod-exec-a1").Status.Approvals; len(got) != 1 {
+		t.Fatalf("POST at cap recorded %d approvals, want 1", len(got))
+	}
+}
+
 func TestApproveDenyRevoke(t *testing.T) {
 	e := newTestEnv(t)
 	erin := e.session("sub-erin", time.Hour)
