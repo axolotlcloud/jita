@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/credential"
 )
@@ -470,7 +471,12 @@ func (p *Provider) CredentialRef(req *v1alpha1.AccessRequest, grant v1alpha1.Cat
 //   - mode "controller": binds and authorizes the target TalosUpgrade object
 //     in status without creating any Secret or RoleBinding.
 func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error {
-	cfg, err := parseConfig(gctx.Grant)
+	automatic := slices.ContainsFunc(gctx.Request.Status.Approvals, catalog.IsAutoApproval)
+	parse := parseConfig
+	if automatic {
+		parse = autoApproveConfig
+	}
+	cfg, err := parse(gctx.Grant)
 	if err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)
 	}
@@ -544,6 +550,11 @@ func (p *Provider) Grant(ctx context.Context, gctx provider.GrantContext) error 
 	ca, err := p.loadCA(ctx)
 	if err != nil {
 		return err
+	}
+	if automatic {
+		if err := p.verifyReaderRBAC(ctx, gctx.Grant, cfg, ca); err != nil {
+			return fmt.Errorf("%w: cannot verify reader authorization with the credential signing CA: %w", provider.ErrPermanent, err)
+		}
 	}
 
 	now := p.now()

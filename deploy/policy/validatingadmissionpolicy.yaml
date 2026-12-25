@@ -471,15 +471,25 @@ spec:
     # the raw provider config so only a Talos cert-mode grant with roles
     # exactly [os:reader] and no break-glass qualifies, whatever any provider
     # reports, and checks the opt-in's subjects and maxDuration.
+    - name: autoApproveConfig
+      expression: "variables.matchingGrants.size() == 1 ? dyn(variables.matchingGrants[0]).?config.orValue({}) : dyn({})"
     - name: autoApproveGrantOK
       expression: |-
         variables.matchingGrants.size() == 1 &&
         has(variables.matchingGrants[0].autoApprove) &&
         variables.matchingGrants[0].provider == 'talos' &&
         variables.matchingGrants[0].provider in variables.callerProviders &&
-        dyn(variables.matchingGrants[0]).?config.?mode.orValue('cert') == 'cert' &&
-        dyn(variables.matchingGrants[0]).?config.?roles.orValue([]) == ['os:reader'] &&
-        dyn(variables.matchingGrants[0]).?config.?breakGlass.orValue(false) == false &&
+        variables.matchingGrants[0].?target.orValue('') == 'None' &&
+        type(variables.autoApproveConfig) == map &&
+        size(variables.autoApproveConfig) <= 5 &&
+        variables.autoApproveConfig.all(k, k in ['mode', 'roles', 'endpoints', 'contextName', 'serverCA'] && variables.autoApproveConfig[k] != null) &&
+        variables.autoApproveConfig.?mode.orValue('cert') == 'cert' &&
+        variables.autoApproveConfig.?roles.orValue([]) == ['os:reader'] &&
+        type(variables.autoApproveConfig.?endpoints.orValue(null)) == map &&
+        size(variables.autoApproveConfig.endpoints) > 0 &&
+        variables.autoApproveConfig.endpoints.all(k, type(variables.autoApproveConfig.endpoints[k]) == string && variables.autoApproveConfig.endpoints[k] != '') &&
+        type(variables.autoApproveConfig.?contextName.orValue('')) == string &&
+        type(variables.autoApproveConfig.?serverCA.orValue('')) == string &&
         (!has(variables.matchingGrants[0].autoApprove.subjects) ||
           size(variables.matchingGrants[0].autoApprove.subjects) == 0 ||
           variables.storedSubjectEntry in variables.matchingGrants[0].autoApprove.subjects) &&
@@ -507,6 +517,11 @@ spec:
         variables.addedApprovals[0].?planDigest.orValue('') == '' &&
         variables.addedApprovals[0].?planRevision.orValue('') == '' &&
         variables.addedApprovals[0].?reason.orValue('') != '' &&
+        has(variables.addedApprovals[0].automatic) &&
+        variables.addedApprovals[0].automatic.requestUID == object.metadata.uid &&
+        duration(variables.addedApprovals[0].automatic.duration) == (has(variables.storedSpec.duration)
+          ? duration(variables.storedSpec.duration)
+          : duration(variables.matchingGrants[0].defaultDuration)) &&
         size(variables.addedApprovalClaims) == 2 &&
         variables.addedApprovalClaims.?grant.?matched.orValue('') == variables.storedSpec.grant &&
         variables.addedApprovalClaims.?subject.?matched.orValue('') == variables.storedSubjectEntry &&
@@ -601,10 +616,12 @@ spec:
     - expression: |-
         !variables.isApprovalAppend || variables.addedApprovalBy != 'system:jita:auto' || variables.isAutoApproval
       message: "only the grant's provider controller may record an automatic approval, for a Pending request whose read-only grant opts in with autoApprove"
+    - expression: "!variables.isApprovalAppend || !variables.oldApprovals.exists(a, a.by == 'system:jita:auto')"
+      message: "approvals cannot be appended after an automatic approval"
     - expression: |-
         !variables.isApprovalAppend || variables.isAutoApproval ||
-        variables.addedApprovals[0].?reason.orValue('') == ''
-      message: "only automatic approvals may set status.approvals[].reason"
+        (variables.addedApprovals[0].?reason.orValue('') == '' && !has(variables.addedApprovals[0].automatic))
+      message: "only automatic approvals may set status.approvals[].reason or automatic binding"
     - expression: "!variables.isStatus || !object.?status.?conditions.orValue([]).exists(c, c.type == 'EvidenceAdmissionProbe')"
       message: "evidence admission probe denied"
     - expression: |-

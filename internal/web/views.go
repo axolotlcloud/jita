@@ -253,14 +253,14 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 		}
 		rv.Approvals = append(rv.Approvals, av)
 	}
-	if len(rv.Approvals) > 0 {
-		last := rv.Approvals[len(rv.Approvals)-1]
-		t := last.At
+	if i := catalog.DecidingApprovalIndex(ar.Status.Approvals); i >= 0 {
+		ap := rv.Approvals[i]
+		t := ap.At
 		rv.ApprovedAt = &t
-		rv.ApprovedBy = last.By
-		rv.ApproverName = last.DisplayName
-		rv.AutoApproved = last.Automatic
-		rv.ApprovedClaims = last.Claims
+		rv.ApprovedBy = ap.By
+		rv.ApproverName = ap.DisplayName
+		rv.AutoApproved = ap.Automatic
+		rv.ApprovedClaims = ap.Claims
 	}
 	if ar.Status.ExpiresAt != nil {
 		t := ar.Status.ExpiresAt.Time
@@ -295,7 +295,7 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 		}
 	}
 	rv.CanDeny = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canAct
-	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canApprove && !rv.GrantUnavailable && !rv.AlreadyApproved
+	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canApprove && !rv.GrantUnavailable && !rv.AlreadyApproved && !rv.AutoApproved
 	rv.CanRevoke = (ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved) && canAct
 	return rv
 }

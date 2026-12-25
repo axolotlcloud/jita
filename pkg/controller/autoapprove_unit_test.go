@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 	talosprovider "github.com/axolotlcloud/jita/pkg/provider/talos"
@@ -22,6 +23,87 @@ import (
 func optIn(g v1alpha1.CatalogGrant) v1alpha1.CatalogGrant {
 	g.AutoApprove = &v1alpha1.AutoApprovePolicy{MaxDuration: metav1.Duration{Duration: 30 * time.Minute}}
 	return g
+}
+
+type autoApprovalTestProvider struct{ *mockProvider }
+
+func (autoApprovalTestProvider) ValidateAutoApprove(context.Context, v1alpha1.CatalogGrant) error {
+	return nil
+}
+
+func TestAutomaticApprovalBindingRejectsDrift(t *testing.T) {
+	const config = `{"roles":["os:reader"],"endpoints":{"cp-1":"10.0.0.11"}}`
+	g := optIn(talosGrant("reader", config))
+	g.Target = v1alpha1.TargetNone
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "catalog"},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Grants: []v1alpha1.CatalogGrant{g}, Subjects: []v1alpha1.Subject{saSubjectEntry(testRequesterSubject().Entry, testRequester)},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: g.Provider, UID: "provider"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "talos"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		},
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{UID: "request"},
+		Spec:       v1alpha1.AccessRequestSpec{Grant: g.Name, Requester: testRequester, Subject: testRequesterSubject()},
+	}
+	binding, err := bindAutoApproval(ac, ap, ar, g, g.DefaultDuration.Duration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval := v1alpha1.Approval{
+		By: v1alpha1.AutoApproveBy, Entry: v1alpha1.AutoApproveEntry, Reason: "read-only", Automatic: binding,
+		RecordedBy: catalog.ServiceAccountUsername(ap.Spec.ServiceAccount),
+		Claims: map[string]v1alpha1.ClaimRecord{
+			catalog.AutoApproveClaimGrant: {Matched: g.Name}, catalog.AutoApproveClaimSubject: {Matched: ar.Spec.Subject.Entry},
+		},
+	}
+	for _, tt := range []struct {
+		name string
+		edit func(*v1alpha1.AccessCatalog, *v1alpha1.AccessProvider, *v1alpha1.AccessRequest)
+		want string
+	}{
+		{name: "unchanged"},
+		{name: "unrelated catalog and JSON ordering change", edit: func(ac *v1alpha1.AccessCatalog, _ *v1alpha1.AccessProvider, _ *v1alpha1.AccessRequest) {
+			ac.Generation++
+			ac.Spec.Grants[0].Config.Raw = []byte(`{ "endpoints":{"cp-1":"10.0.0.11"}, "roles":["os:reader"] }`)
+		}},
+		{name: "changed default still within cap", want: "duration", edit: func(ac *v1alpha1.AccessCatalog, _ *v1alpha1.AccessProvider, _ *v1alpha1.AccessRequest) {
+			ac.Spec.Grants[0].DefaultDuration.Duration = 20 * time.Minute
+		}},
+		{name: "changed endpoints still reader-only", want: "grant configuration", edit: func(ac *v1alpha1.AccessCatalog, _ *v1alpha1.AccessProvider, _ *v1alpha1.AccessRequest) {
+			ac.Spec.Grants[0].Config.Raw = []byte(strings.Replace(config, "10.0.0.11", "10.0.0.12", 1))
+		}},
+		{name: "recreated provider with same username", want: "provider registration", edit: func(_ *v1alpha1.AccessCatalog, ap *v1alpha1.AccessProvider, _ *v1alpha1.AccessRequest) {
+			ap.UID = "replacement"
+		}},
+		{name: "copied record", want: "request UID", edit: func(_ *v1alpha1.AccessCatalog, _ *v1alpha1.AccessProvider, ar *v1alpha1.AccessRequest) {
+			ar.UID = "replacement"
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ac, ap, ar := ac.DeepCopy(), ap.DeepCopy(), ar.DeepCopy()
+			if tt.edit != nil {
+				tt.edit(ac, ap, ar)
+			}
+			r := &AccessRequestReconciler{
+				Client:    fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(ap).Build(),
+				Providers: []provider.Provider{autoApprovalTestProvider{newMockProvider(g.Provider)}},
+			}
+			for _, phase := range []v1alpha1.Phase{v1alpha1.PhasePending, v1alpha1.PhaseApproved, v1alpha1.PhaseGranted} {
+				ar.Status.Phase = phase
+				ok, msg, err := r.checkAutoApproval(context.Background(), ac, ar, approval)
+				if err != nil || ok != (tt.want == "") || !strings.Contains(msg, tt.want) {
+					t.Fatalf("%s: checkAutoApproval = %t, %q, %v; want %q", phase, ok, msg, err, tt.want)
+				}
+			}
+		})
+	}
 }
 
 func talosGrant(name, config string) v1alpha1.CatalogGrant {
@@ -35,10 +117,8 @@ func talosGrant(name, config string) v1alpha1.CatalogGrant {
 	}
 }
 
-// TestGrantStatusReportsAutoApprove checks that each provider's grant status
-// reports the autoApprove opt-in: accepted only for the Talos os:reader grant,
-// refused with a clear message for every other kind, and absent when a grant
-// doesn't opt in.
+// TestGrantStatusReportsAutoApprove checks how grant status reports refusals
+// and absent opt-ins. The live reader proof is covered in envtest.
 func TestGrantStatusReportsAutoApprove(t *testing.T) {
 	const ep = `"endpoints":{"cp-1":"10.0.0.11"}`
 	ac := &v1alpha1.AccessCatalog{
@@ -60,6 +140,7 @@ func TestGrantStatusReportsAutoApprove(t *testing.T) {
 			optIn(v1alpha1.CatalogGrant{Name: "mock-grant", Provider: "mock", Target: v1alpha1.TargetRequired}),
 		}},
 	}
+	ac.Spec.Grants[0].Target = v1alpha1.TargetNone
 	register := func(name string, modes ...v1alpha1.TargetMode) *v1alpha1.AccessProvider {
 		return &v1alpha1.AccessProvider{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
@@ -72,7 +153,7 @@ func TestGrantStatusReportsAutoApprove(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(testScheme(t)).
 		WithObjects(ac,
-			register(talosprovider.ProviderName, v1alpha1.TargetRequired),
+			register(talosprovider.ProviderName, v1alpha1.TargetRequired, v1alpha1.TargetNone),
 			register(k8sprovider.ProviderName, v1alpha1.TargetRequired, v1alpha1.TargetNone),
 			register("mock", v1alpha1.TargetRequired)).
 		WithStatusSubresource(&v1alpha1.AccessProvider{}).
@@ -121,7 +202,7 @@ func TestGrantStatusReportsAutoApprove(t *testing.T) {
 		return &want{metav1.ConditionFalse, "AutoApproveRefused", msg}
 	}
 	check(talosprovider.New(talosprovider.Options{}), map[string]*want{
-		"reader":        {metav1.ConditionTrue, "AutoApproveAccepted", "30m0s"},
+		"reader":        refused("no Kubernetes reader"),
 		"reader-manual": nil,
 		"admin":         refused("os:admin"),
 		"operator":      refused("os:operator"),

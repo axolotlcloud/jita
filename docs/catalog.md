@@ -312,7 +312,7 @@ grants:
       roles:
         - os:reader
       endpoints:
-        cp-1: 10.0.0.11
+        cp-1: 10.0.0.11  # Include every node in the signing CA and forwarding scope.
 ```
 
 | Field | Required | Description |
@@ -322,16 +322,18 @@ grants:
 
 The grant's provider decides whether the opt-in holds and reports it in the grant's `AutoApprove` condition on its `AccessProvider.status`:
 
-- `AutoApproveAccepted` (`True`): the provider proved the grant read-only. Today only a `talos` grant in `cert` mode with `roles` exactly `[os:reader]` and no `breakGlass` qualifies.
+- `AutoApproveAccepted` (`True`): the provider last verified read-only authorization on the configured Talos endpoints and their forwarding paths. The condition is informational: jita verifies again before appending an automatic approval and before delivering a credential.
 - `AutoApproveRefused` (`False`): the provider refused it, with the reason in the message. Every `kubernetes` grant is refused, because its `ClusterRole` can change after validation and read verbs can still run commands (`get` on `pods/exec`). `os:admin`, `os:operator`, `os:etcd:backup`, break-glass, and `mode: controller` Talos grants are refused, as is any configuration the provider doesn't recognize.
 - `AutoApproveUnsupported` (`False`): the provider doesn't implement `provider.AutoApproveValidator`, so it can't prove any grant read-only.
 - `GrantNotAccepted` (`False`): the grant itself isn't `Accepted`.
 
 A refused opt-in only turns automatic approval off. The grant keeps working with human approval, and its `Accepted` condition is unaffected.
 
-When a request qualifies, the grant's provider controller appends one approval with `by: system:jita:auto`, `entry: auto-approve`, `recordedBy` set to the provider's `ServiceAccount`, a `reason`, and `claims` recording the grant and subject entry. The request then moves through `Approved` and `Granted` like any other, and `jita-web` sends the same decision notification, titled **Request approved automatically**. The admission policy accepts this approval only from the grant's provider controller, only for a `Pending` request without other approvals, and only when the raw catalog grant is a Talos `cert` grant with `roles: [os:reader]`, no `breakGlass`, a listed subject, and a duration within `autoApprove.maxDuration`. `system` is a reserved source: no approver entry or `IdentitySource` can use it.
+Automatic approval requires an explicit `target: None` and a Talos `config` containing only `roles: [os:reader]`, `endpoints`, and optionally `mode: cert`, `contextName`, or `serverCA`. Omit `mode` to use the default; an explicit empty or null mode is not accepted. See [verification and rollout](security.md#automatic-approval) before enabling the opt-in.
 
-Release, expiry, the pending deadline, and catalog checks apply as usual. The controller rechecks the automatic approval against the current catalog like any other approval: removing `autoApprove`, removing the request's subject from `autoApprove.subjects`, lowering `autoApprove.maxDuration` below the request's duration, or a configuration the provider no longer proves read-only denies a pending request and revokes an active grant with condition reason `AutoApprovalInvalid`.
+When a request qualifies, the grant's provider controller appends one approval with `by: system:jita:auto`, `entry: auto-approve`, its own `ServiceAccount` as `recordedBy`, a `reason`, and `claims` recording the grant and subject entry. The `automatic` binding records the request UID, effective duration, and a digest of the resolved grant configuration and provider registration. The request then moves through `Approved` and `Granted`, and jita-web sends **Request approved automatically**. Admission checks the raw catalog, the caller, the subject, and the duration. Once an automatic record exists, further approval appends are refused; human deny and revoke still work. `system` is reserved: no approver entry or `IdentitySource` can use it.
+
+Release, expiry, and the pending deadline still apply. The controller rechecks the binding and read-only authorization. Removing the opt-in or the subject, changing the approved duration or configuration, or reducing the cap below the original issued window denies an already auto-approved request or revokes its active delivery access with reason `AutoApprovalInvalid`.
 
 ## Wildcards and unknown references
 

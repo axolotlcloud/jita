@@ -255,13 +255,13 @@ func (s *Server) event(ctx context.Context, kind notify.EventKind, ar *v1alpha1.
 	}
 	switch ar.Status.Phase {
 	case v1alpha1.PhaseApproved:
-		if n := len(ar.Status.Approvals); n > 0 {
-			last := ar.Status.Approvals[n-1]
-			ev.DecidedBy = last.By
-			ev.DecidedByName = last.DisplayName
-			if catalog.IsAutoApproval(last) {
+		if i := catalog.DecidingApprovalIndex(ar.Status.Approvals); i >= 0 {
+			ap := ar.Status.Approvals[i]
+			ev.DecidedBy = ap.By
+			ev.DecidedByName = ap.DisplayName
+			if catalog.IsAutoApproval(ap) {
 				ev.Automatic = true
-				ev.AutoReason = last.Reason
+				ev.AutoReason = ap.Reason
 				ev.DecidedByName = ""
 			}
 		}

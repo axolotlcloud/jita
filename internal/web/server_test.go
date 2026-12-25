@@ -3648,6 +3648,9 @@ func TestAutomaticApprovalNotificationAndView(t *testing.T) {
 			"subject": {Matched: "build-agent"},
 		},
 	}}
+	approved.Status.Approvals = append(approved.Status.Approvals, v1alpha1.Approval{
+		By: "kubernetes:racing-human", DisplayName: "Racing human", At: metav1.NewTime(testNow.Add(time.Second)),
+	})
 	e.srv.OnRequestEvent(pending, approved, false)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -3665,9 +3668,21 @@ func TestAutomaticApprovalNotificationAndView(t *testing.T) {
 		!decided.Automatic || !strings.Contains(decided.AutoReason, "autoApprove") || decided.DecidedByName != "" {
 		t.Fatalf("decided event = %+v", decided)
 	}
+	body, err := notify.WebhookBody(decided)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var webhook notify.WebhookPayload
+	if err := json.Unmarshal(body, &webhook); err != nil {
+		t.Fatal(err)
+	}
+	if d := webhook.Decision; d == nil || !d.Automatic || d.DecidedBy != v1alpha1.AutoApproveBy || d.Reason != decided.AutoReason || d.DecidedByName != "" {
+		t.Fatalf("racing approval webhook decision: %+v", d)
+	}
 
 	rv := e.srv.viewRequest(context.Background(), approved, nil, nil, nil, 200)
-	if !rv.AutoApproved || len(rv.Approvals) != 1 || !rv.Approvals[0].Automatic ||
+	if !rv.AutoApproved || rv.ApprovedBy != v1alpha1.AutoApproveBy || rv.ApprovedAt == nil || !rv.ApprovedAt.Equal(testNow) ||
+		len(rv.Approvals) != 2 || !rv.Approvals[0].Automatic ||
 		!strings.Contains(rv.Approvals[0].Reason, "autoApprove") || rv.Approvals[0].Claims != "" {
 		t.Fatalf("view = %+v", rv)
 	}

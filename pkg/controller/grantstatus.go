@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -64,6 +65,7 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	var wantStatus v1alpha1.AccessProviderStatus
+	var result ctrl.Result
 	if err == nil {
 		wantStatus.ObservedCatalogUID = string(ac.UID)
 		wantStatus.ObservedCatalogGeneration = ac.Generation
@@ -98,7 +100,8 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			if g.AutoApprove == nil {
 				meta.RemoveStatusCondition(&conds, v1alpha1.ConditionAutoApprove)
 			} else {
-				meta.SetStatusCondition(&conds, r.autoApproveCondition(ctx, g, mode, cond, ac.Generation))
+				meta.SetStatusCondition(&conds, r.autoApproveCondition(ctx, g, cond, ac.Generation))
+				result.RequeueAfter = 30 * time.Second // Refresh live provider proofs even if no Kubernetes object changed.
 			}
 			wantStatus.Grants = append(wantStatus.Grants, v1alpha1.GrantValidationStatus{
 				Name:               g.Name,
@@ -109,13 +112,13 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	if accessProviderStatusEqual(ap.Status, wantStatus) {
-		return ctrl.Result{}, nil
+		return result, nil
 	}
 	ap.Status = wantStatus
 	if err := r.Status().Update(ctx, &ap); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{}, nil
+	return result, nil
 }
 
 // autoApproveCondition reports whether the provider accepts grant's
@@ -126,7 +129,6 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 func (r *GrantStatusReconciler) autoApproveCondition(
 	ctx context.Context,
 	g v1alpha1.CatalogGrant,
-	mode v1alpha1.TargetMode,
 	accepted metav1.Condition,
 	generation int64,
 ) metav1.Condition {
@@ -141,9 +143,7 @@ func (r *GrantStatusReconciler) autoApproveCondition(
 		cond.Message = fmt.Sprintf("autoApprove refused: provider %q can't prove grants read-only", r.Provider.Name())
 		return cond
 	}
-	effective := g
-	effective.Target = mode
-	if err := validator.ValidateAutoApprove(ctx, effective); err != nil {
+	if err := validator.ValidateAutoApprove(ctx, g); err != nil {
 		cond.Reason = "AutoApproveRefused"
 		cond.Message = err.Error()
 		return cond

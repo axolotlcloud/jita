@@ -28,6 +28,15 @@ func IsAutoApproval(ap v1alpha1.Approval) bool {
 	return ap.By == v1alpha1.AutoApproveBy
 }
 
+// DecidingApprovalIndex preserves automatic attribution for requests that
+// already recorded a racing human approval under an older admission policy.
+func DecidingApprovalIndex(approvals []v1alpha1.Approval) int {
+	if i := slices.IndexFunc(approvals, IsAutoApproval); i >= 0 {
+		return i
+	}
+	return len(approvals) - 1
+}
+
 // EffectiveDuration returns the request's duration, or the grant's default
 // when the request omits one.
 func EffectiveDuration(spec v1alpha1.AccessRequestSpec, grant v1alpha1.CatalogGrant) time.Duration {

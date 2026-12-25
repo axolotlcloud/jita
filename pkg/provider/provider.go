@@ -129,7 +129,7 @@ type GrantConfigValidator interface {
 
 // AutoApproveValidator is optionally implemented by providers that can prove
 // a catalog grant grants only read-only access. ValidateAutoApprove returns nil
-// only when grant (with its effective target mode) is provably read-only, and
+// only when the catalog grant is provably read-only, and
 // an error explaining the refusal otherwise; unrecognized configurations must
 // be refused. A grant's autoApprove opt-in is refused for providers that do
 // not implement it.

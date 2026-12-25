@@ -801,7 +801,7 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 	}
 
 	if len(ar.Status.Approvals) == 0 {
-		auto := r.autoApproval(ctx, ac, ap, effectiveGrant, ar, p)
+		auto := r.autoApproval(ctx, ac, ap, grant, ar, p)
 		if auto == nil {
 			return ctrl.Result{RequeueAfter: requeue}, nil
 		}
@@ -907,8 +907,8 @@ func (r *AccessRequestReconciler) validateApprovals(
 			}
 			continue
 		}
-		if ap.Reason != "" {
-			return 0, ReasonApproverNotListed, fmt.Sprintf("approval by %q sets a reason, which only automatic approvals may", ap.By), nil
+		if ap.Reason != "" || ap.Automatic != nil {
+			return 0, ReasonApproverNotListed, fmt.Sprintf("approval by %q sets automatic approval fields", ap.By), nil
 		}
 		if catalog.IsSubjectApproval(ac, ar.Spec.Grant, ap) {
 			return 0, ReasonSubjectApprovalForbidden, "subjects for this grant cannot approve requests", nil
@@ -1133,6 +1133,20 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	}
 	if live.ResourceVersion != ar.ResourceVersion {
 		return r.retryBeforeExpiry(ctx, ar, p, nil, 50*time.Millisecond, "")
+	}
+	if slices.ContainsFunc(live.Status.Approvals, catalog.IsAutoApproval) {
+		currentCatalog, err := r.readCatalog(workCtx)
+		if err != nil {
+			return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "recheck catalog before automatic grant failed")
+		}
+		currentProvider, err := r.readAccessProvider(workCtx, grant.Provider)
+		if err != nil {
+			return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "recheck provider before automatic grant failed")
+		}
+		if currentCatalog == nil || currentCatalog.UID != ac.UID || currentCatalog.Generation != ac.Generation ||
+			currentProvider == nil || currentProvider.UID != ap.UID || currentProvider.Generation != ap.Generation {
+			return r.retryBeforeExpiry(ctx, ar, p, nil, 50*time.Millisecond, "")
+		}
 	}
 
 	// Step 2 of two-step grant: provision (or stage, for CredentialPublisher)
