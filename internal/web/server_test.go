@@ -3497,3 +3497,122 @@ func TestTalosMaintenanceCheckApprovalUIAndDrift(t *testing.T) {
 		t.Fatalf("recorded maintenance approval planDigest = %+v, want %q", got, planDigest)
 	}
 }
+
+func TestTalosNodeMaintenanceApprovalUI(t *testing.T) {
+	ac := testCatalog()
+	grantCfg := func(drain string) []byte {
+		return []byte(`{
+			"mode":"controller",
+			"operation":"NodeMaintenance",
+			"endpoints":{"cp-1":"10.0.0.1:50000","cp-2":"10.0.0.2:50000","cp-3":"10.0.0.3:50000"},
+			"allowedImagePattern":"^factory\\.talos\\.dev/installer/abc:v[0-9]+\\.[0-9]+\\.[0-9]+$",
+			"maintenance":{
+				"prometheus":{"namespace":"monitoring","service":"http:prometheus-k8s:web"},
+				"ceph":{
+					"namespace":"rook-ceph",
+					"cluster":"rook-ceph",
+					"metricSelector":{"instance":"10.0.0.9:9283"},
+					"osds":{"cp-1":[0,1],"cp-2":[2,3],"cp-3":[4,5]},
+					"mons":{"a":"cp-1","b":"cp-2","c":"cp-3"},
+					"pools":["replicapool"],
+					"poolSize":3
+				}
+			},
+			"nodeMaintenance":{"allowedActions":["Reboot","UpgradeOS"],"allowedVMIs":[{"namespace":"devbox","name":"devbox"}],"drainTimeout":"` + drain + `"}
+		}`)
+	}
+	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-node-maintenance",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: time.Hour},
+		MaxDuration:     metav1.Duration{Duration: 2 * time.Hour},
+		Config:          &apiextensionsv1.JSON{Raw: grantCfg("25m")},
+	})
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "talos-node-maintenance",
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: ac.Generation,
+				}},
+			}},
+		},
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "nm-cp2", Namespace: "jita", UID: types.UID("uid-tu-nm")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationNodeMaintenance,
+			Nodes:        []string{"cp-2"},
+			NodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{
+				Action:    v1alpha1.TalosNodeMaintenanceUpgradeOS,
+				UpgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.1"},
+			},
+		},
+	}
+	ar := testRequest("talos-req-nm", "talos-node-maintenance", "nm-cp2@uid-tu-nm", v1alpha1.PhasePending, "OS upgrade of cp-2")
+	ar.Spec.RequesterUID = "uid-agent-1"
+
+	e := newTestEnv(t, ac, testAccessProvider(), ap, tu, ar)
+	erin := e.session("sub-erin", time.Minute)
+	body := e.get("/requests/talos-req-nm", erin).Body.String()
+	for _, want := range []string{
+		"NodeMaintenance",
+		"cp-2 (10.0.0.2:50000)",
+		"UpgradeOS",
+		"factory.talos.dev/installer/abc:v1.12.1",
+		"kubectl drain --ignore-daemonsets --delete-emptydir-data",
+		"migration 10m0s, drain 25m0s, window 10m0s, restore 20m0s; needs 1h0m0s of grant left at preflight",
+		"devbox/devbox",
+		"monitoring/http:prometheus-k8s:web",
+		"Requester attests",
+		"apiserver-readyz",
+		"ceph-balancer",
+		"Plan digest",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("node maintenance detail page missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "boot-proof") {
+		t.Fatalf("boot-proof is supplied by the run, not attested:\n%s", body)
+	}
+
+	planPrefix := `name="planDigest" value="`
+	idx := strings.Index(body, planPrefix)
+	if idx < 0 {
+		t.Fatal("node maintenance detail page missing hidden planDigest input")
+	}
+	rest := body[idx+len(planPrefix):]
+	planDigest := rest[:strings.IndexByte(rest, '"')]
+
+	// A changed drain timeout changes the plan: the old digest is refused.
+	var liveAC v1alpha1.AccessCatalog
+	if err := e.c.Get(context.Background(), types.NamespacedName{Name: v1alpha1.DefaultAccessCatalogName}, &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	liveAC.Spec.Grants[len(liveAC.Spec.Grants)-1].Config = &apiextensionsv1.JSON{Raw: grantCfg("20m")}
+	if err := e.c.Update(context.Background(), &liveAC); err != nil {
+		t.Fatal(err)
+	}
+	stale := confirmed(erin)
+	stale.Set("planDigest", planDigest)
+	if rr := e.post("/requests/talos-req-nm/approve", erin, stale); rr.Code != http.StatusConflict {
+		t.Fatalf("approve after a drain timeout change = %d, want 409", rr.Code)
+	}
+	if got := e.request(t, "talos-req-nm").Status.Approvals; len(got) != 0 {
+		t.Fatalf("stale digest recorded approvals: %+v", got)
+	}
+}

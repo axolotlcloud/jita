@@ -8,7 +8,7 @@ import (
 // TalosUpgradeOperation identifies which bounded action a TalosUpgrade
 // requests from the in-cluster Talos controller.
 //
-// +kubebuilder:validation:Enum=UpgradeOS;UpgradeK8s;Reboot;EtcdSnapshot;ClearFence;Rollback
+// +kubebuilder:validation:Enum=UpgradeOS;UpgradeK8s;Reboot;EtcdSnapshot;ClearFence;Rollback;NodeMaintenance
 type TalosUpgradeOperation string
 
 const (
@@ -18,6 +18,10 @@ const (
 	TalosOperationEtcdSnapshot TalosUpgradeOperation = "EtcdSnapshot"
 	TalosOperationClearFence   TalosUpgradeOperation = "ClearFence"
 	TalosOperationRollback     TalosUpgradeOperation = "Rollback"
+	// TalosOperationNodeMaintenance cordons and drains one node, reboots or
+	// upgrades it, and uncordons it. It is a distinct value so that no schema
+	// or executor predating it can read a maintenance run as a Reboot.
+	TalosOperationNodeMaintenance TalosUpgradeOperation = "NodeMaintenance"
 )
 
 // TalosRebootMode selects the reboot behavior for UpgradeOS and Reboot.
@@ -98,6 +102,8 @@ const (
 // +kubebuilder:validation:XValidation:rule="self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.rollback) && (!has(self.nodes) || size(self.nodes) == 0))",message="ClearFence requires clearFence, forbids nodes, and forbids other operation blocks"
 // +kubebuilder:validation:XValidation:rule="self.operation != 'Rollback' || (has(self.rollback) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) == 1)",message="Rollback requires rollback and exactly one node, and forbids other operation blocks"
 // +kubebuilder:validation:XValidation:rule="!has(self.maintenance) || (self.operation == 'Reboot' && has(self.nodes) && size(self.nodes) == 1)",message="maintenance requires operation Reboot and exactly one node"
+// +kubebuilder:validation:XValidation:rule="has(self.nodeMaintenance) == (self.operation == 'NodeMaintenance')",message="nodeMaintenance is required for and only allowed with operation NodeMaintenance"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'NodeMaintenance' || (!has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) == 1)",message="NodeMaintenance requires exactly one node and forbids other operation blocks"
 type TalosUpgradeSpec struct {
 	// Requester is the ServiceAccount creating this TalosUpgrade. Admission
 	// enforces that it matches the calling ServiceAccount, and the Talos
@@ -113,14 +119,15 @@ type TalosUpgradeSpec struct {
 	RequesterUID string `json:"requesterUID"`
 
 	// Operation selects the bounded Talos action to run: UpgradeOS,
-	// UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, or Rollback.
+	// UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback, or
+	// NodeMaintenance.
 	Operation TalosUpgradeOperation `json:"operation"`
 
 	// Nodes lists the logical node names (matching keys in the grant's
 	// config.endpoints) to operate on sequentially, one node at a time.
 	// Required for UpgradeOS and Reboot; must contain exactly one node for
-	// EtcdSnapshot and Rollback; optional for UpgradeK8s; forbidden for
-	// ClearFence.
+	// EtcdSnapshot, Rollback, and NodeMaintenance; optional for UpgradeK8s;
+	// forbidden for ClearFence.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MinLength=1
@@ -174,6 +181,11 @@ type TalosUpgradeSpec struct {
 	// calls a mutating Talos RPC. Only dryRun: true is supported.
 	// +optional
 	Maintenance *TalosMaintenanceSpec `json:"maintenance,omitempty"`
+
+	// NodeMaintenance configures a NodeMaintenance operation on exactly one
+	// node.
+	// +optional
+	NodeMaintenance *TalosNodeMaintenanceSpec `json:"nodeMaintenance,omitempty"`
 }
 
 // TalosMaintenanceSpec configures a node maintenance check.
@@ -596,6 +608,10 @@ type TalosUpgradeStatus struct {
 	// Maintenance records the predicates evaluated by a maintenance check.
 	// +optional
 	Maintenance *TalosMaintenanceStatus `json:"maintenance,omitempty"`
+
+	// NodeMaintenance records a NodeMaintenance run's per-node steps.
+	// +optional
+	NodeMaintenance *TalosNodeMaintenanceStatus `json:"nodeMaintenance,omitempty"`
 
 	// FenceCleared is set on a fenced TalosUpgrade when a human-approved
 	// ClearFence operation releases its dispatch fence.

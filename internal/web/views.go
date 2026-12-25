@@ -609,6 +609,8 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		}
 	case v1alpha1.TalosOperationEtcdSnapshot:
 		facts = append(facts, detailFact{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true})
+	case v1alpha1.TalosOperationNodeMaintenance:
+		facts = append(facts, formatNodeMaintenanceFacts(&tu, cfg, plan)...)
 	case v1alpha1.TalosOperationClearFence:
 		facts = append(facts, formatClearFenceFacts(tu.Status.ClearFence)...)
 	case v1alpha1.TalosOperationRollback:
@@ -629,6 +631,69 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		)
 	}
 	rv.TargetDetails = facts
+}
+
+// formatNodeMaintenanceFacts renders what one NodeMaintenance approval covers:
+// the node, the action, the steps, the gates, and the manual checks the
+// requester attests to before filing.
+func formatNodeMaintenanceFacts(tu *v1alpha1.TalosUpgrade, cfg talos.GrantConfig, plan *talos.UpgradePlan) []detailFact {
+	facts := []detailFact{{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true}}
+	if len(plan.EtcdMemberEndpoints) > 0 {
+		facts = append(facts, detailFact{Label: "Etcd members", Value: formatResolvedNodes(talos.SortedEndpointNames(plan.EtcdMemberEndpoints), plan.EtcdMemberEndpoints), Mono: true})
+	}
+	spec := tu.Spec.NodeMaintenance
+	if spec == nil {
+		return facts
+	}
+	facts = append(facts, detailFact{Label: "Action", Value: notify.Clean(string(spec.Action), 32), Mono: true})
+	mode := v1alpha1.TalosRebootModeDefault
+	switch {
+	case spec.UpgradeOS != nil:
+		facts = append(facts, detailFact{Label: "Image", Value: notify.Clean(spec.UpgradeOS.Image, len(spec.UpgradeOS.Image)), Mono: true})
+		if spec.UpgradeOS.RebootMode != "" {
+			mode = spec.UpgradeOS.RebootMode
+		}
+	case spec.Reboot != nil && spec.Reboot.Mode != "":
+		mode = spec.Reboot.Mode
+	}
+	facts = append(facts,
+		detailFact{Label: "Reboot mode", Value: notify.Clean(string(mode), 32), Mono: true},
+		detailFact{
+			Label: "Steps",
+			Value: "Preflight gates (refuses the node that runs jita-talos-provider); live-migrate VMIs off the node; cordon; drain like kubectl drain --ignore-daemonsets --delete-emptydir-data (PodDisruptionBudgets enforced by the API server, full termination grace); window gates; " +
+				notify.Clean(string(spec.Action), 32) + " with boot proof; safe-to-uncordon gates; uncordon; restored gates. Pass-wide Ceph noout stays manual. A failed gate stops the run with no automatic undo, and a cordoned node blocks other Reboot, UpgradeOS, and UpgradeK8s runs until a person uncordons it.",
+		},
+	)
+	if nm := cfg.NodeMaintenance; nm != nil {
+		vmis := "none (any VMI on the node fails the preflight)"
+		if len(nm.AllowedVMIs) > 0 {
+			names := make([]string, 0, len(nm.AllowedVMIs))
+			for _, v := range nm.AllowedVMIs {
+				names = append(names, notify.Clean(v.Namespace+"/"+v.Name, 317))
+			}
+			vmis = strings.Join(names, ", ")
+		}
+		facts = append(facts,
+			detailFact{Label: "VMIs it may migrate", Value: vmis, Mono: true},
+			detailFact{
+				Label: "Timeouts",
+				Value: "migration " + nm.EffectiveMigrationTimeout().String() + ", drain " + nm.EffectiveDrainTimeout().String() +
+					", window " + nm.EffectiveWindowTimeout().String() + ", restore " + nm.EffectiveRestoreTimeout().String() +
+					"; needs " + nm.EffectiveMinGrantRemaining().String() + " of grant left at preflight",
+				Mono: true,
+			})
+	}
+	if cfg.Maintenance != nil {
+		facts = append(facts, detailFact{Label: "Gate config", Value: formatMaintenanceConfig(cfg.Maintenance), Mono: true})
+		if manual := maintenance.ManualGates(*cfg.Maintenance, "boot-proof"); len(manual) > 0 {
+			facts = append(facts, detailFact{
+				Label: "Requester attests",
+				Value: strings.Join(manual, ", ") + " (manual gates jita can't observe; checked by the requester before filing)",
+				Mono:  true,
+			})
+		}
+	}
+	return facts
 }
 
 func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {
