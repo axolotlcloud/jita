@@ -39,6 +39,38 @@ func (c *steppingClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
+type resumeHookClient struct {
+	client.Client
+	onGet          func(ctx context.Context, obj client.Object)
+	onStatusUpdate func(obj client.Object)
+}
+
+func (c *resumeHookClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if c.onGet != nil {
+		c.onGet(ctx, obj)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *resumeHookClient) Status() client.SubResourceWriter {
+	return &resumeHookStatusWriter{
+		SubResourceWriter: c.Client.Status(),
+		onUpdate:          c.onStatusUpdate,
+	}
+}
+
+type resumeHookStatusWriter struct {
+	client.SubResourceWriter
+	onUpdate func(obj client.Object)
+}
+
+func (w *resumeHookStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if w.onUpdate != nil {
+		w.onUpdate(obj)
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
 func rebootResumeFixture(t *testing.T) (client.Client, *v1alpha1.TalosUpgrade, *v1alpha1.AccessCatalog, *fakeTalosCluster, *Reconciler, *steppingClock) {
 	t.Helper()
 	fc, tu, _, ac, _, cluster, rec, baseTime := setupFixture(t, fixtureOpts{
@@ -496,6 +528,133 @@ func TestResumeDispatchedNodeVerifiesUntilDeadline(t *testing.T) {
 		}
 		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseFailed || !talos.HasActiveFence(&got) {
 			t.Fatalf("waitDeadline expiry must fail closed with fence held, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("healthy probe after grant expiry while waitDeadline is in the future cancels with fence held", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		// Grant expires at +30m; waitDeadline is still in the future at +40m.
+		deadline := start.Add(40 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			clk.Advance(31 * time.Minute)
+			return NodeBootProof{BootID: "boot-2-cp1", Identity: "node-10.0.0.1", HardwareUUID: "uuid-10.0.0.1"}, nil
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled when grant expired before healthy probe returned, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting || !talos.HasActiveFence(&got) {
+			t.Fatalf("grant expiry on healthy probe must keep the fence and leave the node unjudged, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("healthy probe after opCtx revocation cancels with fence held", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		deadline := start.Add(40 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			rec.Cancel(tu.UID, tu.Status.AccessRequestUID)
+			return NodeBootProof{BootID: "boot-2-cp1", Identity: "node-10.0.0.1", HardwareUUID: "uuid-10.0.0.1"}, nil
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled when opCtx was revoked before healthy probe returned, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting || !talos.HasActiveFence(&got) {
+			t.Fatalf("revocation on healthy probe must keep the fence and leave the node unjudged, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("between probes grant expiry before waitDeadline cancels when both elapse before next poll", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		rec.PollInterval = time.Millisecond
+		start := clk.Now()
+		// Grant expires at +30m; waitDeadline is 5s later.
+		deadline := start.Add(30*time.Minute + 5*time.Second)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		hookClient := &resumeHookClient{
+			Client: fc,
+			onStatusUpdate: func(obj client.Object) {
+				if u, ok := obj.(*v1alpha1.TalosUpgrade); ok && len(u.Status.Nodes) > 0 &&
+					strings.Contains(u.Status.Nodes[0].Message, "verifying dispatched outcome read-only until") {
+					// Simulate the progress status write spanning both cutoffs.
+					clk.Advance(20 * time.Second)
+				}
+			},
+		}
+		rec.Client = hookClient
+		rec.APIReader = hookClient
+
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			clk.Advance(29*time.Minute + 50*time.Second)
+			return NodeBootProof{}, errNodeDown
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled when grant expired before waitDeadline between probes, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting || !talos.HasActiveFence(&got) {
+			t.Fatalf("grant expiry between probes must keep the fence and leave the node unjudged, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("between probes waitDeadline before grant expiry fails closed when reauthorization spans both", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		rec.PollInterval = time.Millisecond
+		start := clk.Now()
+		// waitDeadline is 5s before the +30m grant expiry.
+		deadline := start.Add(29*time.Minute + 55*time.Second)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		var arReads int
+		var sawAuthBoundedCtx bool
+		hookClient := &resumeHookClient{
+			Client: fc,
+			onGet: func(ctx context.Context, obj client.Object) {
+				if _, ok := obj.(*v1alpha1.AccessRequest); !ok {
+					return
+				}
+				arReads++
+				// Read 1: top-level Reconcile auth. Read 2: first probe auth.
+				// Read 3: second probe reauthorization, spanning both cutoffs.
+				if arReads == 3 {
+					if d, ok := ctx.Deadline(); ok && time.Until(d) <= 20*time.Second {
+						sawAuthBoundedCtx = true
+					}
+					clk.Advance(20 * time.Second)
+				}
+			},
+		}
+		rec.Client = hookClient
+		rec.APIReader = hookClient
+
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			clk.Advance(29*time.Minute + 50*time.Second)
+			return NodeBootProof{}, errNodeDown
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if !sawAuthBoundedCtx {
+			t.Fatal("expected reauthorization context deadline to be bounded by remaining cutoff")
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed when waitDeadline expired before grant during reauthorization, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseFailed || !talos.HasActiveFence(&got) {
+			t.Fatalf("waitDeadline expiry during reauthorization must fail closed with fence held, got %+v", got.Status.Nodes[0])
 		}
 		assertNoMutatingRPC(t, cluster)
 	})

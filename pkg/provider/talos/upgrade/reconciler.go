@@ -60,6 +60,7 @@ var (
 	errAwaitingValidation   = errors.New("waiting for AccessProvider catalog validation")
 	errAnotherUpgradeActive = errors.New("another TalosUpgrade is active or holds an uncleared dispatch fence")
 	errRequestCancelled     = errors.New("AccessRequest authorization ended")
+	errGrantExpired         = errors.New("AccessRequest grant expired")
 	errNodeIdentityMismatch = fmt.Errorf("%w: node identity mismatch", errRequestCancelled)
 	errValidationFailed     = errors.New("TalosUpgrade failed live authorization validation")
 	errUpgradeReplaced      = errors.New("TalosUpgrade was deleted or replaced")
@@ -75,6 +76,19 @@ var (
 	// moment a person uncordons it.
 	errMaintenanceCordonHeld = errors.New("a Node carries a maintenance cordon marker")
 )
+
+type grantExpiredError struct {
+	expiresAt time.Time
+	msg       string
+}
+
+func (e *grantExpiredError) Error() string {
+	return fmt.Sprintf("%s: %s", errRequestCancelled, e.msg)
+}
+
+func (e *grantExpiredError) Unwrap() []error {
+	return []error{errRequestCancelled, errGrantExpired}
+}
 
 type cancelKey struct {
 	upgradeUID       types.UID
@@ -1522,6 +1536,16 @@ func (r *Reconciler) verifyLiveAuthorization(ctx context.Context, u *v1alpha1.Ta
 				return nil, errWaitingApproval
 			}
 		}
+		if ver.RevokeReason == "Expired" || (ver.Request != nil && ver.Request.Status.Phase == v1alpha1.PhaseExpired) {
+			var expiresAt time.Time
+			if ver.Request != nil && ver.Request.Status.ExpiresAt != nil {
+				expiresAt = ver.Request.Status.ExpiresAt.Time
+			}
+			return nil, &grantExpiredError{
+				expiresAt: expiresAt,
+				msg:       fmt.Sprintf("%s (%s)", ver.RevokeMessage, ver.RevokeReason),
+			}
+		}
 		return nil, fmt.Errorf("%w: %s (%s)", errRequestCancelled, ver.RevokeMessage, ver.RevokeReason)
 	}
 
@@ -1865,6 +1889,39 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 	return nil
 }
 
+type resumeCutoff int
+
+const (
+	resumeCutoffNone resumeCutoff = iota
+	resumeCutoffGrantExpired
+	resumeCutoffWaitDeadline
+)
+
+// evaluateResumeCutoff returns which cutoff elapsed first at now. When both
+// have elapsed, grant expiry wins if grantExpiry <= waitDeadline; otherwise
+// waitDeadline wins.
+func evaluateResumeCutoff(now, waitDeadline, grantExpiry time.Time) resumeCutoff {
+	grantElapsed := !grantExpiry.IsZero() && !now.Before(grantExpiry)
+	waitElapsed := !now.Before(waitDeadline)
+	if !grantElapsed && !waitElapsed {
+		return resumeCutoffNone
+	}
+	if grantElapsed && (!waitElapsed || !grantExpiry.After(waitDeadline)) {
+		return resumeCutoffGrantExpired
+	}
+	return resumeCutoffWaitDeadline
+}
+
+func resumeRemaining(now, waitDeadline, grantExpiry time.Time) time.Duration {
+	remaining := waitDeadline.Sub(now)
+	if !grantExpiry.IsZero() {
+		if grantRemaining := grantExpiry.Sub(now); grantRemaining < remaining {
+			remaining = grantRemaining
+		}
+	}
+	return remaining
+}
+
 // resumeOrFailDispatchedNode handles a node whose DispatchedAt fence is already
 // persisted (after a controller restart or failed post-dispatch status write).
 // It NEVER replays the mutating RPC.
@@ -1907,37 +1964,69 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 	// confirmed; otherwise fail closed without replay.
 	deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
 	var lastErr error
+	var lastGrantExpiry time.Time
+	if u.Status.ExpiresAt != nil && !u.Status.ExpiresAt.IsZero() {
+		lastGrantExpiry = u.Status.ExpiresAt.Time
+	}
 	announced := false
 	for u.Status.Nodes[idx].PreBootID != "" {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !r.now().Before(deadline) {
+		now := r.now()
+		if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
+			return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
+		} else if cutoff == resumeCutoffWaitDeadline {
 			break
 		}
-		liveAuth, err := r.verifyLiveAuthorization(ctx, u)
+		authCtx, authCancel := context.WithTimeout(ctx, resumeRemaining(now, deadline, lastGrantExpiry))
+		liveAuth, err := r.verifyLiveAuthorization(authCtx, u)
+		authCancel()
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			var expiredErr *grantExpiredError
+			if errors.As(err, &expiredErr) && !expiredErr.expiresAt.IsZero() {
+				lastGrantExpiry = expiredErr.expiresAt
+			}
+			now = r.now()
+			if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
+				if errors.Is(err, errRequestCancelled) {
+					return err
+				}
+				return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s: %w", errRequestCancelled, nodeName, err)
+			} else if cutoff == resumeCutoffWaitDeadline && (errors.Is(err, errGrantExpired) || isDeadlineExceeded(err)) {
+				if lastErr == nil {
+					lastErr = fmt.Errorf("verification wait deadline %s passed during authorization: %w", deadline.UTC().Format(time.RFC3339), err)
+				}
+				break
+			}
 			return err
 		}
+		lastGrantExpiry = liveAuth.expiresAt
 		endpoint, err := resolvePinnedNodeEndpoint(u, idx, liveAuth, nodeName)
 		if err != nil {
 			return err
 		}
 
-		remaining := deadline.Sub(r.now())
-		if remaining <= 0 {
+		now = r.now()
+		if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
+			return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
+		} else if cutoff == resumeCutoffWaitDeadline {
 			break
 		}
-		grantExpiredFirst := !liveAuth.expiresAt.After(deadline)
-		probeCtx, probeCancel := context.WithTimeout(ctx, remaining)
+		probeCtx, probeCancel := context.WithTimeout(ctx, resumeRemaining(now, deadline, lastGrantExpiry))
 		lastErr = r.checkNodePostOp(probeCtx, u, liveAuth, nodeName, endpoint, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, u.Status.Nodes[idx].HardwareUUID, expectedVersion)
 		probeCancel()
 		if lastErr == nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			now := r.now()
-			if !now.Before(deadline) {
-				if grantExpiredFirst && !now.Before(liveAuth.expiresAt) {
-					return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
-				}
+			if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
+				return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
+			} else if cutoff == resumeCutoffWaitDeadline {
 				lastErr = fmt.Errorf("verification completed after wait deadline %s", deadline.UTC().Format(time.RFC3339))
 				break
 			}
@@ -1957,15 +2046,14 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 		if errors.Is(lastErr, errNodeIdentityMismatch) {
 			break
 		}
-		now := r.now()
+		now = r.now()
 		// If the grant expired before the wait deadline (or while the wait
 		// deadline is still in the future), end the run as Cancelled with the
 		// fence held and leave the node phase unjudged regardless of the
 		// probe's error representation.
-		if !now.Before(liveAuth.expiresAt) && (grantExpiredFirst || now.Before(deadline)) {
+		if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
 			return fmt.Errorf("%w: grant expired while verifying node %s: %w", errRequestCancelled, nodeName, lastErr)
-		}
-		if !now.Before(deadline) {
+		} else if cutoff == resumeCutoffWaitDeadline {
 			break
 		}
 		// Grant revocation or cancellation ends the run as Cancelled with the
@@ -1981,12 +2069,13 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 			announced = true
 		}
 
-		waitFor := min(r.pollInterval(), deadline.Sub(now))
-		if rem := liveAuth.expiresAt.Sub(now); rem <= 0 {
+		now = r.now()
+		if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
 			return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
-		} else if rem < waitFor {
-			waitFor = rem
+		} else if cutoff == resumeCutoffWaitDeadline {
+			break
 		}
+		waitFor := min(r.pollInterval(), resumeRemaining(now, deadline, lastGrantExpiry))
 		timer := time.NewTimer(waitFor)
 		select {
 		case <-ctx.Done():
