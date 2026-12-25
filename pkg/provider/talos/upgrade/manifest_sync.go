@@ -1538,9 +1538,25 @@ func waitCoreDNSReady(ctx context.Context, syncCS kubernetes.Interface, pollInte
 	defer cancel()
 
 	var lastDiag string
+	// timedOut is the result once the readiness deadline passes, whether
+	// it fires between polls or inside a Deployment GET.
+	timedOut := func() error {
+		diag := lastDiag
+		if diag == "" {
+			diag = "no Deployment status read before the deadline"
+		}
+		return fmt.Errorf("deployment %s/coredns did not become Available with updated replicas (%s): %w",
+			kubeSystemNamespace, diag, waitCtx.Err())
+	}
 	check := func() (bool, error) {
 		dep, err := syncCS.AppsV1().Deployments(kubeSystemNamespace).Get(waitCtx, "coredns", metav1.GetOptions{})
 		if err != nil {
+			// The readiness deadline expiring mid-GET is the same outcome
+			// as it expiring between polls. The caller's own cancellation
+			// or deadline is not, and keeps the GET error.
+			if errors.Is(waitCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				return false, timedOut()
+			}
 			return false, fmt.Errorf("get Deployment %s/coredns for readiness check: %w", kubeSystemNamespace, err)
 		}
 		want := int32(1)
@@ -1587,8 +1603,7 @@ func waitCoreDNSReady(ctx context.Context, syncCS kubernetes.Interface, pollInte
 		select {
 		case <-waitCtx.Done():
 			if lastDiag != "" {
-				return fmt.Errorf("deployment %s/coredns did not become Available with updated replicas (%s): %w",
-					kubeSystemNamespace, lastDiag, waitCtx.Err())
+				return timedOut()
 			}
 			return fmt.Errorf("deployment %s/coredns readiness check failed: %w", kubeSystemNamespace, waitCtx.Err())
 		case <-ticker.C:
