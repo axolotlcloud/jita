@@ -120,13 +120,23 @@ func (r *Reconciler) restoreUnsentBootLineage(ctx context.Context, u *v1alpha1.T
 }
 
 func (r *Reconciler) resolveBootLineage(ctx context.Context, knownUnsent func(pendingBootLineage) bool) error {
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	parent := reconcileParentCtx(ctx)
+	if parent.Err() != nil {
+		return errControllerStopping
+	}
+	writeCtx, cancel := context.WithTimeout(parent, statusPersistTimeout)
 	defer cancel()
 
 	key := talos.BootLineageKey()
 	for range bootLineageAttempts {
+		if parent.Err() != nil {
+			return errControllerStopping
+		}
 		var cm corev1.ConfigMap
 		if err := r.reader().Get(writeCtx, key, &cm); err != nil {
+			if parent.Err() != nil {
+				return errControllerStopping
+			}
 			if apierrors.IsNotFound(err) {
 				return nil
 			}

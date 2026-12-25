@@ -8,6 +8,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -352,6 +353,235 @@ func TestDeposedLeaderTerminalWriteNeverRebasesOverRunning(t *testing.T) {
 		}
 		if got := getTU(t, fc, tu); got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
 			t.Fatalf("expected Failed, got %s", got.Status.Phase)
+		}
+	})
+}
+
+type hookClient struct {
+	client.Client
+	onStatusUpdate func(ctx context.Context, obj client.Object, err error)
+	onPatch        func(ctx context.Context, obj client.Object)
+	onGet          func(ctx context.Context, key client.ObjectKey, obj client.Object) error
+	statusUpdates  int
+	patches        int
+}
+
+func (c *hookClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if c.onGet != nil {
+		if err := c.onGet(ctx, key, obj); err != nil {
+			return err
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *hookClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	c.patches++
+	if c.onPatch != nil {
+		c.onPatch(ctx, obj)
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
+func (c *hookClient) Status() client.SubResourceWriter {
+	return &hookStatusWriter{parent: c, SubResourceWriter: c.Client.Status()}
+}
+
+type hookStatusWriter struct {
+	parent *hookClient
+	client.SubResourceWriter
+}
+
+func (w *hookStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	w.parent.statusUpdates++
+	err := w.SubResourceWriter.Update(ctx, obj, opts...)
+	if w.parent.onStatusUpdate != nil {
+		w.parent.onStatusUpdate(ctx, obj, err)
+	}
+	return err
+}
+
+func TestShutdownStopsMidWriteSequence(t *testing.T) {
+	t.Run("cancel after metadata conflict stops finishTerminal retry", func(t *testing.T) {
+		fc, tu, _, _, rec := rebootFixture(t)
+		live := getTU(t, fc, tu)
+		controllerutil.AddFinalizer(live, TalosUpgradeFinalizer)
+		if err := fc.Update(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+		live.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		if err := fc.Status().Update(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+		stale := live.DeepCopy()
+		// Move only metadata so the first Status().Update conflicts and would
+		// normally retry and succeed.
+		live.Labels = map[string]string{"example": "label"}
+		if err := fc.Update(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, stop := context.WithCancel(context.Background())
+		hc := &hookClient{
+			Client: fc,
+			onStatusUpdate: func(_ context.Context, _ client.Object, err error) {
+				if err != nil {
+					stop()
+				}
+			},
+		}
+		rec.Client = hc
+		rec.APIReader = hc
+
+		err := rec.finishTerminal(ctx, stale, v1alpha1.TalosUpgradePhaseFailed, "mid-retry shutdown")
+		if !errors.Is(err, errControllerStopping) {
+			t.Fatalf("expected errControllerStopping, got %v", err)
+		}
+		if hc.statusUpdates != 1 {
+			t.Fatalf("expected no retry after cancellation, got %d status updates", hc.statusUpdates)
+		}
+		if hc.patches != 0 {
+			t.Fatalf("expected no finalizer patch after cancellation, got %d", hc.patches)
+		}
+		got := getTU(t, fc, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseRunning || !controllerutil.ContainsFinalizer(got, TalosUpgradeFinalizer) {
+			t.Fatalf("expected Running with finalizer intact, got %s, finalizers %v", got.Status.Phase, got.Finalizers)
+		}
+	})
+
+	t.Run("cancel after terminal status update stops finalizer removal in finishTerminal", func(t *testing.T) {
+		fc, tu, _, _, rec := rebootFixture(t)
+		live := getTU(t, fc, tu)
+		controllerutil.AddFinalizer(live, TalosUpgradeFinalizer)
+		if err := fc.Update(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+		live.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+		if err := fc.Status().Update(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, stop := context.WithCancel(context.Background())
+		hc := &hookClient{
+			Client: fc,
+			onStatusUpdate: func(_ context.Context, _ client.Object, err error) {
+				if err == nil {
+					stop()
+				}
+			},
+		}
+		rec.Client = hc
+		rec.APIReader = hc
+
+		err := rec.finishTerminal(ctx, live.DeepCopy(), v1alpha1.TalosUpgradePhaseFailed, "cancel before finalizer")
+		if !errors.Is(err, errControllerStopping) {
+			t.Fatalf("expected errControllerStopping, got %v", err)
+		}
+		if hc.patches != 0 {
+			t.Fatalf("expected no finalizer patch after cancellation, got %d", hc.patches)
+		}
+		got := getTU(t, fc, tu)
+		if !controllerutil.ContainsFinalizer(got, TalosUpgradeFinalizer) {
+			t.Fatal("finalizer must not be removed after ctx ends")
+		}
+	})
+
+	t.Run("cancel after markDeletingTerminal stops finalizer removal in reconcileDeleting", func(t *testing.T) {
+		fc, tu, _, _, rec := rebootFixture(t)
+		live := getTU(t, fc, tu)
+		controllerutil.AddFinalizer(live, TalosUpgradeFinalizer)
+		if err := fc.Update(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.Delete(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+		live = getTU(t, fc, tu)
+
+		ctx, stop := context.WithCancel(context.Background())
+		hc := &hookClient{
+			Client: fc,
+			onStatusUpdate: func(_ context.Context, _ client.Object, err error) {
+				if err == nil {
+					stop()
+				}
+			},
+		}
+		rec.Client = hc
+		rec.APIReader = hc
+
+		_, err := rec.reconcileDeleting(ctx, live.DeepCopy())
+		if !errors.Is(err, errControllerStopping) {
+			t.Fatalf("expected errControllerStopping, got %v", err)
+		}
+		if hc.patches != 0 {
+			t.Fatalf("expected no finalizer patch after cancellation, got %d", hc.patches)
+		}
+		got := getTU(t, fc, tu)
+		if !controllerutil.ContainsFinalizer(got, TalosUpgradeFinalizer) {
+			t.Fatal("finalizer must not be removed after ctx ends")
+		}
+	})
+
+	t.Run("cancel during NodeMaintenance admission read does not record Failed", func(t *testing.T) {
+		fc, tu, _, _, rec := rebootFixture(t)
+		rec.NodeMaintenance = true
+		live := getTU(t, fc, tu)
+		live.Spec.Operation = v1alpha1.TalosOperationNodeMaintenance
+		if err := fc.Update(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+		live = getTU(t, fc, tu)
+		origPhase := live.Status.Phase
+
+		ctx, stop := context.WithCancel(context.Background())
+		hc := &hookClient{
+			Client: fc,
+			onGet: func(_ context.Context, _ client.ObjectKey, obj client.Object) error {
+				if _, ok := obj.(*admissionv1.ValidatingAdmissionPolicy); ok {
+					stop()
+					return context.Canceled
+				}
+				return nil
+			},
+		}
+		rec.Client = hc
+		rec.APIReader = hc
+
+		_, err := rec.refuseNodeMaintenance(ctx, live.DeepCopy())
+		if !errors.Is(err, errControllerStopping) {
+			t.Fatalf("expected errControllerStopping, got %v", err)
+		}
+		if hc.statusUpdates != 0 {
+			t.Fatalf("expected no status writes after cancellation, got %d", hc.statusUpdates)
+		}
+		got := getTU(t, fc, tu)
+		if got.Status.Phase != origPhase {
+			t.Fatalf("expected phase unchanged (%s), got %s (%s)", origPhase, got.Status.Phase, got.Status.Message)
+		}
+	})
+
+	t.Run("revoking opCtx still allows finalizer cleanup while parent ctx is live", func(t *testing.T) {
+		fc, tu, ar, _, rec := rebootFixture(t)
+		live := getTU(t, fc, tu)
+		controllerutil.AddFinalizer(live, TalosUpgradeFinalizer)
+		if err := fc.Update(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+		live = getTU(t, fc, tu)
+
+		opCtx, cleanup := rec.registerActive(live.UID, ar.UID, context.Background())
+		defer cleanup()
+		rec.Cancel(live.UID, ar.UID)
+		if opCtx.Err() == nil {
+			t.Fatal("expected opCtx to be cancelled by revocation")
+		}
+		if err := rec.removeFinalizer(opCtx, live.DeepCopy()); err != nil {
+			t.Fatalf("expected finalizer removal to succeed under live parent ctx, got %v", err)
+		}
+		got := getTU(t, fc, tu)
+		if controllerutil.ContainsFinalizer(got, TalosUpgradeFinalizer) {
+			t.Fatal("expected finalizer to be removed after revocation")
 		}
 	})
 }
