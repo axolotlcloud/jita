@@ -685,12 +685,10 @@ func formatNodeMaintenanceFacts(tu *v1alpha1.TalosUpgrade, cfg talos.GrantConfig
 	}
 	if cfg.Maintenance != nil {
 		facts = append(facts, detailFact{Label: "Gate config", Value: formatMaintenanceConfig(cfg.Maintenance), Mono: true})
-		// The run supplies boot-proof itself.
-		skip := []string{"boot-proof"}
-		if !targetIsEtcdMember(tu, plan) {
-			skip = append(skip, "target-apiserver-readyz")
-		}
-		if manual := maintenance.ManualGates(*cfg.Maintenance, skip...); len(manual) > 0 {
+		// The run supplies boot-proof itself. target-apiserver-readyz stays:
+		// only a check that resolves Node UIDs can tell the target is a
+		// worker, and endpoint names or addresses here can't.
+		if manual := maintenance.ManualGates(*cfg.Maintenance, "boot-proof"); len(manual) > 0 {
 			names := make([]string, 0, len(manual))
 			for _, g := range manual {
 				if g.When != "" {
@@ -714,28 +712,6 @@ func formatNodeMaintenanceFacts(tu *v1alpha1.TalosUpgrade, cfg talos.GrantConfig
 		}
 	}
 	return facts
-}
-
-// targetIsEtcdMember reports whether the NodeMaintenance target is one of the
-// plan's etcd members, by name or endpoint.
-func targetIsEtcdMember(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) bool {
-	if len(tu.Spec.Nodes) == 0 {
-		return false
-	}
-	target := tu.Spec.Nodes[0]
-	if _, ok := plan.EtcdMemberEndpoints[target]; ok {
-		return true
-	}
-	ep, ok := plan.Endpoints[target]
-	if !ok {
-		return false
-	}
-	for _, member := range plan.EtcdMemberEndpoints {
-		if member == ep {
-			return true
-		}
-	}
-	return false
 }
 
 func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {

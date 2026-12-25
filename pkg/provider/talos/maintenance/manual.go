@@ -14,7 +14,7 @@ const unconfiguredSuffix = "-unconfigured"
 // manual-gate allowlist accepts.
 var conditionalManual = map[string]string{
 	"ceph-noout-scope":        "when Ceph reports OSD_FLAGS",
-	"target-apiserver-readyz": "when the target is an etcd member",
+	"target-apiserver-readyz": "unless a check verifies the target is a worker",
 }
 
 // ManualGate is a gate a person verifies because jita has no read-only

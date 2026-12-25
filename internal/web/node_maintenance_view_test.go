@@ -9,13 +9,21 @@ import (
 	"github.com/axolotlcloud/jita/pkg/provider/talos/maintenance"
 )
 
-// On a worker, target-apiserver-readyz passes as not applicable, so the
-// requester isn't asked to attest it; on an etcd member, they are.
-func TestNodeMaintenanceAttestsTargetReadyzOnEtcdMembersOnly(t *testing.T) {
+// The view can't tell a worker from an etcd member: the check resolves both
+// to Kubernetes Node UIDs, so an alias, a bare host, or another address of
+// the same Node still makes target-apiserver-readyz manual. The requester is
+// always asked to attest it, with its case.
+func TestNodeMaintenanceAlwaysAttestsTargetReadyz(t *testing.T) {
 	cfg := talos.GrantConfig{Maintenance: &maintenance.Config{}}
 	plan := &talos.UpgradePlan{
-		Endpoints:           map[string]string{"cp-1": "10.0.0.1:50000", "w-1": "10.0.0.11:50000", "alias": "10.0.0.1:50000"},
-		EtcdMemberEndpoints: map[string]string{"cp-1": "10.0.0.1:50000"},
+		Endpoints: map[string]string{
+			"cp-1":     "10.0.0.11:50000",
+			"cp-alias": "10.0.0.11:50000",
+			"cp-other": "10.0.1.11:50000",
+			"w-1":      "10.0.0.21:50000",
+		},
+		// Listed without the port, as the reviewer's example has it.
+		EtcdMemberEndpoints: map[string]string{"cp-1": "10.0.0.11"},
 	}
 	attests := func(node string) string {
 		tu := &v1alpha1.TalosUpgrade{Spec: v1alpha1.TalosUpgradeSpec{
@@ -31,12 +39,12 @@ func TestNodeMaintenanceAttestsTargetReadyzOnEtcdMembersOnly(t *testing.T) {
 		t.Fatalf("%s: no Requester attests fact", node)
 		return ""
 	}
-	for node, want := range map[string]bool{"cp-1": true, "alias": true, "w-1": false} {
+	for _, node := range []string{"cp-1", "cp-alias", "cp-other", "w-1"} {
 		got := attests(node)
-		if strings.Contains(got, "target-apiserver-readyz") != want {
-			t.Errorf("%s: attests %q, want target-apiserver-readyz listed = %v", node, got, want)
+		if !strings.Contains(got, "target-apiserver-readyz (unless a check verifies the target is a worker)") {
+			t.Errorf("%s: attests %q, want target-apiserver-readyz with its case", node, got)
 		}
-		if strings.Contains(got, "-unconfigured") || !strings.Contains(got, "apiserver-readyz") {
+		if strings.Contains(got, "-unconfigured") || strings.Contains(got, "boot-proof") || !strings.Contains(got, "apiserver-readyz") {
 			t.Errorf("%s: attests %q", node, got)
 		}
 	}

@@ -3597,7 +3597,7 @@ func TestTalosNodeMaintenanceApprovalUI(t *testing.T) {
 	}
 	if a := attests[:unconfigured]; strings.Contains(a, "-unconfigured") ||
 		!strings.Contains(a, "ceph-noout-scope (when Ceph reports OSD_FLAGS)") ||
-		!strings.Contains(a, "target-apiserver-readyz (when the target is an etcd member)") {
+		!strings.Contains(a, "target-apiserver-readyz (unless a check verifies the target is a worker)") {
 		t.Fatalf("requester attests the wrong gates:\n%s", a)
 	}
 	if !strings.Contains(attests[unconfigured:], "cnpg-unconfigured") {
