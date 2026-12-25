@@ -1,0 +1,469 @@
+package upgrade
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
+)
+
+// steppingClock is a test clock that moves only when a test advances it.
+type steppingClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *steppingClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *steppingClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func rebootResumeFixture(t *testing.T) (client.Client, *v1alpha1.TalosUpgrade, *v1alpha1.AccessCatalog, *fakeTalosCluster, *Reconciler, *steppingClock) {
+	t.Helper()
+	fc, tu, _, ac, _, cluster, rec, baseTime := setupFixture(t, fixtureOpts{
+		operation: v1alpha1.TalosOperationReboot,
+		nodes:     []string{"cp-1"},
+		reboot:    &v1alpha1.TalosRebootSpec{Mode: v1alpha1.TalosRebootModeDefault},
+		grantCfg: map[string]any{
+			"mode":      "controller",
+			"operation": "Reboot",
+			"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
+		},
+	})
+	clk := &steppingClock{now: baseTime}
+	rec.Clock = clk.Now
+	return fc, tu, ac, cluster, rec, clk
+}
+
+// seedDispatched writes a Running status whose only node was dispatched at
+// dispatchedAt and is still in phase, as if the controller restarted between
+// the dispatch write and the next status write.
+func seedDispatched(t *testing.T, fc client.Client, tu *v1alpha1.TalosUpgrade, phase v1alpha1.TalosUpgradeNodePhase, dispatchedAt time.Time, waitDeadline *time.Time) {
+	t.Helper()
+	d := metav1.NewTime(dispatchedAt)
+	tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+	tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
+		Name:         "cp-1",
+		Endpoint:     "10.0.0.1:50000",
+		Phase:        phase,
+		PreBootID:    "boot-1-cp1",
+		NodeIdentity: "node-10.0.0.1",
+		HardwareUUID: "uuid-10.0.0.1",
+		DispatchedAt: &d,
+	}}
+	if waitDeadline != nil {
+		w := metav1.NewTime(*waitDeadline)
+		tu.Status.Nodes[0].WaitDeadline = &w
+	}
+	if err := fc.Status().Update(context.Background(), tu); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func reconcileAndGet(t *testing.T, fc client.Client, rec *Reconciler, tu *v1alpha1.TalosUpgrade) v1alpha1.TalosUpgrade {
+	t.Helper()
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// assertNoMutatingRPC fails if the controller sent or armed any mutating
+// Talos RPC: resume must stay read-only.
+func assertNoMutatingRPC(t *testing.T, cluster *fakeTalosCluster) {
+	t.Helper()
+	if len(cluster.events) != 0 {
+		t.Fatalf("resume must never replay a mutating RPC, got events %v", cluster.events)
+	}
+	for _, role := range cluster.rolesUsed() {
+		if role != talos.RoleReader {
+			t.Fatalf("resume must mint only os:reader, got roles %v", cluster.rolesUsed())
+		}
+	}
+}
+
+var errNodeDown = errors.New("rpc error: code = Unavailable desc = connection refused")
+
+func TestResumeDispatchedNodeVerifiesUntilDeadline(t *testing.T) {
+	t.Run("node still down after restart succeeds once it returns", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		deadline := start.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		polls := 0
+		var waitMsg string
+		cluster.bootProofHook = func(ctx context.Context, _ string) (NodeBootProof, error) {
+			polls++
+			clk.Advance(30 * time.Second)
+			if polls == 3 {
+				var live v1alpha1.TalosUpgrade
+				if err := fc.Get(ctx, client.ObjectKeyFromObject(tu), &live); err != nil {
+					return NodeBootProof{}, err
+				}
+				waitMsg = live.Status.Nodes[0].Message
+			}
+			if polls < 4 {
+				return NodeBootProof{}, errNodeDown
+			}
+			return NodeBootProof{BootID: "boot-2-cp1", Identity: "node-10.0.0.1", HardwareUUID: "uuid-10.0.0.1"}, nil
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded once the node returned, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseSucceeded ||
+			got.Status.Nodes[0].Message != "operation outcome verified after controller restart" {
+			t.Fatalf("unexpected node status %+v", got.Status.Nodes[0])
+		}
+		if polls != 4 {
+			t.Fatalf("expected 4 read-only polls, got %d", polls)
+		}
+		if !strings.Contains(waitMsg, "verifying dispatched outcome read-only until 2026-12-12T12:10:00Z") {
+			t.Fatalf("expected the wait to be visible in node status, got %q", waitMsg)
+		}
+		if talos.HasActiveFence(&got) {
+			t.Fatal("verified node must release the fence")
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("deadline passing gives fenced Failed", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		deadline := start.Add(time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		polls := 0
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			polls++
+			if polls > 20 {
+				t.Error("polling did not stop at the deadline")
+				return NodeBootProof{}, errors.New("stop")
+			}
+			clk.Advance(15 * time.Second)
+			// Same boot: the reboot never happened.
+			return NodeBootProof{BootID: "boot-1-cp1", Identity: "node-10.0.0.1", HardwareUUID: "uuid-10.0.0.1"}, nil
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("expected Failed after the deadline, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		for _, want := range []string{"ambiguous dispatch", "refusing to replay", "not verified by 2026-12-12T12:01:00Z", "has not completed reboot"} {
+			if !strings.Contains(got.Status.Message, want) {
+				t.Fatalf("expected message to contain %q, got %q", want, got.Status.Message)
+			}
+		}
+		if polls != 4 {
+			t.Fatalf("expected polls at 0s, 15s, 30s, and 45s before the 60s deadline, got %d", polls)
+		}
+		if got.Status.Nodes[0].DispatchedAt == nil || !talos.HasActiveFence(&got) {
+			t.Fatalf("deadline failure must keep the dispatch fence, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("persisted deadline wins over a changed NodeWaitTimeout", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		// Persisted at dispatch; a later process runs with a longer timeout.
+		deadline := start.Add(-time.Second)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start.Add(-time.Minute), &deadline)
+		rec.NodeWaitTimeout = time.Hour
+
+		polls := 0
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			polls++
+			return NodeBootProof{}, errNodeDown
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "ambiguous dispatch") {
+			t.Fatalf("expected fenced Failed, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if polls != 1 {
+			t.Fatalf("expected exactly one read-only check past the deadline, got %d", polls)
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("legacy fence without waitDeadline uses DispatchedAt plus NodeWaitTimeout", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		rec.NodeWaitTimeout = time.Minute
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start.Add(-30*time.Second), nil)
+
+		polls := 0
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			polls++
+			if polls > 20 {
+				t.Error("polling did not stop at the fallback deadline")
+				return NodeBootProof{}, errors.New("stop")
+			}
+			clk.Advance(10 * time.Second)
+			return NodeBootProof{}, errNodeDown
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "not verified by 2026-12-12T12:00:30Z") {
+			t.Fatalf("expected fenced Failed at DispatchedAt+1m, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if polls != 3 {
+			t.Fatalf("expected polls at 0s, 10s, and 20s before the 30s deadline, got %d", polls)
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("different machine at the endpoint stops polling and fails fenced", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		deadline := start.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		polls := 0
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			polls++
+			return NodeBootProof{BootID: "boot-x", Identity: "wrong-host", HardwareUUID: "uuid-10.0.0.1"}, nil
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed ||
+			!strings.Contains(got.Status.Message, "ambiguous dispatch") ||
+			!strings.Contains(got.Status.Message, "now identifies as") {
+			t.Fatalf("expected fenced Failed naming the identity mismatch, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if polls != 1 {
+			t.Fatalf("identity mismatch must not wait for the deadline, got %d polls", polls)
+		}
+		if !talos.HasActiveFence(&got) {
+			t.Fatal("identity mismatch must keep the dispatch fence")
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("revocation while waiting cancels and keeps the fence", func(t *testing.T) {
+		fc, tu, ac, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		deadline := start.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		polls := 0
+		cluster.bootProofHook = func(ctx context.Context, _ string) (NodeBootProof, error) {
+			polls++
+			if polls == 2 {
+				var liveAC v1alpha1.AccessCatalog
+				if err := fc.Get(ctx, client.ObjectKeyFromObject(ac), &liveAC); err != nil {
+					return NodeBootProof{}, err
+				}
+				liveAC.Spec.Subjects = nil
+				if err := fc.Update(ctx, &liveAC); err != nil {
+					return NodeBootProof{}, err
+				}
+			}
+			if polls > 5 {
+				t.Error("polling continued after revocation")
+			}
+			return NodeBootProof{}, errNodeDown
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after revocation, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if polls != 2 {
+			t.Fatalf("expected polling to stop at the next authorization check, got %d polls", polls)
+		}
+		if !talos.HasActiveFence(&got) {
+			t.Fatal("revocation must keep the dispatch fence")
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("shutdown mid-poll leaves the node unjudged and the run Running", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		deadline := start.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		ctx, stop := context.WithCancel(context.Background())
+		polls := 0
+		cluster.bootProofHook = func(hctx context.Context, _ string) (NodeBootProof, error) {
+			polls++
+			if polls == 2 {
+				stop()
+				<-hctx.Done()
+				return NodeBootProof{}, hctx.Err()
+			}
+			return NodeBootProof{}, errNodeDown
+		}
+
+		if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+			t.Fatalf("shutdown must return quietly, got %v", err)
+		}
+		var got v1alpha1.TalosUpgrade
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseRunning || got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting {
+			t.Fatalf("shutdown must leave Running/Rebooting, got %s / %+v", got.Status.Phase, got.Status.Nodes[0])
+		}
+		if !controllerutil.ContainsFinalizer(&got, TalosUpgradeFinalizer) || !talos.HasActiveFence(&got) {
+			t.Fatalf("shutdown must keep the fence and finalizer, got finalizers %v", got.Finalizers)
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("revocation mid-poll cancels without judging the node", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		deadline := start.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+		arUID := tu.Status.AccessRequestUID
+		if arUID == "" {
+			t.Fatal("fixture has no AccessRequest binding")
+		}
+
+		polls := 0
+		cluster.bootProofHook = func(hctx context.Context, _ string) (NodeBootProof, error) {
+			polls++
+			if polls == 2 {
+				rec.Cancel(tu.UID, arUID)
+				<-hctx.Done()
+				return NodeBootProof{}, hctx.Err()
+			}
+			return NodeBootProof{}, errNodeDown
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after revocation, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if got.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting || !talos.HasActiveFence(&got) {
+			t.Fatalf("revocation must keep the fence and leave the node unjudged, got %+v", got.Status.Nodes[0])
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("grant expiry mid-poll cancels and keeps the fence", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		// The fixture's grant expires 30 minutes after start.
+		deadline := start.Add(time.Hour)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		polls := 0
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			polls++
+			if polls > 5 {
+				t.Error("polling continued past grant expiry")
+			}
+			clk.Advance(20 * time.Minute)
+			return NodeBootProof{}, errNodeDown
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("expected Cancelled after grant expiry, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if !talos.HasActiveFence(&got) {
+			t.Fatal("grant expiry must keep the dispatch fence")
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+
+	t.Run("UpgradeOS resume in Upgrading waits for the target version", func(t *testing.T) {
+		fc, tu, _, _, _, cluster, rec, baseTime := setupFixture(t, fixtureOpts{
+			operation: v1alpha1.TalosOperationUpgradeOS,
+			nodes:     []string{"cp-1"},
+			upgradeOS: &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.12.0"},
+			grantCfg: map[string]any{
+				"mode":                "controller",
+				"operation":           "UpgradeOS",
+				"endpoints":           map[string]string{"cp-1": "10.0.0.1:50000"},
+				"allowedImagePattern": `^factory\.talos\.dev/installer/abc:v1\.[0-9]+\.[0-9]+$`,
+				"maxMinorStep":        1,
+			},
+		})
+		clk := &steppingClock{now: baseTime}
+		rec.Clock = clk.Now
+		deadline := baseTime.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseUpgrading, baseTime, &deadline)
+
+		var mu sync.Mutex
+		polls := 0
+		cluster.bootProofHook = func(_ context.Context, _ string) (NodeBootProof, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			polls++
+			clk.Advance(30 * time.Second)
+			if polls < 3 {
+				return NodeBootProof{}, errNodeDown
+			}
+			return NodeBootProof{BootID: "boot-2-cp1", Identity: "node-10.0.0.1", HardwareUUID: "uuid-10.0.0.1"}, nil
+		}
+		versionReads := 0
+		cluster.nodeVersionHook = func(_ context.Context, _ string) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			versionReads++
+			// Booted, but the first read still reports the old version.
+			if versionReads == 1 {
+				return "v1.11.5", nil
+			}
+			return "v1.12.0", nil
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("expected Succeeded at the target version, got %s (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if polls != 4 || versionReads != 2 {
+			t.Fatalf("expected 4 boot proof polls and 2 version reads, got %d and %d", polls, versionReads)
+		}
+		assertNoMutatingRPC(t, cluster)
+	})
+}
+
+func TestDispatchPersistsWaitDeadline(t *testing.T) {
+	fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+	rec.NodeWaitTimeout = 7 * time.Minute
+
+	got := reconcileAndGet(t, fc, rec, tu)
+	if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("expected Succeeded, got %s (%s)", got.Status.Phase, got.Status.Message)
+	}
+	n := got.Status.Nodes[0]
+	if n.DispatchedAt == nil || n.WaitDeadline == nil {
+		t.Fatalf("expected dispatchedAt and waitDeadline, got %+v", n)
+	}
+	if want := clk.Now().Truncate(time.Second).Add(7 * time.Minute); !n.WaitDeadline.Time.Equal(want) || !n.WaitDeadline.Time.Equal(n.DispatchedAt.Add(7*time.Minute)) {
+		t.Fatalf("waitDeadline = %s, want dispatchedAt %s + 7m", n.WaitDeadline.UTC(), n.DispatchedAt.UTC())
+	}
+	if !slices.Equal(cluster.events, []string{"reboot:10.0.0.1:50000:default"}) {
+		t.Fatalf("expected exactly one reboot, got %v", cluster.events)
+	}
+}

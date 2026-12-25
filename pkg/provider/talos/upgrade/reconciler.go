@@ -186,6 +186,23 @@ func (r *Reconciler) nodeWaitTimeout() time.Duration {
 	return defaultNodeWaitTimeout
 }
 
+// dispatchWaitDeadline is persisted with DispatchedAt so a resumed run keeps
+// the original bound for read-only verification.
+func (r *Reconciler) dispatchWaitDeadline(dispatchedAt metav1.Time) *metav1.Time {
+	d := metav1.NewTime(dispatchedAt.Add(r.nodeWaitTimeout()))
+	return &d
+}
+
+// resumeWaitDeadline returns the node's persisted wait deadline, or
+// DispatchedAt plus nodeWaitTimeout for a fence written before waitDeadline
+// existed.
+func (r *Reconciler) resumeWaitDeadline(n *v1alpha1.TalosUpgradeNodeStatus) time.Time {
+	if n.WaitDeadline != nil {
+		return n.WaitDeadline.Time
+	}
+	return n.DispatchedAt.Add(r.nodeWaitTimeout())
+}
+
 func (r *Reconciler) validationWaitTimeout() time.Duration {
 	if r.ValidationWaitTimeout > 0 {
 		return r.ValidationWaitTimeout
@@ -1629,8 +1646,8 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 
 		// Dispatch fence: if UpgradeOS was already dispatched for this node
 		// before a controller restart or failed status write, NEVER replay the
-		// mutating RPC. Resume waiting if already in WaitingForReady, or run a
-		// single read-only verification check and fail closed if ambiguous.
+		// mutating RPC. Resume waiting if already in WaitingForReady, or verify
+		// read-only until the persisted deadline and fail closed if ambiguous.
 		if u.Status.Nodes[i].DispatchedAt != nil {
 			if err := r.resumeOrFailDispatchedNode(ctx, u, i, nodeName, &targetVer); err != nil {
 				return err
@@ -1771,6 +1788,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 		u.Status.Nodes[i].NodeIdentity = preProof.Identity
 		u.Status.Nodes[i].HardwareUUID = preProof.HardwareUUID
 		u.Status.Nodes[i].DispatchedAt = &now
+		u.Status.Nodes[i].WaitDeadline = r.dispatchWaitDeadline(now)
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseUpgrading
 		u.Status.Nodes[i].StartedAt = &now
 		u.Status.Nodes[i].Message = fmt.Sprintf("upgrading %s -> %s", currentVer, targetVer)
@@ -1871,31 +1889,77 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 	}
 
 	// Ambiguous outcome (controller restarted or status write failed during
-	// Upgrading/Rebooting): perform one read-only verification check against
-	// the exact dispatched endpoint and node identity. Only advance if the
-	// same node proves a new boot epoch (and target version, for UpgradeOS)
-	// and cluster health is confirmed; otherwise fail closed without replay.
-	liveAuth, err := r.verifyLiveAuthorization(ctx, u)
-	if err != nil {
-		return err
-	}
-	endpoint, err := resolvePinnedNodeEndpoint(u, idx, liveAuth, nodeName)
-	if err != nil {
-		return err
-	}
+	// Upgrading/Rebooting/RollingBack): poll read-only against the exact
+	// dispatched endpoint and node identity until the persisted wait
+	// deadline. Only advance if the same node proves a new boot epoch (and
+	// target version, for UpgradeOS and Rollback) and cluster health is
+	// confirmed; otherwise fail closed without replay.
+	deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
+	var lastErr error
+	announced := false
+	for u.Status.Nodes[idx].PreBootID != "" {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		liveAuth, err := r.verifyLiveAuthorization(ctx, u)
+		if err != nil {
+			return err
+		}
+		endpoint, err := resolvePinnedNodeEndpoint(u, idx, liveAuth, nodeName)
+		if err != nil {
+			return err
+		}
 
-	if u.Status.Nodes[idx].PreBootID != "" {
-		if err := r.checkNodePostOp(ctx, u, liveAuth, nodeName, endpoint, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, u.Status.Nodes[idx].HardwareUUID, expectedVersion); err == nil {
+		lastErr = r.checkNodePostOp(ctx, u, liveAuth, nodeName, endpoint, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, u.Status.Nodes[idx].HardwareUUID, expectedVersion)
+		if lastErr == nil {
 			done := metav1.NewTime(r.now())
 			u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseSucceeded
 			u.Status.Nodes[idx].CompletedAt = &done
 			u.Status.Nodes[idx].Message = "operation outcome verified after controller restart"
 			return r.persistStatus(ctx, u)
 		}
+		// Shutdown or revocation: stop without judging the node, so the
+		// caller can leave the run for the next leader or cancel it.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// A different machine at the endpoint, or a grant that ran out
+		// mid-check, won't resolve by waiting.
+		if errors.Is(r.classifyDeadlineErr(u, liveAuth.expiresAt, lastErr), errRequestCancelled) {
+			break
+		}
+		now := r.now()
+		if !now.Before(deadline) {
+			break
+		}
+		if !announced {
+			u.Status.Nodes[idx].Message = fmt.Sprintf("verifying dispatched outcome read-only until %s", deadline.UTC().Format(time.RFC3339))
+			if err := r.persistStatus(ctx, u); err != nil {
+				return err
+			}
+			announced = true
+		}
+
+		waitFor := min(r.pollInterval(), deadline.Sub(now))
+		if rem := liveAuth.expiresAt.Sub(now); rem <= 0 {
+			return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
+		} else if rem < waitFor {
+			waitFor = rem
+		}
+		timer := time.NewTimer(waitFor)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 
 	msg := fmt.Sprintf("ambiguous dispatch outcome on node %s (dispatchedAt %s): refusing to replay operation",
 		nodeName, u.Status.Nodes[idx].DispatchedAt.UTC().Format(time.RFC3339))
+	if lastErr != nil {
+		msg = truncateMessage(fmt.Sprintf("%s; not verified by %s: %v", msg, deadline.UTC().Format(time.RFC3339), lastErr))
+	}
 	u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 	u.Status.Nodes[idx].Message = msg
 	return r.persistFailure(ctx, u, errors.New(msg))
@@ -1994,6 +2058,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 		u.Status.Nodes[i].NodeIdentity = preProof.Identity
 		u.Status.Nodes[i].HardwareUUID = preProof.HardwareUUID
 		u.Status.Nodes[i].DispatchedAt = &now
+		u.Status.Nodes[i].WaitDeadline = r.dispatchWaitDeadline(now)
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseRebooting
 		u.Status.Nodes[i].StartedAt = &now
 		u.Status.Nodes[i].Message = fmt.Sprintf("rebooting (%s)", mode)
@@ -3701,6 +3766,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	u.Status.Nodes[0].NodeIdentity = preProof.Identity
 	u.Status.Nodes[0].HardwareUUID = preProof.HardwareUUID
 	u.Status.Nodes[0].DispatchedAt = &now
+	u.Status.Nodes[0].WaitDeadline = r.dispatchWaitDeadline(now)
 	u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseRollingBack
 	u.Status.Nodes[0].StartedAt = &now
 	u.Status.Nodes[0].Message = fmt.Sprintf("rolling back %s -> %s", currentVer, versions.FromVersion)
@@ -4437,6 +4503,7 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 	desiredStatus.CurrentNode = ""
 	if idx >= 0 && idx < len(desiredStatus.Nodes) {
 		desiredStatus.Nodes[idx].DispatchedAt = nil
+		desiredStatus.Nodes[idx].WaitDeadline = nil
 		desiredStatus.Nodes[idx].StartedAt = nil
 		desiredStatus.Nodes[idx].PreBootID = ""
 		desiredStatus.Nodes[idx].NodeIdentity = ""
@@ -4568,6 +4635,7 @@ func clearTerminalNodeFence(status *v1alpha1.TalosUpgradeStatus, idx int, msg st
 		status.CurrentNode = ""
 	}
 	status.Nodes[idx].DispatchedAt = nil
+	status.Nodes[idx].WaitDeadline = nil
 	status.Nodes[idx].StartedAt = nil
 	status.Nodes[idx].PreBootID = ""
 	status.Nodes[idx].NodeIdentity = ""
@@ -4625,6 +4693,7 @@ func sameFenceStatus(latest, expected *v1alpha1.TalosUpgradeStatus) bool {
 			a.HardwareUUID != b.HardwareUUID ||
 			a.Message != b.Message ||
 			!sameMetaTime(a.DispatchedAt, b.DispatchedAt) ||
+			!sameMetaTime(a.WaitDeadline, b.WaitDeadline) ||
 			!sameMetaTime(a.StartedAt, b.StartedAt) ||
 			!sameMetaTime(a.CompletedAt, b.CompletedAt) {
 			return false
