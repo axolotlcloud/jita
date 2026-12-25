@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
@@ -399,22 +400,69 @@ func TestNodeMaintenanceFenceAndCompletion(t *testing.T) {
 	}
 }
 
-// Rollback does not yet accept a NodeMaintenance target: its image lives in
-// spec.nodeMaintenance and its executor records no boot lineage until PR 5.
-func TestRollbackRefusesNodeMaintenanceTarget(t *testing.T) {
+// Rollback undoes a NodeMaintenance UpgradeOS like a plain UpgradeOS, and
+// its boot lineage entry carries operation NodeMaintenance. A NodeMaintenance
+// Reboot changes no boot entry, so it can't be rolled back.
+func TestRollbackAcceptsNodeMaintenanceUpgradeOS(t *testing.T) {
+	dispatched := metav1.NewTime(time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC))
 	target := nmUpgrade(v1alpha1.TalosNodeMaintenanceUpgradeOS)
 	target.Name, target.UID = "nm-target", "uid-nm-target"
-	target.Status.Phase = v1alpha1.TalosUpgradePhaseSucceeded
+	target.Status = v1alpha1.TalosUpgradeStatus{
+		Phase:         v1alpha1.TalosUpgradePhaseSucceeded,
+		TargetVersion: "v1.12.1",
+		Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+			Name: "cp-1", Endpoint: "10.0.0.1:50000", Phase: v1alpha1.TalosNodePhaseSucceeded,
+			FromVersion: "v1.11.6", ToVersion: "v1.12.1", NodeIdentity: "cp-1", HardwareUUID: "uuid-cp-1",
+			PreBootID: "boot-1", DispatchedAt: &dispatched,
+		}},
+	}
 	rb := &v1alpha1.TalosUpgrade{
 		ObjectMeta: metav1.ObjectMeta{Name: "rb", Namespace: target.Namespace, UID: "uid-rb"},
 		Spec: v1alpha1.TalosUpgradeSpec{
 			Operation: v1alpha1.TalosOperationRollback,
 			Nodes:     slices.Clone(target.Spec.Nodes),
-			Rollback:  &v1alpha1.TalosRollbackSpec{TargetUpgrade: target.Name},
+			Rollback:  &v1alpha1.TalosRollbackSpec{TargetUpgrade: target.Name, ToVersion: "v1.11.6", Reason: "regression"},
 		},
 	}
-	_, err := ValidateRollbackTarget(rb, target, GrantConfig{Mode: ModeController, Operation: v1alpha1.TalosOperationRollback})
-	if err == nil || !strings.Contains(err.Error(), "only UpgradeOS can be rolled back") {
-		t.Fatalf("err = %v", err)
+	cfg := GrantConfig{Mode: ModeController, Operation: v1alpha1.TalosOperationRollback, Endpoints: map[string]string{"cp-1": "10.0.0.1:50000"}}
+	if _, err := ValidateRollbackTarget(rb, target, cfg); err != nil {
+		t.Fatalf("NodeMaintenance UpgradeOS target refused: %v", err)
+	}
+	if img, ok := RollbackTargetImage(target); !ok || img != nmImage {
+		t.Fatalf("RollbackTargetImage = %q, %v", img, ok)
+	}
+
+	reboot := target.DeepCopy()
+	reboot.Spec.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceSpec{Action: v1alpha1.TalosNodeMaintenanceReboot}
+	if _, err := ValidateRollbackTarget(rb, reboot, cfg); err == nil || !strings.Contains(err.Error(), "only UpgradeOS and NodeMaintenance with action UpgradeOS") {
+		t.Fatalf("NodeMaintenance Reboot target: err = %v", err)
+	}
+
+	entry := BootLineageEntry{HardwareUUID: "uuid-cp-1", NodeIdentity: "cp-1", TalosUpgradeUID: target.UID,
+		Operation: v1alpha1.TalosOperationNodeMaintenance, DispatchedAt: dispatched.Time}
+	cm := &corev1.ConfigMap{}
+	if err := SetBootLineageEntry(cm, entry); err != nil {
+		t.Fatalf("NodeMaintenance lineage entry rejected: %v", err)
+	}
+	if err := ValidateRollbackBootLineage(rb, target, cm); err != nil {
+		t.Fatalf("lineage of the NodeMaintenance target refused: %v", err)
+	}
+	// The entry must name the target's own operation.
+	wrongOp := entry
+	wrongOp.Operation = v1alpha1.TalosOperationUpgradeOS
+	if err := SetBootLineageEntry(cm, wrongOp); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rb, target, cm); err == nil {
+		t.Fatal("an UpgradeOS lineage entry matched a NodeMaintenance target")
+	}
+	// A later NodeMaintenance on the machine supersedes the target.
+	later := entry
+	later.TalosUpgradeUID = "uid-later"
+	if err := SetBootLineageEntry(cm, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRollbackBootLineage(rb, target, cm); err == nil {
+		t.Fatal("a superseded NodeMaintenance lineage entry was accepted")
 	}
 }
