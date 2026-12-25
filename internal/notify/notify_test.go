@@ -369,3 +369,37 @@ func TestClean(t *testing.T) {
 		t.Fatalf("Clean truncation = %q", got)
 	}
 }
+
+func TestAutomaticDecisionPayloads(t *testing.T) {
+	ev := testEvent(EventDecided)
+	ev.DecidedBy = "system:jita:auto"
+	ev.DecidedByName = ""
+	ev.Automatic = true
+	ev.AutoReason = "read-only grant talos-cluster-reader opts in to autoApprove"
+	body, err := DiscordPayload(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(body)
+	if !strings.Contains(s, "Request approved automatically") || !strings.Contains(s, "system:jita:auto") || !strings.Contains(s, "opts in to autoApprove") {
+		t.Fatalf("automatic decision payload missing details: %s", s)
+	}
+	body, err = WebhookBody(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p WebhookPayload
+	if err := json.Unmarshal(body, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Decision == nil || !p.Decision.Automatic || p.Decision.DecidedBy != "system:jita:auto" || p.Decision.Reason != ev.AutoReason {
+		t.Fatalf("automatic webhook decision = %+v", p.Decision)
+	}
+	human, err := WebhookBody(testEvent(EventDecided))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(human), `"automatic"`) {
+		t.Fatalf("human decision marked automatic: %s", human)
+	}
+}

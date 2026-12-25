@@ -20,7 +20,7 @@
     {{range $r.TargetDetails}}<div><dt>{{.Label}}</dt><dd{{if .Mono}} class="mono"{{end}}>{{.Value}}</dd></div>{{end}}
     <div><dt>Duration</dt><dd>{{$r.Duration}}</dd></div>
     <div><dt>Requested</dt><dd class="num"><time datetime="{{iso $r.Created}}">{{clock $r.Created}}</time> <span class="muted">(<span data-since="{{iso $r.Created}}">{{ago $r.Created}}</span>)</span></dd></div>
-    {{range $r.Approvals}}<div><dt>Approved</dt><dd class="num"><time datetime="{{iso .At}}">{{clock .At}}</time> by {{template "approvalBy" .}}</dd></div>{{if .Claims}}<div><dt>Matched claims</dt><dd class="mono">{{.Claims}}</dd></div>{{end}}{{end}}
+    {{range $r.Approvals}}<div><dt>Approved</dt><dd class="num"><time datetime="{{iso .At}}">{{clock .At}}</time> by {{template "approvalBy" .}}</dd></div>{{if .Automatic}}<div><dt>Why automatic</dt><dd>{{.Reason}}</dd></div>{{else if .Claims}}<div><dt>Matched claims</dt><dd class="mono">{{.Claims}}</dd></div>{{end}}{{end}}
     {{if $r.ExpiresAt}}<div><dt>{{if eq $r.Phase "Granted"}}Ends{{else}}Ended by{{end}}</dt><dd class="num"><time datetime="{{iso $r.ExpiresAt}}">{{clock $r.ExpiresAt}}</time>{{if eq $r.Phase "Granted"}} <span class="muted">(<span data-until="{{iso $r.ExpiresAt}}">{{left $r.ExpiresAt}}</span>)</span>{{end}}</dd></div>{{end}}
     {{if $r.DecidedAt}}<div><dt>{{$r.PhaseLabel}}</dt><dd class="num"><time datetime="{{iso $r.DecidedAt}}">{{clock $r.DecidedAt}}</time>{{if $r.DecidedBy}} by {{$r.DecidedBy}}{{end}}</dd></div>{{end}}
     {{if $r.DecisionReason}}<div><dt>Note</dt><dd>{{$r.DecisionReason}}</dd></div>{{end}}

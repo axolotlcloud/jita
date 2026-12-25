@@ -26,9 +26,9 @@
 
 {{define "flash"}}{{if .Flash}}<p class="flash" role="status">{{template "i-check"}}<span>{{.Flash}}</span></p>{{end}}{{end}}
 
-{{define "approver"}}{{if eq .ApprovedBy "you"}}you{{else}}<span class="mono">{{.ApprovedBy}}</span>{{if .ApproverName}} <span class="muted">({{.ApproverName}})</span>{{end}}{{end}}{{end}}
+{{define "approver"}}{{if .AutoApproved}}automatic approval <span class="muted">(<span class="mono">{{.ApprovedBy}}</span>)</span>{{else if eq .ApprovedBy "you"}}you{{else}}<span class="mono">{{.ApprovedBy}}</span>{{if .ApproverName}} <span class="muted">({{.ApproverName}})</span>{{end}}{{end}}{{end}}
 
-{{define "approvalBy"}}{{if .IsSelf}}you{{else}}<span class="mono">{{.By}}</span>{{if .DisplayName}} <span class="muted">({{.DisplayName}})</span>{{end}}{{end}}{{end}}
+{{define "approvalBy"}}{{if .Automatic}}automatic approval <span class="muted">(<span class="mono">{{.By}}</span>)</span>{{else if .IsSelf}}you{{else}}<span class="mono">{{.By}}</span>{{if .DisplayName}} <span class="muted">({{.DisplayName}})</span>{{end}}{{end}}{{end}}
 
 {{define "phase"}}<span class="pill pill-{{.PhaseClass}}">{{.PhaseLabel}}</span>{{end}}
 
