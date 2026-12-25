@@ -8,6 +8,12 @@ import (
 // accepts a grant's configuration in the default AccessCatalog.
 const ConditionAccepted = "Accepted"
 
+// ConditionAutoApprove is the per-grant condition type reporting whether an
+// AccessProvider accepts the grant's autoApprove opt-in. It is present only
+// when the grant sets autoApprove, and only True when the provider proved the
+// grant read-only.
+const ConditionAutoApprove = "AutoApprove"
+
 // AccessProviderTarget describes how an AccessProvider handles spec.target.
 type AccessProviderTarget struct {
 	// Modes lists the target modes this provider's grants support.

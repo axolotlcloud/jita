@@ -251,11 +251,23 @@ type SubjectDetails struct {
 	Claims map[string]ClaimRecord `json:"claims"`
 }
 
+const (
+	// AutoApproveBy is status.approvals[].by for an automatic approval
+	// recorded by the grant's provider controller under the grant's
+	// autoApprove opt-in. The system source is reserved: no approver entry or
+	// IdentitySource can use it.
+	AutoApproveBy = "system:jita:auto"
+
+	// AutoApproveEntry is status.approvals[].entry for an automatic approval.
+	// It names the grant's autoApprove block, not an approver entry.
+	AutoApproveEntry = "auto-approve"
+)
+
 // Approval records one approver's approval of an AccessRequest.
 type Approval struct {
 	// By identifies the approver as <source>:<identity>, such as
-	// kubernetes:<username> for CLI approvals or sso:<subject> for web
-	// approvals.
+	// kubernetes:<username> for CLI approvals, sso:<subject> for web
+	// approvals, or system:jita:auto for automatic approvals.
 	// +kubebuilder:validation:MinLength=3
 	// +kubebuilder:validation:MaxLength=320
 	By string `json:"by"`
@@ -284,6 +296,12 @@ type Approval struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=256
 	DisplayName string `json:"displayName,omitempty"`
+
+	// Reason explains an automatic approval (by system:jita:auto). The
+	// admission policy refuses it on any other approval.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	Reason string `json:"reason,omitempty"`
 
 	// Claims holds only the matched value and verified-absent values that
 	// satisfied the named AccessCatalog approver entry.
