@@ -62,18 +62,19 @@ type fakeTalosCluster struct {
 	serviceErr     map[string]error
 	skipBootRotate map[string]bool
 
-	nodeVersionHook func(ctx context.Context, endpoint string) (string, error)
-	bootIDHook      func(ctx context.Context, endpoint string) (string, error)
-	bootProofHook   func(ctx context.Context, endpoint string) (NodeBootProof, error)
-	etcdHealthHook  func(ctx context.Context, endpoints []string) (EtcdHealth, error)
-	upgradeOSHook   func(ctx context.Context, endpoint, image string, mode v1alpha1.TalosRebootMode) error
-	rollbackHook    func(ctx context.Context, endpoint string) error
-	rebootHook      func(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
-	k8sHook         func(ctx context.Context, req UpgradeK8sRequest) (string, string, error)
-	rollbackVersion map[string]string
-	snapshotHook    func()
-	snapshotData    []byte
-	machineConfigs  map[string][]byte
+	nodeVersionHook     func(ctx context.Context, endpoint string) (string, error)
+	bootIDHook          func(ctx context.Context, endpoint string) (string, error)
+	bootProofHook       func(ctx context.Context, endpoint string) (NodeBootProof, error)
+	etcdHealthHook      func(ctx context.Context, endpoints []string) (EtcdHealth, error)
+	servicesHealthyHook func(ctx context.Context, endpoint string) error
+	upgradeOSHook       func(ctx context.Context, endpoint, image string, mode v1alpha1.TalosRebootMode) error
+	rollbackHook        func(ctx context.Context, endpoint string) error
+	rebootHook          func(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
+	k8sHook             func(ctx context.Context, req UpgradeK8sRequest) (string, string, error)
+	rollbackVersion     map[string]string
+	snapshotHook        func()
+	snapshotData        []byte
+	machineConfigs      map[string][]byte
 	// configReadHook runs while a ConfigPatch preview reads a machine config.
 	configReadHook func(ctx context.Context, endpoint string)
 }
@@ -181,7 +182,12 @@ func (c *fakeTalosClient) EtcdAlarms(_ context.Context, endpoints []string) ([]s
 	return slices.Clone(c.cluster.etcdAlarms), nil
 }
 
-func (c *fakeTalosClient) ServicesHealthy(_ context.Context, endpoint string) error {
+func (c *fakeTalosClient) ServicesHealthy(ctx context.Context, endpoint string) error {
+	if c.cluster.servicesHealthyHook != nil {
+		if err := c.cluster.servicesHealthyHook(ctx, endpoint); err != nil {
+			return err
+		}
+	}
 	c.cluster.mu.Lock()
 	defer c.cluster.mu.Unlock()
 	if err := c.cluster.serviceErr[endpoint]; err != nil {

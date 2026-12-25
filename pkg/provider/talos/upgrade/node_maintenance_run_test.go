@@ -85,6 +85,8 @@ type nmEnv struct {
 	writes []string
 	// evict decides an eviction; nil evicts.
 	evict func(p *corev1.Pod) error
+	// patch decides a drain-client Patch; nil applies it.
+	patch func(obj client.Object) error
 	// onCreate runs after the drain identity creates an object.
 	onCreate func(obj client.Object)
 	// preds overrides a predicate; missing ones pass.
@@ -200,6 +202,11 @@ func (e *nmEnv) drainClient() client.Client {
 		},
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			e.record("patch " + obj.GetName())
+			if e.patch != nil {
+				if err := e.patch(obj); err != nil {
+					return err
+				}
+			}
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
@@ -553,8 +560,9 @@ func TestNodeMaintenancePreflightRefusals(t *testing.T) {
 		"vmi evacuating": {opts: nmOpts{extraObjs: []client.Object{vmiObj("devbox", "devbox", "cp-1", func(o map[string]any) {
 			o["status"].(map[string]any)["evacuationNodeName"] = "cp-1"
 		})}}, want: "evacuation"},
-		"short grant":  {opts: nmOpts{grantCfg: shortGrant}, want: "less than minGrantRemaining 45m"},
-		"human cordon": {opts: nmOpts{nodes: []client.Object{nmNodeObj("cp-1", "10.0.0.1"), cordoned}}, want: "Node cp-2 is cordoned"},
+		"orphan virt-launcher pod": {opts: nmOpts{extraObjs: []client.Object{ownedPod("devbox", "virt-launcher-devbox-abc", "cp-1", "VirtualMachineInstance")}}, want: "virt-launcher Pod devbox/virt-launcher-devbox-abc"},
+		"short grant":              {opts: nmOpts{grantCfg: shortGrant}, want: "less than minGrantRemaining 45m"},
+		"human cordon":             {opts: nmOpts{nodes: []client.Object{nmNodeObj("cp-1", "10.0.0.1"), cordoned}}, want: "Node cp-2 is cordoned"},
 		"provider on target": {setup: func(e *nmEnv) {
 			e.rec.ProviderPod = &maintenance.PodIdentity{Namespace: "jita-system", Name: "jita-talos-provider-1", UID: "provider-uid-1"}
 			p := ownedPod("jita-system", "jita-talos-provider-1", "cp-1", "ReplicaSet")
@@ -1315,6 +1323,7 @@ func TestJudgePredicate(t *testing.T) {
 		pass    bool
 	}{
 		"nil":                       {pred: nil},
+		"zero gates":                {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenanceWindow}},
 		"all pass":                  {pred: passingPredicate(v1alpha1.TalosMaintenanceWindow), pass: true},
 		"advisory fail":             {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenanceWindow, Gates: []v1alpha1.TalosMaintenanceGate{{Name: "x", Result: v1alpha1.TalosGateFail}}}, pass: true},
 		"allowlisted manual":        {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenanceWindow, Gates: []v1alpha1.TalosMaintenanceGate{manual("rgw-data-path")}}, pass: true},
@@ -1329,8 +1338,399 @@ func TestJudgePredicate(t *testing.T) {
 		// ObservedSubsetPassed never counts.
 		"observed subset": {pred: &v1alpha1.TalosMaintenancePredicate{Name: v1alpha1.TalosMaintenanceWindow, ObservedSubsetPassed: true, Gates: []v1alpha1.TalosMaintenanceGate{manual("ceph-pgs")}}},
 	} {
-		if got := judgePredicate(tc.pred, tc.expired, tc.boot); got.passed != tc.pass {
+		got := judgePredicate(tc.pred, tc.expired, tc.boot)
+		if got.passed != tc.pass {
 			t.Errorf("%s: passed=%v (%+v)", name, got.passed, got)
 		}
+		if name == "zero gates" && !slices.Contains(got.failing, "predicate-empty") {
+			t.Errorf("zero gates: failing=%v, want predicate-empty", got.failing)
+		}
+	}
+}
+
+// The drain inner eviction loop enforces drainTimeout and grant expiry between
+// Pods, and Restored enforces restoreTimeout on an in-flight peer health RPC.
+func TestNodeMaintenanceInFlightDeadlines(t *testing.T) {
+	t.Run("drain inner loop stops at drainTimeout", func(t *testing.T) {
+		pods := []client.Object{
+			ownedPod("apps", "a-0", "cp-1", "ReplicaSet"),
+			ownedPod("apps", "b-0", "cp-1", "ReplicaSet"),
+			ownedPod("apps", "c-0", "cp-1", "ReplicaSet"),
+		}
+		e := newNMEnv(t, nmOpts{extraObjs: pods})
+		var evicted []string
+		e.evict = func(p *corev1.Pod) error {
+			evicted = append(evicted, p.Name)
+			e.advance(10 * time.Minute)
+			return apierrors.NewTooManyRequests("pdb", 0)
+		}
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDrain ||
+			!strings.Contains(u.Status.Message, "drain did not finish within 15m0s") {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if slices.Contains(evicted, "c-0") {
+			t.Fatalf("inner loop overran drainTimeout and evicted c-0: %v", evicted)
+		}
+	})
+
+	t.Run("drain inner loop stops at grant expiry", func(t *testing.T) {
+		pods := []client.Object{
+			ownedPod("apps", "a-0", "cp-1", "ReplicaSet"),
+			ownedPod("apps", "b-0", "cp-1", "ReplicaSet"),
+		}
+		e := newNMEnv(t, nmOpts{extraObjs: pods})
+		var evicted []string
+		e.evict = func(p *corev1.Pod) error {
+			evicted = append(evicted, p.Name)
+			e.advance(35 * time.Minute)
+			return apierrors.NewTooManyRequests("pdb", 0)
+		}
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+			t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+		}
+		if slices.Contains(evicted, "b-0") {
+			t.Fatalf("inner loop overran grant expiry and evicted b-0: %v", evicted)
+		}
+	})
+
+	t.Run("Restored bounds hanging peer ServicesHealthy to restoreTimeout", func(t *testing.T) {
+		cfg := nmRunGrantCfg()
+		cfg["nodeMaintenance"].(map[string]any)["restoreTimeout"] = "1m"
+		e := newNMEnv(t, nmOpts{grantCfg: cfg})
+		// Leave 1s on restoreTimeout while 30m remains on the grant so a
+		// blackholed peer RPC must be canceled at restoreTimeout (metav1.Time
+		// has 1s precision).
+		e.seed(v1alpha1.TalosNodeMaintenanceStepRestored, false, func(u *v1alpha1.TalosUpgrade) {
+			at := metav1.NewTime(e.clock().Add(-59 * time.Second))
+			u.Status.NodeMaintenance.Nodes[0].StepStartedAt = &at
+			u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSucceeded
+			u.Status.Nodes[0].DispatchedAt = &at
+		})
+		e.cluster.servicesHealthyHook = func(ctx context.Context, endpoint string) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		start := time.Now()
+		e.reconcile()
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("peer ServicesHealthy hung for %s past restoreTimeout", elapsed)
+		}
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepRestored ||
+			!strings.Contains(u.Status.Message, "peer-talos-services") {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+	})
+}
+
+// Provider-on-target is rechecked before Cordon, Drain, and Dispatch.
+func TestNodeMaintenanceProviderRecheckedBeforeCordonDrainDispatch(t *testing.T) {
+	moveProviderToTarget := func(e *nmEnv) {
+		var p corev1.Pod
+		if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: "jita-system", Name: "jita-talos-provider-0"}, &p); err != nil {
+			t.Fatal(err)
+		}
+		p.Spec.NodeName = "cp-1"
+		if err := e.fc.Update(context.Background(), &p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		step     v1alpha1.TalosNodeMaintenanceStep
+		cordoned bool
+	}{
+		{"Cordon", v1alpha1.TalosNodeMaintenanceStepCordon, false},
+		{"Drain", v1alpha1.TalosNodeMaintenanceStepDrain, true},
+		{"Dispatch", v1alpha1.TalosNodeMaintenanceStepDispatch, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{extraObjs: []client.Object{ownedPod("apps", "web-0", "cp-1", "ReplicaSet")}})
+			e.seed(tc.step, tc.cordoned, nil)
+			moveProviderToTarget(e)
+			e.reconcile()
+			u := e.get()
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != tc.step ||
+				!strings.Contains(u.Status.Message, "refuses the provider's own node") {
+				t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+			}
+			if len(e.recorded()) != 0 {
+				t.Fatalf("step %s made writes with provider on target: %v", tc.step, e.recorded())
+			}
+			if len(e.cluster.events) != 0 {
+				t.Fatalf("step %s dispatched Talos RPC with provider on target: %v", tc.step, e.cluster.events)
+			}
+		})
+	}
+}
+
+// Resuming MigrateVMIs adopts a run-labeled in-flight VMIM even when KubeVirt
+// has already moved vmi.status.nodeName off the target node, and stops if a
+// finished run-labeled VMIM failed.
+func TestNodeMaintenanceResumeAdoptsInFlightMigrationOffNode(t *testing.T) {
+	t.Run("in-flight VMIM adopted after VMI moved off node", func(t *testing.T) {
+		vmi := vmiObj("devbox", "devbox", "cp-2", func(o map[string]any) {
+			o["metadata"].(map[string]any)["labels"] = map[string]any{"kubevirt.io/nodeName": "cp-2"}
+			o["status"].(map[string]any)["conditions"] = []any{
+				map[string]any{"type": "Ready", "status": "True"},
+				map[string]any{"type": "LiveMigratable", "status": "True"},
+				map[string]any{"type": "AgentConnected", "status": "False"},
+			}
+		})
+		e := newNMEnv(t, nmOpts{extraObjs: []client.Object{vmi}})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, false, nil)
+		mig := newMigration(e.tu, "devbox", "devbox")
+		mig.SetName("jita-maint-migrate-offnode")
+		mig.SetUID("uid-mig-offnode")
+		_ = unstructured.SetNestedField(mig.Object, "Running", "status", "phase")
+		if err := e.fc.Create(context.Background(), mig); err != nil {
+			t.Fatal(err)
+		}
+		// Finish the migration and mark AgentConnected=True on the 2nd poll.
+		polls := 0
+		origClient := e.rec.APIReader
+		e.rec.APIReader = &vmiPollReader{Reader: origClient, onGet: func(obj client.Object) {
+			if obj.GetObjectKind().GroupVersionKind().Kind != "VirtualMachineInstanceMigration" {
+				return
+			}
+			polls++
+			if polls == 2 {
+				var m unstructured.Unstructured
+				m.SetGroupVersionKind(gvkVMIM)
+				_ = e.fc.Get(context.Background(), client.ObjectKey{Namespace: "devbox", Name: "jita-maint-migrate-offnode"}, &m)
+				_ = unstructured.SetNestedField(m.Object, "Succeeded", "status", "phase")
+				_ = e.fc.Update(context.Background(), &m)
+				var v unstructured.Unstructured
+				v.SetGroupVersionKind(gvkVMI)
+				_ = e.fc.Get(context.Background(), client.ObjectKey{Namespace: "devbox", Name: "devbox"}, &v)
+				_ = unstructured.SetNestedField(v.Object, map[string]any{"migrationUid": "uid-mig-offnode", "completed": true, "failed": false}, "status", "migrationState")
+				_ = unstructured.SetNestedSlice(v.Object, []any{
+					map[string]any{"type": "Ready", "status": "True"},
+					map[string]any{"type": "LiveMigratable", "status": "True"},
+					map[string]any{"type": "AgentConnected", "status": "True"},
+				}, "status", "conditions")
+				_ = e.fc.Update(context.Background(), &v)
+			}
+		}}
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+		}
+		if polls < 2 {
+			t.Fatalf("expected MigrateVMIs to adopt and poll the in-flight VMIM, got %d polls", polls)
+		}
+		for _, w := range e.recorded() {
+			if strings.HasPrefix(w, "create VirtualMachineInstanceMigration") {
+				t.Fatalf("created a duplicate migration: %v", e.recorded())
+			}
+		}
+	})
+
+	t.Run("finished Failed VMIM stops even when VMI is off node", func(t *testing.T) {
+		vmi := vmiObj("devbox", "devbox", "cp-2", nil)
+		e := newNMEnv(t, nmOpts{extraObjs: []client.Object{vmi}})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, false, nil)
+		mig := newMigration(e.tu, "devbox", "devbox")
+		mig.SetName("jita-maint-migrate-failed")
+		mig.SetUID("uid-mig-failed")
+		_ = unstructured.SetNestedField(mig.Object, "Failed", "status", "phase")
+		if err := e.fc.Create(context.Background(), mig); err != nil {
+			t.Fatal(err)
+		}
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if e.node("cp-1").Spec.Unschedulable {
+			t.Fatal("cordoned node after a failed migration")
+		}
+	})
+}
+
+type vmiPollReader struct {
+	client.Reader
+	onGet func(client.Object)
+}
+
+func (r *vmiPollReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if r.onGet != nil {
+		r.onGet(obj)
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+// Stop recovery guidance comes first so a long gate detail cannot push it past
+// the 512-byte status.message limit.
+func TestNodeMaintenanceStopRecoverySurvivesTruncation(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.preds[v1alpha1.TalosMaintenanceWindow] = func() *v1alpha1.TalosMaintenancePredicate {
+		e.advance(11 * time.Minute)
+		return &v1alpha1.TalosMaintenancePredicate{
+			Name: v1alpha1.TalosMaintenanceWindow,
+			Gates: []v1alpha1.TalosMaintenanceGate{{
+				Name: "ceph-pgs", Blocking: true, Result: v1alpha1.TalosGateFail,
+				Message: strings.Repeat("x", 600),
+			}},
+		}
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepWindow {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if len(u.Status.Message) > maxStatusSummaryBytes {
+		t.Fatalf("status.message length %d > %d", len(u.Status.Message), maxStatusSummaryBytes)
+	}
+	if !strings.Contains(u.Status.Message, "uncordon it by hand") {
+		t.Fatalf("recovery text was truncated from status.message: %q", u.Status.Message)
+	}
+}
+
+// When Uncordon finds the node already schedulable with the run's marker still
+// attached, the recovery text tells the operator to remove the marker rather
+// than claiming the node is still cordoned.
+func TestNodeMaintenanceUncordonAlreadySchedulableRecovery(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.seed(v1alpha1.TalosNodeMaintenanceStepUncordon, false, func(u *v1alpha1.TalosUpgrade) {
+		at := metav1.NewTime(e.clock())
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSucceeded
+		u.Status.Nodes[0].DispatchedAt = &at
+	})
+	n := e.node("cp-1")
+	n.Spec.Unschedulable = false
+	n.Annotations = map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: string(e.tu.UID)}
+	if err := e.fc.Update(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepUncordon {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if !strings.Contains(u.Status.Message, "already schedulable") || !strings.Contains(u.Status.Message, v1alpha1.TalosMaintenanceCordonAnnotation) {
+		t.Fatalf("message lacks accurate recovery: %q", u.Status.Message)
+	}
+	if strings.Contains(u.Status.Message, "still cordoned") {
+		t.Fatalf("message falsely claims node is still cordoned: %q", u.Status.Message)
+	}
+}
+
+// A parent context cancellation during Restored's checkPeerServices returns
+// without writing a spurious failing-gate status update.
+func TestNodeMaintenanceRestoredPeerCancelWritesNothing(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.seed(v1alpha1.TalosNodeMaintenanceStepRestored, false, func(u *v1alpha1.TalosUpgrade) {
+		at := metav1.NewTime(e.clock())
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSucceeded
+		u.Status.Nodes[0].DispatchedAt = &at
+	})
+	beforeMsg := e.get().Status.NodeMaintenance.Nodes[0].Message
+	ctx, cancel := context.WithCancel(context.Background())
+	e.cluster.servicesHealthyHook = func(_ context.Context, _ string) error {
+		cancel()
+		return context.Canceled
+	}
+	_, _ = e.rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(e.tu)})
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+		t.Fatalf("phase=%s, want Running on shutdown cancel", u.Status.Phase)
+	}
+	if got := u.Status.NodeMaintenance.Nodes[0].Message; got != beforeMsg {
+		t.Fatalf("wrote spurious status message during shutdown cancel: %q (was %q)", got, beforeMsg)
+	}
+}
+
+// nmCordon and nmUncordon stop immediately on non-precondition patch errors
+// and include the underlying error when precondition retries are exhausted.
+func TestNodeMaintenancePatchErrorHandling(t *testing.T) {
+	t.Run("non-precondition error stops after one attempt", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepCordon, false, nil)
+		attempts := 0
+		e.patch = func(_ client.Object) error {
+			attempts++
+			return apierrors.NewInternalError(errors.New("apiserver unavailable"))
+		}
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepCordon {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts)
+		}
+		if !strings.Contains(u.Status.Message, "apiserver unavailable") {
+			t.Fatalf("message dropped underlying error: %q", u.Status.Message)
+		}
+	})
+
+	t.Run("repeated conflict retains last error after maxNodePatchAttempts", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepUncordon, true, func(u *v1alpha1.TalosUpgrade) {
+			at := metav1.NewTime(e.clock())
+			u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSucceeded
+			u.Status.Nodes[0].DispatchedAt = &at
+		})
+		attempts := 0
+		e.patch = func(_ client.Object) error {
+			attempts++
+			return apierrors.NewConflict(schema.GroupResource{Resource: "nodes"}, "cp-1", errors.New("rv mismatch"))
+		}
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepUncordon {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if attempts != maxNodePatchAttempts {
+			t.Fatalf("attempts = %d, want %d", attempts, maxNodePatchAttempts)
+		}
+		if !strings.Contains(u.Status.Message, "rv mismatch") {
+			t.Fatalf("message dropped last conflict error: %q", u.Status.Message)
+		}
+	})
+}
+
+// A migration target virt-launcher Pod stuck Unschedulable past 2m fast-fails
+// MigrateVMIs without waiting for migrationTimeout, leaving the node uncordoned.
+func TestNodeMaintenanceMigrationTargetUnschedulableFastFails(t *testing.T) {
+	vmi := vmiObj("devbox", "devbox", "cp-1", nil)
+	e := newNMEnv(t, nmOpts{extraObjs: []client.Object{vmi}})
+	e.onCreate = func(obj client.Object) {
+		targetPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "devbox",
+				Name:      "virt-launcher-devbox-target",
+				Labels:    map[string]string{virtLauncherMigrationLabel: string(obj.GetUID())},
+			},
+			Status: corev1.PodStatus{
+				Conditions: []corev1.PodCondition{{
+					Type:               corev1.PodScheduled,
+					Status:             corev1.ConditionFalse,
+					Reason:             corev1.PodReasonUnschedulable,
+					Message:            "0/3 nodes are available: insufficient memory",
+					LastTransitionTime: metav1.NewTime(e.clock().Add(-3 * time.Minute)),
+				}},
+			},
+		}
+		if err := e.fc.Create(context.Background(), targetPod); err != nil {
+			t.Error(err)
+		}
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if !strings.Contains(u.Status.Message, "unschedulable") || !strings.Contains(u.Status.Message, "insufficient memory") {
+		t.Fatalf("message = %q", u.Status.Message)
+	}
+	if e.node("cp-1").Spec.Unschedulable {
+		t.Fatal("cordoned node after unschedulable migration target")
 	}
 }

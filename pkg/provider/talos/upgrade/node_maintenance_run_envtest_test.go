@@ -269,16 +269,16 @@ func TestNodeMaintenanceKubeEnvtest(t *testing.T) {
 		if !strings.HasPrefix(m.GetName(), NodeMaintenanceMigrationPrefix) || m.GetUID() == "" {
 			t.Fatalf("created %s (%s)", m.GetName(), m.GetUID())
 		}
-		found, err := r.findRunMigration(ctx, u, "devbox", "devbox")
-		if err != nil || found == nil || found.GetUID() != m.GetUID() {
-			t.Fatalf("findRunMigration = %v, %v", found, err)
+		found, err := r.listRunMigrations(ctx, u)
+		if err != nil || len(found) != 1 || found[0].GetUID() != m.GetUID() {
+			t.Fatalf("listRunMigrations = %v, %v", found, err)
 		}
 		// An in-flight migration blocks a new one.
 		if err := r.checkVMIMigratable(ctx, &vmis[0], []talos.NamespacedName{{Namespace: "devbox", Name: "devbox"}}); err == nil {
 			t.Fatal("a VMI with a migration in flight counts as migratable")
 		}
 		// Another run's migration isn't adopted.
-		if other, err := r.findRunMigration(ctx, &v1alpha1.TalosUpgrade{ObjectMeta: metav1.ObjectMeta{UID: "uid-other"}}, "devbox", "devbox"); err != nil || other != nil {
+		if other, err := r.listRunMigrations(ctx, &v1alpha1.TalosUpgrade{ObjectMeta: metav1.ObjectMeta{UID: "uid-other"}}); err != nil || len(other) != 0 {
 			t.Fatalf("other run adopted %v, %v", other, err)
 		}
 

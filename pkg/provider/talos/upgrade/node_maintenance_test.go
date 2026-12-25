@@ -206,6 +206,93 @@ func TestNodeMaintenanceKillSwitchStopsRunsStatusOnly(t *testing.T) {
 	}
 }
 
+// With the flag off, a run that already reached durable success (node
+// Succeeded and step Done) finalizes Succeeded rather than Failed, and drops
+// its unfenced MaintenanceFinalizer.
+func TestNodeMaintenanceKillSwitchFinalizesDurableSuccess(t *testing.T) {
+	now := metav1.Now()
+	u := nodeMaintenanceTU("durable-done")
+	u.Finalizers = []string{MaintenanceFinalizer}
+	u.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+	u.Status.Message = "maintained node cp-1 (Reboot): drained, rebooted, verified, uncordoned, and restored"
+	u.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseSucceeded, DispatchedAt: &now}}
+	u.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{
+		Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDone, DoneAt: &now}},
+	}
+	r, spy, cluster := newRefusalReconciler(t, false, u)
+	got := reconcileNodeMaintenanceAllowing(t, r, spy, map[string]bool{"patch durable-done": true}, u)
+	g := got[u.Name]
+	if g.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || g.Status.CompletedAt == nil {
+		t.Fatalf("phase=%s completedAt=%v message=%q", g.Status.Phase, g.Status.CompletedAt, g.Status.Message)
+	}
+	if len(g.Finalizers) != 0 {
+		t.Fatalf("finalizers = %v, want empty", g.Finalizers)
+	}
+	if roles := cluster.rolesUsed(); len(roles) != 0 {
+		t.Fatalf("minted Talos clients: %v", roles)
+	}
+}
+
+// With --talos-node-maintenance=true, a missing or drifted jita-talosupgrade
+// admission policy refuses the run before ensureFinalizer, with zero
+// finalizers and zero writes outside status.
+func TestNodeMaintenanceAdmissionMissingOrDriftedRefused(t *testing.T) {
+	for name, mutate := range map[string]func(t *testing.T, fc client.Client){
+		"missing policy": func(t *testing.T, fc client.Client) {
+			if err := fc.Delete(context.Background(), &admissionv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: TalosUpgradePolicyName}}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"missing binding": func(t *testing.T, fc client.Client) {
+			if err := fc.Delete(context.Background(), &admissionv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: TalosUpgradePolicyName}}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"drifted policy": func(t *testing.T, fc client.Client) {
+			var p admissionv1.ValidatingAdmissionPolicy
+			if err := fc.Get(context.Background(), client.ObjectKey{Name: TalosUpgradePolicyName}, &p); err != nil {
+				t.Fatal(err)
+			}
+			p.Spec.Validations = p.Spec.Validations[:len(p.Spec.Validations)-1]
+			if err := fc.Update(context.Background(), &p); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+				operation:       v1alpha1.TalosOperationNodeMaintenance,
+				nodes:           []string{"cp-1"},
+				nodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{Action: v1alpha1.TalosNodeMaintenanceReboot},
+				grantCfg:        nmRunGrantCfg(),
+			})
+			mutate(t, fc)
+			rec.NodeMaintenance = true
+			spy := &writeSpy{Client: fc}
+			rec.Client = spy
+			if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			var got v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "node maintenance refused:") {
+				t.Fatalf("phase=%s message=%q", got.Status.Phase, got.Status.Message)
+			}
+			if len(got.Finalizers) != 0 {
+				t.Fatalf("finalizers = %v, want empty", got.Finalizers)
+			}
+			if len(spy.writes) != 0 {
+				t.Fatalf("wrote outside status: %v", spy.writes)
+			}
+			if len(cluster.events) != 0 {
+				t.Fatalf("sent Talos RPCs: %v", cluster.events)
+			}
+		})
+	}
+}
+
 // TestUnknownOperationFailsWithoutWrites models a provider predating
 // NodeMaintenance that reads one (possible only with a newer CRD): to such a
 // binary the operation is unknown. v0.5.1's write path for an unknown
