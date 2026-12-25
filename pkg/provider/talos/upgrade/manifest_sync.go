@@ -432,14 +432,18 @@ func preflightManifestSyncRBAC(
 }
 
 var (
-	shippedVAPOnce    sync.Once
-	shippedVAPPolicy  *admissionv1.ValidatingAdmissionPolicy
-	shippedVAPBinding *admissionv1.ValidatingAdmissionPolicyBinding
-	shippedVAPErr     error
+	shippedVAPOnce     sync.Once
+	shippedVAPPolicies map[string]*admissionv1.ValidatingAdmissionPolicy
+	shippedVAPBindings map[string]*admissionv1.ValidatingAdmissionPolicyBinding
+	shippedVAPErr      error
 )
 
-func loadShippedManifestSyncPolicy() (*admissionv1.ValidatingAdmissionPolicy, *admissionv1.ValidatingAdmissionPolicyBinding, error) {
+// loadShippedPolicy returns the named ValidatingAdmissionPolicy and its
+// binding from the embedded Talos provider manifest.
+func loadShippedPolicy(name string) (*admissionv1.ValidatingAdmissionPolicy, *admissionv1.ValidatingAdmissionPolicyBinding, error) {
 	shippedVAPOnce.Do(func() {
+		shippedVAPPolicies = map[string]*admissionv1.ValidatingAdmissionPolicy{}
+		shippedVAPBindings = map[string]*admissionv1.ValidatingAdmissionPolicyBinding{}
 		dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(deploy.TalosValidatingAdmissionPolicyYAML), 4096)
 		for {
 			var raw map[string]any
@@ -447,7 +451,7 @@ func loadShippedManifestSyncPolicy() (*admissionv1.ValidatingAdmissionPolicy, *a
 				if errors.Is(err, io.EOF) {
 					break
 				}
-				shippedVAPErr = fmt.Errorf("decode embedded manifest-sync ValidatingAdmissionPolicy YAML: %w", err)
+				shippedVAPErr = fmt.Errorf("decode embedded Talos ValidatingAdmissionPolicy YAML: %w", err)
 				return
 			}
 			if len(raw) == 0 {
@@ -461,30 +465,33 @@ func loadShippedManifestSyncPolicy() (*admissionv1.ValidatingAdmissionPolicy, *a
 					shippedVAPErr = fmt.Errorf("convert embedded ValidatingAdmissionPolicy: %w", err)
 					return
 				}
-				if p.Name == ManifestSyncPolicyName {
-					shippedVAPPolicy = &p
-				}
+				shippedVAPPolicies[p.Name] = &p
 			case "ValidatingAdmissionPolicyBinding":
 				var b admissionv1.ValidatingAdmissionPolicyBinding
 				if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &b); err != nil {
 					shippedVAPErr = fmt.Errorf("convert embedded ValidatingAdmissionPolicyBinding: %w", err)
 					return
 				}
-				if b.Name == ManifestSyncPolicyName {
-					shippedVAPBinding = &b
-				}
+				shippedVAPBindings[b.Name] = &b
 			}
 		}
-		if shippedVAPPolicy == nil {
-			shippedVAPErr = fmt.Errorf("embedded manifest does not contain ValidatingAdmissionPolicy %q", ManifestSyncPolicyName)
-			return
-		}
-		if shippedVAPBinding == nil {
-			shippedVAPErr = fmt.Errorf("embedded manifest does not contain ValidatingAdmissionPolicyBinding %q", ManifestSyncPolicyName)
-			return
-		}
 	})
-	return shippedVAPPolicy, shippedVAPBinding, shippedVAPErr
+	if shippedVAPErr != nil {
+		return nil, nil, shippedVAPErr
+	}
+	p, ok := shippedVAPPolicies[name]
+	if !ok {
+		return nil, nil, fmt.Errorf("embedded manifest does not contain ValidatingAdmissionPolicy %q", name)
+	}
+	b, ok := shippedVAPBindings[name]
+	if !ok {
+		return nil, nil, fmt.Errorf("embedded manifest does not contain ValidatingAdmissionPolicyBinding %q", name)
+	}
+	return p, b, nil
+}
+
+func loadShippedManifestSyncPolicy() (*admissionv1.ValidatingAdmissionPolicy, *admissionv1.ValidatingAdmissionPolicyBinding, error) {
+	return loadShippedPolicy(ManifestSyncPolicyName)
 }
 
 func normalizeLabelSelector(sel *metav1.LabelSelector) *metav1.LabelSelector {
@@ -543,41 +550,50 @@ func normalizeVAPBindingSpec(spec admissionv1.ValidatingAdmissionPolicyBindingSp
 // shipped spec (failurePolicy, matchConditions, matchConstraints, variables,
 // validations, validationActions, and unrestricted binding scope).
 func verifyManifestSyncAdmissionPolicy(ctx context.Context, providerCfg *rest.Config) error {
+	return verifyShippedAdmissionPolicy(ctx, providerCfg, ManifestSyncPolicyName)
+}
+
+// verifyShippedAdmissionPolicy checks that the live policy and binding named
+// name exist, are not terminating, and match the shipped ones exactly.
+func verifyShippedAdmissionPolicy(ctx context.Context, providerCfg *rest.Config, name string) error {
 	if providerCfg == nil {
-		return errors.New("provider Kubernetes REST config is required to verify manifest-sync ValidatingAdmissionPolicy")
-	}
-	expectedPolicy, expectedBinding, err := loadShippedManifestSyncPolicy()
-	if err != nil {
-		return err
+		return fmt.Errorf("provider Kubernetes REST config is required to verify ValidatingAdmissionPolicy %q", name)
 	}
 	provCS, err := kubernetes.NewForConfig(providerCfg)
 	if err != nil {
 		return fmt.Errorf("create provider Kubernetes client for admission policy verification: %w", err)
 	}
-
-	policy, err := provCS.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, ManifestSyncPolicyName, metav1.GetOptions{})
+	policy, err := provCS.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("required ValidatingAdmissionPolicy %q is unavailable: %w", ManifestSyncPolicyName, err)
+		return fmt.Errorf("required ValidatingAdmissionPolicy %q is unavailable: %w", name, err)
+	}
+	binding, err := provCS.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("required ValidatingAdmissionPolicyBinding %q is unavailable: %w", name, err)
+	}
+	return matchShippedPolicy(name, policy, binding)
+}
+
+// matchShippedPolicy compares a live policy and binding with the shipped ones.
+func matchShippedPolicy(name string, policy *admissionv1.ValidatingAdmissionPolicy, binding *admissionv1.ValidatingAdmissionPolicyBinding) error {
+	expectedPolicy, expectedBinding, err := loadShippedPolicy(name)
+	if err != nil {
+		return err
 	}
 	if policy.DeletionTimestamp != nil {
-		return fmt.Errorf("required ValidatingAdmissionPolicy %q is terminating", ManifestSyncPolicyName)
+		return fmt.Errorf("required ValidatingAdmissionPolicy %q is terminating", name)
 	}
 	if !reflect.DeepEqual(normalizeVAPSpec(policy.Spec), normalizeVAPSpec(expectedPolicy.Spec)) {
-		return fmt.Errorf("ValidatingAdmissionPolicy %q spec does not match the shipped manifest-sync policy", ManifestSyncPolicyName)
-	}
-
-	binding, err := provCS.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, ManifestSyncPolicyName, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("required ValidatingAdmissionPolicyBinding %q is unavailable: %w", ManifestSyncPolicyName, err)
+		return fmt.Errorf("ValidatingAdmissionPolicy %q spec does not match the shipped policy", name)
 	}
 	if binding.DeletionTimestamp != nil {
-		return fmt.Errorf("required ValidatingAdmissionPolicyBinding %q is terminating", ManifestSyncPolicyName)
+		return fmt.Errorf("required ValidatingAdmissionPolicyBinding %q is terminating", name)
 	}
 	if binding.Spec.MatchResources != nil {
-		return fmt.Errorf("ValidatingAdmissionPolicyBinding %q must not narrow scope with matchResources", ManifestSyncPolicyName)
+		return fmt.Errorf("ValidatingAdmissionPolicyBinding %q must not narrow scope with matchResources", name)
 	}
 	if !reflect.DeepEqual(normalizeVAPBindingSpec(binding.Spec), normalizeVAPBindingSpec(expectedBinding.Spec)) {
-		return fmt.Errorf("ValidatingAdmissionPolicyBinding %q spec does not match the shipped manifest-sync binding", ManifestSyncPolicyName)
+		return fmt.Errorf("ValidatingAdmissionPolicyBinding %q spec does not match the shipped binding", name)
 	}
 	return nil
 }
