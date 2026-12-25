@@ -90,6 +90,7 @@ type Provider struct {
 var (
 	_ provider.Provider             = (*Provider)(nil)
 	_ provider.GrantConfigValidator = (*Provider)(nil)
+	_ provider.AutoApproveValidator = (*Provider)(nil)
 	_ provider.CredentialProvider   = (*Provider)(nil)
 	_ provider.BreakGlassProvider   = (*Provider)(nil)
 	_ provider.CredentialPublisher  = (*Provider)(nil)

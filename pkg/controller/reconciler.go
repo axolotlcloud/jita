@@ -801,7 +801,23 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 	}
 
 	if len(ar.Status.Approvals) == 0 {
-		return ctrl.Result{RequeueAfter: requeue}, nil
+		auto := r.autoApproval(ctx, ac, ap, effectiveGrant, ar, p)
+		if auto == nil {
+			return ctrl.Result{RequeueAfter: requeue}, nil
+		}
+		// Record the automatic approval on its own, as an approver would, so
+		// the admission policy checks it; the checks below then approve.
+		ar.Status.Approvals = append(ar.Status.Approvals, *auto)
+		if err := r.Status().Update(ctx, ar); err != nil {
+			if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+				// Fail closed to human approval rather than retrying a write
+				// the API server refuses.
+				log.FromContext(ctx).Error(err, "the API server refused the automatic approval; waiting for a human approver")
+				return ctrl.Result{RequeueAfter: requeue}, nil
+			}
+			return ctrl.Result{}, err
+		}
+		log.FromContext(ctx).Info("recorded automatic approval", "grant", ar.Spec.Grant, "subject", ar.Spec.Subject.Entry, "reason", auto.Reason)
 	}
 
 	if _, err := catalog.ValidateRequest(ar.Spec, ac, ap); err != nil {
@@ -880,6 +896,19 @@ func (r *AccessRequestReconciler) validateApprovals(
 		seen[ap.By] = struct{}{}
 		if checkPendingDeadline && (ap.At.IsZero() || !ap.At.Time.Before(deadline)) {
 			return 0, "ApprovalTimedOut", fmt.Sprintf("approval by %q was recorded after the pending deadline", ap.By), nil
+		}
+		if catalog.IsAutoApproval(ap) {
+			autoOK, autoMsg, err := r.checkAutoApproval(ctx, ac, ar, ap)
+			if err != nil {
+				return 0, "", "", err
+			}
+			if !autoOK {
+				return 0, ReasonAutoApprovalInvalid, autoMsg, nil
+			}
+			continue
+		}
+		if ap.Reason != "" {
+			return 0, ReasonApproverNotListed, fmt.Sprintf("approval by %q sets a reason, which only automatic approvals may", ap.By), nil
 		}
 		if catalog.IsSubjectApproval(ac, ar.Spec.Grant, ap) {
 			return 0, ReasonSubjectApprovalForbidden, "subjects for this grant cannot approve requests", nil

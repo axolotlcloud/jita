@@ -441,3 +441,21 @@ func TestNamespaceSelector(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateAutoApproveRefusesEveryGrant(t *testing.T) {
+	var _ provider.AutoApproveValidator = (*Provider)(nil)
+	p := New()
+	for _, role := range []string{"view", "edit", "cluster-admin"} {
+		g := v1alpha1.CatalogGrant{
+			Name:        "k8s-" + role,
+			Provider:    ProviderName,
+			Target:      v1alpha1.TargetNone,
+			AutoApprove: &v1alpha1.AutoApprovePolicy{MaxDuration: metav1.Duration{Duration: 15 * 60 * 1e9}},
+			Config:      rawJSON(`{"clusterRole":"` + role + `"}`),
+		}
+		err := p.ValidateAutoApprove(context.Background(), g)
+		if err == nil || !strings.Contains(err.Error(), "autoApprove refused") || !strings.Contains(err.Error(), role) {
+			t.Fatalf("ValidateAutoApprove(%s) = %v, want a refusal naming the ClusterRole", role, err)
+		}
+	}
+}

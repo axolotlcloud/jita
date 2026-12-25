@@ -127,6 +127,16 @@ type GrantConfigValidator interface {
 	ValidateGrantConfig(ctx context.Context, grant v1alpha1.CatalogGrant) error
 }
 
+// AutoApproveValidator is optionally implemented by providers that can prove
+// a catalog grant grants only read-only access. ValidateAutoApprove returns nil
+// only when grant (with its effective target mode) is provably read-only, and
+// an error explaining the refusal otherwise; unrecognized configurations must
+// be refused. A grant's autoApprove opt-in is refused for providers that do
+// not implement it.
+type AutoApproveValidator interface {
+	ValidateAutoApprove(ctx context.Context, grant v1alpha1.CatalogGrant) error
+}
+
 // BreakGlassProvider reports whether a request is break-glass, independently
 // of resolving its node endpoints. The grant's effective target is resolved
 // by the caller when available.
