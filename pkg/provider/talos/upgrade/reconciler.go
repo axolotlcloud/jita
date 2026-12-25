@@ -3306,6 +3306,14 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 		}
 		if !target.Status.Phase.IsTerminal() {
 			msg := fmt.Sprintf("dispatch fence cleared by ClearFence %s/%s", u.Namespace, u.Name)
+			if isNodeMaintenance(&target) && nodeMaintenanceStarted(&target) {
+				step := v1alpha1.TalosNodeMaintenanceStepPending
+				if nm := target.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 {
+					step = nm.Nodes[0].Step
+				}
+				msg = fmt.Sprintf("stopped at step %s: dispatch fence cleared; the node may still be cordoned; verify its health, uncordon it by hand if still cordoned, and remove annotation %s if present to unlock other disruptions; reason: %s",
+					step, v1alpha1.TalosMaintenanceCordonAnnotation, msg)
+			}
 			target.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
 			target.Status.CurrentNode = ""
 			target.Status.CompletedAt = &clearedAt
@@ -4974,9 +4982,14 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 		desiredStatus.Nodes[idx].DispatchedAt = nil
 		desiredStatus.Nodes[idx].WaitDeadline = nil
 		desiredStatus.Nodes[idx].StartedAt = nil
-		desiredStatus.Nodes[idx].PreBootID = ""
-		desiredStatus.Nodes[idx].NodeIdentity = ""
-		desiredStatus.Nodes[idx].HardwareUUID = ""
+		// NodeMaintenance binds PreBootID, NodeIdentity, and HardwareUUID
+		// during Preflight, before Dispatch; preserve them so a known-unsent
+		// dispatch retry still validates against the original preflight binding.
+		if !isNodeMaintenance(u) {
+			desiredStatus.Nodes[idx].PreBootID = ""
+			desiredStatus.Nodes[idx].NodeIdentity = ""
+			desiredStatus.Nodes[idx].HardwareUUID = ""
+		}
 		desiredStatus.Nodes[idx].Phase = v1alpha1.TalosNodePhasePending
 		desiredStatus.Nodes[idx].Message = msg
 	}

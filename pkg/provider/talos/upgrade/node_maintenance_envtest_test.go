@@ -424,16 +424,14 @@ func TestNodeMaintenanceEnvtest(t *testing.T) {
 			if err := admin.Get(ctx, client.ObjectKeyFromObject(fenced), &after); err != nil {
 				t.Fatalf("enabled=%v: fenced run removed: %v", enabled, err)
 			}
-			// With the flag off, nothing is written. With it on, the executor
-			// ends the run Cancelled like any fenced run, keeping its fence.
+			// Both with the flag off and on, the deleting fenced run ends
+			// Cancelled with recovery instructions while keeping its fence and
+			// finalizer for ClearFence.
 			if !slices.Contains(after.Finalizers, MaintenanceFinalizer) || !talos.IsFenceTargetEligible(&after) {
 				t.Errorf("enabled=%v: fenced run lost its fence: phase %s, finalizers %v", enabled, after.Status.Phase, after.Finalizers)
 			}
-			if !enabled && after.ResourceVersion != fenced.ResourceVersion {
-				t.Errorf("fenced run written with the flag off: phase %s", after.Status.Phase)
-			}
-			if enabled && after.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
-				t.Errorf("fenced run phase %s, want Cancelled", after.Status.Phase)
+			if after.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+				t.Errorf("enabled=%v: fenced run phase %s, want Cancelled", enabled, after.Status.Phase)
 			}
 		}
 

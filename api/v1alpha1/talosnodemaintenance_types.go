@@ -115,6 +115,11 @@ type TalosNodeMaintenanceNodeStatus struct {
 	// LastGate summarizes the last predicate evaluated for this node.
 	// +optional
 	LastGate *TalosNodeMaintenanceGateSummary `json:"lastGate,omitempty"`
+	// DispatchBounces counts how many times Dispatch returned to Drain because
+	// an evictable Pod landed on the cordoned node after the drain.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	DispatchBounces int32 `json:"dispatchBounces,omitempty"`
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
 	Message string `json:"message,omitempty"`
@@ -130,6 +135,15 @@ type TalosNodeMaintenanceVMI struct {
 	// UID is the VMI UID observed when the obligation was recorded.
 	// +optional
 	UID types.UID `json:"uid,omitempty"`
+	// MigrationStartedAt is when this run first allocated a migration budget
+	// for this VMI. It is persisted before creating the migration and reused
+	// when that attempt is retried or adopted after a restart.
+	// +optional
+	MigrationStartedAt *metav1.Time `json:"migrationStartedAt,omitempty"`
+	// MigratedAt is when this run verified this VMI's migration completed off
+	// the target node.
+	// +optional
+	MigratedAt *metav1.Time `json:"migratedAt,omitempty"`
 }
 
 // TalosNodeMaintenanceMigration identifies one VirtualMachineInstanceMigration.

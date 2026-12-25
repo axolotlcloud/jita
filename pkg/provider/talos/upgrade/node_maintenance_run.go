@@ -31,7 +31,7 @@ const (
 	// safeToUncordonTimeout bounds the wait for SafeToUncordon after the boot
 	// proof.
 	safeToUncordonTimeout = 10 * time.Minute
-	// maxDispatchBounces bounds Dispatch -> Drain round trips in one reconcile.
+	// maxDispatchBounces bounds persisted Dispatch -> Drain round trips.
 	maxDispatchBounces = 3
 	// maxNodePatchAttempts bounds re-reads after a cordon or uncordon patch
 	// lost a race.
@@ -98,37 +98,81 @@ func nmNode(u *v1alpha1.TalosUpgrade) *v1alpha1.TalosNodeMaintenanceNodeStatus {
 	return &nm.Nodes[0]
 }
 
-// setStep moves the run to step and persists it.
-func (r *Reconciler) setStep(ctx context.Context, u *v1alpha1.TalosUpgrade, step v1alpha1.TalosNodeMaintenanceStep, msg string) error {
+// persistBoundedStepStatus persists a mutated u.Status under the earlier of
+// stepDeadline and grantExpiresAt. On failure it restores prevStatus so
+// nmStopped formats recovery against the last committed step, and classifies
+// step/grant deadline timeouts rather than retrying them as transient writes.
+func (r *Reconciler) persistBoundedStepStatus(ctx context.Context, u *v1alpha1.TalosUpgrade, prevStatus v1alpha1.TalosUpgradeStatus, stepDeadline, grantExpiresAt time.Time, timeoutMsg string) error {
+	wctx, cancel, err := r.stepCallContext(ctx, 0, stepDeadline, grantExpiresAt)
+	if err != nil {
+		u.Status = prevStatus
+		return r.classifyStepErr(ctx, nil, stepDeadline, grantExpiresAt, err, timeoutMsg)
+	}
+	err = r.persistStatusBounded(wctx, u)
+	wTimedOut := errors.Is(wctx.Err(), context.DeadlineExceeded)
+	cancel()
+	if err == nil {
+		return nil
+	}
+	u.Status = prevStatus
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !grantExpiresAt.IsZero() && !r.now().Before(grantExpiresAt) && (errors.Is(err, context.DeadlineExceeded) || wTimedOut) {
+		return fmt.Errorf("%w: AccessRequest grant expired: %w", errRequestCancelled, err)
+	}
+	if !stepDeadline.IsZero() && (errors.Is(err, context.DeadlineExceeded) || wTimedOut || !r.now().Before(stepDeadline)) {
+		if timeoutMsg == "" {
+			timeoutMsg = "step deadline exceeded"
+		}
+		return stopf("%s: %v", timeoutMsg, err)
+	}
+	return err
+}
+
+// setStepBounded moves the run to step and persists it within stepDeadline and
+// grantExpiresAt.
+func (r *Reconciler) setStepBounded(ctx context.Context, u *v1alpha1.TalosUpgrade, stepDeadline, grantExpiresAt time.Time, step v1alpha1.TalosNodeMaintenanceStep, msg, timeoutMsg string, mutate func(*v1alpha1.TalosNodeMaintenanceNodeStatus)) error {
+	prev := *u.Status.DeepCopy()
 	st := nmNode(u)
+	if mutate != nil {
+		mutate(st)
+	}
 	now := metav1.NewTime(r.now())
 	st.Step = step
 	st.StepStartedAt = &now
 	st.Message = truncateNodeMessage(msg)
 	u.Status.CurrentNode = st.Name
 	u.Status.Message = truncateMessage(fmt.Sprintf("node %s: %s: %s", st.Name, step, msg))
-	return r.persistStatus(ctx, u)
+	return r.persistBoundedStepStatus(ctx, u, prev, stepDeadline, grantExpiresAt, timeoutMsg)
 }
 
-// noteStep updates the current step's message, persisting only a change.
-func (r *Reconciler) noteStep(ctx context.Context, u *v1alpha1.TalosUpgrade, msg string) error {
+// noteStepBounded updates the current step's message within stepDeadline and
+// grantExpiresAt, persisting only a change.
+func (r *Reconciler) noteStepBounded(ctx context.Context, u *v1alpha1.TalosUpgrade, stepDeadline, grantExpiresAt time.Time, msg, timeoutMsg string) error {
 	st := nmNode(u)
 	msg = truncateNodeMessage(msg)
 	if st.Message == msg {
 		return nil
 	}
+	prev := *u.Status.DeepCopy()
 	st.Message = msg
 	u.Status.Message = truncateMessage(fmt.Sprintf("node %s: %s: %s", st.Name, st.Step, msg))
-	return r.persistStatus(ctx, u)
+	return r.persistBoundedStepStatus(ctx, u, prev, stepDeadline, grantExpiresAt, timeoutMsg)
 }
 
-// persistStepProgress persists changes to st (such as st.Migration or
-// st.MigrateVMIs) and updates the step message without resetting StepStartedAt.
-func (r *Reconciler) persistStepProgress(ctx context.Context, u *v1alpha1.TalosUpgrade, msg string) error {
+// persistStepProgressBounded persists changes to st (such as st.Migration or
+// st.MigrateVMIs) and updates the step message without resetting StepStartedAt,
+// bounded by stepDeadline and grantExpiresAt.
+func (r *Reconciler) persistStepProgressBounded(ctx context.Context, u *v1alpha1.TalosUpgrade, stepDeadline, grantExpiresAt time.Time, msg, timeoutMsg string, mutate func(*v1alpha1.TalosNodeMaintenanceNodeStatus)) error {
+	prev := *u.Status.DeepCopy()
 	st := nmNode(u)
+	if mutate != nil {
+		mutate(st)
+	}
 	st.Message = truncateNodeMessage(msg)
 	u.Status.Message = truncateMessage(fmt.Sprintf("node %s: %s: %s", st.Name, st.Step, msg))
-	return r.persistStatus(ctx, u)
+	return r.persistBoundedStepStatus(ctx, u, prev, stepDeadline, grantExpiresAt, timeoutMsg)
 }
 
 // classifyStepErr distinguishes parent cancellation, grant expiry, and step
@@ -204,7 +248,6 @@ func (r *Reconciler) executeNodeMaintenance(ctx context.Context, u *v1alpha1.Tal
 	if auth.cfg.NodeMaintenance == nil || auth.cfg.Maintenance == nil {
 		return fmt.Errorf("%w: grant has no config.nodeMaintenance or config.maintenance", errValidationFailed)
 	}
-	bounces := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return r.nmStopped(ctx, u, err)
@@ -217,27 +260,29 @@ func (r *Reconciler) executeNodeMaintenance(ctx context.Context, u *v1alpha1.Tal
 		case v1alpha1.TalosNodeMaintenanceStepMigrateVMIs:
 			err = r.nmMigrateVMIs(ctx, u, auth)
 		case v1alpha1.TalosNodeMaintenanceStepCordon:
-			err = r.nmCordon(ctx, u)
+			err = r.nmCordon(ctx, u, auth)
 		case v1alpha1.TalosNodeMaintenanceStepDrain:
 			err = r.nmDrain(ctx, u, auth)
 		case v1alpha1.TalosNodeMaintenanceStepWindow:
-			err = r.nmWaitPredicate(ctx, u, v1alpha1.TalosMaintenanceWindow, auth.cfg.NodeMaintenance.EffectiveWindowTimeout(), v1alpha1.TalosNodeMaintenanceStepDispatch)
+			err = r.nmWaitPredicate(ctx, u, auth, v1alpha1.TalosMaintenanceWindow, auth.cfg.NodeMaintenance.EffectiveWindowTimeout(), v1alpha1.TalosNodeMaintenanceStepDispatch)
 		case v1alpha1.TalosNodeMaintenanceStepDispatch:
-			err = r.nmDispatch(ctx, u)
+			err = r.nmDispatch(ctx, u, auth)
 			if errors.Is(err, errNodeMaintenanceBounce) {
-				bounces++
-				if bounces > maxDispatchBounces {
-					err = stopf("%v %d times before dispatch", err, bounces)
+				nextBounces := st.DispatchBounces + 1
+				if nextBounces > maxDispatchBounces {
+					err = stopf("%v %d times before dispatch", err, nextBounces)
 					break
 				}
-				err = r.setStep(ctx, u, v1alpha1.TalosNodeMaintenanceStepDrain, "draining again: "+err.Error())
+				err = r.setStepBounded(ctx, u, time.Time{}, auth.expiresAt, v1alpha1.TalosNodeMaintenanceStepDrain, "draining again: "+err.Error(), "", func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+					s.DispatchBounces = nextBounces
+				})
 			}
 		case v1alpha1.TalosNodeMaintenanceStepSafeToUncordon:
-			err = r.nmWaitPredicate(ctx, u, v1alpha1.TalosMaintenanceSafeToUncordon, safeToUncordonTimeout, v1alpha1.TalosNodeMaintenanceStepUncordon)
+			err = r.nmWaitPredicate(ctx, u, auth, v1alpha1.TalosMaintenanceSafeToUncordon, safeToUncordonTimeout, v1alpha1.TalosNodeMaintenanceStepUncordon)
 		case v1alpha1.TalosNodeMaintenanceStepUncordon:
-			err = r.nmUncordon(ctx, u)
+			err = r.nmUncordon(ctx, u, auth)
 		case v1alpha1.TalosNodeMaintenanceStepRestored:
-			err = r.nmWaitPredicate(ctx, u, v1alpha1.TalosMaintenanceRestored, auth.cfg.NodeMaintenance.EffectiveRestoreTimeout(), v1alpha1.TalosNodeMaintenanceStepDone)
+			err = r.nmWaitPredicate(ctx, u, auth, v1alpha1.TalosMaintenanceRestored, auth.cfg.NodeMaintenance.EffectiveRestoreTimeout(), v1alpha1.TalosNodeMaintenanceStepDone)
 		case v1alpha1.TalosNodeMaintenanceStepDone:
 			u.Status.CurrentNode = ""
 			u.Status.Message = fmt.Sprintf("maintained node %s (%s): drained, %s, verified, uncordoned, and restored",
@@ -308,17 +353,17 @@ func stopRecovery(step v1alpha1.TalosNodeMaintenanceStep) string {
 	case v1alpha1.TalosNodeMaintenanceStepMigrateVMIs:
 		return "the node is still uncordoned; inspect the VirtualMachineInstanceMigration"
 	case v1alpha1.TalosNodeMaintenanceStepCordon:
-		return fmt.Sprintf("the node may be cordoned with this run's marker, not drained or rebooted; verify the node, uncordon it by hand, and remove annotation %s to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation)
+		return fmt.Sprintf("the node may be cordoned with this run's marker, not drained or rebooted; verify the node, uncordon it by hand if still cordoned, and then remove annotation %s if present to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation)
 	case v1alpha1.TalosNodeMaintenanceStepDrain:
-		return fmt.Sprintf("the node may be cordoned and partly drained, not rebooted; uncordon it by hand and remove annotation %s to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation)
+		return fmt.Sprintf("the node may be cordoned and partly drained, not rebooted; verify the node, uncordon it by hand if still cordoned, and then remove annotation %s if present to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation)
 	case v1alpha1.TalosNodeMaintenanceStepWindow:
-		return fmt.Sprintf("the node is cordoned and drained, not rebooted; uncordon it by hand and remove annotation %s to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation)
+		return fmt.Sprintf("the node may be cordoned and drained, not rebooted; verify its actual cordon state, uncordon it by hand if still cordoned, and then remove annotation %s if present to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation)
 	case v1alpha1.TalosNodeMaintenanceStepDispatch:
-		return fmt.Sprintf("the node is cordoned; if the dispatch fence is held, approve a ClearFence first (or follow the runbook's out-of-band node-not-returning procedure if the node does not return), then uncordon by hand and remove annotation %s", v1alpha1.TalosMaintenanceCordonAnnotation)
+		return fmt.Sprintf("the node may be cordoned; if the dispatch fence is held, approve a ClearFence first (or follow the runbook's out-of-band node-not-returning procedure if the node does not return), then verify the node, uncordon it by hand if still cordoned, and remove annotation %s if present", v1alpha1.TalosMaintenanceCordonAnnotation)
 	case v1alpha1.TalosNodeMaintenanceStepSafeToUncordon:
-		return fmt.Sprintf("the node rebooted and is still cordoned; verify its health, then uncordon it by hand and remove annotation %s to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation)
+		return fmt.Sprintf("the node rebooted and may still be cordoned; verify its health, uncordon it by hand if still cordoned, and then remove annotation %s if present to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation)
 	case v1alpha1.TalosNodeMaintenanceStepUncordon:
-		return fmt.Sprintf("the node rebooted and may still be cordoned; verify whether it is schedulable and remove annotation %s if present", v1alpha1.TalosMaintenanceCordonAnnotation)
+		return fmt.Sprintf("the node rebooted and may still be cordoned; verify its health, uncordon it by hand if still cordoned, and then remove annotation %s if present to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation)
 	case v1alpha1.TalosNodeMaintenanceStepRestored:
 		return "the node is uncordoned, but recovery is unverified"
 	}
@@ -329,21 +374,29 @@ func stopRecovery(step v1alpha1.TalosNodeMaintenanceStep) string {
 func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
 	st := nmNode(u)
 	if st.Step != v1alpha1.TalosNodeMaintenanceStepPreflight {
-		if err := r.setStep(ctx, u, v1alpha1.TalosNodeMaintenanceStepPreflight, "running preflight checks"); err != nil {
+		if err := r.setStepBounded(ctx, u, time.Time{}, auth.expiresAt, v1alpha1.TalosNodeMaintenanceStepPreflight, "running preflight checks", "", nil); err != nil {
 			return err
 		}
 		st = nmNode(u)
 	}
+	stepCtx, cancelStep, err := r.stepCallContext(ctx, 0, time.Time{}, auth.expiresAt)
+	if err != nil {
+		return err
+	}
+	defer cancelStep()
 	cfg := auth.cfg.NodeMaintenance
 	spec := u.Spec.NodeMaintenance
 	if rem, want := auth.expiresAt.Sub(r.now()), cfg.EffectiveMinGrantRemaining(); rem < want {
 		return stopf("%s of the grant is left, less than minGrantRemaining %s", rem.Truncate(time.Second), want)
 	}
-	if err := r.checkNodeMaintenanceAdmission(ctx); err != nil {
+	if err := r.checkNodeMaintenanceAdmission(stepCtx); err != nil {
+		if err = r.classifyDeadlineErr(u, auth.expiresAt, err); errors.Is(err, errRequestCancelled) {
+			return err
+		}
 		return stopf("%v", err)
 	}
-	if err := r.checkMutualExclusion(ctx, u); err != nil {
-		return err
+	if err := r.checkMutualExclusion(stepCtx, u); err != nil {
+		return r.classifyDeadlineErr(u, auth.expiresAt, err)
 	}
 
 	nodeName := u.Spec.Nodes[0]
@@ -351,7 +404,7 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 	if err != nil {
 		return err
 	}
-	proof, err := r.readNodeBootProof(ctx, u, auth, endpoint)
+	proof, err := r.readNodeBootProof(stepCtx, u, auth, endpoint)
 	if err != nil {
 		if err = r.classifyDeadlineErr(u, auth.expiresAt, err); errors.Is(err, errRequestCancelled) {
 			return err
@@ -369,7 +422,7 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 		if err != nil {
 			return fmt.Errorf("%w: %w", errValidationFailed, err)
 		}
-		raw, err := r.readNodeVersion(ctx, u, auth, endpoint)
+		raw, err := r.readNodeVersion(stepCtx, u, auth, endpoint)
 		if err != nil {
 			if err = r.classifyDeadlineErr(u, auth.expiresAt, err); errors.Is(err, errRequestCancelled) {
 				return err
@@ -391,8 +444,11 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 		u.Status.Nodes[0].ToVersion = targetVer.String()
 	}
 
-	kn, all, err := r.kubeNodeForEndpoint(ctx, endpoint)
+	kn, all, err := r.kubeNodeForEndpoint(stepCtx, endpoint)
 	if err != nil {
+		if err = r.classifyDeadlineErr(u, auth.expiresAt, err); errors.Is(err, errRequestCancelled) {
+			return err
+		}
 		return stopf("%v", err)
 	}
 	for i := range all {
@@ -404,19 +460,19 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 			return stopf("Node %s is cordoned; NodeMaintenance starts only when every Node is schedulable", n.Name)
 		}
 	}
-	if err := r.checkProviderOffNode(ctx, kn.Name); err != nil {
-		return err
+	if err := r.checkProviderOffNode(stepCtx, kn.Name); err != nil {
+		return r.classifyDeadlineErr(u, auth.expiresAt, err)
 	}
-	plan, err := r.planDrain(ctx, kn.Name)
+	plan, err := r.planDrain(stepCtx, kn.Name)
 	if err != nil {
-		return err
+		return r.classifyDeadlineErr(u, auth.expiresAt, err)
 	}
 	if len(plan.refused) > 0 {
 		return stopf("a drain of %s would be refused: %s", kn.Name, strings.Join(plan.refused, "; "))
 	}
-	vmis, err := r.vmisOnNode(ctx, kn.Name)
+	vmis, err := r.vmisOnNode(stepCtx, kn.Name)
 	if err != nil {
-		return err
+		return r.classifyDeadlineErr(u, auth.expiresAt, err)
 	}
 	vmiUIDs := make(map[talos.NamespacedName]types.UID, len(vmis))
 	requiredVMIs := make([]v1alpha1.TalosNodeMaintenanceVMI, 0, len(vmis))
@@ -428,7 +484,10 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 			Name:      key.Name,
 			UID:       vmis[i].GetUID(),
 		})
-		if err := r.checkVMIMigratable(ctx, &vmis[i], cfg.AllowedVMIs); err != nil {
+		if err := r.checkVMIMigratable(stepCtx, &vmis[i], cfg.AllowedVMIs); err != nil {
+			if cErr := r.classifyDeadlineErr(u, auth.expiresAt, err); errors.Is(cErr, errRequestCancelled) {
+				return cErr
+			}
 			return stopf("%v", err)
 		}
 	}
@@ -444,49 +503,197 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 	if spec.Action == v1alpha1.TalosNodeMaintenanceUpgradeOS {
 		osImages = osImagePair(kn.Status.NodeInfo.OSImage, currentVer, targetVer)
 	}
-	v, err := r.evaluateNodeMaintenancePredicate(ctx, u, auth, v1alpha1.TalosMaintenancePreDisruption, osImages, false)
+	v, err := r.evaluateNodeMaintenancePredicate(stepCtx, u, auth, v1alpha1.TalosMaintenancePreDisruption, osImages, false)
 	if err != nil {
-		return err
+		return r.classifyDeadlineErr(u, auth.expiresAt, err)
 	}
 	r.recordGate(st, v1alpha1.TalosMaintenancePreDisruption, v)
 	if !v.passed {
 		return stopf("PreDisruption did not pass: %s", v.detail)
 	}
 
-	st.KubeNodeName = kn.Name
-	st.KubeNodeUID = kn.UID
-	st.Marker = string(u.UID)
-	if len(requiredVMIs) > 0 {
-		st.MigrateVMIs = requiredVMIs
-	} else {
-		st.MigrateVMIs = nil
-	}
-	u.Status.Nodes[0].Endpoint = endpoint
-	u.Status.Nodes[0].PreBootID = proof.BootID
-	u.Status.Nodes[0].NodeIdentity = proof.Identity
-	u.Status.Nodes[0].HardwareUUID = proof.HardwareUUID
 	msg := fmt.Sprintf("preflight passed for Kubernetes Node %s (%d Pods to drain, %d VMIs to migrate)", kn.Name, len(plan.evict)+len(plan.terminating), len(vmis))
 	if len(v.attested) > 0 {
 		msg += "; requester attests " + strings.Join(v.attested, ", ")
 	}
-	return r.setStep(ctx, u, v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, msg)
+	return r.setStepBounded(ctx, u, time.Time{}, auth.expiresAt, v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, msg, "", func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+		s.KubeNodeName = kn.Name
+		s.KubeNodeUID = kn.UID
+		s.Marker = string(u.UID)
+		if len(requiredVMIs) > 0 {
+			s.MigrateVMIs = requiredVMIs
+		} else {
+			s.MigrateVMIs = nil
+		}
+		u.Status.Nodes[0].Endpoint = endpoint
+		u.Status.Nodes[0].PreBootID = proof.BootID
+		u.Status.Nodes[0].NodeIdentity = proof.Identity
+		u.Status.Nodes[0].HardwareUUID = proof.HardwareUUID
+	})
 }
 
-// recordMigrateVMI ensures the VMI obligation is recorded in st.MigrateVMIs.
-func recordMigrateVMI(st *v1alpha1.TalosNodeMaintenanceNodeStatus, ns, name string, uid types.UID) {
+func findMigrateVMI(st *v1alpha1.TalosNodeMaintenanceNodeStatus, ns, name string) *v1alpha1.TalosNodeMaintenanceVMI {
 	for i := range st.MigrateVMIs {
 		if st.MigrateVMIs[i].Namespace == ns && st.MigrateVMIs[i].Name == name {
-			if st.MigrateVMIs[i].UID == "" && uid != "" {
-				st.MigrateVMIs[i].UID = uid
-			}
-			return
+			return &st.MigrateVMIs[i]
 		}
+	}
+	return nil
+}
+
+// ensureMigrateVMI ensures the VMI obligation is recorded in st.MigrateVMIs.
+func ensureMigrateVMI(st *v1alpha1.TalosNodeMaintenanceNodeStatus, ns, name string, uid types.UID) *v1alpha1.TalosNodeMaintenanceVMI {
+	if entry := findMigrateVMI(st, ns, name); entry != nil {
+		if entry.UID == "" && uid != "" {
+			entry.UID = uid
+		}
+		return entry
 	}
 	st.MigrateVMIs = append(st.MigrateVMIs, v1alpha1.TalosNodeMaintenanceVMI{
 		Namespace: ns,
 		Name:      name,
 		UID:       uid,
 	})
+	return &st.MigrateVMIs[len(st.MigrateVMIs)-1]
+}
+
+// activeMigrationDeadline returns the persisted deadline for the current
+// MigrateVMIs iteration: the active VMI's MigrationStartedAt + timeout if a
+// VMI has an allocated, uncompleted migration budget, otherwise
+// st.StepStartedAt + timeout.
+func (r *Reconciler) activeMigrationDeadline(st *v1alpha1.TalosNodeMaintenanceNodeStatus, timeout time.Duration) time.Time {
+	if st.Migration != nil {
+		if entry := findMigrateVMI(st, st.Migration.Namespace, st.Migration.VMIName); entry != nil && entry.MigrationStartedAt != nil {
+			return entry.MigrationStartedAt.Add(timeout)
+		}
+		return r.stepDeadline(st, timeout)
+	}
+	var earliest time.Time
+	for i := range st.MigrateVMIs {
+		e := &st.MigrateVMIs[i]
+		if e.MigrationStartedAt != nil && e.MigratedAt == nil {
+			d := e.MigrationStartedAt.Add(timeout)
+			if earliest.IsZero() || d.Before(earliest) {
+				earliest = d
+			}
+		}
+	}
+	if !earliest.IsZero() {
+		return earliest
+	}
+	return r.stepDeadline(st, timeout)
+}
+
+type pendingVMIMigration struct {
+	req       v1alpha1.TalosNodeMaintenanceVMI
+	vmiUID    types.UID
+	chosen    *unstructured.Unstructured
+	succeeded int
+	err       error
+}
+
+// activeLaunchersOnNode returns the names of any non-terminating virt-launcher
+// Pods currently scheduled on nodeName.
+func (r *Reconciler) activeLaunchersOnNode(ctx context.Context, nodeName string) ([]string, error) {
+	pods, err := r.podsOnNode(ctx, nodeName)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for i := range pods {
+		p := &pods[i]
+		if isMirrorPod(p) || podTerminal(p) || p.DeletionTimestamp != nil {
+			continue
+		}
+		if ctrl := podController(p); ctrl != nil && ctrl.Kind == "VirtualMachineInstance" {
+			out = append(out, p.Namespace+"/"+p.Name)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// verifyMigratedVMIs checks that every VMI observed at preflight or migrated by
+// this run still exists with its bound UID and has a completed, healthy
+// off-source migration owned by this run.
+func (r *Reconciler) verifyMigratedVMIs(ctx context.Context, st *v1alpha1.TalosNodeMaintenanceNodeStatus, runMigs []unstructured.Unstructured) (*pendingVMIMigration, error) {
+	required := make(map[talos.NamespacedName]v1alpha1.TalosNodeMaintenanceVMI, len(st.MigrateVMIs)+len(runMigs))
+	for _, req := range st.MigrateVMIs {
+		required[talos.NamespacedName{Namespace: req.Namespace, Name: req.Name}] = req
+	}
+	for i := range runMigs {
+		key := talos.NamespacedName{Namespace: runMigs[i].GetNamespace(), Name: vmimVMIName(&runMigs[i])}
+		if _, ok := required[key]; !ok {
+			required[key] = v1alpha1.TalosNodeMaintenanceVMI{Namespace: key.Namespace, Name: key.Name}
+		}
+	}
+	keys := make([]talos.NamespacedName, 0, len(required))
+	for k := range required {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b talos.NamespacedName) int {
+		return strings.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name)
+	})
+	for _, k := range keys {
+		req := required[k]
+		v, err := r.getVMI(ctx, req.Namespace, req.Name)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, stopf("VMI %s/%s disappeared before migration completed", req.Namespace, req.Name)
+			}
+			return nil, err
+		}
+		if req.UID != "" && v.GetUID() != req.UID {
+			return nil, stopf("VMI %s/%s was replaced (UID %s, preflight bound %s)", req.Namespace, req.Name, v.GetUID(), req.UID)
+		}
+		var succeeded []unstructured.Unstructured
+		for i := range runMigs {
+			if runMigs[i].GetNamespace() == req.Namespace && vmimVMIName(&runMigs[i]) == req.Name && vmimPhase(&runMigs[i]) == "Succeeded" {
+				succeeded = append(succeeded, runMigs[i])
+			}
+		}
+		if len(succeeded) == 0 {
+			return nil, stopf("VMI %s/%s left node %s without a completed migration owned by this run", req.Namespace, req.Name, st.KubeNodeName)
+		}
+		// Match the completed VMIM by the VMI's actual migrationState UID
+		// rather than a generated-name tie-breaker.
+		state, _, _ := unstructured.NestedMap(v.Object, "status", "migrationState")
+		stateUID, _ := state["migrationUid"].(string)
+		var chosen *unstructured.Unstructured
+		for i := range succeeded {
+			if stateUID != "" && string(succeeded[i].GetUID()) == stateUID {
+				chosen = &succeeded[i]
+				break
+			}
+		}
+		if chosen == nil {
+			chosen = &succeeded[0]
+		}
+		mig := &v1alpha1.TalosNodeMaintenanceMigration{
+			Namespace: chosen.GetNamespace(),
+			Name:      chosen.GetName(),
+			VMIName:   req.Name,
+			UID:       chosen.GetUID(),
+		}
+		err = r.checkMigrationDone(ctx, mig, st.KubeNodeName)
+		switch {
+		case err == nil:
+			continue
+		case errors.Is(err, errNodeMaintenanceStop):
+			return nil, err
+		case errors.Is(err, errMigrationPending):
+			return &pendingVMIMigration{
+				req:       req,
+				vmiUID:    v.GetUID(),
+				chosen:    chosen,
+				succeeded: len(succeeded),
+				err:       err,
+			}, nil
+		default:
+			return nil, err
+		}
+	}
+	return nil, nil
 }
 
 // nmMigrateVMIs is step 2: live-migrate each allowlisted VMI off the node
@@ -494,6 +701,7 @@ func recordMigrateVMI(st *v1alpha1.TalosNodeMaintenanceNodeStatus, ns, name stri
 func (r *Reconciler) nmMigrateVMIs(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
 	timeout := auth.cfg.NodeMaintenance.EffectiveMigrationTimeout()
 	allowed := auth.cfg.NodeMaintenance.AllowedVMIs
+	knownGrantExpiresAt := auth.expiresAt
 	var dc *drainClient
 	var lastPending error
 	for {
@@ -501,7 +709,7 @@ func (r *Reconciler) nmMigrateVMIs(ctx context.Context, u *v1alpha1.TalosUpgrade
 			return err
 		}
 		st := nmNode(u)
-		deadline := r.stepDeadline(st, timeout)
+		deadline := r.activeMigrationDeadline(st, timeout)
 		timeoutMsg := fmt.Sprintf("VMI migration did not finish within %s", timeout)
 		if !r.now().Before(deadline) {
 			if lastPending != nil {
@@ -509,15 +717,16 @@ func (r *Reconciler) nmMigrateVMIs(ctx context.Context, u *v1alpha1.TalosUpgrade
 			}
 			return stopf("%s", timeoutMsg)
 		}
-		authCtx, cancelAuth, err := r.stepCallContext(ctx, 0, deadline, time.Time{})
+		authCtx, cancelAuth, err := r.stepCallContext(ctx, 0, deadline, knownGrantExpiresAt)
 		if err != nil {
-			return r.classifyStepErr(ctx, nil, deadline, time.Time{}, err, timeoutMsg)
+			return r.classifyStepErr(ctx, nil, deadline, knownGrantExpiresAt, err, timeoutMsg)
 		}
 		live, err := r.verifyLiveAuthorization(authCtx, u)
 		cancelAuth()
 		if err != nil {
-			return r.classifyStepErr(ctx, authCtx, deadline, time.Time{}, err, timeoutMsg)
+			return r.classifyStepErr(ctx, authCtx, deadline, knownGrantExpiresAt, err, timeoutMsg)
 		}
+		knownGrantExpiresAt = live.expiresAt
 		stepCtx, cancelStep, err := r.stepCallContext(ctx, 0, deadline, live.expiresAt)
 		if err != nil {
 			return r.classifyStepErr(ctx, nil, deadline, live.expiresAt, err, timeoutMsg)
@@ -557,9 +766,15 @@ func (r *Reconciler) nmMigrateVMIsIter(
 			if !r.now().Before(deadline) {
 				return false, nil, stopf("VMI %s/%s did not finish migrating within %s", st.Migration.Namespace, st.Migration.VMIName, timeout)
 			}
-			migrated := st.Migration
-			st.Migration = nil
-			if err := r.persistStepProgress(ctx, u, fmt.Sprintf("migrated VMI %s/%s (%s)", migrated.Namespace, migrated.VMIName, migrated.Name)); err != nil {
+			migrated := *st.Migration
+			doneMsg := fmt.Sprintf("migrated VMI %s/%s (%s)", migrated.Namespace, migrated.VMIName, migrated.Name)
+			if err := r.persistStepProgressBounded(ctx, u, deadline, live.expiresAt, doneMsg, timeoutMsg, func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+				now := metav1.NewTime(r.now())
+				entry := ensureMigrateVMI(s, migrated.Namespace, migrated.VMIName, "")
+				entry.MigratedAt = &now
+				s.Migration = nil
+				s.StepStartedAt = &now
+			}); err != nil {
 				return false, nil, err
 			}
 			return false, nil, nil
@@ -571,7 +786,7 @@ func (r *Reconciler) nmMigrateVMIsIter(
 		if !r.now().Before(deadline) {
 			return false, err, stopf("VMI %s/%s did not migrate within %s: %v", st.Migration.Namespace, st.Migration.VMIName, timeout, err)
 		}
-		if err := r.noteStep(ctx, u, fmt.Sprintf("waiting for migration %s/%s of VMI %s", st.Migration.Namespace, st.Migration.Name, st.Migration.VMIName)); err != nil {
+		if err := r.noteStepBounded(ctx, u, deadline, live.expiresAt, fmt.Sprintf("waiting for migration %s/%s of VMI %s", st.Migration.Namespace, st.Migration.Name, st.Migration.VMIName), timeoutMsg); err != nil {
 			return false, err, err
 		}
 		if err := r.sleepStep(ctx, deadline, live.expiresAt); err != nil {
@@ -595,7 +810,7 @@ func (r *Reconciler) nmMigrateVMIsIter(
 	}
 	for i := range runMigs {
 		if !vmimFinished(&runMigs[i]) {
-			if err := r.trackMigration(ctx, u, &runMigs[i], ""); err != nil {
+			if err := r.trackMigration(ctx, u, deadline, live.expiresAt, timeoutMsg, &runMigs[i], ""); err != nil {
 				return false, nil, err
 			}
 			return false, nil, nil
@@ -610,115 +825,130 @@ func (r *Reconciler) nmMigrateVMIsIter(
 		// An empty target VMI list never proves migration on its own: every
 		// VMI observed at preflight (or migrated by this run) must be Running
 		// and healthy on another node with a Succeeded VMIM owned by this run.
-		required := make(map[talos.NamespacedName]v1alpha1.TalosNodeMaintenanceVMI, len(st.MigrateVMIs)+len(runMigs))
-		for _, req := range st.MigrateVMIs {
-			required[talos.NamespacedName{Namespace: req.Namespace, Name: req.Name}] = req
+		pending, err := r.verifyMigratedVMIs(stepCtx, st, runMigs)
+		if err != nil {
+			return false, nil, r.classifyStepErr(ctx, stepCtx, deadline, live.expiresAt, err, timeoutMsg)
 		}
-		for i := range runMigs {
-			key := talos.NamespacedName{Namespace: runMigs[i].GetNamespace(), Name: vmimVMIName(&runMigs[i])}
-			if _, ok := required[key]; !ok {
-				required[key] = v1alpha1.TalosNodeMaintenanceVMI{Namespace: key.Namespace, Name: key.Name}
+		if pending != nil {
+			vmiDeadline := deadline
+			if pending.req.MigrationStartedAt != nil {
+				vmiDeadline = pending.req.MigrationStartedAt.Add(timeout)
 			}
-		}
-		keys := make([]talos.NamespacedName, 0, len(required))
-		for k := range required {
-			keys = append(keys, k)
-		}
-		slices.SortFunc(keys, func(a, b talos.NamespacedName) int {
-			return strings.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name)
-		})
-		for _, k := range keys {
-			req := required[k]
-			v, err := r.getVMI(stepCtx, req.Namespace, req.Name)
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					return false, nil, stopf("VMI %s/%s disappeared before migration completed", req.Namespace, req.Name)
+			if !r.now().Before(vmiDeadline) {
+				return false, pending.err, stopf("VMI %s/%s did not finish migrating within %s: %v", pending.req.Namespace, pending.req.Name, timeout, pending.err)
+			}
+			// Only lock st.Migration when there is one unambiguous candidate;
+			// with multiple equal-timestamp VMIMs, keep re-reading until
+			// migrationState.migrationUid identifies the active one.
+			if pending.succeeded == 1 {
+				if err := r.trackMigration(ctx, u, vmiDeadline, live.expiresAt, timeoutMsg, pending.chosen, pending.vmiUID); err != nil {
+					return false, pending.err, err
 				}
-				return false, nil, r.classifyStepErr(ctx, stepCtx, deadline, live.expiresAt, err, timeoutMsg)
+				return false, pending.err, nil
 			}
-			if req.UID != "" && v.GetUID() != req.UID {
-				return false, nil, stopf("VMI %s/%s was replaced (UID %s, preflight bound %s)", req.Namespace, req.Name, v.GetUID(), req.UID)
+			if err := r.noteStepBounded(ctx, u, vmiDeadline, live.expiresAt, fmt.Sprintf("waiting for VMI %s/%s migration state to settle", pending.req.Namespace, pending.req.Name), timeoutMsg); err != nil {
+				return false, pending.err, err
 			}
-			var succeeded []unstructured.Unstructured
-			for i := range runMigs {
-				if runMigs[i].GetNamespace() == req.Namespace && vmimVMIName(&runMigs[i]) == req.Name && vmimPhase(&runMigs[i]) == "Succeeded" {
-					succeeded = append(succeeded, runMigs[i])
-				}
+			if err := r.sleepStep(ctx, vmiDeadline, live.expiresAt); err != nil {
+				return false, pending.err, err
 			}
-			if len(succeeded) == 0 {
-				return false, nil, stopf("VMI %s/%s left node %s without a completed migration owned by this run", req.Namespace, req.Name, st.KubeNodeName)
-			}
-			// Match the completed VMIM by the VMI's actual migrationState UID
-			// rather than a generated-name tie-breaker.
-			state, _, _ := unstructured.NestedMap(v.Object, "status", "migrationState")
-			stateUID, _ := state["migrationUid"].(string)
-			var chosen *unstructured.Unstructured
-			for i := range succeeded {
-				if stateUID != "" && string(succeeded[i].GetUID()) == stateUID {
-					chosen = &succeeded[i]
-					break
-				}
-			}
-			if chosen == nil {
-				chosen = &succeeded[0]
-			}
-			mig := &v1alpha1.TalosNodeMaintenanceMigration{
-				Namespace: chosen.GetNamespace(),
-				Name:      chosen.GetName(),
-				VMIName:   req.Name,
-				UID:       chosen.GetUID(),
-			}
-			err = r.checkMigrationDone(stepCtx, mig, st.KubeNodeName)
-			switch {
-			case err == nil:
-				continue
-			case errors.Is(err, errNodeMaintenanceStop):
-				return false, nil, err
-			case errors.Is(err, errMigrationPending):
-				if !r.now().Before(deadline) {
-					return false, err, stopf("VMI %s/%s did not finish migrating within %s: %v", req.Namespace, req.Name, timeout, err)
-				}
-				// Only lock st.Migration when there is one unambiguous candidate;
-				// with multiple equal-timestamp VMIMs, keep re-reading until
-				// migrationState.migrationUid identifies the active one.
-				if len(succeeded) == 1 {
-					if err := r.trackMigration(ctx, u, chosen, v.GetUID()); err != nil {
-						return false, err, err
-					}
-					return false, err, nil
-				}
-				if err := r.noteStep(ctx, u, fmt.Sprintf("waiting for VMI %s/%s migration state to settle", req.Namespace, req.Name)); err != nil {
-					return false, err, err
-				}
-				if err := r.sleepStep(ctx, deadline, live.expiresAt); err != nil {
-					return false, err, err
-				}
-				return false, err, nil
-			default:
-				return false, nil, r.classifyStepErr(ctx, stepCtx, deadline, live.expiresAt, err, timeoutMsg)
-			}
+			return false, pending.err, nil
 		}
 		if !r.now().Before(deadline) {
 			return false, nil, stopf("%s", timeoutMsg)
 		}
-		return true, nil, r.setStep(ctx, u, v1alpha1.TalosNodeMaintenanceStepCordon, "no VMI left on the node; cordoning")
+		return true, nil, r.setStepBounded(ctx, u, deadline, live.expiresAt, v1alpha1.TalosNodeMaintenanceStepCordon, "no VMI left on the node; cordoning", timeoutMsg, nil)
 	}
 
 	vmi := &vmis[0]
 	ns, name := vmi.GetNamespace(), vmi.GetName()
+	if existing := findMigrateVMI(st, ns, name); existing != nil && existing.UID != "" && vmi.GetUID() != existing.UID {
+		return false, nil, stopf("VMI %s/%s was replaced (UID %s, preflight bound %s)", ns, name, vmi.GetUID(), existing.UID)
+	}
 	if err := r.checkVMIMigratable(stepCtx, vmi, allowed); err != nil {
 		if cErr := r.classifyStepErr(ctx, stepCtx, deadline, live.expiresAt, err, timeoutMsg); !errors.Is(cErr, err) {
 			return false, nil, cErr
 		}
 		return false, nil, stopf("%v", err)
 	}
-	if *dc, err = r.freshDrainClient(stepCtx, u, v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, *dc); err != nil {
-		return false, nil, r.classifyStepErr(ctx, stepCtx, deadline, live.expiresAt, err, timeoutMsg)
+	// Allocate and persist this VMI's own migration budget before minting or
+	// creating the VMIM, so retries or adoption after a restart reuse it.
+	entry := findMigrateVMI(st, ns, name)
+	if entry == nil || entry.MigrationStartedAt == nil {
+		allocNow := metav1.NewTime(r.now())
+		if err := r.persistStepProgressBounded(ctx, u, deadline, live.expiresAt,
+			fmt.Sprintf("starting migration of VMI %s/%s", ns, name), timeoutMsg,
+			func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+				e := ensureMigrateVMI(s, ns, name, vmi.GetUID())
+				if e.MigrationStartedAt == nil {
+					e.MigrationStartedAt = &allocNow
+				}
+			}); err != nil {
+			return false, nil, err
+		}
+		st = nmNode(u)
+		entry = findMigrateVMI(st, ns, name)
 	}
-	m := newMigration(u, ns, name)
-	wctx, cancel, err := r.stepCallContext(ctx, kubeWriteTimeout, deadline, live.expiresAt)
+	vmiDeadline := entry.MigrationStartedAt.Add(timeout)
+	vmiTimeoutMsg := fmt.Sprintf("VMI %s/%s did not migrate within %s", ns, name, timeout)
+
+	mintCtx, cancelMint, err := r.stepCallContext(ctx, 0, vmiDeadline, live.expiresAt)
 	if err != nil {
-		return false, nil, r.classifyStepErr(ctx, nil, deadline, live.expiresAt, err,
+		return false, nil, r.classifyStepErr(ctx, nil, vmiDeadline, live.expiresAt, err, vmiTimeoutMsg)
+	}
+	*dc, err = r.freshDrainClient(mintCtx, u, v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, *dc)
+	cancelMint()
+	if err != nil {
+		return false, nil, r.classifyStepErr(ctx, mintCtx, vmiDeadline, live.expiresAt, err, vmiTimeoutMsg)
+	}
+	grantExp := live.expiresAt
+	if *dc != nil && !(*dc).grantExpiresAt.IsZero() && (*dc).grantExpiresAt.Before(grantExp) {
+		grantExp = (*dc).grantExpiresAt
+	}
+
+	// Re-read the bound Node and VMI after minting so a replacement, move, or
+	// eligibility change during mint cannot send a VMIM for stale target state.
+	postCtx, cancelPost, err := r.stepCallContext(ctx, 0, vmiDeadline, grantExp)
+	if err != nil {
+		return false, nil, r.classifyStepErr(ctx, nil, vmiDeadline, grantExp, err, vmiTimeoutMsg)
+	}
+	if _, err := r.getBoundNode(postCtx, st); err != nil {
+		cancelPost()
+		return false, nil, r.classifyStepErr(ctx, postCtx, vmiDeadline, grantExp, err, vmiTimeoutMsg)
+	}
+	freshVMI, err := r.getVMI(postCtx, ns, name)
+	if err != nil {
+		cancelPost()
+		if apierrors.IsNotFound(err) {
+			return false, nil, stopf("VMI %s/%s disappeared before migration was created", ns, name)
+		}
+		return false, nil, r.classifyStepErr(ctx, postCtx, vmiDeadline, grantExp, err, vmiTimeoutMsg)
+	}
+	if entry.UID != "" && freshVMI.GetUID() != entry.UID {
+		cancelPost()
+		return false, nil, stopf("VMI %s/%s was replaced (UID %s, preflight bound %s)", ns, name, freshVMI.GetUID(), entry.UID)
+	}
+	if freshVMI.GetUID() != vmi.GetUID() {
+		cancelPost()
+		return false, nil, stopf("VMI %s/%s was replaced during mint (UID %s, saw %s)", ns, name, freshVMI.GetUID(), vmi.GetUID())
+	}
+	if freshNode, _, _ := unstructured.NestedString(freshVMI.Object, "status", "nodeName"); freshNode != st.KubeNodeName {
+		cancelPost()
+		return false, nil, stopf("VMI %s/%s moved off node %s (now on %q) before migration was created", ns, name, st.KubeNodeName, freshNode)
+	}
+	if err := r.checkVMIMigratable(postCtx, freshVMI, allowed); err != nil {
+		cancelPost()
+		if cErr := r.classifyStepErr(ctx, postCtx, vmiDeadline, grantExp, err, vmiTimeoutMsg); !errors.Is(cErr, err) {
+			return false, nil, cErr
+		}
+		return false, nil, stopf("%v", err)
+	}
+	cancelPost()
+
+	m := newMigration(u, ns, name)
+	wctx, cancel, err := r.stepCallContext(ctx, kubeWriteTimeout, vmiDeadline, grantExp)
+	if err != nil {
+		return false, nil, r.classifyStepErr(ctx, nil, vmiDeadline, grantExp, err,
 			fmt.Sprintf("create VirtualMachineInstanceMigration for VMI %s/%s: timed out after %s", ns, name, timeout))
 	}
 	err = (*dc).Create(wctx, m)
@@ -731,91 +961,170 @@ func (r *Reconciler) nmMigrateVMIsIter(
 			return false, nil, ctx.Err()
 		}
 		// The create may have landed; the next pass adopts it or tries
-		// again until the step's deadline.
-		if !r.now().Before(deadline) {
+		// again until this VMI's deadline.
+		if !r.now().Before(vmiDeadline) {
 			return false, nil, stopf("create VirtualMachineInstanceMigration for VMI %s/%s: %v", ns, name, err)
 		}
-		if err := r.sleepStep(ctx, deadline, live.expiresAt); err != nil {
+		if err := r.sleepStep(ctx, vmiDeadline, grantExp); err != nil {
 			return false, nil, err
 		}
 		return false, nil, nil
 	}
-	if err := r.trackMigration(ctx, u, m, vmi.GetUID()); err != nil {
+	if err := r.trackMigration(ctx, u, vmiDeadline, grantExp, vmiTimeoutMsg, m, freshVMI.GetUID()); err != nil {
 		return false, nil, err
 	}
 	return false, nil, nil
 }
 
 // trackMigration records m as the run's active migration without resetting
-// StepStartedAt so the whole MigrateVMIs step keeps one persisted deadline.
-func (r *Reconciler) trackMigration(ctx context.Context, u *v1alpha1.TalosUpgrade, m *unstructured.Unstructured, vmiUID types.UID) error {
-	st := nmNode(u)
-	recordMigrateVMI(st, m.GetNamespace(), vmimVMIName(m), vmiUID)
-	st.Migration = &v1alpha1.TalosNodeMaintenanceMigration{
-		Namespace: m.GetNamespace(),
-		Name:      m.GetName(),
-		VMIName:   vmimVMIName(m),
-		UID:       m.GetUID(),
-	}
-	return r.persistStepProgress(ctx, u,
-		fmt.Sprintf("migrating VMI %s/%s with %s", m.GetNamespace(), vmimVMIName(m), m.GetName()))
+// the VMI's MigrationStartedAt or StepStartedAt.
+func (r *Reconciler) trackMigration(ctx context.Context, u *v1alpha1.TalosUpgrade, deadline, grantExpiresAt time.Time, timeoutMsg string, m *unstructured.Unstructured, vmiUID types.UID) error {
+	return r.persistStepProgressBounded(ctx, u, deadline, grantExpiresAt,
+		fmt.Sprintf("migrating VMI %s/%s with %s", m.GetNamespace(), vmimVMIName(m), m.GetName()),
+		timeoutMsg,
+		func(st *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+			entry := ensureMigrateVMI(st, m.GetNamespace(), vmimVMIName(m), vmiUID)
+			if entry.MigrationStartedAt == nil {
+				if st.StepStartedAt != nil {
+					t := *st.StepStartedAt
+					entry.MigrationStartedAt = &t
+				} else {
+					now := metav1.NewTime(r.now())
+					entry.MigrationStartedAt = &now
+				}
+			}
+			st.Migration = &v1alpha1.TalosNodeMaintenanceMigration{
+				Namespace: m.GetNamespace(),
+				Name:      m.GetName(),
+				VMIName:   vmimVMIName(m),
+				UID:       m.GetUID(),
+			}
+		})
 }
 
-// nmCordon is step 3.
-func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
-	st := nmNode(u)
-	var lastErr error
-	for attempt := 1; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n, err := r.getBoundNode(ctx, st)
-		if err != nil {
-			return err
-		}
-		if err := r.checkProviderOffNode(ctx, n.Name); err != nil {
+// checkCordonPreconditions revalidates that it is safe to cordon nodeName:
+// provider Pod off the node, no VMI or active virt-launcher Pod on the node,
+// and every recorded VMI's migration proof still holds.
+func (r *Reconciler) checkCordonPreconditions(ctx context.Context, u *v1alpha1.TalosUpgrade, st *v1alpha1.TalosNodeMaintenanceNodeStatus, nodeName string) error {
+	if err := r.checkProviderOffNode(ctx, nodeName); err != nil {
+		if errors.Is(err, errNodeMaintenanceStop) {
 			return stopWithRecovery(
 				"nothing was cordoned or drained; move jita-talos-provider off the node before retrying",
 				"%s", strings.TrimPrefix(err.Error(), errNodeMaintenanceStop.Error()+": "),
 			)
 		}
-		if vmis, err := r.vmisOnNode(ctx, n.Name); err != nil {
-			return err
-		} else if len(vmis) > 0 {
+		return err
+	}
+	if vmis, err := r.vmisOnNode(ctx, nodeName); err != nil {
+		return err
+	} else if len(vmis) > 0 {
+		return stopWithRecovery(
+			"nothing was cordoned or drained; migrate the VMI off the node before cordoning",
+			"VMI %s/%s runs on %s before cordon", vmis[0].GetNamespace(), vmis[0].GetName(), nodeName,
+		)
+	}
+	if launchers, err := r.activeLaunchersOnNode(ctx, nodeName); err != nil {
+		return err
+	} else if len(launchers) > 0 {
+		return stopWithRecovery(
+			"nothing was cordoned or drained; wait for or migrate the virt-launcher Pod off the node before cordoning",
+			"virt-launcher Pods run on %s before cordon: %s", nodeName, strings.Join(launchers, ", "),
+		)
+	}
+	runMigs, err := r.listRunMigrations(ctx, u)
+	if err != nil {
+		return err
+	}
+	for i := range runMigs {
+		if !vmimFinished(&runMigs[i]) || vmimPhase(&runMigs[i]) == "Failed" {
 			return stopWithRecovery(
-				"nothing was cordoned or drained; migrate the VMI off the node before cordoning",
-				"VMI %s/%s runs on %s before cordon", vmis[0].GetNamespace(), vmis[0].GetName(), n.Name,
+				"nothing was cordoned or drained; inspect the VirtualMachineInstanceMigration before retrying",
+				"VirtualMachineInstanceMigration %s/%s for VMI %s is %q before cordon",
+				runMigs[i].GetNamespace(), runMigs[i].GetName(), vmimVMIName(&runMigs[i]), vmimPhase(&runMigs[i]),
 			)
 		}
+	}
+	pending, err := r.verifyMigratedVMIs(ctx, st, runMigs)
+	if err != nil {
+		if errors.Is(err, errNodeMaintenanceStop) {
+			return stopWithRecovery(
+				"nothing was cordoned or drained; verify the migrated VMI state before retrying",
+				"%s", strings.TrimPrefix(err.Error(), errNodeMaintenanceStop.Error()+": "),
+			)
+		}
+		return err
+	}
+	if pending != nil {
+		return stopWithRecovery(
+			"nothing was cordoned or drained; verify the migrated VMI state before retrying",
+			"VMI %s/%s migration proof is no longer valid before cordon: %v",
+			pending.req.Namespace, pending.req.Name, pending.err,
+		)
+	}
+	return nil
+}
+
+// nmCordon is step 3.
+func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
+	st := nmNode(u)
+	knownGrantExpiresAt := auth.expiresAt
+	var lastErr error
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		iterCtx, cancelIter, err := r.stepCallContext(ctx, 0, time.Time{}, knownGrantExpiresAt)
+		if err != nil {
+			return err
+		}
+		n, err := r.getBoundNode(iterCtx, st)
+		if err != nil {
+			cancelIter()
+			return r.classifyStepErr(ctx, iterCtx, time.Time{}, knownGrantExpiresAt, err, "")
+		}
+		// Inspect the Node's cordon and marker before running pre-cordon
+		// checks so a resumed Cordon that already committed its own marker
+		// advances to Drain instead of reporting "nothing was cordoned".
 		marker, marked := cordonMarker(n)
 		switch {
 		case marked && marker == st.Marker && n.Spec.Unschedulable:
-			now := metav1.NewTime(r.now())
-			st.CordonedAt = &now
-			return r.setStep(ctx, u, v1alpha1.TalosNodeMaintenanceStepDrain, "cordoned with marker "+st.Marker+"; draining")
+			cancelIter()
+			return r.setStepBounded(ctx, u, time.Time{}, knownGrantExpiresAt, v1alpha1.TalosNodeMaintenanceStepDrain, "cordoned with marker "+st.Marker+"; draining", "", func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+				now := metav1.NewTime(r.now())
+				s.CordonedAt = &now
+			})
 		case marked && marker != st.Marker:
+			cancelIter()
 			return stopWithRecovery(
 				fmt.Sprintf("the node carries another run's maintenance cordon marker; inspect that run and remove %s before another disruption", v1alpha1.TalosMaintenanceCordonAnnotation),
 				"Node %s carries the maintenance cordon marker of TalosUpgrade UID %q", n.Name, marker,
 			)
 		case marked:
+			cancelIter()
 			return stopWithRecovery(
 				fmt.Sprintf("the node is schedulable, not rebooted, but still carries %s; remove that annotation before another disruption", v1alpha1.TalosMaintenanceCordonAnnotation),
 				"Node %s carries this run's marker but is schedulable: changed outside the run", n.Name,
 			)
 		case n.Spec.Unschedulable:
+			cancelIter()
 			return stopWithRecovery(
 				"the node was cordoned outside this run and has no maintenance marker; inspect and uncordon it by hand",
 				"Node %s was cordoned outside the run", n.Name,
 			)
 		}
+		if err := r.checkCordonPreconditions(iterCtx, u, st, n.Name); err != nil {
+			cancelIter()
+			return r.classifyStepErr(ctx, iterCtx, time.Time{}, knownGrantExpiresAt, err, "")
+		}
 		if attempt > maxNodePatchAttempts {
+			cancelIter()
 			return stopWithRecovery(
 				"nothing was cordoned or drained; the node is still schedulable",
 				"Node %s kept changing; cordon gave up after %d attempts: %v", n.Name, maxNodePatchAttempts, lastErr,
 			)
 		}
-		dc, err := r.mintNodeDrainClient(ctx, u, v1alpha1.TalosNodeMaintenanceStepCordon)
+		dc, err := r.mintNodeDrainClient(iterCtx, u, v1alpha1.TalosNodeMaintenanceStepCordon)
+		cancelIter()
 		if err != nil {
 			if errors.Is(err, errNodeMaintenanceStop) {
 				return stopWithRecovery(
@@ -823,8 +1132,32 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade) err
 					"%s", strings.TrimPrefix(err.Error(), errNodeMaintenanceStop.Error()+": "),
 				)
 			}
+			return r.classifyStepErr(ctx, iterCtx, time.Time{}, knownGrantExpiresAt, err, "")
+		}
+		knownGrantExpiresAt = dc.grantExpiresAt
+
+		// Re-read the Node and recheck migration proof and launchers after
+		// minting, immediately before sending the cordon patch.
+		postCtx, cancelPost, err := r.stepCallContext(ctx, 0, time.Time{}, dc.grantExpiresAt)
+		if err != nil {
 			return err
 		}
+		n, err = r.getBoundNode(postCtx, st)
+		if err != nil {
+			cancelPost()
+			return r.classifyStepErr(ctx, postCtx, time.Time{}, dc.grantExpiresAt, err, "")
+		}
+		_, postMarked := cordonMarker(n)
+		if postMarked || n.Spec.Unschedulable {
+			cancelPost()
+			continue
+		}
+		if err := r.checkCordonPreconditions(postCtx, u, st, n.Name); err != nil {
+			cancelPost()
+			return r.classifyStepErr(ctx, postCtx, time.Time{}, dc.grantExpiresAt, err, "")
+		}
+		cancelPost()
+
 		patch, err := cordonPatch(n, st.Marker)
 		if err != nil {
 			return err
@@ -848,9 +1181,10 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade) err
 					if gErr == nil {
 						afterMarker, afterMarked := cordonMarker(after)
 						if afterMarked && afterMarker == st.Marker && after.Spec.Unschedulable {
-							now := metav1.NewTime(r.now())
-							st.CordonedAt = &now
-							return r.setStep(ctx, u, v1alpha1.TalosNodeMaintenanceStepDrain, "cordoned with marker "+st.Marker+"; draining")
+							return r.setStepBounded(ctx, u, time.Time{}, dc.grantExpiresAt, v1alpha1.TalosNodeMaintenanceStepDrain, "cordoned with marker "+st.Marker+"; draining", "", func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+								now := metav1.NewTime(r.now())
+								s.CordonedAt = &now
+							})
 						}
 						if !afterMarked && !after.Spec.Unschedulable {
 							return stopWithRecovery(
@@ -861,7 +1195,7 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade) err
 					}
 				}
 				return stopWithRecovery(
-					fmt.Sprintf("the cordon outcome is unknown; verify whether the node is cordoned and remove annotation %s if present", v1alpha1.TalosMaintenanceCordonAnnotation),
+					fmt.Sprintf("the cordon outcome is unknown; verify the node, uncordon it by hand if it is cordoned, and then remove annotation %s if present to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation),
 					"cordon Node %s: %v", n.Name, err,
 				)
 			}
@@ -875,6 +1209,7 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade) err
 // the cordoned node until none is left.
 func (r *Reconciler) nmDrain(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
 	timeout := auth.cfg.NodeMaintenance.EffectiveDrainTimeout()
+	knownGrantExpiresAt := auth.expiresAt
 	var dc *drainClient
 	var lastPendingCount int
 	var lastPendingPods string
@@ -891,15 +1226,16 @@ func (r *Reconciler) nmDrain(ctx context.Context, u *v1alpha1.TalosUpgrade, auth
 		if !r.now().Before(deadline) {
 			return stopf("%s", timeoutMsg)
 		}
-		authCtx, cancelAuth, err := r.stepCallContext(ctx, 0, deadline, time.Time{})
+		authCtx, cancelAuth, err := r.stepCallContext(ctx, 0, deadline, knownGrantExpiresAt)
 		if err != nil {
-			return r.classifyStepErr(ctx, nil, deadline, time.Time{}, err, timeoutMsg)
+			return r.classifyStepErr(ctx, nil, deadline, knownGrantExpiresAt, err, timeoutMsg)
 		}
 		live, err := r.verifyLiveAuthorization(authCtx, u)
 		cancelAuth()
 		if err != nil {
-			return r.classifyStepErr(ctx, authCtx, deadline, time.Time{}, err, timeoutMsg)
+			return r.classifyStepErr(ctx, authCtx, deadline, knownGrantExpiresAt, err, timeoutMsg)
 		}
+		knownGrantExpiresAt = live.expiresAt
 		stepCtx, cancelStep, err := r.stepCallContext(ctx, 0, deadline, live.expiresAt)
 		if err != nil {
 			return r.classifyStepErr(ctx, nil, deadline, live.expiresAt, err, timeoutMsg)
@@ -962,7 +1298,7 @@ func (r *Reconciler) nmDrainIter(
 		return false, 0, "", stopf("%s", timeoutMsg)
 	}
 	if pendingCount == 0 {
-		return true, 0, "", r.setStep(ctx, u, v1alpha1.TalosNodeMaintenanceStepWindow, "drained; waiting for the Window predicate")
+		return true, 0, "", r.setStepBounded(ctx, u, deadline, live.expiresAt, v1alpha1.TalosNodeMaintenanceStepWindow, "drained; waiting for the Window predicate", timeoutMsg, nil)
 	}
 	var blocked []string
 	timedOut := false
@@ -977,7 +1313,8 @@ func (r *Reconciler) nmDrainIter(
 			timedOut = true
 			break
 		}
-		// Verify live authorization and the run's cordon before every eviction.
+		// Verify live authorization and the run's cordon before every eviction,
+		// and recheck the exact cordon after minting or refreshing the drain client.
 		evAuth, err := r.verifyLiveAuthorization(stepCtx, u)
 		if err != nil {
 			return false, pendingCount, pendingPods, r.classifyStepErr(ctx, stepCtx, deadline, live.expiresAt, err, timeoutMsg)
@@ -998,9 +1335,17 @@ func (r *Reconciler) nmDrainIter(
 			cancelEv()
 			return false, pendingCount, pendingPods, r.classifyStepErr(ctx, evCtx, deadline, evAuth.expiresAt, err, timeoutMsg)
 		}
+		grantExp := evAuth.expiresAt
+		if *dc != nil && !(*dc).grantExpiresAt.IsZero() && (*dc).grantExpiresAt.Before(grantExp) {
+			grantExp = (*dc).grantExpiresAt
+		}
+		if err := r.checkOwnCordon(evCtx, st); err != nil {
+			cancelEv()
+			return false, pendingCount, pendingPods, r.classifyStepErr(ctx, evCtx, deadline, grantExp, err, timeoutMsg)
+		}
 		cancelEv()
 		p := &plan.evict[i]
-		wctx, cancel, err := r.stepCallContext(ctx, kubeWriteTimeout, deadline, evAuth.expiresAt)
+		wctx, cancel, err := r.stepCallContext(ctx, kubeWriteTimeout, deadline, grantExp)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				timedOut = true
@@ -1011,7 +1356,7 @@ func (r *Reconciler) nmDrainIter(
 		err = evictPod(wctx, *dc, p)
 		wTimedOut := errors.Is(wctx.Err(), context.DeadlineExceeded)
 		cancel()
-		if err != nil && !r.now().Before(evAuth.expiresAt) && errors.Is(err, context.DeadlineExceeded) {
+		if err != nil && !r.now().Before(grantExp) && errors.Is(err, context.DeadlineExceeded) {
 			return false, pendingCount, pendingPods, fmt.Errorf("%w: grant expired during eviction of %s/%s: %w", errRequestCancelled, p.Namespace, p.Name, err)
 		}
 		switch {
@@ -1027,7 +1372,7 @@ func (r *Reconciler) nmDrainIter(
 		if err := ctx.Err(); err != nil {
 			return false, pendingCount, pendingPods, err
 		}
-		if !r.now().Before(evAuth.expiresAt) {
+		if !r.now().Before(grantExp) {
 			return false, pendingCount, pendingPods, fmt.Errorf("%w: AccessRequest grant expired", errRequestCancelled)
 		}
 		if wTimedOut && !r.now().Before(deadline) {
@@ -1042,7 +1387,7 @@ func (r *Reconciler) nmDrainIter(
 	if len(blocked) > 0 {
 		msg += "; waiting on " + strings.Join(blocked, ", ")
 	}
-	if err := r.noteStep(ctx, u, msg); err != nil {
+	if err := r.noteStepBounded(ctx, u, deadline, live.expiresAt, msg, timeoutMsg); err != nil {
 		return false, pendingCount, pendingPods, err
 	}
 	if err := r.sleepStep(ctx, deadline, live.expiresAt); err != nil {
@@ -1076,7 +1421,8 @@ func (r *Reconciler) checkOwnCordon(ctx context.Context, st *v1alpha1.TalosNodeM
 
 // nmWaitPredicate evaluates a predicate until it passes or timeout runs out,
 // then moves to next.
-func (r *Reconciler) nmWaitPredicate(ctx context.Context, u *v1alpha1.TalosUpgrade, name v1alpha1.TalosMaintenancePredicateName, timeout time.Duration, next v1alpha1.TalosNodeMaintenanceStep) error {
+func (r *Reconciler) nmWaitPredicate(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, name v1alpha1.TalosMaintenancePredicateName, timeout time.Duration, next v1alpha1.TalosNodeMaintenanceStep) error {
+	knownGrantExpiresAt := auth.expiresAt
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1087,15 +1433,16 @@ func (r *Reconciler) nmWaitPredicate(ctx context.Context, u *v1alpha1.TalosUpgra
 		if !r.now().Before(deadline) {
 			return stopf("%s", timeoutMsg)
 		}
-		authCtx, cancelAuth, err := r.stepCallContext(ctx, 0, deadline, time.Time{})
+		authCtx, cancelAuth, err := r.stepCallContext(ctx, 0, deadline, knownGrantExpiresAt)
 		if err != nil {
-			return r.classifyStepErr(ctx, nil, deadline, time.Time{}, err, timeoutMsg)
+			return r.classifyStepErr(ctx, nil, deadline, knownGrantExpiresAt, err, timeoutMsg)
 		}
 		live, err := r.verifyLiveAuthorization(authCtx, u)
 		cancelAuth()
 		if err != nil {
-			return r.classifyStepErr(ctx, authCtx, deadline, time.Time{}, err, timeoutMsg)
+			return r.classifyStepErr(ctx, authCtx, deadline, knownGrantExpiresAt, err, timeoutMsg)
 		}
+		knownGrantExpiresAt = live.expiresAt
 		stepCtx, cancelStep, err := r.stepCallContext(ctx, 0, deadline, live.expiresAt)
 		if err != nil {
 			return r.classifyStepErr(ctx, nil, deadline, live.expiresAt, err, timeoutMsg)
@@ -1148,13 +1495,14 @@ func (r *Reconciler) nmWaitPredicate(ctx context.Context, u *v1alpha1.TalosUpgra
 			if len(v.attested) > 0 {
 				msg += "; requester attests " + strings.Join(v.attested, ", ")
 			}
-			if next == v1alpha1.TalosNodeMaintenanceStepDone {
-				now := metav1.NewTime(r.now())
-				st.DoneAt = &now
-			}
-			return r.setStep(ctx, u, next, msg)
+			return r.setStepBounded(ctx, u, deadline, live.expiresAt, next, msg, timeoutMsg, func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+				if next == v1alpha1.TalosNodeMaintenanceStepDone {
+					now := metav1.NewTime(r.now())
+					s.DoneAt = &now
+				}
+			})
 		}
-		if err := r.noteStep(ctx, u, fmt.Sprintf("waiting for %s: failing %s", name, strings.Join(v.failing, ", "))); err != nil {
+		if err := r.noteStepBounded(ctx, u, deadline, live.expiresAt, fmt.Sprintf("waiting for %s: failing %s", name, strings.Join(v.failing, ", ")), timeoutMsg); err != nil {
 			return err
 		}
 		if err := r.sleepStep(ctx, deadline, live.expiresAt); err != nil {
@@ -1228,20 +1576,24 @@ func (r *Reconciler) checkPeerServices(ctx context.Context, u *v1alpha1.TalosUpg
 
 // nmDispatch is step 5: the existing fenced Reboot or UpgradeOS dispatch and
 // boot proof, with beforeNodeMaintenanceDispatch run right before the fence.
-func (r *Reconciler) nmDispatch(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+func (r *Reconciler) nmDispatch(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
+	dispatchCtx, cancel, err := r.stepCallContext(ctx, 0, time.Time{}, auth.expiresAt)
+	if err != nil {
+		return err
+	}
+	defer cancel()
 	spec := u.Spec.NodeMaintenance
 	mode := nodeMaintenanceRebootMode(spec)
-	var err error
 	switch spec.Action {
 	case v1alpha1.TalosNodeMaintenanceReboot:
-		err = r.rebootNode(ctx, u, 0, mode)
+		err = r.rebootNode(dispatchCtx, u, 0, mode)
 	case v1alpha1.TalosNodeMaintenanceUpgradeOS:
 		targetVer, vErr := talos.ExtractInstallerImageVersion(spec.UpgradeOS.Image)
 		if vErr != nil {
 			return fmt.Errorf("%w: %w", errValidationFailed, vErr)
 		}
 		u.Status.TargetVersion = targetVer.String()
-		err = r.upgradeOSNode(ctx, u, 0, spec.UpgradeOS.Image, targetVer, mode)
+		err = r.upgradeOSNode(dispatchCtx, u, 0, spec.UpgradeOS.Image, targetVer, mode)
 	default:
 		return fmt.Errorf("%w: unsupported NodeMaintenance action %q", errValidationFailed, spec.Action)
 	}
@@ -1251,7 +1603,7 @@ func (r *Reconciler) nmDispatch(ctx context.Context, u *v1alpha1.TalosUpgrade) e
 	if !bootVerified(&u.Status.Nodes[0]) {
 		return stopf("the dispatch returned without a verified boot")
 	}
-	return r.setStep(ctx, u, v1alpha1.TalosNodeMaintenanceStepSafeToUncordon, "boot verified; waiting for SafeToUncordon")
+	return r.setStepBounded(ctx, u, time.Time{}, auth.expiresAt, v1alpha1.TalosNodeMaintenanceStepSafeToUncordon, "boot verified; waiting for SafeToUncordon", "", nil)
 }
 
 func nodeMaintenanceRebootMode(spec *v1alpha1.TalosNodeMaintenanceSpec) v1alpha1.TalosRebootMode {
@@ -1309,37 +1661,50 @@ func (r *Reconciler) beforeNodeMaintenanceDispatch(ctx context.Context, u *v1alp
 }
 
 // nmUncordon is step 7.
-func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
 	st := nmNode(u)
+	knownGrantExpiresAt := auth.expiresAt
 	var lastErr error
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n, err := r.getBoundNode(ctx, st)
+		iterCtx, cancelIter, err := r.stepCallContext(ctx, 0, time.Time{}, knownGrantExpiresAt)
 		if err != nil {
 			return err
+		}
+		n, err := r.getBoundNode(iterCtx, st)
+		if err != nil {
+			cancelIter()
+			return r.classifyStepErr(ctx, iterCtx, time.Time{}, knownGrantExpiresAt, err, "")
 		}
 		marker, marked := cordonMarker(n)
 		switch {
 		case !marked && !n.Spec.Unschedulable:
-			now := metav1.NewTime(r.now())
-			st.UncordonedAt = &now
-			return r.setStep(ctx, u, v1alpha1.TalosNodeMaintenanceStepRestored, "uncordoned; waiting for the Restored predicate")
+			cancelIter()
+			return r.setStepBounded(ctx, u, time.Time{}, knownGrantExpiresAt, v1alpha1.TalosNodeMaintenanceStepRestored, "uncordoned; waiting for the Restored predicate", "", func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+				now := metav1.NewTime(r.now())
+				s.UncordonedAt = &now
+			})
 		case marked && marker != st.Marker:
+			cancelIter()
 			return stopf("Node %s carries the maintenance cordon marker of TalosUpgrade UID %q", n.Name, marker)
 		case !marked:
+			cancelIter()
 			return stopf("Node %s lost this run's marker but stays cordoned: changed outside the run", n.Name)
 		case !n.Spec.Unschedulable:
+			cancelIter()
 			return stopWithRecovery(
 				fmt.Sprintf("the node rebooted and is already schedulable, but still carries %s; verify its health and remove that annotation before another disruption", v1alpha1.TalosMaintenanceCordonAnnotation),
 				"Node %s was uncordoned outside the run but keeps its marker", n.Name,
 			)
 		}
 		if attempt > maxNodePatchAttempts {
+			cancelIter()
 			return stopf("Node %s kept changing; uncordon gave up after %d attempts: %v", n.Name, maxNodePatchAttempts, lastErr)
 		}
-		dc, err := r.mintNodeDrainClient(ctx, u, v1alpha1.TalosNodeMaintenanceStepUncordon)
+		dc, err := r.mintNodeDrainClient(iterCtx, u, v1alpha1.TalosNodeMaintenanceStepUncordon)
+		cancelIter()
 		if err != nil {
 			if errors.Is(err, errNodeMaintenanceStop) {
 				return stopWithRecovery(
@@ -1347,8 +1712,9 @@ func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade) e
 					"%s", strings.TrimPrefix(err.Error(), errNodeMaintenanceStop.Error()+": "),
 				)
 			}
-			return err
+			return r.classifyStepErr(ctx, iterCtx, time.Time{}, knownGrantExpiresAt, err, "")
 		}
+		knownGrantExpiresAt = dc.grantExpiresAt
 		patch, err := uncordonPatch(n, st.Marker)
 		if err != nil {
 			return err
@@ -1372,9 +1738,10 @@ func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade) e
 					if gErr == nil {
 						afterMarker, afterMarked := cordonMarker(after)
 						if !afterMarked && !after.Spec.Unschedulable {
-							now := metav1.NewTime(r.now())
-							st.UncordonedAt = &now
-							return r.setStep(ctx, u, v1alpha1.TalosNodeMaintenanceStepRestored, "uncordoned; waiting for the Restored predicate")
+							return r.setStepBounded(ctx, u, time.Time{}, dc.grantExpiresAt, v1alpha1.TalosNodeMaintenanceStepRestored, "uncordoned; waiting for the Restored predicate", "", func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+								now := metav1.NewTime(r.now())
+								s.UncordonedAt = &now
+							})
 						}
 						if afterMarked && afterMarker == st.Marker && after.Spec.Unschedulable {
 							return stopWithRecovery(
@@ -1385,7 +1752,7 @@ func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade) e
 					}
 				}
 				return stopWithRecovery(
-					fmt.Sprintf("the node rebooted and the uncordon outcome is unknown; verify whether it is schedulable and remove annotation %s if present", v1alpha1.TalosMaintenanceCordonAnnotation),
+					fmt.Sprintf("the node rebooted and the uncordon outcome is unknown; verify its health, uncordon it by hand if still cordoned, and then remove annotation %s if present to unlock other disruptions", v1alpha1.TalosMaintenanceCordonAnnotation),
 					"uncordon Node %s: %v", n.Name, err,
 				)
 			}

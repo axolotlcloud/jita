@@ -139,11 +139,13 @@ func TestNodeMaintenanceKillSwitchStopsRunsStatusOnly(t *testing.T) {
 	fenced.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseRebooting, DispatchedAt: &now}}
 	done := mk("done", v1alpha1.TalosUpgradePhaseSucceeded)
 	cancelled := mk("cancelled", v1alpha1.TalosUpgradePhaseCancelled)
-	// A deleted run keeps a fence for ClearFence. Unfenced, it ends and loses
-	// its finalizer (TestNodeMaintenanceEnvtest "deleting run").
+	// A deleted, fenced Running run ends Cancelled with ClearFence/cordon
+	// recovery instructions and keeps its finalizer and fence for ClearFence.
+	// Unfenced, it ends and loses its finalizer (TestNodeMaintenanceEnvtest "deleting run").
 	deleting := mk("deleting", v1alpha1.TalosUpgradePhaseRunning)
 	deleting.DeletionTimestamp = &now
 	deleting.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseRebooting, DispatchedAt: &now}}
+	deleting.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDispatch}}}
 	// NodeMaintenance never touches the legacy finalizer.
 	legacy := mk("legacy", v1alpha1.TalosUpgradePhaseFailed)
 	legacy.Finalizers = []string{TalosUpgradeFinalizer}
@@ -152,14 +154,14 @@ func TestNodeMaintenanceKillSwitchStopsRunsStatusOnly(t *testing.T) {
 	dispatched := mk("dispatched", v1alpha1.TalosUpgradePhaseRunning)
 	dispatched.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseRebooting, DispatchedAt: &now}}
 	dispatched.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDispatch}}}
-	untouched := []*v1alpha1.TalosUpgrade{fenced, done, cancelled, deleting, legacy}
+	untouched := []*v1alpha1.TalosUpgrade{fenced, done, cancelled, legacy}
 	stopped := []*v1alpha1.TalosUpgrade{running, dispatched}
 	// A terminal run without a fence keeps nothing: its own finalizer goes,
 	// and nothing else about it changes.
 	released := map[string]bool{"done": true, "cancelled": true}
 
 	var cobjs []client.Object
-	all := append(slices.Clone(untouched), stopped...)
+	all := append(append(slices.Clone(untouched), stopped...), deleting)
 	for _, o := range all {
 		cobjs = append(cobjs, o.DeepCopy())
 	}
@@ -200,6 +202,15 @@ func TestNodeMaintenanceKillSwitchStopsRunsStatusOnly(t *testing.T) {
 		if len(o.Status.Nodes) > 0 && (len(g.Status.Nodes) == 0 || g.Status.Nodes[0].DispatchedAt == nil || !talos.HasActiveFence(&g)) {
 			t.Errorf("%s: the stop dropped the dispatch fence: %+v", o.Name, g.Status.Nodes)
 		}
+	}
+	gd := got[deleting.Name]
+	if gd.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled ||
+		!strings.Contains(gd.Status.Message, "ClearFence") ||
+		!strings.Contains(gd.Status.Message, v1alpha1.TalosMaintenanceCordonAnnotation) {
+		t.Errorf("deleting: phase %s message %q", gd.Status.Phase, gd.Status.Message)
+	}
+	if !slices.Equal(gd.Finalizers, deleting.Finalizers) || !talos.HasActiveFence(&gd) {
+		t.Errorf("deleting: finalizers %v fence %v", gd.Finalizers, talos.HasActiveFence(&gd))
 	}
 	if roles := cluster.rolesUsed(); len(roles) != 0 {
 		t.Fatalf("the kill switch minted Talos clients: %v", roles)

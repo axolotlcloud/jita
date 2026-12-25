@@ -1037,6 +1037,13 @@ spec:
                         cordonedAt:
                           format: date-time
                           type: string
+                        dispatchBounces:
+                          description: |-
+                            DispatchBounces counts how many times Dispatch returned to Drain because
+                            an evictable Pod landed on the cordoned node after the drain.
+                          format: int32
+                          minimum: 0
+                          type: integer
                         doneAt:
                           description: DoneAt is when the node reached step Done.
                           format: date-time
@@ -1100,6 +1107,19 @@ spec:
                               TalosNodeMaintenanceVMI identifies a VirtualMachineInstance that preflight
                               saw on the target node and Step 2 must verify migrated off it before Cordon.
                             properties:
+                              migratedAt:
+                                description: |-
+                                  MigratedAt is when this run verified this VMI's migration completed off
+                                  the target node.
+                                format: date-time
+                                type: string
+                              migrationStartedAt:
+                                description: |-
+                                  MigrationStartedAt is when this run first allocated a migration budget
+                                  for this VMI. It is persisted before creating the migration and reused
+                                  when that attempt is retried or adopted after a restart.
+                                format: date-time
+                                type: string
                               name:
                                 maxLength: 253
                                 type: string

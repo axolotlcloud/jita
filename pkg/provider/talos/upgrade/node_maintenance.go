@@ -100,13 +100,14 @@ func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.Talo
 		return ctrl.Result{}, nil
 	}
 	if !u.DeletionTimestamp.IsZero() {
-		// A deleted run that holds its finalizer but no fence ends Cancelled,
-		// then drops the finalizer: the policy keeps it
-		// while non-terminal, so leaving it would strand the object. Nothing is
-		// dispatched or undone; a fenced run and any cordon marker stay.
-		if controllerutil.ContainsFinalizer(u, MaintenanceFinalizer) && !talos.HasActiveFence(u) {
-			log.FromContext(ctx).Info("ending a deleted, unfenced NodeMaintenance run before removing its finalizer; node maintenance is disabled",
-				"name", u.Name, "namespace", u.Namespace, "phase", u.Status.Phase)
+		// A deleted run that holds its finalizer ends Cancelled (or Succeeded
+		// if all work already finished), then drops the finalizer only when
+		// unfenced: the policy keeps MaintenanceFinalizer while non-terminal
+		// or fenced. Nothing is dispatched or undone; a fenced run keeps its
+		// fence and finalizer and records ClearFence/cordon recovery instructions.
+		if controllerutil.ContainsFinalizer(u, MaintenanceFinalizer) {
+			log.FromContext(ctx).Info("ending a deleted NodeMaintenance run while node maintenance is disabled",
+				"name", u.Name, "namespace", u.Namespace, "phase", u.Status.Phase, "fenced", talos.HasActiveFence(u))
 			return r.reconcileDeleting(ctx, u)
 		}
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
