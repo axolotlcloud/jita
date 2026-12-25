@@ -662,3 +662,88 @@ func TestRollbackBootLineageInvalidOperationWithheld(t *testing.T) {
 		t.Fatalf("logs leaked invalid lineage operation:\n%s", logs.String())
 	}
 }
+
+// TestTerminalFailureDoesNotRepublishLegacyFailedNodeMessage covers R3 Blocker 2:
+// if a TalosUpgrade already carries a legacy unsanitized Failed node message
+// from a prior attempt and a subsequent dry-run fails cluster-health preflight,
+// terminalization renders the current attempt's error and never copies the
+// stored node message into status.message or the completion condition.
+func TestTerminalFailureDoesNotRepublishLegacyFailedNodeMessage(t *testing.T) {
+	legacyCanary := "LEGACY-NODE-" + sinkCanary
+	r := &Reconciler{}
+	ctx := r.withSourceErrors(context.Background())
+	u := &v1alpha1.TalosUpgrade{
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Operation: v1alpha1.TalosOperationUpgradeK8s,
+			UpgradeK8s: &v1alpha1.TalosUpgradeK8sSpec{
+				ToVersion: "v1.33.1",
+				DryRun:    true,
+			},
+		},
+		Status: v1alpha1.TalosUpgradeStatus{
+			Phase: v1alpha1.TalosUpgradePhaseRunning,
+			Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+				Name:    "cp-1",
+				Phase:   v1alpha1.TalosNodePhaseFailed,
+				Message: "raw UpgradeK8s failure: " + legacyCanary,
+			}},
+		},
+	}
+	preflightErr := fmt.Errorf("etcd health check failed: %w", status.Error(codes.Unavailable, "dial "+sinkCanary))
+	msg := terminalFailureText(ctx, u, preflightErr)
+	if strings.Contains(msg, legacyCanary) {
+		t.Fatalf("terminalFailureText republished legacy node message: %q", msg)
+	}
+	if strings.Contains(msg, sinkCanary) {
+		t.Fatalf("terminalFailureText leaked current error detail: %q", msg)
+	}
+	if msg != "etcd health check failed: grpc Unavailable" {
+		t.Fatalf("terminalFailureText = %q, want %q", msg, "etcd health check failed: grpc Unavailable")
+	}
+}
+
+type errNodeListReader struct {
+	client.Reader
+	err error
+}
+
+func (e errNodeListReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return e.err
+}
+
+// TestKubernetesReadErrorsRecordedAtPreflightSinks covers R3 Blocker 3: a plain
+// Go decode error returned by client.Reader.List (such as apimachinery's
+// invalid apiVersion error) is recorded by r.reader() and replaced with
+// redact.Withheld at both ordinary and Rollback preflight status sinks without
+// altering the returned error.
+func TestKubernetesReadErrorsRecordedAtPreflightSinks(t *testing.T) {
+	decodeErr := fmt.Errorf("unexpected GroupVersion string: %q", "v1/bad/"+sinkCanary)
+	rec := &Reconciler{
+		APIReader: errNodeListReader{err: decodeErr},
+	}
+	ctx := rec.withSourceErrors(context.Background())
+
+	err := rec.checkK8sNodesReady(ctx, map[string]string{"cp-1": "10.0.0.1:50000"})
+	if err == nil || !strings.Contains(err.Error(), sinkCanary) {
+		t.Fatalf("checkK8sNodesReady error = %v, want original decode error preserved", err)
+	}
+	pub := failureText(ctx, "pre-flight cluster health check", "", err)
+	if strings.Contains(pub, sinkCanary) {
+		t.Fatalf("ordinary preflight status leaked reader decode error: %q", pub)
+	}
+	if pub != "list Kubernetes nodes for health check: "+redact.Withheld {
+		t.Fatalf("ordinary preflight status = %q", pub)
+	}
+
+	_, _, rbErr := rec.checkRollbackK8sNodesReady(ctx, "cp-1", "10.0.0.1:50000", "10.0.0.1:50000", map[string]string{"cp-2": "10.0.0.2:50000"})
+	if rbErr == nil || !strings.Contains(rbErr.Error(), sinkCanary) {
+		t.Fatalf("checkRollbackK8sNodesReady error = %v, want original decode error preserved", rbErr)
+	}
+	rbPub := failureText(ctx, "rollback pre-flight check", "cp-1", rbErr)
+	if strings.Contains(rbPub, sinkCanary) {
+		t.Fatalf("rollback preflight status leaked reader decode error: %q", rbPub)
+	}
+	if rbPub != "list Kubernetes nodes for rollback health check: "+redact.Withheld {
+		t.Fatalf("rollback preflight status = %q", rbPub)
+	}
+}

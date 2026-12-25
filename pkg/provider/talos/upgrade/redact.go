@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/redact"
@@ -66,7 +67,9 @@ func nodeTarget(nodeName string) string {
 // remains, op and the node label say what failed.
 func failureText(ctx context.Context, op, nodeName string, err error) string {
 	rec := sourceErrorsFrom(ctx)
-	return truncateMessage(redact.Scrub(redact.Text(op, nodeTarget(nodeName), err, rec.opaque), rec.taintedValues()))
+	msg := truncateMessage(redact.Scrub(redact.Text(op, nodeTarget(nodeName), err, rec.opaque), rec.taintedValues()))
+	rec.markPublished(msg)
+	return msg
 }
 
 // policyText is the status form of an authorization outcome; it is
@@ -115,17 +118,33 @@ func cancelledText(ctx context.Context, u *v1alpha1.TalosUpgrade, err error) str
 	return failureText(ctx, string(u.Spec.Operation), "", err)
 }
 
-// terminalFailureText is the terminal message of a failed run. Main used the
-// returned error's text, which each node-failure path had also written to
-// that node's message, so the failed node's published message is reused, and
-// any other failure gets failureText.
+// terminalFailureText is the terminal message of a failed run. It reuses a
+// failed node's message only when that message was sanitized during the current
+// Reconcile attempt; otherwise it renders the current attempt's error at the
+// sink so a legacy stored failed-node message is never republished.
 func terminalFailureText(ctx context.Context, u *v1alpha1.TalosUpgrade, err error) string {
+	rec := sourceErrorsFrom(ctx)
 	for i := range u.Status.Nodes {
-		if n := &u.Status.Nodes[i]; n.Phase == v1alpha1.TalosNodePhaseFailed && n.Message != "" {
+		if n := &u.Status.Nodes[i]; n.Phase == v1alpha1.TalosNodePhaseFailed && n.Message != "" && rec.wasPublished(n.Message) {
 			return truncateMessage(n.Message)
 		}
 	}
-	return failureText(ctx, string(u.Spec.Operation), "", err)
+	return failureText(ctx, string(u.Spec.Operation), u.Status.CurrentNode, err)
+}
+
+// recordingReader wraps a Kubernetes client.Reader so every failed read is
+// recorded in ctx's sourceErrors by identity, ensuring plain decode errors
+// from client-go/apimachinery are treated as opaque at status sinks.
+type recordingReader struct {
+	inner client.Reader
+}
+
+func (r recordingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return sourceErrorsFrom(ctx).record(r.inner.Get(ctx, key, obj, opts...))
+}
+
+func (r recordingReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return sourceErrorsFrom(ctx).record(r.inner.List(ctx, list, opts...))
 }
 
 // maxSourceErrors bounds one Reconcile's record of Talos client errors. Past
@@ -143,6 +162,10 @@ type sourceErrors struct {
 	// string. jita formats some into its own errors, which Describe keeps,
 	// so failureText scrubs them.
 	tainted []string
+	// published holds sanitized messages produced during this Reconcile so
+	// terminalFailureText can reuse a failed node's step-specific message
+	// without ever republishing a legacy message persisted by a prior run.
+	published map[string]struct{}
 	// hook, when set, sees each recorded error; tests use it to check which
 	// refusal fired without reading error text from status.
 	hook func(error)
@@ -180,6 +203,30 @@ func (r *sourceErrors) record(err error) error {
 	}
 	r.errs = append(r.errs, err)
 	return err
+}
+
+func (r *sourceErrors) markPublished(msg string) {
+	if r == nil || msg == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.published == nil {
+		r.published = make(map[string]struct{})
+	}
+	if len(r.published) < maxSourceErrors {
+		r.published[msg] = struct{}{}
+	}
+}
+
+func (r *sourceErrors) wasPublished(msg string) bool {
+	if r == nil || msg == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.published[msg]
+	return ok
 }
 
 // opaque reports whether e is a recorded client error. Without a record, or

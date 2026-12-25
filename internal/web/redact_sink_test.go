@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -333,4 +335,39 @@ func TestApproverUIWithholdsStoredErrorsAndGrantConditions(t *testing.T) {
 			t.Fatalf("displayEtcdHealth(safe count) = %q", got)
 		}
 	})
+}
+
+// TestOIDCCallbackWithholdsUnrecognizedProviderError covers R3 Low 6: with
+// valid login state, an unrecognized OIDC callback error parameter is never
+// echoed into the HTTP 400 error page; a fixed message is rendered instead.
+func TestOIDCCallbackWithholdsUnrecognizedProviderError(t *testing.T) {
+	e := newTestEnv(t)
+	rr := e.get("/login?source="+testSource, nil)
+	if rr.Code != http.StatusFound {
+		t.Fatalf("login status = %d, want 302", rr.Code)
+	}
+	loc, err := url.Parse(rr.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := loc.Query().Get("state")
+	cbReq := httptest.NewRequest(
+		http.MethodGet,
+		"/callback/"+testSource+"?error="+url.QueryEscape("unrecognized_"+webCanary)+"&state="+url.QueryEscape(state),
+		nil,
+	)
+	for _, c := range rr.Result().Cookies() {
+		cbReq.AddCookie(c)
+	}
+	cbRes := e.do(cbReq)
+	if cbRes.Code != http.StatusBadRequest {
+		t.Fatalf("callback status = %d, want 400: %s", cbRes.Code, cbRes.Body.String())
+	}
+	body := cbRes.Body.String()
+	if strings.Contains(body, webCanary) {
+		t.Fatalf("callback error page echoed unrecognized provider error:\n%s", body)
+	}
+	if !strings.Contains(body, "The identity provider returned an error. Start again.") {
+		t.Fatalf("callback error page lacks fixed message:\n%s", body)
+	}
 }

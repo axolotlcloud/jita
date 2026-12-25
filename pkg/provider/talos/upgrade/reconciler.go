@@ -290,10 +290,14 @@ func (r *Reconciler) checkK8sNodes() bool {
 }
 
 func (r *Reconciler) reader() client.Reader {
+	inner := client.Reader(r.Client)
 	if r.APIReader != nil {
-		return r.APIReader
+		inner = r.APIReader
 	}
-	return r.Client
+	if inner == nil {
+		return nil
+	}
+	return recordingReader{inner: inner}
 }
 
 // Cancel marks a specific (TalosUpgrade UID, AccessRequest UID) binding as
@@ -3774,10 +3778,11 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		return fmt.Errorf("%w: %w", errStatusPersist, apiErr)
 	} else if lineageErr != nil {
 		msg := redact.Message("check Rollback boot lineage", "", lineageErr)
+		sourceErrorsFrom(ctx).markPublished(msg)
 		r.setPreFlightCondition(u, false, msg)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = msg
-		return r.persistFailure(ctx, u, lineageErr)
+		return r.persistFailure(ctx, u, sourceErrorsFrom(ctx).record(lineageErr))
 	}
 
 	// 1. Verify other nodes are healthy and etcd keeps quorum without this node
@@ -3936,10 +3941,11 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	}
 	if lineageErr != nil {
 		msg := redact.Message("record Rollback boot lineage", "", lineageErr)
+		sourceErrorsFrom(ctx).markPublished(msg)
 		r.setPreFlightCondition(u, false, msg)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = msg
-		return r.persistFailure(ctx, u, lineageErr)
+		return r.persistFailure(ctx, u, sourceErrorsFrom(ctx).record(lineageErr))
 	}
 
 	u.Status.Nodes[0].Endpoint = endpoint

@@ -482,8 +482,8 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		fail("bad_issuer", "Sign-in failed", "The authorization response is missing the expected issuer parameter.")
 		return
 	}
-	if e := q.Get("error"); e != "" {
-		fail("provider_error", "Sign-in didn't finish", "The identity provider returned: "+notify.Clean(e, 64)+".")
+	if q.Get("error") != "" {
+		fail("provider_error", "Sign-in didn't finish", "The identity provider returned an error. Start again.")
 		return
 	}
 	// Only failed code exchanges take tokens, so successful sign-ins are

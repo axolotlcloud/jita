@@ -743,8 +743,9 @@ func (r *AccessRequestReconciler) reconcileNew(ctx context.Context, ar *v1alpha1
 			if !errors.Is(err, provider.ErrRejected) {
 				return ctrl.Result{}, err
 			}
-			log.FromContext(ctx).Info("denying request that failed provider validation", "provider", p.Name(), "reason", redact.Policy("provider validation", p.Name(), err))
-			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", redact.Policy("provider validation", p.Name(), err))
+			msg := providerValidationMessage(p.Name(), err)
+			log.FromContext(ctx).Info("denying request that failed provider validation", "provider", p.Name(), "reason", msg)
+			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", msg)
 		}
 	}
 
@@ -802,8 +803,9 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 			if !errors.Is(err, provider.ErrRejected) {
 				return ctrl.Result{}, err
 			}
-			log.FromContext(ctx).Info("denying pending request that failed provider validation", "provider", p.Name(), "reason", redact.Policy("provider validation", p.Name(), err))
-			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", redact.Policy("provider validation", p.Name(), err))
+			msg := providerValidationMessage(p.Name(), err)
+			log.FromContext(ctx).Info("denying pending request that failed provider validation", "provider", p.Name(), "reason", msg)
+			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", msg)
 		}
 	}
 
@@ -1047,8 +1049,9 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		if !errors.Is(err, provider.ErrRejected) {
 			return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "provider validation failed; retrying before expiry")
 		}
-		logger.Info("denying approved request that failed provider validation", "provider", p.Name(), "reason", redact.Policy("provider validation", p.Name(), err))
-		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "ProviderValidationFailed", redact.Policy("provider validation", p.Name(), err))
+		msg := providerValidationMessage(p.Name(), err)
+		logger.Info("denying approved request that failed provider validation", "provider", p.Name(), "reason", msg)
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "ProviderValidationFailed", msg)
 	}
 
 	// Clean up any stale grant from a deleted request that reused this name,
@@ -1604,7 +1607,7 @@ func (r *AccessRequestReconciler) evaluateGrantedState(
 		return liveGrantCheck{
 			revokePhase:  v1alpha1.PhaseRevoked,
 			revokeReason: ReasonCatalogChanged,
-			revokeMsg:    redact.Policy("provider validation", p.Name(), err),
+			revokeMsg:    providerValidationMessage(p.Name(), err),
 		}
 	}
 
@@ -2155,6 +2158,28 @@ func auditBreakGlass(ctx context.Context, ar *v1alpha1.AccessRequest, event stri
 		}
 	}
 	log.FromContext(ctx).Info("BREAK-GLASS", attrs...)
+}
+
+// providerValidationMessage formats a provider.ErrRejected validation error
+// for logs and status conditions. Rollback and boot-lineage diagnostics can
+// quote malformed ConfigMap entries, so they use strict redact.Message
+// rendering instead of preserving plain Go error leaves.
+func providerValidationMessage(providerName string, err error) string {
+	if isStrictProviderValidationError(err) {
+		return redact.Message("provider validation", providerName, err)
+	}
+	return redact.Policy("provider validation", providerName, err)
+}
+
+func isStrictProviderValidationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "boot lineage") ||
+		strings.Contains(msg, "boot-entry dispatch") ||
+		strings.Contains(msg, "rollback") ||
+		strings.Contains(msg, "Rollback")
 }
 
 func setGrantedCondition(ar *v1alpha1.AccessRequest, status metav1.ConditionStatus, reason, message string) {
