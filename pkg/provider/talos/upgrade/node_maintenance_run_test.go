@@ -421,7 +421,7 @@ func TestNodeMaintenanceRebootRunsEverySteps(t *testing.T) {
 			t.Fatal("a Reboot run minted os:admin")
 		}
 	}
-	wantPreds := []v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceSafeToUncordon, v1alpha1.TalosMaintenanceRestored}
+	wantPreds := []v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceSafeToUncordon, v1alpha1.TalosMaintenanceRestored}
 	if !slices.Equal(e.predCalls, wantPreds) {
 		t.Fatalf("predicates = %v", e.predCalls)
 	}
@@ -806,6 +806,13 @@ func (e *nmEnv) seed(step v1alpha1.TalosNodeMaintenanceStep, cordoned bool, muta
 	}
 	u.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
 	u.Status.StartedAt = &started
+	if u.Status.ExpiresAt == nil {
+		var ar v1alpha1.AccessRequest
+		if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: u.Namespace, Name: u.Status.AccessRequestName}, &ar); err == nil && ar.Status.ExpiresAt != nil {
+			exp := *ar.Status.ExpiresAt
+			u.Status.ExpiresAt = &exp
+		}
+	}
 	u.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
 		Name: "cp-1", Endpoint: "10.0.0.1:50000", Phase: v1alpha1.TalosNodePhasePending,
 		PreBootID: "boot-1-cp1", NodeIdentity: "node-10.0.0.1", HardwareUUID: "uuid-10.0.0.1",
@@ -2637,9 +2644,9 @@ func TestNodeMaintenanceDeadlinePropagationAndBoundedTransitions(t *testing.T) {
 		if len(arGetDeadlines) < 2 {
 			t.Fatalf("expected at least 2 AccessRequest reads (outer + Cordon mint), got %d", len(arGetDeadlines))
 		}
-		// Every AccessRequest read after the initial outer reconcile auth
-		// (index >= 1) must have a deadline set.
-		for i := 1; i < len(arGetDeadlines); i++ {
+		// Every AccessRequest read on a resumed Running run — including the
+		// initial outer reconcile auth (index 0) — must have a deadline set.
+		for i := 0; i < len(arGetDeadlines); i++ {
 			if arGetDeadlines[i].IsZero() {
 				t.Fatalf("AccessRequest read #%d had no deadline", i)
 			}
@@ -2952,6 +2959,502 @@ func TestNodeMaintenanceRecoveryTextAccuracy(t *testing.T) {
 		}
 		if !strings.Contains(u.Status.Message, "verify its actual cordon state") {
 			t.Fatalf("message = %q", u.Status.Message)
+		}
+	})
+}
+
+// Round-4 Blocker 1: a conflicted, expiring Window transition must never
+// restore prevStatus onto the newer resourceVersion or overwrite a newer
+// worker's DispatchedAt fence with a recovery write.
+func TestNodeMaintenanceConflictedExpiringWindowDoesNotOverwriteFence(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.seed(v1alpha1.TalosNodeMaintenanceStepWindow, true, func(u *v1alpha1.TalosUpgrade) {
+		started := metav1.NewTime(e.clock().Add(-9*time.Minute - 59*time.Second))
+		dl := metav1.NewTime(e.clock().Add(time.Second))
+		u.Status.NodeMaintenance.Nodes[0].StepStartedAt = &started
+		u.Status.NodeMaintenance.Nodes[0].StepDeadline = &dl
+	})
+
+	var statusWrites int
+	var fencedAt metav1.Time
+	base := e.rec.Client
+	wrapped := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if subResourceName == "status" {
+				if tu, ok := obj.(*v1alpha1.TalosUpgrade); ok && tu.UID == e.tu.UID {
+					statusWrites++
+					if statusWrites == 1 {
+						// Simulate a newer leader advancing to Dispatch and
+						// persisting a DispatchedAt fence right before this
+						// stale Window -> Dispatch write lands, while the
+						// Window step clock expires.
+						var live v1alpha1.TalosUpgrade
+						if err := c.Get(context.Background(), client.ObjectKeyFromObject(tu), &live); err != nil {
+							return err
+						}
+						fencedAt = metav1.NewTime(e.clock())
+						live.Status.NodeMaintenance.Nodes[0].Step = v1alpha1.TalosNodeMaintenanceStepDispatch
+						live.Status.NodeMaintenance.Nodes[0].StepDeadline = nil
+						live.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseRebooting
+						live.Status.Nodes[0].DispatchedAt = &fencedAt
+						if err := c.Status().Update(context.Background(), &live); err != nil {
+							return err
+						}
+						e.advance(2 * time.Second)
+						return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("talosupgrades").GroupResource(), tu.Name, errors.New("stale resourceVersion"))
+					}
+				}
+			}
+			return c.Status().Update(ctx, obj, opts...)
+		},
+	})
+	e.rec.Client = wrapped
+	e.rec.APIReader = wrapped
+
+	res := e.reconcile()
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("expected requeue on stale status conflict, got %+v", res)
+	}
+	if statusWrites != 1 {
+		t.Fatalf("expected exactly 1 conflicted status write and 0 recovery writes, got %d", statusWrites)
+	}
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+		t.Fatalf("newer fenced run was terminalized: phase=%s message=%q", u.Status.Phase, u.Status.Message)
+	}
+	if nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDispatch {
+		t.Fatalf("newer step overwritten: step=%s", nmStep(u))
+	}
+	if u.Status.Nodes[0].DispatchedAt == nil || !u.Status.Nodes[0].DispatchedAt.Equal(&fencedAt) {
+		t.Fatalf("DispatchedAt fence was erased or mutated: got=%v want=%v", u.Status.Nodes[0].DispatchedAt, fencedAt)
+	}
+}
+
+// Round-4 Blocker 2: an unsent Dispatch must require a fresh, bounded Window
+// verdict before dispatching (for both Reboot and UpgradeOS), while fenced
+// recovery stays read-only.
+func TestNodeMaintenanceUnsentDispatchRequiresFreshWindow(t *testing.T) {
+	for _, action := range []v1alpha1.TalosNodeMaintenanceAction{
+		v1alpha1.TalosNodeMaintenanceReboot,
+		v1alpha1.TalosNodeMaintenanceUpgradeOS,
+	} {
+		t.Run(string(action)+" stops when saved Dispatch sees a now-failing Window", func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{action: action})
+			e.rec.predicateHook = func(_ context.Context, _ *v1alpha1.TalosUpgrade, name v1alpha1.TalosMaintenancePredicateName) (*v1alpha1.TalosMaintenancePredicate, error) {
+				if name == v1alpha1.TalosMaintenanceWindow {
+					return failingPredicate(name, "ceph-osd-down"), nil
+				}
+				return passingPredicate(name), nil
+			}
+			e.seed(v1alpha1.TalosNodeMaintenanceStepDispatch, true, func(u *v1alpha1.TalosUpgrade) {
+				passed := metav1.NewTime(e.clock().Add(-30 * time.Minute))
+				u.Status.NodeMaintenance.Nodes[0].LastGate = &v1alpha1.TalosNodeMaintenanceGateSummary{
+					Predicate:  v1alpha1.TalosMaintenanceWindow,
+					Passed:     true,
+					ObservedAt: passed,
+				}
+			})
+			e.reconcile()
+			u := e.get()
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDispatch {
+				t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+			}
+			if u.Status.Nodes[0].DispatchedAt != nil {
+				t.Fatalf("dispatch fence was written despite failing Window: %v", u.Status.Nodes[0].DispatchedAt)
+			}
+			if len(e.cluster.events) != 0 {
+				t.Fatalf("expected 0 Talos mutating RPCs when Window fails before dispatch, got %v", e.cluster.events)
+			}
+			if !strings.Contains(u.Status.Message, "Window no longer passes before dispatch") || !strings.Contains(u.Status.Message, "ceph-osd-down") {
+				t.Fatalf("message = %q", u.Status.Message)
+			}
+			if lg := u.Status.NodeMaintenance.Nodes[0].LastGate; lg == nil || lg.Predicate != v1alpha1.TalosMaintenanceWindow || lg.Passed {
+				t.Fatalf("LastGate was not updated with failing Window: %+v", lg)
+			}
+		})
+	}
+
+	t.Run("Fenced Dispatch recovery stays read-only and skips Window", func(t *testing.T) {
+		var windowCalls int
+		e := newNMEnv(t, nmOpts{})
+		e.rec.predicateHook = func(_ context.Context, _ *v1alpha1.TalosUpgrade, name v1alpha1.TalosMaintenancePredicateName) (*v1alpha1.TalosMaintenancePredicate, error) {
+			if name == v1alpha1.TalosMaintenanceWindow {
+				windowCalls++
+				return failingPredicate(name, "ceph-osd-down"), nil
+			}
+			return passingPredicate(name), nil
+		}
+		e.seed(v1alpha1.TalosNodeMaintenanceStepDispatch, true, func(u *v1alpha1.TalosUpgrade) {
+			now := metav1.NewTime(e.clock().Add(-time.Minute))
+			dl := metav1.NewTime(e.clock().Add(10 * time.Minute))
+			u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseWaitingForReady
+			u.Status.Nodes[0].DispatchedAt = &now
+			u.Status.Nodes[0].WaitDeadline = &dl
+		})
+		// Simulate the node having already rebooted with a new boot ID.
+		e.cluster.bootIDs["10.0.0.1:50000"] = "boot-after-reboot"
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("fenced recovery did not succeed: phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if windowCalls != 0 {
+			t.Fatalf("fenced recovery evaluated Window %d times; expected 0", windowCalls)
+		}
+		if len(e.cluster.events) != 0 {
+			t.Fatalf("fenced recovery sent mutating RPCs: %v", e.cluster.events)
+		}
+	})
+}
+
+// Round-4 Blocker 3: VMIM create must re-read the VMI AFTER the post-mint VMIM
+// list and reject a VMI whose source node changed or gained an in-progress
+// migrationState during that list.
+func TestNodeMaintenanceVMIMCreateRechecksSourceAfterFinalVMIMList(t *testing.T) {
+	t.Run("VMI moves off source during post-mint VMIM list", func(t *testing.T) {
+		vmi := vmiObj("devbox", "devbox", "cp-1", nil)
+		e := newNMEnv(t, nmOpts{extraObjs: []client.Object{vmi}})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, false, func(u *v1alpha1.TalosUpgrade) {
+			u.Status.NodeMaintenance.Nodes[0].MigrateVMIs = []v1alpha1.TalosNodeMaintenanceVMI{{
+				Namespace: "devbox",
+				Name:      "devbox",
+				UID:       vmi.GetUID(),
+			}}
+		})
+
+		var minted, mutatedDuringPostList bool
+		e.minter.onMint = func(_ context.Context, _, _ time.Time) error {
+			minted = true
+			return nil
+		}
+		base := e.rec.Client
+		wrapped := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				err := c.List(ctx, list, opts...)
+				if err == nil && minted && !mutatedDuringPostList {
+					if ul, ok := list.(*unstructured.UnstructuredList); ok && ul.GroupVersionKind().Kind == "VirtualMachineInstanceMigrationList" {
+						mutatedDuringPostList = true
+						var live unstructured.Unstructured
+						live.SetGroupVersionKind(gvkVMI)
+						if gErr := c.Get(context.Background(), client.ObjectKey{Namespace: "devbox", Name: "devbox"}, &live); gErr == nil {
+							_ = unstructured.SetNestedField(live.Object, "cp-2", "status", "nodeName")
+							_ = c.Update(context.Background(), &live)
+						}
+					}
+				}
+				return err
+			},
+		})
+		e.rec.Client = wrapped
+		e.rec.APIReader = wrapped
+
+		e.reconcile()
+		if !mutatedDuringPostList {
+			t.Fatal("expected post-mint VMIM list to be intercepted")
+		}
+		for _, w := range e.recorded() {
+			if strings.Contains(w, "VirtualMachineInstanceMigration") {
+				t.Fatalf("created VMIM after VMI moved during post-mint list: %v", e.recorded())
+			}
+		}
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if !strings.Contains(u.Status.Message, "moved off node cp-1") {
+			t.Fatalf("message = %q", u.Status.Message)
+		}
+	})
+
+	t.Run("VMI gains in-progress migrationState during post-mint VMIM list", func(t *testing.T) {
+		vmi := vmiObj("devbox", "devbox", "cp-1", nil)
+		e := newNMEnv(t, nmOpts{extraObjs: []client.Object{vmi}})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, false, func(u *v1alpha1.TalosUpgrade) {
+			u.Status.NodeMaintenance.Nodes[0].MigrateVMIs = []v1alpha1.TalosNodeMaintenanceVMI{{
+				Namespace: "devbox",
+				Name:      "devbox",
+				UID:       vmi.GetUID(),
+			}}
+		})
+
+		var minted, mutated bool
+		e.minter.onMint = func(_ context.Context, _, _ time.Time) error {
+			minted = true
+			return nil
+		}
+		base := e.rec.Client
+		wrapped := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				err := c.List(ctx, list, opts...)
+				if err == nil && minted && !mutated {
+					if ul, ok := list.(*unstructured.UnstructuredList); ok && ul.GroupVersionKind().Kind == "VirtualMachineInstanceMigrationList" {
+						mutated = true
+						var live unstructured.Unstructured
+						live.SetGroupVersionKind(gvkVMI)
+						if gErr := c.Get(context.Background(), client.ObjectKey{Namespace: "devbox", Name: "devbox"}, &live); gErr == nil {
+							_ = unstructured.SetNestedMap(live.Object, map[string]any{"migrationUid": "concurrent-mig", "completed": false, "failed": false}, "status", "migrationState")
+							_ = c.Update(context.Background(), &live)
+						}
+					}
+				}
+				return err
+			},
+		})
+		e.rec.Client = wrapped
+		e.rec.APIReader = wrapped
+
+		e.reconcile()
+		if !mutated {
+			t.Fatal("expected post-mint VMIM list to be intercepted")
+		}
+		for _, w := range e.recorded() {
+			if strings.Contains(w, "VirtualMachineInstanceMigration") {
+				t.Fatalf("created VMIM while VMI had in-progress migrationState: %v", e.recorded())
+			}
+		}
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(u.Status.Message, "in-progress migrationState") {
+			t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+		}
+	})
+}
+
+// Round-4 Blocker 4: resumed Running entry reads (first live authorization and
+// mutual exclusion) and errAwaitingValidation backoff must honor persisted
+// step and grant budgets.
+func TestNodeMaintenanceResumedEntryReadsAndValidationBackoffHonorPersistedBudgets(t *testing.T) {
+	t.Run("First outer auth and mutual exclusion list carry persisted step deadline", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepDrain, true, func(u *v1alpha1.TalosUpgrade) {
+			dl := metav1.NewTime(e.clock().Add(30 * time.Second))
+			u.Status.NodeMaintenance.Nodes[0].StepDeadline = &dl
+		})
+		var firstARDeadline, firstExclDeadline time.Time
+		base := e.rec.Client
+		wrapped := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*v1alpha1.AccessRequest); ok && firstARDeadline.IsZero() {
+					if d, has := ctx.Deadline(); has {
+						firstARDeadline = d
+					}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*v1alpha1.TalosUpgradeList); ok && firstExclDeadline.IsZero() {
+					if d, has := ctx.Deadline(); has {
+						firstExclDeadline = d
+					}
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+		e.rec.Client = wrapped
+		e.rec.APIReader = wrapped
+		e.reconcile()
+		if firstARDeadline.IsZero() || time.Until(firstARDeadline) > 35*time.Second {
+			t.Fatalf("first outer AccessRequest read not bounded by persisted StepDeadline: deadline=%v rem=%v", firstARDeadline, time.Until(firstARDeadline))
+		}
+		if firstExclDeadline.IsZero() || time.Until(firstExclDeadline) > 35*time.Second {
+			t.Fatalf("outer mutual exclusion TalosUpgrade list not bounded by persisted StepDeadline: deadline=%v rem=%v", firstExclDeadline, time.Until(firstExclDeadline))
+		}
+	})
+
+	t.Run("Stuck outer auth read stops on persisted step deadline", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepDrain, true, func(u *v1alpha1.TalosUpgrade) {
+			dl := metav1.NewTime(e.clock().Add(2 * time.Second))
+			u.Status.NodeMaintenance.Nodes[0].StepDeadline = &dl
+		})
+		base := e.rec.Client
+		wrapped := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*v1alpha1.AccessRequest); ok {
+					e.advance(5 * time.Second)
+					return context.DeadlineExceeded
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		e.rec.Client = wrapped
+		e.rec.APIReader = wrapped
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDrain {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if !strings.Contains(u.Status.Message, "stopped at step Drain") || !strings.Contains(u.Status.Message, "uncordon it by hand") {
+			t.Fatalf("message = %q", u.Status.Message)
+		}
+	})
+
+	t.Run("Repeated errAwaitingValidation stops once persisted step deadline elapses", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepDrain, true, func(u *v1alpha1.TalosUpgrade) {
+			dl := metav1.NewTime(e.clock().Add(5 * time.Second))
+			u.Status.NodeMaintenance.Nodes[0].StepDeadline = &dl
+		})
+		// Make the AccessCatalog unvalidated so verifyLiveAuthorization returns errAwaitingValidation.
+		var ac v1alpha1.AccessCatalog
+		if err := e.fc.Get(context.Background(), client.ObjectKey{Name: "default"}, &ac); err != nil {
+			t.Fatal(err)
+		}
+		ac.Generation++
+		if err := e.fc.Update(context.Background(), &ac); err != nil {
+			t.Fatal(err)
+		}
+
+		res := e.reconcile()
+		if res.RequeueAfter <= 0 || res.RequeueAfter > 5*time.Second {
+			t.Fatalf("expected bounded validation backoff <= 5s, got %v", res.RequeueAfter)
+		}
+		if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+			t.Fatalf("should still be Running before deadline: phase=%s", u.Status.Phase)
+		}
+
+		e.advance(6 * time.Second)
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDrain {
+			t.Fatalf("timed-out Drain did not stop during validation backoff: phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if !strings.Contains(u.Status.Message, "stopped at step Drain") {
+			t.Fatalf("message = %q", u.Status.Message)
+		}
+	})
+}
+
+// Round-4 nice-to-haves: Restored stop guidance, ClearFence surviving object
+// recovery guidance, and untracked completed VMIM not stranding the next VMI's
+// migration budget.
+func TestNodeMaintenanceRound4NiceToHaves(t *testing.T) {
+	t.Run("Restored stop instructs stopping the maintenance pass", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{})
+		e.rec.predicateHook = func(_ context.Context, _ *v1alpha1.TalosUpgrade, name v1alpha1.TalosMaintenancePredicateName) (*v1alpha1.TalosMaintenancePredicate, error) {
+			if name == v1alpha1.TalosMaintenanceRestored {
+				return failingPredicate(name, "ceph-degraded"), nil
+			}
+			return passingPredicate(name), nil
+		}
+		e.seed(v1alpha1.TalosNodeMaintenanceStepRestored, false, func(u *v1alpha1.TalosUpgrade) {
+			started := metav1.NewTime(e.clock().Add(-20 * time.Minute))
+			u.Status.NodeMaintenance.Nodes[0].StepStartedAt = &started
+		})
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepRestored {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if !strings.Contains(u.Status.Message, "stop the maintenance pass") || !strings.Contains(u.Status.Message, "do not start another disruption") {
+			t.Fatalf("message missing pass-stop instruction: %q", u.Status.Message)
+		}
+	})
+
+	t.Run("ClearFence status carries node and target-UID marker cleanup instructions", func(t *testing.T) {
+		endpoints := map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"}
+		e := newNMEnv(t, nmOpts{})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepDispatch, true, func(u *v1alpha1.TalosUpgrade) {
+			now := metav1.NewTime(e.clock())
+			u.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
+			u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+			u.Status.Nodes[0].DispatchedAt = &now
+			u.Status.Nodes[0].WaitDeadline = &metav1.Time{Time: now.Add(time.Hour)}
+		})
+		var ac v1alpha1.AccessCatalog
+		if err := e.fc.Get(context.Background(), client.ObjectKey{Name: "default"}, &ac); err != nil {
+			t.Fatal(err)
+		}
+		var sa corev1.ServiceAccount
+		if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: "agents", Name: "upgrader"}, &sa); err != nil {
+			t.Fatal(err)
+		}
+		gotCF := runApprovedClearFence(t, e.fc, &ac, &sa, e.rec, e.clock(), "cf-msg", "cf-msg-uid", "ar-cf-msg-uid", e.tu.Name, endpoints)
+		if gotCF.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("ClearFence phase=%s message=%q", gotCF.Status.Phase, gotCF.Status.Message)
+		}
+		for _, want := range []string{"cp-1", "uncordon it by hand", string(v1alpha1.TalosMaintenanceCordonAnnotation), string(e.tu.UID)} {
+			if !strings.Contains(gotCF.Status.Message, want) {
+				t.Fatalf("ClearFence message missing %q: %q", want, gotCF.Status.Message)
+			}
+		}
+	})
+
+	t.Run("Untracked completed VMIM records MigratedAt before next VMI", func(t *testing.T) {
+		cfg := nmRunGrantCfg()
+		nmCfg := cfg["nodeMaintenance"].(map[string]any)
+		nmCfg["allowedVMIs"] = []map[string]string{
+			{"namespace": "devbox", "name": "vm-a"},
+			{"namespace": "devbox", "name": "vm-b"},
+		}
+		nmCfg["migrationTimeout"] = "10m"
+
+		vmiA := vmiObj("devbox", "vm-a", "cp-2", func(m map[string]any) {
+			_ = unstructured.SetNestedMap(m, map[string]any{"migrationUid": "mig-a-uid", "completed": true, "failed": false}, "status", "migrationState")
+		})
+		vmiA.SetUID("vmi-uid-a")
+		vmiB := vmiObj("devbox", "vm-b", "cp-1", nil)
+		vmiB.SetUID("vmi-uid-b")
+
+		e := newNMEnv(t, nmOpts{grantCfg: cfg, extraObjs: []client.Object{vmiA, vmiB}})
+		migA := &unstructured.Unstructured{Object: map[string]any{
+			"metadata": map[string]any{
+				"namespace": "devbox",
+				"name":      NodeMaintenanceMigrationPrefix + "a",
+				"uid":       "mig-a-uid",
+				"labels":    map[string]any{NodeMaintenanceUIDLabel: string(e.tu.UID)},
+			},
+			"spec":   map[string]any{"vmiName": "vm-a"},
+			"status": map[string]any{"phase": "Succeeded"},
+		}}
+		migA.SetGroupVersionKind(gvkVMIM)
+		if err := e.fc.Create(context.Background(), migA); err != nil {
+			t.Fatal(err)
+		}
+
+		e.seed(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, false, func(u *v1alpha1.TalosUpgrade) {
+			// vm-a started 6m ago and finished while controller was down before
+			// trackMigration; vm-b will take another 6m (total 12m > 10m budget).
+			startedA := metav1.NewTime(e.clock().Add(-6 * time.Minute))
+			u.Status.NodeMaintenance.Nodes[0].StepStartedAt = &startedA
+			u.Status.NodeMaintenance.Nodes[0].MigrateVMIs = []v1alpha1.TalosNodeMaintenanceVMI{
+				{Namespace: "devbox", Name: "vm-a", UID: vmiA.GetUID(), MigrationStartedAt: &startedA},
+				{Namespace: "devbox", Name: "vm-b", UID: vmiB.GetUID()},
+			}
+		})
+		e.onCreate = func(obj client.Object) {
+			m, ok := obj.(*unstructured.Unstructured)
+			if !ok || m.GetKind() != "VirtualMachineInstanceMigration" {
+				return
+			}
+			e.advance(6 * time.Minute)
+			_ = unstructured.SetNestedField(m.Object, "Succeeded", "status", "phase")
+			_ = e.fc.Update(context.Background(), m)
+			var v unstructured.Unstructured
+			v.SetGroupVersionKind(gvkVMI)
+			if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: m.GetNamespace(), Name: vmimVMIName(m)}, &v); err == nil {
+				_ = unstructured.SetNestedField(v.Object, "cp-2", "status", "nodeName")
+				labels := v.GetLabels()
+				if labels == nil {
+					labels = map[string]string{}
+				}
+				labels["kubevirt.io/nodeName"] = "cp-2"
+				v.SetLabels(labels)
+				_ = unstructured.SetNestedMap(v.Object, map[string]any{
+					"migrationUid": string(m.GetUID()),
+					"completed":    true,
+					"failed":       false,
+				}, "status", "migrationState")
+				_ = e.fc.Update(context.Background(), &v)
+			}
+		}
+
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+			t.Fatalf("untracked completed VMIM stranded budget: phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if eA := findMigrateVMI(&u.Status.NodeMaintenance.Nodes[0], "devbox", "vm-a"); eA == nil || eA.MigratedAt == nil {
+			t.Fatalf("vm-a MigratedAt not recorded: %+v", eA)
 		}
 	})
 }
