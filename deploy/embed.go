@@ -10,5 +10,13 @@ import _ "embed"
 //go:embed providers/talos/validatingadmissionpolicy.yaml
 var TalosValidatingAdmissionPolicyYAML []byte
 
+// TalosNodeMaintenanceValidatingAdmissionPolicyYAML embeds the
+// jita-talos-node-drain policy and binding from the opt-in node-maintenance
+// overlay, which jita-talos-provider verifies before every NodeMaintenance
+// write step.
+//
+//go:embed providers/talos/node-maintenance/validatingadmissionpolicy.yaml
+var TalosNodeMaintenanceValidatingAdmissionPolicyYAML []byte
+
 //go:embed policy/validatingadmissionpolicy.yaml
 var ValidatingAdmissionPolicyYAML []byte

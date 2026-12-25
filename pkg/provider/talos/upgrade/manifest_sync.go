@@ -438,21 +438,48 @@ var (
 	shippedVAPErr      error
 )
 
+// shippedPolicyManifests are the embedded manifests that hold every policy
+// and binding the provider verifies by name.
+var shippedPolicyManifests = []struct {
+	name string
+	raw  []byte
+}{
+	{"deploy/providers/talos/validatingadmissionpolicy.yaml", deploy.TalosValidatingAdmissionPolicyYAML},
+	{"deploy/providers/talos/node-maintenance/validatingadmissionpolicy.yaml", deploy.TalosNodeMaintenanceValidatingAdmissionPolicyYAML},
+}
+
 // loadShippedPolicy returns the named ValidatingAdmissionPolicy and its
-// binding from the embedded Talos provider manifest.
+// binding from the embedded Talos provider manifests.
 func loadShippedPolicy(name string) (*admissionv1.ValidatingAdmissionPolicy, *admissionv1.ValidatingAdmissionPolicyBinding, error) {
 	shippedVAPOnce.Do(func() {
-		shippedVAPPolicies = map[string]*admissionv1.ValidatingAdmissionPolicy{}
-		shippedVAPBindings = map[string]*admissionv1.ValidatingAdmissionPolicyBinding{}
-		dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(deploy.TalosValidatingAdmissionPolicyYAML), 4096)
+		shippedVAPPolicies, shippedVAPBindings, shippedVAPErr = decodeShippedPolicies()
+	})
+	if shippedVAPErr != nil {
+		return nil, nil, shippedVAPErr
+	}
+	p, ok := shippedVAPPolicies[name]
+	if !ok {
+		return nil, nil, fmt.Errorf("embedded manifests do not contain ValidatingAdmissionPolicy %q", name)
+	}
+	b, ok := shippedVAPBindings[name]
+	if !ok {
+		return nil, nil, fmt.Errorf("embedded manifests do not contain ValidatingAdmissionPolicyBinding %q", name)
+	}
+	return p, b, nil
+}
+
+func decodeShippedPolicies() (map[string]*admissionv1.ValidatingAdmissionPolicy, map[string]*admissionv1.ValidatingAdmissionPolicyBinding, error) {
+	policies := map[string]*admissionv1.ValidatingAdmissionPolicy{}
+	bindings := map[string]*admissionv1.ValidatingAdmissionPolicyBinding{}
+	for _, m := range shippedPolicyManifests {
+		dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(m.raw), 4096)
 		for {
 			var raw map[string]any
 			if err := dec.Decode(&raw); err != nil {
 				if errors.Is(err, io.EOF) {
 					break
 				}
-				shippedVAPErr = fmt.Errorf("decode embedded Talos ValidatingAdmissionPolicy YAML: %w", err)
-				return
+				return nil, nil, fmt.Errorf("decode embedded %s: %w", m.name, err)
 			}
 			if len(raw) == 0 {
 				continue
@@ -462,32 +489,25 @@ func loadShippedPolicy(name string) (*admissionv1.ValidatingAdmissionPolicy, *ad
 			case "ValidatingAdmissionPolicy":
 				var p admissionv1.ValidatingAdmissionPolicy
 				if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &p); err != nil {
-					shippedVAPErr = fmt.Errorf("convert embedded ValidatingAdmissionPolicy: %w", err)
-					return
+					return nil, nil, fmt.Errorf("convert embedded ValidatingAdmissionPolicy in %s: %w", m.name, err)
 				}
-				shippedVAPPolicies[p.Name] = &p
+				if _, dup := policies[p.Name]; dup {
+					return nil, nil, fmt.Errorf("embedded manifests define ValidatingAdmissionPolicy %q twice", p.Name)
+				}
+				policies[p.Name] = &p
 			case "ValidatingAdmissionPolicyBinding":
 				var b admissionv1.ValidatingAdmissionPolicyBinding
 				if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &b); err != nil {
-					shippedVAPErr = fmt.Errorf("convert embedded ValidatingAdmissionPolicyBinding: %w", err)
-					return
+					return nil, nil, fmt.Errorf("convert embedded ValidatingAdmissionPolicyBinding in %s: %w", m.name, err)
 				}
-				shippedVAPBindings[b.Name] = &b
+				if _, dup := bindings[b.Name]; dup {
+					return nil, nil, fmt.Errorf("embedded manifests define ValidatingAdmissionPolicyBinding %q twice", b.Name)
+				}
+				bindings[b.Name] = &b
 			}
 		}
-	})
-	if shippedVAPErr != nil {
-		return nil, nil, shippedVAPErr
 	}
-	p, ok := shippedVAPPolicies[name]
-	if !ok {
-		return nil, nil, fmt.Errorf("embedded manifest does not contain ValidatingAdmissionPolicy %q", name)
-	}
-	b, ok := shippedVAPBindings[name]
-	if !ok {
-		return nil, nil, fmt.Errorf("embedded manifest does not contain ValidatingAdmissionPolicyBinding %q", name)
-	}
-	return p, b, nil
+	return policies, bindings, nil
 }
 
 func loadShippedManifestSyncPolicy() (*admissionv1.ValidatingAdmissionPolicy, *admissionv1.ValidatingAdmissionPolicyBinding, error) {

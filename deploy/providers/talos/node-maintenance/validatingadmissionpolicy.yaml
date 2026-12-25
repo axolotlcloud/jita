@@ -1,0 +1,113 @@
+# Narrows every write by jita-talos-node-drain inside kube-apiserver,
+# independently of jita-talos-provider, which checks that this policy and its
+# Deny binding match this file exactly before every write step. The identity
+# may only:
+# - cordon a schedulable Node that carries no maintenance-cordon marker, adding
+#   the marker (a run's TalosUpgrade UID) in the same write;
+# - uncordon a cordoned Node that carries the marker, removing it in the same
+#   write;
+# - evict a Pod with a UID precondition and without overriding its grace
+#   period;
+# - create a VirtualMachineInstanceMigration that names only a VMI.
+# Every other request it sends, of any resource or subresource, is denied.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jita-talos-node-drain
+spec:
+  failurePolicy: Fail
+  matchConditions:
+    - name: is-node-drain
+      expression: "request.userInfo.username == 'system:serviceaccount:jita-system:jita-talos-node-drain'"
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - "*"
+        apiVersions:
+          - "*"
+        operations:
+          - "*"
+        # Every resource and every subresource. The API server refuses "*"
+        # next to "*/*", which already covers it.
+        resources:
+          - "*/*"
+  variables:
+    - name: marker
+      expression: "'jita.axolotl.cloud/maintenance-cordon'"
+    - name: subresource
+      expression: "request.?subResource.orValue('')"
+    - name: isNodeUpdate
+      expression: "request.operation == 'UPDATE' && request.resource.group == '' && request.resource.resource == 'nodes' && variables.subresource == ''"
+    - name: isEviction
+      expression: "request.operation == 'CREATE' && request.resource.group == '' && request.resource.resource == 'pods' && variables.subresource == 'eviction'"
+    - name: isMigration
+      expression: "request.operation == 'CREATE' && request.resource.group == 'kubevirt.io' && request.resource.resource == 'virtualmachineinstancemigrations' && variables.subresource == ''"
+    - name: oldAnnotations
+      expression: "variables.isNodeUpdate ? oldObject.metadata.?annotations.orValue({}) : {}"
+    - name: newAnnotations
+      expression: "variables.isNodeUpdate ? object.metadata.?annotations.orValue({}) : {}"
+    - name: oldCordoned
+      expression: "variables.isNodeUpdate && oldObject.spec.?unschedulable.orValue(false)"
+    - name: newCordoned
+      expression: "variables.isNodeUpdate && object.spec.?unschedulable.orValue(false)"
+    - name: oldMarked
+      expression: "variables.marker in variables.oldAnnotations"
+    - name: newMarked
+      expression: "variables.marker in variables.newAnnotations"
+  validations:
+    - expression: "variables.isNodeUpdate || variables.isEviction || variables.isMigration"
+      message: "jita-talos-node-drain may only cordon or uncordon a Node, evict a Pod, or create a VirtualMachineInstanceMigration"
+    # Nodes: every field but spec.unschedulable and the marker stays as it was.
+    - expression: |-
+        !variables.isNodeUpdate || (
+          object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+          object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]) &&
+          object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+          variables.newAnnotations.all(k, k == variables.marker ||
+            (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+          variables.oldAnnotations.all(k, k == variables.marker || k in variables.newAnnotations) &&
+          object.?spec.orValue({}).all(k, k == 'unschedulable' ||
+            (k in oldObject.?spec.orValue({}) && object.spec[k] == oldObject.spec[k])) &&
+          oldObject.?spec.orValue({}).all(k, k == 'unschedulable' || k in object.?spec.orValue({}))
+        )
+      message: "jita-talos-node-drain may change only spec.unschedulable and the maintenance-cordon annotation on a Node"
+    - expression: |-
+        !variables.isNodeUpdate || (
+          !variables.oldCordoned && variables.newCordoned && !variables.oldMarked && variables.newMarked &&
+          variables.newAnnotations[variables.marker].matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+        ) || (
+          variables.oldCordoned && !variables.newCordoned && variables.oldMarked && !variables.newMarked
+        )
+      message: "jita-talos-node-drain may only cordon a schedulable, unmarked Node while marking it with a UID, or uncordon a marked, cordoned Node while removing the marker"
+    # Evictions: a UID precondition, and the Pod's own grace period.
+    - expression: |-
+        !variables.isEviction || (
+          has(object.deleteOptions) &&
+          object.deleteOptions.all(k, k in ['apiVersion', 'kind', 'preconditions', 'dryRun']) &&
+          has(object.deleteOptions.preconditions) &&
+          object.deleteOptions.preconditions.all(k, k in ['uid', 'resourceVersion']) &&
+          object.deleteOptions.preconditions.?uid.orValue('') != ''
+        )
+      message: "jita-talos-node-drain may only evict a Pod with deleteOptions.preconditions.uid and no other delete option, such as gracePeriodSeconds"
+    # VirtualMachineInstanceMigrations: a VMI name and nothing else. KubeVirt's
+    # mutating webhook adds its own finalizer before this policy runs.
+    - expression: |-
+        !variables.isMigration || (
+          object.metadata.?generateName.orValue('').startsWith('jita-maint-migrate-') &&
+          object.metadata.?name.orValue('').startsWith('jita-maint-migrate-') &&
+          size(object.metadata.?ownerReferences.orValue([])) == 0 &&
+          object.metadata.?finalizers.orValue([]).all(f, f == 'kubevirt.io/migrationJobFinalize') &&
+          has(object.spec) &&
+          object.spec.all(k, k == 'vmiName') &&
+          object.spec.?vmiName.orValue('') != ''
+        )
+      message: "jita-talos-node-drain may only create a VirtualMachineInstanceMigration with generateName jita-maint-migrate-, spec.vmiName and no other spec field, no ownerReferences, and no finalizer but KubeVirt's"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jita-talos-node-drain
+spec:
+  policyName: jita-talos-node-drain
+  validationActions:
+    - Deny
