@@ -24,8 +24,8 @@ import (
 
 const (
 	// ReasonReservedSourceName is the Warning event reason emitted on the
-	// default AccessCatalog when an IdentitySource uses the reserved name
-	// "kubernetes".
+	// default AccessCatalog when an IdentitySource uses a reserved name
+	// ("kubernetes" or "system").
 	ReasonReservedSourceName = "ReservedSourceName"
 
 	// ReasonProvidersCapExceeded is the condition and Warning event reason used
@@ -137,10 +137,10 @@ func (r *ProviderSyncReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			if !src.DeletionTimestamp.IsZero() {
 				continue
 			}
-			if src.Name == catalog.KubernetesSource {
+			if src.Name == catalog.KubernetesSource || src.Name == catalog.SystemSource {
 				if r.Recorder != nil {
 					r.Recorder.Eventf(&ac, nil, corev1.EventTypeWarning, ReasonReservedSourceName, "SyncSources",
-						"ignoring IdentitySource %q: the built-in kubernetes identity source cannot be registered", src.Name)
+						"ignoring IdentitySource %q: the kubernetes and system identity sources are reserved", src.Name)
 				}
 				continue
 			}
