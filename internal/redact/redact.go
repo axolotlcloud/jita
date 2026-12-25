@@ -43,6 +43,7 @@ import (
 	"io/fs"
 	"net"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -263,42 +264,73 @@ func External(err error) bool {
 	return false
 }
 
-// externalNode reports whether e itself, not its chain, is an external
-// error type whose text came from outside the process.
-func externalNode(e error) bool {
-	switch e.(type) { //nolint:errorlint // classifies this node of the chain; Describe walks the rest
-	case interface{ GRPCStatus() *status.Status }, apierrors.APIStatus,
-		*net.OpError, *net.DNSError, *url.Error, *fs.PathError,
-		x509.UnknownAuthorityError, x509.CertificateInvalidError, x509.HostnameError,
-		*tls.CertificateVerificationError, tls.RecordHeaderError:
-		return true
+// isRegisteredSentinel reports whether e itself is one of the registered
+// sentinel values.
+func isRegisteredSentinel(e error) bool {
+	if e == nil || !reflect.TypeOf(e).Comparable() {
+		return false
+	}
+	sentinelsMu.RLock()
+	defer sentinelsMu.RUnlock()
+	for _, s := range sentinels {
+		if reflect.TypeOf(s).Comparable() && s == e { //nolint:errorlint // identity: checks this node, not its chain
+			return true
+		}
 	}
 	return false
+}
+
+// plainLocalNode reports whether e itself, not its chain, is a plain Go
+// error produced by errors.New, errors.Join, or fmt.Errorf, or a registered
+// sentinel. Every other concrete error type — gRPC, Kubernetes, network,
+// TLS, file-system, JSON/YAML/strconv/time decoders, or custom wrappers — is
+// opaque so its free text is replaced by Reason(e).
+func plainLocalNode(e error) bool {
+	if isRegisteredSentinel(e) {
+		return true
+	}
+	t := reflect.TypeOf(e)
+	if t == nil {
+		return false
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.PkgPath() {
+	case "errors":
+		return t.Name() == "errorString" || t.Name() == "joinError"
+	case "fmt":
+		return t.Name() == "wrapError" || t.Name() == "wrapErrors"
+	default:
+		return false
+	}
 }
 
 // maxDescribeDepth bounds Describe's recursion.
 const maxDescribeDepth = 32
 
 // Describe returns err's text with every opaque part replaced by its Reason.
-// A part is opaque when it is an external error type, when opaque (which may
-// be nil) reports it, or when its text does not contain the text of the
-// errors it wraps, so its own text cannot be separated from theirs. The text
-// jita wrote around those parts, such as "etcd health check failed: " in
+// A part is opaque when it is not a plain Go error (errors.New, errors.Join,
+// fmt.Errorf, or a registered sentinel), when opaque (which may be nil)
+// reports it, or when its text does not contain each child's text cleanly
+// without duplicating or reformatting a redacted child. The text jita wrote
+// around those parts, such as "etcd health check failed: " in
 // fmt.Errorf("etcd health check failed: %w", err), is kept. whole reports
 // that err itself was opaque, so nothing of its text remains.
 func Describe(err error, opaque func(error) bool) (text string, whole bool) {
-	return describe(err, opaque, 0)
+	text, whole, _ = describe(err, opaque, 0)
+	return text, whole
 }
 
-func describe(err error, opaque func(error) bool, depth int) (string, bool) {
+func describe(err error, opaque func(error) bool, depth int) (text string, whole bool, redacted []string) {
 	if err == nil {
-		return "", false
+		return "", false, nil
 	}
 	if r, ok := err.(redactedError); ok { //nolint:errorlint // only an error Err returned, never one wrapping it
-		return r.reason, true
+		return r.reason, true, nil
 	}
-	if depth >= maxDescribeDepth || externalNode(err) || (opaque != nil && opaque(err)) {
-		return Reason(err), true
+	if depth >= maxDescribeDepth || !plainLocalNode(err) || (opaque != nil && opaque(err)) {
+		return Reason(err), true, []string{err.Error()}
 	}
 	var children []error
 	switch u := err.(type) { //nolint:errorlint // reads this node's own children; Describe walks the rest
@@ -309,28 +341,67 @@ func describe(err error, opaque func(error) bool, depth int) (string, bool) {
 			children = []error{c}
 		}
 	}
-	text := err.Error()
+	text = err.Error()
 	if len(children) == 0 {
-		return text, false
+		return text, false, nil
 	}
-	var b strings.Builder
+	var (
+		b        strings.Builder
+		segments []string
+		allRed   []string
+	)
 	rest := text
 	for _, c := range children {
 		if c == nil {
 			continue
 		}
 		ct := c.Error()
+		if ct == "" {
+			return Reason(err), true, []string{text}
+		}
 		i := strings.Index(rest, ct)
 		if i < 0 {
-			return Reason(err), true
+			return Reason(err), true, []string{text}
 		}
-		b.WriteString(rest[:i])
-		d, _ := describe(c, opaque, depth+1)
+		seg := rest[:i]
+		segments = append(segments, seg)
+		b.WriteString(seg)
+		d, cWhole, cRed := describe(c, opaque, depth+1)
 		b.WriteString(d)
+		if cWhole || d != ct {
+			allRed = append(allRed, ct)
+		}
+		allRed = append(allRed, cRed...)
 		rest = rest[i+len(ct):]
 	}
+	segments = append(segments, rest)
 	b.WriteString(rest)
-	return b.String(), false
+	if leaksRedacted(segments, allRed) {
+		return Reason(err), true, []string{text}
+	}
+	return b.String(), false, allRed
+}
+
+// leaksRedacted reports whether any kept wrapper segment still contains a
+// redacted child's text, its %q-escaped form, or its case-folded form.
+func leaksRedacted(segments, redacted []string) bool {
+	for _, r := range redacted {
+		if len(r) < minScrubLen {
+			continue
+		}
+		q := strconv.Quote(r)
+		inner := q[1 : len(q)-1]
+		lower := strings.ToLower(r)
+		for _, seg := range segments {
+			if seg == "" {
+				continue
+			}
+			if strings.Contains(seg, r) || (inner != r && strings.Contains(seg, inner)) || strings.Contains(strings.ToLower(seg), lower) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Text is the publishable form of err for a sink: Describe's text when some

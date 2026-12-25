@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/redact"
 )
 
 var (
@@ -151,19 +152,11 @@ func verifyEtcdObservation(obs EtcdObservation, expected map[string]string) (ver
 			continue
 		}
 		if !e.MemberListOK {
-			msg := e.MemberError
-			if msg == "" {
-				msg = "local EtcdMemberList failed"
-			}
-			bad = append(bad, fmt.Sprintf("%s (%s): member list failed: %s", name, ep, msg))
+			bad = append(bad, fmt.Sprintf("%s (%s): member list failed (%s)", name, ep, redact.Withheld))
 			continue
 		}
 		if !e.StatusOK {
-			msg := e.StatusError
-			if msg == "" {
-				msg = "EtcdStatus failed"
-			}
-			bad = append(bad, fmt.Sprintf("%s (%s): status failed: %s", name, ep, msg))
+			bad = append(bad, fmt.Sprintf("%s (%s): status failed (%s)", name, ep, redact.Withheld))
 			continue
 		}
 		if e.LeaderID == 0 || e.LeaderID != obs.LeaderID {

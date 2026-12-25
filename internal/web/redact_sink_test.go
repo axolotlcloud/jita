@@ -13,9 +13,11 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/redact"
 )
 
 const webCanary = "CANARY-WEB-91c2"
@@ -118,4 +120,139 @@ func TestApproverPageShowsGrantFailureReasonOnly(t *testing.T) {
 	if !strings.Contains(body, "permanent grant error; kubernetes Forbidden (403)") {
 		t.Fatalf("detail page lacks the grant failure reason:\n%s", body)
 	}
+}
+
+type failingStatusWriter struct {
+	client.SubResourceWriter
+	err error
+}
+
+func (f failingStatusWriter) Update(context.Context, client.Object, ...client.SubResourceUpdateOption) error {
+	return f.err
+}
+
+type failingStatusClient struct {
+	client.Client
+	err error
+}
+
+func (f failingStatusClient) Status() client.SubResourceWriter {
+	return failingStatusWriter{err: f.err}
+}
+
+// TestWebDecisionForbiddenAndInvalidWithholdAdmissionText covers Finding 1:
+// Forbidden and Invalid status-write denials from admission webhooks return
+// HTTP 403 with only the allowlisted Kubernetes reason/code, never the
+// admission message text.
+func TestWebDecisionForbiddenAndInvalidWithholdAdmissionText(t *testing.T) {
+	gr := schema.GroupResource{Group: "jita.axolotl.cloud", Resource: "accessrequests"}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "Forbidden",
+			err:  apierrors.NewForbidden(gr, "pod-exec-a1", errors.New(`admission webhook "decisions.policy.example" denied: `+webCanary)),
+			want: "kubernetes Forbidden (403)",
+		},
+		{
+			name: "Invalid",
+			err:  apierrors.NewInvalid(schema.GroupKind{Group: "jita.axolotl.cloud", Kind: "AccessRequest"}, "pod-exec-a1", nil),
+			want: "kubernetes Invalid (422)",
+		},
+	} {
+		if tc.name == "Invalid" {
+			tc.err = &apierrors.StatusError{ErrStatus: metav1.Status{
+				Status:  metav1.StatusFailure,
+				Code:    http.StatusUnprocessableEntity,
+				Reason:  metav1.StatusReasonInvalid,
+				Message: `admission webhook "decisions.policy.example" rejected: ` + webCanary,
+			}}
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			var logs bytes.Buffer
+			e.srv.log = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{ReplaceAttr: redact.ReplaceAttr}))
+			e.srv.store.Writer = failingStatusClient{Client: e.c, err: tc.err}
+			erin := e.session("sub-erin", time.Minute)
+			rec := e.post("/requests/pod-exec-a1/approve", erin, confirmed(erin))
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
+			}
+			body := rec.Body.String()
+			if strings.Contains(body, webCanary) || strings.Contains(body, "decisions.policy.example") {
+				t.Fatalf("403 response publishes admission text:\n%s", body)
+			}
+			if !strings.Contains(body, tc.want) {
+				t.Fatalf("403 response lacks %q:\n%s", tc.want, body)
+			}
+			if strings.Contains(logs.String(), webCanary) {
+				t.Fatalf("logs publish admission text:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+// TestWebRecovererWithholdsPanicValue covers Finding 6: recovered panic
+// values are logged as redact.PanicValue rather than fmt.Sprint.
+func TestWebRecovererWithholdsPanicValue(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		panic any
+		want  string
+	}{
+		{"string panic", "secret payload " + webCanary, redact.Withheld},
+		{"error panic", apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "s", errors.New(webCanary)), "kubernetes Forbidden (403)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			var logs bytes.Buffer
+			e.srv.log = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{ReplaceAttr: redact.ReplaceAttr}))
+			h := e.srv.recoverer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				panic(tc.panic)
+			}))
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/boom", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body bytes.Buffer
+			rw := &statusCaptureWriter{body: &body}
+			h.ServeHTTP(rw, req)
+			if rw.code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500", rw.code)
+			}
+			if strings.Contains(body.String(), webCanary) {
+				t.Fatalf("response leaks panic value: %s", body.String())
+			}
+			if strings.Contains(logs.String(), webCanary) {
+				t.Fatalf("logs leak panic value:\n%s", logs.String())
+			}
+			if !strings.Contains(logs.String(), tc.want) {
+				t.Fatalf("logs lack %q:\n%s", tc.want, logs.String())
+			}
+		})
+	}
+}
+
+type statusCaptureWriter struct {
+	header http.Header
+	code   int
+	body   *bytes.Buffer
+}
+
+func (w *statusCaptureWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) { w.code = code }
+
+func (w *statusCaptureWriter) Write(b []byte) (int, error) {
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	return w.body.Write(b)
 }

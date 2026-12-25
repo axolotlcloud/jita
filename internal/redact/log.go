@@ -40,9 +40,21 @@ func (s *sink) Init(info logr.RuntimeInfo) {
 	s.inner.Init(info)
 }
 
-func (s *sink) Enabled(level int) bool { return s.inner.Enabled(level) }
+// maxLogVerbosity caps Info verbosity below client-go's V(6..9) request
+// URL, header, and body tracing, which can log Secret bodies as plain strings.
+const maxLogVerbosity = 6
+
+func (s *sink) Enabled(level int) bool {
+	if level >= maxLogVerbosity {
+		return false
+	}
+	return s.inner.Enabled(level)
+}
 
 func (s *sink) Info(level int, msg string, kv ...any) {
+	if level >= maxLogVerbosity {
+		return
+	}
 	s.inner.Info(level, msg, redactValues(kv)...)
 }
 
@@ -65,20 +77,42 @@ func (s *sink) WithCallDepth(depth int) logr.LogSink {
 	return s
 }
 
+// PanicValue returns a safe log value for a recovered panic: Err(err) when v
+// is an error, and a redacted error carrying Withheld otherwise. Returning a
+// redacted error makes it idempotent when logged through ReplaceAttr or
+// redact.Logger.
+func PanicValue(v any) error {
+	if e, ok := v.(error); ok {
+		return Err(e)
+	}
+	return redactedError{reason: Withheld}
+}
+
+func isPanicKey(key string) bool {
+	return key == "panic" || key == "panicGoValue"
+}
+
 func redactValues(kv []any) []any {
 	var out []any
-	for i, v := range kv {
-		if i%2 == 0 {
-			continue
+	for i := 0; i+1 < len(kv); i += 2 {
+		key, _ := kv[i].(string)
+		v := kv[i+1]
+		var repl any
+		var changed bool
+		if isPanicKey(key) {
+			repl = PanicValue(v)
+			changed = true
+		} else if e, ok := v.(error); ok {
+			repl = Err(e)
+			changed = true
 		}
-		e, ok := v.(error)
-		if !ok {
+		if !changed {
 			continue
 		}
 		if out == nil {
 			out = append([]any(nil), kv...)
 		}
-		out[i] = Err(e)
+		out[i+1] = repl
 	}
 	if out == nil {
 		return kv
@@ -87,9 +121,13 @@ func redactValues(kv []any) []any {
 }
 
 // ReplaceAttr is a slog.HandlerOptions.ReplaceAttr that logs every
-// error-typed attribute as Reason. It also covers logr.FromSlogHandler, which
-// passes logr's err argument as an error attribute.
+// error-typed attribute as Reason and withholds preformatted panic
+// attributes. It also covers logr.FromSlogHandler, which passes logr's err
+// argument as an error attribute.
 func ReplaceAttr(_ []string, a slog.Attr) slog.Attr {
+	if isPanicKey(a.Key) {
+		return slog.String(a.Key, PanicValue(a.Value.Any()).Error())
+	}
 	if a.Value.Kind() != slog.KindAny {
 		return a
 	}

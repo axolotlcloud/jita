@@ -503,7 +503,13 @@ func (r *AccessRequestReconciler) checkGrantAccepted(
 	if reason == "StaleValidation" {
 		return grantAwaitingValidation, ap, grant, msg, nil
 	}
-	return grantRejected, ap, grant, msg, nil
+	if reason == "NotValidated" {
+		return grantRejected, ap, grant, msg, nil
+	}
+	if reason != "" {
+		return grantRejected, ap, grant, fmt.Sprintf("grant %q is not accepted by AccessProvider %q (%s)", grant.Name, grant.Provider, redact.Target(reason)), nil
+	}
+	return grantRejected, ap, grant, fmt.Sprintf("grant %q is not accepted by AccessProvider %q", grant.Name, grant.Provider), nil
 }
 
 // checkRequesterUID verifies that the requester ServiceAccount still exists

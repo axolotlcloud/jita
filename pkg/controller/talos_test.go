@@ -435,13 +435,13 @@ func TestTalosProviderControllerIntegration(t *testing.T) {
 			if g.Name == breakGlass.Name && cond.Status == metav1.ConditionTrue {
 				breakGlassOK = true
 			}
-			if g.Name == "talos-forbidden-admin" && cond.Status == metav1.ConditionFalse && strings.Contains(cond.Message, "os:admin") {
+			if g.Name == "talos-forbidden-admin" && cond.Status == metav1.ConditionFalse && cond.Reason == "InvalidConfig" {
 				adminRejected = true
 			}
-			if g.Name == "talos-forbidden-backup" && cond.Status == metav1.ConditionFalse && strings.Contains(cond.Message, "EtcdSnapshot") {
+			if g.Name == "talos-forbidden-backup" && cond.Status == metav1.ConditionFalse && cond.Reason == "InvalidConfig" {
 				backupRejected = true
 			}
-			if g.Name == "talos-forbidden-operator" && cond.Status == metav1.ConditionFalse && strings.Contains(cond.Message, "EtcdSnapshot") {
+			if g.Name == "talos-forbidden-operator" && cond.Status == metav1.ConditionFalse && cond.Reason == "InvalidConfig" {
 				operatorRejected = true
 			}
 		}

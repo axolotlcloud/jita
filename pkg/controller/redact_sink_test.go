@@ -165,3 +165,135 @@ func TestCredentialSecretAdmissionDenialIsWithheldFromStatusAndLogs(t *testing.T
 		t.Fatalf("controller logs publish the admission text:\n%s", logs.String())
 	}
 }
+
+type failingGrantValidator struct {
+	provider.Provider
+	err error
+}
+
+func (f failingGrantValidator) ValidateGrantConfig(context.Context, v1alpha1.CatalogGrant) error {
+	return f.err
+}
+
+// TestGrantStatusAndGrantNotAcceptedWithholdConfigAndPersistedConditionText
+// covers Finding 5: AccessProvider grant validation uses strict Message (not
+// Policy, which would quote rejected config input), and AccessRequest denial
+// never echoes a persisted AccessProvider condition message.
+func TestGrantStatusAndGrantNotAcceptedWithholdConfigAndPersistedConditionText(t *testing.T) {
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-1", Generation: 1},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("jita-requester", testRequester)},
+			Approvers: testApprovers(),
+			Grants: []v1alpha1.CatalogGrant{{
+				Name:            "bad-talos",
+				Provider:        "talos-test",
+				Target:          v1alpha1.TargetNone,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: time.Hour},
+			}},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos-test"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithObjects(ac, ap, testRequesterSA()).
+		WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+		Build()
+
+	p := &fakeCredProvider{
+		name:  "talos-test",
+		store: credential.SecretStore{ProviderName: "talos-test", Client: c, APIReader: c},
+	}
+	gsr := &GrantStatusReconciler{
+		Client: c,
+		Provider: failingGrantValidator{
+			Provider: p,
+			err:      errors.New(`grant "bad-talos" has invalid endpoint "https://` + admissionCanary + `"`),
+		},
+	}
+	if _, err := gsr.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ap)}); err != nil {
+		t.Fatal(err)
+	}
+	var gotAP v1alpha1.AccessProvider
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ap), &gotAP); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotAP.Status.Grants) != 1 || len(gotAP.Status.Grants[0].Conditions) != 1 {
+		t.Fatalf("unexpected grant validation status: %+v", gotAP.Status.Grants)
+	}
+	cond := gotAP.Status.Grants[0].Conditions[0]
+	if cond.Reason != "InvalidConfig" {
+		t.Fatalf("condition reason = %q, want InvalidConfig", cond.Reason)
+	}
+	if strings.Contains(cond.Message, admissionCanary) {
+		t.Fatalf("AccessProvider condition leaked config input: %q", cond.Message)
+	}
+	if cond.Message != "grant configuration (bad-talos): "+redact.Withheld {
+		t.Fatalf("condition message = %q, want strict redacted form", cond.Message)
+	}
+
+	// Now inject a persisted condition message containing the canary and
+	// verify AccessRequest denial never copies it.
+	gotAP.Status.Grants[0].Conditions[0].Message = "persisted " + admissionCanary
+	if err := c.Status().Update(context.Background(), &gotAP); err != nil {
+		t.Fatal(err)
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "bad-talos-req",
+			Namespace:         "jita",
+			UID:               "bad-talos-uid",
+			CreationTimestamp: metav1.NewTime(time.Now().UTC()),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    testRequester,
+			RequesterUID: testRequesterUID,
+			Subject:      testRequesterSubject(),
+			Grant:        "bad-talos",
+			Reason:       "test",
+		},
+	}
+	if err := c.Create(context.Background(), ar); err != nil {
+		t.Fatal(err)
+	}
+	r := &AccessRequestReconciler{
+		Client:         c,
+		Providers:      []provider.Provider{p},
+		Namespace:      "jita",
+		PendingTimeout: time.Hour,
+	}
+	var logs bytes.Buffer
+	ctx := log.IntoContext(context.Background(), redact.Logger(funcr.New(func(prefix, args string) {
+		logs.WriteString(prefix + " " + args + "\n")
+	}, funcr.Options{Verbosity: 10})))
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+		t.Fatal(err)
+	}
+	var gotAR v1alpha1.AccessRequest
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &gotAR); err != nil {
+		t.Fatal(err)
+	}
+	if gotAR.Status.Phase != v1alpha1.PhaseDenied {
+		t.Fatalf("phase = %s, want Denied", gotAR.Status.Phase)
+	}
+	arStatus, err := json.Marshal(gotAR.Status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(arStatus), admissionCanary) {
+		t.Fatalf("AccessRequest status echoed persisted condition text: %s", arStatus)
+	}
+	if !strings.Contains(string(arStatus), "InvalidConfig") {
+		t.Fatalf("AccessRequest status lacks condition reason: %s", arStatus)
+	}
+	if strings.Contains(logs.String(), admissionCanary) {
+		t.Fatalf("controller logs echoed persisted condition text:\n%s", logs.String())
+	}
+}

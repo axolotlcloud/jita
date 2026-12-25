@@ -1,7 +1,6 @@
 package web
 
 import (
-	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -379,7 +378,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		case apierrors.IsConflict(err):
 			s.conflict(w, r, action, &rv, "Someone else changed this request while you were looking at it.")
 		case apierrors.IsForbidden(err) || apierrors.IsInvalid(err):
-			s.renderError(w, r, http.StatusForbidden, "Not allowed", "The cluster refused this decision: "+notify.Clean(admissionMessage(err), 300))
+			s.renderError(w, r, http.StatusForbidden, "Not allowed", "The cluster refused this decision ("+redact.Reason(err)+").")
 		default:
 			s.renderError(w, r, http.StatusServiceUnavailable, "Couldn't save", "jita couldn't save your decision. Try again.")
 		}
@@ -396,15 +395,6 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		target = "/active"
 	}
 	http.Redirect(w, r, target+"?done="+action+"&r="+url.QueryEscape(ar.Name), http.StatusSeeOther) //nolint:gosec // target is one of three fixed local paths.
-}
-
-// admissionMessage returns the API server's reason for refusing a write.
-func admissionMessage(err error) string {
-	var se apierrors.APIStatus
-	if errors.As(err, &se) {
-		return se.Status().Message
-	}
-	return "unknown reason"
 }
 
 func (s *Server) renderConfirm(w http.ResponseWriter, r *http.Request, v *viewer, status int, c *confirmView) {

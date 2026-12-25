@@ -121,9 +121,10 @@ func main() {
 	flag.Parse()
 
 	// Every log line from controllers, client-go, and controller-runtime goes
-	// through redact.Logger, which logs errors as redact.Reason. Startup logs
-	// keep the base logger: they report local flags and configuration before
-	// any reconcile, and the process exits after them.
+	// through redact.Logger, which logs errors as redact.Reason, withholds
+	// panic values, and caps klog below V(6) body tracing. Flag/config setup
+	// before touching Kubernetes keeps baseLog; manager creation and runtime
+	// use the redacted logger.
 	baseLog := zap.New(zap.UseFlagOptions(&zapOpts))
 	ctrl.SetLogger(redact.Logger(baseLog))
 	klog.SetLogger(ctrl.Log.WithName("client-go"))
@@ -134,6 +135,7 @@ func main() {
 	// Kubernetes API Warning headers can quote admission input.
 	rest.SetDefaultWarningHandlerWithContext(redact.WarningHandler{})
 	setupLog := baseLog.WithName("setup")
+	runLog := ctrl.Log.WithName("setup")
 
 	providers, names, err := buildProviders(providerFlag, providerOptions{
 		talos: talosprovider.Options{
@@ -193,7 +195,7 @@ func main() {
 		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
-		setupLog.Error(err, "create manager")
+		runLog.Error(err, "create manager")
 		os.Exit(1)
 	}
 
@@ -268,7 +270,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("starting jita-controller",
+	runLog.Info("starting jita-controller",
 		"providers", strings.Join(names, ","),
 		"namespace", namespace,
 		"leaderElect", leaderElect,
@@ -278,7 +280,7 @@ func main() {
 		"pendingTimeout", pendingTimeout.String(),
 	)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
-		setupLog.Error(err, "run manager")
+		runLog.Error(err, "run manager")
 		os.Exit(1)
 	}
 }

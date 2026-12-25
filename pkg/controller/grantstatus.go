@@ -90,7 +90,7 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				if valErr := validator.ValidateGrantConfig(ctx, effective); valErr != nil {
 					cond.Status = metav1.ConditionFalse
 					cond.Reason = "InvalidConfig"
-					cond.Message = redact.Policy("grant configuration", g.Name, valErr)
+					cond.Message = redact.Message("grant configuration", g.Name, valErr)
 				}
 			}
 			conds := prevByName[g.Name]

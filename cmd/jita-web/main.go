@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -41,7 +42,7 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		slog.Error("jita-web stopped", "error", redact.Policy("jita-web", "", err))
+		slog.Error("jita-web stopped", "error", redact.Message("jita-web", "", err))
 		os.Exit(1)
 	}
 }
@@ -69,14 +70,17 @@ func run() error {
 	if err := level.UnmarshalText([]byte(logLevel)); err != nil {
 		return fmt.Errorf("parse --log-level: %w", err)
 	}
-	// redact.ReplaceAttr logs every error-typed attribute, including logr's
-	// err argument from controller-runtime and client-go, as redact.Reason.
+	// redact.ReplaceAttr logs every error-typed attribute as redact.Reason
+	// and withholds panic values; redact.Logger also caps klog below V(6)
+	// body tracing for controller-runtime and client-go.
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level, ReplaceAttr: redact.ReplaceAttr}))
 	slog.SetDefault(log)
-	ctrl.SetLogger(logr.FromSlogHandler(log.Handler()))
+	ctrl.SetLogger(redact.Logger(logr.FromSlogHandler(log.Handler())))
 	// client-go's leader election logs through klog; keep those lines in the
 	// same JSON stream.
-	klog.SetLogger(logr.FromSlogHandler(log.With("component", "client-go").Handler()))
+	klog.SetLogger(redact.Logger(logr.FromSlogHandler(log.With("component", "client-go").Handler())))
+	stdlog.SetOutput(redact.StdlibWriter(ctrl.Log.WithName("stdlib")))
+	stdlog.SetFlags(0)
 
 	cfg, err := web.LoadConfig(configPath)
 	if err != nil {

@@ -3161,9 +3161,10 @@ func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.
 
 	versions, err := talos.ValidateRollbackTarget(u, &target, cfg)
 	if err != nil {
+		msg := policyText(ctx, "validate Rollback target", err)
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
-		u.Status.Message = truncateMessage(err.Error())
-		r.setPreFlightCondition(u, false, err.Error())
+		u.Status.Message = msg
+		r.setPreFlightCondition(u, false, msg)
 		if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
 			if errors.Is(pErr, errStaleStatusWrite) {
 				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
@@ -3176,12 +3177,13 @@ func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.
 	if lineageErr, apiErr := r.checkRollbackLineage(ctx, u, &target); apiErr != nil {
 		return ctrl.Result{}, apiErr
 	} else if lineageErr != nil {
-		msg := "rollback precondition not met: " + lineageErr.Error()
+		detail := policyText(ctx, "check Rollback boot lineage", lineageErr)
+		msg := "rollback precondition not met: " + detail
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 		u.Status.CurrentVersion = versions.TargetVersion.String()
 		u.Status.TargetVersion = versions.FromVersion.String()
 		u.Status.Message = truncateMessage(msg)
-		r.setPreFlightCondition(u, false, lineageErr.Error())
+		r.setPreFlightCondition(u, false, detail)
 		if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
 			if errors.Is(pErr, errStaleStatusWrite) {
 				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
@@ -3611,7 +3613,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 		peerCleanup()
 		if _, isEtcd := otherEtcdSet[peerEP]; isEtcd {
 			if st, ok := otherEtcd.EndpointStatus[peerEP]; ok && st != "" {
-				pe.EtcdHealth = truncateMessage(st)
+				pe.EtcdHealth = etcdEndpointStatusText(st)
 			} else {
 				pe.EtcdHealth = "healthy"
 			}
@@ -3771,9 +3773,10 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	if lineageErr, apiErr := r.checkRollbackLineage(ctx, u, &target); apiErr != nil {
 		return fmt.Errorf("%w: %w", errStatusPersist, apiErr)
 	} else if lineageErr != nil {
-		r.setPreFlightCondition(u, false, lineageErr.Error())
+		msg := policyText(ctx, "check Rollback boot lineage", lineageErr)
+		r.setPreFlightCondition(u, false, msg)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = lineageErr.Error()
+		u.Status.Nodes[0].Message = msg
 		return r.persistFailure(ctx, u, lineageErr)
 	}
 
@@ -3932,9 +3935,10 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		return fmt.Errorf("%w: record rollback boot lineage: %w", errStatusPersist, apiErr)
 	}
 	if lineageErr != nil {
-		r.setPreFlightCondition(u, false, lineageErr.Error())
+		msg := policyText(ctx, "record Rollback boot lineage", lineageErr)
+		r.setPreFlightCondition(u, false, msg)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = lineageErr.Error()
+		u.Status.Nodes[0].Message = msg
 		return r.persistFailure(ctx, u, lineageErr)
 	}
 

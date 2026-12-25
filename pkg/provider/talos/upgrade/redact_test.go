@@ -16,11 +16,16 @@ import (
 	talosk8sclient "github.com/siderolabs/talos/pkg/kubernetes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
@@ -168,7 +173,7 @@ func TestFailureTextKeepsJitaTextAndScrubsRemoteValues(t *testing.T) {
 	ctx := r.withSourceErrors(context.Background())
 	rec := sourceErrorsFrom(ctx)
 	rec.taintEtcdHealth(EtcdHealth{
-		Errors:         []string{"10.0.0.2:2379: dial " + sinkCanary},
+		Errors:         []string{"10.0.0.2:2379: dial " + sinkCanary, "CANARY_SINGLE_TOKEN"},
 		EndpointStatus: map[string]string{"10.0.0.2:2379": "unhealthy: status " + sinkCanary, "10.0.0.3:2379": "healthy (leader, id=3)"},
 		MemberDetails:  []string{"cp-2(id=2)"},
 	})
@@ -177,6 +182,10 @@ func TestFailureTextKeepsJitaTextAndScrubsRemoteValues(t *testing.T) {
 	jitaErr := fmt.Errorf("other etcd members unhealthy: %s", "10.0.0.2:2379: dial "+sinkCanary)
 	if got := failureText(ctx, "rollback precondition check", "cp-1", jitaErr); got != "other etcd members unhealthy: "+redact.Withheld {
 		t.Fatalf("failureText = %q", got)
+	}
+	singleTok := fmt.Errorf("other etcd members unhealthy: %s", "CANARY_SINGLE_TOKEN")
+	if got := failureText(ctx, "rollback precondition check", "cp-1", singleTok); strings.Contains(got, "CANARY_SINGLE_TOKEN") {
+		t.Fatalf("failureText did not scrub single-token etcd error: %q", got)
 	}
 	st := fmt.Errorf("peer etcd endpoint %s is %s", "10.0.0.2:2379", "unhealthy: status "+sinkCanary)
 	if got := failureText(ctx, "op", "", st); strings.Contains(got, sinkCanary) || !strings.Contains(got, "peer etcd endpoint 10.0.0.2:2379 is unhealthy: ") {
@@ -370,5 +379,249 @@ func TestUpgradeK8sCallbackErrorsStayJitaText(t *testing.T) {
 	}
 	if got := failureText(ctx, "UpgradeK8s", "cp-1", err); got != refusal.Error() {
 		t.Fatalf("failureText = %q", got)
+	}
+}
+
+func setupRollbackRedactFixture(t *testing.T, corruptLineage bool) (client.Client, *v1alpha1.TalosUpgrade, *fakeTalosCluster, *Reconciler) {
+	t.Helper()
+	scheme := newTestScheme(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	dispatched := metav1.NewTime(now.Add(-5 * time.Minute))
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrader", Namespace: "agents", UID: "sa-uid-1"},
+	}
+	rbCfgBytes, err := json.Marshal(map[string]any{
+		"mode":              "controller",
+		"operation":         "Rollback",
+		"requireFullQuorum": false,
+		"endpoints": map[string]string{
+			"cp-1": "10.0.0.1:50000",
+			"cp-2": "10.0.0.2:50000",
+			"cp-3": "10.0.0.3:50000",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rbacv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-uid-1", Generation: 1},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects: []v1alpha1.Subject{{
+				Name:   "upgrader-sub",
+				Source: "kubernetes",
+				When:   []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:upgrader"}}},
+				Grants: []string{"*"},
+			}},
+			Approvers: []v1alpha1.Approver{{
+				Name:     "alice",
+				Source:   "kubernetes",
+				When:     []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"alice"}}},
+				Grants:   []string{"*"},
+				Subjects: []string{"*"},
+			}},
+			Grants: []v1alpha1.CatalogGrant{{
+				Name:     "talos-rollback",
+				Provider: talos.ProviderName,
+				Target:   v1alpha1.TargetRequired,
+				Config:   &apiextensionsv1.JSON{Raw: rbCfgBytes},
+			}},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: talos.ProviderName},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "talos-rollback",
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: ac.Generation,
+					Reason:             "Accepted",
+				}},
+			}},
+		},
+	}
+	targetUpg := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upg-cp-1", Namespace: "jita", UID: "tu-uid-upg-1"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(sa.UID),
+			Operation:    v1alpha1.TalosOperationUpgradeOS,
+			Nodes:        []string{"cp-1"},
+			UpgradeOS:    &v1alpha1.TalosUpgradeOSSpec{Image: "factory.talos.dev/installer/abc:v1.11.0"},
+		},
+		Status: v1alpha1.TalosUpgradeStatus{
+			Phase:         v1alpha1.TalosUpgradePhaseSucceeded,
+			TargetVersion: "v1.11.0",
+			Nodes: []v1alpha1.TalosUpgradeNodeStatus{{
+				Name:         "cp-1",
+				Endpoint:     "10.0.0.1:50000",
+				Phase:        v1alpha1.TalosNodePhaseSucceeded,
+				FromVersion:  "v1.10.9",
+				ToVersion:    "v1.11.0",
+				NodeIdentity: "node-10.0.0.1",
+				HardwareUUID: "uuid-10.0.0.1",
+				DispatchedAt: &dispatched,
+			}},
+		},
+	}
+	rbTU := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-cp-1", Namespace: "jita", UID: "tu-uid-rb-1"},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(sa.UID),
+			Operation:    v1alpha1.TalosOperationRollback,
+			Nodes:        []string{"cp-1"},
+			Rollback: &v1alpha1.TalosRollbackSpec{
+				TargetUpgrade: targetUpg.Name,
+				ToVersion:     "v1.10.9",
+				Reason:        "regression",
+			},
+		},
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ar-rb-1", Namespace: "jita", UID: "ar-uid-rb-1", CreationTimestamp: metav1.NewTime(now)},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "talos-rollback",
+			Target:       talos.FormatControllerTarget(rbTU.Name, rbTU.UID),
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: string(sa.UID),
+			Subject: v1alpha1.SubjectDetails{
+				Entry:  "upgrader-sub",
+				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+			},
+		},
+		Status: v1alpha1.AccessRequestStatus{
+			Phase:    v1alpha1.PhasePending,
+			Provider: talos.ProviderName,
+		},
+	}
+	lineageKey := talos.BootLineageKey()
+	lineageCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: lineageKey.Name, Namespace: lineageKey.Namespace, Labels: talos.BootLineageLabels()},
+		Data:       map[string]string{},
+	}
+	if corruptLineage {
+		lineageCM.Data[talos.BootLineageDataKey("uuid-10.0.0.1")] = "{corrupt:" + sinkCanary
+	} else {
+		if err := talos.SetBootLineageEntry(lineageCM, talos.BootLineageEntry{
+			HardwareUUID:    "uuid-10.0.0.1",
+			NodeIdentity:    "node-10.0.0.1",
+			TalosUpgradeUID: targetUpg.UID,
+			Operation:       v1alpha1.TalosOperationUpgradeOS,
+			DispatchedAt:    dispatched.Time,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fc := buildEvidenceTestClient(t, fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(
+			sa, ac, ap, targetUpg, rbTU, ar, lineageCM,
+			readyNodeWithIP("cp-1", "10.0.0.1"),
+			readyNodeWithIP("cp-2", "10.0.0.2"),
+			readyNodeWithIP("cp-3", "10.0.0.3"),
+		).
+		WithStatusSubresource(&v1alpha1.TalosUpgrade{}, &v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}), ac, now)
+	cluster := &fakeTalosCluster{
+		versions: map[string]string{
+			"10.0.0.1:50000": "v1.11.0",
+			"10.0.0.2:50000": "v1.10.9",
+			"10.0.0.3:50000": "v1.10.9",
+		},
+		bootIDs: map[string]string{
+			"10.0.0.1:50000": "boot-1",
+			"10.0.0.2:50000": "boot-2",
+			"10.0.0.3:50000": "boot-3",
+		},
+	}
+	rec := &Reconciler{
+		Client:           fc,
+		APIReader:        fc,
+		UpgradeNamespace: "jita",
+		ClientFactory:    cluster,
+		Clock:            func() time.Time { return now },
+	}
+	return fc, rbTU, cluster, rec
+}
+
+// TestRollbackPartialQuorumEvidenceWithholdsPeerEtcdError covers Finding 2:
+// with requireFullQuorum=false, an unhealthy peer's raw EtcdStatus error
+// must not be copied into Rollback evidence OtherNodes[].EtcdHealth.
+func TestRollbackPartialQuorumEvidenceWithholdsPeerEtcdError(t *testing.T) {
+	fc, rbTU, cluster, rec := setupRollbackRedactFixture(t, false)
+	cluster.etcdHealthHook = func(_ context.Context, _ []string) (EtcdHealth, error) {
+		return EtcdHealth{
+			Members:        3,
+			HealthyMembers: 2,
+			EndpointStatus: map[string]string{
+				"10.0.0.2:50000": "healthy (leader, id=2)",
+				"10.0.0.3:50000": "unhealthy: dial " + sinkCanary,
+			},
+		}, nil
+	}
+	var logs bytes.Buffer
+	ctx := log.IntoContext(context.Background(), captureLogger(&logs))
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+		t.Fatal(err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Rollback == nil {
+		t.Fatalf("expected Rollback evidence, got nil (phase=%s msg=%q)", got.Status.Phase, got.Status.Message)
+	}
+	var sawHealthy, sawWithheld bool
+	for _, peer := range got.Status.Rollback.OtherNodes {
+		switch peer.Name {
+		case "cp-2":
+			sawHealthy = peer.EtcdHealth == "healthy (leader, id=2)"
+		case "cp-3":
+			sawWithheld = peer.EtcdHealth == "unhealthy (details withheld)"
+		}
+	}
+	if !sawHealthy || !sawWithheld {
+		t.Fatalf("unexpected peer EtcdHealth values: %+v", got.Status.Rollback.OtherNodes)
+	}
+	if pub := statusJSON(t, &got); strings.Contains(pub, sinkCanary) {
+		t.Fatalf("Rollback evidence leaked etcd error: %s", pub)
+	}
+	if strings.Contains(logs.String(), sinkCanary) {
+		t.Fatalf("logs leaked etcd error:\n%s", logs.String())
+	}
+}
+
+// TestRollbackBootLineageDecodeErrorWithheld covers Finding 3/5: a corrupt
+// boot lineage ConfigMap's JSON decode error is redacted in status and logs.
+func TestRollbackBootLineageDecodeErrorWithheld(t *testing.T) {
+	fc, rbTU, _, rec := setupRollbackRedactFixture(t, true)
+	var logs bytes.Buffer
+	ctx := log.IntoContext(context.Background(), captureLogger(&logs))
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+		t.Fatal(err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(got.Status.Message, "rollback precondition not met: ") {
+		t.Fatalf("unexpected status message: %q", got.Status.Message)
+	}
+	if pub := statusJSON(t, &got); strings.Contains(pub, sinkCanary) {
+		t.Fatalf("status leaked ConfigMap decode text: %s", pub)
+	}
+	if strings.Contains(logs.String(), sinkCanary) {
+		t.Fatalf("logs leaked ConfigMap decode text:\n%s", logs.String())
 	}
 }

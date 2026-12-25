@@ -1205,6 +1205,17 @@ func TestEvaluateEtcdAndAPIServerIdentity(t *testing.T) {
 		f.talos.all.Endpoints[0].MemberError = "unavailable"
 		expectGate(t, f.run(t), pre, "etcd-members", v1alpha1.TalosGateFail, "member list failed")
 	})
+	t.Run("single-token member and status errors are withheld", func(t *testing.T) {
+		f := newFixture()
+		f.talos.all.Endpoints[0].MemberListOK = false
+		f.talos.all.Endpoints[0].MemberError = "CANARY_TOKEN_MEMBER"
+		f.talos.all.Endpoints[1].StatusOK = false
+		f.talos.all.Endpoints[1].StatusError = "CANARY_TOKEN_STATUS"
+		st := f.run(t)
+		expectGate(t, st, pre, "etcd-members", v1alpha1.TalosGateFail, redact.Withheld)
+		expectNoCanary(t, st, "CANARY_TOKEN_MEMBER")
+		expectNoCanary(t, st, "CANARY_TOKEN_STATUS")
+	})
 	t.Run("mismatched endpoint to member identity fails", func(t *testing.T) {
 		f := newFixture()
 		// Endpoint 10.0.0.1:50000 (approved as cp-1) answers with member ID 3 (cp-3).

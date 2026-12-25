@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -239,5 +240,82 @@ func TestNameAndScrub(t *testing.T) {
 	got := Scrub(`peer: dial `+canary+`; version "x\"`+canary+`"; ab stays`, tainted)
 	if strings.Contains(got, canary) || !strings.Contains(got, "ab stays") {
 		t.Fatalf("Scrub = %q", got)
+	}
+}
+
+func TestDescribeRejectsExternalDecodersAndDuplicatedOrReformattedChildren(t *testing.T) {
+	recorded := errors.New("secret " + canary)
+	opaque := func(e error) bool { return e == recorded } //nolint:errorlint // identity, as callers record
+	var jsonErr error
+	var dst map[string]any
+	if err := json.Unmarshal([]byte("{bad:"+canary), &dst); err != nil {
+		jsonErr = err
+	}
+	_, numErr := strconv.Atoi(canary)
+
+	for _, tc := range []struct {
+		name      string
+		err       error
+		opaque    func(error) bool
+		want      string
+		wantWhole bool
+	}{
+		{"json syntax error wrapped", fmt.Errorf("parse lineage: %w", jsonErr), nil,
+			"parse lineage: " + Withheld, false},
+		{"strconv error wrapped", fmt.Errorf("parse port: %w", numErr), nil,
+			"parse port: " + Withheld, false},
+		{"duplicated opaque child", fmt.Errorf("first %s second %w", recorded.Error(), recorded), opaque,
+			Withheld, true},
+		{"quoted opaque child", fmt.Errorf("quoted %q: %w", recorded.Error(), recorded), opaque,
+			Withheld, true},
+		{"case-folded opaque child", fmt.Errorf("upper %s: %w", strings.ToUpper(recorded.Error()), recorded), opaque,
+			Withheld, true},
+		{"multi-level outer quotes inner opaque", fmt.Errorf("outer %q: %w", recorded.Error(), fmt.Errorf("mid: %w", recorded)), opaque,
+			Withheld, true},
+		{"empty child text", fmt.Errorf("empty: %w", errors.New("")), nil,
+			Withheld, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, whole := Describe(tc.err, tc.opaque)
+			if got != tc.want || whole != tc.wantWhole {
+				t.Fatalf("Describe = %q, %v; want %q, %v", got, whole, tc.want, tc.wantWhole)
+			}
+			if strings.Contains(got, canary) || strings.Contains(strings.ToLower(got), strings.ToLower(canary)) {
+				t.Fatalf("Describe leaked canary: %q", got)
+			}
+		})
+	}
+}
+
+func TestLoggerRedactsPanicAttributesAndCapsVerbosity(t *testing.T) {
+	var out bytes.Buffer
+	base := funcr.New(func(prefix, args string) { out.WriteString(prefix + " " + args + "\n") }, funcr.Options{Verbosity: 10})
+	l := Logger(base)
+
+	l.Error(nil, "Observed a panic",
+		"panic", "boom "+canary,
+		"panicGoValue", fmt.Sprintf("%#v", "boom "+canary),
+	)
+	l.Error(nil, "Observed an error panic",
+		"panic", status.Error(codes.Internal, canary),
+	)
+	if l.V(6).Enabled() || l.V(8).Enabled() {
+		t.Fatalf("expected V(6+) to be disabled to suppress client-go body tracing")
+	}
+	l.V(8).Info("Response Body: " + canary)
+
+	logged := out.String()
+	if strings.Contains(logged, canary) {
+		t.Fatalf("logr output leaked canary:\n%s", logged)
+	}
+	if !strings.Contains(logged, Withheld) || !strings.Contains(logged, "grpc Internal") {
+		t.Fatalf("logr output lacks expected panic redaction:\n%s", logged)
+	}
+
+	var slogOut bytes.Buffer
+	h := slog.NewJSONHandler(&slogOut, &slog.HandlerOptions{ReplaceAttr: ReplaceAttr})
+	slog.New(h).Error("Observed a panic", "panic", "boom "+canary, "panicGoValue", canary)
+	if strings.Contains(slogOut.String(), canary) || !strings.Contains(slogOut.String(), Withheld) {
+		t.Fatalf("slog output did not redact panic attributes:\n%s", slogOut.String())
 	}
 }

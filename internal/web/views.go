@@ -195,7 +195,7 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 	}
 	if rv.BreakGlass && planErr != nil {
 		rv.GrantUnavailable = true
-		rv.GrantUnavailableReason = notify.Clean(redact.Policy("resolve BREAK-GLASS plan", "", planErr), 300)
+		rv.GrantUnavailableReason = redact.Message("resolve BREAK-GLASS plan", "", planErr)
 	}
 	d := grant.DefaultDuration.Duration
 	if ar.Spec.Duration != nil {
@@ -306,12 +306,13 @@ func matchRequestApprover(v *viewer, ar *v1alpha1.AccessRequest, ac *v1alpha1.Ac
 }
 
 func formatGrantUnavailableReason(provider, reason, message string) string {
-	cleanMsg := notify.Clean(message, 200)
-	if cleanMsg != "" {
-		return "This grant is unavailable: " + cleanMsg
+	if reason == "StaleValidation" || reason == "NotValidated" {
+		if cleanMsg := notify.Clean(message, 200); cleanMsg != "" {
+			return "This grant is unavailable: " + cleanMsg
+		}
 	}
 	if reason != "" {
-		return fmt.Sprintf("This grant is unavailable (%s).", notify.Clean(reason, 64))
+		return fmt.Sprintf("This grant is unavailable (%s).", redact.Target(reason))
 	}
 	return fmt.Sprintf("This grant isn't accepted by AccessProvider %q.", notify.Clean(provider, 64))
 }
@@ -372,7 +373,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 	if err := talos.ValidateUpgradeBinding(&tu, ar, cfg, snapshotDir); err != nil {
 		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
 			rv.GrantUnavailable = true
-			rv.GrantUnavailableReason = "Bound TalosUpgrade failed validation: " + notify.Clean(redact.Policy("validate TalosUpgrade binding", "", err), 200)
+			rv.GrantUnavailableReason = "Bound TalosUpgrade failed validation: " + redact.Reason(err)
 		}
 		return
 	}
@@ -458,7 +459,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		}
 		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
 			rv.GrantUnavailable = true
-			rv.GrantUnavailableReason = "Could not compute resolved TalosUpgrade plan: " + notify.Clean(redact.Policy("resolve TalosUpgrade plan", "", err), 200)
+			rv.GrantUnavailableReason = "Could not compute resolved TalosUpgrade plan: " + redact.Reason(err)
 		}
 		return
 	}
@@ -490,7 +491,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			}
 		} else if _, vErr := talos.ValidateRollbackTarget(&tu, &targetTU, cfg); vErr != nil {
 			rv.GrantUnavailable = true
-			rv.GrantUnavailableReason = "Rollback target validation failed: " + notify.Clean(redact.Policy("validate Rollback target", "", vErr), 200)
+			rv.GrantUnavailableReason = "Rollback target validation failed: " + redact.Reason(vErr)
 		} else {
 			var lineageCM corev1.ConfigMap
 			var lineagePtr *corev1.ConfigMap
@@ -503,7 +504,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			if !rv.GrantUnavailable {
 				if linErr := talos.ValidateRollbackBootLineage(&tu, &targetTU, lineagePtr); linErr != nil {
 					rv.GrantUnavailable = true
-					rv.GrantUnavailableReason = "Rollback lineage check failed: " + notify.Clean(redact.Policy("check Rollback boot lineage", "", linErr), 200)
+					rv.GrantUnavailableReason = "Rollback lineage check failed: " + redact.Reason(linErr)
 				}
 			}
 		}

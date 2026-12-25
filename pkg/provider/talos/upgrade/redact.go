@@ -85,7 +85,7 @@ func evidenceErrorText(err error) string {
 // healthy form is built by EtcdHealth from fixed text and numeric IDs; every
 // unhealthy form can quote an RPC error or etcd's own MemberStatus.Errors.
 func etcdEndpointStatusText(status string) string {
-	if strings.HasPrefix(status, "healthy (") {
+	if status == "healthy" || strings.HasPrefix(status, "healthy (") {
 		return status
 	}
 	return "unhealthy (details withheld)"
@@ -244,22 +244,22 @@ func (r *sourceErrors) taintedValues() []string {
 	return slices.Clone(r.tainted)
 }
 
-// taintEtcdHealth records the remote strings in h. An endpoint status is
-// jita's "healthy (...)" or "unhealthy: " and a remote reason; the reason is
-// tainted.
+// taintEtcdHealth records the remote strings in h. Error fields are always
+// tainted regardless of their characters; an endpoint status is jita's
+// "healthy (...)" or "unhealthy: " and a remote reason, which is tainted.
 func (r *sourceErrors) taintEtcdHealth(h EtcdHealth) {
-	r.taint(h.Errors...)
+	r.taintAlways(h.Errors...)
 	r.taint(h.MemberDetails...)
 	for _, st := range h.EndpointStatus {
 		if reason, ok := strings.CutPrefix(st, "unhealthy: "); ok {
-			r.taint(reason)
-		} else if !strings.HasPrefix(st, "healthy (") {
-			r.taint(st)
+			r.taintAlways(reason)
+		} else if st != "healthy" && !strings.HasPrefix(st, "healthy (") {
+			r.taintAlways(st)
 		}
 	}
 	for _, m := range []map[string]string{h.MemberListErrors, h.StatusErrors} {
 		for _, v := range m {
-			r.taint(v)
+			r.taintAlways(v)
 		}
 	}
 	for _, v := range h.VoterHostnamesByID {

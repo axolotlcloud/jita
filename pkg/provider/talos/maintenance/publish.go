@@ -51,6 +51,17 @@ func (r *sourceErrors) taint(values ...string) {
 	}
 }
 
+// taintAlways records error strings regardless of their characters.
+func (r *sourceErrors) taintAlways(values ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, v := range values {
+		if v != "" {
+			r.tainted = append(r.tainted, v)
+		}
+	}
+}
+
 func (r *sourceErrors) taintedValues() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -130,12 +141,12 @@ type recordingTalos struct {
 
 func (r recordingTalos) Etcd(ctx context.Context, endpoints []string) (EtcdObservation, error) {
 	obs, err := r.inner.Etcd(ctx, endpoints)
-	r.rec.taint(obs.Errors...)
+	r.rec.taintAlways(obs.Errors...)
 	for _, m := range obs.Roster {
 		r.rec.taint(m.Hostname)
 	}
 	for _, e := range obs.Endpoints {
-		r.rec.taint(e.MemberError, e.StatusError)
+		r.rec.taintAlways(e.MemberError, e.StatusError)
 	}
 	return obs, r.rec.record(err)
 }
