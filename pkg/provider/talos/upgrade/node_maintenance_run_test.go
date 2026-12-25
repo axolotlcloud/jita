@@ -98,6 +98,8 @@ type nmEnv struct {
 	patch func(obj client.Object) error
 	// onCreate runs after the drain identity creates an object.
 	onCreate func(obj client.Object)
+	// createErr, if set, is returned after a create lands: an unknown outcome.
+	createErr func(obj client.Object) error
 	// preds overrides a predicate; missing ones pass.
 	preds     map[v1alpha1.TalosMaintenancePredicateName]func() *v1alpha1.TalosMaintenancePredicate
 	predCalls []v1alpha1.TalosMaintenancePredicateName
@@ -206,6 +208,9 @@ func (e *nmEnv) drainClient() client.Client {
 			e.record("create " + obj.GetObjectKind().GroupVersionKind().Kind + " " + obj.GetNamespace() + "/" + obj.GetName())
 			if e.onCreate != nil {
 				e.onCreate(obj)
+			}
+			if e.createErr != nil {
+				return e.createErr(obj)
 			}
 			return nil
 		},
@@ -820,6 +825,19 @@ func (e *nmEnv) seed(step v1alpha1.TalosNodeMaintenanceStep, cordoned bool, muta
 	u.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{
 		Name: "cp-1", Step: step, StepStartedAt: &started, KubeNodeName: "cp-1", KubeNodeUID: "node-uid-cp-1", Marker: string(u.UID),
 	}}}
+	if nm := u.Spec.NodeMaintenance; nm != nil && nm.Action == v1alpha1.TalosNodeMaintenanceUpgradeOS {
+		// Preflight bound the version the fake node runs.
+		u.Status.CurrentVersion, u.Status.TargetVersion = "v1.11.5", "v1.12.0"
+		u.Status.Nodes[0].FromVersion, u.Status.Nodes[0].ToVersion = "v1.11.5", "v1.12.0"
+	}
+	if step == v1alpha1.TalosNodeMaintenanceStepMigrateVMIs {
+		// Preflight recorded the devbox VMI if there is one.
+		var v unstructured.Unstructured
+		v.SetGroupVersionKind(gvkVMI)
+		if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: "devbox", Name: "devbox"}, &v); err == nil {
+			u.Status.NodeMaintenance.Nodes[0].MigrateVMIs = []v1alpha1.TalosNodeMaintenanceVMI{{Namespace: "devbox", Name: "devbox", UID: v.GetUID()}}
+		}
+	}
 	if mutate != nil {
 		mutate(u)
 	}
@@ -841,7 +859,9 @@ func (e *nmEnv) seed(step v1alpha1.TalosNodeMaintenanceStep, cordoned bool, muta
 func TestNodeMaintenanceResumesAtEveryStep(t *testing.T) {
 	dispatched := func(u *v1alpha1.TalosUpgrade) {
 		at := metav1.NewTime(time.Date(2026, 12, 12, 11, 59, 0, 0, time.UTC))
+		wait := metav1.NewTime(at.Add(10 * time.Minute))
 		u.Status.Nodes[0].DispatchedAt = &at
+		u.Status.Nodes[0].WaitDeadline = &wait
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseRebooting
 	}
 	booted := func(u *v1alpha1.TalosUpgrade) {
@@ -915,10 +935,21 @@ func TestNodeMaintenanceResumesAtEveryStep(t *testing.T) {
 // A resumed migration step adopts the run's own in-flight migration instead
 // of creating a second one.
 func TestNodeMaintenanceResumeAdoptsInFlightMigration(t *testing.T) {
-	for _, recorded := range []bool{true, false} {
-		t.Run(fmt.Sprintf("recorded=%v", recorded), func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recorded bool
+		moved    bool
+	}{
+		{"recorded", true, true},
+		{"unrecorded", false, true},
+		// A finished migration of this run with the VMI still on the node:
+		// the run waits for its proof and never creates a second migration.
+		{"unrecorded, VMI still on node", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			e := newNMEnv(t, nmOpts{extraObjs: []client.Object{vmiObj("devbox", "devbox", "cp-1", nil)}})
-			sim := &kubevirtSim{e: e}
+			// Each poll of a migration that never proves takes a minute.
+			sim := &kubevirtSim{e: e, hang: !tc.moved}
 			sim.install()
 			m := newMigration(e.tu, "devbox", "devbox")
 			m.SetName("jita-maint-migrate-abcde")
@@ -928,7 +959,7 @@ func TestNodeMaintenanceResumeAdoptsInFlightMigration(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.seed(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, false, func(u *v1alpha1.TalosUpgrade) {
-				if recorded {
+				if tc.recorded {
 					u.Status.NodeMaintenance.Nodes[0].Migration = &v1alpha1.TalosNodeMaintenanceMigration{
 						Namespace: "devbox", Name: m.GetName(), VMIName: "devbox", UID: m.GetUID(),
 					}
@@ -940,24 +971,22 @@ func TestNodeMaintenanceResumeAdoptsInFlightMigration(t *testing.T) {
 			if err := e.fc.Update(context.Background(), m); err != nil {
 				t.Fatal(err)
 			}
-			if recorded {
+			if tc.moved {
 				sim.moveVMI(true)
 			}
 			e.reconcile()
 			u := e.get()
-			if recorded {
+			if migs := e.migrations(); len(migs) != 1 {
+				t.Fatalf("migrations = %d", len(migs))
+			}
+			if tc.moved {
 				if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
 					t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
 				}
-				if migs := e.migrations(); len(migs) != 1 {
-					t.Fatalf("migrations = %d", len(migs))
-				}
 				return
 			}
-			// Unrecorded and already finished: the VMI is still on the node,
-			// so a new migration is the only way forward.
-			if migs := e.migrations(); len(migs) != 2 {
-				t.Fatalf("migrations = %d", len(migs))
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs || e.node("cp-1").Spec.Unschedulable {
+				t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
 			}
 		})
 	}
@@ -1063,7 +1092,9 @@ func TestNodeMaintenanceWindowTimeout(t *testing.T) {
 // An evictable Pod that lands on the cordoned node after the drain sends the
 // run back to Drain before the dispatch, a bounded number of times.
 func TestNodeMaintenanceDispatchBouncesToDrain(t *testing.T) {
-	for _, landings := range []int{1, maxDispatchBounces + 1} {
+	// Pods land at every Window evaluation, the Window step's and Dispatch's,
+	// so each Dispatch -> Drain round trip takes two landings.
+	for _, landings := range []int{1, 2 * (maxDispatchBounces + 1)} {
 		t.Run(fmt.Sprint(landings), func(t *testing.T) {
 			e := newNMEnv(t, nmOpts{})
 			left := landings
@@ -1174,7 +1205,7 @@ func TestNodeMaintenanceUncordonNeedsTokenLifetime(t *testing.T) {
 	if n := e.node("cp-1"); !n.Spec.Unschedulable {
 		t.Fatal("uncordoned without a token")
 	}
-	if !strings.Contains(u.Status.Message, "verify its health, then uncordon it by hand") {
+	if !strings.Contains(u.Status.Message, "verify its health") || !strings.Contains(u.Status.Message, "uncordon it by hand") {
 		t.Fatalf("message = %q", u.Status.Message)
 	}
 }
@@ -1818,7 +1849,7 @@ func TestNodeMaintenanceMigrationProofRequired(t *testing.T) {
 		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs {
 			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
 		}
-		if !strings.Contains(u.Status.Message, "without a completed migration owned by this run") {
+		if !strings.Contains(u.Status.Message, "without a migration of this run") {
 			t.Fatalf("message = %q", u.Status.Message)
 		}
 		if e.node("cp-1").Spec.Unschedulable {
@@ -1856,9 +1887,9 @@ func TestNodeMaintenanceMigrationProofRequired(t *testing.T) {
 	})
 }
 
-// M7: equal creation timestamps pick the run-owned VMIM matching the VMI's
-// actual migrationState.migrationUid rather than a generated-name tie-breaker.
-func TestNodeMaintenanceEqualTimestampVMIMSelection(t *testing.T) {
+// A run creates at most one migration; finding two of its own stops it with
+// the node uncordoned.
+func TestNodeMaintenanceTwoRunMigrationsStop(t *testing.T) {
 	vmi := vmiObj("devbox", "devbox", "cp-2", func(o map[string]any) {
 		_ = unstructured.SetNestedMap(o, map[string]any{
 			"migrationUid": "vmim-uid-new",
@@ -1892,8 +1923,11 @@ func TestNodeMaintenanceEqualTimestampVMIMSelection(t *testing.T) {
 	})
 	e.reconcile()
 	u := e.get()
-	if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs || !strings.Contains(u.Status.Message, "at most one") {
 		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if e.node("cp-1").Spec.Unschedulable {
+		t.Fatal("cordoned with two migrations of this run")
 	}
 }
 
@@ -2464,7 +2498,7 @@ func TestNodeMaintenancePostMintTargetValidation(t *testing.T) {
 		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs {
 			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
 		}
-		if !strings.Contains(u.Status.Message, "moved off node cp-1") {
+		if !strings.Contains(u.Status.Message, "left node cp-1") {
 			t.Fatalf("message = %q", u.Status.Message)
 		}
 		for _, w := range e.recorded() {
@@ -2556,6 +2590,9 @@ func TestNodeMaintenanceCordonRevalidatesMigrationProof(t *testing.T) {
 		e.seed(v1alpha1.TalosNodeMaintenanceStepCordon, false, func(u *v1alpha1.TalosUpgrade) {
 			u.Status.NodeMaintenance.Nodes[0].MigrateVMIs = []v1alpha1.TalosNodeMaintenanceVMI{
 				{Namespace: "devbox", Name: "devbox", UID: "vmi-uid-devbox"},
+			}
+			u.Status.NodeMaintenance.Nodes[0].Migration = &v1alpha1.TalosNodeMaintenanceMigration{
+				Namespace: "devbox", Name: m.GetName(), VMIName: "devbox", UID: m.GetUID(),
 			}
 		})
 		return e
@@ -2782,54 +2819,22 @@ func TestNodeMaintenanceKnownUnsentDispatchRetryPreservesPreflightBinding(t *tes
 }
 
 // Round-3 L1: each VMI gets its own migrationTimeout budget.
-func TestNodeMaintenancePerVMIMigrationBudget(t *testing.T) {
+// v1 migrates at most one VMI per run: two on the node refuse preflight with
+// nothing changed.
+func TestNodeMaintenancePreflightRefusesTwoVMIs(t *testing.T) {
 	cfg := nmRunGrantCfg()
-	nmCfg := cfg["nodeMaintenance"].(map[string]any)
-	nmCfg["allowedVMIs"] = []map[string]string{
+	cfg["nodeMaintenance"].(map[string]any)["allowedVMIs"] = []map[string]string{
 		{"namespace": "devbox", "name": "vm-a"},
 		{"namespace": "devbox", "name": "vm-b"},
 	}
-	nmCfg["migrationTimeout"] = "10m"
-
-	vmA := vmiObj("devbox", "vm-a", "cp-1", nil)
-	vmA.SetUID("vmi-uid-a")
-	vmB := vmiObj("devbox", "vm-b", "cp-1", nil)
-	vmB.SetUID("vmi-uid-b")
-	e := newNMEnv(t, nmOpts{grantCfg: cfg, extraObjs: []client.Object{vmA, vmB}})
-
-	// Each VMI takes 6 minutes (total 12m > 10m), which must succeed when each
-	// VMI has its own 10m budget.
-	e.onCreate = func(obj client.Object) {
-		m, ok := obj.(*unstructured.Unstructured)
-		if !ok || m.GetKind() != "VirtualMachineInstanceMigration" {
-			return
-		}
-		e.advance(6 * time.Minute)
-		_ = unstructured.SetNestedField(m.Object, "Succeeded", "status", "phase")
-		_ = e.fc.Update(context.Background(), m)
-		var v unstructured.Unstructured
-		v.SetGroupVersionKind(gvkVMI)
-		if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: m.GetNamespace(), Name: vmimVMIName(m)}, &v); err == nil {
-			_ = unstructured.SetNestedField(v.Object, "cp-2", "status", "nodeName")
-			labels := v.GetLabels()
-			if labels == nil {
-				labels = map[string]string{}
-			}
-			labels["kubevirt.io/nodeName"] = "cp-2"
-			v.SetLabels(labels)
-			_ = unstructured.SetNestedMap(v.Object, map[string]any{
-				"migrationUid": string(m.GetUID()),
-				"completed":    true,
-				"failed":       false,
-			}, "status", "migrationState")
-			_ = e.fc.Update(context.Background(), &v)
-		}
-	}
-
+	e := newNMEnv(t, nmOpts{grantCfg: cfg, extraObjs: []client.Object{vmiObj("devbox", "vm-a", "cp-1", nil), vmiObj("devbox", "vm-b", "cp-1", nil)}})
 	e.reconcile()
 	u := e.get()
-	if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
-		t.Fatalf("two 6m migrations failed 10m per-VMI budget: phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepPreflight || !strings.Contains(u.Status.Message, "at most one per run") {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+	if len(e.recorded()) != 0 || e.minter.count() != 0 || len(e.migrations()) != 0 {
+		t.Fatalf("writes=%v mints=%d migrations=%d", e.recorded(), e.minter.count(), len(e.migrations()))
 	}
 }
 
@@ -2881,7 +2886,7 @@ func TestNodeMaintenanceClearFenceRecoveryInstructions(t *testing.T) {
 // never asserts unobserved state.
 func TestNodeMaintenanceRecoveryTextAccuracy(t *testing.T) {
 	t.Run("Uncordon cold stop and unknown outcome instruct to verify health and uncordon", func(t *testing.T) {
-		r := stopRecovery(v1alpha1.TalosNodeMaintenanceStepUncordon)
+		r := stopRecovery(v1alpha1.TalosNodeMaintenanceStepUncordon, "uid-1")
 		if !strings.Contains(r, "verify its health") || !strings.Contains(r, "uncordon") || !strings.Contains(r, v1alpha1.TalosMaintenanceCordonAnnotation) {
 			t.Fatalf("stopRecovery(Uncordon) = %q", r)
 		}
@@ -2957,7 +2962,7 @@ func TestNodeMaintenanceRecoveryTextAccuracy(t *testing.T) {
 		if strings.Contains(u.Status.Message, "the node is cordoned and drained") {
 			t.Fatalf("asserted unobserved cordon state: %q", u.Status.Message)
 		}
-		if !strings.Contains(u.Status.Message, "verify its actual cordon state") {
+		if !strings.Contains(u.Status.Message, "may be cordoned") || !strings.Contains(u.Status.Message, "only if it carries") {
 			t.Fatalf("message = %q", u.Status.Message)
 		}
 	})
@@ -3161,7 +3166,7 @@ func TestNodeMaintenanceVMIMCreateRechecksSourceAfterFinalVMIMList(t *testing.T)
 		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs {
 			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
 		}
-		if !strings.Contains(u.Status.Message, "moved off node cp-1") {
+		if !strings.Contains(u.Status.Message, "left node cp-1") {
 			t.Fatalf("message = %q", u.Status.Message)
 		}
 	})
@@ -3376,85 +3381,6 @@ func TestNodeMaintenanceRound4NiceToHaves(t *testing.T) {
 			if !strings.Contains(gotCF.Status.Message, want) {
 				t.Fatalf("ClearFence message missing %q: %q", want, gotCF.Status.Message)
 			}
-		}
-	})
-
-	t.Run("Untracked completed VMIM records MigratedAt before next VMI", func(t *testing.T) {
-		cfg := nmRunGrantCfg()
-		nmCfg := cfg["nodeMaintenance"].(map[string]any)
-		nmCfg["allowedVMIs"] = []map[string]string{
-			{"namespace": "devbox", "name": "vm-a"},
-			{"namespace": "devbox", "name": "vm-b"},
-		}
-		nmCfg["migrationTimeout"] = "10m"
-
-		vmiA := vmiObj("devbox", "vm-a", "cp-2", func(m map[string]any) {
-			_ = unstructured.SetNestedMap(m, map[string]any{"migrationUid": "mig-a-uid", "completed": true, "failed": false}, "status", "migrationState")
-		})
-		vmiA.SetUID("vmi-uid-a")
-		vmiB := vmiObj("devbox", "vm-b", "cp-1", nil)
-		vmiB.SetUID("vmi-uid-b")
-
-		e := newNMEnv(t, nmOpts{grantCfg: cfg, extraObjs: []client.Object{vmiA, vmiB}})
-		migA := &unstructured.Unstructured{Object: map[string]any{
-			"metadata": map[string]any{
-				"namespace": "devbox",
-				"name":      NodeMaintenanceMigrationPrefix + "a",
-				"uid":       "mig-a-uid",
-				"labels":    map[string]any{NodeMaintenanceUIDLabel: string(e.tu.UID)},
-			},
-			"spec":   map[string]any{"vmiName": "vm-a"},
-			"status": map[string]any{"phase": "Succeeded"},
-		}}
-		migA.SetGroupVersionKind(gvkVMIM)
-		if err := e.fc.Create(context.Background(), migA); err != nil {
-			t.Fatal(err)
-		}
-
-		e.seed(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, false, func(u *v1alpha1.TalosUpgrade) {
-			// vm-a started 6m ago and finished while controller was down before
-			// trackMigration; vm-b will take another 6m (total 12m > 10m budget).
-			startedA := metav1.NewTime(e.clock().Add(-6 * time.Minute))
-			u.Status.NodeMaintenance.Nodes[0].StepStartedAt = &startedA
-			u.Status.NodeMaintenance.Nodes[0].MigrateVMIs = []v1alpha1.TalosNodeMaintenanceVMI{
-				{Namespace: "devbox", Name: "vm-a", UID: vmiA.GetUID(), MigrationStartedAt: &startedA},
-				{Namespace: "devbox", Name: "vm-b", UID: vmiB.GetUID()},
-			}
-		})
-		e.onCreate = func(obj client.Object) {
-			m, ok := obj.(*unstructured.Unstructured)
-			if !ok || m.GetKind() != "VirtualMachineInstanceMigration" {
-				return
-			}
-			e.advance(6 * time.Minute)
-			_ = unstructured.SetNestedField(m.Object, "Succeeded", "status", "phase")
-			_ = e.fc.Update(context.Background(), m)
-			var v unstructured.Unstructured
-			v.SetGroupVersionKind(gvkVMI)
-			if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: m.GetNamespace(), Name: vmimVMIName(m)}, &v); err == nil {
-				_ = unstructured.SetNestedField(v.Object, "cp-2", "status", "nodeName")
-				labels := v.GetLabels()
-				if labels == nil {
-					labels = map[string]string{}
-				}
-				labels["kubevirt.io/nodeName"] = "cp-2"
-				v.SetLabels(labels)
-				_ = unstructured.SetNestedMap(v.Object, map[string]any{
-					"migrationUid": string(m.GetUID()),
-					"completed":    true,
-					"failed":       false,
-				}, "status", "migrationState")
-				_ = e.fc.Update(context.Background(), &v)
-			}
-		}
-
-		e.reconcile()
-		u := e.get()
-		if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
-			t.Fatalf("untracked completed VMIM stranded budget: phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
-		}
-		if eA := findMigrateVMI(&u.Status.NodeMaintenance.Nodes[0], "devbox", "vm-a"); eA == nil || eA.MigratedAt == nil {
-			t.Fatalf("vm-a MigratedAt not recorded: %+v", eA)
 		}
 	})
 }

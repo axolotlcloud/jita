@@ -302,14 +302,14 @@ func TestNodeMaintenanceKubeEnvtest(t *testing.T) {
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.checkMigrationDone(ctx, mig, "cp-1"); err == nil || !strings.Contains(err.Error(), "earlier-migration") {
+		if err := r.checkMigrationDone(ctx, mig, "cp-1", ""); err == nil || !strings.Contains(err.Error(), "earlier-migration") {
 			t.Fatalf("stale migrationState: err = %v", err)
 		}
 		_ = unstructured.SetNestedMap(cur.Object, map[string]any{"migrationUid": string(m.GetUID()), "completed": true}, "status", "migrationState")
 		if err := c.Status().Update(ctx, &cur); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.checkMigrationDone(ctx, mig, "cp-1"); err != nil {
+		if err := r.checkMigrationDone(ctx, mig, "cp-1", ""); err != nil {
 			t.Fatalf("checkMigrationDone: %v", err)
 		}
 	})
