@@ -62,6 +62,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
@@ -4033,8 +4034,10 @@ func TestClearFenceEvidenceRealClientServiceClassification(t *testing.T) {
 			if tc.wantErrSub != "" && !strings.Contains(health, tc.wantErrSub) {
 				t.Fatalf("ServiceHealth = %q, want containing %q", health, tc.wantErrSub)
 			}
-			if tc.wantErrSub != "" && !strings.Contains(health, "kubelet") {
-				t.Fatalf("ServiceHealth = %q, want failed kubelet named", health)
+			// Service health evidence quotes Talos service state and health
+			// text, so it is published as a reason only.
+			if tc.wantErrSub != "" && health != "unhealthy: "+redact.Withheld {
+				t.Fatalf("ServiceHealth = %q, want the redacted unhealthy form", health)
 			}
 			if tc.notInError != "" && strings.Contains(health, tc.notInError) {
 				t.Fatalf("ServiceHealth = %q, must not blame %q", health, tc.notInError)

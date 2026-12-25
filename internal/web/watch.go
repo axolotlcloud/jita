@@ -11,6 +11,7 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
@@ -226,7 +227,7 @@ func (s *Server) event(ctx context.Context, kind notify.EventKind, ar *v1alpha1.
 			}
 		}
 	} else {
-		s.log.Warn("read AccessCatalog for notification", "request", ar.Name, "error", err.Error())
+		s.log.Warn("read AccessCatalog for notification", "request", ar.Name, "error", redact.Reason(err))
 	}
 	ev.Nodes = ar.Status.BreakGlassNodes
 	ev.BreakGlass = ar.Status.IsBreakGlass() || talos.IsBreakGlass(grant)

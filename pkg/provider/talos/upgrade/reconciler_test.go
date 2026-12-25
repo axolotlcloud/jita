@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
@@ -4634,7 +4635,8 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		if got.Status.Rollback != nil {
 			t.Fatalf("expected status.rollback to remain nil when version precondition fails, got %+v", got.Status.Rollback)
 		}
-		if !strings.Contains(got.Status.Message, "target version v1.11.0") {
+		// The approver UI keys "Waiting for Rollback preconditions" on this prefix.
+		if !strings.Contains(got.Status.Message, "target version v1.11.0") || !strings.HasPrefix(got.Status.Message, "rollback precondition not met: ") {
 			t.Fatalf("expected version precondition message, got %q", got.Status.Message)
 		}
 	})
@@ -8449,11 +8451,18 @@ func TestClearFenceOperation(t *testing.T) {
 		if ev == nil || len(ev.Nodes) != 1 {
 			t.Fatalf("expected 1 node evidence entry, got %+v", ev)
 		}
-		if !strings.Contains(ev.Nodes[0].TalosVersion, "connection refused") ||
-			!strings.Contains(ev.Nodes[0].PostBootID, "connection refused") ||
-			!strings.Contains(ev.Nodes[0].ServiceHealth, "connection refused") ||
-			!strings.Contains(ev.EtcdHealth, "etcd endpoint unreachable") {
+		// Probe failures are recorded as failures, without the probe's
+		// error text.
+		if ev.Nodes[0].TalosVersion != "error: "+redact.Withheld ||
+			ev.Nodes[0].PostBootID != "error: "+redact.Withheld ||
+			ev.Nodes[0].ServiceHealth != "unhealthy: "+redact.Withheld ||
+			!strings.Contains(ev.EtcdHealth, "2/3 healthy; errors: 1 endpoint error(s)") {
 			t.Fatalf("expected probe errors recorded in evidence, got %+v", ev)
+		}
+		for _, text := range []string{ev.Nodes[0].TalosVersion, ev.Nodes[0].PostBootID, ev.Nodes[0].ServiceHealth, ev.EtcdHealth, ev.Nodes[0].EtcdHealth} {
+			if strings.Contains(text, "connection refused") || strings.Contains(text, "unreachable") {
+				t.Fatalf("evidence %q publishes probe error text", text)
+			}
 		}
 		var gotTarget v1alpha1.TalosUpgrade
 		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu1), &gotTarget); err != nil {

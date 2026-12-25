@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/axolotlcloud/jita/internal/redact"
 )
 
 // ErrSnapshotStorage marks internal filesystem/storage errors while persisting
@@ -34,7 +36,7 @@ func SafeSnapshotError(err error) string {
 	if errors.Is(err, ErrSnapshotStorage) || errors.As(err, &pathErr) || errors.As(err, &linkErr) {
 		return "etcd snapshot storage failed (see controller logs)"
 	}
-	return err.Error()
+	return redact.Message("etcd snapshot", "", err)
 }
 
 // EtcdSnapshotResult contains safe metadata for an etcd snapshot stored inside

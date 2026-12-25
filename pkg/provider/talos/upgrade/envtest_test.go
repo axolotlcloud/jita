@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
@@ -2172,10 +2173,10 @@ func TestTalosRollbackEnvtestEndToEnd(t *testing.T) {
 		t.Fatalf("expected Rollback read-only evidence populated via API server, got %+v (msg=%q)", rbWithEv.Status.Rollback, rbWithEv.Status.Message)
 	}
 	rollbackEvidence := rbWithEv.Status.Rollback
-	if !strings.Contains(rollbackEvidence.ServiceHealth, "unhealthy") ||
-		!strings.Contains(rollbackEvidence.ServiceHealth, "kubelet") ||
-		strings.Contains(rollbackEvidence.ServiceHealth, "dashboard") {
-		t.Fatalf("expected stored target service evidence to report unhealthy kubelet without blaming dashboard, got %q", rollbackEvidence.ServiceHealth)
+	// Service health evidence quotes Talos service text, so only the
+	// unhealthy classification is published.
+	if rollbackEvidence.ServiceHealth != "unhealthy: "+redact.Withheld {
+		t.Fatalf("expected stored target service evidence to report unhealthy without Talos service text, got %q", rollbackEvidence.ServiceHealth)
 	}
 	if len(rollbackEvidence.OtherNodes) != 2 {
 		t.Fatalf("expected stored peer evidence for cp-2 and cp-3, got %+v", rollbackEvidence.OtherNodes)

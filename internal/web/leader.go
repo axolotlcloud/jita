@@ -18,6 +18,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/internal/redact"
 )
 
 const (
@@ -224,7 +225,7 @@ func (l *NotificationLeader) run(ctx context.Context) {
 			},
 		})
 		if err != nil {
-			l.cfg.Logger.Error("create notification leader elector", "lease", leaseDesc, "error", err.Error())
+			l.cfg.Logger.Error("create notification leader elector", "lease", leaseDesc, "error", redact.Reason(err))
 			return
 		}
 		le.Run(ctx)
@@ -275,7 +276,7 @@ func (l *NotificationLeader) Shutdown(drainCtx, releaseCtx context.Context, srv 
 		return
 	}
 	if err := ReleaseNotificationLease(releaseCtx, l.cfg.Client, l.cfg.LeaseNamespace, l.cfg.LeaseName, l.cfg.Identity); err != nil {
-		l.cfg.Logger.Warn("release notification lease", "lease", l.cfg.LeaseNamespace+"/"+l.cfg.LeaseName, "error", err.Error())
+		l.cfg.Logger.Warn("release notification lease", "lease", l.cfg.LeaseNamespace+"/"+l.cfg.LeaseName, "error", redact.Reason(err))
 	}
 }
 

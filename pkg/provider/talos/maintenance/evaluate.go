@@ -22,6 +22,11 @@ const Procedure = "node-maintenance-check/v2"
 type outcome struct {
 	result v1alpha1.TalosMaintenanceGateResult
 	msg    string
+	// format and args, or err, hold a message that snapshot.message renders
+	// at publication, so error text from a data source never reaches status.
+	format string
+	args   []any
+	err    error
 	// manual marks an Unknown that needs a person: the fact applies here but
 	// jita has no read-only source for it.
 	manual bool
@@ -32,15 +37,15 @@ func manualOutcome(what string) outcome {
 }
 
 func pass(format string, args ...any) outcome {
-	return outcome{result: v1alpha1.TalosGatePass, msg: fmt.Sprintf(format, args...)}
+	return outcome{result: v1alpha1.TalosGatePass, format: format, args: args}
 }
 
 func fail(format string, args ...any) outcome {
-	return outcome{result: v1alpha1.TalosGateFail, msg: fmt.Sprintf(format, args...)}
+	return outcome{result: v1alpha1.TalosGateFail, format: format, args: args}
 }
 
 func unknown(err error) outcome {
-	return outcome{result: v1alpha1.TalosGateUnknown, msg: err.Error()}
+	return outcome{result: v1alpha1.TalosGateUnknown, err: err}
 }
 
 type gate struct {
@@ -153,7 +158,7 @@ func runPredicate(s *snapshot, name v1alpha1.TalosMaintenancePredicateName, gate
 			Name:     g.name,
 			Blocking: g.blocking,
 			Result:   o.result,
-			Message:  truncate(o.msg),
+			Message:  truncate(s.message(o)),
 			Manual:   isManual,
 		})
 	}

@@ -28,6 +28,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
@@ -406,7 +407,7 @@ func (r *AccessRequestReconciler) reconcileExisting(ctx context.Context, ar *v1a
 				}
 				auditBreakGlass(ctx, ar, "request.created")
 				if planErr != nil {
-					log.FromContext(ctx).Info("could not resolve BREAK-GLASS plan", "request", client.ObjectKeyFromObject(ar), "reason", planErr.Error())
+					log.FromContext(ctx).Info("could not resolve BREAK-GLASS plan", "request", client.ObjectKeyFromObject(ar), "reason", redact.Policy("resolve BREAK-GLASS plan", "", planErr))
 				}
 			}
 		}
@@ -736,8 +737,8 @@ func (r *AccessRequestReconciler) reconcileNew(ctx context.Context, ar *v1alpha1
 			if !errors.Is(err, provider.ErrRejected) {
 				return ctrl.Result{}, err
 			}
-			log.FromContext(ctx).Info("denying request that failed provider validation", "provider", p.Name(), "reason", err.Error())
-			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", err.Error())
+			log.FromContext(ctx).Info("denying request that failed provider validation", "provider", p.Name(), "reason", redact.Policy("provider validation", p.Name(), err))
+			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", redact.Policy("provider validation", p.Name(), err))
 		}
 	}
 
@@ -795,8 +796,8 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 			if !errors.Is(err, provider.ErrRejected) {
 				return ctrl.Result{}, err
 			}
-			log.FromContext(ctx).Info("denying pending request that failed provider validation", "provider", p.Name(), "reason", err.Error())
-			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", err.Error())
+			log.FromContext(ctx).Info("denying pending request that failed provider validation", "provider", p.Name(), "reason", redact.Policy("provider validation", p.Name(), err))
+			return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "ProviderValidationFailed", redact.Policy("provider validation", p.Name(), err))
 		}
 	}
 
@@ -805,8 +806,8 @@ func (r *AccessRequestReconciler) reconcilePending(ctx context.Context, ar *v1al
 	}
 
 	if _, err := catalog.ValidateRequest(ar.Spec, ac, ap); err != nil {
-		log.FromContext(ctx).Info("denying pending request that failed AccessCatalog validation", "reason", err.Error())
-		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", err.Error())
+		log.FromContext(ctx).Info("denying pending request that failed AccessCatalog validation", "reason", redact.Policy("AccessCatalog validation", "", err))
+		return r.setPhase(ctx, ar, v1alpha1.PhaseDenied, metav1.ConditionFalse, "CatalogValidationFailed", redact.Policy("AccessCatalog validation", "", err))
 	}
 
 	validCount, reason, msg, err := r.validateApprovals(ctx, ac, ar, true)
@@ -1020,8 +1021,8 @@ func (r *AccessRequestReconciler) reconcileApproved(
 
 	validated, err := catalog.ValidateRequest(ar.Spec, ac, ap)
 	if err != nil {
-		logger.Info("denying approved request that failed AccessCatalog validation", "reason", err.Error())
-		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "CatalogValidationFailed", err.Error())
+		logger.Info("denying approved request that failed AccessCatalog validation", "reason", redact.Policy("AccessCatalog validation", "", err))
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "CatalogValidationFailed", redact.Policy("AccessCatalog validation", "", err))
 	}
 
 	validCount, reason, msg, err := r.validateApprovals(ctx, ac, ar, true)
@@ -1040,8 +1041,8 @@ func (r *AccessRequestReconciler) reconcileApproved(
 		if !errors.Is(err, provider.ErrRejected) {
 			return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "provider validation failed; retrying before expiry")
 		}
-		logger.Info("denying approved request that failed provider validation", "provider", p.Name(), "reason", err.Error())
-		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "ProviderValidationFailed", err.Error())
+		logger.Info("denying approved request that failed provider validation", "provider", p.Name(), "reason", redact.Policy("provider validation", p.Name(), err))
+		return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "ProviderValidationFailed", redact.Policy("provider validation", p.Name(), err))
 	}
 
 	// Clean up any stale grant from a deleted request that reused this name,
@@ -1111,7 +1112,7 @@ func (r *AccessRequestReconciler) reconcileApproved(
 	gctx := r.grantContext(ar, validated, ac)
 	if err := p.Grant(workCtx, gctx); err != nil {
 		if errors.Is(err, provider.ErrPermanent) {
-			return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "GrantFailed", err.Error())
+			return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseDenied, "GrantFailed", redact.Message("grant", p.Name(), err))
 		}
 		return r.retryBeforeExpiry(ctx, ar, p, err, activeGrantRetryInterval, "provider grant failed; retrying before expiry")
 	}
@@ -1587,7 +1588,7 @@ func (r *AccessRequestReconciler) evaluateGrantedState(
 		return liveGrantCheck{
 			revokePhase:  v1alpha1.PhaseRevoked,
 			revokeReason: ReasonCatalogChanged,
-			revokeMsg:    err.Error(),
+			revokeMsg:    redact.Policy("AccessCatalog validation", "", err),
 		}
 	}
 	if err := p.Validate(ctx, ar, validated.Grant); err != nil {
@@ -1597,7 +1598,7 @@ func (r *AccessRequestReconciler) evaluateGrantedState(
 		return liveGrantCheck{
 			revokePhase:  v1alpha1.PhaseRevoked,
 			revokeReason: ReasonCatalogChanged,
-			revokeMsg:    err.Error(),
+			revokeMsg:    redact.Policy("provider validation", p.Name(), err),
 		}
 	}
 
@@ -1851,7 +1852,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 			if errors.Is(err, provider.ErrGrantChanged) {
 				reason = ReasonCatalogChanged
 			}
-			return r.revokeAndTerminate(ctx, prep.live, p, v1alpha1.PhaseRevoked, reason, err.Error())
+			return r.revokeAndTerminate(ctx, prep.live, p, v1alpha1.PhaseRevoked, reason, redact.Message("prepare credential publish", p.Name(), err))
 		}
 		if unpubErr := r.rollbackUnpublish(ctx, p, pub, prep.live); unpubErr != nil {
 			return ctrl.Result{}, errors.Join(err, unpubErr)
@@ -1900,7 +1901,7 @@ func (r *AccessRequestReconciler) publishAndVerifyCredential(
 			if errors.Is(err, provider.ErrGrantChanged) {
 				reason = ReasonCatalogChanged
 			}
-			return r.revokeAndTerminate(ctx, pre.live, p, v1alpha1.PhaseRevoked, reason, err.Error())
+			return r.revokeAndTerminate(ctx, pre.live, p, v1alpha1.PhaseRevoked, reason, redact.Message("publish credential", p.Name(), err))
 		}
 		if !errors.Is(err, provider.ErrPreBind) {
 			// Ambiguous binding write: Create may have committed before the
@@ -1990,8 +1991,8 @@ func requeueBefore(until, now time.Time, capDelay time.Duration) ctrl.Result {
 }
 
 func (r *AccessRequestReconciler) revokeCatalogChanged(ctx context.Context, ar *v1alpha1.AccessRequest, p provider.Provider, cause error) (ctrl.Result, error) {
-	log.FromContext(ctx).Info("revoking grant the AccessCatalog no longer allows", "reason", cause.Error())
-	return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseRevoked, ReasonCatalogChanged, cause.Error())
+	log.FromContext(ctx).Info("revoking grant the AccessCatalog no longer allows", "reason", redact.Policy("live grant check", p.Name(), cause))
+	return r.revokeAndTerminate(ctx, ar, p, v1alpha1.PhaseRevoked, ReasonCatalogChanged, redact.Policy("live grant check", p.Name(), cause))
 }
 
 func (r *AccessRequestReconciler) grantContext(ar *v1alpha1.AccessRequest, validated *catalog.ValidatedRequest, ac *v1alpha1.AccessCatalog) provider.GrantContext {

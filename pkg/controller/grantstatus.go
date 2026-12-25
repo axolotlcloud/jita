@@ -15,6 +15,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
@@ -89,7 +90,7 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				if valErr := validator.ValidateGrantConfig(ctx, effective); valErr != nil {
 					cond.Status = metav1.ConditionFalse
 					cond.Reason = "InvalidConfig"
-					cond.Message = valErr.Error()
+					cond.Message = redact.Policy("grant configuration", g.Name, valErr)
 				}
 			}
 			conds := prevByName[g.Name]

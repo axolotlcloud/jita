@@ -12,6 +12,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
+
+	"github.com/axolotlcloud/jita/internal/redact"
 )
 
 // defaultLeaseErrorLogInterval is how often a replica repeats the error log
@@ -73,7 +75,7 @@ func newLeaseHealth(cfg LeaderElectionConfig) *leaseHealth {
 	if cfg.Registerer != nil {
 		for _, c := range []prometheus.Collector{h.healthy, h.leader, h.errors} {
 			if err := cfg.Registerer.Register(c); err != nil {
-				h.log.Error("register notification lease metric", "error", err.Error())
+				h.log.Error("register notification lease metric", "error", redact.Reason(err))
 			}
 		}
 	}
@@ -123,7 +125,7 @@ func (h *leaseHealth) fail(operation string, err error) {
 		"identity", h.identity,
 		"operation", operation,
 		"reason", reason,
-		"error", err.Error(),
+		"error", redact.Reason(err),
 		"failures", h.unlogged,
 	}
 	if hint := leaseHint(operation, err); hint != "" {

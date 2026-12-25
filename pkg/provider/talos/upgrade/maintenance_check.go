@@ -49,7 +49,7 @@ func (r *Reconciler) reconcileMaintenance(ctx context.Context, loaded *v1alpha1.
 		case errors.Is(err, errWaitingApproval):
 			if u.Status.Phase == "" {
 				u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
-				u.Status.Message = err.Error()
+				u.Status.Message = policyText(ctx, "authorization", err)
 				if pErr := r.persistStatus(ctx, u); pErr != nil {
 					return r.statusWriteResult(u, pErr)
 				}
@@ -58,9 +58,9 @@ func (r *Reconciler) reconcileMaintenance(ctx context.Context, loaded *v1alpha1.
 		case errors.Is(err, errAwaitingValidation):
 			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
 		case errors.Is(err, errRequestCancelled):
-			return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseCancelled, err.Error())
+			return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseCancelled, policyText(ctx, "authorization", err))
 		case errors.Is(err, errValidationFailed):
-			return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseFailed, err.Error())
+			return r.finishOrRequeue(ctx, u, v1alpha1.TalosUpgradePhaseFailed, policyText(ctx, "authorization", err))
 		}
 		return ctrl.Result{}, err
 	}
@@ -198,7 +198,7 @@ func (r *Reconciler) finishMaintenanceError(ctx context.Context, u *v1alpha1.Tal
 	if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, auth.request.UID) || errors.Is(err, context.Canceled) {
 		phase = v1alpha1.TalosUpgradePhaseCancelled
 	}
-	return r.finishOrRequeue(ctx, u, phase, err.Error())
+	return r.finishOrRequeue(ctx, u, phase, failureText(ctx, "maintenance check", "", err))
 }
 
 // finishOrRequeue records a maintenance check's terminal phase. Unlike the
@@ -295,7 +295,7 @@ func (r *Reconciler) evaluateMaintenance(ctx context.Context, u *v1alpha1.TalosU
 	// use a separate etcd-only os:reader client so worker endpoints never
 	// receive forwarded etcd RPCs.
 	targetCN := r.commonName(u, auth.request.UID, "maintenance-check")
-	targetReader, targetCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, targetCN, auth.expiresAt,
+	targetReader, targetCleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, targetCN, auth.expiresAt,
 		[]string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return nil, fmt.Errorf("maintenance check client: %w", err)
@@ -306,7 +306,7 @@ func (r *Reconciler) evaluateMaintenance(ctx context.Context, u *v1alpha1.TalosU
 	if len(auth.etcdEndpoints) > 0 {
 		etcdCN := r.commonName(u, auth.request.UID, "maintenance-check-etcd")
 		var etcdCleanup func()
-		etcdReader, etcdCleanup, err = r.ClientFactory.ForRole(opCtx, talos.RoleReader, etcdCN, auth.expiresAt,
+		etcdReader, etcdCleanup, err = r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, etcdCN, auth.expiresAt,
 			auth.etcdEndpoints, auth.cfg.ServerCAPEM())
 		if err != nil {
 			return nil, fmt.Errorf("maintenance check etcd client: %w", err)

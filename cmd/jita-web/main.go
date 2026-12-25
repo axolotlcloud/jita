@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -34,12 +35,13 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/internal/web"
 )
 
 func main() {
 	if err := run(); err != nil {
-		slog.Error("jita-web stopped", "error", err.Error())
+		slog.Error("jita-web stopped", "error", redact.Policy("jita-web", "", err))
 		os.Exit(1)
 	}
 }
@@ -67,7 +69,9 @@ func run() error {
 	if err := level.UnmarshalText([]byte(logLevel)); err != nil {
 		return fmt.Errorf("parse --log-level: %w", err)
 	}
-	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	// redact.ReplaceAttr logs every error-typed attribute, including logr's
+	// err argument from controller-runtime and client-go, as redact.Reason.
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level, ReplaceAttr: redact.ReplaceAttr}))
 	slog.SetDefault(log)
 	ctrl.SetLogger(logr.FromSlogHandler(log.Handler()))
 	// client-go's leader election logs through klog; keep those lines in the
@@ -97,6 +101,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load Kubernetes configuration: %w", err)
 	}
+	// Kubernetes API Warning headers can quote admission input.
+	rest.SetDefaultWarningHandlerWithContext(redact.WarningHandler{})
+	restCfg.WarningHandlerWithContext = redact.WarningHandler{}
 	kubeClient, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
 		return fmt.Errorf("create Kubernetes authentication client: %w", err)
@@ -202,7 +209,7 @@ func run() error {
 			Discover(context.Context, func(error)) error
 		}) {
 			_ = auth.Discover(ctx, func(err error) {
-				log.Warn("OIDC discovery failed; retrying", "source", source, "error", err.Error())
+				log.Warn("OIDC discovery failed; retrying", "source", source, "error", redact.Reason(err))
 			})
 		}(name, a)
 	}
@@ -261,7 +268,7 @@ func run() error {
 	defer cancelHTTP()
 	cancelBase()
 	if err := httpSrv.Shutdown(httpShutdownCtx); err != nil {
-		log.Warn("HTTP shutdown", "error", err.Error())
+		log.Warn("HTTP shutdown", "error", redact.Reason(err))
 	}
 	if metricsSrv != nil {
 		_ = metricsSrv.Shutdown(httpShutdownCtx)

@@ -1,0 +1,162 @@
+package redact
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"sync"
+
+	"github.com/go-logr/logr"
+	"k8s.io/klog/v2"
+)
+
+// Logger returns l with every error it logs replaced by Err: the err argument
+// of Error and any error-typed key/value, including values added with
+// WithValues. Messages and other values are logged as they are, so callers
+// must not format error text into them.
+func Logger(l logr.Logger) logr.Logger {
+	s := l.GetSink()
+	if s == nil {
+		return l
+	}
+	if _, ok := s.(*sink); ok {
+		return l
+	}
+	return logr.New(&sink{inner: s})
+}
+
+type sink struct {
+	inner logr.LogSink
+}
+
+var (
+	_ logr.LogSink          = (*sink)(nil)
+	_ logr.CallDepthLogSink = (*sink)(nil)
+)
+
+func (s *sink) Init(info logr.RuntimeInfo) {
+	info.CallDepth++
+	s.inner.Init(info)
+}
+
+func (s *sink) Enabled(level int) bool { return s.inner.Enabled(level) }
+
+func (s *sink) Info(level int, msg string, kv ...any) {
+	s.inner.Info(level, msg, redactValues(kv)...)
+}
+
+func (s *sink) Error(err error, msg string, kv ...any) {
+	s.inner.Error(Err(err), msg, redactValues(kv)...)
+}
+
+func (s *sink) WithValues(kv ...any) logr.LogSink {
+	return &sink{inner: s.inner.WithValues(redactValues(kv)...)}
+}
+
+func (s *sink) WithName(name string) logr.LogSink {
+	return &sink{inner: s.inner.WithName(name)}
+}
+
+func (s *sink) WithCallDepth(depth int) logr.LogSink {
+	if cd, ok := s.inner.(logr.CallDepthLogSink); ok {
+		return &sink{inner: cd.WithCallDepth(depth)}
+	}
+	return s
+}
+
+func redactValues(kv []any) []any {
+	var out []any
+	for i, v := range kv {
+		if i%2 == 0 {
+			continue
+		}
+		e, ok := v.(error)
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = append([]any(nil), kv...)
+		}
+		out[i] = Err(e)
+	}
+	if out == nil {
+		return kv
+	}
+	return out
+}
+
+// ReplaceAttr is a slog.HandlerOptions.ReplaceAttr that logs every
+// error-typed attribute as Reason. It also covers logr.FromSlogHandler, which
+// passes logr's err argument as an error attribute.
+func ReplaceAttr(_ []string, a slog.Attr) slog.Attr {
+	if a.Value.Kind() != slog.KindAny {
+		return a
+	}
+	if e, ok := a.Value.Any().(error); ok {
+		return slog.String(a.Key, Reason(e))
+	}
+	return a
+}
+
+// WarningHandler logs Kubernetes API Warning headers without their text,
+// which admission webhooks and policies may fill with request content. Each
+// warning code is logged once per process.
+type WarningHandler struct{}
+
+var seenWarningCodes sync.Map
+
+// HandleWarningHeader implements rest.WarningHandler.
+func (h WarningHandler) HandleWarningHeader(code int, agent string, message string) {
+	h.HandleWarningHeaderWithContext(context.Background(), code, agent, message)
+}
+
+// HandleWarningHeaderWithContext implements rest.WarningHandlerWithContext.
+func (WarningHandler) HandleWarningHeaderWithContext(ctx context.Context, code int, _ string, message string) {
+	if message == "" {
+		return
+	}
+	if _, seen := seenWarningCodes.LoadOrStore(code, struct{}{}); seen {
+		return
+	}
+	klog.FromContext(ctx).Info("Kubernetes API returned a warning; its text is withheld", "code", code)
+}
+
+// StdlibWriter returns an io.Writer for log.SetOutput that replaces each
+// line a dependency writes through the standard library logger with a fixed
+// message, since those lines are free text, such as go-retry's
+// "retrying error: <err>".
+func StdlibWriter(l logr.Logger) io.Writer {
+	return stdlibWriter{l: l}
+}
+
+type stdlibWriter struct{ l logr.Logger }
+
+func (w stdlibWriter) Write(p []byte) (int, error) {
+	w.l.V(1).Info("dependency log line withheld", "bytes", len(p))
+	return len(p), nil
+}
+
+// Sprintf formats like fmt.Sprintf with every error argument replaced by
+// Reason, for printf-style sinks such as progress logs that reach status.
+func Sprintf(format string, args ...any) string {
+	return fmt.Sprintf(format, redactArgs(args)...)
+}
+
+func redactArgs(args []any) []any {
+	var out []any
+	for i, a := range args {
+		e, ok := a.(error)
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = append([]any(nil), args...)
+		}
+		out[i] = Reason(e)
+	}
+	if out == nil {
+		return args
+	}
+	return out
+}
