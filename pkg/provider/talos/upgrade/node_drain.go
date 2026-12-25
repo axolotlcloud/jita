@@ -320,7 +320,7 @@ func (w *nodeDrainWriter) readNode(ctx context.Context) (*corev1.Node, error) {
 		return nil, fmt.Errorf("read node-drain Node %s: %w", w.node, err)
 	}
 	if node.UID != w.nodeUID || node.ResourceVersion == "" || node.DeletionTimestamp != nil {
-		return nil, fmt.Errorf("Node %s is no longer the preflight Node", w.node)
+		return nil, fmt.Errorf("node %s is no longer the preflight Node", w.node)
 	}
 	return &node, nil
 }
@@ -410,7 +410,7 @@ func (w *nodeDrainWriter) evict(key client.ObjectKey, uid types.UID) error {
 		return fmt.Errorf("read eviction Pod %s: %w", key, err)
 	}
 	if uid == "" || pod.UID != uid || pod.Spec.NodeName != w.node {
-		return fmt.Errorf("Pod %s no longer matches the requested UID and placement on Node %s", key, w.node)
+		return fmt.Errorf("pod %s no longer matches the requested UID and placement on Node %s", key, w.node)
 	}
 	if err := w.checkDispatch(d); err != nil {
 		return err
