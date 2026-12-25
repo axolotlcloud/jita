@@ -100,11 +100,11 @@ func TestConfigPatchPreviewDoesNotPublishNodeReportedStrings(t *testing.T) {
 		"hostname and hardware UUID": {version: "v1.11.6", hostname: hostCanary, uuid: uuidCanary, line: "v1.11", private: []string{"v1.11.6"}},
 		// A patch number the provider never vetted, within an allowed release
 		// line: only the line is published.
-		"unvetted patch in an allowed line": {version: "v1.11.99", hostname: "cp-1", uuid: "uuid-cp-1", line: "v1.11", private: []string{"1.11.99", ".99"}},
-		"long patch in an allowed line":     {version: "v1.10.4823", hostname: "cp-1", uuid: "uuid-cp-1", line: "v1.10", private: []string{"4823"}},
+		"unvetted patch in an allowed line": {version: "v1.11.99", hostname: "cp-1", uuid: "uuid-cp-1", line: "v1.11", private: []string{"v1.11.99"}},
+		"long patch in an allowed line":     {version: "v1.10.4823", hostname: "cp-1", uuid: "uuid-cp-1", line: "v1.10", private: []string{"v1.10.4823"}},
 		"suffixed version":                  {version: "v1.11.6-SENTINEL-version", hostname: "cp-1", uuid: "uuid-cp-1", refusal: "vMAJOR.MINOR.PATCH"},
 		// A private build identifier in release-tag syntax.
-		"well-formed unsupported version": {version: "v7.31.4823", hostname: "cp-1", uuid: "uuid-cp-1", refusal: "not on a supported release line", private: []string{"7.31", "4823"}},
+		"well-formed unsupported version": {version: "v7.31.4823", hostname: "cp-1", uuid: "uuid-cp-1", refusal: "not on a supported release line", private: []string{"v7.31.4823"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

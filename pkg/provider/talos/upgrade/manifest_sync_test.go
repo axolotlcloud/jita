@@ -1369,6 +1369,19 @@ func TestWaitCoreDNSReadyDeadlineDuringGet(t *testing.T) {
 			t.Fatalf("waitCoreDNSReady = %v, want the GET error for the caller's cancellation", err)
 		}
 	})
+	t.Run("other GET error at the deadline", func(t *testing.T) {
+		// The fake clientset ignores the context, so this 403 arrives after
+		// the readiness deadline has passed; it must not become a timeout.
+		cs := k8sfake.NewClientset()
+		cs.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+			time.Sleep(100 * time.Millisecond)
+			return true, nil, apierrors.NewForbidden(appsv1.Resource("deployments"), "coredns", errors.New("denied"))
+		})
+		err := waitCoreDNSReady(context.Background(), cs, 10*time.Millisecond, 20*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "get Deployment kube-system/coredns for readiness check") || !apierrors.IsForbidden(err) {
+			t.Fatalf("waitCoreDNSReady = %v, want the Forbidden GET error", err)
+		}
+	})
 }
 
 func TestRPCGuardManifestSyncListScoping(t *testing.T) {

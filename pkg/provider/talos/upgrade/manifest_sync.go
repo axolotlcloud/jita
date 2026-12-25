@@ -1553,8 +1553,8 @@ func waitCoreDNSReady(ctx context.Context, syncCS kubernetes.Interface, pollInte
 		if err != nil {
 			// The readiness deadline expiring mid-GET is the same outcome
 			// as it expiring between polls. The caller's own cancellation
-			// or deadline is not, and keeps the GET error.
-			if errors.Is(waitCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			// or deadline, or any other GET error, keeps the GET error.
+			if errors.Is(err, context.DeadlineExceeded) && errors.Is(waitCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 				return false, timedOut()
 			}
 			return false, fmt.Errorf("get Deployment %s/coredns for readiness check: %w", kubeSystemNamespace, err)
