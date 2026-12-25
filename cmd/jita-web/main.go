@@ -76,9 +76,9 @@ func run() error {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level, ReplaceAttr: redact.ReplaceAttr}))
 	slog.SetDefault(log)
 	ctrl.SetLogger(redact.Logger(logr.FromSlogHandler(log.Handler())))
-	// client-go's leader election logs through klog; keep those lines in the
-	// same JSON stream.
-	klog.SetLogger(redact.Logger(logr.FromSlogHandler(log.With("component", "client-go").Handler())))
+	// Route klog (client-go leader election and exec credential refresh)
+	// through a fixed-text sink so preformatted dependency errors cannot leak.
+	klog.SetLogger(redact.DependencyLogger(logr.FromSlogHandler(log.With("component", "client-go").Handler())))
 	stdlog.SetOutput(redact.StdlibWriter(ctrl.Log.WithName("stdlib")))
 	stdlog.SetFlags(0)
 
@@ -106,8 +106,9 @@ func run() error {
 		return fmt.Errorf("load Kubernetes configuration: %w", err)
 	}
 	// Kubernetes API Warning headers can quote admission input.
-	rest.SetDefaultWarningHandlerWithContext(redact.WarningHandler{})
-	restCfg.WarningHandlerWithContext = redact.WarningHandler{}
+	warningHandler := redact.WarningHandler{Logger: ctrl.Log.WithName("client-go")}
+	rest.SetDefaultWarningHandlerWithContext(warningHandler)
+	restCfg.WarningHandlerWithContext = warningHandler
 	kubeClient, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
 		return fmt.Errorf("create Kubernetes authentication client: %w", err)

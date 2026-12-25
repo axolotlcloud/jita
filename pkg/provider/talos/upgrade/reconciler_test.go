@@ -5060,8 +5060,11 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 				if got.Status.Rollback != nil {
 					t.Fatalf("expected status.rollback nil on lineage violation, got %+v", got.Status.Rollback)
 				}
-				if !strings.Contains(got.Status.Message, tc.wantMsg) {
-					t.Fatalf("expected message containing %q, got %q", tc.wantMsg, got.Status.Message)
+				if got.Status.Message != "rollback precondition not met: check Rollback boot lineage: details withheld" {
+					t.Fatalf("expected redacted lineage precondition message, got %q", got.Status.Message)
+				}
+				if tc.wantMsg != "" && strings.Contains(got.Status.Message, tc.wantMsg) {
+					t.Fatalf("status message leaked raw lineage detail %q: %q", tc.wantMsg, got.Status.Message)
 				}
 				if len(cluster.events) != 0 {
 					t.Fatalf("expected zero mutating RPCs, got %v", cluster.events)
@@ -5762,8 +5765,8 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 		if err := fc.Get(ctx, client.ObjectKeyFromObject(rb2), &gotRB2); err != nil {
 			t.Fatal(err)
 		}
-		if gotRB2.Status.Rollback != nil || !strings.Contains(gotRB2.Status.Message, string(rb1.UID)) {
-			t.Fatalf("expected second rollback refused by boot lineage pointing to %s, got ev=%+v msg=%q", rb1.UID, gotRB2.Status.Rollback, gotRB2.Status.Message)
+		if gotRB2.Status.Rollback != nil || gotRB2.Status.Message != "rollback precondition not met: check Rollback boot lineage: details withheld" {
+			t.Fatalf("expected second rollback refused by boot lineage, got ev=%+v msg=%q", gotRB2.Status.Rollback, gotRB2.Status.Message)
 		}
 		if len(cluster.events) != eventsBefore {
 			t.Fatalf("expected zero additional RPCs on refused second rollback, got %v", cluster.events[eventsBefore:])
@@ -5870,8 +5873,8 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 		if err := fc.Get(ctx, client.ObjectKeyFromObject(rb), &gotRB); err != nil {
 			t.Fatal(err)
 		}
-		if gotRB.Status.Rollback != nil || !strings.Contains(gotRB.Status.Message, string(upgB.UID)) {
-			t.Fatalf("expected deleted superseding UpgradeOS %s to still block rollback, got ev=%+v msg=%q", upgB.UID, gotRB.Status.Rollback, gotRB.Status.Message)
+		if gotRB.Status.Rollback != nil || gotRB.Status.Message != "rollback precondition not met: check Rollback boot lineage: details withheld" {
+			t.Fatalf("expected deleted superseding UpgradeOS to still block rollback, got ev=%+v msg=%q", gotRB.Status.Rollback, gotRB.Status.Message)
 		}
 		if len(cluster.events) != eventsBefore {
 			t.Fatalf("expected zero additional RPCs, got %v", cluster.events[eventsBefore:])
@@ -6438,8 +6441,8 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 		if err := fc.Get(ctx, client.ObjectKeyFromObject(rbA), &gotRBA); err != nil {
 			t.Fatal(err)
 		}
-		if gotRBA.Status.Rollback != nil || !strings.Contains(gotRBA.Status.Message, string(rbB.UID)) {
-			t.Fatalf("expected rollback targeting upgA refused by hardware-UUID lineage pointing to %s, got ev=%+v msg=%q", rbB.UID, gotRBA.Status.Rollback, gotRBA.Status.Message)
+		if gotRBA.Status.Rollback != nil || gotRBA.Status.Message != "rollback precondition not met: check Rollback boot lineage: details withheld" {
+			t.Fatalf("expected rollback targeting upgA refused by hardware-UUID lineage, got ev=%+v msg=%q", gotRBA.Status.Rollback, gotRBA.Status.Message)
 		}
 		if len(cluster.events) != eventsBefore {
 			t.Fatalf("expected zero new RPCs after rename-bypass attempt, got %v", cluster.events[eventsBefore:])

@@ -127,13 +127,16 @@ func main() {
 	// use the redacted logger.
 	baseLog := zap.New(zap.UseFlagOptions(&zapOpts))
 	ctrl.SetLogger(redact.Logger(baseLog))
-	klog.SetLogger(ctrl.Log.WithName("client-go"))
+	// Route klog (client-go, including exec credential refresh klog.Errorf)
+	// through a fixed-text sink so preformatted dependency errors cannot leak.
+	klog.SetLogger(redact.DependencyLogger(baseLog.WithName("client-go")))
 	// Dependencies such as go-retry print errors through the standard
 	// library logger as free text.
 	stdlog.SetOutput(redact.StdlibWriter(ctrl.Log.WithName("stdlib")))
 	stdlog.SetFlags(0)
 	// Kubernetes API Warning headers can quote admission input.
-	rest.SetDefaultWarningHandlerWithContext(redact.WarningHandler{})
+	warningHandler := redact.WarningHandler{Logger: ctrl.Log.WithName("client-go")}
+	rest.SetDefaultWarningHandlerWithContext(warningHandler)
 	setupLog := baseLog.WithName("setup")
 	runLog := ctrl.Log.WithName("setup")
 
@@ -181,7 +184,7 @@ func main() {
 
 	restCfg := ctrl.GetConfigOrDie()
 	// controller-runtime installs its own warning logger when none is set.
-	restCfg.WarningHandlerWithContext = redact.WarningHandler{}
+	restCfg.WarningHandlerWithContext = warningHandler
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Cache:                  controller.CacheOptions(namespace, providers...),

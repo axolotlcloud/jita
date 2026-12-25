@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -295,5 +296,121 @@ func TestGrantStatusAndGrantNotAcceptedWithholdConfigAndPersistedConditionText(t
 	}
 	if strings.Contains(logs.String(), admissionCanary) {
 		t.Fatalf("controller logs echoed persisted condition text:\n%s", logs.String())
+	}
+}
+
+type failingBreakGlassProvider struct {
+	provider.Provider
+	err error
+}
+
+func (f failingBreakGlassProvider) BreakGlassNodes(*v1alpha1.AccessRequest, v1alpha1.CatalogGrant) (bool, []string, error) {
+	return true, nil, f.err
+}
+
+// TestBreakGlassPlanErrorAndStoredNotValidatedConditionWithheld covers R2
+// Blockers 1 & 2: a BREAK-GLASS plan resolution error quoting an invalid
+// endpoint is logged via strict Reason, and a stored NotValidated condition
+// message on AccessProvider is never echoed to AccessRequest status.
+func TestBreakGlassPlanErrorAndStoredNotValidatedConditionWithheld(t *testing.T) {
+	ac := &v1alpha1.AccessCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "cat-bg-1", Generation: 1},
+		Spec: v1alpha1.AccessCatalogSpec{
+			Subjects:  []v1alpha1.Subject{saSubjectEntry("jita-requester", testRequester)},
+			Approvers: testApprovers(),
+			Grants: []v1alpha1.CatalogGrant{{
+				Name:            "bg-talos",
+				Provider:        "talos-bg",
+				Target:          v1alpha1.TargetNone,
+				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+				MaxDuration:     metav1.Duration{Duration: 30 * time.Minute},
+			}},
+		},
+	}
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos-bg"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        "cat-bg-1",
+			ObservedCatalogGeneration: 1,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "bg-talos",
+				ObservedCatalogUID: "cat-bg-1",
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: 1,
+					Reason:             "NotValidated",
+					Message:            "stored not-validated " + admissionCanary,
+				}},
+			}},
+		},
+	}
+	ar := &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "bg-talos-req",
+			Namespace:         "jita",
+			UID:               "bg-talos-uid",
+			CreationTimestamp: metav1.NewTime(time.Now().UTC()),
+		},
+		Spec: v1alpha1.AccessRequestSpec{
+			Requester:    testRequester,
+			RequesterUID: testRequesterUID,
+			Subject:      testRequesterSubject(),
+			Grant:        "bg-talos",
+			Reason:       "emergency",
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithObjects(ac, ap, testRequesterSA(), ar).
+		WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+		Build()
+
+	p := failingBreakGlassProvider{
+		Provider: &fakeCredProvider{
+			name:  "talos-bg",
+			store: credential.SecretStore{ProviderName: "talos-bg", Client: c, APIReader: c},
+		},
+		err: fmt.Errorf(`endpoints["cp-1"]: invalid endpoint %q`, "https://"+admissionCanary),
+	}
+	r := &AccessRequestReconciler{
+		Client:         c,
+		Providers:      []provider.Provider{p},
+		Namespace:      "jita",
+		PendingTimeout: time.Hour,
+	}
+	var logs bytes.Buffer
+	ctx := log.IntoContext(context.Background(), redact.Logger(funcr.New(func(prefix, args string) {
+		logs.WriteString(prefix + " " + args + "\n")
+	}, funcr.Options{Verbosity: 10})))
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+		t.Fatal(err)
+	}
+	var gotAR v1alpha1.AccessRequest
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &gotAR); err != nil {
+		t.Fatal(err)
+	}
+	if !gotAR.Status.IsBreakGlass() {
+		t.Fatalf("expected request to be marked BREAK-GLASS")
+	}
+	if gotAR.Status.Phase != v1alpha1.PhaseDenied {
+		t.Fatalf("phase = %s, want Denied", gotAR.Status.Phase)
+	}
+	arStatus, err := json.Marshal(gotAR.Status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(arStatus), admissionCanary) {
+		t.Fatalf("AccessRequest status leaked stored NotValidated message: %s", arStatus)
+	}
+	if strings.Contains(logs.String(), admissionCanary) {
+		t.Fatalf("controller logs leaked BREAK-GLASS invalid endpoint: %s", logs.String())
+	}
+	if !strings.Contains(logs.String(), redact.Withheld) {
+		t.Fatalf("controller logs lack strict redacted reason:\n%s", logs.String())
 	}
 }

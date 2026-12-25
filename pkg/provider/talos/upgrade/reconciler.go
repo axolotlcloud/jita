@@ -3161,7 +3161,7 @@ func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.
 
 	versions, err := talos.ValidateRollbackTarget(u, &target, cfg)
 	if err != nil {
-		msg := policyText(ctx, "validate Rollback target", err)
+		msg := redact.Message("validate Rollback target", "", err)
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 		u.Status.Message = msg
 		r.setPreFlightCondition(u, false, msg)
@@ -3177,7 +3177,7 @@ func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.
 	if lineageErr, apiErr := r.checkRollbackLineage(ctx, u, &target); apiErr != nil {
 		return ctrl.Result{}, apiErr
 	} else if lineageErr != nil {
-		detail := policyText(ctx, "check Rollback boot lineage", lineageErr)
+		detail := redact.Message("check Rollback boot lineage", "", lineageErr)
 		msg := "rollback precondition not met: " + detail
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 		u.Status.CurrentVersion = versions.TargetVersion.String()
@@ -3737,7 +3737,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	}
 	versions, err := talos.ValidateRollbackTarget(u, &target, liveAuth.cfg)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errValidationFailed, err)
+		return fmt.Errorf("%w: %w", errValidationFailed, sourceErrorsFrom(ctx).record(err))
 	}
 	u.Status.CurrentVersion = versions.TargetVersion.String()
 	u.Status.TargetVersion = versions.FromVersion.String()
@@ -3773,7 +3773,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	if lineageErr, apiErr := r.checkRollbackLineage(ctx, u, &target); apiErr != nil {
 		return fmt.Errorf("%w: %w", errStatusPersist, apiErr)
 	} else if lineageErr != nil {
-		msg := policyText(ctx, "check Rollback boot lineage", lineageErr)
+		msg := redact.Message("check Rollback boot lineage", "", lineageErr)
 		r.setPreFlightCondition(u, false, msg)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = msg
@@ -3890,7 +3890,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	}
 	latestVersions, err := talos.ValidateRollbackTarget(u, &latestTarget, liveAuth.cfg)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errRequestCancelled, err)
+		return fmt.Errorf("%w: %w", errRequestCancelled, sourceErrorsFrom(ctx).record(err))
 	}
 	if preProof.Identity != latestVersions.NodeIdentity {
 		msg := fmt.Sprintf("node %s (%s) identity %q does not match latest UpgradeOS %s recorded nodeIdentity %q",
@@ -3935,7 +3935,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		return fmt.Errorf("%w: record rollback boot lineage: %w", errStatusPersist, apiErr)
 	}
 	if lineageErr != nil {
-		msg := policyText(ctx, "record Rollback boot lineage", lineageErr)
+		msg := redact.Message("record Rollback boot lineage", "", lineageErr)
 		r.setPreFlightCondition(u, false, msg)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].Message = msg

@@ -319,3 +319,57 @@ func TestLoggerRedactsPanicAttributesAndCapsVerbosity(t *testing.T) {
 		t.Fatalf("slog output did not redact panic attributes:\n%s", slogOut.String())
 	}
 }
+
+func TestDependencyLoggerWithholdsKlogErrorfAtDefaultVerbosity(t *testing.T) {
+	var out bytes.Buffer
+	base := funcr.New(func(prefix, args string) { out.WriteString(prefix + " " + args + "\n") }, funcr.Options{Verbosity: 10})
+	t.Cleanup(klog.ClearLogger)
+	klog.SetLogger(DependencyLogger(base).WithName("client-go"))
+
+	// Simulate client-go exec credential refresh calling klog.Errorf at V(0)
+	// with a decoder error quoting an invalid expiration timestamp from stdout.
+	refreshErr := fmt.Errorf("decoding stdout: parsing time %q as RFC3339: cannot parse %q", canary, canary)
+	klog.Errorf("refreshing credentials failed: %v", refreshErr)
+	klog.Infof("exec plugin returned %s", canary)
+	klog.ErrorS(status.Error(codes.Unauthenticated, canary), "exec failed: "+canary, "detail", canary)
+
+	logged := out.String()
+	if strings.Contains(logged, canary) {
+		t.Fatalf("DependencyLogger leaked canary through klog:\n%s", logged)
+	}
+	if !strings.Contains(logged, "dependency error log withheld") || !strings.Contains(logged, "dependency log line withheld") {
+		t.Fatalf("DependencyLogger output lacks fixed messages:\n%s", logged)
+	}
+	if !strings.Contains(logged, "grpc Unauthenticated") {
+		t.Fatalf("DependencyLogger should still emit redacted error reason:\n%s", logged)
+	}
+}
+
+func TestIsSafeReason(t *testing.T) {
+	for _, safe := range []string{
+		Withheld,
+		"kubernetes Forbidden (403)",
+		"kubernetes InternalError",
+		"kubernetes status 500",
+		"kubernetes error",
+		"grpc Unavailable",
+		"context deadline exceeded",
+		"test sentinel with fixed text; kubernetes Forbidden (403)",
+	} {
+		if !IsSafeReason(safe) {
+			t.Errorf("IsSafeReason(%q) = false, want true", safe)
+		}
+	}
+	for _, unsafe := range []string{
+		"",
+		"kubelet failed",
+		"kubernetes Forbidden (403): " + canary,
+		"kubernetes CustomReason (403)",
+		"grpc NotACode",
+		"dial tcp 10.0.0.1:50000: " + canary,
+	} {
+		if IsSafeReason(unsafe) {
+			t.Errorf("IsSafeReason(%q) = true, want false", unsafe)
+		}
+	}
+}

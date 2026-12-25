@@ -137,10 +137,75 @@ func ReplaceAttr(_ []string, a slog.Attr) slog.Attr {
 	return a
 }
 
+// DependencyLogger returns a logger for unstructured third-party sinks such as
+// klog (used by client-go, including exec credential refresh errors logged via
+// klog.Errorf at default verbosity). Every message and key/value from the
+// dependency is replaced with a fixed message and byte count, while any
+// error-typed argument is reduced to Err.
+func DependencyLogger(l logr.Logger) logr.Logger {
+	s := l.GetSink()
+	if s == nil {
+		return l
+	}
+	if _, ok := s.(*depSink); ok {
+		return l
+	}
+	return logr.New(&depSink{inner: s})
+}
+
+type depSink struct {
+	inner logr.LogSink
+}
+
+var (
+	_ logr.LogSink          = (*depSink)(nil)
+	_ logr.CallDepthLogSink = (*depSink)(nil)
+)
+
+func (s *depSink) Init(info logr.RuntimeInfo) {
+	info.CallDepth++
+	s.inner.Init(info)
+}
+
+func (s *depSink) Enabled(level int) bool {
+	if level >= maxLogVerbosity {
+		return false
+	}
+	return s.inner.Enabled(level)
+}
+
+func (s *depSink) Info(level int, msg string, _ ...any) {
+	if level >= maxLogVerbosity {
+		return
+	}
+	s.inner.Info(level, "dependency log line withheld", "bytes", len(msg))
+}
+
+func (s *depSink) Error(err error, msg string, _ ...any) {
+	s.inner.Error(Err(err), "dependency error log withheld", "bytes", len(msg))
+}
+
+func (s *depSink) WithValues(_ ...any) logr.LogSink {
+	return s
+}
+
+func (s *depSink) WithName(name string) logr.LogSink {
+	return &depSink{inner: s.inner.WithName(name)}
+}
+
+func (s *depSink) WithCallDepth(depth int) logr.LogSink {
+	if cd, ok := s.inner.(logr.CallDepthLogSink); ok {
+		return &depSink{inner: cd.WithCallDepth(depth)}
+	}
+	return s
+}
+
 // WarningHandler logs Kubernetes API Warning headers without their text,
 // which admission webhooks and policies may fill with request content. Each
 // warning code is logged once per process.
-type WarningHandler struct{}
+type WarningHandler struct {
+	Logger logr.Logger
+}
 
 var seenWarningCodes sync.Map
 
@@ -150,14 +215,18 @@ func (h WarningHandler) HandleWarningHeader(code int, agent string, message stri
 }
 
 // HandleWarningHeaderWithContext implements rest.WarningHandlerWithContext.
-func (WarningHandler) HandleWarningHeaderWithContext(ctx context.Context, code int, _ string, message string) {
+func (h WarningHandler) HandleWarningHeaderWithContext(ctx context.Context, code int, _ string, message string) {
 	if message == "" {
 		return
 	}
 	if _, seen := seenWarningCodes.LoadOrStore(code, struct{}{}); seen {
 		return
 	}
-	klog.FromContext(ctx).Info("Kubernetes API returned a warning; its text is withheld", "code", code)
+	logger := h.Logger
+	if logger.GetSink() == nil {
+		logger = klog.FromContext(ctx)
+	}
+	logger.Info("Kubernetes API returned a warning; its text is withheld", "code", code)
 }
 
 // StdlibWriter returns an io.Writer for log.SetOutput that replaces each

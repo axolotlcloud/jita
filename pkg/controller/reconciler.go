@@ -407,7 +407,7 @@ func (r *AccessRequestReconciler) reconcileExisting(ctx context.Context, ar *v1a
 				}
 				auditBreakGlass(ctx, ar, "request.created")
 				if planErr != nil {
-					log.FromContext(ctx).Info("could not resolve BREAK-GLASS plan", "request", client.ObjectKeyFromObject(ar), "reason", redact.Policy("resolve BREAK-GLASS plan", "", planErr))
+					log.FromContext(ctx).Info("could not resolve BREAK-GLASS plan", "request", client.ObjectKeyFromObject(ar), "reason", redact.Reason(planErr))
 				}
 			}
 		}
@@ -492,7 +492,7 @@ func (r *AccessRequestReconciler) checkGrantAccepted(
 	if ap == nil {
 		return grantRejected, nil, grant, fmt.Sprintf("AccessProvider %q is not registered", grant.Provider), nil
 	}
-	ok, reason, msg := catalog.GrantAccepted(ap, grant, ac)
+	ok, reason, _ := catalog.GrantAccepted(ap, grant, ac)
 	if ok {
 		effective := grant
 		if mode, _, _, resolved := catalog.ResolveTargetMode(grant, ap.Spec.Target.Modes); resolved {
@@ -501,10 +501,10 @@ func (r *AccessRequestReconciler) checkGrantAccepted(
 		return grantAccepted, ap, effective, "", nil
 	}
 	if reason == "StaleValidation" {
-		return grantAwaitingValidation, ap, grant, msg, nil
+		return grantAwaitingValidation, ap, grant, fmt.Sprintf("AccessProvider %q has not yet validated the current AccessCatalog generation", grant.Provider), nil
 	}
 	if reason == "NotValidated" {
-		return grantRejected, ap, grant, msg, nil
+		return grantRejected, ap, grant, fmt.Sprintf("AccessProvider %q has not validated grant %q yet", grant.Provider, grant.Name), nil
 	}
 	if reason != "" {
 		return grantRejected, ap, grant, fmt.Sprintf("grant %q is not accepted by AccessProvider %q (%s)", grant.Name, grant.Provider, redact.Target(reason)), nil

@@ -256,3 +256,81 @@ func (w *statusCaptureWriter) Write(b []byte) (int, error) {
 	}
 	return w.body.Write(b)
 }
+
+// TestApproverUIWithholdsStoredErrorsAndGrantConditions covers R2 Blocker 2:
+// pre-redaction errors persisted in AccessRequest Granted conditions,
+// Rollback precondition status, ClearFence/Rollback evidence, and stored
+// AccessProvider StaleValidation/NotValidated conditions are sanitized at
+// render time without rewriting cluster records.
+func TestApproverUIWithholdsStoredErrorsAndGrantConditions(t *testing.T) {
+	t.Run("stored AccessRequest Granted condition", func(t *testing.T) {
+		ar := testRequest("old-err-1", "pod-exec", "app", v1alpha1.PhaseDenied, "x")
+		ar.Status.Conditions = []metav1.Condition{{
+			Type:               v1alpha1.ConditionGranted,
+			Status:             metav1.ConditionFalse,
+			Reason:             "GrantFailed",
+			Message:            `grant failed: secrets "s" is forbidden: admission webhook denied: ` + webCanary,
+			LastTransitionTime: metav1.NewTime(testNow),
+		}}
+		e := newTestEnv(t, testCatalog(), testAccessProvider(), ar)
+		body := e.get("/requests/old-err-1", e.session("sub-erin", time.Minute)).Body.String()
+		if strings.Contains(body, webCanary) {
+			t.Fatalf("detail page redisclosed stored GrantFailed error:\n%s", body)
+		}
+		if !strings.Contains(body, "Grant failed (details withheld).") {
+			t.Fatalf("detail page lacks fixed GrantFailed summary:\n%s", body)
+		}
+	})
+
+	t.Run("stored AccessProvider StaleValidation and NotValidated messages", func(t *testing.T) {
+		for _, reason := range []string{"StaleValidation", "NotValidated"} {
+			t.Run(reason, func(t *testing.T) {
+				ap := testAccessProvider()
+				ap.Status.Grants = []v1alpha1.GrantValidationStatus{{
+					Name:               "pod-exec",
+					ObservedCatalogUID: "cat-uid-1",
+					Conditions: []metav1.Condition{{
+						Type:               v1alpha1.ConditionAccepted,
+						Status:             metav1.ConditionFalse,
+						ObservedGeneration: 1,
+						Reason:             reason,
+						Message:            "stored provider error " + webCanary,
+					}},
+				}}
+				ar := testRequest("stored-ap-1", "pod-exec", "app", v1alpha1.PhasePending, "x")
+				e := newTestEnv(t, testCatalog(), ap, ar)
+				body := e.get("/requests/stored-ap-1", e.session("sub-erin", time.Minute)).Body.String()
+				if strings.Contains(body, webCanary) {
+					t.Fatalf("detail page redisclosed stored %s message:\n%s", reason, body)
+				}
+			})
+		}
+	})
+
+	t.Run("stored Rollback precondition and evidence errors", func(t *testing.T) {
+		if got := displayEvidenceField("error: dial tcp 10.0.0.1:50000: " + webCanary); strings.Contains(got, webCanary) || got != "error: "+redact.Withheld {
+			t.Fatalf("displayEvidenceField(raw) = %q", got)
+		}
+		if got := displayEvidenceField("error: grpc Unavailable"); got != "error: grpc Unavailable" {
+			t.Fatalf("displayEvidenceField(safe) = %q", got)
+		}
+		if got := displayServiceHealth("unhealthy: kubelet crash " + webCanary); strings.Contains(got, webCanary) || got != "unhealthy (details withheld)" {
+			t.Fatalf("displayServiceHealth(raw) = %q", got)
+		}
+		if got := displayServiceHealth("unhealthy: grpc Unavailable"); got != "unhealthy: grpc Unavailable" {
+			t.Fatalf("displayServiceHealth(safe) = %q", got)
+		}
+		if got := displayEtcdHealth("2/3 healthy; errors: 10.0.0.1:50000: " + webCanary); strings.Contains(got, webCanary) || got != "2/3 healthy; errors: "+redact.Withheld {
+			t.Fatalf("displayEtcdHealth(cluster raw) = %q", got)
+		}
+		if got := displayEtcdHealth("rpc error: code = Unavailable desc = " + webCanary); strings.Contains(got, webCanary) || got != "unhealthy (details withheld)" {
+			t.Fatalf("displayEtcdHealth(peer raw) = %q", got)
+		}
+		if got := displayEtcdHealth("not an etcd endpoint; cluster: error: " + webCanary); strings.Contains(got, webCanary) || got != "not an etcd endpoint; cluster: error: "+redact.Withheld {
+			t.Fatalf("displayEtcdHealth(non-etcd raw) = %q", got)
+		}
+		if got := displayEtcdHealth("2/3 healthy; errors: 1 endpoint error(s), details withheld"); got != "2/3 healthy; errors: 1 endpoint error(s), details withheld" {
+			t.Fatalf("displayEtcdHealth(safe count) = %q", got)
+		}
+	})
+}

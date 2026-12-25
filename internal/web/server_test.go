@@ -3075,7 +3075,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		"uid-tu-os-done",
 		"kubelet crashloop after v1.11.0",
 		"rollback cp-1 after regression",
-		"unhealthy: kubelet failed",
+		"unhealthy (details withheld)",
 		"Ready=False",
 		"2/3 voting members healthy without cp-1",
 		"Other node cp-2 (10.0.0.2:50000)",

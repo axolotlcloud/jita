@@ -625,3 +625,40 @@ func TestRollbackBootLineageDecodeErrorWithheld(t *testing.T) {
 		t.Fatalf("logs leaked ConfigMap decode text:\n%s", logs.String())
 	}
 }
+
+// TestRollbackBootLineageInvalidOperationWithheld covers R2 Blocker 1: a
+// structurally valid boot lineage entry with an invalid operation quotes that
+// value in a plain Go validation error, which must be withheld at status and
+// condition sinks.
+func TestRollbackBootLineageInvalidOperationWithheld(t *testing.T) {
+	fc, rbTU, _, rec := setupRollbackRedactFixture(t, false)
+	var cm corev1.ConfigMap
+	if err := fc.Get(context.Background(), talos.BootLineageKey(), &cm); err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[talos.BootLineageDataKey("uuid-10.0.0.1")] = fmt.Sprintf(
+		`{"hardwareUUID":"uuid-10.0.0.1","nodeIdentity":"node-10.0.0.1","talosUpgradeUID":"tu-uid-upg-1","operation":%q,"dispatchedAt":"2026-04-01T11:00:00Z"}`,
+		"bad-op-"+sinkCanary,
+	)
+	if err := fc.Update(context.Background(), &cm); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	ctx := log.IntoContext(context.Background(), captureLogger(&logs))
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rbTU)}); err != nil {
+		t.Fatal(err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(rbTU), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Message != "rollback precondition not met: check Rollback boot lineage: "+redact.Withheld {
+		t.Fatalf("status message = %q, want strict redacted lineage message", got.Status.Message)
+	}
+	if pub := statusJSON(t, &got); strings.Contains(pub, sinkCanary) {
+		t.Fatalf("status leaked invalid lineage operation: %s", pub)
+	}
+	if strings.Contains(logs.String(), sinkCanary) {
+		t.Fatalf("logs leaked invalid lineage operation:\n%s", logs.String())
+	}
+}

@@ -241,6 +241,110 @@ func Reason(err error) string {
 	return strings.Join(parts, "; ")
 }
 
+var fixedLocalLabels = map[string]struct{}{
+	Withheld:                    {},
+	"context deadline exceeded": {},
+	"context canceled":          {},
+	"unexpected EOF":            {},
+	"EOF":                       {},
+	"TLS certificate error":     {},
+	"file system error":         {},
+	"network timeout":           {},
+	"network error":             {},
+	"request error":             {},
+}
+
+var standardGRPCCodes = func() map[string]struct{} {
+	m := make(map[string]struct{}, 17)
+	for c := codes.OK; c <= codes.Unauthenticated; c++ {
+		m[c.String()] = struct{}{}
+	}
+	return m
+}()
+
+// IsSafeReason reports whether s matches the strict fixed-label grammar
+// produced by Reason ("; "-separated registered sentinels, gRPC codes,
+// standard Kubernetes reasons/HTTP codes, local categories, or Withheld).
+// Read-side UI sinks use it to recognize safe redacted reasons without
+// redisclosing pre-redaction stored error text.
+func IsSafeReason(s string) bool {
+	if s == "" {
+		return false
+	}
+	parts := strings.Split(s, "; ")
+	if len(parts) > maxSentinelLabels+3 {
+		return false
+	}
+	for _, p := range parts {
+		if !isSafeReasonPart(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeReasonPart(p string) bool {
+	if _, ok := fixedLocalLabels[p]; ok {
+		return true
+	}
+	if isSafeKubernetesLabel(p) || isSafeGRPCLabel(p) || isRegisteredSentinelLabel(p) {
+		return true
+	}
+	return false
+}
+
+func isSafeKubernetesLabel(p string) bool {
+	if p == "kubernetes error" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(p, "kubernetes status "); ok {
+		return isHTTPStatusCode(rest)
+	}
+	rest, ok := strings.CutPrefix(p, "kubernetes ")
+	if !ok {
+		return false
+	}
+	if reason, codePart, hasParen := strings.Cut(rest, " ("); hasParen {
+		if !strings.HasSuffix(codePart, ")") {
+			return false
+		}
+		if _, ok := standardReasons[metav1.StatusReason(reason)]; !ok {
+			return false
+		}
+		return isHTTPStatusCode(strings.TrimSuffix(codePart, ")"))
+	}
+	_, ok = standardReasons[metav1.StatusReason(rest)]
+	return ok
+}
+
+func isHTTPStatusCode(s string) bool {
+	if len(s) != 3 {
+		return false
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= 100 && n <= 599
+}
+
+func isSafeGRPCLabel(p string) bool {
+	rest, ok := strings.CutPrefix(p, "grpc ")
+	if !ok {
+		return false
+	}
+	_, ok = standardGRPCCodes[rest]
+	return ok
+}
+
+func isRegisteredSentinelLabel(p string) bool {
+	sentinelsMu.RLock()
+	defer sentinelsMu.RUnlock()
+	for _, s := range sentinels {
+		if s.Error() == p {
+			return true
+		}
+	}
+	return false
+}
+
 // External reports whether err's chain holds an error from outside the
 // process that carries its own text: a gRPC status, a Kubernetes API status,
 // or a network, URL, TLS, or file-system error.
