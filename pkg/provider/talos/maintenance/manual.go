@@ -35,7 +35,10 @@ func ManualGates(cfg Config, skip ...string) []ManualGate {
 	for _, gates := range predicateGates(cfg) {
 		for _, g := range gates {
 			when, conditional := conditionalManual[g.name]
-			if seen[g.name] || slices.Contains(skip, g.name) || strings.HasSuffix(g.name, unconfiguredSuffix) || !(g.manual || conditional) {
+			if !g.manual && !conditional {
+				continue
+			}
+			if seen[g.name] || slices.Contains(skip, g.name) || strings.HasSuffix(g.name, unconfiguredSuffix) {
 				continue
 			}
 			seen[g.name] = true
