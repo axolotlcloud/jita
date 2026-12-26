@@ -80,7 +80,14 @@ func failureText(ctx context.Context, op, nodeName string, err error) string {
 		err = fmt.Errorf("%w: %w", errNodeMaintenanceStop, s.reason)
 	}
 	rec := sourceErrorsFrom(ctx)
-	msg := truncateMessage(redact.Scrub(redact.Text(op, nodeTarget(nodeName), err, rec.opaque), rec.taintedValues()))
+	text := redact.Text(op, nodeTarget(nodeName), err, rec.opaque)
+	clean, ok := rec.scrub(text)
+	if !ok && err != nil {
+		// The tainted values overflowed, possibly after Text kept jita's own
+		// text: keep only the fixed operation, target, and reason.
+		clean = redact.Message(op, nodeTarget(nodeName), err)
+	}
+	msg := truncateMessage(clean)
 	rec.markPublished(msg)
 	return msg
 }
@@ -146,8 +153,8 @@ func cancelledText(ctx context.Context, u *v1alpha1.TalosUpgrade, err error) str
 func terminalFailureText(ctx context.Context, u *v1alpha1.TalosUpgrade, err error) string {
 	rec := sourceErrorsFrom(ctx)
 	if isNodeMaintenance(u) {
-		if msg := err.Error(); rec.wasPublished(msg) {
-			return truncateMessage(msg)
+		if err != nil && rec.wasPublished(err.Error()) {
+			return truncateMessage(err.Error())
 		}
 		return failureText(ctx, string(u.Spec.Operation), u.Status.CurrentNode, err)
 	}
@@ -353,18 +360,20 @@ func (r *sourceErrors) taintedValues() []string {
 // scrub removes every tainted value from msg, text jita built that can quote
 // one. It reports false, and returns "", when it cannot: without a record, or
 // past the tainted bound, where a remote value may be missing from the list.
-// A caller then publishes fixed text instead.
+// A caller then publishes fixed text instead. It reads the bound and the
+// values under one lock, so a concurrent overflow can't leave it scrubbing
+// with an emptied list. Every sink reads tainted values through it.
 func (r *sourceErrors) scrub(msg string) (string, bool) {
 	if r == nil {
 		return "", false
 	}
 	r.mu.Lock()
-	over := r.taintOverflow
+	over, values := r.taintOverflow, slices.Clone(r.tainted)
 	r.mu.Unlock()
 	if over {
 		return "", false
 	}
-	return redact.Scrub(msg, r.taintedValues()), true
+	return redact.Scrub(msg, values), true
 }
 
 // taintEtcdHealth records the remote strings in h. Error fields are always

@@ -296,11 +296,15 @@ func TestNodeMaintenanceLongDrainKeepsStopRecovery(t *testing.T) {
 		name string
 		// text is the 429 message of the i-th refused eviction.
 		text func(i int) string
+		// reason is how the stop's reason reads. jita's own text is kept
+		// only while the record has not overflowed.
+		reason string
 	}{
-		{"identical retry errors", func(int) string { return "disruption budget " + sinkCanary }},
-		// Distinct texts still overflow the record: the published stop
-		// message keeps the guidance.
-		{"distinct errors overflow the record", func(i int) string { return fmt.Sprintf("disruption budget %s #%d", sinkCanary, i) }},
+		// Identical texts are recorded once, so the record never overflows.
+		{"identical retry errors", func(int) string { return "disruption budget " + sinkCanary }, "reason: uncordon Node cp-1: kubernetes InternalError (500)"},
+		// Distinct texts still overflow it, and the reason drops to its
+		// fixed form, but the published stop message keeps the guidance.
+		{"distinct errors overflow the record", func(i int) string { return fmt.Sprintf("disruption budget %s #%d", sinkCanary, i) }, "reason: node maintenance (node cp-1): kubernetes InternalError (500)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var objs []client.Object
@@ -337,9 +341,85 @@ func TestNodeMaintenanceLongDrainKeepsStopRecovery(t *testing.T) {
 			if !strings.Contains(u.Status.Message, guidance) {
 				t.Fatalf("status.message lost the stop's recovery: %q", u.Status.Message)
 			}
+			if !strings.Contains(u.Status.Message, tc.reason) {
+				t.Fatalf("status.message = %q, want %q", u.Status.Message, tc.reason)
+			}
 			if js := statusJSON(t, u); strings.Contains(js, sinkCanary) {
 				t.Fatalf("status leaked source text: %s", js)
 			}
 		})
+	}
+}
+
+// overflowTaints fills ctx's tainted values past their bound.
+func overflowTaints(ctx context.Context) {
+	rec := sourceErrorsFrom(ctx)
+	for i := 0; i <= maxSourceErrors; i++ {
+		rec.taintAlways(fmt.Sprintf("tainted %d", i))
+	}
+}
+
+// TestNodeMaintenanceSinksFailClosedOnTaintOverflow: past the bound on
+// tainted values the record can no longer scrub jita's text. A step note is
+// withheld, and a stop's own recovery guidance, which can quote a Node's
+// marker, gives way to the step's guidance, which quotes only the run's UID.
+func TestNodeMaintenanceSinksFailClosedOnTaintOverflow(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.seed(v1alpha1.TalosNodeMaintenanceStepCordon, false, nil)
+	u := e.get()
+	ctx := e.rec.withSourceErrors(context.Background())
+	marker := "not a uid " + sinkCanary
+	sourceErrorsFrom(ctx).taintAlways(marker)
+	overflowTaints(ctx)
+	if rec := sourceErrorsFrom(ctx); !rec.taintOverflow || rec.overflow {
+		t.Fatalf("taintOverflow=%v overflow=%v", rec.taintOverflow, rec.overflow)
+	}
+	if got := nmNoteText(ctx, "draining; marker "+marker); got != redact.Withheld {
+		t.Fatalf("nmNoteText = %q, want withheld", got)
+	}
+	err := stopWithRecovery(
+		fmt.Sprintf("nothing was cordoned by this run; the node carries TalosUpgrade %q's maintenance cordon marker", marker),
+		"Node cp-1 carries the maintenance cordon marker of TalosUpgrade UID %q", marker)
+	_ = e.rec.nmStopped(ctx, u, err)
+	u = e.get()
+	msg := u.Status.NodeMaintenance.Nodes[0].Message
+	if strings.Contains(msg, sinkCanary) || strings.Contains(msg, "nothing was cordoned by this run") || !strings.Contains(msg, stopRecovery(v1alpha1.TalosNodeMaintenanceStepCordon, string(u.UID))) {
+		t.Fatalf("stop message = %q", msg)
+	}
+	if js := statusJSON(t, u); strings.Contains(js, sinkCanary) {
+		t.Fatalf("status leaked the marker: %s", js)
+	}
+}
+
+// TestNodeMaintenanceLateTaintAfterErrorOverflow: after the error record
+// overflows, a marker read later is still tainted, and a stop that quotes it
+// in its recovery keeps that guidance with the marker scrubbed.
+func TestNodeMaintenanceLateTaintAfterErrorOverflow(t *testing.T) {
+	marker := "not a uid " + sinkCanary
+	n := nmNodeObj("cp-1", "10.0.0.1")
+	n.Annotations = map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: marker}
+	e := newNMEnv(t, nmOpts{nodes: []client.Object{n, nmNodeObj("cp-2", "10.0.0.2")}})
+	e.seed(v1alpha1.TalosNodeMaintenanceStepCordon, false, nil)
+	u := e.get()
+	ctx := e.rec.withSourceErrors(context.Background())
+	rec := sourceErrorsFrom(ctx)
+	for i := 0; i <= maxSourceErrors; i++ {
+		_ = rec.record(fmt.Errorf("source error %d", i))
+	}
+	if !rec.overflow {
+		t.Fatalf("error record did not overflow")
+	}
+	got, _ := cordonMarker(ctx, e.node("cp-1"))
+	err := stopWithRecovery(
+		fmt.Sprintf("nothing was cordoned by this run; the node carries TalosUpgrade %q's maintenance cordon marker", got),
+		"Node cp-1 carries the maintenance cordon marker of TalosUpgrade UID %q", got)
+	_ = e.rec.nmStopped(ctx, u, err)
+	u = e.get()
+	msg := u.Status.NodeMaintenance.Nodes[0].Message
+	if strings.Contains(msg, sinkCanary) || !strings.Contains(msg, "nothing was cordoned by this run") || !strings.Contains(msg, redact.Withheld) {
+		t.Fatalf("stop message = %q", msg)
+	}
+	if js := statusJSON(t, u); strings.Contains(js, sinkCanary) {
+		t.Fatalf("status leaked the marker: %s", js)
 	}
 }
