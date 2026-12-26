@@ -34,12 +34,14 @@ type holdRecord struct {
 }
 
 // previousCordon returns the most recently started record, other than u,
-// that may have left a node cordoned by a NodeMaintenance, or nil. Records
-// are terminal NodeMaintenance runs past MigrateVMIs and terminal ClearFences
-// of a NodeMaintenance: a cleared run's node is cordoned until an operator
-// uncordons it, and the ClearFence outlives a cleared run that is deleted.
-// It reads the TalosUpgrades this controller serves, as mutual exclusion
-// does, since a run in any namespace can cordon any Node.
+// that may have left a node cordoned by a NodeMaintenance, or nil. It reads
+// exactly the runs mutual exclusion doesn't wait for: terminal ones, and
+// those it exempts in any phase (see exclusionExempt). Records are
+// NodeMaintenance runs past MigrateVMIs and ClearFences of a NodeMaintenance:
+// a cleared run's node is cordoned until an operator uncordons it, and the
+// ClearFence outlives a cleared run that is deleted, even while it is still
+// Running. It reads the TalosUpgrades this controller serves, as mutual
+// exclusion does, since a run in any namespace can cordon any Node.
 func (r *Reconciler) previousCordon(ctx context.Context, u *v1alpha1.TalosUpgrade) (*holdRecord, error) {
 	var list v1alpha1.TalosUpgradeList
 	if err := r.listUpgrades(ctx, &list); err != nil {
@@ -48,7 +50,7 @@ func (r *Reconciler) previousCordon(ctx context.Context, u *v1alpha1.TalosUpgrad
 	var prev *holdRecord
 	for i := range list.Items {
 		other := &list.Items[i]
-		if other.UID == u.UID || !other.Status.Phase.IsTerminal() {
+		if other.UID == u.UID || (!other.Status.Phase.IsTerminal() && !exclusionExempt(other)) {
 			continue
 		}
 		rec := holdRecord{name: other.Namespace + "/" + other.Name, start: other.CreationTimestamp.Time}
