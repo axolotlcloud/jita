@@ -2310,6 +2310,14 @@ func resumeRemaining(now, waitDeadline, grantExpiry time.Time) time.Duration {
 	return remaining
 }
 
+// failIfResumeWaitDeadlinePrecededExpiry decides the terminal label when a
+// stored grant expiry is found elapsed. Whichever ended the run first wins,
+// judged from durable state, so a restart can't change the label:
+//   - an explicit release or revocation of the bound AccessRequest: Cancelled
+//     (not handled here);
+//   - a dispatched node whose verification already failed: Failed;
+//   - a dispatched node awaiting verification: Failed if its wait deadline
+//     came before the grant's expiry, otherwise Cancelled.
 func (r *Reconciler) failIfResumeWaitDeadlinePrecededExpiry(
 	ctx context.Context,
 	u *v1alpha1.TalosUpgrade,
@@ -2319,13 +2327,30 @@ func (r *Reconciler) failIfResumeWaitDeadlinePrecededExpiry(
 		return false, ctrl.Result{}, nil
 	}
 	var expiredErr *grantExpiredError
-	if !errors.As(err, &expiredErr) {
+	if !errors.As(err, &expiredErr) || !talos.DefersNaturalExpiry(u) {
 		return false, ctrl.Result{}, nil
 	}
-	idx, ok := talos.PendingResumeVerificationNode(u)
-	if !ok {
+	if ended, rErr := r.requestEndedExplicitly(ctx, u); rErr != nil {
+		return true, ctrl.Result{}, rErr
+	} else if ended {
 		return false, ctrl.Result{}, nil
 	}
+	if idx, failed := talos.FailedResumeVerificationNode(u); failed {
+		msg := u.Status.Nodes[idx].Message
+		if isNodeMaintenance(u) {
+			msg = formatNodeMaintenanceTerminal(u, msg)
+			nmNode(u).Message = truncateNodeMessage(msg)
+		}
+		log.FromContext(ctx).Info("failing TalosUpgrade: node verification failed before the grant expired", "node", u.Status.Nodes[idx].Name)
+		if fErr := r.finishTerminal(ctx, u, v1alpha1.TalosUpgradePhaseFailed, msg); fErr != nil {
+			if errors.Is(fErr, errStaleStatusWrite) {
+				return true, ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
+			return true, ctrl.Result{}, fErr
+		}
+		return true, ctrl.Result{}, nil
+	}
+	idx, _ := talos.PendingResumeVerificationNode(u)
 	grantExpiry := expiredErr.expiresAt
 	if grantExpiry.IsZero() && u.Status.ExpiresAt != nil {
 		grantExpiry = u.Status.ExpiresAt.Time
@@ -2351,6 +2376,28 @@ func (r *Reconciler) failIfResumeWaitDeadlinePrecededExpiry(
 		return true, ctrl.Result{}, fErr
 	}
 	return true, ctrl.Result{}, nil
+}
+
+// requestEndedExplicitly reports whether u's bound AccessRequest was durably
+// released or revoked. After a restart the in-memory cancellation is gone,
+// and that request state is what records it.
+func (r *Reconciler) requestEndedExplicitly(ctx context.Context, u *v1alpha1.TalosUpgrade) (bool, error) {
+	if u.Status.AccessRequestName == "" {
+		return false, nil
+	}
+	readCtx, cancel := context.WithTimeout(reconcileParentCtx(ctx), statusPersistTimeout)
+	defer cancel()
+	var ar v1alpha1.AccessRequest
+	if err := r.reader().Get(readCtx, types.NamespacedName{Namespace: u.Namespace, Name: u.Status.AccessRequestName}, &ar); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read AccessRequest %s/%s: %w", u.Namespace, u.Status.AccessRequestName, err)
+	}
+	if ar.UID != u.Status.AccessRequestUID {
+		return false, nil
+	}
+	return ar.Status.Phase == v1alpha1.PhaseReleased || ar.Status.Phase == v1alpha1.PhaseRevoked, nil
 }
 
 // resumeOrFailDispatchedNode handles a node whose DispatchedAt fence is already

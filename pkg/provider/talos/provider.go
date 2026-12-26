@@ -773,10 +773,8 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 	// standalone per-node operations. Explicit revocation, release, or deletion
 	// still cancels immediately.
 	if tu.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance {
-		if isNaturalExpiryRevoke(ctx, req) {
-			if _, ok := PendingResumeVerificationNode(&tu); ok {
-				return nil
-			}
+		if isNaturalExpiryRevoke(ctx, req) && DefersNaturalExpiry(&tu) {
+			return nil
 		}
 		if p.OnRevokeUpgrade != nil && req.UID != "" {
 			p.OnRevokeUpgrade(tu.UID, req.UID)
@@ -816,10 +814,8 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 	// verification defers the terminal outcome to the TalosUpgrade reconciler,
 	// which owns comparing waitDeadline against grant expiry. Explicit
 	// revocation, release, or deletion still cancels immediately below.
-	if isNaturalExpiryRevoke(ctx, req) {
-		if _, ok := PendingResumeVerificationNode(&tu); ok {
-			return nil
-		}
+	if isNaturalExpiryRevoke(ctx, req) && DefersNaturalExpiry(&tu) {
+		return nil
 	}
 
 	if p.OnRevokeUpgrade != nil && req.UID != "" {
