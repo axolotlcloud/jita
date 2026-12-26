@@ -3,6 +3,7 @@ package upgrade
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -444,51 +445,85 @@ func (e *nmEnv) assertHeldUnreplayed(u *v1alpha1.TalosUpgrade) {
 	assertNoMutatingRPC(e.t, e.cluster)
 }
 
-// An explicit release or revocation before the wait deadline stays the
-// terminal label after a restart lost the in-memory cancellation, though the
-// stored wait deadline came before the grant's expiry.
+// An explicit end recorded on the AccessRequest stays the terminal label
+// after a restart lost the in-memory cancellation, whether the next leader
+// starts past the wait deadline only or past the grant's expiry as well.
 func TestNodeMaintenanceExplicitEndSurvivesRestart(t *testing.T) {
-	for _, how := range []string{"release", "revoke"} {
-		t.Run(how, func(t *testing.T) {
-			// The process that saw the revocation is gone: nothing latched.
-			e, ar, arRec := nmResumeProviderFixture(t, v1alpha1.TalosNodeMaintenanceReboot, func(*Reconciler, types.UID, types.UID) {})
-			base := e.clock()
-			seedNMAmbiguousDispatch(e, v1alpha1.TalosNodePhaseRebooting, base, base.Add(10*time.Minute))
-			e.advance(5 * time.Minute)
-			if how == "release" {
-				ar.Spec.Released = true
-				if err := e.fc.Update(context.Background(), ar); err != nil {
-					t.Fatal(err)
+	for _, how := range []string{"release", "release requested", "revoke", "delete"} {
+		for _, restart := range []time.Duration{10 * time.Minute, 30 * time.Minute} {
+			t.Run(fmt.Sprintf("%s/restart +%s", how, restart+5*time.Minute), func(t *testing.T) {
+				// The process that saw the end is gone: nothing latched.
+				e, ar, arRec := nmResumeProviderFixture(t, v1alpha1.TalosNodeMaintenanceReboot, func(*Reconciler, types.UID, types.UID) {})
+				base := e.clock()
+				// Wait deadline +10m, grant expiry +30m.
+				seedNMAmbiguousDispatch(e, v1alpha1.TalosNodePhaseRebooting, base, base.Add(10*time.Minute))
+				e.advance(5 * time.Minute)
+				ctx := context.Background()
+				switch how {
+				case "release", "release requested":
+					ar.Spec.Released = true
+					if err := e.fc.Update(ctx, ar); err != nil {
+						t.Fatal(err)
+					}
+					if how == "release" {
+						if _, err := arRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "revoke":
+					if err := e.fc.Get(ctx, client.ObjectKeyFromObject(ar), ar); err != nil {
+						t.Fatal(err)
+					}
+					ar.Status.Phase = v1alpha1.PhaseRevoked
+					ar.Status.Decision = &v1alpha1.Decision{By: "kubernetes:admin", At: metav1.NewTime(e.clock()), Entry: "admins"}
+					if err := e.fc.Status().Update(ctx, ar); err != nil {
+						t.Fatal(err)
+					}
+				case "delete":
+					if err := e.fc.Delete(ctx, ar); err != nil {
+						t.Fatal(err)
+					}
 				}
-				if _, err := arRec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
-					t.Fatal(err)
+				e.advance(restart)
+				e.reconcile()
+				u := e.get()
+				if u.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled || u.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting {
+					t.Fatalf("phase=%s node=%s message=%q", u.Status.Phase, u.Status.Nodes[0].Phase, u.Status.Message)
 				}
-			} else {
-				if err := e.fc.Get(context.Background(), client.ObjectKeyFromObject(ar), ar); err != nil {
-					t.Fatal(err)
-				}
-				ar.Status.Phase = v1alpha1.PhaseRevoked
-				ar.Status.Decision = &v1alpha1.Decision{By: "kubernetes:admin", At: metav1.NewTime(e.clock()), Entry: "admins"}
-				if err := e.fc.Status().Update(context.Background(), ar); err != nil {
-					t.Fatal(err)
-				}
-			}
-			// The next leader starts after the grant's original expiry.
-			e.advance(30 * time.Minute)
-			e.reconcile()
-			u := e.get()
-			if u.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled || u.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseRebooting {
-				t.Fatalf("phase=%s node=%s message=%q", u.Status.Phase, u.Status.Nodes[0].Phase, u.Status.Message)
-			}
-			e.assertHeldUnreplayed(u)
-		})
+				e.assertHeldUnreplayed(u)
+			})
+		}
 	}
+	t.Run("step budget", func(t *testing.T) {
+		// Not only a dispatch: a release recorded before an elapsed Drain
+		// budget is found also ends the run Cancelled, with the Drain
+		// recovery.
+		e, ar, _ := nmResumeProviderFixture(t, v1alpha1.TalosNodeMaintenanceReboot, func(*Reconciler, types.UID, types.UID) {})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepDrain, true, func(u *v1alpha1.TalosUpgrade) {
+			dl := metav1.NewTime(e.clock().Add(time.Minute))
+			u.Status.NodeMaintenance.Nodes[0].StepDeadline = &dl
+		})
+		ar.Spec.Released = true
+		if err := e.fc.Update(context.Background(), ar); err != nil {
+			t.Fatal(err)
+		}
+		e.advance(2 * time.Minute)
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDrain ||
+			!strings.Contains(u.Status.Message, "was released") || !strings.Contains(u.Status.Message, "uncordon it by hand") {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if !e.node("cp-1").Spec.Unschedulable {
+			t.Fatal("uncordoned")
+		}
+	})
 }
 
-// A verification failure committed while the run is still Running wins over
-// a natural expiry processed before the run's terminal write, live or after
-// a restart.
-func TestNodeMaintenanceVerificationFailureBeatsLaterExpiry(t *testing.T) {
+// A verification failure committed while the run is still Running is final:
+// a natural expiry processed before the run's terminal write doesn't relabel
+// it, and a restart never polls the node again.
+func TestNodeMaintenanceDurableVerificationFailure(t *testing.T) {
 	t.Run("expiry between the node and run writes", func(t *testing.T) {
 		var cancelCalls int
 		e, ar, arRec := nmResumeProviderFixture(t, v1alpha1.TalosNodeMaintenanceReboot, func(rec *Reconciler, upgradeUID, arUID types.UID) {
@@ -523,6 +558,31 @@ func TestNodeMaintenanceVerificationFailureBeatsLaterExpiry(t *testing.T) {
 		u := e.get()
 		if !expired || cancelCalls != 0 || u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || u.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseFailed {
 			t.Fatalf("expired=%v cancels=%d phase=%s node=%s message=%q", expired, cancelCalls, u.Status.Phase, u.Status.Nodes[0].Phase, u.Status.Message)
+		}
+		e.assertHeldUnreplayed(u)
+	})
+	t.Run("restart before either cutoff never polls again", func(t *testing.T) {
+		e, _, _ := nmResumeProviderFixture(t, v1alpha1.TalosNodeMaintenanceReboot, nil)
+		base := e.clock()
+		seedNMAmbiguousDispatch(e, v1alpha1.TalosNodePhaseRebooting, base, base.Add(10*time.Minute))
+		u := e.get()
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].Message = "node cp-1 answered with a different machine identity"
+		if err := e.fc.Status().Update(context.Background(), u); err != nil {
+			t.Fatal(err)
+		}
+		// The node is back and healthy: polling it would record Succeeded.
+		e.cluster.bootProofHook = func(context.Context, string) (NodeBootProof, error) {
+			t.Error("polled a node whose verification already failed")
+			e.advance(10 * time.Minute)
+			return NodeBootProof{}, errNodeDown
+		}
+		e.advance(3 * time.Minute)
+		e.reconcile()
+		u = e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || u.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseFailed ||
+			!strings.Contains(u.Status.Message, "different machine identity") || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDispatch {
+			t.Fatalf("phase=%s node=%s step=%s message=%q", u.Status.Phase, u.Status.Nodes[0].Phase, nmStep(u), u.Status.Message)
 		}
 		e.assertHeldUnreplayed(u)
 	})

@@ -677,9 +677,10 @@ func TestResumeDispatchedNodeVerifiesUntilDeadline(t *testing.T) {
 					return
 				}
 				arReads++
-				// Read 1: top-level Reconcile auth. Read 2: first probe auth.
-				// Read 3: second probe reauthorization, spanning both cutoffs.
-				if arReads == 3 {
+				// Read 1: durable-record check. Read 2: top-level Reconcile
+				// auth. Read 3: first probe auth. Read 4: second probe
+				// reauthorization, spanning both cutoffs.
+				if arReads == 4 {
 					if d, ok := ctx.Deadline(); ok && time.Until(d) <= 20*time.Second {
 						sawAuthBoundedCtx = true
 					}
