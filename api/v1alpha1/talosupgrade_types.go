@@ -8,7 +8,7 @@ import (
 // TalosUpgradeOperation identifies which bounded action a TalosUpgrade
 // requests from the in-cluster Talos controller.
 //
-// +kubebuilder:validation:Enum=UpgradeOS;UpgradeK8s;Reboot;EtcdSnapshot;ClearFence;Rollback;NodeMaintenance
+// +kubebuilder:validation:Enum=UpgradeOS;UpgradeK8s;Reboot;EtcdSnapshot;ClearFence;Rollback;NodeMaintenance;ConfigPatch
 type TalosUpgradeOperation string
 
 const (
@@ -22,6 +22,9 @@ const (
 	// upgrades it, and uncordons it. It is a distinct value so that no schema
 	// or executor predating it can read a maintenance run as a Reboot.
 	TalosOperationNodeMaintenance TalosUpgradeOperation = "NodeMaintenance"
+	// TalosOperationConfigPatch previews an allowlisted machine config patch.
+	// jita does not apply it.
+	TalosOperationConfigPatch TalosUpgradeOperation = "ConfigPatch"
 )
 
 // TalosRebootMode selects the reboot behavior for UpgradeOS and Reboot.
@@ -95,15 +98,16 @@ const (
 // jita approval.
 //
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeOS' || (has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) > 0)",message="UpgradeOS requires upgradeOS and at least one node, and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeK8s' || (has(self.upgradeK8s) && !has(self.upgradeOS) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback))",message="UpgradeK8s requires upgradeK8s and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'Reboot' || (has(self.reboot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) > 0)",message="Reboot requires reboot and at least one node, and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) == 1)",message="EtcdSnapshot requires etcdSnapshot and exactly one node, and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.rollback) && (!has(self.nodes) || size(self.nodes) == 0))",message="ClearFence requires clearFence, forbids nodes, and forbids other operation blocks"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'Rollback' || (has(self.rollback) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && has(self.nodes) && size(self.nodes) == 1)",message="Rollback requires rollback and exactly one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeOS' || (has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && !has(self.configPatch) && has(self.nodes) && size(self.nodes) > 0)",message="UpgradeOS requires upgradeOS and at least one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'UpgradeK8s' || (has(self.upgradeK8s) && !has(self.upgradeOS) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && !has(self.configPatch))",message="UpgradeK8s requires upgradeK8s and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'Reboot' || (has(self.reboot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && !has(self.configPatch) && has(self.nodes) && size(self.nodes) > 0)",message="Reboot requires reboot and at least one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.clearFence) && !has(self.rollback) && !has(self.configPatch) && has(self.nodes) && size(self.nodes) == 1)",message="EtcdSnapshot requires etcdSnapshot and exactly one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.rollback) && !has(self.configPatch) && (!has(self.nodes) || size(self.nodes) == 0))",message="ClearFence requires clearFence, forbids nodes, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'Rollback' || (has(self.rollback) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.configPatch) && has(self.nodes) && size(self.nodes) == 1)",message="Rollback requires rollback and exactly one node, and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'ConfigPatch' || (has(self.configPatch) && !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) == 1)",message="ConfigPatch requires configPatch and exactly one node, and forbids other operation blocks"
 // +kubebuilder:validation:XValidation:rule="!has(self.maintenance) || (self.operation == 'Reboot' && has(self.nodes) && size(self.nodes) == 1)",message="maintenance requires operation Reboot and exactly one node"
 // +kubebuilder:validation:XValidation:rule="has(self.nodeMaintenance) == (self.operation == 'NodeMaintenance')",message="nodeMaintenance is required for and only allowed with operation NodeMaintenance"
-// +kubebuilder:validation:XValidation:rule="self.operation != 'NodeMaintenance' || (!has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && has(self.nodes) && size(self.nodes) == 1)",message="NodeMaintenance requires exactly one node and forbids other operation blocks"
+// +kubebuilder:validation:XValidation:rule="self.operation != 'NodeMaintenance' || (!has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence) && !has(self.rollback) && !has(self.configPatch) && has(self.nodes) && size(self.nodes) == 1)",message="NodeMaintenance requires exactly one node and forbids other operation blocks"
 type TalosUpgradeSpec struct {
 	// Requester is the ServiceAccount creating this TalosUpgrade. Admission
 	// enforces that it matches the calling ServiceAccount, and the Talos
@@ -119,14 +123,15 @@ type TalosUpgradeSpec struct {
 	RequesterUID string `json:"requesterUID"`
 
 	// Operation selects the bounded Talos action to run: UpgradeOS,
-	// UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback, or
-	// NodeMaintenance.
+	// UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback,
+	// NodeMaintenance, or ConfigPatch.
 	Operation TalosUpgradeOperation `json:"operation"`
 
 	// Nodes lists the logical node names (matching keys in the grant's
 	// config.endpoints) to operate on sequentially, one node at a time.
 	// Required for UpgradeOS and Reboot; must contain exactly one node for
-	// EtcdSnapshot, Rollback, and NodeMaintenance; optional for UpgradeK8s;
+	// EtcdSnapshot, Rollback, NodeMaintenance, and ConfigPatch; optional for
+	// UpgradeK8s;
 	// forbidden for ClearFence.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
@@ -186,6 +191,13 @@ type TalosUpgradeSpec struct {
 	// node.
 	// +optional
 	NodeMaintenance *TalosNodeMaintenanceSpec `json:"nodeMaintenance,omitempty"`
+
+	// ConfigPatch requests a preview of allowlisted machine config edits on
+	// exactly one node. The controller reads the node's active machine config,
+	// applies the edits in memory, and publishes a redacted leaf-level diff and
+	// plan digest in status.configPatch. jita never applies a ConfigPatch.
+	// +optional
+	ConfigPatch *TalosConfigPatchSpec `json:"configPatch,omitempty"`
 }
 
 // TalosMaintenanceSpec configures a node maintenance check.
@@ -193,6 +205,121 @@ type TalosMaintenanceSpec struct {
 	// DryRun must be true: the check observes the cluster and changes nothing.
 	// +kubebuilder:validation:XValidation:rule="self == true",message="only dryRun: true is supported"
 	DryRun bool `json:"dryRun"`
+}
+
+// TalosConfigPatchOp is the edit operation for one machine config leaf.
+//
+// +kubebuilder:validation:Enum=add;replace
+type TalosConfigPatchOp string
+
+const (
+	// TalosConfigPatchAdd sets a leaf that does not exist yet.
+	TalosConfigPatchAdd TalosConfigPatchOp = "add"
+	// TalosConfigPatchReplace changes an existing scalar leaf.
+	TalosConfigPatchReplace TalosConfigPatchOp = "replace"
+)
+
+// TalosConfigPatchSpec lists typed machine config edits. Each path must be
+// allowlisted by the grant's config.configPatch.allowedEdits.
+type TalosConfigPatchSpec struct {
+	// Edits are applied in order to the node's active machine config.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=8
+	// +listType=atomic
+	Edits []TalosConfigPatchEdit `json:"edits"`
+}
+
+// TalosConfigPatchEdit sets one string leaf of the v1alpha1 machine config.
+type TalosConfigPatchEdit struct {
+	// Op is add (the leaf must not exist) or replace (the leaf must exist and
+	// be a scalar).
+	Op TalosConfigPatchOp `json:"op"`
+
+	// Path is an RFC 6901 JSON pointer into the v1alpha1 machine config
+	// document, such as /cluster/etcd/image. Escapes, array indexes, and
+	// segments other than letters, digits, and dashes are rejected.
+	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^(/[A-Za-z][A-Za-z0-9-]{0,62}){1,8}$`
+	Path string `json:"path"`
+
+	// Value is the new string value. It must match the grant's valuePattern
+	// for this path.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^[!-~]+$`
+	Value string `json:"value"`
+}
+
+// TalosConfigPatchOldValueState says what a preview shows of a leaf's
+// current value.
+// +kubebuilder:validation:Enum=Absent;Shown;Withheld
+type TalosConfigPatchOldValueState string
+
+const (
+	// TalosConfigPatchOldValueAbsent means the leaf does not exist yet.
+	TalosConfigPatchOldValueAbsent TalosConfigPatchOldValueState = "Absent"
+	// TalosConfigPatchOldValueShown means the leaf exists and its current
+	// value is one of the leaf's vetted public literals, shown in oldValue.
+	TalosConfigPatchOldValueShown TalosConfigPatchOldValueState = "Shown"
+	// TalosConfigPatchOldValueWithheld means the leaf exists but its current
+	// value is not a vetted public literal, so it is not shown.
+	TalosConfigPatchOldValueWithheld TalosConfigPatchOldValueState = "Withheld"
+)
+
+// TalosConfigPatchChange is one leaf of a ConfigPatch preview. Values are
+// shown only when they are vetted public literals for the leaf.
+// +kubebuilder:validation:XValidation:rule="self.oldValueState == 'Shown' ? has(self.oldValue) : !has(self.oldValue)",message="oldValue is set exactly when oldValueState is Shown"
+type TalosConfigPatchChange struct {
+	Path string             `json:"path"`
+	Op   TalosConfigPatchOp `json:"op"`
+	// OldValueState is Absent when the leaf does not exist, Shown when its
+	// current value is in oldValue, and Withheld when the leaf exists but its
+	// value is not a vetted public literal.
+	OldValueState TalosConfigPatchOldValueState `json:"oldValueState"`
+	// OldValue is the current value, set only when oldValueState is Shown.
+	// +optional
+	OldValue *string `json:"oldValue,omitempty"`
+	NewValue string  `json:"newValue"`
+}
+
+// TalosConfigPatchPreview is the read-only ConfigPatch plan for one pending
+// AccessRequest. It never contains machine config bytes, secret values, or
+// free-form strings the node reported: the node is named by its catalog label
+// and endpoint, its reported identity and boot proof are committed to by
+// nodeEvidenceSHA256, and the baseline and candidate are committed to by
+// SHA-256 over their whole raw bytes. Revision, planDigest, gatheredAt, and
+// validUntil have the same meaning as AccessRequest plan metadata.
+type TalosConfigPatchPreview struct {
+	AccessRequestName string    `json:"accessRequestName"`
+	AccessRequestUID  types.UID `json:"accessRequestUID"`
+	// Node is the node's name in the grant's endpoints, not a name the node
+	// reported.
+	Node     string `json:"node"`
+	Endpoint string `json:"endpoint"`
+	// TalosReleaseLine is the supported Talos release line the node's
+	// reported version belongs to, as the provider's own literal: v1.10 or
+	// v1.11. The full reported version, including its patch number, is never
+	// published; nodeEvidenceSHA256 commits to it.
+	// +kubebuilder:validation:Enum=v1.10;v1.11
+	TalosReleaseLine string `json:"talosReleaseLine"`
+	// NodeEvidenceSHA256 is sha256:<hex> over the node's reported hostname,
+	// hardware UUID, full Talos version, and boot proof together with the whole raw
+	// active machine config. It lets a later step check that it sees the same
+	// node, boot, and config without publishing what the node reported.
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	NodeEvidenceSHA256 string `json:"nodeEvidenceSHA256"`
+	// BaselineSHA256 is sha256:<hex> of the active machine config bytes.
+	BaselineSHA256 string `json:"baselineSHA256"`
+	// CandidateSHA256 is sha256:<hex> of the patched machine config bytes.
+	CandidateSHA256 string                   `json:"candidateSHA256"`
+	Changes         []TalosConfigPatchChange `json:"changes"`
+	Revision        string                   `json:"revision"`
+	PlanDigest      string                   `json:"planDigest"`
+	GatheredAt      metav1.Time              `json:"gatheredAt"`
+	// ValidUntil is gatheredAt plus the preview TTL, or the AccessRequest's
+	// pending deadline if that is earlier.
+	ValidUntil metav1.Time `json:"validUntil"`
 }
 
 // TalosUpgradeOSSpec configures an UpgradeOS operation.
@@ -617,6 +744,11 @@ type TalosUpgradeStatus struct {
 	// NodeMaintenance records a NodeMaintenance run's per-node steps.
 	// +optional
 	NodeMaintenance *TalosNodeMaintenanceStatus `json:"nodeMaintenance,omitempty"`
+
+	// ConfigPatch records the read-only ConfigPatch preview for the pending
+	// AccessRequest. It is withdrawn when the preview can't be refreshed.
+	// +optional
+	ConfigPatch *TalosConfigPatchPreview `json:"configPatch,omitempty"`
 
 	// FenceCleared is set on a fenced TalosUpgrade when a human-approved
 	// ClearFence operation releases its dispatch fence.

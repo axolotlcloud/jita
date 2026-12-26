@@ -3633,3 +3633,267 @@ func TestTalosNodeMaintenanceApprovalUI(t *testing.T) {
 		t.Fatalf("stale digest recorded approvals: %+v", got)
 	}
 }
+
+func configPatchWebFixture(t *testing.T, endpoint string) (*v1alpha1.AccessCatalog, *v1alpha1.AccessProvider, *v1alpha1.TalosUpgrade, *v1alpha1.AccessRequest) {
+	t.Helper()
+	ac := testCatalog()
+	ac.UID = types.UID("uid-ac-patch")
+	ac.Generation = 1
+	ac.Spec.Grants = append(ac.Spec.Grants, v1alpha1.CatalogGrant{
+		Name:            "talos-config-patch",
+		Provider:        "talos",
+		Target:          v1alpha1.TargetRequired,
+		DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+		MaxDuration:     metav1.Duration{Duration: 30 * time.Minute},
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{
+			"mode":"controller",
+			"operation":"ConfigPatch",
+			"endpoints":{"cp-1":"` + endpoint + `"},
+			"configPatch":{"allowedEdits":[{"path":"/cluster/scheduler/extraArgs/v","valuePattern":"^[0-4]$"}]}
+		}`)},
+	})
+	ap := &v1alpha1.AccessProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "talos"},
+		Spec: v1alpha1.AccessProviderSpec{
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-talos-provider"},
+			Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetRequired, v1alpha1.TargetNone}},
+		},
+		Status: v1alpha1.AccessProviderStatus{
+			ObservedCatalogUID:        string(ac.UID),
+			ObservedCatalogGeneration: ac.Generation,
+			Grants: []v1alpha1.GrantValidationStatus{{
+				Name:               "talos-config-patch",
+				ObservedCatalogUID: string(ac.UID),
+				Conditions: []metav1.Condition{{
+					Type:               v1alpha1.ConditionAccepted,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: ac.Generation,
+				}},
+			}},
+		},
+	}
+	tu := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "patch-cp-1", Namespace: "jita", UID: types.UID("uid-tu-patch")},
+		Spec: v1alpha1.TalosUpgradeSpec{
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "build-agent"},
+			RequesterUID: "uid-agent-1",
+			Operation:    v1alpha1.TalosOperationConfigPatch,
+			Nodes:        []string{"cp-1"},
+			ConfigPatch: &v1alpha1.TalosConfigPatchSpec{Edits: []v1alpha1.TalosConfigPatchEdit{{
+				Op: v1alpha1.TalosConfigPatchReplace, Path: "/cluster/scheduler/extraArgs/v", Value: "3",
+			}}},
+		},
+	}
+	ar := testRequest("talos-req-patch", "talos-config-patch", "patch-cp-1@uid-tu-patch", v1alpha1.PhasePending, "debug scheduling")
+	ar.Spec.RequesterUID = "uid-agent-1"
+	ar.UID = types.UID("uid-ar-patch")
+	return ac, ap, tu, ar
+}
+
+// publishTestPreview sets a preview on tu whose digest is computed over
+// exactly the given change, gathered at "at". before runs on the preview
+// before the digest is computed, after runs on it afterward (to tamper).
+func publishTestPreview(t *testing.T, ac *v1alpha1.AccessCatalog, tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest, change v1alpha1.TalosConfigPatchChange, at time.Time, edits ...func(before, after *v1alpha1.TalosConfigPatchPreview)) {
+	t.Helper()
+	p := &v1alpha1.TalosConfigPatchPreview{
+		AccessRequestName:  ar.Name,
+		AccessRequestUID:   ar.UID,
+		Node:               "cp-1",
+		Endpoint:           "10.0.0.1:50000",
+		TalosReleaseLine:   "v1.11",
+		NodeEvidenceSHA256: "sha256:" + strings.Repeat("c", 64),
+		BaselineSHA256:     "sha256:" + strings.Repeat("a", 64),
+		CandidateSHA256:    "sha256:" + strings.Repeat("b", 64),
+		Changes:            []v1alpha1.TalosConfigPatchChange{change},
+		Revision:           "rev-1",
+		GatheredAt:         metav1.NewTime(at),
+		ValidUntil:         metav1.NewTime(at.Add(talos.ConfigPatchPreviewTTL)),
+	}
+	for _, edit := range edits {
+		edit(p, nil)
+	}
+	digest, err := talos.ConfigPatchPlanDigest(tu, ar, ac, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.PlanDigest = digest
+	for _, edit := range edits {
+		edit(nil, p)
+	}
+	tu.Status = v1alpha1.TalosUpgradeStatus{Phase: v1alpha1.TalosUpgradePhaseWaitingForApproval, ConfigPatch: p}
+}
+
+func TestTalosConfigPatchPreviewIsShownButNotApprovable(t *testing.T) {
+	ac, ap, tu, ar := configPatchWebFixture(t, "10.0.0.1:50000")
+	shown := "2"
+	publishTestPreview(t, ac, tu, ar, v1alpha1.TalosConfigPatchChange{
+		Path: "/cluster/scheduler/extraArgs/v", Op: v1alpha1.TalosConfigPatchReplace,
+		OldValueState: v1alpha1.TalosConfigPatchOldValueShown, OldValue: &shown, NewValue: "3",
+	}, testNow.Add(-time.Minute))
+
+	e := newTestEnv(t, ac, testAccessProvider(), ap, tu, ar)
+	erin := e.session("sub-erin", time.Minute)
+	detail := e.get("/requests/talos-req-patch", erin).Body.String()
+	for _, want := range []string{
+		"preview-only",
+		"/cluster/scheduler/extraArgs/v: 2 -&gt; 3",
+		"cp-1 (10.0.0.1:50000)",
+		"Talos release line",
+		"v1.11",
+		"sha256:" + strings.Repeat("c", 64),
+		"sha256:" + strings.Repeat("a", 64),
+		tu.Status.ConfigPatch.PlanDigest,
+	} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("ConfigPatch detail page missing %q:\n%s", want, detail)
+		}
+	}
+	if strings.Contains(detail, `name="planDigest"`) {
+		t.Fatal("ConfigPatch detail page offers a planDigest approval form")
+	}
+	form := confirmed(erin)
+	form.Set("planDigest", tu.Status.ConfigPatch.PlanDigest)
+	if rr := e.post("/requests/talos-req-patch/approve", erin, form); rr.Code != http.StatusConflict {
+		t.Fatalf("approve ConfigPatch = %d, want 409", rr.Code)
+	}
+	if got := e.request(t, "talos-req-patch").Status.Approvals; len(got) != 0 {
+		t.Fatalf("ConfigPatch approval recorded: %+v", got)
+	}
+}
+
+// TestTalosConfigPatchPreviewWebShowsOnlyVerifiedValues: the web shows a
+// preview's values only while it is fresh and verifies against the current
+// grant, and never shows an old value that isn't a vetted literal.
+func TestTalosConfigPatchPreviewWebShowsOnlyVerifiedValues(t *testing.T) {
+	const canary = "SENTINEL-web-canary"
+	const stale = "stale or no longer matches"
+	canaryValue := canary
+	withheld := v1alpha1.TalosConfigPatchChange{
+		Path: "/cluster/scheduler/extraArgs/v", Op: v1alpha1.TalosConfigPatchReplace,
+		OldValueState: v1alpha1.TalosConfigPatchOldValueWithheld, NewValue: "3",
+	}
+	for name, tc := range map[string]struct {
+		endpoint string
+		change   v1alpha1.TalosConfigPatchChange
+		at       time.Time
+		edit     func(before, after *v1alpha1.TalosConfigPatchPreview)
+		catalog  func(ac *v1alpha1.AccessCatalog)
+		want     string
+	}{
+		// Only a provider-owned release-line literal is rendered; any
+		// other string in status is never shown.
+		"canary in the Talos release line": {
+			change: withheld,
+			at:     testNow.Add(-time.Minute),
+			edit: func(_, after *v1alpha1.TalosConfigPatchPreview) {
+				if after != nil {
+					after.TalosReleaseLine = "v1.11-" + canary
+				}
+			},
+			want: stale,
+		},
+		"full patch version in the Talos release line": {
+			change: withheld,
+			at:     testNow.Add(-time.Minute),
+			edit: func(_, after *v1alpha1.TalosConfigPatchPreview) {
+				if after != nil {
+					after.TalosReleaseLine = "v1.11.99"
+				}
+			},
+			want: stale,
+		},
+		"validUntil capped at the pending deadline": {
+			change: withheld,
+			at:     testNow.Add(-time.Minute),
+			edit: func(before, _ *v1alpha1.TalosConfigPatchPreview) {
+				if before != nil {
+					before.ValidUntil = metav1.NewTime(testNow.Add(time.Minute))
+				}
+			},
+			want: "/cluster/scheduler/extraArgs/v: (current value withheld) -&gt; 3",
+		},
+		"validUntil past the preview TTL": {
+			change: withheld,
+			at:     testNow.Add(-time.Minute),
+			edit: func(before, _ *v1alpha1.TalosConfigPatchPreview) {
+				if before != nil {
+					before.ValidUntil = metav1.NewTime(before.GatheredAt.Add(talos.ConfigPatchPreviewTTL + time.Second))
+				}
+			},
+			want: stale,
+		},
+		"requester no longer matches its subject entry": {
+			change: withheld,
+			at:     testNow.Add(-time.Minute),
+			catalog: func(ac *v1alpha1.AccessCatalog) {
+				for i := range ac.Spec.Subjects {
+					if ac.Spec.Subjects[i].Name == "build-agent" {
+						ac.Spec.Subjects[i].When = []v1alpha1.ClaimCondition{{Claim: "username", Values: []string{"system:serviceaccount:agents:someone-else"}}}
+					}
+				}
+			},
+			want: "no longer matches its subject entry",
+		},
+		"withheld old value": {
+			change: v1alpha1.TalosConfigPatchChange{
+				Path: "/cluster/scheduler/extraArgs/v", Op: v1alpha1.TalosConfigPatchReplace,
+				OldValueState: v1alpha1.TalosConfigPatchOldValueWithheld, NewValue: "3",
+			},
+			at:   testNow.Add(-time.Minute),
+			want: "/cluster/scheduler/extraArgs/v: (current value withheld) -&gt; 3",
+		},
+		"canary in a shown old value": {
+			change: v1alpha1.TalosConfigPatchChange{
+				Path: "/cluster/scheduler/extraArgs/v", Op: v1alpha1.TalosConfigPatchReplace,
+				OldValueState: v1alpha1.TalosConfigPatchOldValueShown, OldValue: &canaryValue, NewValue: "3",
+			},
+			at:   testNow.Add(-time.Minute),
+			want: stale,
+		},
+		"expired preview": {
+			change: v1alpha1.TalosConfigPatchChange{
+				Path: "/cluster/scheduler/extraArgs/v", Op: v1alpha1.TalosConfigPatchReplace,
+				OldValueState: v1alpha1.TalosConfigPatchOldValueWithheld, NewValue: "3",
+			},
+			at:   testNow.Add(-talos.ConfigPatchPreviewTTL - time.Second),
+			want: stale,
+		},
+		"endpoint remapped since the preview": {
+			endpoint: "10.0.0.9:50000",
+			change: v1alpha1.TalosConfigPatchChange{
+				Path: "/cluster/scheduler/extraArgs/v", Op: v1alpha1.TalosConfigPatchReplace,
+				OldValueState: v1alpha1.TalosConfigPatchOldValueWithheld, NewValue: "3",
+			},
+			at:   testNow.Add(-time.Minute),
+			want: stale,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ac, ap, tu, ar := configPatchWebFixture(t, "10.0.0.1:50000")
+			var edits []func(before, after *v1alpha1.TalosConfigPatchPreview)
+			if tc.edit != nil {
+				edits = append(edits, tc.edit)
+			}
+			publishTestPreview(t, ac, tu, ar, tc.change, tc.at, edits...)
+			if tc.endpoint != "" {
+				remapped, _, _, _ := configPatchWebFixture(t, tc.endpoint)
+				ac = remapped
+			}
+			if tc.catalog != nil {
+				tc.catalog(ac)
+			}
+			e := newTestEnv(t, ac, testAccessProvider(), ap, tu, ar)
+			erin := e.session("sub-erin", time.Minute)
+			detail := e.get("/requests/talos-req-patch", erin).Body.String()
+			if !strings.Contains(detail, tc.want) {
+				t.Fatalf("detail page missing %q:\n%s", tc.want, detail)
+			}
+			if strings.Contains(detail, "SENTINEL") || strings.Contains(detail, "1.11.99") {
+				t.Fatal("detail page shows an unvetted value")
+			}
+			if tc.want != "" && !strings.Contains(tc.want, "-&gt;") && strings.Contains(detail, "-&gt; 3") {
+				t.Fatal("detail page shows changes from a preview that doesn't verify")
+			}
+		})
+	}
+}

@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	authzv1 "k8s.io/api/authorization/v1"
@@ -143,6 +144,16 @@ type Client interface {
 	UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (fromVersion string, summary string, err error)
 	Reboot(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
 	EtcdSnapshot(ctx context.Context, endpoint string, dst io.Writer, maxBytes int64) (int64, error)
+	// ReadConfigPatchEvidence reads the node's Talos version, its identity
+	// and boot proof before and after, and the raw bytes of its active machine
+	// config, all on one TLS session to the pinned endpoint. Only a client
+	// from ForConfigPatchPreview, which never reconnects, can do it. The config bytes
+	// contain every machine secret: keep them in memory only and clear them.
+	// gate runs on the same connection immediately before the config Get,
+	// after the earlier reads' session check; if it returns an error, the Get
+	// is never sent and that error is returned as is. Other errors carry only
+	// the failed step and a gRPC code.
+	ReadConfigPatchEvidence(ctx context.Context, endpoint string, gate func(context.Context) error) (ConfigPatchEvidence, error)
 	Close() error
 }
 
@@ -198,6 +209,44 @@ func (f *LiveClientFactory) ForRole(
 	endpoints []string,
 	serverCAPEM []byte,
 ) (Client, func(), error) {
+	return f.forRole(ctx, role, commonName, expiresAt, endpoints, serverCAPEM, nil)
+}
+
+// ConfigPatchPreviewClientFactory creates the os:admin client for a
+// ConfigPatch preview. Only such a client can read machine config evidence.
+type ConfigPatchPreviewClientFactory interface {
+	ForConfigPatchPreview(ctx context.Context, commonName string, expiresAt time.Time, endpoint string, serverCAPEM []byte) (Client, func(), error)
+}
+
+// ForConfigPatchPreview is ForRole for os:admin and the one pinned endpoint,
+// on a client that never reconnects: its dialer hands out exactly one
+// connection, to that endpoint, and fails every redial, and gRPC retries
+// are disabled. If the connection closes, later RPCs fail instead of moving
+// to a new transport, so a read can't land on a different machine behind
+// the same address.
+func (f *LiveClientFactory) ForConfigPatchPreview(
+	ctx context.Context,
+	commonName string,
+	expiresAt time.Time,
+	endpoint string,
+	serverCAPEM []byte,
+) (Client, func(), error) {
+	pinned, err := talos.ConfigPatchEndpoint(endpoint)
+	if err != nil {
+		return nil, nil, errors.New("the endpoint is not a pinned node address")
+	}
+	return f.forRole(ctx, talos.RoleAdmin, commonName, expiresAt, []string{endpoint}, serverCAPEM, &singleTransport{want: pinned})
+}
+
+func (f *LiveClientFactory) forRole(
+	ctx context.Context,
+	role string,
+	commonName string,
+	expiresAt time.Time,
+	endpoints []string,
+	serverCAPEM []byte,
+	transport *singleTransport,
+) (Client, func(), error) {
 	if !isAllowedInternalRole(role) {
 		return nil, nil, fmt.Errorf("unsupported internal Talos role %q", role)
 	}
@@ -242,13 +291,26 @@ func (f *LiveClientFactory) ForRole(
 		allowedHosts[talos.EndpointHost(ep)] = struct{}{}
 	}
 	guard := newRPCGuard(role, allowedHosts)
+	if transport != nil {
+		// A preview client is read-only and preview-only for its whole life.
+		guard = newConfigPatchPreviewGuard(allowedHosts)
+	}
 
-	dialOpts := make([]grpc.DialOption, 0, len(f.DialOptions)+2)
+	dialOpts := make([]grpc.DialOption, 0, len(f.DialOptions)+5)
 	dialOpts = append(dialOpts, f.DialOptions...)
 	dialOpts = append(dialOpts,
 		grpc.WithChainUnaryInterceptor(guard.unaryInterceptor),
 		grpc.WithChainStreamInterceptor(guard.streamInterceptor),
 	)
+	if transport != nil {
+		// Last, so no factory option can replace the dialer or turn retries
+		// back on. A resolver-provided service config could enable retries.
+		dialOpts = append(dialOpts,
+			grpc.WithContextDialer(transport.dial),
+			grpc.WithDisableRetry(),
+			grpc.WithDisableServiceConfig(),
+		)
+	}
 
 	rawClient, err := talosclient.New(
 		ctx,
@@ -273,6 +335,7 @@ func (f *LiveClientFactory) ForRole(
 		serverCAPEM:                  append([]byte(nil), caBundle...),
 		allowedHosts:                 allowedHosts,
 		guard:                        guard,
+		transport:                    transport,
 		dialOpts:                     dialOpts,
 		kubeConfig:                   f.KubeConfig,
 		convergencePollInterval:      f.ConvergencePollInterval,
@@ -500,6 +563,15 @@ const (
 	rpcOpUpgradeK8sDryRun       rpcOperation = "UpgradeK8s(dry-run)"
 	rpcOpUpgradeK8s             rpcOperation = "UpgradeK8s"
 	rpcOpUpgradeK8sManifestSync rpcOperation = "UpgradeK8s(manifest-sync)"
+	// rpcOpConfigPatchPreview reads one node's version, identity, boot proof,
+	// and active machine config, and nothing else. No call may carry node or
+	// nodes routing metadata, so apid on the pinned endpoint serves each read
+	// itself instead of forwarding it over a connection jita doesn't see.
+	// Every call is unary and each COSI Get names one exact resource. It
+	// never allows ApplyConfiguration, including dry runs: on Talos v1.10
+	// through v1.11.6 even a dry-run ApplyConfiguration cancels a pending
+	// TRY-mode rollback before it checks dry_run.
+	rpcOpConfigPatchPreview rpcOperation = "ConfigPatch(preview)"
 )
 
 // allowedMethodsByOperation defines the exact per-operation gRPC method
@@ -553,6 +625,12 @@ var allowedMethodsByOperation = map[rpcOperation]map[string]struct{}{
 	},
 	rpcOpUpgradeK8sManifestSync: {
 		"/cosi.resource.State/List": {},
+	},
+	rpcOpConfigPatchPreview: {
+		"/machine.MachineService/Version":    {},
+		"/machine.MachineService/Hostname":   {},
+		"/machine.MachineService/SystemStat": {},
+		"/cosi.resource.State/Get":           {},
 	},
 }
 
@@ -608,6 +686,13 @@ var allowedCOSIResources = map[rpcOperation]map[string]map[cosiResourceKey]struc
 			{talosk8sres.ControlPlaneNamespaceName, talosk8sres.ManifestType}: {},
 		},
 	},
+	rpcOpConfigPatchPreview: {
+		"/cosi.resource.State/Get": {
+			{taloscfg.NamespaceName, taloscfg.MachineConfigType}:   {},
+			{talosruntime.NamespaceName, talosruntime.BootIDType}:  {},
+			{taloshw.NamespaceName, taloshw.SystemInformationType}: {},
+		},
+	},
 }
 
 func extractTargetNodeHosts(ctx context.Context) []string {
@@ -634,6 +719,21 @@ func extractTargetNodeHosts(ctx context.Context) []string {
 		}
 	}
 	return hosts
+}
+
+// hasNodeRoutingMetadata reports whether ctx carries Talos node or nodes
+// routing metadata, even with empty values.
+func hasNodeRoutingMetadata(ctx context.Context) bool {
+	md, ok := metadata.FromOutgoingContext(ctx)
+	return ok && (len(md.Get("node")) > 0 || len(md.Get("nodes")) > 0)
+}
+
+// configPatchPreviewCOSIIDs is the one resource ID a preview may Get for
+// each allowed COSI type.
+var configPatchPreviewCOSIIDs = map[cosiResourceKey]string{
+	{taloscfg.NamespaceName, taloscfg.MachineConfigType}:   taloscfg.ActiveID,
+	{talosruntime.NamespaceName, talosruntime.BootIDType}:  talosruntime.BootIDID,
+	{taloshw.NamespaceName, taloshw.SystemInformationType}: taloshw.SystemInformationID,
 }
 
 func singleTargetNodeHost(ctx context.Context, method string) (string, error) {
@@ -713,7 +813,12 @@ func checkRPCPayload(ctx context.Context, op rpcOperation, method string, req an
 			return fmt.Errorf("talos RPC %s resource %s/%s is forbidden by controller guardrails (not in allowlist for operation %s)",
 				method, key.namespace, key.resourceType, op)
 		}
-		if key.namespace == taloscfg.NamespaceName && key.resourceType == taloscfg.MachineConfigType {
+		if op == rpcOpConfigPatchPreview {
+			if want := configPatchPreviewCOSIIDs[key]; getReq.GetId() != want {
+				return fmt.Errorf("talos RPC %s %s id %q is forbidden by controller guardrails (only %q is allowed for operation %s)",
+					method, key.resourceType, getReq.GetId(), want, op)
+			}
+		} else if key.namespace == taloscfg.NamespaceName && key.resourceType == taloscfg.MachineConfigType {
 			if getReq.GetId() != taloscfg.ActiveID {
 				return fmt.Errorf("talos RPC %s MachineConfig id %q is forbidden by controller guardrails (only %q is allowed)",
 					method, getReq.GetId(), taloscfg.ActiveID)
@@ -776,7 +881,8 @@ func roleAllowsOperation(role string, op rpcOperation) bool {
 	case talos.RoleEtcdBackup:
 		return op == rpcOpRead || op == rpcOpEtcdSnapshot
 	case talos.RoleAdmin:
-		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpRollback || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s || op == rpcOpUpgradeK8sManifestSync
+		return op == rpcOpRead || op == rpcOpUpgradeOS || op == rpcOpRollback || op == rpcOpUpgradeK8sDryRun || op == rpcOpUpgradeK8s || op == rpcOpUpgradeK8sManifestSync ||
+			op == rpcOpConfigPatchPreview
 	default:
 		return false
 	}
@@ -789,6 +895,12 @@ func roleAllowsOperation(role string, op rpcOperation) bool {
 type rpcGuard struct {
 	role         string
 	allowedHosts map[string]struct{}
+	// previewOnly is set once, at construction, for the guard of a
+	// ConfigPatch preview client. Such a guard is read-only for good and
+	// refuses every operation but rpcOpConfigPatchPreview, and only such a
+	// guard allows that operation, so an unapproved os:admin preview
+	// certificate can't be used for anything else.
+	previewOnly bool
 
 	mu               sync.Mutex
 	op               rpcOperation
@@ -803,6 +915,19 @@ func newRPCGuard(role string, allowedHosts map[string]struct{}) *rpcGuard {
 		allowedHosts: allowedHosts,
 		op:           defaultOperationForRole(role),
 		readOnly:     role == talos.RoleReader,
+	}
+}
+
+// newConfigPatchPreviewGuard is the guard of a ConfigPatch preview's
+// os:admin client: permanently read-only, and closed until the preview
+// operation is selected.
+func newConfigPatchPreviewGuard(allowedHosts map[string]struct{}) *rpcGuard {
+	return &rpcGuard{
+		role:         talos.RoleAdmin,
+		allowedHosts: allowedHosts,
+		previewOnly:  true,
+		op:           rpcOpNone,
+		readOnly:     true,
 	}
 }
 
@@ -835,7 +960,7 @@ func (g *rpcGuard) withOperationPolicy(op rpcOperation, policy *upgradeK8sPayloa
 func (g *rpcGuard) setReadOnly(ro bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.readOnly = ro || g.role == talos.RoleReader
+	g.readOnly = ro || g.role == talos.RoleReader || g.previewOnly
 }
 
 func isMutatingTalosMethod(method string) bool {
@@ -873,9 +998,20 @@ func (g *rpcGuard) checkAccess(ctx context.Context, method string, req any, veri
 	upgradeK8sPolicy := g.upgradeK8sPolicy
 	g.mu.Unlock()
 
+	if g.previewOnly != (op == rpcOpConfigPatchPreview) {
+		if g.previewOnly {
+			return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden by controller guardrails (a ConfigPatch preview client can't run operation %s)", method, op)
+		}
+		return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden by controller guardrails (only a ConfigPatch preview client can run operation %s)", method, op)
+	}
 	mutating := isMutatingTalosMethod(method)
-	if mutating && readOnly {
+	if mutating && (readOnly || op == rpcOpConfigPatchPreview) {
 		return rpcOpNone, fmt.Errorf("talos RPC %s is forbidden in read-only / dry-run mode", method)
+	}
+	if op == rpcOpConfigPatchPreview && hasNodeRoutingMetadata(ctx) {
+		// apid would forward a routed read to whatever the bare host resolves
+		// to on its own port, outside the TLS session jita checks.
+		return rpcOpNone, fmt.Errorf("talos RPC %s carries node routing metadata, which the ConfigPatch preview forbids (blocked by controller guardrails)", method)
 	}
 
 	if !roleAllowsOperation(g.role, op) {
@@ -908,8 +1044,24 @@ func (g *rpcGuard) unaryInterceptor(
 	invoker grpc.UnaryInvoker,
 	opts ...grpc.CallOption,
 ) error {
-	if _, err := g.checkAccess(ctx, method, req, true); err != nil {
+	op, err := g.checkAccess(ctx, method, req, true)
+	if err != nil {
 		return err
+	}
+	binding := sessionBindingFrom(ctx)
+	if op == rpcOpConfigPatchPreview && binding == nil {
+		// Every preview read must be pinned to the one TLS session.
+		return fmt.Errorf("talos RPC %s under the ConfigPatch preview requires a TLS session binding", method)
+	}
+	if op == rpcOpConfigPatchPreview && isMachineConfigGet(method, req) {
+		// The secret read is authorized at send time, on this connection.
+		gate := configReadGateFrom(ctx)
+		if gate == nil {
+			return errors.New("the machine config Get requires a send-time authorization gate")
+		}
+		if err := gate(ctx); err != nil {
+			return err
+		}
 	}
 	if method == "/machine.MachineService/ApplyConfiguration" {
 		want, ok := ctx.Value(upgradeK8sApplyKey{}).(upgradeK8sApply)
@@ -942,6 +1094,17 @@ func (g *rpcGuard) unaryInterceptor(
 			return status.Errorf(code, "ApplyConfiguration on %q failed", want.host)
 		}
 		return nil
+	}
+	if binding != nil {
+		var p peer.Peer
+		err := invoker(ctx, method, req, reply, cc, append(opts, grpc.Peer(&p))...)
+		if err == nil || p.Addr != nil {
+			// A call that failed before reaching any connection (for
+			// example the initial dial or TLS handshake) has no peer to
+			// bind, and its gRPC code is the useful error.
+			binding.observe(&p)
+		}
+		return err
 	}
 	return invoker(ctx, method, req, reply, cc, opts...)
 }
@@ -980,6 +1143,9 @@ func (g *rpcGuard) streamInterceptor(
 	op, err := g.checkAccess(ctx, method, nil, false)
 	if err != nil {
 		return nil, err
+	}
+	if op == rpcOpConfigPatchPreview || sessionBindingFrom(ctx) != nil {
+		return nil, fmt.Errorf("talos RPC %s is a stream, which a ConfigPatch preview or session-bound read can't verify", method)
 	}
 	if method == "/cosi.resource.State/Watch" || method == "/cosi.resource.State/List" {
 		g.mu.Lock()
@@ -1033,16 +1199,18 @@ func (s *guardedClientStream) RecvMsg(m any) error {
 }
 
 type liveClient struct {
-	raw                          *talosclient.Client
-	tlsCfg                       *tls.Config
-	privKey                      ed25519.PrivateKey
-	factory                      *LiveClientFactory
-	role                         string
-	commonName                   string
-	expiresAt                    time.Time
-	serverCAPEM                  []byte
-	allowedHosts                 map[string]struct{}
-	guard                        *rpcGuard
+	raw          *talosclient.Client
+	tlsCfg       *tls.Config
+	privKey      ed25519.PrivateKey
+	factory      *LiveClientFactory
+	role         string
+	commonName   string
+	expiresAt    time.Time
+	serverCAPEM  []byte
+	allowedHosts map[string]struct{}
+	guard        *rpcGuard
+	// transport is set only on a ConfigPatch preview client.
+	transport                    *singleTransport
 	dialOpts                     []grpc.DialOption
 	kubeConfig                   *rest.Config
 	convergencePollInterval      time.Duration
@@ -1060,7 +1228,27 @@ func (c *liveClient) NodeVersion(ctx context.Context, endpoint string) (string, 
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpRead, nil)()
 	}
-	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
+	return c.nodeVersion(ctx, endpoint)
+}
+
+type localTalosReadKey struct{}
+
+// withLocalTalosRead marks reads made with ctx as served by the dialed
+// endpoint itself: they carry no node routing metadata.
+func withLocalTalosRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, localTalosReadKey{}, true)
+}
+
+// targetNode routes a read to endpoint's node, unless ctx is marked local.
+func targetNode(ctx context.Context, endpoint string) context.Context {
+	if local, _ := ctx.Value(localTalosReadKey{}).(bool); local {
+		return ctx
+	}
+	return talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
+}
+
+func (c *liveClient) nodeVersion(ctx context.Context, endpoint string) (string, error) {
+	nodeCtx := targetNode(ctx, endpoint)
 	resp, err := c.raw.Version(nodeCtx)
 	if err != nil {
 		return "", fmt.Errorf("query Talos version on %s: %w", endpoint, err)
@@ -1084,7 +1272,11 @@ func (c *liveClient) NodeBootProof(ctx context.Context, endpoint string) (NodeBo
 	if c.guard != nil {
 		defer c.guard.withOperation(rpcOpRead, nil)()
 	}
-	nodeCtx := talosclient.WithNode(ctx, talos.EndpointHost(endpoint))
+	return c.nodeBootProof(ctx, endpoint)
+}
+
+func (c *liveClient) nodeBootProof(ctx context.Context, endpoint string) (NodeBootProof, error) {
+	nodeCtx := targetNode(ctx, endpoint)
 
 	var identity string
 	if hostResp, err := c.raw.MachineClient.Hostname(nodeCtx, &emptypb.Empty{}); err == nil {

@@ -1302,6 +1302,88 @@ func TestWaitCoreDNSReadySurge(t *testing.T) {
 	}
 }
 
+// TestWaitCoreDNSReadyDeadlineDuringGet: when the readiness deadline expires
+// inside a Deployment GET rather than between polls, the wait reports the
+// same "did not become Available" result instead of the wrapped GET error.
+// The caller's own cancellation still surfaces as a GET error.
+func TestWaitCoreDNSReadyDeadlineDuringGet(t *testing.T) {
+	replicas := int32(2)
+	unready, err := json.Marshal(&appsv1.Deployment{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system", Generation: 1},
+		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1, Replicas: 2, UpdatedReplicas: 2, UnavailableReplicas: 2,
+			Conditions: []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionFalse}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// stallAfter GETs are answered with an unready Deployment; every later
+	// GET blocks until the client gives up.
+	newClient := func(t *testing.T, stallAfter int32) kubernetes.Interface {
+		var gets atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/apis/apps/v1/namespaces/kube-system/deployments/coredns" {
+				http.Error(w, "unexpected request "+r.URL.Path, http.StatusNotFound)
+				return
+			}
+			if gets.Add(1) > stallAfter {
+				<-r.Context().Done()
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(unready)
+		}))
+		t.Cleanup(srv.Close)
+		cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cs
+	}
+	for name, tc := range map[string]struct {
+		stallAfter int32
+		want       string
+	}{
+		"first GET":          {stallAfter: 0, want: "no Deployment status read before the deadline"},
+		"GET after one poll": {stallAfter: 1, want: "ready=0/2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cs := newClient(t, tc.stallAfter)
+			err := waitCoreDNSReady(context.Background(), cs, 10*time.Millisecond, 150*time.Millisecond)
+			if err == nil || !strings.Contains(err.Error(), "deployment kube-system/coredns did not become Available") ||
+				!strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "get Deployment") ||
+				!errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("waitCoreDNSReady = %v, want the readiness timeout with %q", err, tc.want)
+			}
+		})
+	}
+	t.Run("caller cancellation", func(t *testing.T) {
+		cs := newClient(t, 0)
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(50*time.Millisecond, cancel)
+		err := waitCoreDNSReady(ctx, cs, 10*time.Millisecond, time.Minute)
+		if err == nil || !strings.Contains(err.Error(), "get Deployment kube-system/coredns for readiness check") || !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitCoreDNSReady = %v, want the GET error for the caller's cancellation", err)
+		}
+	})
+	t.Run("other GET error at the deadline", func(t *testing.T) {
+		// The fake clientset ignores the context, so this 403 arrives after
+		// the readiness deadline has passed; it must not become a timeout.
+		cs := k8sfake.NewClientset()
+		cs.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+			time.Sleep(100 * time.Millisecond)
+			return true, nil, apierrors.NewForbidden(appsv1.Resource("deployments"), "coredns", errors.New("denied"))
+		})
+		err := waitCoreDNSReady(context.Background(), cs, 10*time.Millisecond, 20*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "get Deployment kube-system/coredns for readiness check") || !apierrors.IsForbidden(err) {
+			t.Fatalf("waitCoreDNSReady = %v, want the Forbidden GET error", err)
+		}
+	})
+}
+
 func TestRPCGuardManifestSyncListScoping(t *testing.T) {
 	policy := &upgradeK8sPayloadPolicy{
 		controlPlaneHosts: map[string]struct{}{"10.0.0.1": {}},

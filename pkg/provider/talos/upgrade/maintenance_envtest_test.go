@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -897,6 +898,10 @@ func TestTalosMaintenanceEnvtestCRDAndRBAC(t *testing.T) {
 
 		providerClient := clientAs(t, cfg, scheme, "system:serviceaccount:jita-system:jita-talos-provider", string(provSA.UID), "system:authenticated", "system:serviceaccounts", "system:serviceaccounts:jita-system")
 		talosProv := &talos.Provider{Client: providerClient, APIReader: providerClient, UpgradeNamespace: "jita"}
+		grant := func(gctx provider.GrantContext) error {
+			// A worker can record WaitingForApproval between Grant's GET and status update.
+			return retry.RetryOnConflict(retry.DefaultRetry, func() error { return talosProv.Grant(ctx, gctx) })
+		}
 
 		// Create the maintenance check + granted AccessRequest and wait until
 		// its worker is actively blocked inside LogProber.
@@ -960,7 +965,7 @@ func TestTalosMaintenanceEnvtestCRDAndRBAC(t *testing.T) {
 		if err := admin.Status().Update(ctx, arMaint); err != nil {
 			t.Fatal(err)
 		}
-		if err := talosProv.Grant(ctx, provider.GrantContext{Request: arMaint, Grant: ac.Spec.Grants[0], ExpiresAt: exp.Time}); err != nil {
+		if err := grant(provider.GrantContext{Request: arMaint, Grant: ac.Spec.Grants[0], ExpiresAt: exp.Time}); err != nil {
 			t.Fatalf("talosProv.Grant(maint): %v", err)
 		}
 
@@ -1031,7 +1036,7 @@ func TestTalosMaintenanceEnvtestCRDAndRBAC(t *testing.T) {
 		if err := admin.Status().Update(ctx, arWrite); err != nil {
 			t.Fatal(err)
 		}
-		if err := talosProv.Grant(ctx, provider.GrantContext{Request: arWrite, Grant: ac.Spec.Grants[1], ExpiresAt: exp.Time}); err != nil {
+		if err := grant(provider.GrantContext{Request: arWrite, Grant: ac.Spec.Grants[1], ExpiresAt: exp.Time}); err != nil {
 			t.Fatalf("talosProv.Grant(write): %v", err)
 		}
 

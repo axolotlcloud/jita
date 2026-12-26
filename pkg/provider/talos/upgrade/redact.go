@@ -50,6 +50,9 @@ func init() {
 		errUpgradeReplaced,
 		errMaintenanceCordonHeld,
 		errDrainWriterExpired,
+		errConfigPatchAuthCheck,
+		errSessionChanged,
+		errTransportLost,
 		errNotDispatched,
 		ErrSnapshotStorage,
 		errConfigNotFound,
@@ -435,6 +438,18 @@ func (c recordingClient) Reboot(ctx context.Context, endpoint string, mode v1alp
 func (c recordingClient) EtcdSnapshot(ctx context.Context, endpoint string, dst io.Writer, maxBytes int64) (int64, error) {
 	n, err := c.inner.EtcdSnapshot(ctx, endpoint, dst, maxBytes)
 	return n, c.rec.record(err)
+}
+
+func (c recordingClient) ReadConfigPatchEvidence(ctx context.Context, endpoint string, gate func(context.Context) error) (ConfigPatchEvidence, error) {
+	ev, err := c.inner.ReadConfigPatchEvidence(ctx, endpoint, gate)
+	if err == nil {
+		c.rec.taintAlways(
+			ev.TalosVersion,
+			ev.Before.BootID, ev.Before.Identity, ev.Before.HardwareUUID,
+			ev.After.BootID, ev.After.Identity, ev.After.HardwareUUID,
+		)
+	}
+	return ev, err
 }
 
 func (c recordingClient) Close() error { return c.inner.Close() }

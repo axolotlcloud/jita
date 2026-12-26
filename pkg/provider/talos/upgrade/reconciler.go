@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -174,6 +175,10 @@ type Reconciler struct {
 	active             map[cancelKey]context.CancelFunc
 	cancelled          map[cancelKey]time.Time
 	pendingCompletions map[cancelKey]pendingCompletion
+	// configPatchReads holds, per endpoint, a ConfigPatch preview read in
+	// flight or when the last one finished, to bound requester-triggered
+	// os:admin reads per node.
+	configPatchReads map[string]configPatchReadSlot
 }
 
 func (r *Reconciler) now() time.Time {
@@ -679,36 +684,99 @@ func (r *Reconciler) registerActive(upgradeUID, accessRequestUID types.UID, pare
 	return opCtx, cleanup
 }
 
-// SetupWithManager registers two isolated controllers over TalosUpgrade:
+// SetupWithManager registers three isolated controllers over TalosUpgrade:
 //   - "talosupgrade" runs with MaxConcurrentReconciles=1 and reconciles all
-//     fenced/mutating operations serially.
+//     fenced/mutating operations serially. It also removes stray fence
+//     finalizers from terminal or deleting ConfigPatches.
 //   - "talosupgrade-maintenance-check" runs read-only maintenance checks on a
 //     separate worker pool so a slow or blocked read-only source cannot starve
 //     fenced write reconciliations without raising write concurrency.
+//   - "talosupgrade-configpatch-preview" runs ConfigPatch previews on their
+//     own worker pool. A preview runs before any approval, so a requester
+//     whose node is slow or unreachable can't hold the write worker.
+//
+// AccessRequest events only enqueue the worker owning the bound TalosUpgrade,
+// so approvals and revocations trigger immediate reconciliation. The preview
+// controller also watches the AccessCatalog, the talos AccessProvider, and
+// ServiceAccounts: policy changes enqueue every ConfigPatch TalosUpgrade
+// still waiting for approval, and a requester ServiceAccount lifecycle event
+// (including the start of deletion) enqueues its waiting previews. A pending
+// preview then publishes as soon as the provider accepts the current catalog
+// and is withdrawn promptly when a subject, grant, or requester changes; the
+// core controller doesn't update an unapproved Pending request for any of
+// these.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.TalosUpgrade{}, configPatchRequesterIndex, configPatchRequesterKeys); err != nil {
+		return fmt.Errorf("index ConfigPatch requesters: %w", err)
+	}
+
 	isMaintObj := predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		u, ok := obj.(*v1alpha1.TalosUpgrade)
-		return ok && isMaintenanceCheck(u)
+		return ok && upgradeWorkerFor(u) == workerMaintenance
 	})
 	isWriteObj := predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		u, ok := obj.(*v1alpha1.TalosUpgrade)
-		return ok && !isMaintenanceCheck(u)
+		return ok && (upgradeWorkerFor(u) == workerWrite || needsConfigPatchFinalizerCleanup(u))
+	})
+	isConfigPatchObj := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		u, ok := obj.(*v1alpha1.TalosUpgrade)
+		return ok && upgradeWorkerFor(u) == workerConfigPatch
 	})
 
 	if err := ctrl.NewControllerManagedBy(mgr).
 		Named("talosupgrade").
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: 1}).
 		For(&v1alpha1.TalosUpgrade{}, builder.WithPredicates(isWriteObj)).
-		Watches(&v1alpha1.AccessRequest{}, handler.EnqueueRequestsFromMapFunc(r.mapAccessRequest)).
+		Watches(&v1alpha1.AccessRequest{}, handler.EnqueueRequestsFromMapFunc(r.accessRequestMapper(workerWrite))).
 		Complete(reconcile.Func(r.reconcileWriteOnly)); err != nil {
 		return err
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := ctrl.NewControllerManagedBy(mgr).
 		Named("talosupgrade-maintenance-check").
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: 2}).
 		For(&v1alpha1.TalosUpgrade{}, builder.WithPredicates(isMaintObj)).
-		Watches(&v1alpha1.AccessRequest{}, handler.EnqueueRequestsFromMapFunc(r.mapAccessRequest)).
-		Complete(reconcile.Func(r.reconcileMaintenanceOnly))
+		Watches(&v1alpha1.AccessRequest{}, handler.EnqueueRequestsFromMapFunc(r.accessRequestMapper(workerMaintenance))).
+		Complete(reconcile.Func(r.reconcileMaintenanceOnly)); err != nil {
+		return err
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("talosupgrade-configpatch-preview").
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: 2}).
+		For(&v1alpha1.TalosUpgrade{}, builder.WithPredicates(isConfigPatchObj)).
+		Watches(&v1alpha1.AccessRequest{}, handler.EnqueueRequestsFromMapFunc(r.accessRequestMapper(workerConfigPatch))).
+		Watches(&v1alpha1.AccessCatalog{}, handler.EnqueueRequestsFromMapFunc(r.mapConfigPatchPolicy)).
+		Watches(&v1alpha1.AccessProvider{}, handler.EnqueueRequestsFromMapFunc(r.mapConfigPatchPolicy)).
+		Watches(&corev1.ServiceAccount{}, handler.EnqueueRequestsFromMapFunc(r.mapConfigPatchRequester),
+			builder.WithPredicates(configPatchRequesterLifecycle())).
+		Complete(reconcile.Func(r.reconcileConfigPatchOnly))
+}
+
+// upgradeWorker names the controller that owns a TalosUpgrade.
+type upgradeWorker int
+
+const (
+	workerWrite upgradeWorker = iota
+	workerMaintenance
+	workerConfigPatch
+)
+
+// upgradeWorkerFor classifies u. A ConfigPatch is always a preview, even if
+// it also carried spec.maintenance (which the CRD rejects), so it can never
+// reach the maintenance check either.
+func upgradeWorkerFor(u *v1alpha1.TalosUpgrade) upgradeWorker {
+	switch {
+	case isConfigPatchPreview(u):
+		return workerConfigPatch
+	case isMaintenanceCheck(u):
+		return workerMaintenance
+	default:
+		return workerWrite
+	}
+}
+
+func needsConfigPatchFinalizerCleanup(u *v1alpha1.TalosUpgrade) bool {
+	return isConfigPatchPreview(u) && (u.Status.Phase.IsTerminal() || !u.DeletionTimestamp.IsZero()) &&
+		controllerutil.ContainsFinalizer(u, TalosUpgradeFinalizer) && !talos.HasActiveFence(u)
 }
 
 // loadUpgrade reads the TalosUpgrade once, uncached. Each worker classifies
@@ -731,10 +799,16 @@ func (r *Reconciler) loadUpgrade(ctx context.Context, req ctrl.Request) (*v1alph
 func (r *Reconciler) reconcileWriteOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	ctx = r.withSourceErrors(ctx)
 	u, err := r.loadUpgrade(ctx, req)
-	if err != nil || u == nil || isMaintenanceCheck(u) {
+	if err != nil || u == nil {
 		return ctrl.Result{}, err
 	}
-	return stoppingIsQuiet(r.reconcileWrite(ctx, u))
+	if upgradeWorkerFor(u) == workerWrite {
+		return stoppingIsQuiet(r.reconcileWrite(ctx, u))
+	}
+	if needsConfigPatchFinalizerCleanup(u) {
+		return stoppingIsQuiet(r.reconcileFinalizerRemoval(ctx, u))
+	}
+	return ctrl.Result{}, nil
 }
 
 // stoppingIsQuiet drops errControllerStopping: shutdown isn't a reconcile
@@ -749,44 +823,148 @@ func stoppingIsQuiet(res ctrl.Result, err error) (ctrl.Result, error) {
 func (r *Reconciler) reconcileMaintenanceOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	ctx = r.withSourceErrors(ctx)
 	u, err := r.loadUpgrade(ctx, req)
-	if err != nil || u == nil || !isMaintenanceCheck(u) {
+	if err != nil || u == nil || upgradeWorkerFor(u) != workerMaintenance {
 		return ctrl.Result{}, err
 	}
 	return r.reconcileMaintenance(ctx, u)
 }
 
-func (r *Reconciler) mapAccessRequest(_ context.Context, obj client.Object) []reconcile.Request {
-	ar, ok := obj.(*v1alpha1.AccessRequest)
-	if !ok {
-		return nil
+func (r *Reconciler) reconcileConfigPatchOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	ctx = r.withSourceErrors(ctx)
+	u, err := r.loadUpgrade(ctx, req)
+	if err != nil || u == nil || upgradeWorkerFor(u) != workerConfigPatch {
+		return ctrl.Result{}, err
 	}
-	if r.UpgradeNamespace != "" && ar.Namespace != r.UpgradeNamespace {
-		return nil
-	}
-	if ar.Status.Provider == talos.ProviderName {
-		if ns, name, _, ok := talos.ParseControllerGrantRef(ar.Status.GrantRef); ok {
-			return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}}
+	return r.reconcileConfigPatch(ctx, u)
+}
+
+// mapConfigPatchPolicy maps a change to the default AccessCatalog or the
+// talos AccessProvider to the ConfigPatch TalosUpgrades that may preview.
+func (r *Reconciler) mapConfigPatchPolicy(ctx context.Context, obj client.Object) []reconcile.Request {
+	switch obj.(type) {
+	case *v1alpha1.AccessCatalog:
+		if obj.GetName() != v1alpha1.DefaultAccessCatalogName {
+			return nil
 		}
+	case *v1alpha1.AccessProvider:
+		if obj.GetName() != talos.ProviderName {
+			return nil
+		}
+	default:
+		return nil
 	}
-	if name, _, err := talos.ParseControllerTarget(ar.Spec.Target); err == nil {
-		return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ar.Namespace, Name: name}}}
+	return r.waitingConfigPatchPreviews(ctx, "a ConfigPatch policy change")
+}
+
+const configPatchRequesterIndex = "configPatchRequester"
+
+func configPatchRequesterKeys(obj client.Object) []string {
+	u, ok := obj.(*v1alpha1.TalosUpgrade)
+	if !ok || !isConfigPatchPreview(u) {
+		return nil
 	}
-	return nil
+	return []string{types.NamespacedName{Namespace: u.Spec.Requester.Namespace, Name: u.Spec.Requester.Name}.String()}
+}
+
+func configPatchRequesterLifecycle() predicate.Funcs {
+	return predicate.Funcs{
+		// Existing previews are reconciled on the TalosUpgrade initial list.
+		CreateFunc: func(e event.CreateEvent) bool { return !e.IsInInitialList },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld.GetUID() != e.ObjectNew.GetUID() ||
+				(e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero())
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// mapConfigPatchRequester wakes waiting previews even when deletion just
+// started: the core controller leaves the Pending AccessRequest unchanged.
+func (r *Reconciler) mapConfigPatchRequester(ctx context.Context, obj client.Object) []reconcile.Request {
+	if _, ok := obj.(*corev1.ServiceAccount); !ok {
+		return nil
+	}
+	return r.waitingConfigPatchPreviews(ctx, "a ServiceAccount change",
+		client.MatchingFields{configPatchRequesterIndex: client.ObjectKeyFromObject(obj).String()})
+}
+
+func (r *Reconciler) waitingConfigPatchPreviews(ctx context.Context, cause string, opts ...client.ListOption) []reconcile.Request {
+	var list v1alpha1.TalosUpgradeList
+	if r.UpgradeNamespace != "" {
+		opts = append(opts, client.InNamespace(r.UpgradeNamespace))
+	}
+	if err := r.List(ctx, &list, opts...); err != nil {
+		log.FromContext(ctx).Error(err, "list TalosUpgrades for "+cause)
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		u := &list.Items[i]
+		if !isConfigPatchPreview(u) || !u.DeletionTimestamp.IsZero() ||
+			(u.Status.Phase != "" && u.Status.Phase != v1alpha1.TalosUpgradePhaseWaitingForApproval) {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(u)})
+	}
+	return reqs
+}
+
+func (r *Reconciler) accessRequestMapper(worker upgradeWorker) handler.MapFunc {
+	return func(ctx context.Context, obj client.Object) []reconcile.Request {
+		ar, ok := obj.(*v1alpha1.AccessRequest)
+		if !ok || (r.UpgradeNamespace != "" && ar.Namespace != r.UpgradeNamespace) {
+			return nil
+		}
+		key := types.NamespacedName{Namespace: ar.Namespace}
+		var uid types.UID
+		if ar.Status.Provider == talos.ProviderName {
+			if ns, name, targetUID, ok := talos.ParseControllerGrantRef(ar.Status.GrantRef); ok {
+				key, uid = types.NamespacedName{Namespace: ns, Name: name}, targetUID
+			}
+		}
+		if key.Name == "" {
+			var err error
+			key.Name, uid, err = talos.ParseControllerTarget(ar.Spec.Target)
+			if err != nil {
+				return nil
+			}
+		}
+		if r.UpgradeNamespace != "" && key.Namespace != r.UpgradeNamespace {
+			return nil
+		}
+		// Route from the cached target. The worker still loads it live and
+		// checks its operation again before acting on it.
+		var u v1alpha1.TalosUpgrade
+		if err := r.Get(ctx, key, &u); err != nil {
+			if !apierrors.IsNotFound(err) {
+				log.FromContext(ctx).Error(err, "get TalosUpgrade for an AccessRequest event", "target", key)
+			}
+			return nil
+		}
+		if u.UID != uid || upgradeWorkerFor(&u) != worker {
+			return nil
+		}
+		return []reconcile.Request{{NamespacedName: key}}
+	}
 }
 
 // Reconcile drives a TalosUpgrade through authorization verification, health
 // gates, bounded execution, and terminal status reporting. It reads the object
-// once and routes it by class like the two registered workers do.
+// once and routes it by class like the three registered workers do.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	ctx = r.withSourceErrors(ctx)
 	u, err := r.loadUpgrade(ctx, req)
 	if err != nil || u == nil {
 		return ctrl.Result{}, err
 	}
-	if isMaintenanceCheck(u) {
+	switch upgradeWorkerFor(u) {
+	case workerConfigPatch:
+		return r.reconcileConfigPatch(ctx, u)
+	case workerMaintenance:
 		return r.reconcileMaintenance(ctx, u)
+	default:
+		return stoppingIsQuiet(r.reconcileWrite(ctx, u))
 	}
-	return stoppingIsQuiet(r.reconcileWrite(ctx, u))
 }
 
 // reconcileWrite is the write path for fenced and mutating operations. It
@@ -890,6 +1068,11 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		}
 		switch {
 		case errors.Is(err, errWaitingApproval):
+			if isConfigPatchPreview(&u) {
+				// The preview worker owns a pending ConfigPatch. The write
+				// worker never reads a node or writes status for one.
+				return ctrl.Result{}, nil
+			}
 			if u.Spec.Operation == v1alpha1.TalosOperationClearFence && u.Status.AccessRequestUID == "" {
 				return r.reconcileClearFenceEvidence(ctx, &u)
 			}
@@ -960,6 +1143,13 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		default:
 			return ctrl.Result{}, err
 		}
+	}
+
+	// ConfigPatch has no execution path. The provider refuses to authorize it,
+	// and the preview worker, which owns it, fails it if it's ever authorized;
+	// this stops it here too, before any status change or Talos client.
+	if isConfigPatchPreview(&u) {
+		return r.refuseConfigPatchExecution(ctx, &u)
 	}
 
 	// Enforce cluster-wide mutual exclusion across TalosUpgrade objects before
@@ -1319,6 +1509,10 @@ func (r *Reconciler) reconcileDeleting(ctx context.Context, u *v1alpha1.TalosUpg
 		return ctrl.Result{}, nil
 	}
 
+	return r.reconcileFinalizerRemoval(ctx, u)
+}
+
+func (r *Reconciler) reconcileFinalizerRemoval(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
 	if err := r.removeFinalizer(ctx, u); err != nil {
 		if errors.Is(err, errStaleStatusWrite) {
 			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil

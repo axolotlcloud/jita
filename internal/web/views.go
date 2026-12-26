@@ -457,6 +457,14 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 	}
 	plan, err := talos.ComputeUpgradePlan(&tu, cfg)
 	if err != nil {
+		if errors.Is(err, talos.ErrConfigPatchPreviewOnly) {
+			rv.TargetDetails = formatConfigPatchFacts(&tu, ar, ac, cfg, s.now())
+			if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
+				rv.GrantUnavailable = true
+				rv.GrantUnavailableReason = "ConfigPatch is preview-only: jita shows the planned machine config change but cannot apply it, so it can't be approved."
+			}
+			return
+		}
 		if errors.Is(err, talos.ErrClearFenceEvidencePending) {
 			facts := []detailFact{
 				{Label: "Operation", Value: notify.Clean(string(tu.Spec.Operation), 32), Mono: true},
@@ -844,6 +852,79 @@ func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {
 			Mono:  true,
 		})
 	}
+	return facts
+}
+
+// formatConfigPatchFacts renders the requested edits and, only while it is
+// fresh, belongs to this pending request whose requester still matches its
+// subject entry, and still verifies against the current catalog, the
+// published read-only preview. The node is shown by its catalog name and
+// endpoint; nothing the node reported about itself is displayed except a
+// normalized Talos version.
+func formatConfigPatchFacts(tu *v1alpha1.TalosUpgrade, ar *v1alpha1.AccessRequest, ac *v1alpha1.AccessCatalog, cfg talos.GrantConfig, now time.Time) []detailFact {
+	facts := []detailFact{
+		{Label: "Operation", Value: notify.Clean(string(tu.Spec.Operation), 32), Mono: true},
+		{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, cfg.Endpoints), Mono: true},
+	}
+	if tu.Spec.ConfigPatch != nil {
+		for _, e := range tu.Spec.ConfigPatch.Edits {
+			facts = append(facts, detailFact{
+				Label: "Requested edit",
+				Value: notify.Clean(string(e.Op), 16) + " " + notify.Clean(e.Path, 256) + " = " + notify.Clean(e.Value, 512),
+				Mono:  true,
+			})
+		}
+	}
+	p := tu.Status.ConfigPatch
+	waiting := ""
+	switch {
+	case p == nil || p.AccessRequestUID != ar.UID:
+		waiting = "Waiting for the Talos controller to read the node's machine config and build a preview."
+	case ar.Status.Phase != v1alpha1.PhasePending || ar.Spec.Released:
+		waiting = "This request is no longer pending, so its preview isn't shown."
+	case ac == nil || !catalog.IsSubject(ac, ar.Spec.Grant, ar.Spec.Requester, ar.Spec.Subject):
+		waiting = "The requester no longer matches its subject entry, so the preview isn't shown."
+	case !talos.ConfigPatchPreviewFresh(p, now) || talos.CheckConfigPatchPreview(tu, ar, ac) != nil:
+		waiting = "The published preview is stale or no longer matches this request and grant; waiting for a fresh one."
+	}
+	if waiting != "" {
+		facts = append(facts,
+			detailFact{Label: "Preview", Value: waiting},
+			detailFact{Label: "Object UID", Value: notify.Clean(string(tu.UID), 64), Mono: true},
+		)
+		return facts
+	}
+	facts = append(facts,
+		detailFact{Label: "Talos release line", Value: notify.Clean(p.TalosReleaseLine, 8), Mono: true},
+		detailFact{Label: "Node evidence", Value: notify.Clean(p.NodeEvidenceSHA256, 80), Mono: true},
+	)
+	for _, c := range p.Changes {
+		var old string
+		switch {
+		case c.OldValueState == v1alpha1.TalosConfigPatchOldValueShown && c.OldValue != nil:
+			old = notify.Clean(*c.OldValue, 16)
+		case c.OldValueState == v1alpha1.TalosConfigPatchOldValueAbsent:
+			old = "(absent)"
+		default:
+			old = "(current value withheld)"
+		}
+		facts = append(facts, detailFact{
+			Label: "Change",
+			Value: notify.Clean(c.Path, 256) + ": " + old + " -> " + notify.Clean(c.NewValue, 16),
+			Mono:  true,
+		})
+	}
+	facts = append(facts,
+		detailFact{Label: "Current config", Value: notify.Clean(p.BaselineSHA256, 80), Mono: true},
+		detailFact{Label: "Patched config", Value: notify.Clean(p.CandidateSHA256, 80), Mono: true},
+		detailFact{
+			Label: "Preview valid",
+			Value: p.GatheredAt.UTC().Format(time.RFC3339) + " to " + p.ValidUntil.UTC().Format(time.RFC3339),
+			Mono:  true,
+		},
+		detailFact{Label: "Object UID", Value: notify.Clean(string(tu.UID), 64), Mono: true},
+		detailFact{Label: "Plan digest", Value: notify.Clean(p.PlanDigest, 80), Mono: true},
+	)
 	return facts
 }
 

@@ -80,6 +80,57 @@ spec:
                 required:
                 - targetUpgrade
                 type: object
+              configPatch:
+                description: |-
+                  ConfigPatch requests a preview of allowlisted machine config edits on
+                  exactly one node. The controller reads the node's active machine config,
+                  applies the edits in memory, and publishes a redacted leaf-level diff and
+                  plan digest in status.configPatch. jita never applies a ConfigPatch.
+                properties:
+                  edits:
+                    description: Edits are applied in order to the node's active machine
+                      config.
+                    items:
+                      description: TalosConfigPatchEdit sets one string leaf of the
+                        v1alpha1 machine config.
+                      properties:
+                        op:
+                          description: |-
+                            Op is add (the leaf must not exist) or replace (the leaf must exist and
+                            be a scalar).
+                          enum:
+                          - add
+                          - replace
+                          type: string
+                        path:
+                          description: |-
+                            Path is an RFC 6901 JSON pointer into the v1alpha1 machine config
+                            document, such as /cluster/etcd/image. Escapes, array indexes, and
+                            segments other than letters, digits, and dashes are rejected.
+                          maxLength: 256
+                          minLength: 2
+                          pattern: ^(/[A-Za-z][A-Za-z0-9-]{0,62}){1,8}$
+                          type: string
+                        value:
+                          description: |-
+                            Value is the new string value. It must match the grant's valuePattern
+                            for this path.
+                          maxLength: 512
+                          minLength: 1
+                          pattern: ^[!-~]+$
+                          type: string
+                      required:
+                      - op
+                      - path
+                      - value
+                      type: object
+                    maxItems: 8
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: atomic
+                required:
+                - edits
+                type: object
               etcdSnapshot:
                 description: |-
                   EtcdSnapshot requests a single-node etcd snapshot stored exclusively in
@@ -172,7 +223,8 @@ spec:
                   Nodes lists the logical node names (matching keys in the grant's
                   config.endpoints) to operate on sequentially, one node at a time.
                   Required for UpgradeOS and Reboot; must contain exactly one node for
-                  EtcdSnapshot, Rollback, and NodeMaintenance; optional for UpgradeK8s;
+                  EtcdSnapshot, Rollback, NodeMaintenance, and ConfigPatch; optional for
+                  UpgradeK8s;
                   forbidden for ClearFence.
                 items:
                   maxLength: 63
@@ -184,8 +236,8 @@ spec:
               operation:
                 description: |-
                   Operation selects the bounded Talos action to run: UpgradeOS,
-                  UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback, or
-                  NodeMaintenance.
+                  UpgradeK8s, Reboot, EtcdSnapshot, ClearFence, Rollback,
+                  NodeMaintenance, or ConfigPatch.
                 enum:
                 - UpgradeOS
                 - UpgradeK8s
@@ -194,6 +246,7 @@ spec:
                 - ClearFence
                 - Rollback
                 - NodeMaintenance
+                - ConfigPatch
                 type: string
               reboot:
                 description: Reboot configures a rolling node reboot (default or powercycle).
@@ -335,35 +388,43 @@ spec:
                 other operation blocks
               rule: self.operation != 'UpgradeOS' || (has(self.upgradeOS) && !has(self.upgradeK8s)
                 && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence)
-                && !has(self.rollback) && has(self.nodes) && size(self.nodes) > 0)
+                && !has(self.rollback) && !has(self.configPatch) && has(self.nodes)
+                && size(self.nodes) > 0)
             - message: UpgradeK8s requires upgradeK8s and forbids other operation
                 blocks
               rule: self.operation != 'UpgradeK8s' || (has(self.upgradeK8s) && !has(self.upgradeOS)
                 && !has(self.reboot) && !has(self.etcdSnapshot) && !has(self.clearFence)
-                && !has(self.rollback))
+                && !has(self.rollback) && !has(self.configPatch))
             - message: Reboot requires reboot and at least one node, and forbids other
                 operation blocks
               rule: self.operation != 'Reboot' || (has(self.reboot) && !has(self.upgradeOS)
                 && !has(self.upgradeK8s) && !has(self.etcdSnapshot) && !has(self.clearFence)
-                && !has(self.rollback) && has(self.nodes) && size(self.nodes) > 0)
+                && !has(self.rollback) && !has(self.configPatch) && has(self.nodes)
+                && size(self.nodes) > 0)
             - message: EtcdSnapshot requires etcdSnapshot and exactly one node, and
                 forbids other operation blocks
               rule: self.operation != 'EtcdSnapshot' || (has(self.etcdSnapshot) &&
                 !has(self.upgradeOS) && !has(self.upgradeK8s) && !has(self.reboot)
-                && !has(self.clearFence) && !has(self.rollback) && has(self.nodes)
-                && size(self.nodes) == 1)
+                && !has(self.clearFence) && !has(self.rollback) && !has(self.configPatch)
+                && has(self.nodes) && size(self.nodes) == 1)
             - message: ClearFence requires clearFence, forbids nodes, and forbids
                 other operation blocks
               rule: self.operation != 'ClearFence' || (has(self.clearFence) && !has(self.upgradeOS)
                 && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
-                && !has(self.rollback) && (!has(self.nodes) || size(self.nodes) ==
-                0))
+                && !has(self.rollback) && !has(self.configPatch) && (!has(self.nodes)
+                || size(self.nodes) == 0))
             - message: Rollback requires rollback and exactly one node, and forbids
                 other operation blocks
               rule: self.operation != 'Rollback' || (has(self.rollback) && !has(self.upgradeOS)
                 && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
-                && !has(self.clearFence) && has(self.nodes) && size(self.nodes) ==
-                1)
+                && !has(self.clearFence) && !has(self.configPatch) && has(self.nodes)
+                && size(self.nodes) == 1)
+            - message: ConfigPatch requires configPatch and exactly one node, and
+                forbids other operation blocks
+              rule: self.operation != 'ConfigPatch' || (has(self.configPatch) && !has(self.upgradeOS)
+                && !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
+                && !has(self.clearFence) && !has(self.rollback) && has(self.nodes)
+                && size(self.nodes) == 1)
             - message: maintenance requires operation Reboot and exactly one node
               rule: '!has(self.maintenance) || (self.operation == ''Reboot'' && has(self.nodes)
                 && size(self.nodes) == 1)'
@@ -374,8 +435,8 @@ spec:
                 operation blocks
               rule: self.operation != 'NodeMaintenance' || (!has(self.upgradeOS) &&
                 !has(self.upgradeK8s) && !has(self.reboot) && !has(self.etcdSnapshot)
-                && !has(self.clearFence) && !has(self.rollback) && has(self.nodes)
-                && size(self.nodes) == 1)
+                && !has(self.clearFence) && !has(self.rollback) && !has(self.configPatch)
+                && has(self.nodes) && size(self.nodes) == 1)
           status:
             description: |-
               TalosUpgradeStatus records authorization binding, per-node progress, and
@@ -478,6 +539,7 @@ spec:
                     - ClearFence
                     - Rollback
                     - NodeMaintenance
+                    - ConfigPatch
                     type: string
                   targetPhase:
                     description: TalosUpgradePhase is the lifecycle state of a TalosUpgrade.
@@ -570,6 +632,122 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              configPatch:
+                description: |-
+                  ConfigPatch records the read-only ConfigPatch preview for the pending
+                  AccessRequest. It is withdrawn when the preview can't be refreshed.
+                properties:
+                  accessRequestName:
+                    type: string
+                  accessRequestUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                  baselineSHA256:
+                    description: BaselineSHA256 is sha256:<hex> of the active machine
+                      config bytes.
+                    type: string
+                  candidateSHA256:
+                    description: CandidateSHA256 is sha256:<hex> of the patched machine
+                      config bytes.
+                    type: string
+                  changes:
+                    items:
+                      description: |-
+                        TalosConfigPatchChange is one leaf of a ConfigPatch preview. Values are
+                        shown only when they are vetted public literals for the leaf.
+                      properties:
+                        newValue:
+                          type: string
+                        oldValue:
+                          description: OldValue is the current value, set only when
+                            oldValueState is Shown.
+                          type: string
+                        oldValueState:
+                          description: |-
+                            OldValueState is Absent when the leaf does not exist, Shown when its
+                            current value is in oldValue, and Withheld when the leaf exists but its
+                            value is not a vetted public literal.
+                          enum:
+                          - Absent
+                          - Shown
+                          - Withheld
+                          type: string
+                        op:
+                          description: TalosConfigPatchOp is the edit operation for
+                            one machine config leaf.
+                          enum:
+                          - add
+                          - replace
+                          type: string
+                        path:
+                          type: string
+                      required:
+                      - newValue
+                      - oldValueState
+                      - op
+                      - path
+                      type: object
+                      x-kubernetes-validations:
+                      - message: oldValue is set exactly when oldValueState is Shown
+                        rule: 'self.oldValueState == ''Shown'' ? has(self.oldValue)
+                          : !has(self.oldValue)'
+                    type: array
+                  endpoint:
+                    type: string
+                  gatheredAt:
+                    format: date-time
+                    type: string
+                  node:
+                    description: |-
+                      Node is the node's name in the grant's endpoints, not a name the node
+                      reported.
+                    type: string
+                  nodeEvidenceSHA256:
+                    description: |-
+                      NodeEvidenceSHA256 is sha256:<hex> over the node's reported hostname,
+                      hardware UUID, full Talos version, and boot proof together with the whole raw
+                      active machine config. It lets a later step check that it sees the same
+                      node, boot, and config without publishing what the node reported.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
+                  planDigest:
+                    type: string
+                  revision:
+                    type: string
+                  talosReleaseLine:
+                    description: |-
+                      TalosReleaseLine is the supported Talos release line the node's
+                      reported version belongs to, as the provider's own literal: v1.10 or
+                      v1.11. The full reported version, including its patch number, is never
+                      published; nodeEvidenceSHA256 commits to it.
+                    enum:
+                    - v1.10
+                    - v1.11
+                    type: string
+                  validUntil:
+                    description: |-
+                      ValidUntil is gatheredAt plus the preview TTL, or the AccessRequest's
+                      pending deadline if that is earlier.
+                    format: date-time
+                    type: string
+                required:
+                - accessRequestName
+                - accessRequestUID
+                - baselineSHA256
+                - candidateSHA256
+                - changes
+                - endpoint
+                - gatheredAt
+                - node
+                - nodeEvidenceSHA256
+                - planDigest
+                - revision
+                - talosReleaseLine
+                - validUntil
+                type: object
               currentNode:
                 description: |-
                   CurrentNode is the node currently undergoing pre-flight, upgrade, or

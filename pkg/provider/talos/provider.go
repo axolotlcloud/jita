@@ -392,6 +392,14 @@ func ValidateUpgradeBinding(tu *v1alpha1.TalosUpgrade, req *v1alpha1.AccessReque
 	if err := ValidateUpgradeAgainstConfig(tu, cfg, etcdSnapshotDir); err != nil {
 		return err
 	}
+	// ConfigPatch is preview-only: a pending request may exist so the
+	// controller can publish a preview, but nothing may approve or authorize it.
+	if tu.Spec.Operation == v1alpha1.TalosOperationConfigPatch {
+		if len(req.Status.Approvals) > 0 || tu.Status.AccessRequestUID != "" || tu.Status.ApprovedPlanDigest != "" {
+			return ErrConfigPatchPreviewOnly
+		}
+		return nil
+	}
 	// A newly requested ClearFence or Rollback enters Pending before the
 	// upgrade controller has gathered read-only evidence into status. Allow
 	// initial pre-approval validation without a plan digest, while still
@@ -662,6 +670,9 @@ func (p *Provider) grantController(ctx context.Context, gctx provider.GrantConte
 	if tu.UID != uid {
 		return fmt.Errorf("%w: TalosUpgrade %s/%s UID %q does not match target UID %q",
 			provider.ErrPermanent, tu.Namespace, tu.Name, tu.UID, uid)
+	}
+	if tu.Spec.Operation == v1alpha1.TalosOperationConfigPatch || cfg.Operation == v1alpha1.TalosOperationConfigPatch {
+		return fmt.Errorf("%w: %w", provider.ErrPermanent, ErrConfigPatchPreviewOnly)
 	}
 	if err := ValidateUpgradeBinding(&tu, gctx.Request, cfg, p.EtcdSnapshotDir); err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrPermanent, err)

@@ -216,6 +216,12 @@ func main() {
 
 	for _, p := range providers {
 		if tp, ok := p.(*talosprovider.Provider); ok {
+			// The Talos provider holds machine config secrets and os:admin
+			// keys in memory: refuse to run if it can't block dumps.
+			if err := talosupgrade.HardenProcess(); err != nil {
+				setupLog.Error(err, "harden the Talos provider process")
+				os.Exit(1)
+			}
 			upgradeReconciler := &talosupgrade.Reconciler{
 				Client:           mgr.GetClient(),
 				APIReader:        mgr.GetAPIReader(),

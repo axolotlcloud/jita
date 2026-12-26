@@ -72,6 +72,9 @@ type fakeTalosCluster struct {
 	rollbackVersion map[string]string
 	snapshotHook    func()
 	snapshotData    []byte
+	machineConfigs  map[string][]byte
+	// configReadHook runs while a ConfigPatch preview reads a machine config.
+	configReadHook func(ctx context.Context, endpoint string)
 }
 
 func (f *fakeTalosCluster) ForRole(_ context.Context, role, _ string, expiresAt time.Time, endpoints []string, _ []byte) (Client, func(), error) {
@@ -83,6 +86,10 @@ func (f *fakeTalosCluster) ForRole(_ context.Context, role, _ string, expiresAt 
 	})
 	f.mu.Unlock()
 	return &fakeTalosClient{cluster: f, role: role}, func() {}, nil
+}
+
+func (f *fakeTalosCluster) ForConfigPatchPreview(ctx context.Context, cn string, expiresAt time.Time, endpoint string, ca []byte) (Client, func(), error) {
+	return f.ForRole(ctx, talos.RoleAdmin, cn, expiresAt, []string{endpoint}, ca)
 }
 
 func (f *fakeTalosCluster) rolesUsed() []string {
@@ -281,6 +288,39 @@ func (c *fakeTalosClient) EtcdSnapshot(_ context.Context, endpoint string, dst i
 	}
 	n, err := dst.Write(data)
 	return int64(n), err
+}
+
+func (c *fakeTalosClient) ReadConfigPatchEvidence(ctx context.Context, endpoint string, gate func(context.Context) error) (ConfigPatchEvidence, error) {
+	if c.role != talos.RoleAdmin {
+		return ConfigPatchEvidence{}, errors.New("ReadConfigPatchEvidence called without os:admin")
+	}
+	var ev ConfigPatchEvidence
+	var err error
+	if ev.TalosVersion, err = c.NodeVersion(ctx, endpoint); err != nil {
+		return ConfigPatchEvidence{}, configPatchStepError("reading the Talos version", err)
+	}
+	if ev.Before, err = c.NodeBootProof(ctx, endpoint); err != nil {
+		return ConfigPatchEvidence{}, configPatchStepError("reading the node identity", err)
+	}
+	if err := gate(ctx); err != nil {
+		return ConfigPatchEvidence{}, err
+	}
+	c.cluster.recordEvent("read-config:" + endpoint)
+	if hook := c.cluster.configReadHook; hook != nil {
+		hook(ctx, endpoint)
+	}
+	c.cluster.mu.Lock()
+	raw, ok := c.cluster.machineConfigs[endpoint]
+	c.cluster.mu.Unlock()
+	if !ok {
+		return ConfigPatchEvidence{}, errors.New("unknown endpoint")
+	}
+	ev.Config = slices.Clone(raw)
+	if ev.After, err = c.NodeBootProof(ctx, endpoint); err != nil {
+		clear(ev.Config)
+		return ConfigPatchEvidence{}, configPatchStepError("reading the node identity again", err)
+	}
+	return ev, nil
 }
 
 func makeRawJSON(t *testing.T, v any) *apiextensionsv1.JSON {
