@@ -1739,7 +1739,7 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 
 	for i := range list.Items {
 		other := &list.Items[i]
-		if other.UID == u.UID || other.Spec.Operation == v1alpha1.TalosOperationClearFence || isMaintenanceCheck(other) {
+		if other.UID == u.UID || exclusionExempt(other) {
 			continue
 		}
 		if other.Spec.Operation == v1alpha1.TalosOperationEtcdSnapshot && controllerutil.ContainsFinalizer(other, TalosUpgradeFinalizer) {
@@ -1768,6 +1768,15 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 		return r.checkMaintenanceCordons(ctx, u)
 	}
 	return nil
+}
+
+// exclusionExempt reports whether mutual exclusion lets other run alongside
+// any run, in any phase: a ClearFence never calls a mutating Talos RPC, and a
+// maintenance check only reads. The post-uncordon hold reads exactly the runs
+// mutual exclusion doesn't wait for (see previousCordon), so a run is always
+// seen by one of the two.
+func exclusionExempt(other *v1alpha1.TalosUpgrade) bool {
+	return other.Spec.Operation == v1alpha1.TalosOperationClearFence || isMaintenanceCheck(other)
 }
 
 // disruptsNodes reports whether u reboots, upgrades, or restarts node or
@@ -3639,11 +3648,10 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 			if nm := target.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 {
 				step = nm.Nodes[0].Step
 			}
-			reason := msg
-			if target.Status.Phase.IsTerminal() && target.Status.Message != "" {
-				reason += "; it had stopped: " + target.Status.Message
-			}
-			msg = fmt.Sprintf("stopped at step %s: dispatch fence cleared; %s; reason: %s", step, clearedFenceRecovery(&target), reason)
+			// The stop's own text isn't repeated: it says to approve a
+			// ClearFence, and a message stored before this Reconcile is never
+			// republished (see terminalFailureText). status.nodes keeps it.
+			msg = fmt.Sprintf("stopped at step %s: dispatch fence cleared; %s; reason: %s; status.nodes keeps the stop's reason", step, clearedFenceRecovery(&target), msg)
 			// Every copy of the stop's guidance changes, so none still says
 			// to approve a ClearFence.
 			target.Status.Message = truncateMessage(msg)
