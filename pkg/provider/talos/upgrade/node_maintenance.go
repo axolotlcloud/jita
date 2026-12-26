@@ -84,6 +84,9 @@ func (r *Reconciler) checkNodeMaintenanceAdmission(ctx context.Context) error {
 // deleted, unfenced object that holds MaintenanceFinalizer ends Cancelled and
 // loses the finalizer, so it can't stay Terminating.
 func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.TalosUpgrade) (ctrl.Result, error) {
+	if ctx.Err() != nil {
+		return ctrl.Result{}, errControllerStopping
+	}
 	if u.Status.Phase.IsTerminal() {
 		r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
 		// The only finalizer write here, as in finishTerminal: a terminal run
@@ -121,8 +124,14 @@ func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.Talo
 	if r.NodeMaintenance {
 		msg = msgNodeMaintenanceNotImplemented
 		if err := r.checkNodeMaintenanceAdmission(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctrl.Result{}, errControllerStopping
+			}
 			msg = "node maintenance refused: " + err.Error()
 		}
+	}
+	if ctx.Err() != nil {
+		return ctrl.Result{}, errControllerStopping
 	}
 	now := metav1.NewTime(r.now())
 	u.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
@@ -135,7 +144,10 @@ func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.Talo
 		Reason:             string(v1alpha1.TalosUpgradePhaseFailed),
 		Message:            u.Status.Message,
 	})
-	if err := r.persistStatus(ctx, u); err != nil {
+	if err := r.persistStatusBounded(ctx, u); err != nil {
+		if ctx.Err() != nil {
+			return ctrl.Result{}, errControllerStopping
+		}
 		if errors.Is(err, errAlreadyTerminal) || errors.Is(err, errUpgradeReplaced) {
 			return ctrl.Result{}, nil
 		}
