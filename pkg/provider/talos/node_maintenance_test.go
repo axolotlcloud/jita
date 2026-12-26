@@ -97,6 +97,8 @@ func TestNodeMaintenanceGrantValidation(t *testing.T) {
 		"negative window timeout":   {func(c map[string]any) { c["nodeMaintenance"].(map[string]any)["windowTimeout"] = "-1m" }, "windowTimeout must be positive"},
 		"short grant floor":         {func(c map[string]any) { c["nodeMaintenance"].(map[string]any)["minGrantRemaining"] = "10m" }, "minGrantRemaining must be between"},
 		"long grant floor":          {func(c map[string]any) { c["nodeMaintenance"].(map[string]any)["minGrantRemaining"] = "3h" }, "minGrantRemaining must be between"},
+		"short hold":                {func(c map[string]any) { c["nodeMaintenance"].(map[string]any)["postUncordonHold"] = "30s" }, "postUncordonHold must be between"},
+		"long hold":                 {func(c map[string]any) { c["nodeMaintenance"].(map[string]any)["postUncordonHold"] = "2h" }, "postUncordonHold must be between"},
 		"bad VMI namespace": {func(c map[string]any) {
 			c["nodeMaintenance"].(map[string]any)["allowedVMIs"] = []map[string]string{{"namespace": "Dev_box", "name": "devbox"}}
 		}, "allowedVMIs namespace"},
@@ -267,7 +269,7 @@ func TestNodeMaintenancePlanDigest(t *testing.T) {
 		t.Fatal("allowedActions order changed the digest")
 	}
 	explicitDefaults := nmGrantConfig()
-	explicitDefaults["nodeMaintenance"] = map[string]any{"allowedActions": []string{"Reboot", "UpgradeOS"}, "migrationTimeout": "10m", "drainTimeout": "15m", "windowTimeout": "10m", "restoreTimeout": "20m", "minGrantRemaining": "1h"}
+	explicitDefaults["nodeMaintenance"] = map[string]any{"allowedActions": []string{"Reboot", "UpgradeOS"}, "migrationTimeout": "10m", "drainTimeout": "15m", "windowTimeout": "10m", "restoreTimeout": "20m", "minGrantRemaining": "1h", "postUncordonHold": "15m"}
 	if d := digest(t, explicitDefaults, nmUpgrade(v1alpha1.TalosNodeMaintenanceUpgradeOS)); d != base {
 		t.Fatal("spelling out the default timeouts changed the digest")
 	}
@@ -295,6 +297,7 @@ func TestNodeMaintenancePlanDigest(t *testing.T) {
 		"window timeout":      digest(t, nmBlock(map[string]any{"windowTimeout": "11m"}), nmUpgrade(v1alpha1.TalosNodeMaintenanceUpgradeOS)),
 		"restore timeout":     digest(t, nmBlock(map[string]any{"restoreTimeout": "21m"}), nmUpgrade(v1alpha1.TalosNodeMaintenanceUpgradeOS)),
 		"min grant remaining": digest(t, nmBlock(map[string]any{"minGrantRemaining": "61m"}), nmUpgrade(v1alpha1.TalosNodeMaintenanceUpgradeOS)),
+		"post-uncordon hold":  digest(t, nmBlock(map[string]any{"postUncordonHold": "16m"}), nmUpgrade(v1alpha1.TalosNodeMaintenanceUpgradeOS)),
 		"node": digest(t, nmGrantConfig(), func() *v1alpha1.TalosUpgrade {
 			tu := nmUpgrade(v1alpha1.TalosNodeMaintenanceUpgradeOS)
 			tu.Spec.Nodes = []string{"cp-2"}

@@ -259,3 +259,176 @@ func TestNodeMaintenanceClearFenceRestartAfterTargetDeleted(t *testing.T) {
 		t.Fatalf("phase=%s message=%q, want Succeeded with %q", got.Status.Phase, got.Status.Message, want)
 	}
 }
+
+// previousRun adds a terminal NodeMaintenance run that stopped at step on
+// cp-2, started an hour ago.
+func (e *nmEnv) previousRun(phase v1alpha1.TalosUpgradePhase, step v1alpha1.TalosNodeMaintenanceStep, uncordonedAt *time.Time) {
+	e.t.Helper()
+	prev := &v1alpha1.TalosUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Namespace: e.tu.Namespace, Name: "previous", UID: "previous-uid"},
+		Spec:       *e.tu.Spec.DeepCopy(),
+	}
+	prev.Spec.Nodes = []string{"cp-2"}
+	if err := e.fc.Create(context.Background(), prev); err != nil {
+		e.t.Fatal(err)
+	}
+	started := metav1.NewTime(e.clock().Add(-time.Hour))
+	cordoned := metav1.NewTime(started.Add(5 * time.Minute))
+	prev.Status.Phase = phase
+	prev.Status.StartedAt = &started
+	prev.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{
+		Name: "cp-2", Step: step, KubeNodeName: "cp-2", KubeNodeUID: "node-uid-cp-2", Marker: string(prev.UID),
+	}}}
+	if step != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs {
+		prev.Status.NodeMaintenance.Nodes[0].CordonedAt = &cordoned
+	}
+	if uncordonedAt != nil {
+		at := metav1.NewTime(*uncordonedAt)
+		prev.Status.NodeMaintenance.Nodes[0].UncordonedAt = &at
+	}
+	if err := e.fc.Status().Update(context.Background(), prev); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// onHoldNote runs hook when preflight records that it is waiting out the
+// hold, and records when the run's first Kubernetes write happened. The hook
+// moves the clock: the wait polls it.
+func (e *nmEnv) onHoldNote(hook func(n int)) (firstWrite *time.Time, notes *int) {
+	firstWrite, notes = new(time.Time), new(int)
+	e.patch = func(client.Object) error {
+		if firstWrite.IsZero() {
+			*firstWrite = e.clock()
+		}
+		return nil
+	}
+	e.rec.Client = interceptor.NewClient(e.fc.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			err := c.SubResource(sub).Update(ctx, obj, opts...)
+			if u, ok := obj.(*v1alpha1.TalosUpgrade); ok && err == nil && u.UID == e.tu.UID &&
+				strings.Contains(u.Status.Message, "for the post-uncordon hold") && nmStep(u) == v1alpha1.TalosNodeMaintenanceStepPreflight {
+				*notes++
+				hook(*notes)
+			}
+			return err
+		},
+	})
+	return firstWrite, notes
+}
+
+// testHold is nmRunGrantCfg's postUncordonHold.
+const testHold = 5 * time.Minute
+
+// The next run waits out the hold after the previous run's recorded
+// uncordon before preflight reads anything, and starts once it has passed.
+func TestNodeMaintenancePostUncordonHoldRecorded(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	uncordoned := e.clock().Add(-2 * time.Minute)
+	e.previousRun(v1alpha1.TalosUpgradePhaseSucceeded, v1alpha1.TalosNodeMaintenanceStepDone, &uncordoned)
+	end := uncordoned.Add(testHold)
+	var waitedFrom time.Time
+	firstWrite, notes := e.onHoldNote(func(int) {
+		waitedFrom = e.clock()
+		e.advance(end.Sub(e.clock()))
+	})
+	predsBefore := 0
+	e.preds[v1alpha1.TalosMaintenancePreDisruption] = func() *v1alpha1.TalosMaintenancePredicate {
+		if e.clock().Before(end) {
+			predsBefore++
+		}
+		return passingPredicate(v1alpha1.TalosMaintenancePreDisruption)
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || *notes != 1 || !waitedFrom.Before(end) {
+		t.Fatalf("phase=%s notes=%d waitedFrom=%s message=%q", u.Status.Phase, *notes, waitedFrom, u.Status.Message)
+	}
+	if predsBefore != 0 || firstWrite.Before(end) {
+		t.Fatalf("evaluated gates %d times or wrote at %s, before the hold ended at %s", predsBefore, firstWrite, end)
+	}
+}
+
+// A previous run that stopped with its node cordoned recorded no uncordon:
+// an operator uncordoned it by hand. The hold counts from when preflight
+// sees every Node schedulable, and a restart counts it again.
+func TestNodeMaintenancePostUncordonHoldUnrecorded(t *testing.T) {
+	for _, step := range []v1alpha1.TalosNodeMaintenanceStep{v1alpha1.TalosNodeMaintenanceStepDrain, v1alpha1.TalosNodeMaintenanceStepDispatch, v1alpha1.TalosNodeMaintenanceStepUncordon} {
+		t.Run(string(step), func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{})
+			e.previousRun(v1alpha1.TalosUpgradePhaseFailed, step, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			var restartedAt time.Time
+			firstWrite, _ := e.onHoldNote(func(n int) {
+				if n == 1 {
+					// Shut down most of the way into the hold.
+					e.advance(testHold - time.Minute)
+					cancel()
+					return
+				}
+				restartedAt = e.clock()
+				e.advance(testHold)
+			})
+			if _, err := e.rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(e.tu)}); err != nil {
+				t.Fatal(err)
+			}
+			if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepPreflight || len(e.recorded()) != 0 {
+				t.Fatalf("after shutdown: phase=%s step=%s writes=%v", u.Status.Phase, nmStep(u), e.recorded())
+			}
+			e.reconcile()
+			u := e.get()
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || restartedAt.IsZero() {
+				t.Fatalf("phase=%s restartedAt=%s message=%q", u.Status.Phase, restartedAt, u.Status.Message)
+			}
+			if firstWrite.Before(restartedAt.Add(testHold)) {
+				t.Fatalf("wrote at %s, before the restarted hold ended at %s", firstWrite, restartedAt.Add(testHold))
+			}
+		})
+	}
+}
+
+// A run that never cordoned holds nothing off, and a hold the grant can't
+// outlast by minGrantRemaining stops preflight without waiting.
+func TestNodeMaintenancePostUncordonHoldEdges(t *testing.T) {
+	t.Run("previous run never cordoned", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{})
+		e.previousRun(v1alpha1.TalosUpgradePhaseFailed, v1alpha1.TalosNodeMaintenanceStepMigrateVMIs, nil)
+		_, notes := e.onHoldNote(func(int) {})
+		e.reconcile()
+		if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || *notes != 0 {
+			t.Fatalf("phase=%s notes=%d message=%q", u.Status.Phase, *notes, u.Status.Message)
+		}
+	})
+	t.Run("grant too short", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{})
+		var ar v1alpha1.AccessRequest
+		if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: e.tu.Namespace, Name: e.get().Status.AccessRequestName}, &ar); err != nil {
+			t.Fatal(err)
+		}
+		// The hold ends 14m before the grant does, under minGrantRemaining 15m.
+		expires := ar.Status.ExpiresAt.Time
+		e.advance(expires.Add(-18 * time.Minute).Sub(e.clock()))
+		uncordoned := expires.Add(-14*time.Minute - testHold)
+		e.previousRun(v1alpha1.TalosUpgradePhaseSucceeded, v1alpha1.TalosNodeMaintenanceStepDone, &uncordoned)
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepPreflight ||
+			!strings.Contains(u.Status.Message, "the post-uncordon hold lasts until") || len(e.recorded()) != 0 {
+			t.Fatalf("phase=%s step=%s writes=%v message=%q", u.Status.Phase, nmStep(u), e.recorded(), u.Status.Message)
+		}
+	})
+}
+
+// Preflight requires Restored as well as PreDisruption: the cluster must
+// have recovered from the last disruption before the next one starts.
+func TestNodeMaintenancePreflightRequiresRestored(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.preds[v1alpha1.TalosMaintenanceRestored] = func() *v1alpha1.TalosMaintenancePredicate {
+		return failingPredicate(v1alpha1.TalosMaintenanceRestored, "pending-pods")
+	}
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepPreflight ||
+		!strings.Contains(u.Status.Message, "Restored did not pass before the disruption") || len(e.recorded()) != 0 {
+		t.Fatalf("phase=%s step=%s writes=%v message=%q", u.Status.Phase, nmStep(u), e.recorded(), u.Status.Message)
+	}
+}
