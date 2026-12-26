@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/axolotlcloud/jita/internal/redact"
 )
 
 // EventKind says what happened to a request.
@@ -192,7 +194,7 @@ func (d *Dispatcher) run() {
 			}
 			d.report(n.Name(), ev.Kind, err)
 			if err != nil {
-				d.log.Error("notification failed", "notifier", n.Name(), "event", ev.Kind, "request", ev.Name, "error", err.Error())
+				d.log.Error("notification failed", "notifier", n.Name(), "event", ev.Kind, "request", ev.Name, "error", redact.Reason(err))
 			}
 		}
 		cancel()

@@ -27,6 +27,7 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/internal/redact"
 )
 
 //go:embed templates static
@@ -249,7 +250,7 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 				if err, ok := v.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 					panic(v)
 				}
-				s.log.Error("panic serving request", "path", r.URL.Path, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+				s.log.Error("panic serving request", "path", r.URL.Path, "panic", redact.PanicValue(v), "stack", string(debug.Stack()))
 				http.Error(w, "internal error", http.StatusInternalServerError)
 			}
 		}()
@@ -354,7 +355,7 @@ func (s *Server) approver(h func(http.ResponseWriter, *http.Request, *viewer)) h
 			ac, err = s.catalog(r.Context())
 		}
 		if err != nil {
-			s.log.Error("read AccessCatalog", "error", err.Error())
+			s.log.Error("read AccessCatalog", "error", redact.Reason(err))
 			s.renderError(w, r, http.StatusServiceUnavailable, "Catalog unavailable", "jita can't read the AccessCatalog right now, so it can't check who may approve. Try again shortly.")
 			return
 		}
@@ -414,7 +415,7 @@ func (s *Server) catalogAPI(ctx context.Context) (*v1alpha1.AccessCatalog, error
 func (s *Server) accessProviders(ctx context.Context) map[string]*v1alpha1.AccessProvider {
 	var list v1alpha1.AccessProviderList
 	if err := s.store.Cache.List(ctx, &list); err != nil {
-		s.log.Warn("list AccessProviders", "error", err.Error())
+		s.log.Warn("list AccessProviders", "error", redact.Reason(err))
 		return nil
 	}
 	out := make(map[string]*v1alpha1.AccessProvider, len(list.Items))

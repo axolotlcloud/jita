@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -34,12 +36,13 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/internal/web"
 )
 
 func main() {
 	if err := run(); err != nil {
-		slog.Error("jita-web stopped", "error", err.Error())
+		slog.Error("jita-web stopped", "error", redact.Message("jita-web", "", err))
 		os.Exit(1)
 	}
 }
@@ -67,12 +70,17 @@ func run() error {
 	if err := level.UnmarshalText([]byte(logLevel)); err != nil {
 		return fmt.Errorf("parse --log-level: %w", err)
 	}
-	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	// redact.ReplaceAttr logs every error-typed attribute as redact.Reason
+	// and withholds panic values; redact.Logger also caps klog below V(6)
+	// body tracing for controller-runtime and client-go.
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level, ReplaceAttr: redact.ReplaceAttr}))
 	slog.SetDefault(log)
-	ctrl.SetLogger(logr.FromSlogHandler(log.Handler()))
-	// client-go's leader election logs through klog; keep those lines in the
-	// same JSON stream.
-	klog.SetLogger(logr.FromSlogHandler(log.With("component", "client-go").Handler()))
+	ctrl.SetLogger(redact.Logger(logr.FromSlogHandler(log.Handler())))
+	// Route klog (client-go leader election and exec credential refresh)
+	// through a fixed-text sink so preformatted dependency errors cannot leak.
+	klog.SetLogger(redact.DependencyLogger(logr.FromSlogHandler(log.With("component", "client-go").Handler())))
+	stdlog.SetOutput(redact.StdlibWriter(ctrl.Log.WithName("stdlib")))
+	stdlog.SetFlags(0)
 
 	cfg, err := web.LoadConfig(configPath)
 	if err != nil {
@@ -97,6 +105,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load Kubernetes configuration: %w", err)
 	}
+	// Kubernetes API Warning headers can quote admission input.
+	warningHandler := redact.WarningHandler{Logger: ctrl.Log.WithName("client-go")}
+	rest.SetDefaultWarningHandlerWithContext(warningHandler)
+	restCfg.WarningHandlerWithContext = warningHandler
 	kubeClient, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
 		return fmt.Errorf("create Kubernetes authentication client: %w", err)
@@ -202,7 +214,7 @@ func run() error {
 			Discover(context.Context, func(error)) error
 		}) {
 			_ = auth.Discover(ctx, func(err error) {
-				log.Warn("OIDC discovery failed; retrying", "source", source, "error", err.Error())
+				log.Warn("OIDC discovery failed; retrying", "source", source, "error", redact.Reason(err))
 			})
 		}(name, a)
 	}
@@ -261,7 +273,7 @@ func run() error {
 	defer cancelHTTP()
 	cancelBase()
 	if err := httpSrv.Shutdown(httpShutdownCtx); err != nil {
-		log.Warn("HTTP shutdown", "error", err.Error())
+		log.Warn("HTTP shutdown", "error", redact.Reason(err))
 	}
 	if metricsSrv != nil {
 		_ = metricsSrv.Shutdown(httpShutdownCtx)

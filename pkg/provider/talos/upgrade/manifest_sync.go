@@ -585,11 +585,11 @@ func verifyShippedAdmissionPolicy(ctx context.Context, providerCfg *rest.Config,
 	}
 	policy, err := provCS.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("required ValidatingAdmissionPolicy %q is unavailable: %w", name, err)
+		return fmt.Errorf("required ValidatingAdmissionPolicy %q is unavailable: %w", name, sourceErrorsFrom(ctx).record(err))
 	}
 	binding, err := provCS.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("required ValidatingAdmissionPolicyBinding %q is unavailable: %w", name, err)
+		return fmt.Errorf("required ValidatingAdmissionPolicyBinding %q is unavailable: %w", name, sourceErrorsFrom(ctx).record(err))
 	}
 	return matchShippedPolicy(name, policy, binding)
 }

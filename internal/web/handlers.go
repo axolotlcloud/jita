@@ -1,7 +1,6 @@
 package web
 
 import (
-	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -16,6 +15,7 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
@@ -46,7 +46,7 @@ func (s *Server) canViewGrant(v *viewer, grant string, now time.Time) bool {
 func (s *Server) listPage(w http.ResponseWriter, r *http.Request, v *viewer, title, nav string) (*pageData, []v1alpha1.AccessRequest, map[string]*v1alpha1.AccessProvider, bool) {
 	allItems, err := s.listRequests(r.Context())
 	if err != nil {
-		s.log.Error("list AccessRequests", "error", err.Error())
+		s.log.Error("list AccessRequests", "error", redact.Reason(err))
 		s.renderError(w, r, http.StatusServiceUnavailable, "Requests unavailable", "jita can't read access requests right now. Try again shortly.")
 		return nil, nil, nil, false
 	}
@@ -249,7 +249,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 			s.notFound(w, r)
 			return
 		}
-		s.log.Error("read AccessRequest", "request", name, "error", err.Error())
+		s.log.Error("read AccessRequest", "request", name, "error", redact.Reason(err))
 		s.renderError(w, r, http.StatusServiceUnavailable, "Request unavailable", "jita can't read this request right now. Try again shortly.")
 		return
 	}
@@ -274,7 +274,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 	if found && grant.Provider != "" {
 		ap, err := s.accessProviderAPI(r.Context(), grant.Provider)
 		if err != nil && !apierrors.IsNotFound(err) {
-			s.log.Error("read AccessProvider", "provider", grant.Provider, "error", err.Error())
+			s.log.Error("read AccessProvider", "provider", grant.Provider, "error", redact.Reason(err))
 			s.renderError(w, r, http.StatusServiceUnavailable, "Provider unavailable", "jita can't read the grant's AccessProvider right now. Try again shortly.")
 			return
 		}
@@ -373,12 +373,12 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 	// published evidence was checked against the confirmation form.
 	if err := s.store.Writer.Status().Update(r.Context(), &ar); err != nil {
 		s.metrics.decisions.WithLabelValues(action, "error").Inc()
-		s.log.Warn("decision failed", append(logAttrs, "error", err.Error())...)
+		s.log.Warn("decision failed", append(logAttrs, "error", redact.Reason(err))...)
 		switch {
 		case apierrors.IsConflict(err):
 			s.conflict(w, r, action, &rv, "Someone else changed this request while you were looking at it.")
 		case apierrors.IsForbidden(err) || apierrors.IsInvalid(err):
-			s.renderError(w, r, http.StatusForbidden, "Not allowed", "The cluster refused this decision: "+notify.Clean(admissionMessage(err), 300))
+			s.renderError(w, r, http.StatusForbidden, "Not allowed", "The cluster refused this decision ("+redact.Reason(err)+").")
 		default:
 			s.renderError(w, r, http.StatusServiceUnavailable, "Couldn't save", "jita couldn't save your decision. Try again.")
 		}
@@ -395,15 +395,6 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request, v *viewer)
 		target = "/active"
 	}
 	http.Redirect(w, r, target+"?done="+action+"&r="+url.QueryEscape(ar.Name), http.StatusSeeOther) //nolint:gosec // target is one of three fixed local paths.
-}
-
-// admissionMessage returns the API server's reason for refusing a write.
-func admissionMessage(err error) string {
-	var se apierrors.APIStatus
-	if errors.As(err, &se) {
-		return se.Status().Message
-	}
-	return "unknown reason"
 }
 
 func (s *Server) renderConfirm(w http.ResponseWriter, r *http.Request, v *viewer, status int, c *confirmView) {

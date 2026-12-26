@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	stdlog "log"
 	"os"
 	"slices"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -21,6 +24,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
@@ -116,8 +120,25 @@ func main() {
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
-	setupLog := ctrl.Log.WithName("setup")
+	// Every log line from controllers, client-go, and controller-runtime goes
+	// through redact.Logger, which logs errors as redact.Reason, withholds
+	// panic values, and caps klog below V(6) body tracing. Flag/config setup
+	// before touching Kubernetes keeps baseLog; manager creation and runtime
+	// use the redacted logger.
+	baseLog := zap.New(zap.UseFlagOptions(&zapOpts))
+	ctrl.SetLogger(redact.Logger(baseLog))
+	// Route klog (client-go, including exec credential refresh klog.Errorf)
+	// through a fixed-text sink so preformatted dependency errors cannot leak.
+	klog.SetLogger(redact.DependencyLogger(baseLog.WithName("client-go")))
+	// Dependencies such as go-retry print errors through the standard
+	// library logger as free text.
+	stdlog.SetOutput(redact.StdlibWriter(ctrl.Log.WithName("stdlib")))
+	stdlog.SetFlags(0)
+	// Kubernetes API Warning headers can quote admission input.
+	warningHandler := redact.WarningHandler{Logger: ctrl.Log.WithName("client-go")}
+	rest.SetDefaultWarningHandlerWithContext(warningHandler)
+	setupLog := baseLog.WithName("setup")
+	runLog := ctrl.Log.WithName("setup")
 
 	providers, names, err := buildProviders(providerFlag, providerOptions{
 		talos: talosprovider.Options{
@@ -161,7 +182,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restCfg := ctrl.GetConfigOrDie()
+	// controller-runtime installs its own warning logger when none is set.
+	restCfg.WarningHandlerWithContext = warningHandler
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Cache:                  controller.CacheOptions(namespace, providers...),
 		HealthProbeBindAddress: probeAddr,
@@ -174,7 +198,7 @@ func main() {
 		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
-		setupLog.Error(err, "create manager")
+		runLog.Error(err, "create manager")
 		os.Exit(1)
 	}
 
@@ -249,7 +273,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("starting jita-controller",
+	runLog.Info("starting jita-controller",
 		"providers", strings.Join(names, ","),
 		"namespace", namespace,
 		"leaderElect", leaderElect,
@@ -259,7 +283,7 @@ func main() {
 		"pendingTimeout", pendingTimeout.String(),
 	)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
-		setupLog.Error(err, "run manager")
+		runLog.Error(err, "run manager")
 		os.Exit(1)
 	}
 }

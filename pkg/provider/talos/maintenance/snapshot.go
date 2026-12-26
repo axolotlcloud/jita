@@ -111,6 +111,9 @@ type snapshot struct {
 	t        Target
 	evalTime time.Time
 	abortErr error
+	// sourceErrs records every error a data source returned, for gate
+	// message publication.
+	sourceErrs *sourceErrors
 	// validUntil is when the oldest input read so far exceeds its freshness
 	// limit. Kubernetes and Talos reads count as observed at evalTime.
 	validUntil time.Time
@@ -145,16 +148,18 @@ func newSnapshot(ctx context.Context, cfg Config, src Sources, t Target) *snapsh
 }
 
 func newSnapshotState(ctx context.Context, cfg Config, src Sources, t Target) *snapshot {
+	rec := &sourceErrors{}
 	return &snapshot{
-		ctx:      ctx,
-		cfg:      cfg,
-		src:      src,
-		t:        t,
-		evalTime: src.now(),
-		prom:     map[string]*loaded[[]Sample]{},
-		lists:    map[string]*loaded[[]unstructured.Unstructured]{},
-		rsByNS:   map[string]*loaded[[]appsv1.ReplicaSet]{},
-		esByRef:  map[ObjectRef]*loaded[[]discoveryv1.EndpointSlice]{},
+		ctx:        ctx,
+		cfg:        cfg,
+		src:        recordingSources(src, rec),
+		sourceErrs: rec,
+		t:          t,
+		evalTime:   src.now(),
+		prom:       map[string]*loaded[[]Sample]{},
+		lists:      map[string]*loaded[[]unstructured.Unstructured]{},
+		rsByNS:     map[string]*loaded[[]appsv1.ReplicaSet]{},
+		esByRef:    map[ObjectRef]*loaded[[]discoveryv1.EndpointSlice]{},
 	}
 }
 

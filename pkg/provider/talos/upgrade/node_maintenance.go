@@ -127,7 +127,7 @@ func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.Talo
 			if ctx.Err() != nil {
 				return ctrl.Result{}, errControllerStopping
 			}
-			msg = "node maintenance refused: " + err.Error()
+			msg = "node maintenance refused: " + policyText(ctx, "admission check", err)
 		}
 	}
 	if ctx.Err() != nil {

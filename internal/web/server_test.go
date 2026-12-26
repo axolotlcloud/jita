@@ -2388,8 +2388,11 @@ func TestGrantUnavailableAndTargetDisplayName(t *testing.T) {
 	if !strings.Contains(body, "<dt>Namespace</dt>") {
 		t.Fatalf("detail page doesn't show target displayName 'Namespace': %s", body)
 	}
-	if !strings.Contains(body, "This grant is unavailable") || !strings.Contains(body, "clusterRole is required") {
+	if !strings.Contains(body, "This grant is unavailable") || !strings.Contains(body, "InvalidConfig") {
 		t.Fatalf("detail page doesn't explain unavailable grant: %s", body)
+	}
+	if strings.Contains(body, "clusterRole is required") {
+		t.Fatalf("detail page echoed persisted AccessProvider condition message: %s", body)
 	}
 	if strings.Contains(body, "/requests/pod-exec-a1/approve") {
 		t.Fatal("detail page offered approve button for unavailable grant")
@@ -3072,7 +3075,7 @@ func TestTalosUpgradeApprovalUIAndUIDBinding(t *testing.T) {
 		"uid-tu-os-done",
 		"kubelet crashloop after v1.11.0",
 		"rollback cp-1 after regression",
-		"unhealthy: kubelet failed",
+		"unhealthy (details withheld)",
 		"Ready=False",
 		"2/3 voting members healthy without cp-1",
 		"Other node cp-2 (10.0.0.2:50000)",
@@ -3261,8 +3264,8 @@ func TestTalosRollbackApprovalIdentityAndLineageGuards(t *testing.T) {
 
 	// Mismatched node identity blocks approval (409).
 	mismatchDetail := e.get("/requests/talos-req-rb-g", erin).Body.String()
-	if !strings.Contains(mismatchDetail, "nodeIdentity") {
-		t.Fatalf("expected nodeIdentity mismatch error on detail page, got:\n%s", mismatchDetail)
+	if !strings.Contains(mismatchDetail, "Rollback target validation failed") {
+		t.Fatalf("expected Rollback target validation error on detail page, got:\n%s", mismatchDetail)
 	}
 	if rr := e.post("/requests/talos-req-rb-g/approve", erin, confirmed(erin)); rr.Code != http.StatusConflict {
 		t.Fatalf("approve Rollback with mismatched nodeIdentity = %d, want 409", rr.Code)

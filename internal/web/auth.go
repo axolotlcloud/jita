@@ -18,6 +18,7 @@ import (
 
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/internal/redact"
 )
 
 // idClaims are the verified claims jita-web uses from an ID token.
@@ -481,8 +482,8 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		fail("bad_issuer", "Sign-in failed", "The authorization response is missing the expected issuer parameter.")
 		return
 	}
-	if e := q.Get("error"); e != "" {
-		fail("provider_error", "Sign-in didn't finish", "The identity provider returned: "+notify.Clean(e, 64)+".")
+	if q.Get("error") != "" {
+		fail("provider_error", "Sign-in didn't finish", "The identity provider returned an error. Start again.")
 		return
 	}
 	// Only failed code exchanges take tokens, so successful sign-ins are
@@ -496,7 +497,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	claims, err := auth.Exchange(r.Context(), q.Get("code"), st.Verifier)
 	if err != nil {
 		s.callbackLimiter.allow(key)
-		s.log.Warn("ID token exchange failed", "source", pathSource, "error", err.Error())
+		s.log.Warn("ID token exchange failed", "source", pathSource, "error", redact.Reason(err))
 		fail("exchange_failed", "Sign-in failed", "jita couldn't verify your sign-in with the identity provider. Start again.")
 		return
 	}
@@ -530,7 +531,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	// notValues, and maxAge claims. Fail closed if the catalog can't be read.
 	ac, err := s.catalogAPI(r.Context())
 	if err != nil {
-		s.log.Warn("read AccessCatalog on sign-in", "source", pathSource, "error", err.Error())
+		s.log.Warn("read AccessCatalog on sign-in", "source", pathSource, "error", redact.Reason(err))
 		s.metrics.signIns.WithLabelValues("catalog_unavailable").Inc()
 		s.renderError(w, r, http.StatusServiceUnavailable, "Sign-in is unavailable", "jita can't read the access catalog right now. Try again shortly.")
 		return

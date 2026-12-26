@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -28,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/redact"
 )
 
 var testNow = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
@@ -630,6 +632,18 @@ func failingGates(p v1alpha1.TalosMaintenancePredicate) []string {
 	return out
 }
 
+// expectNoCanary fails if any gate message in st contains canary.
+func expectNoCanary(t *testing.T, st *v1alpha1.TalosMaintenanceStatus, canary string) {
+	t.Helper()
+	for _, p := range st.Predicates {
+		for _, g := range p.Gates {
+			if strings.Contains(g.Message, canary) {
+				t.Fatalf("gate %s/%s message %q publishes source error text", p.Name, g.Name, g.Message)
+			}
+		}
+	}
+}
+
 func expectGate(t *testing.T, st *v1alpha1.TalosMaintenanceStatus, pred v1alpha1.TalosMaintenancePredicateName, name string,
 	want v1alpha1.TalosMaintenanceGateResult, msgContains string) {
 	t.Helper()
@@ -820,10 +834,11 @@ func TestEvaluatePrometheusFreshnessAndErrorsAreUnknown(t *testing.T) {
 	})
 	t.Run("query error", func(t *testing.T) {
 		f := newFixture()
-		f.prom.errs[cq("ceph_osd_up")] = errors.New("proxy: 503")
+		f.prom.errs[cq("ceph_osd_up")] = errors.New("proxy: 503 CANARY-PROM")
 		st := f.run(t)
-		expectGate(t, st, pre, "ceph-osds", v1alpha1.TalosGateUnknown, "503")
-		expectGate(t, st, window, "ceph-osds-window", v1alpha1.TalosGateUnknown, "503")
+		expectGate(t, st, pre, "ceph-osds", v1alpha1.TalosGateUnknown, redact.Withheld)
+		expectGate(t, st, window, "ceph-osds-window", v1alpha1.TalosGateUnknown, redact.Withheld)
+		expectNoCanary(t, st, "CANARY-PROM")
 	})
 	t.Run("stale memory", func(t *testing.T) {
 		f := newFixture()
@@ -1190,6 +1205,17 @@ func TestEvaluateEtcdAndAPIServerIdentity(t *testing.T) {
 		f.talos.all.Endpoints[0].MemberError = "unavailable"
 		expectGate(t, f.run(t), pre, "etcd-members", v1alpha1.TalosGateFail, "member list failed")
 	})
+	t.Run("single-token member and status errors are withheld", func(t *testing.T) {
+		f := newFixture()
+		f.talos.all.Endpoints[0].MemberListOK = false
+		f.talos.all.Endpoints[0].MemberError = "CANARY_TOKEN_MEMBER"
+		f.talos.all.Endpoints[1].StatusOK = false
+		f.talos.all.Endpoints[1].StatusError = "CANARY_TOKEN_STATUS"
+		st := f.run(t)
+		expectGate(t, st, pre, "etcd-members", v1alpha1.TalosGateFail, redact.Withheld)
+		expectNoCanary(t, st, "CANARY_TOKEN_MEMBER")
+		expectNoCanary(t, st, "CANARY_TOKEN_STATUS")
+	})
 	t.Run("mismatched endpoint to member identity fails", func(t *testing.T) {
 		f := newFixture()
 		// Endpoint 10.0.0.1:50000 (approved as cp-1) answers with member ID 3 (cp-3).
@@ -1221,15 +1247,18 @@ func TestEvaluateEtcdAndAPIServerIdentity(t *testing.T) {
 	})
 	t.Run("alarm query error", func(t *testing.T) {
 		f := newFixture()
-		f.talos.alarmsErr = errors.New("unavailable")
-		expectGate(t, f.run(t), pre, "etcd-alarms", v1alpha1.TalosGateUnknown, "unavailable")
+		f.talos.alarmsErr = errors.New("unavailable CANARY-ALARMS")
+		st := f.run(t)
+		expectGate(t, st, pre, "etcd-alarms", v1alpha1.TalosGateUnknown, redact.Withheld)
+		expectNoCanary(t, st, "CANARY-ALARMS")
 	})
 	t.Run("talos unreachable", func(t *testing.T) {
 		f := newFixture()
-		f.talos.etcdErr = errors.New("dial timeout")
+		f.talos.etcdErr = errors.New("dial timeout CANARY-ETCD")
 		st := f.run(t)
-		expectGate(t, st, pre, "etcd-members", v1alpha1.TalosGateUnknown, "dial timeout")
-		expectGate(t, st, safe, "etcd-members", v1alpha1.TalosGateUnknown, "dial timeout")
+		expectGate(t, st, pre, "etcd-members", v1alpha1.TalosGateUnknown, redact.Withheld)
+		expectGate(t, st, safe, "etcd-members", v1alpha1.TalosGateUnknown, redact.Withheld)
+		expectNoCanary(t, st, "CANARY-ETCD")
 	})
 }
 
@@ -1440,8 +1469,15 @@ func TestEvaluateClusterGates(t *testing.T) {
 	})
 	t.Run("kubelet log probe fails", func(t *testing.T) {
 		f := newFixture()
-		f.logs.err = errors.New("x509: certificate signed by unknown authority")
-		expectGate(t, f.run(t), safe, "target-kubelet-tls", v1alpha1.TalosGateFail, "x509")
+		f.logs.err = errors.New("x509: certificate signed by unknown authority CANARY-LOGS")
+		st := f.run(t)
+		expectGate(t, st, safe, "target-kubelet-tls", v1alpha1.TalosGateFail, "reading logs of kube-system/")
+		expectNoCanary(t, st, "CANARY-LOGS")
+	})
+	t.Run("kubelet log probe TLS failure keeps its category", func(t *testing.T) {
+		f := newFixture()
+		f.logs.err = fmt.Errorf("get logs: %w", x509.UnknownAuthorityError{})
+		expectGate(t, f.run(t), safe, "target-kubelet-tls", v1alpha1.TalosGateFail, "TLS certificate error")
 	})
 	t.Run("pending CSR from the target", func(t *testing.T) {
 		f := newFixture()

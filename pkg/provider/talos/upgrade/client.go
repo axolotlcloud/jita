@@ -1988,9 +1988,7 @@ func (c *liveClient) UpgradeK8s(ctx context.Context, req UpgradeK8sRequest) (str
 
 	var logBuf bytes.Buffer
 	logWriter := &boundedBuffer{buf: &logBuf, limit: maxStatusSummaryBytes * 4}
-	logf := func(format string, args ...any) {
-		_, _ = fmt.Fprintf(logWriter, format+"\n", args...)
-	}
+	logf := summaryLogf(func(line string) { _, _ = logWriter.Write([]byte(line)) })
 
 	// 4. Shared read-only node rediscovery, Talos version compatibility,
 	// and readiness checks using only resources accessible to os:reader.

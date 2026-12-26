@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
@@ -165,6 +166,9 @@ type Reconciler struct {
 	NodeMaintenance bool
 	// publishHook runs before a maintenance result is published (tests).
 	publishHook func(context.Context) error
+	// sourceErrorHook sees each Talos client error a Reconcile records
+	// (tests).
+	sourceErrorHook func(error)
 
 	mu                 sync.Mutex
 	active             map[cancelKey]context.CancelFunc
@@ -286,10 +290,14 @@ func (r *Reconciler) checkK8sNodes() bool {
 }
 
 func (r *Reconciler) reader() client.Reader {
+	inner := client.Reader(r.Client)
 	if r.APIReader != nil {
-		return r.APIReader
+		inner = r.APIReader
 	}
-	return r.Client
+	if inner == nil {
+		return nil
+	}
+	return recordingReader{inner: inner}
 }
 
 // Cancel marks a specific (TalosUpgrade UID, AccessRequest UID) binding as
@@ -721,6 +729,7 @@ func (r *Reconciler) loadUpgrade(ctx context.Context, req ctrl.Request) (*v1alph
 }
 
 func (r *Reconciler) reconcileWriteOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	ctx = r.withSourceErrors(ctx)
 	u, err := r.loadUpgrade(ctx, req)
 	if err != nil || u == nil || isMaintenanceCheck(u) {
 		return ctrl.Result{}, err
@@ -738,6 +747,7 @@ func stoppingIsQuiet(res ctrl.Result, err error) (ctrl.Result, error) {
 }
 
 func (r *Reconciler) reconcileMaintenanceOnly(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	ctx = r.withSourceErrors(ctx)
 	u, err := r.loadUpgrade(ctx, req)
 	if err != nil || u == nil || !isMaintenanceCheck(u) {
 		return ctrl.Result{}, err
@@ -768,6 +778,7 @@ func (r *Reconciler) mapAccessRequest(_ context.Context, obj client.Object) []re
 // gates, bounded execution, and terminal status reporting. It reads the object
 // once and routes it by class like the two registered workers do.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	ctx = r.withSourceErrors(ctx)
 	u, err := r.loadUpgrade(ctx, req)
 	if err != nil || u == nil {
 		return ctrl.Result{}, err
@@ -887,7 +898,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 			}
 			if u.Status.Phase == "" {
 				u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
-				u.Status.Message = err.Error()
+				u.Status.Message = policyText(ctx, "authorization", err)
 				if pErr := r.persistStatus(ctx, &u); pErr != nil {
 					if errors.Is(pErr, errAlreadyTerminal) {
 						r.clearUpgradeState(u.UID, u.Status.AccessRequestUID)
@@ -912,7 +923,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 					}
 					deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
 					if evaluateResumeCutoff(r.now(), deadline, grantExpiry) == resumeCutoffWaitDeadline {
-						msg := r.resumeDeadlineFailedMessage(&u.Status.Nodes[idx], deadline, nil)
+						msg := r.resumeDeadlineFailedMessage(ctx, &u.Status.Nodes[idx], deadline, nil)
 						u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 						u.Status.Nodes[idx].Message = msg
 						logger.Info("failing TalosUpgrade after verification wait deadline passed before grant expiry",
@@ -929,8 +940,8 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 					}
 				}
 			}
-			logger.Info("cancelling TalosUpgrade", "reason", err.Error())
-			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, err.Error()); fErr != nil {
+			logger.Info("cancelling TalosUpgrade", "reason", policyText(ctx, "authorization", err))
+			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, policyText(ctx, "authorization", err)); fErr != nil {
 				if errors.Is(fErr, errStaleStatusWrite) {
 					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 				}
@@ -938,8 +949,8 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 			}
 			return ctrl.Result{}, nil
 		case errors.Is(err, errValidationFailed):
-			logger.Info("failing TalosUpgrade authorization", "reason", err.Error())
-			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, err.Error()); fErr != nil {
+			logger.Info("failing TalosUpgrade authorization", "reason", policyText(ctx, "authorization", err))
+			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, policyText(ctx, "authorization", err)); fErr != nil {
 				if errors.Is(fErr, errStaleStatusWrite) {
 					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 				}
@@ -962,12 +973,12 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 				return ctrl.Result{}, errControllerStopping
 			}
 			if errors.Is(err, errAnotherUpgradeActive) {
-				logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", err.Error())
+				logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", policyText(ctx, "mutual exclusion", err))
 				return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
 			}
 			if errors.Is(err, errMaintenanceCordonHeld) {
-				logger.Info("failing TalosUpgrade on a maintenance cordon marker", "reason", err.Error())
-				if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, err.Error()); fErr != nil {
+				logger.Info("failing TalosUpgrade on a maintenance cordon marker", "reason", failureText(ctx, "maintenance cordon check", "", err))
+				if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, failureText(ctx, "maintenance cordon check", "", err)); fErr != nil {
 					if errors.Is(fErr, errStaleStatusWrite) {
 						return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 					}
@@ -1081,7 +1092,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		// manager shutdown or lost leadership, not a revocation (which cancels
 		// only opCtx): write no terminal status and touch no finalizer.
 		if ctx.Err() != nil {
-			logger.Info("controller stopping; leaving TalosUpgrade for the next leader", "reason", execErr.Error())
+			logger.Info("controller stopping; leaving TalosUpgrade for the next leader", "reason", redact.Reason(execErr))
 			return ctrl.Result{}, errControllerStopping
 		}
 		if errors.Is(execErr, errAlreadyTerminal) {
@@ -1098,11 +1109,11 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
 		}
 		if errors.Is(execErr, errAnotherUpgradeActive) {
-			logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", execErr.Error())
+			logger.Info("requeueing TalosUpgrade due to mutual exclusion", "reason", policyText(ctx, "mutual exclusion", execErr))
 			return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
 		}
 		if errors.Is(execErr, errRequestCancelled) || r.isCancelled(u.UID, auth.request.UID) || errors.Is(execErr, context.Canceled) {
-			if err := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, execErr.Error()); err != nil {
+			if err := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, cancelledText(ctx, &u, execErr)); err != nil {
 				if errors.Is(err, errStaleStatusWrite) {
 					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 				}
@@ -1110,7 +1121,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 			}
 			return ctrl.Result{}, nil
 		}
-		if err := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, execErr.Error()); err != nil {
+		if err := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, terminalFailureText(ctx, &u, execErr)); err != nil {
 			if errors.Is(err, errStaleStatusWrite) {
 				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 			}
@@ -1738,9 +1749,9 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			if errors.Is(err, errRequestCancelled) {
 				return err
 			}
-			r.setPreFlightCondition(u, false, err.Error())
+			r.setPreFlightCondition(u, false, failureText(ctx, "pre-flight cluster health check", nodeName, err))
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
+			u.Status.Nodes[i].Message = failureText(ctx, "pre-flight cluster health check", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 
@@ -1751,16 +1762,16 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			if errors.Is(err, errRequestCancelled) {
 				return err
 			}
-			r.setPreFlightCondition(u, false, err.Error())
+			r.setPreFlightCondition(u, false, failureText(ctx, "read Talos version", nodeName, err))
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
+			u.Status.Nodes[i].Message = failureText(ctx, "read Talos version", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 		currentVer, err := talos.ParseSemver(currentRaw)
 		if err != nil {
-			r.setPreFlightCondition(u, false, err.Error())
+			r.setPreFlightCondition(u, false, failureText(ctx, "parse current Talos version", nodeName, err))
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = fmt.Sprintf("parse current version %q: %v", currentRaw, err)
+			u.Status.Nodes[i].Message = failureText(ctx, "parse current Talos version", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 		if u.Status.CurrentVersion == "" {
@@ -1794,9 +1805,9 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 			if errors.Is(err, errRequestCancelled) {
 				return err
 			}
-			r.setPreFlightCondition(u, false, err.Error())
+			r.setPreFlightCondition(u, false, failureText(ctx, "read boot proof", nodeName, err))
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
+			u.Status.Nodes[i].Message = failureText(ctx, "read boot proof", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 		if preProof.Identity == "" {
@@ -1882,7 +1893,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 				return err
 			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
+			u.Status.Nodes[i].Message = failureText(ctx, "UpgradeOS RPC", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 
@@ -1897,7 +1908,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 				return err
 			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
+			u.Status.Nodes[i].Message = failureText(ctx, "post-upgrade verification", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 
@@ -1964,7 +1975,7 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 				return err
 			}
 			u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[idx].Message = err.Error()
+			u.Status.Nodes[idx].Message = failureText(ctx, "post-operation verification", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 		done := metav1.NewTime(r.now())
@@ -2117,21 +2128,22 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	msg := r.resumeDeadlineFailedMessage(&u.Status.Nodes[idx], deadline, lastErr)
+	msg := r.resumeDeadlineFailedMessage(ctx, &u.Status.Nodes[idx], deadline, lastErr)
 	u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 	u.Status.Nodes[idx].Message = msg
 	return r.persistFailure(ctx, u, errors.New(msg))
 }
 
-func (r *Reconciler) resumeDeadlineFailedMessage(n *v1alpha1.TalosUpgradeNodeStatus, deadline time.Time, lastErr error) string {
+func (r *Reconciler) resumeDeadlineFailedMessage(ctx context.Context, n *v1alpha1.TalosUpgradeNodeStatus, deadline time.Time, lastErr error) string {
 	msg := fmt.Sprintf("ambiguous dispatch outcome on node %s (dispatchedAt %s): refusing to replay operation",
 		n.Name, n.DispatchedAt.UTC().Format(time.RFC3339))
 	if lastErr != nil {
-		return truncateMessage(fmt.Sprintf("%s; not verified by %s: %v", msg, deadline.UTC().Format(time.RFC3339), lastErr))
+		detail := failureText(ctx, "post-operation verification", n.Name, lastErr)
+		msg = truncateMessage(fmt.Sprintf("%s; not verified by %s: %s", msg, deadline.UTC().Format(time.RFC3339), detail))
+	} else if n.PreBootID != "" && !r.now().Before(deadline) {
+		msg = truncateMessage(fmt.Sprintf("%s; wait deadline %s passed", msg, deadline.UTC().Format(time.RFC3339)))
 	}
-	if n.PreBootID != "" && !r.now().Before(deadline) {
-		return truncateMessage(fmt.Sprintf("%s; wait deadline %s passed", msg, deadline.UTC().Format(time.RFC3339)))
-	}
+	sourceErrorsFrom(ctx).markPublished(msg)
 	return msg
 }
 
@@ -2177,9 +2189,9 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			if errors.Is(err, errRequestCancelled) {
 				return err
 			}
-			r.setPreFlightCondition(u, false, err.Error())
+			r.setPreFlightCondition(u, false, failureText(ctx, "pre-flight cluster health check", nodeName, err))
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
+			u.Status.Nodes[i].Message = failureText(ctx, "pre-flight cluster health check", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 
@@ -2189,9 +2201,9 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 			if errors.Is(err, errRequestCancelled) {
 				return err
 			}
-			r.setPreFlightCondition(u, false, err.Error())
+			r.setPreFlightCondition(u, false, failureText(ctx, "read boot proof", nodeName, err))
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
+			u.Status.Nodes[i].Message = failureText(ctx, "read boot proof", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 		if preProof.HardwareUUID == "" {
@@ -2256,7 +2268,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 				return err
 			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
+			u.Status.Nodes[i].Message = failureText(ctx, "Reboot RPC", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 
@@ -2271,7 +2283,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 				return err
 			}
 			u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[i].Message = err.Error()
+			u.Status.Nodes[i].Message = failureText(ctx, "post-reboot verification", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 
@@ -2319,7 +2331,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 		if errors.Is(err, errRequestCancelled) {
 			return err
 		}
-		r.setPreFlightCondition(u, false, err.Error())
+		r.setPreFlightCondition(u, false, failureText(ctx, "pre-flight cluster health check", "", err))
 		return r.persistFailure(ctx, u, err)
 	}
 	r.setPreFlightCondition(u, true, "cluster pre-flight healthy")
@@ -2414,7 +2426,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 		u.Status.CurrentVersion = fromVer
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].FromVersion = fromVer
-		u.Status.Nodes[0].Message = err.Error()
+		u.Status.Nodes[0].Message = failureText(ctx, "UpgradeK8s", nodeName, err)
 		return r.persistFailure(ctx, u, err)
 	}
 
@@ -2434,7 +2446,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 				return err
 			}
 			u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[0].Message = err.Error()
+			u.Status.Nodes[0].Message = failureText(ctx, "post-upgrade authorization check", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 		if err := r.checkClusterHealth(ctx, u, postAuth); err != nil {
@@ -2443,7 +2455,7 @@ func (r *Reconciler) executeUpgradeK8s(ctx context.Context, u *v1alpha1.TalosUpg
 				return err
 			}
 			u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-			u.Status.Nodes[0].Message = err.Error()
+			u.Status.Nodes[0].Message = failureText(ctx, "post-upgrade cluster health check", nodeName, err)
 			return r.persistFailure(ctx, u, err)
 		}
 	}
@@ -2544,7 +2556,7 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 
 	maxBytes := liveAuth.cfg.EffectiveMaxSnapshotBytes()
 	cn := r.commonName(u, liveAuth.request.UID, "etcd-snapshot")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleEtcdBackup, cn, liveAuth.expiresAt, []string{endpoint}, liveAuth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleEtcdBackup, cn, liveAuth.expiresAt, []string{endpoint}, liveAuth.cfg.ServerCAPEM())
 	if err != nil {
 		err = r.classifyDeadlineErr(u, liveAuth.expiresAt, err)
 		if pErr := clearSnapshotFence("EtcdSnapshot RPC was not dispatched"); pErr != nil {
@@ -2554,7 +2566,7 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 			return err
 		}
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = err.Error()
+		u.Status.Nodes[0].Message = failureText(ctx, "create etcd snapshot client", nodeName, err)
 		return r.persistFailure(ctx, u, err)
 	}
 	defer cleanup()
@@ -2596,7 +2608,7 @@ func (r *Reconciler) executeEtcdSnapshot(ctx context.Context, u *v1alpha1.TalosU
 			return fmt.Errorf("%w: %w", errStatusPersist, fetchAuthErr)
 		}
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = fetchAuthErr.Error()
+		u.Status.Nodes[0].Message = policyText(ctx, "etcd snapshot authorization", fetchAuthErr)
 		return r.persistFailure(ctx, u, fetchAuthErr)
 	}
 	if err != nil {
@@ -2765,14 +2777,14 @@ func (r *Reconciler) gatherClearFenceEvidence(
 	if len(etcdEndpoints) > 0 {
 		// Strictly read-only os:reader client dialing only etcd endpoints.
 		etcdCN := r.commonName(u, ar.UID, "clear-fence-evidence-etcd")
-		etcdCli, etcdCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, etcdCN, expiresAt, etcdEndpoints, cfg.ServerCAPEM())
+		etcdCli, etcdCleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, etcdCN, expiresAt, etcdEndpoints, cfg.ServerCAPEM())
 		if err != nil {
 			return nil, fmt.Errorf("create os:reader client for ClearFence etcd evidence: %w", err)
 		}
 		defer etcdCleanup()
 		etcdHealth, etcdErr = etcdCli.EtcdHealth(opCtx, etcdEndpoints)
 		if etcdErr != nil {
-			errStr := "error: " + truncateMessage(etcdErr.Error())
+			errStr := evidenceErrorText(etcdErr)
 			ev.EtcdMembership = errStr
 			ev.EtcdHealth = errStr
 		} else {
@@ -2784,7 +2796,7 @@ func (r *Reconciler) gatherClearFenceEvidence(
 			}
 			healthSummary := fmt.Sprintf("%d/%d healthy", etcdHealth.HealthyMembers, etcdHealth.Members)
 			if len(etcdHealth.Errors) > 0 {
-				healthSummary += "; errors: " + strings.Join(etcdHealth.Errors, "; ")
+				healthSummary += "; errors: " + etcdErrorsText(etcdHealth.Errors)
 			}
 			ev.EtcdHealth = truncateMessage(healthSummary)
 		}
@@ -2831,17 +2843,17 @@ func (r *Reconciler) gatherClearFenceEvidence(
 			ne.Endpoint = ep
 			// Direct target-only os:reader client for this node's probes.
 			nodeCN := r.commonName(u, ar.UID, "clear-fence-evidence")
-			nodeCli, nodeCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, nodeCN, expiresAt, []string{ep}, cfg.ServerCAPEM())
+			nodeCli, nodeCleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, nodeCN, expiresAt, []string{ep}, cfg.ServerCAPEM())
 			if err != nil {
 				return nil, fmt.Errorf("create os:reader client for ClearFence node %s: %w", fn.name, err)
 			}
 			if ver, vErr := nodeCli.NodeVersion(opCtx, ep); vErr != nil {
-				ne.TalosVersion = "error: " + truncateMessage(vErr.Error())
+				ne.TalosVersion = evidenceErrorText(vErr)
 			} else {
 				ne.TalosVersion = ver
 			}
 			if proof, pErr := nodeCli.NodeBootProof(opCtx, ep); pErr != nil {
-				ne.PostBootID = "error: " + truncateMessage(pErr.Error())
+				ne.PostBootID = evidenceErrorText(pErr)
 			} else {
 				ne.PostBootID = proof.BootID
 				identityMismatch := fn.nodeIdentity != "" && proof.Identity != "" && proof.Identity != fn.nodeIdentity
@@ -2863,7 +2875,7 @@ func (r *Reconciler) gatherClearFenceEvidence(
 				}
 			}
 			if sErr := nodeCli.ServicesHealthy(opCtx, ep); sErr != nil {
-				ne.ServiceHealth = "unhealthy: " + truncateMessage(sErr.Error())
+				ne.ServiceHealth = "unhealthy: " + redact.Reason(sErr)
 			} else {
 				ne.ServiceHealth = "healthy"
 			}
@@ -2875,7 +2887,7 @@ func (r *Reconciler) gatherClearFenceEvidence(
 			if etcdErr != nil {
 				ne.EtcdHealth = ev.EtcdHealth
 			} else if epStatus, ok := etcdHealth.EndpointStatus[ne.Endpoint]; ok && epStatus != "" {
-				ne.EtcdHealth = truncateMessage(epStatus)
+				ne.EtcdHealth = etcdEndpointStatusText(epStatus)
 			} else {
 				ne.EtcdHealth = ev.EtcdHealth
 			}
@@ -2885,7 +2897,7 @@ func (r *Reconciler) gatherClearFenceEvidence(
 		}
 
 		if kubeListErr != nil {
-			ne.KubeNodeReady = "error: " + truncateMessage(kubeListErr.Error())
+			ne.KubeNodeReady = evidenceErrorText(kubeListErr)
 		} else if kn, ok := kubeNodesByIP[talos.EndpointHost(ne.Endpoint)]; ok {
 			ne.KubeNodeName = kn.Name
 			ne.KubeNodeReady = string(nodeReadyConditionStatus(kn))
@@ -3154,9 +3166,10 @@ func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.
 
 	versions, err := talos.ValidateRollbackTarget(u, &target, cfg)
 	if err != nil {
+		msg := redact.Message("validate Rollback target", "", err)
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
-		u.Status.Message = truncateMessage(err.Error())
-		r.setPreFlightCondition(u, false, err.Error())
+		u.Status.Message = msg
+		r.setPreFlightCondition(u, false, msg)
 		if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
 			if errors.Is(pErr, errStaleStatusWrite) {
 				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
@@ -3169,12 +3182,13 @@ func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.
 	if lineageErr, apiErr := r.checkRollbackLineage(ctx, u, &target); apiErr != nil {
 		return ctrl.Result{}, apiErr
 	} else if lineageErr != nil {
-		msg := "rollback precondition not met: " + lineageErr.Error()
+		detail := redact.Message("check Rollback boot lineage", "", lineageErr)
+		msg := "rollback precondition not met: " + detail
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 		u.Status.CurrentVersion = versions.TargetVersion.String()
 		u.Status.TargetVersion = versions.FromVersion.String()
 		u.Status.Message = truncateMessage(msg)
-		r.setPreFlightCondition(u, false, lineageErr.Error())
+		r.setPreFlightCondition(u, false, detail)
 		if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
 			if errors.Is(pErr, errStaleStatusWrite) {
 				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
@@ -3189,12 +3203,12 @@ func (r *Reconciler) reconcileRollbackEvidence(ctx context.Context, u *v1alpha1.
 		return ctrl.Result{}, err
 	}
 	if precondErr != nil {
-		msg := "rollback precondition not met: " + precondErr.Error()
+		msg := "rollback precondition not met: " + failureText(ctx, "rollback precondition check", u.Spec.Nodes[0], precondErr)
 		u.Status.Phase = v1alpha1.TalosUpgradePhaseWaitingForApproval
 		u.Status.CurrentVersion = versions.TargetVersion.String()
 		u.Status.TargetVersion = versions.FromVersion.String()
 		u.Status.Message = truncateMessage(msg)
-		r.setPreFlightCondition(u, false, precondErr.Error())
+		r.setPreFlightCondition(u, false, failureText(ctx, "rollback precondition check", u.Spec.Nodes[0], precondErr))
 		if pErr := r.persistStatus(ctx, u); pErr != nil && !errors.Is(pErr, errAlreadyTerminal) {
 			if errors.Is(pErr, errStaleStatusWrite) {
 				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
@@ -3491,7 +3505,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 
 	// Strictly read-only os:reader client dialing only the target node.
 	targetCN := r.commonName(u, ar.UID, "rollback-evidence")
-	targetCli, targetCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, targetCN, expiresAt, []string{targetEndpoint}, cfg.ServerCAPEM())
+	targetCli, targetCleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, targetCN, expiresAt, []string{targetEndpoint}, cfg.ServerCAPEM())
 	if err != nil {
 		return nil, nil, fmt.Errorf("create os:reader client for Rollback evidence: %w", err)
 	}
@@ -3535,13 +3549,13 @@ func (r *Reconciler) gatherRollbackEvidence(
 	// 3. Probe target node's own services for read-only evidence (may be unhealthy).
 	targetServiceHealth := "healthy"
 	if sErr := targetCli.ServicesHealthy(opCtx, targetEndpoint); sErr != nil {
-		targetServiceHealth = "unhealthy: " + truncateMessage(sErr.Error())
+		targetServiceHealth = "unhealthy: " + redact.Reason(sErr)
 	}
 
 	// 4. Verify etcd keeps quorum strictly WITHOUT the target node using an
 	// etcd-only os:reader client so worker peers never receive forwarded etcd RPCs.
 	etcdCN := r.commonName(u, ar.UID, "rollback-evidence-etcd")
-	etcdCli, etcdCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, etcdCN, expiresAt, otherEtcdEndpoints, cfg.ServerCAPEM())
+	etcdCli, etcdCleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, etcdCN, expiresAt, otherEtcdEndpoints, cfg.ServerCAPEM())
 	if err != nil {
 		return nil, nil, fmt.Errorf("create os:reader client for Rollback etcd evidence: %w", err)
 	}
@@ -3585,7 +3599,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 	for _, peerName := range otherNames {
 		peerEP := otherNodes[peerName]
 		peerCN := r.commonName(u, ar.UID, "rollback-evidence")
-		peerCli, peerCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, peerCN, expiresAt, []string{peerEP}, cfg.ServerCAPEM())
+		peerCli, peerCleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, peerCN, expiresAt, []string{peerEP}, cfg.ServerCAPEM())
 		if err != nil {
 			return nil, fmt.Errorf("create os:reader client for Rollback peer %s: %w", peerName, err), nil
 		}
@@ -3604,7 +3618,7 @@ func (r *Reconciler) gatherRollbackEvidence(
 		peerCleanup()
 		if _, isEtcd := otherEtcdSet[peerEP]; isEtcd {
 			if st, ok := otherEtcd.EndpointStatus[peerEP]; ok && st != "" {
-				pe.EtcdHealth = truncateMessage(st)
+				pe.EtcdHealth = etcdEndpointStatusText(st)
 			} else {
 				pe.EtcdHealth = "healthy"
 			}
@@ -3665,7 +3679,7 @@ func (r *Reconciler) checkRollbackClusterHealth(
 	}
 
 	etcdCN := r.commonName(u, auth.request.UID, "rollback-health-etcd")
-	etcdCli, etcdCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, etcdCN, auth.expiresAt, otherEtcdEndpoints, auth.cfg.ServerCAPEM())
+	etcdCli, etcdCleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, etcdCN, auth.expiresAt, otherEtcdEndpoints, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return fmt.Errorf("rollback health etcd check client: %w", err)
 	}
@@ -3682,7 +3696,7 @@ func (r *Reconciler) checkRollbackClusterHealth(
 	for _, peerName := range talos.SortedEndpointNames(otherNodes) {
 		peerEP := otherNodes[peerName]
 		peerCN := r.commonName(u, auth.request.UID, "rollback-health")
-		peerCli, peerCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, peerCN, auth.expiresAt, []string{peerEP}, auth.cfg.ServerCAPEM())
+		peerCli, peerCleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, peerCN, auth.expiresAt, []string{peerEP}, auth.cfg.ServerCAPEM())
 		if err != nil {
 			return fmt.Errorf("rollback health check client for %s: %w", peerName, err)
 		}
@@ -3728,7 +3742,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	}
 	versions, err := talos.ValidateRollbackTarget(u, &target, liveAuth.cfg)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errValidationFailed, err)
+		return fmt.Errorf("%w: %w", errValidationFailed, sourceErrorsFrom(ctx).record(err))
 	}
 	u.Status.CurrentVersion = versions.TargetVersion.String()
 	u.Status.TargetVersion = versions.FromVersion.String()
@@ -3764,10 +3778,12 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	if lineageErr, apiErr := r.checkRollbackLineage(ctx, u, &target); apiErr != nil {
 		return fmt.Errorf("%w: %w", errStatusPersist, apiErr)
 	} else if lineageErr != nil {
-		r.setPreFlightCondition(u, false, lineageErr.Error())
+		msg := redact.Message("check Rollback boot lineage", "", lineageErr)
+		sourceErrorsFrom(ctx).markPublished(msg)
+		r.setPreFlightCondition(u, false, msg)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = lineageErr.Error()
-		return r.persistFailure(ctx, u, lineageErr)
+		u.Status.Nodes[0].Message = msg
+		return r.persistFailure(ctx, u, sourceErrorsFrom(ctx).record(lineageErr))
 	}
 
 	// 1. Verify other nodes are healthy and etcd keeps quorum without this node
@@ -3777,9 +3793,9 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		if errors.Is(err, errRequestCancelled) {
 			return err
 		}
-		r.setPreFlightCondition(u, false, err.Error())
+		r.setPreFlightCondition(u, false, failureText(ctx, "pre-flight cluster health check", nodeName, err))
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = err.Error()
+		u.Status.Nodes[0].Message = failureText(ctx, "pre-flight cluster health check", nodeName, err)
 		return r.persistFailure(ctx, u, err)
 	}
 
@@ -3790,16 +3806,16 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		if errors.Is(err, errRequestCancelled) {
 			return err
 		}
-		r.setPreFlightCondition(u, false, err.Error())
+		r.setPreFlightCondition(u, false, failureText(ctx, "read Talos version", nodeName, err))
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = err.Error()
+		u.Status.Nodes[0].Message = failureText(ctx, "read Talos version", nodeName, err)
 		return r.persistFailure(ctx, u, err)
 	}
 	currentVer, err := talos.ParseSemver(currentRaw)
 	if err != nil {
-		r.setPreFlightCondition(u, false, err.Error())
+		r.setPreFlightCondition(u, false, failureText(ctx, "parse current Talos version", nodeName, err))
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = fmt.Sprintf("parse current version %q: %v", currentRaw, err)
+		u.Status.Nodes[0].Message = failureText(ctx, "parse current Talos version", nodeName, err)
 		return r.persistFailure(ctx, u, err)
 	}
 	if currentVer.Compare(versions.TargetVersion) != 0 {
@@ -3821,9 +3837,9 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		if errors.Is(err, errRequestCancelled) {
 			return err
 		}
-		r.setPreFlightCondition(u, false, err.Error())
+		r.setPreFlightCondition(u, false, failureText(ctx, "read boot proof", nodeName, err))
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = err.Error()
+		u.Status.Nodes[0].Message = failureText(ctx, "read boot proof", nodeName, err)
 		return r.persistFailure(ctx, u, err)
 	}
 	if preProof.Identity == "" || preProof.Identity != versions.NodeIdentity {
@@ -3880,7 +3896,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	}
 	latestVersions, err := talos.ValidateRollbackTarget(u, &latestTarget, liveAuth.cfg)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errRequestCancelled, err)
+		return fmt.Errorf("%w: %w", errRequestCancelled, sourceErrorsFrom(ctx).record(err))
 	}
 	if preProof.Identity != latestVersions.NodeIdentity {
 		msg := fmt.Sprintf("node %s (%s) identity %q does not match latest UpgradeOS %s recorded nodeIdentity %q",
@@ -3925,10 +3941,12 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 		return fmt.Errorf("%w: record rollback boot lineage: %w", errStatusPersist, apiErr)
 	}
 	if lineageErr != nil {
-		r.setPreFlightCondition(u, false, lineageErr.Error())
+		msg := redact.Message("record Rollback boot lineage", "", lineageErr)
+		sourceErrorsFrom(ctx).markPublished(msg)
+		r.setPreFlightCondition(u, false, msg)
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = lineageErr.Error()
-		return r.persistFailure(ctx, u, lineageErr)
+		u.Status.Nodes[0].Message = msg
+		return r.persistFailure(ctx, u, sourceErrorsFrom(ctx).record(lineageErr))
 	}
 
 	u.Status.Nodes[0].Endpoint = endpoint
@@ -3971,7 +3989,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 			return err
 		}
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = truncateMessage(err.Error())
+		u.Status.Nodes[0].Message = failureText(ctx, "Rollback RPC", nodeName, err)
 		return r.persistFailure(ctx, u, err)
 	}
 
@@ -3989,7 +4007,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 			return err
 		}
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
-		u.Status.Nodes[0].Message = err.Error()
+		u.Status.Nodes[0].Message = failureText(ctx, "post-rollback verification", nodeName, err)
 		return r.persistFailure(ctx, u, err)
 	}
 
@@ -4013,7 +4031,7 @@ func (r *Reconciler) callRollback(ctx context.Context, u *v1alpha1.TalosUpgrade,
 	}
 	defer cancel()
 	cn := r.commonName(u, auth.request.UID, "rollback")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleAdmin, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleAdmin, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return false, err
 	}
@@ -4042,7 +4060,7 @@ func (r *Reconciler) readNodeVersion(ctx context.Context, u *v1alpha1.TalosUpgra
 	}
 	defer cancel()
 	cn := r.commonName(u, auth.request.UID, "reader")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return "", err
 	}
@@ -4057,7 +4075,7 @@ func (r *Reconciler) readNodeBootProof(ctx context.Context, u *v1alpha1.TalosUpg
 	}
 	defer cancel()
 	cn := r.commonName(u, auth.request.UID, "boot-proof")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return NodeBootProof{}, err
 	}
@@ -4072,7 +4090,7 @@ func (r *Reconciler) callUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgrade
 	}
 	defer cancel()
 	cn := r.commonName(u, auth.request.UID, "upgrade-os")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleAdmin, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleAdmin, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return false, err
 	}
@@ -4117,7 +4135,7 @@ func (r *Reconciler) callUpgradeK8s(
 		action = "upgrade-k8s-dryrun"
 	}
 	cn := r.commonName(u, auth.request.UID, action)
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, role, cn, auth.expiresAt, auth.endpoints, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, role, cn, auth.expiresAt, auth.endpoints, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return false, "", "", err
 	}
@@ -4226,7 +4244,7 @@ func (r *Reconciler) callReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, n
 	}
 	defer cancel()
 	cn := r.commonName(u, auth.request.UID, "reboot")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleOperator, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleOperator, cn, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return false, err
 	}
@@ -4260,7 +4278,7 @@ func (r *Reconciler) checkClusterHealth(ctx context.Context, u *v1alpha1.TalosUp
 	defer cancel()
 
 	cn := r.commonName(u, auth.request.UID, "health")
-	cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, auth.etcdEndpoints, auth.cfg.ServerCAPEM())
+	cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, cn, auth.expiresAt, auth.etcdEndpoints, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return fmt.Errorf("health check client: %w", err)
 	}
@@ -4422,14 +4440,14 @@ func (r *Reconciler) checkNodePostOp(
 	// one dial set could miss healthy etcd voters. Keep the etcd probe on its
 	// own etcd-only reader client with the same grant deadline and server CA.
 	targetCN := r.commonName(u, auth.request.UID, "verify")
-	targetCli, targetCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, targetCN, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
+	targetCli, targetCleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, targetCN, auth.expiresAt, []string{endpoint}, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return err
 	}
 	defer targetCleanup()
 
 	etcdCN := r.commonName(u, auth.request.UID, "verify-etcd")
-	etcdCli, etcdCleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, etcdCN, auth.expiresAt, auth.etcdEndpoints, auth.cfg.ServerCAPEM())
+	etcdCli, etcdCleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, etcdCN, auth.expiresAt, auth.etcdEndpoints, auth.cfg.ServerCAPEM())
 	if err != nil {
 		return err
 	}

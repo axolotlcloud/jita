@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
@@ -4634,7 +4635,8 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 		if got.Status.Rollback != nil {
 			t.Fatalf("expected status.rollback to remain nil when version precondition fails, got %+v", got.Status.Rollback)
 		}
-		if !strings.Contains(got.Status.Message, "target version v1.11.0") {
+		// The approver UI keys "Waiting for Rollback preconditions" on this prefix.
+		if !strings.Contains(got.Status.Message, "target version v1.11.0") || !strings.HasPrefix(got.Status.Message, "rollback precondition not met: ") {
 			t.Fatalf("expected version precondition message, got %q", got.Status.Message)
 		}
 	})
@@ -5058,8 +5060,11 @@ func TestReconcilerRollbackEvidencePreconditionsAndExecution(t *testing.T) {
 				if got.Status.Rollback != nil {
 					t.Fatalf("expected status.rollback nil on lineage violation, got %+v", got.Status.Rollback)
 				}
-				if !strings.Contains(got.Status.Message, tc.wantMsg) {
-					t.Fatalf("expected message containing %q, got %q", tc.wantMsg, got.Status.Message)
+				if got.Status.Message != "rollback precondition not met: check Rollback boot lineage: details withheld" {
+					t.Fatalf("expected redacted lineage precondition message, got %q", got.Status.Message)
+				}
+				if tc.wantMsg != "" && strings.Contains(got.Status.Message, tc.wantMsg) {
+					t.Fatalf("status message leaked raw lineage detail %q: %q", tc.wantMsg, got.Status.Message)
 				}
 				if len(cluster.events) != 0 {
 					t.Fatalf("expected zero mutating RPCs, got %v", cluster.events)
@@ -5760,8 +5765,8 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 		if err := fc.Get(ctx, client.ObjectKeyFromObject(rb2), &gotRB2); err != nil {
 			t.Fatal(err)
 		}
-		if gotRB2.Status.Rollback != nil || !strings.Contains(gotRB2.Status.Message, string(rb1.UID)) {
-			t.Fatalf("expected second rollback refused by boot lineage pointing to %s, got ev=%+v msg=%q", rb1.UID, gotRB2.Status.Rollback, gotRB2.Status.Message)
+		if gotRB2.Status.Rollback != nil || gotRB2.Status.Message != "rollback precondition not met: check Rollback boot lineage: details withheld" {
+			t.Fatalf("expected second rollback refused by boot lineage, got ev=%+v msg=%q", gotRB2.Status.Rollback, gotRB2.Status.Message)
 		}
 		if len(cluster.events) != eventsBefore {
 			t.Fatalf("expected zero additional RPCs on refused second rollback, got %v", cluster.events[eventsBefore:])
@@ -5868,8 +5873,8 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 		if err := fc.Get(ctx, client.ObjectKeyFromObject(rb), &gotRB); err != nil {
 			t.Fatal(err)
 		}
-		if gotRB.Status.Rollback != nil || !strings.Contains(gotRB.Status.Message, string(upgB.UID)) {
-			t.Fatalf("expected deleted superseding UpgradeOS %s to still block rollback, got ev=%+v msg=%q", upgB.UID, gotRB.Status.Rollback, gotRB.Status.Message)
+		if gotRB.Status.Rollback != nil || gotRB.Status.Message != "rollback precondition not met: check Rollback boot lineage: details withheld" {
+			t.Fatalf("expected deleted superseding UpgradeOS to still block rollback, got ev=%+v msg=%q", gotRB.Status.Rollback, gotRB.Status.Message)
 		}
 		if len(cluster.events) != eventsBefore {
 			t.Fatalf("expected zero additional RPCs, got %v", cluster.events[eventsBefore:])
@@ -6436,8 +6441,8 @@ func TestRollbackBootLineageAndK8sNodeExemption(t *testing.T) {
 		if err := fc.Get(ctx, client.ObjectKeyFromObject(rbA), &gotRBA); err != nil {
 			t.Fatal(err)
 		}
-		if gotRBA.Status.Rollback != nil || !strings.Contains(gotRBA.Status.Message, string(rbB.UID)) {
-			t.Fatalf("expected rollback targeting upgA refused by hardware-UUID lineage pointing to %s, got ev=%+v msg=%q", rbB.UID, gotRBA.Status.Rollback, gotRBA.Status.Message)
+		if gotRBA.Status.Rollback != nil || gotRBA.Status.Message != "rollback precondition not met: check Rollback boot lineage: details withheld" {
+			t.Fatalf("expected rollback targeting upgA refused by hardware-UUID lineage, got ev=%+v msg=%q", gotRBA.Status.Rollback, gotRBA.Status.Message)
 		}
 		if len(cluster.events) != eventsBefore {
 			t.Fatalf("expected zero new RPCs after rename-bypass attempt, got %v", cluster.events[eventsBefore:])
@@ -8449,11 +8454,18 @@ func TestClearFenceOperation(t *testing.T) {
 		if ev == nil || len(ev.Nodes) != 1 {
 			t.Fatalf("expected 1 node evidence entry, got %+v", ev)
 		}
-		if !strings.Contains(ev.Nodes[0].TalosVersion, "connection refused") ||
-			!strings.Contains(ev.Nodes[0].PostBootID, "connection refused") ||
-			!strings.Contains(ev.Nodes[0].ServiceHealth, "connection refused") ||
-			!strings.Contains(ev.EtcdHealth, "etcd endpoint unreachable") {
+		// Probe failures are recorded as failures, without the probe's
+		// error text.
+		if ev.Nodes[0].TalosVersion != "error: "+redact.Withheld ||
+			ev.Nodes[0].PostBootID != "error: "+redact.Withheld ||
+			ev.Nodes[0].ServiceHealth != "unhealthy: "+redact.Withheld ||
+			!strings.Contains(ev.EtcdHealth, "2/3 healthy; errors: 1 endpoint error(s)") {
 			t.Fatalf("expected probe errors recorded in evidence, got %+v", ev)
+		}
+		for _, text := range []string{ev.Nodes[0].TalosVersion, ev.Nodes[0].PostBootID, ev.Nodes[0].ServiceHealth, ev.EtcdHealth, ev.Nodes[0].EtcdHealth} {
+			if strings.Contains(text, "connection refused") || strings.Contains(text, "unreachable") {
+				t.Fatalf("evidence %q publishes probe error text", text)
+			}
 		}
 		var gotTarget v1alpha1.TalosUpgrade
 		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu1), &gotTarget); err != nil {

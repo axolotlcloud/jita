@@ -2784,6 +2784,29 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}
 	prov.OnRevokeUpgrade = upgradeRec.Cancel
 
+	// UpgradeK8s status publishes only sentinels and codes, never the client
+	// error's text. The hook keeps the raw client errors of the latest run, so
+	// each scenario still checks which refusal fired.
+	var clientErrMu sync.Mutex
+	var clientErrs []string
+	upgradeRec.sourceErrorHook = func(err error) {
+		clientErrMu.Lock()
+		clientErrs = append(clientErrs, err.Error())
+		clientErrMu.Unlock()
+	}
+	clientErrText := func() string {
+		clientErrMu.Lock()
+		defer clientErrMu.Unlock()
+		return strings.Join(clientErrs, "\n")
+	}
+	upgradeK8sFailedWith := func(res *v1alpha1.TalosUpgrade, want string) bool {
+		t.Helper()
+		if strings.Contains(res.Status.Message, want) {
+			t.Fatalf("status message %q publishes UpgradeK8s client error text %q", res.Status.Message, want)
+		}
+		return res.Status.Phase == v1alpha1.TalosUpgradePhaseFailed && strings.Contains(clientErrText(), want)
+	}
+
 	assertNoBootstrapTokenSecret := func(stage string) {
 		t.Helper()
 		var sec corev1.Secret
@@ -2794,6 +2817,9 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 
 	runApprovedUpgradeK8sCtx := func(runCtx context.Context, name, toVer string, dryRun bool, duration time.Duration) *v1alpha1.TalosUpgrade {
 		t.Helper()
+		clientErrMu.Lock()
+		clientErrs = nil
+		clientErrMu.Unlock()
 		tu := &v1alpha1.TalosUpgrade{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "jita"},
 			Spec: v1alpha1.TalosUpgradeSpec{
@@ -2898,8 +2924,9 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}}
 	seedCOSIBootstrapManifests(t, ctx, cosiState, withKubeProxy)
 	resA1 := runApprovedUpgradeK8s("e2e-predispatch-unlisted", "v1.33.1", false, 30*time.Minute)
-	if resA1.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resA1.Status.Message, "kube-proxy") {
-		t.Fatalf("Scenario A1: expected pre-dispatch Failed naming kube-proxy, got %s (%s)", resA1.Status.Phase, resA1.Status.Message)
+	// The refusal is published without the rendered manifest's names.
+	if !strings.Contains(resA1.Status.Message, "operation not dispatched") || !upgradeK8sFailedWith(resA1, "kube-proxy") {
+		t.Fatalf("Scenario A1: expected pre-dispatch Failed without manifest names, got %s (%s)", resA1.Status.Phase, resA1.Status.Message)
 	}
 	mcMu.Lock()
 	if applyCfgCalls != 0 {
@@ -2920,7 +2947,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}}
 	seedCOSIBootstrapManifests(t, ctx, cosiState, withSneakySecret)
 	resA2 := runApprovedUpgradeK8s("e2e-predispatch-secret", "v1.33.1", false, 30*time.Minute)
-	if resA2.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resA2.Status.Message, "forbidden Kubernetes resource") {
+	if resA2.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resA2, "forbidden Kubernetes resource") {
 		t.Fatalf("Scenario A2: expected pre-dispatch Secret rejection, got %s (%s)", resA2.Status.Phase, resA2.Status.Message)
 	}
 	mcMu.Lock()
@@ -2940,7 +2967,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}}
 	seedCOSIBootstrapManifests(t, ctx, cosiState, withWrongKubeconfigID)
 	resA2b := runApprovedUpgradeK8s("e2e-predispatch-wrong-kc-id", "v1.33.1", false, 30*time.Minute)
-	if resA2b.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resA2b.Status.Message, "kubeconfig-in-cluster") {
+	if resA2b.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resA2b, "kubeconfig-in-cluster") {
 		t.Fatalf("Scenario A2b: expected wrong kubeconfig COSI ID rejected, got %s (%s)", resA2b.Status.Phase, resA2b.Status.Message)
 	}
 	mcMu.Lock()
@@ -2970,7 +2997,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatal(err)
 	}
 	resA4 := runApprovedUpgradeK8s("e2e-predispatch-novap", "v1.33.1", false, 30*time.Minute)
-	if resA4.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resA4.Status.Message, "ValidatingAdmissionPolicyBinding") {
+	if resA4.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resA4.Status.Message, "ValidatingAdmissionPolicyBinding") || !strings.Contains(resA4.Status.Message, ": kubernetes NotFound (404)") {
 		t.Fatalf("Scenario A4: expected pre-dispatch missing VAP binding failure, got %s (%s)", resA4.Status.Phase, resA4.Status.Message)
 	}
 	mcMu.Lock()
@@ -2997,7 +3024,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}
 	seedCOSIBootstrapManifests(t, ctx, cosiState, baseCapturedManifests())
 	resA5 := runApprovedUpgradeK8s("e2e-predispatch-foreign-diff", "v1.33.1", false, 30*time.Minute)
-	if resA5.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resA5.Status.Message, "kubectl-edit") {
+	if resA5.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resA5, "kubectl-edit") {
 		t.Fatalf("Scenario A5: expected pre-dispatch foreign-owner refusal naming kubectl-edit, got %s (%s)", resA5.Status.Phase, resA5.Status.Message)
 	}
 	if talos.HasActiveFence(resA5) {
@@ -3161,7 +3188,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatal(err)
 	}
 	resC := runApprovedUpgradeK8s("e2e-foreign-owner", "v1.33.1", false, 30*time.Minute)
-	if resC.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resC.Status.Message, "kubectl-edit") {
+	if resC.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resC, "kubectl-edit") {
 		t.Fatalf("Scenario C: expected foreign-manager refusal naming kubectl-edit, got %s (%s)", resC.Status.Phase, resC.Status.Message)
 	}
 	var cmAfterC corev1.ConfigMap
@@ -3190,7 +3217,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatal(err)
 	}
 	resC2 := runApprovedUpgradeK8s("e2e-legacy-omitted-foreign-key", "v1.33.1", false, 30*time.Minute)
-	if resC2.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resC2.Status.Message, "custom.zone") || !strings.Contains(resC2.Status.Message, "kubectl-edit") {
+	if resC2.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resC2, "custom.zone") || !upgradeK8sFailedWith(resC2, "kubectl-edit") {
 		t.Fatalf("Scenario C2: expected legacy refusal protecting omitted foreign key custom.zone, got %s (%s)", resC2.Status.Phase, resC2.Status.Message)
 	}
 	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &cmAfterC); err != nil {
@@ -3216,7 +3243,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	fakeSrv.mu.Unlock()
 	seedCOSIBootstrapManifests(t, ctx, cosiState, realTalosCoreDNSManifestObjects("registry.k8s.io/coredns/coredns:v1.12.2", true))
 	resD := runApprovedUpgradeK8s("e2e-missing-objects", "v1.33.1", false, 30*time.Minute)
-	if resD.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resD.Status.Message, "does not exist") {
+	if resD.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resD, "does not exist") {
 		t.Fatalf("Scenario D (missing SSA inventory): expected refusal, got %s (%s)", resD.Status.Phase, resD.Status.Message)
 	}
 	// === Scenario D3: Immutable SSA inventory ConfigMap fails closed BEFORE any live write ===
@@ -3232,7 +3259,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatal(err)
 	}
 	resD3 := runApprovedUpgradeK8s("e2e-immutable-inventory", "v1.33.1", false, 30*time.Minute)
-	if resD3.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resD3.Status.Message, "immutable") {
+	if resD3.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resD3, "immutable") {
 		t.Fatalf("Scenario D3 (immutable inventory): expected refusal naming immutable, got %s (%s)", resD3.Status.Phase, resD3.Status.Message)
 	}
 	if err := admin.Delete(ctx, immInv); err != nil {
@@ -3264,7 +3291,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		t.Fatal(err)
 	}
 	resD2 := runApprovedUpgradeK8s("e2e-missing-talos-nodes", "v1.33.1", false, 30*time.Minute)
-	if resD2.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resD2.Status.Message, "system:talos-nodes") {
+	if resD2.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resD2, "system:talos-nodes") {
 		t.Fatalf("Scenario D2 (missing system:talos-nodes): expected refusal naming system:talos-nodes, got %s (%s)", resD2.Status.Phase, resD2.Status.Message)
 	}
 
@@ -3349,7 +3376,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	}
 	seedCOSIBootstrapManifests(t, ctx, cosiState, changedCoOwnedRender)
 	resE2 := runApprovedUpgradeK8s("e2e-ssa-coowned-diff", "v1.33.1", false, 30*time.Minute)
-	if resE2.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resE2.Status.Message, "kubectl-edit") || !strings.Contains(resE2.Status.Message, "data.Corefile") {
+	if resE2.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resE2, "kubectl-edit") || !upgradeK8sFailedWith(resE2, "data.Corefile") {
 		t.Fatalf("Scenario E2 (SSA co-owned differing Corefile): expected refusal naming kubectl-edit and data.Corefile, got %s (%s)", resE2.Status.Phase, resE2.Status.Message)
 	}
 	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &cmAfterE); err != nil {
@@ -3394,7 +3421,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		"node-pool":        "dns",
 	}, "kubectl-edit")
 	resE3 := runApprovedUpgradeK8s("e2e-ssa-nodeselector-extra", "v1.33.1", false, 30*time.Minute)
-	if resE3.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resE3.Status.Message, "kubectl-edit") || !strings.Contains(resE3.Status.Message, "nodeSelector") {
+	if resE3.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resE3, "kubectl-edit") || !upgradeK8sFailedWith(resE3, "nodeSelector") {
 		t.Fatalf("Scenario E3 (SSA foreign nodeSelector extra key): expected refusal naming kubectl-edit and nodeSelector, got %s (%s)", resE3.Status.Phase, resE3.Status.Message)
 	}
 	if err := admin.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "coredns"}, &dep); err != nil {
@@ -3437,7 +3464,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	resF := runApprovedUpgradeK8s("e2e-unchanged-unready", "v1.33.1", false, 30*time.Minute)
 	liveFactory.ManifestSyncReadinessTimeout = 0
 	pauseCoreDNSMirror.Store(false)
-	if resF.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resF.Status.Message, "deployment kube-system/coredns did not become Available") {
+	if resF.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !upgradeK8sFailedWith(resF, "deployment kube-system/coredns did not become Available") {
 		t.Fatalf("Scenario F (unchanged-but-unready CoreDNS): expected Failed with readiness message, got %s (%q)", resF.Status.Phase, resF.Status.Message)
 	}
 	if err := talosProvClient.Get(ctx, client.ObjectKeyFromObject(resF), resF); err == nil {
@@ -3490,7 +3517,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	hookMu.Lock()
 	syncCfgWrapHook = nil
 	hookMu.Unlock()
-	if resG1.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(strings.ToLower(resG1.Status.Message), "modified") {
+	if resG1.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(resG1.Status.Message, "kubernetes Conflict (409)") || !strings.Contains(strings.ToLower(clientErrText()), "modified") {
 		t.Fatalf("Scenario G1 (RV precondition race): expected 409 Conflict failure, got %s (%q)", resG1.Status.Phase, resG1.Status.Message)
 	}
 	var cmAfterG1 corev1.ConfigMap
@@ -3550,7 +3577,7 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	if resG2.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
 		t.Fatalf("Scenario G2 (post-first-write failure): expected Failed, got %s (%q)", resG2.Status.Phase, resG2.Status.Message)
 	}
-	if !strings.Contains(resG2.Status.Message, "confirmed: [") || !strings.Contains(resG2.Status.Message, "configmaps kube-system/coredns") {
+	if !upgradeK8sFailedWith(resG2, "confirmed: [") || !upgradeK8sFailedWith(resG2, "configmaps kube-system/coredns") {
 		t.Fatalf("Scenario G2: expected confirmed target in status message, got %q", resG2.Status.Message)
 	}
 	if !slices.Contains(resG2.Finalizers, TalosUpgradeFinalizer) || !talos.HasActiveFence(resG2) {
@@ -3610,10 +3637,10 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 	if resG3.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
 		t.Fatalf("Scenario G3 (unknown write outcome): expected Failed, got %s (%q)", resG3.Status.Phase, resG3.Status.Message)
 	}
-	if strings.Contains(resG3.Status.Message, "confirmed: [") {
+	if strings.Contains(clientErrText(), "confirmed: [") {
 		t.Fatalf("Scenario G3: expected zero confirmed commits, got %q", resG3.Status.Message)
 	}
-	if !strings.Contains(resG3.Status.Message, "unknown outcome: [") || !strings.Contains(resG3.Status.Message, "configmaps kube-system/coredns") {
+	if !upgradeK8sFailedWith(resG3, "unknown outcome: [") || !upgradeK8sFailedWith(resG3, "configmaps kube-system/coredns") {
 		t.Fatalf("Scenario G3: expected unknown outcome in status message, got %q", resG3.Status.Message)
 	}
 	var cmAfterG3 corev1.ConfigMap

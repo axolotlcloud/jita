@@ -15,11 +15,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/notify"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 	"github.com/axolotlcloud/jita/pkg/provider/talos/maintenance"
 )
@@ -194,7 +196,7 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 	}
 	if rv.BreakGlass && planErr != nil {
 		rv.GrantUnavailable = true
-		rv.GrantUnavailableReason = notify.Clean(planErr.Error(), 300)
+		rv.GrantUnavailableReason = redact.Message("resolve BREAK-GLASS plan", "", planErr)
 	}
 	d := grant.DefaultDuration.Duration
 	if ar.Spec.Duration != nil {
@@ -263,7 +265,7 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 		rv.DecisionReason = notify.Clean(dec.Reason, 300)
 	}
 	if c := meta.FindStatusCondition(ar.Status.Conditions, v1alpha1.ConditionGranted); c != nil {
-		rv.Message = notify.Clean(c.Message, 300)
+		rv.Message = formatGrantedCondition(c)
 	}
 	var canAct, canApprove bool
 	if v != nil {
@@ -304,15 +306,93 @@ func matchRequestApprover(v *viewer, ar *v1alpha1.AccessRequest, ac *v1alpha1.Ac
 	return catalog.MatchSourceApprover(ac, v.sess.Source, claims, ar.Spec.Grant, ar.Spec.Subject.Entry, now)
 }
 
-func formatGrantUnavailableReason(provider, reason, message string) string {
-	cleanMsg := notify.Clean(message, 200)
-	if cleanMsg != "" {
-		return "This grant is unavailable: " + cleanMsg
+func formatGrantUnavailableReason(provider, reason, _ string) string {
+	if reason == "StaleValidation" {
+		return fmt.Sprintf("This grant is waiting for AccessProvider %q to validate the current AccessCatalog.", notify.Clean(provider, 64))
+	}
+	if reason == "NotValidated" {
+		return fmt.Sprintf("AccessProvider %q has not validated this grant yet.", notify.Clean(provider, 64))
 	}
 	if reason != "" {
-		return fmt.Sprintf("This grant is unavailable (%s).", notify.Clean(reason, 64))
+		return fmt.Sprintf("This grant is unavailable (%s).", redact.Target(reason))
 	}
 	return fmt.Sprintf("This grant isn't accepted by AccessProvider %q.", notify.Clean(provider, 64))
+}
+
+func formatGrantedCondition(c *metav1.Condition) string {
+	if c == nil {
+		return ""
+	}
+	if c.Reason == "GrantFailed" || c.Reason == "CredentialPublishFailed" {
+		if isSafeGrantFailureMessage(c.Message) {
+			return c.Message
+		}
+		if c.Reason == "CredentialPublishFailed" {
+			return "Credential publication failed (details withheld)."
+		}
+		return "Grant failed (details withheld)."
+	}
+	switch c.Reason {
+	case "Granted":
+		return "Access granted."
+	case "PendingApproval":
+		return "Waiting for approval."
+	case "Approved":
+		return "Approval requirements satisfied."
+	case "Expired":
+		return "Grant expired."
+	case "ApprovalTimedOut":
+		return "Approval timed out."
+	case "Released":
+		return "Released by requester."
+	case "RequestDeleted":
+		return "The AccessRequest is being deleted."
+	case "Denied":
+		return "Denied by approver."
+	case "Revoked":
+		return "Revoked by approver."
+	case "GrantMissing":
+		return "Grant status is missing provider information."
+	case "InvalidStatus":
+		return "Grant status is invalid."
+	case "MissingApprover":
+		return "Approval requirements are not satisfied."
+	case "CatalogMissing":
+		return "The default AccessCatalog does not exist."
+	case "RequesterChanged":
+		return "Requester ServiceAccount changed or no longer exists."
+	case "GrantNotAccepted":
+		return "Grant is not accepted by its AccessProvider."
+	case "CatalogValidationFailed":
+		return "Request failed AccessCatalog validation."
+	case "ProviderValidationFailed":
+		return "Request failed provider validation."
+	case "CatalogChanged":
+		return "AccessCatalog no longer allows this request."
+	default:
+		if c.Status == metav1.ConditionTrue {
+			return "Access granted."
+		}
+		if c.Reason != "" {
+			return fmt.Sprintf("Status: %s.", redact.Target(c.Reason))
+		}
+		return ""
+	}
+}
+
+func isSafeGrantFailureMessage(msg string) bool {
+	for _, prefix := range []string{"grant (", "prepare credential publish (", "publish credential ("} {
+		rest, ok := strings.CutPrefix(msg, prefix)
+		if !ok {
+			continue
+		}
+		target, reason, ok := strings.Cut(rest, "): ")
+		if !ok {
+			return false
+		}
+		return redact.Name(target) && redact.IsSafeReason(reason)
+	}
+	return false
 }
 
 // populateTalosUpgradeDetails resolves a controller-mode Talos grant's bound
@@ -371,7 +451,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 	if err := talos.ValidateUpgradeBinding(&tu, ar, cfg, snapshotDir); err != nil {
 		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
 			rv.GrantUnavailable = true
-			rv.GrantUnavailableReason = "Bound TalosUpgrade failed validation: " + notify.Clean(err.Error(), 200)
+			rv.GrantUnavailableReason = "Bound TalosUpgrade failed validation: " + redact.Reason(err)
 		}
 		return
 	}
@@ -448,7 +528,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
 				rv.GrantUnavailable = true
 				if strings.HasPrefix(tu.Status.Message, "rollback precondition not met:") {
-					rv.GrantUnavailableReason = "Waiting for Rollback preconditions: " + notify.Clean(tu.Status.Message, 256)
+					rv.GrantUnavailableReason = "Waiting for Rollback preconditions to be met before approval."
 				} else {
 					rv.GrantUnavailableReason = "Waiting for the Talos controller to gather read-only Rollback evidence before approval."
 				}
@@ -457,7 +537,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		}
 		if ar.Status.Phase == "" || ar.Status.Phase == v1alpha1.PhasePending {
 			rv.GrantUnavailable = true
-			rv.GrantUnavailableReason = "Could not compute resolved TalosUpgrade plan: " + notify.Clean(err.Error(), 200)
+			rv.GrantUnavailableReason = "Could not compute resolved TalosUpgrade plan: " + redact.Reason(err)
 		}
 		return
 	}
@@ -489,7 +569,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			}
 		} else if _, vErr := talos.ValidateRollbackTarget(&tu, &targetTU, cfg); vErr != nil {
 			rv.GrantUnavailable = true
-			rv.GrantUnavailableReason = "Rollback target validation failed: " + notify.Clean(vErr.Error(), 200)
+			rv.GrantUnavailableReason = "Rollback target validation failed: " + redact.Reason(vErr)
 		} else {
 			var lineageCM corev1.ConfigMap
 			var lineagePtr *corev1.ConfigMap
@@ -502,7 +582,7 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 			if !rv.GrantUnavailable {
 				if linErr := talos.ValidateRollbackBootLineage(&tu, &targetTU, lineagePtr); linErr != nil {
 					rv.GrantUnavailable = true
-					rv.GrantUnavailableReason = "Rollback lineage check failed: " + notify.Clean(linErr.Error(), 200)
+					rv.GrantUnavailableReason = "Rollback lineage check failed: " + redact.Reason(linErr)
 				}
 			}
 		}
@@ -729,10 +809,10 @@ func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {
 		{Label: "Evidence gathered", Value: ev.GatheredAt.UTC().Truncate(time.Second).Format(time.RFC3339), Mono: true},
 	}
 	if ev.EtcdMembership != "" {
-		facts = append(facts, detailFact{Label: "Cluster etcd membership", Value: notify.Clean(ev.EtcdMembership, len(ev.EtcdMembership)), Mono: true})
+		facts = append(facts, detailFact{Label: "Cluster etcd membership", Value: displayEvidenceField(ev.EtcdMembership), Mono: true})
 	}
 	if ev.EtcdHealth != "" {
-		facts = append(facts, detailFact{Label: "Cluster etcd health", Value: notify.Clean(ev.EtcdHealth, len(ev.EtcdHealth)), Mono: true})
+		facts = append(facts, detailFact{Label: "Cluster etcd health", Value: displayEtcdHealth(ev.EtcdHealth), Mono: true})
 	}
 	for _, n := range ev.Nodes {
 		label := "Fenced node " + notify.Clean(n.Name, 253)
@@ -740,17 +820,17 @@ func formatClearFenceFacts(ev *v1alpha1.TalosClearFenceEvidence) []detailFact {
 			label += " (" + notify.Clean(n.Endpoint, 253) + ")"
 		}
 		parts := []string{
-			"Talos=" + cleanOrUnknown(n.TalosVersion),
+			"Talos=" + displayEvidenceField(n.TalosVersion),
 			"BootID=" + formatBootIDChange(n.PreBootID, n.PostBootID, n.Rebooted),
-			"Services=" + cleanOrUnknown(n.ServiceHealth),
+			"Services=" + displayServiceHealth(n.ServiceHealth),
 		}
 		if n.EtcdMembership != "" {
-			parts = append(parts, "EtcdMembership="+notify.Clean(n.EtcdMembership, len(n.EtcdMembership)))
+			parts = append(parts, "EtcdMembership="+displayEvidenceField(n.EtcdMembership))
 		}
 		if n.EtcdHealth != "" {
-			parts = append(parts, "EtcdHealth="+notify.Clean(n.EtcdHealth, len(n.EtcdHealth)))
+			parts = append(parts, "EtcdHealth="+displayEtcdHealth(n.EtcdHealth))
 		}
-		k8sSummary := "Ready=" + cleanOrUnknown(n.KubeNodeReady)
+		k8sSummary := "Ready=" + displayEvidenceField(n.KubeNodeReady)
 		if n.KubeNodeName != "" {
 			k8sSummary = notify.Clean(n.KubeNodeName, 253) + " " + k8sSummary
 		}
@@ -778,8 +858,8 @@ func formatRollbackFacts(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) []d
 		notify.Clean(string(ev.TargetPhase), 32),
 	)
 	versionTransition := fmt.Sprintf("%s -> %s",
-		cleanOrUnknown(ev.CurrentVersion),
-		cleanOrUnknown(ev.RollbackVersion),
+		displayEvidenceField(ev.CurrentVersion),
+		displayEvidenceField(ev.RollbackVersion),
 	)
 	facts := []detailFact{
 		{Label: "Node", Value: formatResolvedNodes(tu.Spec.Nodes, plan.Endpoints), Mono: true},
@@ -801,11 +881,11 @@ func formatRollbackFacts(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) []d
 		Mono:  true,
 	})
 	targetParts := []string{
-		"Talos=" + cleanOrUnknown(ev.CurrentVersion),
-		"BootID=" + cleanOrUnknown(ev.BootID),
-		"Services=" + cleanOrUnknown(ev.ServiceHealth),
+		"Talos=" + displayEvidenceField(ev.CurrentVersion),
+		"BootID=" + displayEvidenceField(ev.BootID),
+		"Services=" + displayServiceHealth(ev.ServiceHealth),
 	}
-	k8sSummary := "Ready=" + cleanOrUnknown(ev.KubeNodeReady)
+	k8sSummary := "Ready=" + displayEvidenceField(ev.KubeNodeReady)
 	if ev.KubeNodeName != "" {
 		k8sSummary = notify.Clean(ev.KubeNodeName, 253) + " " + k8sSummary
 	}
@@ -816,10 +896,10 @@ func formatRollbackFacts(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) []d
 		Mono:  true,
 	})
 	if ev.EtcdMembership != "" {
-		facts = append(facts, detailFact{Label: "Cluster etcd membership", Value: notify.Clean(ev.EtcdMembership, len(ev.EtcdMembership)), Mono: true})
+		facts = append(facts, detailFact{Label: "Cluster etcd membership", Value: displayEvidenceField(ev.EtcdMembership), Mono: true})
 	}
 	if ev.EtcdHealth != "" {
-		facts = append(facts, detailFact{Label: "Cluster etcd health", Value: notify.Clean(ev.EtcdHealth, len(ev.EtcdHealth)), Mono: true})
+		facts = append(facts, detailFact{Label: "Cluster etcd health", Value: displayEtcdHealth(ev.EtcdHealth), Mono: true})
 	}
 	for _, peer := range ev.OtherNodes {
 		label := "Other node " + notify.Clean(peer.Name, 253)
@@ -828,14 +908,14 @@ func formatRollbackFacts(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) []d
 		}
 		var parts []string
 		if peer.TalosVersion != "" {
-			parts = append(parts, "Talos="+notify.Clean(peer.TalosVersion, 128))
+			parts = append(parts, "Talos="+displayEvidenceField(peer.TalosVersion))
 		}
-		parts = append(parts, "Services="+cleanOrUnknown(peer.ServiceHealth))
+		parts = append(parts, "Services="+displayServiceHealth(peer.ServiceHealth))
 		if peer.EtcdHealth != "" {
-			parts = append(parts, "Etcd="+notify.Clean(peer.EtcdHealth, len(peer.EtcdHealth)))
+			parts = append(parts, "Etcd="+displayEtcdHealth(peer.EtcdHealth))
 		}
 		if peer.KubeNodeReady != "" {
-			ks := "Ready=" + notify.Clean(peer.KubeNodeReady, 64)
+			ks := "Ready=" + displayEvidenceField(peer.KubeNodeReady)
 			if peer.KubeNodeName != "" {
 				ks = notify.Clean(peer.KubeNodeName, 253) + " " + ks
 			}
@@ -850,6 +930,105 @@ func formatRollbackFacts(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) []d
 	return facts
 }
 
+func displayEvidenceField(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	if rest, ok := strings.CutPrefix(s, "not an etcd endpoint; cluster: "); ok {
+		return "not an etcd endpoint; cluster: " + displayEvidenceField(rest)
+	}
+	if rest, ok := strings.CutPrefix(s, "error:"); ok {
+		rest = strings.TrimSpace(rest)
+		if redact.IsSafeReason(rest) {
+			return "error: " + rest
+		}
+		return "error: " + redact.Withheld
+	}
+	return notify.Clean(s, len(s))
+}
+
+func displayServiceHealth(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	if s == "healthy" {
+		return "healthy"
+	}
+	if rest, ok := strings.CutPrefix(s, "unhealthy:"); ok {
+		rest = strings.TrimSpace(rest)
+		if redact.IsSafeReason(rest) {
+			return "unhealthy: " + rest
+		}
+		return "unhealthy (details withheld)"
+	}
+	if rest, ok := strings.CutPrefix(s, "error:"); ok {
+		rest = strings.TrimSpace(rest)
+		if redact.IsSafeReason(rest) {
+			return "error: " + rest
+		}
+		return "error: " + redact.Withheld
+	}
+	return "unhealthy (details withheld)"
+}
+
+func displayEtcdHealth(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	if rest, ok := strings.CutPrefix(s, "not an etcd endpoint; cluster: "); ok {
+		return "not an etcd endpoint; cluster: " + displayEtcdHealth(rest)
+	}
+	if s == "healthy" || strings.HasPrefix(s, "healthy (") {
+		return notify.Clean(s, len(s))
+	}
+	if s == "unhealthy (details withheld)" {
+		return s
+	}
+	if rest, ok := strings.CutPrefix(s, "error:"); ok {
+		rest = strings.TrimSpace(rest)
+		if redact.IsSafeReason(rest) {
+			return "error: " + rest
+		}
+		return "error: " + redact.Withheld
+	}
+	if isClusterEtcdHealthSummary(s) {
+		if prefix, errPart, hasErr := strings.Cut(s, "; errors: "); hasErr {
+			if isSafeEtcdErrorCount(errPart) {
+				return notify.Clean(s, len(s))
+			}
+			return notify.Clean(prefix, len(prefix)) + "; errors: " + redact.Withheld
+		}
+		return notify.Clean(s, len(s))
+	}
+	return "unhealthy (details withheld)"
+}
+
+func isClusterEtcdHealthSummary(s string) bool {
+	head, _, ok := strings.Cut(s, " ")
+	if !ok {
+		return false
+	}
+	a, b, ok := strings.Cut(head, "/")
+	return ok && isASCIIUnsigned(a) && isASCIIUnsigned(b)
+}
+
+func isSafeEtcdErrorCount(s string) bool {
+	n, ok := strings.CutSuffix(s, " endpoint error(s), details withheld")
+	return ok && isASCIIUnsigned(n)
+}
+
+func isASCIIUnsigned(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func cleanOrUnknown(s string) string {
 	if s == "" {
 		return "unknown"
@@ -858,8 +1037,8 @@ func cleanOrUnknown(s string) string {
 }
 
 func formatBootIDChange(pre, post string, rebooted *bool) string {
-	preStr := cleanOrUnknown(pre)
-	postStr := cleanOrUnknown(post)
+	preStr := displayEvidenceField(pre)
+	postStr := displayEvidenceField(post)
 	rbStr := "unknown"
 	if rebooted != nil {
 		if *rebooted {
@@ -937,7 +1116,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, status int, name
 	}
 	var buf bytes.Buffer
 	if err := t.ExecuteTemplate(&buf, "layout", data); err != nil {
-		s.log.Error("render template", "template", name, "path", r.URL.Path, "error", err.Error())
+		s.log.Error("render template", "template", name, "path", r.URL.Path, "error", redact.Reason(err))
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
