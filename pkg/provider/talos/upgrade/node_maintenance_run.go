@@ -521,8 +521,22 @@ func formatNodeMaintenanceTerminal(u *v1alpha1.TalosUpgrade, msg string) string 
 // ownCordonRecovery tells an operator to undo only this run's cordon: the
 // marker value is the run's TalosUpgrade UID.
 func ownCordonRecovery(state, marker string) string {
-	return fmt.Sprintf("%s; only if it carries %s=%s, uncordon it by hand and remove that annotation",
+	return fmt.Sprintf("%s; only if it carries %s=%s, uncordon it by hand and remove that annotation (leave any other cordon to its owner)",
 		state, v1alpha1.TalosMaintenanceCordonAnnotation, marker)
+}
+
+// clearedFenceRecovery is what a ClearFence leaves to an operator for a
+// NodeMaintenance target: the node, cordoned with the target's marker, stays
+// as the run left it. jita never uncordons it.
+func clearedFenceRecovery(target *v1alpha1.TalosUpgrade) string {
+	node, nodeUID := "", ""
+	if nm := target.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 {
+		node, nodeUID = nm.Nodes[0].KubeNodeName, string(nm.Nodes[0].KubeNodeUID)
+	}
+	if node == "" && len(target.Spec.Nodes) > 0 {
+		node = target.Spec.Nodes[0]
+	}
+	return ownCordonRecovery(fmt.Sprintf("jita will not touch Node %s (UID %s) again for this run: verify it booted on the same machine and is healthy", node, nodeUID), string(target.UID))
 }
 
 // stopRecovery says what a stop at step left behind (plan r2, stop table).

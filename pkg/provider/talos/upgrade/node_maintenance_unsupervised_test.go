@@ -7,9 +7,13 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -152,5 +156,106 @@ func TestNodeMaintenanceCordonUnknownOutcomeKeepsMarkerRecovery(t *testing.T) {
 		!strings.Contains(u.Status.Message, "the cordon outcome is unknown") ||
 		!strings.Contains(u.Status.Message, v1alpha1.TalosMaintenanceCordonAnnotation+"="+string(u.UID)) {
 		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+}
+
+// clearFencedTarget seeds a NodeMaintenance whose dispatch outcome is unknown:
+// fenced, cordoned with its marker, its migration done.
+func (e *nmEnv) clearFencedTarget() {
+	e.seed(v1alpha1.TalosNodeMaintenanceStepDispatch, true, func(u *v1alpha1.TalosUpgrade) {
+		now := metav1.NewTime(e.clock())
+		u.Status.Phase = v1alpha1.TalosUpgradePhaseFailed
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
+		u.Status.Nodes[0].DispatchedAt = &now
+		u.Status.Nodes[0].WaitDeadline = &metav1.Time{Time: now.Add(time.Hour)}
+	})
+}
+
+func (e *nmEnv) runClearFence(name string) *v1alpha1.TalosUpgrade {
+	e.t.Helper()
+	var ac v1alpha1.AccessCatalog
+	if err := e.fc.Get(context.Background(), client.ObjectKey{Name: "default"}, &ac); err != nil {
+		e.t.Fatal(err)
+	}
+	var sa corev1.ServiceAccount
+	if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: "agents", Name: "upgrader"}, &sa); err != nil {
+		e.t.Fatal(err)
+	}
+	endpoints := map[string]string{"cp-1": "10.0.0.1:50000", "cp-2": "10.0.0.2:50000"}
+	return runApprovedClearFence(e.t, e.fc, &ac, &sa, e.rec, e.clock(), name, types.UID(name+"-uid"), types.UID(name+"-ar-uid"), e.tu.Name, endpoints)
+}
+
+// ClearFence leaves one owner, the operator, with one marker-scoped recovery
+// on both objects, persisted on the ClearFence before the target's finalizer
+// is released. It writes nothing to the node: the node stays cordoned with
+// the target's marker, so no other disruption starts.
+func TestNodeMaintenanceClearFenceRecoveryOwnership(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.clearFencedTarget()
+	var atRelease *v1alpha1.TalosUpgrade
+	e.rec.Client = interceptor.NewClient(e.fc.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if obj.GetUID() == e.tu.UID && atRelease == nil {
+				var cf v1alpha1.TalosUpgrade
+				if err := c.Get(ctx, client.ObjectKey{Namespace: "jita", Name: "clear-nm"}, &cf); err != nil {
+					t.Fatal(err)
+				}
+				atRelease = &cf
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	cf := e.runClearFence("clear-nm")
+	target := e.get()
+	marker := v1alpha1.TalosMaintenanceCordonAnnotation + "=" + string(e.tu.UID)
+	for name, msg := range map[string]string{"target": target.Status.Message, "ClearFence": cf.Status.Message} {
+		if !strings.Contains(msg, "Node cp-1 (UID node-uid-cp-1)") || !strings.Contains(msg, "only if it carries "+marker) ||
+			!strings.Contains(msg, "leave any other cordon to its owner") {
+			t.Fatalf("%s message lacks the marker-scoped recovery: %q", name, msg)
+		}
+	}
+	if atRelease == nil {
+		t.Fatal("the target's finalizer was never released")
+	}
+	c := meta.FindStatusCondition(atRelease.Status.Conditions, v1alpha1.ConditionTalosTargetFenceCleared)
+	if c == nil || c.Status != metav1.ConditionTrue || c.Message != cf.Status.Message {
+		t.Fatalf("recovery not persisted before the finalizer was released: %+v", c)
+	}
+	if n := e.node("cp-1"); !n.Spec.Unschedulable || n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != string(e.tu.UID) {
+		t.Fatalf("ClearFence changed the node: %+v", n)
+	}
+	if len(e.recorded()) != 0 || len(e.cluster.events) != 0 {
+		t.Fatalf("ClearFence wrote: %v %v", e.recorded(), e.cluster.events)
+	}
+}
+
+// A restart after the target's finalizer was released and the target was
+// deleted still ends the ClearFence Succeeded with the recovery, not as a
+// failure that lost it.
+func TestNodeMaintenanceClearFenceRestartAfterTargetDeleted(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.clearFencedTarget()
+	cf := e.runClearFence("clear-nm")
+	want := cf.Status.Message
+	// The terminal write of the ClearFence was lost, and someone deleted
+	// the released target.
+	cf.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+	cf.Status.CompletedAt = nil
+	meta.RemoveStatusCondition(&cf.Status.Conditions, v1alpha1.ConditionTalosUpgradeComplete)
+	if err := e.fc.Status().Update(context.Background(), cf); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.fc.Delete(context.Background(), e.get()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cf)}); err != nil {
+		t.Fatal(err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := e.fc.Get(context.Background(), client.ObjectKeyFromObject(cf), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || got.Status.Message != want {
+		t.Fatalf("phase=%s message=%q, want Succeeded with %q", got.Status.Phase, got.Status.Message, want)
 	}
 }

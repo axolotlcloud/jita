@@ -3541,16 +3541,22 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 				ClearedAt:         clearedAt,
 			}
 		}
-		if !target.Status.Phase.IsTerminal() {
-			msg := fmt.Sprintf("dispatch fence cleared by ClearFence %s/%s", u.Namespace, u.Name)
-			if isNodeMaintenance(&target) && nodeMaintenanceStarted(&target) {
-				step := v1alpha1.TalosNodeMaintenanceStepPending
-				if nm := target.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 {
-					step = nm.Nodes[0].Step
-				}
-				msg = fmt.Sprintf("stopped at step %s: dispatch fence cleared; the node may still be cordoned; verify its health, uncordon it by hand if still cordoned, and remove annotation %s if present to unlock other disruptions; reason: %s",
-					step, v1alpha1.TalosMaintenanceCordonAnnotation, msg)
+		msg := fmt.Sprintf("dispatch fence cleared by ClearFence %s/%s", u.Namespace, u.Name)
+		if isNodeMaintenance(&target) && nodeMaintenanceStarted(&target) {
+			// The same recovery as on this ClearFence: the operator owns the
+			// node from here, terminal target or not.
+			step := v1alpha1.TalosNodeMaintenanceStepPending
+			if nm := target.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 {
+				step = nm.Nodes[0].Step
 			}
+			reason := msg
+			if target.Status.Phase.IsTerminal() && target.Status.Message != "" {
+				reason += "; it had stopped: " + target.Status.Message
+			}
+			msg = fmt.Sprintf("stopped at step %s: dispatch fence cleared; %s; reason: %s", step, clearedFenceRecovery(&target), reason)
+			target.Status.Message = truncateMessage(msg)
+		}
+		if !target.Status.Phase.IsTerminal() {
 			target.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
 			target.Status.CurrentNode = ""
 			target.Status.CompletedAt = &clearedAt
@@ -3598,24 +3604,32 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 
 	r.CancelActiveOnly(clearedTarget.UID, clearedTarget.Status.AccessRequestUID)
 	r.clearUpgradeState(clearedTarget.UID, clearedTarget.Status.AccessRequestUID)
+
+	msg := fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s", targetKey.Namespace, targetKey.Name)
+	if isNodeMaintenance(clearedTarget) {
+		msg = truncateMessage(fmt.Sprintf("%s; %s", msg, clearedFenceRecovery(clearedTarget)))
+	}
+	// The clear is done: record it, with the recovery an operator now owns,
+	// before releasing the target's finalizer, since the target and its
+	// message may then be deleted. HasDurableSuccess finishes a ClearFence
+	// from this record after a restart without reading the target again;
+	// the target's own reconcile releases its finalizer if this one can't.
+	u.Status.Message = msg
+	meta.SetStatusCondition(&u.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionTalosTargetFenceCleared,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: u.Generation,
+		Reason:             "FenceCleared",
+		Message:            msg,
+	})
+	if err := r.persistStatus(ctx, u); err != nil {
+		return err
+	}
 	// For a NodeMaintenance target this is its own finalizer, which the
 	// jita-talosupgrade policy lets go only now that the fence is cleared. Its
 	// cordon marker, if any, stays until a person uncordons the node.
 	if err := r.removeFinalizer(ctx, clearedTarget); err != nil {
 		return err
-	}
-
-	if isNodeMaintenance(clearedTarget) {
-		node := ""
-		if nm := clearedTarget.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 && nm.Nodes[0].KubeNodeName != "" {
-			node = nm.Nodes[0].KubeNodeName
-		} else if len(clearedTarget.Spec.Nodes) > 0 {
-			node = clearedTarget.Spec.Nodes[0]
-		}
-		u.Status.Message = fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s; verify node %s identity, health, and schedulability, uncordon it by hand if still cordoned, and remove annotation %s only if its value is %s",
-			targetKey.Namespace, targetKey.Name, node, v1alpha1.TalosMaintenanceCordonAnnotation, clearedTarget.UID)
-	} else {
-		u.Status.Message = fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s", targetKey.Namespace, targetKey.Name)
 	}
 	return nil
 }
