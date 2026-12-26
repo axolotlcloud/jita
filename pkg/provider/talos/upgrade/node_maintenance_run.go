@@ -649,14 +649,8 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 		}
 		return stopf("%w", err)
 	}
-	for i := range all {
-		n := &all[i]
-		if owner, ok := cordonMarker(stepCtx, n); ok {
-			return stopf("Node %s carries the maintenance cordon marker of TalosUpgrade UID %q", n.Name, owner)
-		}
-		if n.Spec.Unschedulable {
-			return stopf("Node %s is cordoned; NodeMaintenance starts only when every Node is schedulable", n.Name)
-		}
+	if err := requireSchedulableNodes(stepCtx, all); err != nil {
+		return err
 	}
 	if err := r.checkProviderOffNode(stepCtx, kn.Name); err != nil {
 		return r.classifyDeadlineErr(u, auth.expiresAt, err)

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 )
@@ -25,70 +25,110 @@ var cordonedSteps = []v1alpha1.TalosNodeMaintenanceStep{
 	v1alpha1.TalosNodeMaintenanceStepDone,
 }
 
-// previousCordon returns the most recently started terminal NodeMaintenance
-// run other than u that may have cordoned its node, or nil.
-func (r *Reconciler) previousCordon(ctx context.Context, u *v1alpha1.TalosUpgrade) (*v1alpha1.TalosUpgrade, error) {
+// holdRecord is a terminal run that may have left a node cordoned by a
+// NodeMaintenance, and the uncordon it recorded, if any.
+type holdRecord struct {
+	name, node   string
+	start        time.Time
+	uncordonedAt *metav1.Time
+}
+
+// previousCordon returns the most recently started record, other than u,
+// that may have left a node cordoned by a NodeMaintenance, or nil. Records
+// are terminal NodeMaintenance runs past MigrateVMIs and terminal ClearFences
+// of a NodeMaintenance: a cleared run's node is cordoned until an operator
+// uncordons it, and the ClearFence outlives a cleared run that is deleted.
+// It reads the TalosUpgrades this controller serves, as mutual exclusion
+// does, since a run in any namespace can cordon any Node.
+func (r *Reconciler) previousCordon(ctx context.Context, u *v1alpha1.TalosUpgrade) (*holdRecord, error) {
 	var list v1alpha1.TalosUpgradeList
-	if err := r.reader().List(ctx, &list, client.InNamespace(u.Namespace)); err != nil {
+	if err := r.listUpgrades(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list TalosUpgrades for the post-uncordon hold: %w", err)
 	}
-	var prev *v1alpha1.TalosUpgrade
-	var prevStart time.Time
+	var prev *holdRecord
 	for i := range list.Items {
 		other := &list.Items[i]
-		if other.UID == u.UID || other.Spec.Operation != v1alpha1.TalosOperationNodeMaintenance || !other.Status.Phase.IsTerminal() {
+		if other.UID == u.UID || !other.Status.Phase.IsTerminal() {
 			continue
 		}
-		nm := other.Status.NodeMaintenance
-		if nm == nil || len(nm.Nodes) == 0 || (nm.Nodes[0].CordonedAt == nil && !slices.Contains(cordonedSteps, nm.Nodes[0].Step)) {
-			continue
-		}
-		start := other.CreationTimestamp.Time
+		rec := holdRecord{name: other.Namespace + "/" + other.Name, start: other.CreationTimestamp.Time}
 		if other.Status.StartedAt != nil {
-			start = other.Status.StartedAt.Time
+			rec.start = other.Status.StartedAt.Time
 		}
-		if prev == nil || start.After(prevStart) {
-			prev, prevStart = other, start
+		switch other.Spec.Operation {
+		case v1alpha1.TalosOperationNodeMaintenance:
+			nm := other.Status.NodeMaintenance
+			if nm == nil || len(nm.Nodes) == 0 || (nm.Nodes[0].CordonedAt == nil && !slices.Contains(cordonedSteps, nm.Nodes[0].Step)) {
+				continue
+			}
+			rec.node, rec.uncordonedAt = nm.Nodes[0].KubeNodeName, nm.Nodes[0].UncordonedAt
+			if rec.node == "" {
+				rec.node = nm.Nodes[0].Name
+			}
+		case v1alpha1.TalosOperationClearFence:
+			ev := other.Status.ClearFence
+			if ev == nil || ev.TargetOperation != v1alpha1.TalosOperationNodeMaintenance {
+				continue
+			}
+			rec.node = ev.TargetUpgrade
+			if len(ev.Nodes) > 0 && ev.Nodes[0].KubeNodeName != "" {
+				rec.node = ev.Nodes[0].KubeNodeName
+			}
+		default:
+			continue
+		}
+		if prev == nil || rec.start.After(prev.start) {
+			prev = &rec
 		}
 	}
 	return prev, nil
 }
 
-// nmPostUncordonHold waits out the post-uncordon hold of the previous run
-// that cordoned a node, so preflight evaluates the gates only after the
-// cluster has had the hold to settle. It counts from that run's recorded
-// uncordon. When the run recorded none (it stopped with the node cordoned
-// and an operator uncordoned it, or its uncordon landed without the step
-// write), it counts from now, once every Node is schedulable and unmarked:
-// the uncordon happened before that. A restart starts that count over.
+// requireSchedulableNodes is preflight's rule that a NodeMaintenance starts
+// only when every Node is schedulable and carries no cordon marker.
+func requireSchedulableNodes(ctx context.Context, nodes []corev1.Node) error {
+	for i := range nodes {
+		n := &nodes[i]
+		if owner, ok := cordonMarker(ctx, n); ok {
+			return stopf("Node %s carries the maintenance cordon marker of TalosUpgrade UID %q", n.Name, owner)
+		}
+		if n.Spec.Unschedulable {
+			return stopf("Node %s is cordoned; NodeMaintenance starts only when every Node is schedulable", n.Name)
+		}
+	}
+	return nil
+}
+
+// nmPostUncordonHold waits out the post-uncordon hold of the previous record
+// that may have left a node cordoned, so preflight evaluates the gates only
+// after the cluster has had the hold to settle. It counts from the recorded
+// uncordon. When none is recorded (the run stopped with the node cordoned
+// and an operator uncordoned it, its uncordon landed without the step write,
+// or its fence was cleared), it requires every Node schedulable and unmarked
+// now, and counts from now: the uncordon happened before that. A restart
+// starts that count over.
 func (r *Reconciler) nmPostUncordonHold(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
 	prev, err := r.previousCordon(ctx, u)
 	if err != nil || prev == nil {
 		return err
 	}
-	st := prev.Status.NodeMaintenance.Nodes[0]
-	node := st.KubeNodeName
-	if node == "" {
-		node = st.Name
-	}
 	var anchor time.Time
 	var since string
-	if st.UncordonedAt != nil {
-		anchor = st.UncordonedAt.Time
-		since = fmt.Sprintf("TalosUpgrade %s uncordoned Node %s at %s", prev.Name, node, anchor.UTC().Format(time.RFC3339))
+	if prev.uncordonedAt != nil && !prev.uncordonedAt.IsZero() {
+		anchor = prev.uncordonedAt.Time
+		since = fmt.Sprintf("TalosUpgrade %s uncordoned Node %s at %s", prev.name, prev.node, anchor.UTC().Format(time.RFC3339))
 	} else {
 		var nodes corev1.NodeList
 		if err := r.reader().List(ctx, &nodes); err != nil {
 			return fmt.Errorf("list Nodes for the post-uncordon hold: %w", err)
 		}
-		for i := range nodes.Items {
-			if _, marked := cordonMarker(ctx, &nodes.Items[i]); marked || nodes.Items[i].Spec.Unschedulable {
-				// Preflight's Node check stops the run.
-				return nil
-			}
+		// A Node still cordoned stops the run here: an uncordon during the
+		// rest of preflight must not let it start without the hold.
+		if err := requireSchedulableNodes(ctx, nodes.Items); err != nil {
+			return err
 		}
 		anchor = r.now()
-		since = fmt.Sprintf("TalosUpgrade %s recorded no uncordon of Node %s; every Node was schedulable at %s", prev.Name, node, anchor.UTC().Format(time.RFC3339))
+		since = fmt.Sprintf("TalosUpgrade %s recorded no uncordon of Node %s; every Node was schedulable at %s", prev.name, prev.node, anchor.UTC().Format(time.RFC3339))
 	}
 	cfg := auth.cfg.NodeMaintenance
 	end := anchor.Add(cfg.EffectivePostUncordonHold())
