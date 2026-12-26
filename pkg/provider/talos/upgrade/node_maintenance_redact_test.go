@@ -132,9 +132,22 @@ func TestNodeMaintenanceSinksWithholdSourceText(t *testing.T) {
 			want: []string{"Window did not pass within", "evaluate Window", "Unavailable"},
 		},
 		{
+			name: "Preflight Restored peer Talos services unhealthy",
+			setup: func(e *nmEnv) {
+				e.cluster.serviceErr["10.0.0.2:50000"] = status.Error(codes.Internal, "service etcd: "+sinkCanary)
+			},
+			step: v1alpha1.TalosNodeMaintenanceStepPreflight,
+			want: []string{"Restored did not pass before the disruption", "peer-talos-services", "cp-2 (10.0.0.2:50000)", "Internal"},
+		},
+		{
 			name: "Restored peer Talos services unhealthy",
 			setup: func(e *nmEnv) {
+				calls := 0
 				e.preds[v1alpha1.TalosMaintenanceRestored] = func() *v1alpha1.TalosMaintenancePredicate {
+					// The first evaluation is preflight's.
+					if calls++; calls == 1 {
+						return passingPredicate(v1alpha1.TalosMaintenanceRestored)
+					}
 					e.advance(time.Minute)
 					e.cluster.mu.Lock()
 					e.cluster.serviceErr["10.0.0.2:50000"] = status.Error(codes.Internal, "service etcd: "+sinkCanary)
