@@ -1037,9 +1037,22 @@ spec:
                         cordonedAt:
                           format: date-time
                           type: string
+                        dispatchBounces:
+                          description: |-
+                            DispatchBounces counts how many times Dispatch returned to Drain because
+                            an evictable Pod landed on the cordoned node after the drain.
+                          format: int32
+                          minimum: 0
+                          type: integer
                         doneAt:
                           description: DoneAt is when the node reached step Done.
                           format: date-time
+                          type: string
+                        kubeNodeName:
+                          description: |-
+                            KubeNodeName is the Kubernetes Node that preflight matched to the
+                            node's Talos endpoint.
+                          maxLength: 253
                           type: string
                         kubeNodeUID:
                           description: |-
@@ -1085,6 +1098,45 @@ spec:
                         message:
                           maxLength: 1024
                           type: string
+                        migrateVMIs:
+                          description: |-
+                            MigrateVMIs lists the VMIs observed on the target node that Step 2 must
+                            migrate and verify healthy off the node before Cordon.
+                          items:
+                            description: |-
+                              TalosNodeMaintenanceVMI identifies a VirtualMachineInstance that preflight
+                              saw on the target node and Step 2 must verify migrated off it before Cordon.
+                            properties:
+                              migratedAt:
+                                description: |-
+                                  MigratedAt is when this run verified this VMI's migration completed off
+                                  the target node.
+                                format: date-time
+                                type: string
+                              migrationStartedAt:
+                                description: |-
+                                  MigrationStartedAt is the run's intent to migrate this VMI, persisted
+                                  before it creates the migration. Once it is set the run never creates
+                                  another migration: a resume adopts the run's visible migration or
+                                  stops for an operator.
+                                format: date-time
+                                type: string
+                              name:
+                                maxLength: 253
+                                type: string
+                              namespace:
+                                maxLength: 63
+                                type: string
+                              uid:
+                                description: UID is the VMI UID observed when the
+                                  obligation was recorded.
+                                type: string
+                            required:
+                            - name
+                            - namespace
+                            type: object
+                          maxItems: 16
+                          type: array
                         migration:
                           description: |-
                             Migration names the VirtualMachineInstanceMigration this run created
@@ -1131,6 +1183,12 @@ spec:
                           - Uncordon
                           - Restored
                           - Done
+                          type: string
+                        stepDeadline:
+                          description: |-
+                            StepDeadline is when the current step's budget expires, persisted so
+                            resumed reconciles bound their entry reads and validation backoff.
+                          format: date-time
                           type: string
                         stepStartedAt:
                           description: StepStartedAt is when the current step began.

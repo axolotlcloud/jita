@@ -765,10 +765,20 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 	if tu.Status.AccessRequestUID != req.UID {
 		return nil
 	}
-	// A NodeMaintenance run owns its terminal outcome: revocation cancels its
-	// in-flight work, and the serialized reconciler writes the result once
-	// that work has stopped, so a cordon or fence isn't hidden by Cancelled.
-	if tu.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance {
+	// A NodeMaintenance or ClearFence run owns its terminal outcome:
+	// revocation cancels its in-flight work, and the serialized reconciler
+	// (which watches AccessRequests) writes the result once that work has
+	// stopped. A NodeMaintenance's cordon or fence isn't hidden by Cancelled,
+	// and a ClearFence that already cleared its target records that, with the
+	// recovery it leaves, instead of being overwritten mid-write.
+	// Natural expiry while an ambiguous dispatch is awaiting read-only resume
+	// verification defers the cutoff decision to the reconciler, matching
+	// standalone per-node operations. Explicit revocation, release, or deletion
+	// still cancels immediately.
+	if tu.Spec.Operation == v1alpha1.TalosOperationNodeMaintenance || tu.Spec.Operation == v1alpha1.TalosOperationClearFence {
+		if isNaturalExpiryRevoke(ctx, req) && DefersNaturalExpiry(&tu) {
+			return nil
+		}
 		if p.OnRevokeUpgrade != nil && req.UID != "" {
 			p.OnRevokeUpgrade(tu.UID, req.UID)
 		}
@@ -807,10 +817,8 @@ func (p *Provider) revokeController(ctx context.Context, req *v1alpha1.AccessReq
 	// verification defers the terminal outcome to the TalosUpgrade reconciler,
 	// which owns comparing waitDeadline against grant expiry. Explicit
 	// revocation, release, or deletion still cancels immediately below.
-	if isNaturalExpiryRevoke(ctx, req) {
-		if _, ok := PendingResumeVerificationNode(&tu); ok {
-			return nil
-		}
+	if isNaturalExpiryRevoke(ctx, req) && DefersNaturalExpiry(&tu) {
+		return nil
 	}
 
 	if p.OnRevokeUpgrade != nil && req.UID != "" {

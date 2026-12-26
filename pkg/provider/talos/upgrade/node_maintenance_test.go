@@ -123,10 +123,11 @@ func TestNodeMaintenanceRefusedWhileDisabled(t *testing.T) {
 	}
 }
 
-// The refusal leaves alone any object it can't have started: terminal,
-// fenced, or started by a newer release. A backout must keep that run's
-// fence, finalizers, and status.
-func TestNodeMaintenanceRefusalLeavesOtherObjectsAlone(t *testing.T) {
+// With the flag off, a run already under way stops Failed with a status-only
+// write that keeps its fence and finalizers. Terminal and fenced deleting
+// objects stay as they are, except that a terminal run holding no fence loses
+// MaintenanceFinalizer.
+func TestNodeMaintenanceKillSwitchStopsRunsStatusOnly(t *testing.T) {
 	now := metav1.Now()
 	mk := func(name string, phase v1alpha1.TalosUpgradePhase) *v1alpha1.TalosUpgrade {
 		u := nodeMaintenanceTU(name)
@@ -138,103 +139,166 @@ func TestNodeMaintenanceRefusalLeavesOtherObjectsAlone(t *testing.T) {
 	fenced.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseRebooting, DispatchedAt: &now}}
 	done := mk("done", v1alpha1.TalosUpgradePhaseSucceeded)
 	cancelled := mk("cancelled", v1alpha1.TalosUpgradePhaseCancelled)
-	running := mk("running", v1alpha1.TalosUpgradePhaseRunning)
-	running.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDrain}}}
-	dispatched := mk("dispatched", v1alpha1.TalosUpgradePhaseAuthorized)
-	dispatched.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseRebooting, DispatchedAt: &now}}
-	stepped := mk("stepped", v1alpha1.TalosUpgradePhaseAuthorized)
-	stepped.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{}
-	// A deleted run keeps a fence for ClearFence. Unfenced, it ends and loses
-	// its finalizer (TestNodeMaintenanceEnvtest "deleting run").
+	// A deleted, fenced Running run ends Cancelled with ClearFence/cordon
+	// recovery instructions and keeps its finalizer and fence for ClearFence.
+	// Unfenced, it ends and loses its finalizer (TestNodeMaintenanceEnvtest "deleting run").
 	deleting := mk("deleting", v1alpha1.TalosUpgradePhaseRunning)
 	deleting.DeletionTimestamp = &now
 	deleting.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseRebooting, DispatchedAt: &now}}
+	deleting.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDispatch}}}
 	// NodeMaintenance never touches the legacy finalizer.
 	legacy := mk("legacy", v1alpha1.TalosUpgradePhaseFailed)
 	legacy.Finalizers = []string{TalosUpgradeFinalizer}
-	objs := []*v1alpha1.TalosUpgrade{fenced, done, cancelled, running, dispatched, stepped, deleting, legacy}
+	running := mk("running", v1alpha1.TalosUpgradePhaseRunning)
+	running.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDrain}}}
+	dispatched := mk("dispatched", v1alpha1.TalosUpgradePhaseRunning)
+	dispatched.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseRebooting, DispatchedAt: &now}}
+	dispatched.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDispatch}}}
+	untouched := []*v1alpha1.TalosUpgrade{fenced, done, cancelled, legacy}
+	stopped := []*v1alpha1.TalosUpgrade{running, dispatched}
 	// A terminal run without a fence keeps nothing: its own finalizer goes,
 	// and nothing else about it changes.
 	released := map[string]bool{"done": true, "cancelled": true}
 
-	for _, enabled := range []bool{false, true} {
-		var cobjs []client.Object
-		for _, o := range objs {
-			cobjs = append(cobjs, o.DeepCopy())
+	var cobjs []client.Object
+	all := append(append(slices.Clone(untouched), stopped...), deleting)
+	for _, o := range all {
+		cobjs = append(cobjs, o.DeepCopy())
+	}
+	r, spy, cluster := newRefusalReconciler(t, false, cobjs...)
+	before := map[string]string{}
+	for _, o := range all {
+		var cur v1alpha1.TalosUpgrade
+		if err := spy.Get(context.Background(), client.ObjectKeyFromObject(o), &cur); err != nil {
+			t.Fatal(err)
 		}
-		r, spy, cluster := newRefusalReconciler(t, enabled, cobjs...)
-		before := map[string]string{}
-		for _, o := range objs {
-			var cur v1alpha1.TalosUpgrade
-			if err := spy.Get(context.Background(), client.ObjectKeyFromObject(o), &cur); err != nil {
-				t.Fatal(err)
+		before[o.Name] = cur.ResourceVersion
+	}
+	got := reconcileNodeMaintenanceAllowing(t, r, spy, map[string]bool{"patch done": true, "patch cancelled": true}, all...)
+	for _, o := range untouched {
+		g := got[o.Name]
+		if released[o.Name] {
+			if len(g.Finalizers) != 0 || g.Status.Phase != o.Status.Phase || g.Status.Message != o.Status.Message {
+				t.Errorf("%s: finalizers %v phase %s message %q", o.Name, g.Finalizers, g.Status.Phase, g.Status.Message)
 			}
-			before[o.Name] = cur.ResourceVersion
+			continue
 		}
-		got := reconcileNodeMaintenanceAllowing(t, r, spy, map[string]bool{"patch done": true, "patch cancelled": true}, objs...)
-		for _, o := range objs {
-			g := got[o.Name]
-			if released[o.Name] {
-				if len(g.Finalizers) != 0 || g.Status.Phase != o.Status.Phase || g.Status.Message != o.Status.Message {
-					t.Errorf("enabled=%v %s: finalizers %v phase %s message %q", enabled, o.Name, g.Finalizers, g.Status.Phase, g.Status.Message)
-				}
-				continue
-			}
-			if g.ResourceVersion != before[o.Name] {
-				t.Errorf("enabled=%v %s: object was written (phase %s, message %q)", enabled, o.Name, g.Status.Phase, g.Status.Message)
-			}
-			if !slices.Equal(g.Finalizers, o.Finalizers) {
-				t.Errorf("enabled=%v %s: finalizers %v", enabled, o.Name, g.Finalizers)
-			}
+		if g.ResourceVersion != before[o.Name] {
+			t.Errorf("%s: object was written (phase %s, message %q)", o.Name, g.Status.Phase, g.Status.Message)
 		}
-		if roles := cluster.rolesUsed(); len(roles) != 0 {
-			t.Fatalf("refusal minted Talos clients: %v", roles)
+		if !slices.Equal(g.Finalizers, o.Finalizers) {
+			t.Errorf("%s: finalizers %v", o.Name, g.Finalizers)
 		}
+	}
+	for _, o := range stopped {
+		g := got[o.Name]
+		if g.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(g.Status.Message, msgNodeMaintenanceDisabled) ||
+			!strings.Contains(g.Status.Message, "stopped at step "+string(o.Status.NodeMaintenance.Nodes[0].Step)) {
+			t.Errorf("%s: phase %s message %q", o.Name, g.Status.Phase, g.Status.Message)
+		}
+		if !slices.Equal(g.Finalizers, o.Finalizers) {
+			t.Errorf("%s: finalizers %v", o.Name, g.Finalizers)
+		}
+		if len(o.Status.Nodes) > 0 && (len(g.Status.Nodes) == 0 || g.Status.Nodes[0].DispatchedAt == nil || !talos.HasActiveFence(&g)) {
+			t.Errorf("%s: the stop dropped the dispatch fence: %+v", o.Name, g.Status.Nodes)
+		}
+	}
+	gd := got[deleting.Name]
+	if gd.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled ||
+		!strings.Contains(gd.Status.Message, "ClearFence") ||
+		!strings.Contains(gd.Status.Message, v1alpha1.TalosMaintenanceCordonAnnotation) {
+		t.Errorf("deleting: phase %s message %q", gd.Status.Phase, gd.Status.Message)
+	}
+	if !slices.Equal(gd.Finalizers, deleting.Finalizers) || !talos.HasActiveFence(&gd) {
+		t.Errorf("deleting: finalizers %v fence %v", gd.Finalizers, talos.HasActiveFence(&gd))
+	}
+	if roles := cluster.rolesUsed(); len(roles) != 0 {
+		t.Fatalf("the kill switch minted Talos clients: %v", roles)
 	}
 }
 
-// With the flag on, this release still refuses, and says why: first that the
-// finalizer's admission policy is missing or drifted, then that the executor
-// isn't in this release.
-func TestNodeMaintenanceRefusedWhileEnabled(t *testing.T) {
-	shippedPolicy, shippedBinding, err := loadShippedPolicy(TalosUpgradePolicyName)
-	if err != nil {
-		t.Fatal(err)
+// With the flag off, a run that already reached durable success (node
+// Succeeded and step Done) finalizes Succeeded rather than Failed, and drops
+// its unfenced MaintenanceFinalizer.
+func TestNodeMaintenanceKillSwitchFinalizesDurableSuccess(t *testing.T) {
+	now := metav1.Now()
+	u := nodeMaintenanceTU("durable-done")
+	u.Finalizers = []string{MaintenanceFinalizer}
+	u.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
+	u.Status.Message = "maintained node cp-1 (Reboot): drained, rebooted, verified, uncordoned, and restored"
+	u.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{Name: "cp-1", Phase: v1alpha1.TalosNodePhaseSucceeded, DispatchedAt: &now}}
+	u.Status.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceStatus{
+		Nodes: []v1alpha1.TalosNodeMaintenanceNodeStatus{{Name: "cp-1", Step: v1alpha1.TalosNodeMaintenanceStepDone, DoneAt: &now}},
 	}
-	policy := func(mutate func(*admissionv1.ValidatingAdmissionPolicy)) *admissionv1.ValidatingAdmissionPolicy {
-		p := shippedPolicy.DeepCopy()
-		p.ResourceVersion = ""
-		if mutate != nil {
-			mutate(p)
-		}
-		return p
+	r, spy, cluster := newRefusalReconciler(t, false, u)
+	got := reconcileNodeMaintenanceAllowing(t, r, spy, map[string]bool{"patch durable-done": true}, u)
+	g := got[u.Name]
+	if g.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || g.Status.CompletedAt == nil {
+		t.Fatalf("phase=%s completedAt=%v message=%q", g.Status.Phase, g.Status.CompletedAt, g.Status.Message)
 	}
-	binding := shippedBinding.DeepCopy()
-	binding.ResourceVersion = ""
+	if len(g.Finalizers) != 0 {
+		t.Fatalf("finalizers = %v, want empty", g.Finalizers)
+	}
+	if roles := cluster.rolesUsed(); len(roles) != 0 {
+		t.Fatalf("minted Talos clients: %v", roles)
+	}
+}
 
-	for name, tc := range map[string]struct {
-		objs []client.Object
-		want string
-	}{
-		"no policy":  {nil, `node maintenance refused: required ValidatingAdmissionPolicy "jita-talosupgrade" is unavailable`},
-		"no binding": {[]client.Object{policy(nil)}, `node maintenance refused: required ValidatingAdmissionPolicyBinding "jita-talosupgrade" is unavailable`},
-		"finalizer clause dropped": {[]client.Object{policy(func(p *admissionv1.ValidatingAdmissionPolicy) {
-			p.Spec.Validations = slices.DeleteFunc(p.Spec.Validations, func(v admissionv1.Validation) bool {
-				return strings.Contains(v.Message, "maintenance finalizer stays")
-			})
-		}), binding.DeepCopy()}, `does not match the shipped policy`},
-		"shipped policy": {[]client.Object{policy(nil), binding.DeepCopy()}, msgNodeMaintenanceNotImplemented},
+// With --talos-node-maintenance=true, a missing or drifted jita-talosupgrade
+// admission policy refuses the run before ensureFinalizer, with zero
+// finalizers and zero writes outside status.
+func TestNodeMaintenanceAdmissionMissingOrDriftedRefused(t *testing.T) {
+	for name, mutate := range map[string]func(t *testing.T, fc client.Client){
+		"missing policy": func(t *testing.T, fc client.Client) {
+			if err := fc.Delete(context.Background(), &admissionv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: TalosUpgradePolicyName}}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"missing binding": func(t *testing.T, fc client.Client) {
+			if err := fc.Delete(context.Background(), &admissionv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: TalosUpgradePolicyName}}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"drifted policy": func(t *testing.T, fc client.Client) {
+			var p admissionv1.ValidatingAdmissionPolicy
+			if err := fc.Get(context.Background(), client.ObjectKey{Name: TalosUpgradePolicyName}, &p); err != nil {
+				t.Fatal(err)
+			}
+			p.Spec.Validations = p.Spec.Validations[:len(p.Spec.Validations)-1]
+			if err := fc.Update(context.Background(), &p); err != nil {
+				t.Fatal(err)
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			u := nodeMaintenanceTU("enabled")
-			u.Status.Phase = v1alpha1.TalosUpgradePhaseAuthorized
-			r, spy, cluster := newRefusalReconciler(t, true, append(tc.objs, u)...)
-			g := reconcileNodeMaintenance(t, r, spy, u)["enabled"]
-			if g.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(g.Status.Message, tc.want) {
-				t.Fatalf("phase=%s message=%q, want %q", g.Status.Phase, g.Status.Message, tc.want)
+			fc, tu, _, _, _, cluster, rec, _ := setupFixture(t, fixtureOpts{
+				operation:       v1alpha1.TalosOperationNodeMaintenance,
+				nodes:           []string{"cp-1"},
+				nodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{Action: v1alpha1.TalosNodeMaintenanceReboot},
+				grantCfg:        nmRunGrantCfg(),
+			})
+			mutate(t, fc)
+			rec.NodeMaintenance = true
+			spy := &writeSpy{Client: fc}
+			rec.Client = spy
+			if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+				t.Fatalf("Reconcile: %v", err)
 			}
-			if len(g.Finalizers) != 0 || len(cluster.rolesUsed()) != 0 {
-				t.Fatalf("finalizers=%v roles=%v", g.Finalizers, cluster.rolesUsed())
+			var got v1alpha1.TalosUpgrade
+			if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(got.Status.Message, "node maintenance refused:") {
+				t.Fatalf("phase=%s message=%q", got.Status.Phase, got.Status.Message)
+			}
+			if len(got.Finalizers) != 0 {
+				t.Fatalf("finalizers = %v, want empty", got.Finalizers)
+			}
+			if len(spy.writes) != 0 {
+				t.Fatalf("wrote outside status: %v", spy.writes)
+			}
+			if len(cluster.events) != 0 {
+				t.Fatalf("sent Talos RPCs: %v", cluster.events)
 			}
 		})
 	}

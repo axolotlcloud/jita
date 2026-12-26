@@ -571,9 +571,9 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		if err := s.store.API.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: tu.Spec.Rollback.TargetUpgrade}, &targetTU); err != nil {
 			rv.GrantUnavailable = true
 			if apierrors.IsNotFound(err) {
-				rv.GrantUnavailableReason = fmt.Sprintf("Target UpgradeOS %q no longer exists.", notify.Clean(tu.Spec.Rollback.TargetUpgrade, 64))
+				rv.GrantUnavailableReason = fmt.Sprintf("Target TalosUpgrade %q no longer exists.", notify.Clean(tu.Spec.Rollback.TargetUpgrade, 64))
 			} else {
-				rv.GrantUnavailableReason = "Could not load the target UpgradeOS from the cluster."
+				rv.GrantUnavailableReason = "Could not load the target TalosUpgrade from the cluster."
 			}
 		} else if _, vErr := talos.ValidateRollbackTarget(&tu, &targetTU, cfg); vErr != nil {
 			rv.GrantUnavailable = true
@@ -748,7 +748,7 @@ func formatNodeMaintenanceFacts(tu *v1alpha1.TalosUpgrade, cfg talos.GrantConfig
 		detailFact{Label: "Reboot mode", Value: notify.Clean(string(mode), 32), Mono: true},
 		detailFact{
 			Label: "Steps",
-			Value: "Preflight gates (refuses the node that runs jita-talos-provider); live-migrate VMIs off the node; cordon; drain like kubectl drain --ignore-daemonsets --delete-emptydir-data (PodDisruptionBudgets enforced by the API server, full termination grace); window gates; " +
+			Value: "Waits out the post-uncordon hold after the previous maintenance; preflight gates, Restored included (refuses the node that runs jita-talos-provider); live-migrate VMIs off the node; cordon; drain like kubectl drain --ignore-daemonsets --delete-emptydir-data (PodDisruptionBudgets enforced by the API server, full termination grace); window gates; " +
 				notify.Clean(string(spec.Action), 32) + " with boot proof; safe-to-uncordon gates; uncordon; restored gates. Pass-wide Ceph noout stays manual. A failed gate stops the run with no automatic undo, and a cordoned node blocks other Reboot, UpgradeOS, and UpgradeK8s runs until a person uncordons it.",
 		},
 	)
@@ -767,6 +767,7 @@ func formatNodeMaintenanceFacts(tu *v1alpha1.TalosUpgrade, cfg talos.GrantConfig
 				Label: "Timeouts",
 				Value: "migration " + nm.EffectiveMigrationTimeout().String() + ", drain " + nm.EffectiveDrainTimeout().String() +
 					", window " + nm.EffectiveWindowTimeout().String() + ", restore " + nm.EffectiveRestoreTimeout().String() +
+					"; post-uncordon hold " + nm.EffectivePostUncordonHold().String() +
 					"; needs " + nm.EffectiveMinGrantRemaining().String() + " of grant left at preflight",
 				Mono: true,
 			})
@@ -933,7 +934,7 @@ func formatRollbackFacts(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) []d
 	if ev == nil {
 		return nil
 	}
-	targetSummary := fmt.Sprintf("%s (UID %s, UpgradeOS, phase %s)",
+	targetSummary := fmt.Sprintf("%s (UID %s, OS upgrade, phase %s)",
 		notify.Clean(ev.TargetUpgrade, 253),
 		notify.Clean(string(ev.TargetUpgradeUID), 64),
 		notify.Clean(string(ev.TargetPhase), 32),

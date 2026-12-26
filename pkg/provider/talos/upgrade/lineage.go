@@ -3,6 +3,7 @@ package upgrade
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -30,8 +31,16 @@ type pendingBootLineage struct {
 	Previous  string                 `json:"previous,omitempty"`
 }
 
-func changesBootLineage(op v1alpha1.TalosUpgradeOperation) bool {
-	return op == v1alpha1.TalosOperationUpgradeOS || op == v1alpha1.TalosOperationRollback
+// changesBootLineage reports whether u's dispatch changes the node's boot
+// entry: UpgradeOS, Rollback, and a NodeMaintenance whose action is UpgradeOS.
+func changesBootLineage(u *v1alpha1.TalosUpgrade) bool {
+	switch u.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationRollback:
+		return true
+	case v1alpha1.TalosOperationNodeMaintenance:
+		return u.Spec.NodeMaintenance != nil && u.Spec.NodeMaintenance.Action == v1alpha1.TalosNodeMaintenanceUpgradeOS
+	}
+	return false
 }
 
 func (r *Reconciler) recordBootLineage(ctx context.Context, u, target *v1alpha1.TalosUpgrade, node string, entry talos.BootLineageEntry) (lineageErr, apiErr error) {
@@ -105,26 +114,54 @@ func (r *Reconciler) recordBootLineage(ctx context.Context, u, target *v1alpha1.
 // restores its predecessor if the marker was never written or was cleared as
 // known unsent. An unreadable owner is not evidence that dispatch was unsent.
 func (r *Reconciler) settleBootLineage(ctx context.Context) error {
-	return r.resolveBootLineage(ctx, nil)
+	return r.resolveBootLineage(ctx, statusPersistTimeout, nil)
+}
+
+// settleOnResume settles boot lineage before a reconcile goes on. A Running
+// operation settles only within its persisted step and grant deadlines: past
+// either, it goes on without settling, so the run stops on that deadline with
+// its fence held, and the pending entry waits for a later settle.
+func (r *Reconciler) settleOnResume(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+		return r.settleBootLineage(ctx)
+	}
+	deadline, _ := r.persistedStepDeadline(u)
+	if exp := u.Status.ExpiresAt; exp != nil && (deadline.IsZero() || exp.Time.Before(deadline)) {
+		deadline = exp.Time
+	}
+	if deadline.IsZero() {
+		return r.settleBootLineage(ctx)
+	}
+	limit := min(deadline.Sub(r.now()), statusPersistTimeout)
+	var err error
+	if limit > 0 {
+		err = r.resolveBootLineage(ctx, limit, nil)
+		reached := !r.now().Before(deadline) || (limit < statusPersistTimeout && errors.Is(err, context.DeadlineExceeded))
+		if err == nil || !reached {
+			return err
+		}
+	}
+	log.FromContext(ctx).Info("leaving boot lineage unsettled past the run's deadline", "deadline", deadline, "error", err)
+	return nil
 }
 
 func (r *Reconciler) restoreUnsentBootLineage(ctx context.Context, u *v1alpha1.TalosUpgrade, idx int) error {
-	if !changesBootLineage(u.Spec.Operation) || idx < 0 || idx >= len(u.Status.Nodes) {
+	if !changesBootLineage(u) || idx < 0 || idx >= len(u.Status.Nodes) {
 		return nil
 	}
-	return r.resolveBootLineage(ctx, func(p pendingBootLineage) bool {
+	return r.resolveBootLineage(ctx, statusPersistTimeout, func(p pendingBootLineage) bool {
 		return p.Namespace == u.Namespace && p.Upgrade == u.Name &&
 			p.Entry.TalosUpgradeUID == u.UID && p.Entry.Operation == u.Spec.Operation &&
 			p.matchesDispatch(u.Status.Nodes[idx])
 	})
 }
 
-func (r *Reconciler) resolveBootLineage(ctx context.Context, knownUnsent func(pendingBootLineage) bool) error {
+func (r *Reconciler) resolveBootLineage(ctx context.Context, limit time.Duration, knownUnsent func(pendingBootLineage) bool) error {
 	parent := reconcileParentCtx(ctx)
 	if parent.Err() != nil {
 		return errControllerStopping
 	}
-	writeCtx, cancel := context.WithTimeout(parent, statusPersistTimeout)
+	writeCtx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 
 	key := talos.BootLineageKey()
