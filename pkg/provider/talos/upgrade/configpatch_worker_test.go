@@ -701,3 +701,21 @@ func TestConfigPatchEvidenceReportsInitialConnectFailures(t *testing.T) {
 		})
 	}
 }
+
+// TestNodeMaintenanceRoutesToWriteWorker: a NodeMaintenance run, with either
+// action, belongs to the write worker, never the maintenance-check or
+// ConfigPatch preview worker.
+func TestNodeMaintenanceRoutesToWriteWorker(t *testing.T) {
+	for _, action := range []v1alpha1.TalosNodeMaintenanceAction{
+		v1alpha1.TalosNodeMaintenanceReboot,
+		v1alpha1.TalosNodeMaintenanceUpgradeOS,
+	} {
+		u := &v1alpha1.TalosUpgrade{Spec: v1alpha1.TalosUpgradeSpec{
+			Operation:       v1alpha1.TalosOperationNodeMaintenance,
+			NodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{Action: action},
+		}}
+		if got := upgradeWorkerFor(u); got != workerWrite {
+			t.Errorf("NodeMaintenance %s routed to worker %d, want write worker %d", action, got, workerWrite)
+		}
+	}
+}

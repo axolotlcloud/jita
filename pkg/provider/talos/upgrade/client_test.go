@@ -171,6 +171,8 @@ type fakeMachineServer struct {
 	lastReboot      *machine.RebootRequest
 	onApplyConfig   func(context.Context, *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error)
 	onRollback      func(context.Context) error
+	onUpgrade       func(context.Context, *machine.UpgradeRequest) error
+	onReboot        func(context.Context, *machine.RebootRequest) error
 }
 
 func (s *fakeMachineServer) etcdFor(ctx context.Context) fakeNodeEtcd {
@@ -328,7 +330,13 @@ func (s *fakeMachineServer) Upgrade(ctx context.Context, req *machine.UpgradeReq
 	s.record(ctx, "Upgrade")
 	s.mu.Lock()
 	s.lastUpgrade = req
+	hook := s.onUpgrade
 	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 	return &machine.UpgradeResponse{}, nil
 }
 
@@ -339,7 +347,13 @@ func (s *fakeMachineServer) Reboot(ctx context.Context, req *machine.RebootReque
 	s.record(ctx, "Reboot")
 	s.mu.Lock()
 	s.lastReboot = req
+	hook := s.onReboot
 	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 	return &machine.RebootResponse{}, nil
 }
 

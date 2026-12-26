@@ -65,9 +65,44 @@ var nodeDrainWriteSteps = []v1alpha1.TalosNodeMaintenanceStep{
 	v1alpha1.TalosNodeMaintenanceStepUncordon,
 }
 
-var errDrainWriterExpired = errors.New("node-drain writer expired")
+var (
+	errDrainWriterExpired = errors.New("node-drain writer expired")
+	errDrainWriterStopped = errors.New("node-drain writer stopped after it could no longer verify admission")
+	errDrainPodChanged    = errors.New("pod no longer matches the requested UID and placement")
+)
 
 var nodeDrainKubeVirtVersion = schema.GroupVersion{Group: "kubevirt.io", Version: "v1"}
+
+// drainWriter is the step-bound Kubernetes write surface of NodeMaintenance.
+// Production always uses *nodeDrainWriter; tests may substitute one via
+// Reconciler.drainWriterHook when no real API server is running.
+type drainWriter interface {
+	cordon() error
+	uncordon() error
+	evict(key client.ObjectKey, uid types.UID) error
+	createMigration(key client.ObjectKey, uid types.UID) (*unstructured.Unstructured, error)
+	resumeMigration() (*unstructured.Unstructured, error)
+}
+
+func (r *Reconciler) openDrainWriter(
+	runCtx context.Context,
+	u *v1alpha1.TalosUpgrade,
+	node string,
+	step v1alpha1.TalosNodeMaintenanceStep,
+	grantExpiresAt time.Time,
+) (drainWriter, error) {
+	if r.drainWriterHook != nil {
+		return r.drainWriterHook(runCtx, u, node, step, grantExpiresAt)
+	}
+	return r.newNodeDrainWriter(runCtx, u, node, step, grantExpiresAt)
+}
+
+func drainKubeNodeName(progress *v1alpha1.TalosNodeMaintenanceNodeStatus) string {
+	if progress.KubeNodeName != "" {
+		return progress.KubeNodeName
+	}
+	return progress.Name
+}
 
 type nodeDrainWriter struct {
 	r           *Reconciler
@@ -78,6 +113,7 @@ type nodeDrainWriter struct {
 	requestUID  types.UID
 	planDigest  string
 	node        string
+	kubeNode    string
 	nodeUID     types.UID
 	step        v1alpha1.TalosNodeMaintenanceStep
 	cutoff      time.Time
@@ -120,7 +156,7 @@ func (r *Reconciler) newNodeDrainWriter(
 	w := &nodeDrainWriter{
 		r: r, runCtx: runCtx, run: client.ObjectKeyFromObject(u), runUID: u.UID,
 		requestName: u.Status.AccessRequestName, requestUID: u.Status.AccessRequestUID,
-		planDigest: u.Status.ApprovedPlanDigest, node: node, nodeUID: progress.KubeNodeUID, step: step,
+		planDigest: u.Status.ApprovedPlanDigest, node: node, kubeNode: drainKubeNodeName(progress), nodeUID: progress.KubeNodeUID, step: step,
 	}
 	ctx, cancel := context.WithTimeout(runCtx, nodeDrainRequestTimeout)
 	defer cancel()
@@ -188,11 +224,11 @@ func (r *Reconciler) verifyNodeDrainPolicies(ctx context.Context) error {
 func (w *nodeDrainWriter) checkAdmissionReady(ctx context.Context) error {
 	// A dry-run patch that only tests the Node name cannot mutate it, even
 	// if the API server has not loaded the exact policy we just read.
-	body, err := json.Marshal([]nodeDrainPatchOp{{Op: "test", Path: "/metadata/name", Value: w.node}})
+	body, err := json.Marshal([]nodeDrainPatchOp{{Op: "test", Path: "/metadata/name", Value: w.kubeNode}})
 	if err != nil {
 		return err
 	}
-	err = w.core.Patch(types.JSONPatchType).Resource("nodes").Name(w.node).MaxRetries(0).
+	err = w.core.Patch(types.JSONPatchType).Resource("nodes").Name(w.kubeNode).MaxRetries(0).
 		VersionedParams(&metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}, FieldManager: NodeDrainServiceAccountName}, scheme.ParameterCodec).
 		Body(body).Do(ctx).Error()
 	if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) {
@@ -224,8 +260,8 @@ func (w *nodeDrainWriter) liveRun(ctx context.Context) (*v1alpha1.TalosUpgrade, 
 	if err != nil {
 		return nil, nil, err
 	}
-	if progress.KubeNodeUID != w.nodeUID {
-		return nil, nil, fmt.Errorf("node-drain run %s no longer records the preflight UID for Node %s", w.run, w.node)
+	if progress.KubeNodeUID != w.nodeUID || drainKubeNodeName(progress) != w.kubeNode {
+		return nil, nil, fmt.Errorf("node-drain run %s no longer records the preflight UID for Node %s", w.run, w.kubeNode)
 	}
 	return &live, progress, nil
 }
@@ -235,7 +271,7 @@ func (w *nodeDrainWriter) writeContext(step v1alpha1.TalosNodeMaintenanceStep) (
 		return nil, nil, fmt.Errorf("node-drain writer is bound to %s, not %s", w.step, step)
 	}
 	if w.stopped.Load() {
-		return nil, nil, errors.New("node-drain writer stopped after it could no longer verify admission")
+		return nil, nil, errDrainWriterStopped
 	}
 	if err := w.runCtx.Err(); err != nil {
 		return nil, nil, err
@@ -313,18 +349,18 @@ func (w *nodeDrainWriter) checkDispatch(d *nodeDrainDispatch) error {
 		return fmt.Errorf("%w: cancelled on revocation", errRequestCancelled)
 	}
 	if w.stopped.Load() {
-		return errors.New("node-drain writer stopped after it could no longer verify admission")
+		return errDrainWriterStopped
 	}
 	return d.ctx.Err()
 }
 
 func (w *nodeDrainWriter) readNode(ctx context.Context) (*corev1.Node, error) {
 	var node corev1.Node
-	if err := w.apiReader().Get(ctx, client.ObjectKey{Name: w.node}, &node); err != nil {
-		return nil, fmt.Errorf("read node-drain Node %s: %w", w.node, err)
+	if err := w.apiReader().Get(ctx, client.ObjectKey{Name: w.kubeNode}, &node); err != nil {
+		return nil, fmt.Errorf("read node-drain Node %s: %w", w.kubeNode, err)
 	}
 	if node.UID != w.nodeUID || node.ResourceVersion == "" || node.DeletionTimestamp != nil {
-		return nil, fmt.Errorf("node %s is no longer the preflight Node", w.node)
+		return nil, fmt.Errorf("node %s is no longer the preflight Node", w.kubeNode)
 	}
 	return &node, nil
 }
@@ -363,7 +399,7 @@ func (w *nodeDrainWriter) setCordon(step v1alpha1.TalosNodeMaintenanceStep) erro
 	switch step {
 	case v1alpha1.TalosNodeMaintenanceStepCordon:
 		if node.Spec.Unschedulable || marked {
-			return fmt.Errorf("cannot cordon Node %s: already cordoned or marked", w.node)
+			return fmt.Errorf("cannot cordon Node %s: already cordoned or marked", w.kubeNode)
 		}
 		ops = append(ops, nodeDrainPatchOp{Op: "add", Path: "/spec/unschedulable", Value: true})
 		if len(node.Annotations) == 0 {
@@ -373,7 +409,7 @@ func (w *nodeDrainWriter) setCordon(step v1alpha1.TalosNodeMaintenanceStep) erro
 		}
 	case v1alpha1.TalosNodeMaintenanceStepUncordon:
 		if !node.Spec.Unschedulable || !marked || value != string(w.runUID) {
-			return fmt.Errorf("cannot uncordon Node %s: not cordoned by this run", w.node)
+			return fmt.Errorf("cannot uncordon Node %s: not cordoned by this run", w.kubeNode)
 		}
 		ops = append(ops,
 			nodeDrainPatchOp{Op: "test", Path: "/spec/unschedulable", Value: true},
@@ -391,7 +427,7 @@ func (w *nodeDrainWriter) setCordon(step v1alpha1.TalosNodeMaintenanceStep) erro
 	if err := w.checkDispatch(d); err != nil {
 		return err
 	}
-	return sourceErrorsFrom(d.ctx).record(w.core.Patch(types.JSONPatchType).Resource("nodes").Name(w.node).MaxRetries(0).
+	return sourceErrorsFrom(d.ctx).record(w.core.Patch(types.JSONPatchType).Resource("nodes").Name(w.kubeNode).MaxRetries(0).
 		VersionedParams(&metav1.PatchOptions{FieldManager: NodeDrainServiceAccountName}, scheme.ParameterCodec).
 		Body(body).Do(d.ctx).Error())
 }
@@ -407,14 +443,14 @@ func (w *nodeDrainWriter) evict(key client.ObjectKey, uid types.UID) error {
 		return err
 	}
 	if !node.Spec.Unschedulable || node.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != string(w.runUID) {
-		return fmt.Errorf("cannot evict from Node %s: not cordoned by this run", w.node)
+		return fmt.Errorf("cannot evict from Node %s: not cordoned by this run", w.kubeNode)
 	}
 	var pod corev1.Pod
 	if err := w.apiReader().Get(d.ctx, key, &pod); err != nil {
 		return fmt.Errorf("read eviction Pod %s: %w", key, err)
 	}
-	if uid == "" || pod.UID != uid || pod.Spec.NodeName != w.node {
-		return fmt.Errorf("pod %s no longer matches the requested UID and placement on Node %s", key, w.node)
+	if uid == "" || pod.UID != uid || pod.Spec.NodeName != w.kubeNode {
+		return fmt.Errorf("%w: pod %s does not match requested UID or placement on Node %s", errDrainPodChanged, key, w.kubeNode)
 	}
 	if err := w.checkDispatch(d); err != nil {
 		return err
@@ -438,7 +474,7 @@ func (w *nodeDrainWriter) createMigration(key client.ObjectKey, uid types.UID) (
 		return nil, err
 	}
 	if _, marked := node.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation]; marked || node.Spec.Unschedulable {
-		return nil, fmt.Errorf("cannot migrate VMIs from a cordoned or marked Node %s", w.node)
+		return nil, fmt.Errorf("cannot migrate VMIs from a cordoned or marked Node %s", w.kubeNode)
 	}
 	vmi := &unstructured.Unstructured{}
 	vmi.SetGroupVersionKind(nodeDrainKubeVirtVersion.WithKind("VirtualMachineInstance"))
@@ -453,9 +489,9 @@ func (w *nodeDrainWriter) createMigration(key client.ObjectKey, uid types.UID) (
 		condition, ok := c.(map[string]any)
 		return ok && condition["type"] == "LiveMigratable" && condition["status"] == "True"
 	})
-	if uid == "" || vmi.GetUID() != uid || nodeName != w.node || phase != "Running" ||
+	if uid == "" || vmi.GetUID() != uid || nodeName != w.kubeNode || phase != "Running" ||
 		evacuation != "" || placementErr != nil || !migratable || vmi.GetDeletionTimestamp() != nil {
-		return nil, fmt.Errorf("VMI %s no longer matches the requested UID or is not live-migratable on Node %s", key, w.node)
+		return nil, fmt.Errorf("VMI %s no longer matches the requested UID or is not live-migratable on Node %s", key, w.kubeNode)
 	}
 	obj := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"vmiName": key.Name}}}
 	obj.SetGroupVersionKind(nodeDrainKubeVirtVersion.WithKind("VirtualMachineInstanceMigration"))

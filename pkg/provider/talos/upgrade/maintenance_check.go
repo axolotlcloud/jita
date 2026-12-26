@@ -258,6 +258,12 @@ func (r *Reconciler) statusWriteResult(u *v1alpha1.TalosUpgrade, err error) (ctr
 // cancelled/expired; transient source failures inside the check become Unknown
 // gate results instead.
 func (r *Reconciler) evaluateMaintenance(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) (*v1alpha1.TalosMaintenanceStatus, error) {
+	return r.evaluateMaintenanceWith(ctx, u, auth, nil)
+}
+
+// evaluateMaintenanceWith is evaluateMaintenance with a hook that adjusts the
+// target, such as a NodeMaintenance run's OS image pair.
+func (r *Reconciler) evaluateMaintenanceWith(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, adjust func(*maintenance.Target)) (*v1alpha1.TalosMaintenanceStatus, error) {
 	if len(u.Spec.Nodes) != 1 {
 		return nil, fmt.Errorf("%w: maintenance check requires exactly one node", errValidationFailed)
 	}
@@ -316,12 +322,16 @@ func (r *Reconciler) evaluateMaintenance(ctx context.Context, u *v1alpha1.TalosU
 	if err != nil {
 		return nil, err
 	}
-	return maintenance.Evaluate(opCtx, *auth.cfg.Maintenance, src, maintenance.Target{
+	target := maintenance.Target{
 		Name:          node,
 		Endpoint:      endpoint,
 		IP:            talos.EndpointHost(endpoint),
 		EtcdEndpoints: approvedEtcd,
-	})
+	}
+	if adjust != nil {
+		adjust(&target)
+	}
+	return maintenance.Evaluate(opCtx, *auth.cfg.Maintenance, src, target)
 }
 
 func (r *Reconciler) maintenanceSources(cfg maintenance.Config, targetReader, etcdReader Client) (maintenance.Sources, error) {
