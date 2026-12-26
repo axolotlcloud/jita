@@ -1037,6 +1037,13 @@ spec:
                       type: string
                     toVersion:
                       type: string
+                    waitDeadline:
+                      description: |-
+                        WaitDeadline is persisted with DispatchedAt for Reboot, UpgradeOS, and
+                        Rollback. After a restart with an unknown outcome, the controller
+                        verifies the node read-only until this time, never replaying the RPC.
+                      format: date-time
+                      type: string
                   required:
                   - name
                   - phase

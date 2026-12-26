@@ -1288,6 +1288,10 @@ func (in *TalosUpgradeNodeStatus) DeepCopyInto(out *TalosUpgradeNodeStatus) {
 		in, out := &in.DispatchedAt, &out.DispatchedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.WaitDeadline != nil {
+		in, out := &in.WaitDeadline, &out.WaitDeadline
+		*out = (*in).DeepCopy()
+	}
 	if in.StartedAt != nil {
 		in, out := &in.StartedAt, &out.StartedAt
 		*out = (*in).DeepCopy()

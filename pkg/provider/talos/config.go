@@ -824,6 +824,31 @@ func HasDurableSuccess(tu *v1alpha1.TalosUpgrade) bool {
 	}
 }
 
+// PendingResumeVerificationNode returns the index of a Running per-node
+// operation's dispatched node that is awaiting read-only post-operation
+// verification until its waitDeadline, or (-1, false) when none is active.
+func PendingResumeVerificationNode(tu *v1alpha1.TalosUpgrade) (int, bool) {
+	if tu == nil || tu.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+		return -1, false
+	}
+	switch tu.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback:
+	default:
+		return -1, false
+	}
+	for i := range tu.Status.Nodes {
+		n := &tu.Status.Nodes[i]
+		if n.DispatchedAt == nil || n.PreBootID == "" {
+			continue
+		}
+		switch n.Phase {
+		case v1alpha1.TalosNodePhaseUpgrading, v1alpha1.TalosNodePhaseRebooting, v1alpha1.TalosNodePhaseRollingBack:
+			return i, true
+		}
+	}
+	return -1, false
+}
+
 type canonicalPlanNode struct {
 	Name     string `json:"name"`
 	Endpoint string `json:"endpoint"`

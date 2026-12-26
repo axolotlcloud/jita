@@ -1324,7 +1324,9 @@ func TestReconcilerReviewRegressions(t *testing.T) {
 				"endpoints": map[string]string{"cp-1": "10.0.0.1:50000"},
 			},
 		})
-		dispatched := metav1.NewTime(baseTime.Add(5 * time.Second))
+		// A fence from before waitDeadline existed, dispatched long enough ago
+		// that DispatchedAt plus NodeWaitTimeout has passed.
+		dispatched := metav1.NewTime(baseTime.Add(-time.Hour))
 		tu.Status.Phase = v1alpha1.TalosUpgradePhaseRunning
 		tu.Status.Nodes = []v1alpha1.TalosUpgradeNodeStatus{{
 			Name:         "cp-1",

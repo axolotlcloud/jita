@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -58,6 +60,8 @@ var (
 	errAwaitingValidation   = errors.New("waiting for AccessProvider catalog validation")
 	errAnotherUpgradeActive = errors.New("another TalosUpgrade is active or holds an uncleared dispatch fence")
 	errRequestCancelled     = errors.New("AccessRequest authorization ended")
+	errGrantExpired         = errors.New("AccessRequest grant expired")
+	errNodeIdentityMismatch = fmt.Errorf("%w: node identity mismatch", errRequestCancelled)
 	errValidationFailed     = errors.New("TalosUpgrade failed live authorization validation")
 	errUpgradeReplaced      = errors.New("TalosUpgrade was deleted or replaced")
 	errStaleStatusWrite     = errors.New("stale TalosUpgrade status write superseded by newer state")
@@ -72,6 +76,19 @@ var (
 	// moment a person uncordons it.
 	errMaintenanceCordonHeld = errors.New("a Node carries a maintenance cordon marker")
 )
+
+type grantExpiredError struct {
+	expiresAt time.Time
+	msg       string
+}
+
+func (e *grantExpiredError) Error() string {
+	return fmt.Sprintf("%s: %s", errRequestCancelled, e.msg)
+}
+
+func (e *grantExpiredError) Unwrap() []error {
+	return []error{errRequestCancelled, errGrantExpired}
+}
 
 type cancelKey struct {
 	upgradeUID       types.UID
@@ -184,6 +201,23 @@ func (r *Reconciler) nodeWaitTimeout() time.Duration {
 		return r.NodeWaitTimeout
 	}
 	return defaultNodeWaitTimeout
+}
+
+// dispatchWaitDeadline is persisted with DispatchedAt so a resumed run keeps
+// the original bound for read-only verification.
+func (r *Reconciler) dispatchWaitDeadline(dispatchedAt metav1.Time) *metav1.Time {
+	d := metav1.NewTime(dispatchedAt.Add(r.nodeWaitTimeout()))
+	return &d
+}
+
+// resumeWaitDeadline returns the node's persisted wait deadline, or
+// DispatchedAt plus nodeWaitTimeout for a fence written before waitDeadline
+// existed.
+func (r *Reconciler) resumeWaitDeadline(n *v1alpha1.TalosUpgradeNodeStatus) time.Time {
+	if n.WaitDeadline != nil && !n.WaitDeadline.IsZero() {
+		return n.WaitDeadline.Time
+	}
+	return n.DispatchedAt.Add(r.nodeWaitTimeout())
 }
 
 func (r *Reconciler) validationWaitTimeout() time.Duration {
@@ -869,6 +903,32 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		case errors.Is(err, errAwaitingValidation):
 			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
 		case errors.Is(err, errRequestCancelled):
+			var expiredErr *grantExpiredError
+			if errors.As(err, &expiredErr) {
+				if idx, ok := talos.PendingResumeVerificationNode(&u); ok {
+					grantExpiry := expiredErr.expiresAt
+					if grantExpiry.IsZero() && u.Status.ExpiresAt != nil {
+						grantExpiry = u.Status.ExpiresAt.Time
+					}
+					deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
+					if evaluateResumeCutoff(r.now(), deadline, grantExpiry) == resumeCutoffWaitDeadline {
+						msg := r.resumeDeadlineFailedMessage(&u.Status.Nodes[idx], deadline, nil)
+						u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
+						u.Status.Nodes[idx].Message = msg
+						logger.Info("failing TalosUpgrade after verification wait deadline passed before grant expiry",
+							"node", u.Status.Nodes[idx].Name,
+							"waitDeadline", deadline.UTC().Format(time.RFC3339),
+							"grantExpiry", grantExpiry.UTC().Format(time.RFC3339))
+						if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseFailed, msg); fErr != nil {
+							if errors.Is(fErr, errStaleStatusWrite) {
+								return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+							}
+							return ctrl.Result{}, fErr
+						}
+						return ctrl.Result{}, nil
+					}
+				}
+			}
 			logger.Info("cancelling TalosUpgrade", "reason", err.Error())
 			if fErr := r.finishTerminal(ctx, &u, v1alpha1.TalosUpgradePhaseCancelled, err.Error()); fErr != nil {
 				if errors.Is(fErr, errStaleStatusWrite) {
@@ -1448,6 +1508,14 @@ func (r *Reconciler) grantDeadlineContext(parent context.Context, expiresAt time
 	return opCtx, cancel, nil
 }
 
+func isDeadlineExceeded(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var grpcErr interface{ GRPCStatus() *status.Status }
+	return errors.As(err, &grpcErr) && grpcErr.GRPCStatus().Code() == codes.DeadlineExceeded
+}
+
 func (r *Reconciler) classifyDeadlineErr(u *v1alpha1.TalosUpgrade, expiresAt time.Time, err error) error {
 	if err == nil {
 		return nil
@@ -1455,7 +1523,7 @@ func (r *Reconciler) classifyDeadlineErr(u *v1alpha1.TalosUpgrade, expiresAt tim
 	if errors.Is(err, errRequestCancelled) || r.isCancelled(u.UID, u.Status.AccessRequestUID) || errors.Is(err, context.Canceled) {
 		return fmt.Errorf("%w: %w", errRequestCancelled, err)
 	}
-	if errors.Is(err, context.DeadlineExceeded) && !r.now().Before(expiresAt) {
+	if isDeadlineExceeded(err) && !r.now().Before(expiresAt) {
 		return fmt.Errorf("%w: grant expired during Talos operation: %w", errRequestCancelled, err)
 	}
 	return err
@@ -1492,6 +1560,16 @@ func (r *Reconciler) verifyLiveAuthorization(ctx context.Context, u *v1alpha1.Ta
 			switch ver.Request.Status.Phase {
 			case "", v1alpha1.PhasePending, v1alpha1.PhaseApproved:
 				return nil, errWaitingApproval
+			}
+		}
+		if ver.RevokeReason == "Expired" || (ver.Request != nil && ver.Request.Status.Phase == v1alpha1.PhaseExpired) {
+			var expiresAt time.Time
+			if ver.Request != nil && ver.Request.Status.ExpiresAt != nil {
+				expiresAt = ver.Request.Status.ExpiresAt.Time
+			}
+			return nil, &grantExpiredError{
+				expiresAt: expiresAt,
+				msg:       fmt.Sprintf("%s (%s)", ver.RevokeMessage, ver.RevokeReason),
 			}
 		}
 		return nil, fmt.Errorf("%w: %s (%s)", errRequestCancelled, ver.RevokeMessage, ver.RevokeReason)
@@ -1629,8 +1707,8 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 
 		// Dispatch fence: if UpgradeOS was already dispatched for this node
 		// before a controller restart or failed status write, NEVER replay the
-		// mutating RPC. Resume waiting if already in WaitingForReady, or run a
-		// single read-only verification check and fail closed if ambiguous.
+		// mutating RPC. Resume waiting if already in WaitingForReady, or verify
+		// read-only until the persisted deadline and fail closed if ambiguous.
 		if u.Status.Nodes[i].DispatchedAt != nil {
 			if err := r.resumeOrFailDispatchedNode(ctx, u, i, nodeName, &targetVer); err != nil {
 				return err
@@ -1771,6 +1849,7 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 		u.Status.Nodes[i].NodeIdentity = preProof.Identity
 		u.Status.Nodes[i].HardwareUUID = preProof.HardwareUUID
 		u.Status.Nodes[i].DispatchedAt = &now
+		u.Status.Nodes[i].WaitDeadline = r.dispatchWaitDeadline(now)
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseUpgrading
 		u.Status.Nodes[i].StartedAt = &now
 		u.Status.Nodes[i].Message = fmt.Sprintf("upgrading %s -> %s", currentVer, targetVer)
@@ -1836,6 +1915,39 @@ func (r *Reconciler) executeUpgradeOS(ctx context.Context, u *v1alpha1.TalosUpgr
 	return nil
 }
 
+type resumeCutoff int
+
+const (
+	resumeCutoffNone resumeCutoff = iota
+	resumeCutoffGrantExpired
+	resumeCutoffWaitDeadline
+)
+
+// evaluateResumeCutoff returns which cutoff elapsed first at now. When both
+// have elapsed, grant expiry wins if grantExpiry <= waitDeadline; otherwise
+// waitDeadline wins.
+func evaluateResumeCutoff(now, waitDeadline, grantExpiry time.Time) resumeCutoff {
+	grantElapsed := !grantExpiry.IsZero() && !now.Before(grantExpiry)
+	waitElapsed := !now.Before(waitDeadline)
+	if !grantElapsed && !waitElapsed {
+		return resumeCutoffNone
+	}
+	if grantElapsed && (!waitElapsed || !grantExpiry.After(waitDeadline)) {
+		return resumeCutoffGrantExpired
+	}
+	return resumeCutoffWaitDeadline
+}
+
+func resumeRemaining(now, waitDeadline, grantExpiry time.Time) time.Duration {
+	remaining := waitDeadline.Sub(now)
+	if !grantExpiry.IsZero() {
+		if grantRemaining := grantExpiry.Sub(now); grantRemaining < remaining {
+			remaining = grantRemaining
+		}
+	}
+	return remaining
+}
+
 // resumeOrFailDispatchedNode handles a node whose DispatchedAt fence is already
 // persisted (after a controller restart or failed post-dispatch status write).
 // It NEVER replays the mutating RPC.
@@ -1871,34 +1983,156 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 	}
 
 	// Ambiguous outcome (controller restarted or status write failed during
-	// Upgrading/Rebooting): perform one read-only verification check against
-	// the exact dispatched endpoint and node identity. Only advance if the
-	// same node proves a new boot epoch (and target version, for UpgradeOS)
-	// and cluster health is confirmed; otherwise fail closed without replay.
-	liveAuth, err := r.verifyLiveAuthorization(ctx, u)
-	if err != nil {
-		return err
+	// Upgrading/Rebooting/RollingBack): poll read-only against the exact
+	// dispatched endpoint and node identity until the persisted wait
+	// deadline. Only advance if the same node proves a new boot epoch (and
+	// target version, for UpgradeOS and Rollback) and cluster health is
+	// confirmed; otherwise fail closed without replay.
+	deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
+	var lastErr error
+	var lastGrantExpiry time.Time
+	if u.Status.ExpiresAt != nil && !u.Status.ExpiresAt.IsZero() {
+		lastGrantExpiry = u.Status.ExpiresAt.Time
 	}
-	endpoint, err := resolvePinnedNodeEndpoint(u, idx, liveAuth, nodeName)
-	if err != nil {
-		return err
-	}
+	announced := false
+	for u.Status.Nodes[idx].PreBootID != "" {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		now := r.now()
+		if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
+			return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
+		} else if cutoff == resumeCutoffWaitDeadline {
+			break
+		}
+		authCtx, authCancel := context.WithTimeout(ctx, resumeRemaining(now, deadline, lastGrantExpiry))
+		liveAuth, err := r.verifyLiveAuthorization(authCtx, u)
+		authCancel()
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			var expiredErr *grantExpiredError
+			if errors.As(err, &expiredErr) && !expiredErr.expiresAt.IsZero() {
+				lastGrantExpiry = expiredErr.expiresAt
+			}
+			now = r.now()
+			if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
+				if errors.Is(err, errRequestCancelled) {
+					return err
+				}
+				return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s: %w", errRequestCancelled, nodeName, err)
+			} else if cutoff == resumeCutoffWaitDeadline && (errors.Is(err, errGrantExpired) || isDeadlineExceeded(err)) {
+				if lastErr == nil {
+					lastErr = fmt.Errorf("verification wait deadline %s passed during authorization: %w", deadline.UTC().Format(time.RFC3339), err)
+				}
+				break
+			}
+			return err
+		}
+		lastGrantExpiry = liveAuth.expiresAt
+		endpoint, err := resolvePinnedNodeEndpoint(u, idx, liveAuth, nodeName)
+		if err != nil {
+			return err
+		}
 
-	if u.Status.Nodes[idx].PreBootID != "" {
-		if err := r.checkNodePostOp(ctx, u, liveAuth, nodeName, endpoint, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, u.Status.Nodes[idx].HardwareUUID, expectedVersion); err == nil {
-			done := metav1.NewTime(r.now())
+		now = r.now()
+		if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
+			return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
+		} else if cutoff == resumeCutoffWaitDeadline {
+			break
+		}
+		probeCtx, probeCancel := context.WithTimeout(ctx, resumeRemaining(now, deadline, lastGrantExpiry))
+		lastErr = r.checkNodePostOp(probeCtx, u, liveAuth, nodeName, endpoint, u.Status.Nodes[idx].PreBootID, u.Status.Nodes[idx].NodeIdentity, u.Status.Nodes[idx].HardwareUUID, expectedVersion)
+		probeCancel()
+		if lastErr == nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			now := r.now()
+			if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
+				return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
+			} else if cutoff == resumeCutoffWaitDeadline {
+				lastErr = fmt.Errorf("verification completed after wait deadline %s", deadline.UTC().Format(time.RFC3339))
+				break
+			}
+			done := metav1.NewTime(now)
 			u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseSucceeded
 			u.Status.Nodes[idx].CompletedAt = &done
 			u.Status.Nodes[idx].Message = "operation outcome verified after controller restart"
 			return r.persistStatus(ctx, u)
 		}
+		// Shutdown or revocation: stop without judging the node, so the
+		// caller can leave the run for the next leader or cancel it.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// A different machine at the endpoint won't resolve by waiting;
+		// fail closed with the fence held.
+		if errors.Is(lastErr, errNodeIdentityMismatch) {
+			break
+		}
+		now = r.now()
+		// If the grant expired before the wait deadline (or while the wait
+		// deadline is still in the future), end the run as Cancelled with the
+		// fence held and leave the node phase unjudged regardless of the
+		// probe's error representation.
+		if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
+			return fmt.Errorf("%w: grant expired while verifying node %s: %w", errRequestCancelled, nodeName, lastErr)
+		} else if cutoff == resumeCutoffWaitDeadline {
+			break
+		}
+		// Grant revocation or cancellation ends the run as Cancelled with the
+		// fence held and leaves the node phase unjudged.
+		if classified := r.classifyDeadlineErr(u, liveAuth.expiresAt, lastErr); errors.Is(classified, errRequestCancelled) {
+			return classified
+		}
+		if !announced {
+			u.Status.Nodes[idx].Message = fmt.Sprintf("verifying dispatched outcome read-only until %s", deadline.UTC().Format(time.RFC3339))
+			if err := r.persistStatus(ctx, u); err != nil {
+				return err
+			}
+			announced = true
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		now = r.now()
+		if cutoff := evaluateResumeCutoff(now, deadline, lastGrantExpiry); cutoff == resumeCutoffGrantExpired {
+			return fmt.Errorf("%w: AccessRequest grant expired while verifying node %s", errRequestCancelled, nodeName)
+		} else if cutoff == resumeCutoffWaitDeadline {
+			break
+		}
+		waitFor := min(r.pollInterval(), resumeRemaining(now, deadline, lastGrantExpiry))
+		timer := time.NewTimer(waitFor)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 
-	msg := fmt.Sprintf("ambiguous dispatch outcome on node %s (dispatchedAt %s): refusing to replay operation",
-		nodeName, u.Status.Nodes[idx].DispatchedAt.UTC().Format(time.RFC3339))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	msg := r.resumeDeadlineFailedMessage(&u.Status.Nodes[idx], deadline, lastErr)
 	u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 	u.Status.Nodes[idx].Message = msg
 	return r.persistFailure(ctx, u, errors.New(msg))
+}
+
+func (r *Reconciler) resumeDeadlineFailedMessage(n *v1alpha1.TalosUpgradeNodeStatus, deadline time.Time, lastErr error) string {
+	msg := fmt.Sprintf("ambiguous dispatch outcome on node %s (dispatchedAt %s): refusing to replay operation",
+		n.Name, n.DispatchedAt.UTC().Format(time.RFC3339))
+	if lastErr != nil {
+		return truncateMessage(fmt.Sprintf("%s; not verified by %s: %v", msg, deadline.UTC().Format(time.RFC3339), lastErr))
+	}
+	if n.PreBootID != "" && !r.now().Before(deadline) {
+		return truncateMessage(fmt.Sprintf("%s; wait deadline %s passed", msg, deadline.UTC().Format(time.RFC3339)))
+	}
+	return msg
 }
 
 func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade, _ *authorizedContext) error {
@@ -1994,6 +2228,7 @@ func (r *Reconciler) executeReboot(ctx context.Context, u *v1alpha1.TalosUpgrade
 		u.Status.Nodes[i].NodeIdentity = preProof.Identity
 		u.Status.Nodes[i].HardwareUUID = preProof.HardwareUUID
 		u.Status.Nodes[i].DispatchedAt = &now
+		u.Status.Nodes[i].WaitDeadline = r.dispatchWaitDeadline(now)
 		u.Status.Nodes[i].Phase = v1alpha1.TalosNodePhaseRebooting
 		u.Status.Nodes[i].StartedAt = &now
 		u.Status.Nodes[i].Message = fmt.Sprintf("rebooting (%s)", mode)
@@ -3701,6 +3936,7 @@ func (r *Reconciler) executeRollback(ctx context.Context, u *v1alpha1.TalosUpgra
 	u.Status.Nodes[0].NodeIdentity = preProof.Identity
 	u.Status.Nodes[0].HardwareUUID = preProof.HardwareUUID
 	u.Status.Nodes[0].DispatchedAt = &now
+	u.Status.Nodes[0].WaitDeadline = r.dispatchWaitDeadline(now)
 	u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseRollingBack
 	u.Status.Nodes[0].StartedAt = &now
 	u.Status.Nodes[0].Message = fmt.Sprintf("rolling back %s -> %s", currentVer, versions.FromVersion)
@@ -4206,11 +4442,11 @@ func (r *Reconciler) checkNodePostOp(
 		}
 		if preIdentity != "" && postProof.Identity != preIdentity {
 			return fmt.Errorf("%w: endpoint %s for node %s now identifies as %q (expected %q)",
-				errRequestCancelled, endpoint, nodeName, postProof.Identity, preIdentity)
+				errNodeIdentityMismatch, endpoint, nodeName, postProof.Identity, preIdentity)
 		}
 		if preHardwareUUID != "" && postProof.HardwareUUID != preHardwareUUID {
 			return fmt.Errorf("%w: endpoint %s for node %s now reports hardware UUID %q (expected %q)",
-				errRequestCancelled, endpoint, nodeName, postProof.HardwareUUID, preHardwareUUID)
+				errNodeIdentityMismatch, endpoint, nodeName, postProof.HardwareUUID, preHardwareUUID)
 		}
 		rebooted, err := bootProofIndicatesReboot(preBootID, postProof.BootID)
 		if err != nil {
@@ -4437,6 +4673,7 @@ func (r *Reconciler) clearNotDispatchedFence(ctx context.Context, u *v1alpha1.Ta
 	desiredStatus.CurrentNode = ""
 	if idx >= 0 && idx < len(desiredStatus.Nodes) {
 		desiredStatus.Nodes[idx].DispatchedAt = nil
+		desiredStatus.Nodes[idx].WaitDeadline = nil
 		desiredStatus.Nodes[idx].StartedAt = nil
 		desiredStatus.Nodes[idx].PreBootID = ""
 		desiredStatus.Nodes[idx].NodeIdentity = ""
@@ -4568,6 +4805,7 @@ func clearTerminalNodeFence(status *v1alpha1.TalosUpgradeStatus, idx int, msg st
 		status.CurrentNode = ""
 	}
 	status.Nodes[idx].DispatchedAt = nil
+	status.Nodes[idx].WaitDeadline = nil
 	status.Nodes[idx].StartedAt = nil
 	status.Nodes[idx].PreBootID = ""
 	status.Nodes[idx].NodeIdentity = ""
@@ -4625,6 +4863,7 @@ func sameFenceStatus(latest, expected *v1alpha1.TalosUpgradeStatus) bool {
 			a.HardwareUUID != b.HardwareUUID ||
 			a.Message != b.Message ||
 			!sameMetaTime(a.DispatchedAt, b.DispatchedAt) ||
+			!sameMetaTime(a.WaitDeadline, b.WaitDeadline) ||
 			!sameMetaTime(a.StartedAt, b.StartedAt) ||
 			!sameMetaTime(a.CompletedAt, b.CompletedAt) {
 			return false

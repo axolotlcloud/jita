@@ -83,6 +83,22 @@ type Provider interface {
 	IsActive(ctx context.Context, gctx GrantContext) (bool, error)
 }
 
+// revokePhaseKey carries the terminal phase that triggered Provider.Revoke.
+type revokePhaseKey struct{}
+
+// WithRevokePhase tags ctx with the terminal phase triggering Provider.Revoke
+// (such as PhaseExpired for natural expiry vs PhaseRevoked/PhaseReleased for
+// explicit cancellation).
+func WithRevokePhase(ctx context.Context, phase v1alpha1.Phase) context.Context {
+	return context.WithValue(ctx, revokePhaseKey{}, phase)
+}
+
+// RevokePhase returns the terminal phase attached to ctx by WithRevokePhase.
+func RevokePhase(ctx context.Context) (v1alpha1.Phase, bool) {
+	phase, ok := ctx.Value(revokePhaseKey{}).(v1alpha1.Phase)
+	return phase, ok && phase != ""
+}
+
 // WatchRegistrar is optionally implemented by providers that watch external
 // resources to detect premature deletion or orphaned grants.
 type WatchRegistrar interface {

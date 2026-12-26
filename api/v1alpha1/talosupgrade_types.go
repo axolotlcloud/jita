@@ -508,6 +508,11 @@ type TalosUpgradeNodeStatus struct {
 	// RPC (UpgradeOS, UpgradeK8s, Reboot, or EtcdSnapshot) so a controller
 	// restart or failed status write never replays the operation.
 	DispatchedAt *metav1.Time `json:"dispatchedAt,omitempty"`
+	// WaitDeadline is persisted with DispatchedAt for Reboot, UpgradeOS, and
+	// Rollback. After a restart with an unknown outcome, the controller
+	// verifies the node read-only until this time, never replaying the RPC.
+	// +optional
+	WaitDeadline *metav1.Time `json:"waitDeadline,omitempty"`
 	StartedAt    *metav1.Time `json:"startedAt,omitempty"`
 	CompletedAt  *metav1.Time `json:"completedAt,omitempty"`
 	Message      string       `json:"message,omitempty"`
