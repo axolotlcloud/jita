@@ -93,6 +93,9 @@ func DiscordPayload(ev Event) ([]byte, error) {
 		embed.Description = "**Reason** (from the requester)\n" + discordCodeBlock(ev.Reason)
 	case EventDecided:
 		embed.Title = "Request " + strings.ToLower(Clean(ev.Outcome, 20))
+		if ev.Automatic {
+			embed.Title += " automatically"
+		}
 		switch ev.Outcome {
 		case "Approved":
 			embed.Color = colorOK
@@ -106,6 +109,9 @@ func DiscordPayload(ev Event) ([]byte, error) {
 		}
 		if ev.DecidedByName != "" {
 			embed.Fields = append(embed.Fields, discordField{Name: "Name from the identity provider", Value: discordCode(ev.DecidedByName), Inline: false})
+		}
+		if ev.Automatic {
+			embed.Fields = append(embed.Fields, discordField{Name: "Automatic approval", Value: discordCode(ev.AutoReason), Inline: false})
 		}
 	case EventIssued:
 		embed.Title = "Credential issued"

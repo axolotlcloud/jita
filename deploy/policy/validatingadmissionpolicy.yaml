@@ -52,11 +52,12 @@ spec:
           : (variables.matchingGrants.size() == 1 &&
              variables.matchingGrants[0].provider in variables.callerProviders)
     # External IdentitySource names bound to the calling ServiceAccount. The
-    # built-in kubernetes identity source cannot be registered here.
+    # built-in kubernetes and reserved system identity sources cannot be
+    # registered here.
     - name: callerSources
       expression: |-
         params.?status.?sources.orValue({}).filter(s,
-          s != 'kubernetes' && params.status.sources[s] == request.userInfo.username)
+          s != 'kubernetes' && s != 'system' && params.status.sources[s] == request.userInfo.username)
     - name: isIdentitySource
       expression: "variables.callerSources.size() > 0"
     # Read the raw provider config so an invalid plan, a newly created request,
@@ -464,8 +465,70 @@ spec:
           ) &&
           object.?status.?decision.?by.orValue('').startsWith(a.source + ':') &&
           size(object.?status.?decision.?by.orValue('')) > size(a.source + ':'))
+    # An automatic approval: the provider controller named by the request's
+    # catalog grant appends the only approval, by system:jita:auto, to a
+    # Pending request whose grant opts in with autoApprove. The policy reads
+    # the raw provider config so only a Talos cert-mode grant with roles
+    # exactly [os:reader] and no break-glass qualifies, whatever any provider
+    # reports, and checks the opt-in's subjects and maxDuration.
+    - name: autoApproveConfig
+      expression: "variables.matchingGrants.size() == 1 ? dyn(variables.matchingGrants[0]).?config.orValue({}) : dyn({})"
+    - name: autoApproveGrantOK
+      expression: |-
+        variables.matchingGrants.size() == 1 &&
+        has(variables.matchingGrants[0].autoApprove) &&
+        variables.matchingGrants[0].provider == 'talos' &&
+        variables.matchingGrants[0].provider in variables.callerProviders &&
+        variables.matchingGrants[0].?target.orValue('') == 'None' &&
+        type(variables.autoApproveConfig) == map &&
+        size(variables.autoApproveConfig) <= 5 &&
+        variables.autoApproveConfig.all(k, k in ['mode', 'roles', 'endpoints', 'contextName', 'serverCA'] && variables.autoApproveConfig[k] != null) &&
+        variables.autoApproveConfig.?mode.orValue('cert') == 'cert' &&
+        variables.autoApproveConfig.?roles.orValue([]) == ['os:reader'] &&
+        type(variables.autoApproveConfig.?endpoints.orValue(null)) == map &&
+        size(variables.autoApproveConfig.endpoints) > 0 &&
+        variables.autoApproveConfig.endpoints.all(k, type(variables.autoApproveConfig.endpoints[k]) == string && variables.autoApproveConfig.endpoints[k] != '') &&
+        type(variables.autoApproveConfig.?contextName.orValue('')) == string &&
+        type(variables.autoApproveConfig.?serverCA.orValue('')) == string &&
+        (!has(variables.matchingGrants[0].autoApprove.subjects) ||
+          size(variables.matchingGrants[0].autoApprove.subjects) == 0 ||
+          variables.storedSubjectEntry in variables.matchingGrants[0].autoApprove.subjects) &&
+        (has(variables.storedSpec.duration)
+          ? duration(variables.storedSpec.duration)
+          : duration(variables.matchingGrants[0].defaultDuration)) <= duration(variables.matchingGrants[0].autoApprove.maxDuration)
+    - name: isAutoApproval
+      expression: |-
+        variables.isApprovalAppend &&
+        variables.addedApprovalBy == 'system:jita:auto' &&
+        variables.isController &&
+        variables.autoApproveGrantOK &&
+        variables.oldApprovals.size() == 0 &&
+        variables.oldPhase == 'Pending' && variables.newPhase == 'Pending' &&
+        variables.oldProvider == '' && variables.newProvider == '' &&
+        !oldObject.spec.?released.orValue(false) &&
+        !variables.catalogBreakGlass && !variables.requiresEvidence &&
+        !oldObject.?status.?breakGlass.orValue(false) &&
+        !oldObject.?status.?breakGlassNodes.hasValue() &&
+        !oldObject.?status.?plan.hasValue() && !variables.planChanged &&
+        !variables.controllerFieldsChanged && !variables.decisionFieldsChanged &&
+        variables.addedApprovals[0].recordedBy == request.userInfo.username &&
+        variables.addedApprovals[0].entry == 'auto-approve' &&
+        variables.addedApprovals[0].?displayName.orValue('') == '' &&
+        variables.addedApprovals[0].?planDigest.orValue('') == '' &&
+        variables.addedApprovals[0].?planRevision.orValue('') == '' &&
+        variables.addedApprovals[0].?reason.orValue('') != '' &&
+        has(variables.addedApprovals[0].automatic) &&
+        variables.addedApprovals[0].automatic.requestUID == object.metadata.uid &&
+        duration(variables.addedApprovals[0].automatic.duration) == (has(variables.storedSpec.duration)
+          ? duration(variables.storedSpec.duration)
+          : duration(variables.matchingGrants[0].defaultDuration)) &&
+        size(variables.addedApprovalClaims) == 2 &&
+        variables.addedApprovalClaims.?grant.?matched.orValue('') == variables.storedSpec.grant &&
+        variables.addedApprovalClaims.?subject.?matched.orValue('') == variables.storedSubjectEntry &&
+        has(variables.addedApprovals[0].at) &&
+        timestamp(variables.addedApprovals[0].at) < timestamp(object.metadata.creationTimestamp) + variables.pendingTimeout
     - name: checkCatalog
-      expression: "variables.isCreate || (variables.isApprovalAppend && !variables.isRegisteredProvider)"
+      expression: "variables.isCreate || (variables.isApprovalAppend && (!variables.isRegisteredProvider || variables.isAutoApproval))"
     - name: reqTarget
       expression: "has(object.spec.target) ? object.spec.target : ''"
     - name: grantProviderTargetModes
@@ -544,8 +607,21 @@ spec:
           (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
         )
       message: "the requester may only update an AccessRequest to set spec.released from false to true"
-    - expression: "!variables.isStatus || !variables.approvalsChanged || (!variables.isRegisteredProvider && variables.isApprovalAppend)"
+    # An append by system:jita:auto passes here so the next rule reports why
+    # it isn't a valid automatic approval.
+    - expression: |-
+        !variables.isStatus || !variables.approvalsChanged ||
+        (variables.isApprovalAppend && (!variables.isRegisteredProvider || variables.addedApprovalBy == 'system:jita:auto'))
       message: "approvers may only append a single approval for their own identity and cannot edit or remove prior approvals"
+    - expression: |-
+        !variables.isApprovalAppend || variables.addedApprovalBy != 'system:jita:auto' || variables.isAutoApproval
+      message: "only the grant's provider controller may record an automatic approval, for a Pending request whose read-only grant opts in with autoApprove"
+    - expression: "!variables.isApprovalAppend || !variables.oldApprovals.exists(a, a.by == 'system:jita:auto')"
+      message: "approvals cannot be appended after an automatic approval"
+    - expression: |-
+        !variables.isApprovalAppend || variables.isAutoApproval ||
+        (variables.addedApprovals[0].?reason.orValue('') == '' && !has(variables.addedApprovals[0].automatic))
+      message: "only automatic approvals may set status.approvals[].reason or automatic binding"
     - expression: "!variables.isStatus || !object.?status.?conditions.orValue([]).exists(c, c.type == 'EvidenceAdmissionProbe')"
       message: "evidence admission probe denied"
     - expression: |-

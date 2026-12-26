@@ -74,6 +74,10 @@ type approvalView struct {
 	At          time.Time
 	Claims      string
 	IsSelf      bool
+	// Automatic marks an approval the grant's provider controller recorded
+	// under the grant's autoApprove opt-in; Reason is the reason it gave.
+	Automatic bool
+	Reason    string
 }
 
 // detailFact is a resolved label/value pair shown to approvers (for example
@@ -120,7 +124,9 @@ type requestView struct {
 	ApprovedBy string
 	// ApproverName is the display name the identity provider reported. It's
 	// only ever shown next to ApprovedBy, never instead of it.
-	ApproverName       string
+	ApproverName string
+	// AutoApproved is true when the latest approval was automatic.
+	AutoApproved       bool
 	ApprovedClaims     string
 	MatchedClaims      string
 	DecidedBy          string
@@ -236,18 +242,25 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 			Claims:      notify.Clean(catalog.FormatClaims(rec.Claims), 300),
 			IsSelf:      isSelf,
 		}
+		if catalog.IsAutoApproval(rec) {
+			av.Automatic = true
+			av.Reason = notify.Clean(rec.Reason, 256)
+			av.DisplayName = ""
+			av.Claims = ""
+		}
 		if isSelf {
 			av.By, av.DisplayName = "you", ""
 		}
 		rv.Approvals = append(rv.Approvals, av)
 	}
-	if len(rv.Approvals) > 0 {
-		last := rv.Approvals[len(rv.Approvals)-1]
-		t := last.At
+	if i := catalog.DecidingApprovalIndex(ar.Status.Approvals); i >= 0 {
+		ap := rv.Approvals[i]
+		t := ap.At
 		rv.ApprovedAt = &t
-		rv.ApprovedBy = last.By
-		rv.ApproverName = last.DisplayName
-		rv.ApprovedClaims = last.Claims
+		rv.ApprovedBy = ap.By
+		rv.ApproverName = ap.DisplayName
+		rv.AutoApproved = ap.Automatic
+		rv.ApprovedClaims = ap.Claims
 	}
 	if ar.Status.ExpiresAt != nil {
 		t := ar.Status.ExpiresAt.Time
@@ -282,7 +295,7 @@ func (s *Server) viewRequest(ctx context.Context, ar *v1alpha1.AccessRequest, ac
 		}
 	}
 	rv.CanDeny = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canAct
-	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canApprove && !rv.GrantUnavailable && !rv.AlreadyApproved
+	rv.CanApprove = ar.Status.Phase == v1alpha1.PhasePending && !ar.Spec.Released && canApprove && !rv.GrantUnavailable && !rv.AlreadyApproved && !rv.AutoApproved
 	rv.CanRevoke = (ar.Status.Phase == v1alpha1.PhaseGranted || ar.Status.Phase == v1alpha1.PhaseApproved) && canAct
 	return rv
 }

@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -63,6 +65,7 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	var wantStatus v1alpha1.AccessProviderStatus
+	var result ctrl.Result
 	if err == nil {
 		wantStatus.ObservedCatalogUID = string(ac.UID)
 		wantStatus.ObservedCatalogGeneration = ac.Generation
@@ -94,6 +97,12 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			}
 			conds := prevByName[g.Name]
 			meta.SetStatusCondition(&conds, cond)
+			if g.AutoApprove == nil {
+				meta.RemoveStatusCondition(&conds, v1alpha1.ConditionAutoApprove)
+			} else {
+				meta.SetStatusCondition(&conds, r.autoApproveCondition(ctx, g, cond, ac.Generation))
+				result.RequeueAfter = 30 * time.Second // Refresh live provider proofs even if no Kubernetes object changed.
+			}
 			wantStatus.Grants = append(wantStatus.Grants, v1alpha1.GrantValidationStatus{
 				Name:               g.Name,
 				ObservedCatalogUID: string(ac.UID),
@@ -103,13 +112,51 @@ func (r *GrantStatusReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	if accessProviderStatusEqual(ap.Status, wantStatus) {
-		return ctrl.Result{}, nil
+		return result, nil
 	}
 	ap.Status = wantStatus
 	if err := r.Status().Update(ctx, &ap); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{}, nil
+	return result, nil
+}
+
+// autoApproveCondition reports whether the provider accepts grant's
+// autoApprove opt-in. It fails closed: the provider must implement
+// provider.AutoApproveValidator and prove the grant read-only, and the grant
+// must be Accepted. The provider's refusal is reported first, since it says
+// why the opt-in can never hold.
+func (r *GrantStatusReconciler) autoApproveCondition(
+	ctx context.Context,
+	g v1alpha1.CatalogGrant,
+	accepted metav1.Condition,
+	generation int64,
+) metav1.Condition {
+	cond := metav1.Condition{
+		Type:               v1alpha1.ConditionAutoApprove,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: generation,
+	}
+	validator, ok := r.Provider.(provider.AutoApproveValidator)
+	if !ok {
+		cond.Reason = "AutoApproveUnsupported"
+		cond.Message = fmt.Sprintf("autoApprove refused: provider %q can't prove grants read-only", r.Provider.Name())
+		return cond
+	}
+	if err := validator.ValidateAutoApprove(ctx, g); err != nil {
+		cond.Reason = "AutoApproveRefused"
+		cond.Message = err.Error()
+		return cond
+	}
+	if accepted.Status != metav1.ConditionTrue {
+		cond.Reason = "GrantNotAccepted"
+		cond.Message = "autoApprove refused: the grant itself is not accepted: " + accepted.Message
+		return cond
+	}
+	cond.Status = metav1.ConditionTrue
+	cond.Reason = "AutoApproveAccepted"
+	cond.Message = fmt.Sprintf("read-only grant: requests up to %s are approved automatically", g.AutoApprove.MaxDuration.Duration)
+	return cond
 }
 
 func accessProviderStatusEqual(a, b v1alpha1.AccessProviderStatus) bool {

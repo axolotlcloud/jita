@@ -39,10 +39,35 @@ const (
 	TargetNone TargetMode = "None"
 )
 
+// AutoApprovePolicy opts a provably read-only catalog grant into automatic
+// approval by its provider controller. Off when omitted.
+//
+// +kubebuilder:validation:XValidation:rule="duration(self.maxDuration) > duration('0s') && duration(self.maxDuration) <= duration('1h')",message="autoApprove.maxDuration must be positive and at most 1h"
+type AutoApprovePolicy struct {
+	// MaxDuration is the longest effective request duration eligible for
+	// automatic approval. Must be positive, at most 1h, and at most the
+	// grant's maxDuration. Requests exceeding this duration (up to the grant's
+	// maxDuration) remain Pending for human approval.
+	MaxDuration metav1.Duration `json:"maxDuration"`
+
+	// Subjects optionally restricts automatic approval to the listed
+	// AccessCatalog subject entry names. When omitted or empty, any subject
+	// entry authorized to request this grant qualifies. Entries referencing an
+	// unknown subject match nothing.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=40
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Subjects []string `json:"subjects,omitempty"`
+}
+
 // CatalogGrant defines a grantable capability backed by a provider.
 //
 // +kubebuilder:validation:XValidation:rule="duration(self.defaultDuration) > duration('0s') && duration(self.defaultDuration) <= duration(self.maxDuration)",message="defaultDuration must be positive and at most maxDuration"
 // +kubebuilder:validation:XValidation:rule="duration(self.maxDuration) <= duration('24h')",message="maxDuration must be at most 24h"
+// +kubebuilder:validation:XValidation:rule="!has(self.autoApprove) || duration(self.autoApprove.maxDuration) <= duration(self.maxDuration)",message="autoApprove.maxDuration must be at most maxDuration"
 type CatalogGrant struct {
 	// Name is what requesters ask for, for example pod-exec.
 	// +kubebuilder:validation:MinLength=1
@@ -69,6 +94,12 @@ type CatalogGrant struct {
 	// the provider supports multiple modes, target must be set.
 	// +optional
 	Target TargetMode `json:"target,omitempty"`
+
+	// AutoApprove optionally opts a provably read-only grant into automatic
+	// approval by its provider controller. Off by default; provider validation
+	// refuses any grant that is not provably read-only.
+	// +optional
+	AutoApprove *AutoApprovePolicy `json:"autoApprove,omitempty"`
 
 	// Config holds opaque provider-specific configuration validated by the provider.
 	// +optional
@@ -174,6 +205,7 @@ type Subject struct {
 // Approver identifies who may approve, deny, and revoke requests. All
 // conditions in When must hold.
 //
+// +kubebuilder:validation:XValidation:rule="self.source != 'system'",message="system is reserved for automatic controller approvals"
 // +kubebuilder:validation:XValidation:rule="self.source != 'kubernetes' || self.when.all(w, w.claim in ['username', 'uid', 'groups'] || (w.claim.startsWith('extra.') && size(w.claim) > 6))",message="kubernetes approver claims must be username, uid, groups, or extra.<key>"
 // +kubebuilder:validation:XValidation:rule="self.source != 'kubernetes' || self.when.all(w, !has(w.maxAge))",message="kubernetes approvers cannot use maxAge"
 type Approver struct {

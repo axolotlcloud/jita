@@ -255,10 +255,15 @@ func (s *Server) event(ctx context.Context, kind notify.EventKind, ar *v1alpha1.
 	}
 	switch ar.Status.Phase {
 	case v1alpha1.PhaseApproved:
-		if n := len(ar.Status.Approvals); n > 0 {
-			last := ar.Status.Approvals[n-1]
-			ev.DecidedBy = last.By
-			ev.DecidedByName = last.DisplayName
+		if i := catalog.DecidingApprovalIndex(ar.Status.Approvals); i >= 0 {
+			ap := ar.Status.Approvals[i]
+			ev.DecidedBy = ap.By
+			ev.DecidedByName = ap.DisplayName
+			if catalog.IsAutoApproval(ap) {
+				ev.Automatic = true
+				ev.AutoReason = ap.Reason
+				ev.DecidedByName = ""
+			}
 		}
 	case v1alpha1.PhaseDenied, v1alpha1.PhaseRevoked:
 		if ar.Status.Decision != nil {
