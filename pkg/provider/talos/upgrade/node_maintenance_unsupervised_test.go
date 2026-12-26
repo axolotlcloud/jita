@@ -171,6 +171,13 @@ func (e *nmEnv) clearFencedTarget() {
 		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseFailed
 		u.Status.Nodes[0].DispatchedAt = &now
 		u.Status.Nodes[0].WaitDeadline = &metav1.Time{Time: now.Add(time.Hour)}
+		// Every copy of the stop's guidance says to approve a ClearFence.
+		stale := "stopped at step Dispatch: if the dispatch fence is held, approve a ClearFence first"
+		u.Status.Message = stale
+		u.Status.NodeMaintenance.Nodes[0].Message = stale
+		meta.SetStatusCondition(&u.Status.Conditions, metav1.Condition{
+			Type: v1alpha1.ConditionTalosUpgradeComplete, Status: metav1.ConditionFalse, Reason: "Failed", Message: stale,
+		})
 	})
 }
 
@@ -216,6 +223,12 @@ func TestNodeMaintenanceClearFenceRecoveryOwnership(t *testing.T) {
 			!strings.Contains(msg, "leave any other cordon to its owner") {
 			t.Fatalf("%s message lacks the marker-scoped recovery: %q", name, msg)
 		}
+	}
+	if c := meta.FindStatusCondition(target.Status.Conditions, v1alpha1.ConditionTalosUpgradeComplete); c == nil || c.Message != target.Status.Message {
+		t.Fatalf("target's Complete condition keeps other guidance: %+v", c)
+	}
+	if nmNode(target).Message != truncateNodeMessage(target.Status.Message) {
+		t.Fatalf("target's node message keeps other guidance: %q", nmNode(target).Message)
 	}
 	if atRelease == nil {
 		t.Fatal("the target's finalizer was never released")
@@ -699,4 +712,45 @@ func TestNodeMaintenancePostUncordonHoldRecords(t *testing.T) {
 			t.Fatalf("phase=%s notes=%d firstWrite=%s message=%q", u.Status.Phase, *notes, firstWrite, u.Status.Message)
 		}
 	})
+}
+
+// A revocation that lands after the ClearFence cleared its target, before it
+// recorded that, leaves the ClearFence to the reconciler: it records the
+// clear and the recovery instead of being overwritten with Cancelled.
+func TestNodeMaintenanceClearFenceRevokedMidWrite(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.clearFencedTarget()
+	tp := &talos.Provider{Client: e.fc, APIReader: e.fc, Clock: e.clock, OnRevokeUpgrade: e.rec.Cancel}
+	revoked := false
+	e.rec.Client = interceptor.NewClient(e.fc.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			err := c.SubResource(sub).Update(ctx, obj, opts...)
+			target, ok := obj.(*v1alpha1.TalosUpgrade)
+			if err != nil || !ok || revoked || target.UID != e.tu.UID || target.Status.FenceCleared == nil {
+				return err
+			}
+			revoked = true
+			var ar v1alpha1.AccessRequest
+			if gErr := e.fc.Get(ctx, client.ObjectKey{Namespace: "jita", Name: "ar-clear-nm"}, &ar); gErr != nil {
+				t.Fatal(gErr)
+			}
+			ar.Status.Phase = v1alpha1.PhaseRevoked
+			ar.Status.Decision = &v1alpha1.Decision{By: "kubernetes:admin", At: metav1.NewTime(e.clock()), Entry: "admins"}
+			if uErr := e.fc.Status().Update(ctx, &ar); uErr != nil {
+				t.Fatal(uErr)
+			}
+			if rErr := tp.Revoke(ctx, &ar, talos.ControllerGrantRef("jita", "clear-nm", "clear-nm-uid")); rErr != nil {
+				t.Fatal(rErr)
+			}
+			return nil
+		},
+	})
+	cf := e.runClearFence("clear-nm")
+	if !revoked {
+		t.Fatal("the revocation never ran")
+	}
+	if c := meta.FindStatusCondition(cf.Status.Conditions, v1alpha1.ConditionTalosTargetFenceCleared); c == nil || c.Status != metav1.ConditionTrue ||
+		!strings.Contains(cf.Status.Message, "leave any other cordon to its owner") {
+		t.Fatalf("condition=%+v message=%q", c, cf.Status.Message)
+	}
 }

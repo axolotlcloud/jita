@@ -3640,7 +3640,13 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 				reason += "; it had stopped: " + target.Status.Message
 			}
 			msg = fmt.Sprintf("stopped at step %s: dispatch fence cleared; %s; reason: %s", step, clearedFenceRecovery(&target), reason)
+			// Every copy of the stop's guidance changes, so none still says
+			// to approve a ClearFence.
 			target.Status.Message = truncateMessage(msg)
+			nmNode(&target).Message = truncateNodeMessage(msg)
+			if c := meta.FindStatusCondition(target.Status.Conditions, v1alpha1.ConditionTalosUpgradeComplete); c != nil {
+				c.Message = target.Status.Message
+			}
 		}
 		if !target.Status.Phase.IsTerminal() {
 			target.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
