@@ -1,0 +1,20 @@
+# Optional Kubernetes write identity for NodeMaintenance TalosUpgrades. Add it
+# to your overlay next to deploy/providers/talos and
+# deploy/providers/talos/maintenance-check only if you run node maintenance.
+# A default install gains none of this RBAC.
+#
+# jita-talos-provider writes Nodes, evictions, and VirtualMachineInstanceMigrations
+# only by impersonating jita-talos-node-drain, whose writes the
+# jita-talos-node-drain ValidatingAdmissionPolicy narrows. Apply the policy and
+# its binding before enabling the write and impersonation bindings. The
+# annotated Argo CD sync waves also prune those bindings before admission.
+# See docs/providers.md for the staged rollout, readiness check, and rollback.
+#
+# VirtualMachineInstanceMigration create RBAC is not here: grant it with a
+# Role and RoleBinding in each namespace whose VMIs a run may migrate.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - serviceaccount.yaml
+  - validatingadmissionpolicy.yaml
+  - rbac.yaml
