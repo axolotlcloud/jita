@@ -305,8 +305,8 @@ func (r *Reconciler) reconcileConfigPatchPreview(ctx context.Context, u *v1alpha
 		// Every error here is a fixed step name plus a gRPC code, or built
 		// from requester input and endpoint names; never from remote messages,
 		// node-reported strings, or machine config contents. Route through
-		// failureText so external errors and tainted node strings are still
-		// redacted at the sink.
+		// configPatchFailureText, which redacts external errors and tainted
+		// node strings at the sink.
 		reason := configPatchFailureText(ctx, err)
 		log.FromContext(ctx).Info("ConfigPatch preview failed", "reason", reason)
 		return r.withdrawConfigPatchPreview(ctx, u, "ConfigPatch preview failed: "+reason, configPatchRetryDelay)

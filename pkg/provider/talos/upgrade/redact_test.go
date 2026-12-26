@@ -978,6 +978,20 @@ func TestConfigPatchPreviewSinkRedaction(t *testing.T) {
 	if pub := failureText(ctx, "ConfigPatch preview", "", rawErr); strings.Contains(pub, sinkCanary) || pub != `node "cp-1": grpc Unavailable` {
 		t.Fatalf("failureText on raw gRPC preview error = %q", pub)
 	}
+
+	// The preview sink names the node outside failureText, but still
+	// redacts the error it wraps.
+	if pub := configPatchFailureText(ctx, &errConfigPatchNode{"cp-1", leaked}); strings.Contains(pub, sinkCanary) || !strings.HasPrefix(pub, `node "cp-1": `) || !strings.Contains(pub, redact.Withheld) {
+		t.Fatalf("configPatchFailureText did not scrub node-reported ConfigPatch evidence strings: %q", pub)
+	}
+	rawNodeErr := &errConfigPatchNode{"cp-1", status.Error(codes.Unavailable, "raw preview detail "+sinkCanary)}
+	if pub := configPatchFailureText(ctx, rawNodeErr); pub != `node "cp-1": grpc Unavailable` {
+		t.Fatalf("configPatchFailureText on raw gRPC preview error = %q", pub)
+	}
+	// Anywhere else, the unwrapped type is opaque.
+	if text, whole := redact.Describe(&errConfigPatchNode{"cp-1", errors.New("secret " + sinkCanary)}, nil); !whole || strings.Contains(text, sinkCanary) || strings.Contains(text, "secret") {
+		t.Fatalf("Describe(errConfigPatchNode) = %q, whole = %v; want it withheld", text, whole)
+	}
 }
 
 // TestConfigPatchPreviewKeepsStepMessages: recordingClient passes the live
