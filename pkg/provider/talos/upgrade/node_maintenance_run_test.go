@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 	"github.com/axolotlcloud/jita/pkg/provider/talos/maintenance"
 )
@@ -1840,8 +1841,9 @@ func TestNodeMaintenancePatchErrorHandling(t *testing.T) {
 		if attempts != 1 {
 			t.Fatalf("attempts = %d, want 1", attempts)
 		}
-		if !strings.Contains(u.Status.Message, "apiserver unavailable") {
-			t.Fatalf("message dropped underlying error: %q", u.Status.Message)
+		// The API server's own text is withheld; its reason and code stay.
+		if !strings.Contains(u.Status.Message, "cordon Node cp-1: kubernetes InternalError (500)") || strings.Contains(u.Status.Message, "apiserver unavailable") {
+			t.Fatalf("message = %q", u.Status.Message)
 		}
 	})
 
@@ -1865,8 +1867,8 @@ func TestNodeMaintenancePatchErrorHandling(t *testing.T) {
 		if attempts != maxNodePatchAttempts {
 			t.Fatalf("attempts = %d, want %d", attempts, maxNodePatchAttempts)
 		}
-		if !strings.Contains(u.Status.Message, "rv mismatch") {
-			t.Fatalf("message dropped last conflict error: %q", u.Status.Message)
+		if !strings.Contains(u.Status.Message, "gave up after 5 attempts: kubernetes Conflict (409)") || strings.Contains(u.Status.Message, "rv mismatch") {
+			t.Fatalf("message dropped last conflict error or kept its text: %q", u.Status.Message)
 		}
 	})
 }
@@ -1902,7 +1904,8 @@ func TestNodeMaintenanceMigrationTargetUnschedulableFastFails(t *testing.T) {
 	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs {
 		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
 	}
-	if !strings.Contains(u.Status.Message, "unschedulable") || !strings.Contains(u.Status.Message, "insufficient memory") {
+	// The scheduler's message is remote text: withheld.
+	if !strings.Contains(u.Status.Message, "unschedulable") || !strings.Contains(u.Status.Message, redact.Withheld) || strings.Contains(u.Status.Message, "insufficient memory") {
 		t.Fatalf("message = %q", u.Status.Message)
 	}
 	if e.node("cp-1").Spec.Unschedulable {

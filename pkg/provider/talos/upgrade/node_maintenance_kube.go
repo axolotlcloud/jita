@@ -75,7 +75,7 @@ func (r *Reconciler) getBoundNode(ctx context.Context, st *v1alpha1.TalosNodeMai
 		return nil, fmt.Errorf("read Node %s: %w", st.KubeNodeName, err)
 	}
 	if st.KubeNodeUID == "" || n.UID != st.KubeNodeUID {
-		return nil, fmt.Errorf("%w: Node %s has UID %s, but preflight bound %s", errNodeMaintenanceStop, n.Name, n.UID, st.KubeNodeUID)
+		return nil, stopf("Node %s has UID %s, but preflight bound %s", n.Name, n.UID, st.KubeNodeUID)
 	}
 	return &n, nil
 }
@@ -305,7 +305,29 @@ func listKubeVirt(ctx context.Context, rd client.Reader, gvk schema.GroupVersion
 		}
 		return nil, false, fmt.Errorf("list %s: %w", gvk.Kind, err)
 	}
+	for i := range list.Items {
+		taintKubeVirt(ctx, &list.Items[i])
+	}
 	return list.Items, true, nil
+}
+
+// taintKubeVirt records the KubeVirt status values a stop or step message can
+// quote (phase, node names, the migration UID) as tainted, so a value that
+// isn't a plain name is scrubbed when the message is published.
+func taintKubeVirt(ctx context.Context, o *unstructured.Unstructured) {
+	rec := sourceErrorsFrom(ctx)
+	for _, path := range [][]string{
+		{"status", "phase"},
+		{"status", "nodeName"},
+		{"status", "evacuationNodeName"},
+		{"status", "migrationState", "migrationUid"},
+		{"spec", "vmiName"},
+	} {
+		if v, _, _ := unstructured.NestedString(o.Object, path...); v != "" {
+			rec.taint(v)
+		}
+	}
+	rec.taint(o.GetLabels()["kubevirt.io/nodeName"])
 }
 
 func (r *Reconciler) getVMI(ctx context.Context, namespace, name string) (*unstructured.Unstructured, error) {
@@ -314,6 +336,7 @@ func (r *Reconciler) getVMI(ctx context.Context, namespace, name string) (*unstr
 	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &v); err != nil {
 		return nil, err
 	}
+	taintKubeVirt(ctx, &v)
 	return &v, nil
 }
 
@@ -408,7 +431,7 @@ func (r *Reconciler) checkNoInFlightVMIM(ctx context.Context, namespace, name st
 	}
 	for i := range migs {
 		if vmimVMIName(&migs[i]) == name && !vmimFinished(&migs[i]) {
-			return fmt.Errorf("%w: VMI %s/%s already has migration %s in flight", errNodeMaintenanceStop, namespace, name, migs[i].GetName())
+			return stopf("VMI %s/%s already has migration %s in flight", namespace, name, migs[i].GetName())
 		}
 	}
 	return nil
@@ -439,16 +462,17 @@ func (r *Reconciler) checkMigrationDone(ctx context.Context, mig *v1alpha1.Talos
 	m.SetGroupVersionKind(gvkVMIM)
 	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: mig.Namespace, Name: mig.Name}, &m); err != nil {
 		if apierrors.IsNotFound(err) {
-			return fmt.Errorf("%w: VirtualMachineInstanceMigration %s/%s disappeared", errNodeMaintenanceStop, mig.Namespace, mig.Name)
+			return stopf("VirtualMachineInstanceMigration %s/%s disappeared", mig.Namespace, mig.Name)
 		}
 		return err
 	}
+	taintKubeVirt(ctx, &m)
 	if m.GetUID() != mig.UID {
-		return fmt.Errorf("%w: VirtualMachineInstanceMigration %s/%s was replaced", errNodeMaintenanceStop, mig.Namespace, mig.Name)
+		return stopf("VirtualMachineInstanceMigration %s/%s was replaced", mig.Namespace, mig.Name)
 	}
 	phase := vmimPhase(&m)
 	if phase == "Failed" {
-		return fmt.Errorf("%w: VirtualMachineInstanceMigration %s/%s failed", errNodeMaintenanceStop, mig.Namespace, mig.Name)
+		return stopf("VirtualMachineInstanceMigration %s/%s failed", mig.Namespace, mig.Name)
 	}
 	if phase != "Succeeded" {
 		if _, err := r.migratingVMI(ctx, mig, vmiUID); err != nil {
@@ -488,7 +512,7 @@ func (r *Reconciler) checkMigrationDone(ctx context.Context, mig *v1alpha1.Talos
 	}
 	if len(pending) > 0 {
 		if failed && stateUID == string(mig.UID) {
-			return fmt.Errorf("%w: VMI %s reports migration %s failed", errNodeMaintenanceStop, id, mig.Name)
+			return stopf("VMI %s reports migration %s failed", id, mig.Name)
 		}
 		return fmt.Errorf("%w: VMI %s: %s", errMigrationPending, id, strings.Join(pending, "; "))
 	}
@@ -502,19 +526,19 @@ func (r *Reconciler) migratingVMI(ctx context.Context, mig *v1alpha1.TalosNodeMa
 	v, err := r.getVMI(ctx, mig.Namespace, mig.VMIName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("%w: VMI %s disappeared during its migration", errNodeMaintenanceStop, id)
+			return nil, stopf("VMI %s disappeared during its migration", id)
 		}
 		return nil, err
 	}
 	if vmiUID != "" && v.GetUID() != vmiUID {
-		return nil, fmt.Errorf("%w: VMI %s was replaced (UID %s, preflight bound %s)", errNodeMaintenanceStop, id, v.GetUID(), vmiUID)
+		return nil, stopf("VMI %s was replaced (UID %s, preflight bound %s)", id, v.GetUID(), vmiUID)
 	}
 	phase, _, _ := unstructured.NestedString(v.Object, "status", "phase")
 	if phase != "Running" || v.GetDeletionTimestamp() != nil {
-		return nil, fmt.Errorf("%w: VMI %s stopped during its migration (phase %q)", errNodeMaintenanceStop, id, phase)
+		return nil, stopf("VMI %s stopped during its migration (phase %q)", id, phase)
 	}
 	if vmiCondition(v, "LiveMigratable") == "False" {
-		return nil, fmt.Errorf("%w: VMI %s stopped being LiveMigratable", errNodeMaintenanceStop, id)
+		return nil, stopf("VMI %s stopped being LiveMigratable", id)
 	}
 	return v, nil
 }
@@ -530,8 +554,9 @@ func (r *Reconciler) checkMigrationTargetScheduling(ctx context.Context, mig *v1
 		for _, c := range p.Status.Conditions {
 			if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable &&
 				r.now().Sub(c.LastTransitionTime.Time) > migrationUnschedulableLimit {
-				return fmt.Errorf("%w: migration target Pod %s/%s has been unschedulable since %s: %s",
-					errNodeMaintenanceStop, p.Namespace, p.Name, c.LastTransitionTime.UTC().Format(time.RFC3339), c.Message)
+				sourceErrorsFrom(ctx).taintAlways(c.Message)
+				return stopf("migration target Pod %s/%s has been unschedulable since %s: %s",
+					p.Namespace, p.Name, c.LastTransitionTime.UTC().Format(time.RFC3339), c.Message)
 			}
 		}
 	}

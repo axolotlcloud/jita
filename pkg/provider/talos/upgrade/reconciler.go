@@ -1155,7 +1155,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 			}
 			return ctrl.Result{RequeueAfter: delay}, nil
 		case errors.Is(err, errNodeMaintenanceStop):
-			reason := strings.TrimPrefix(err.Error(), errNodeMaintenanceStop.Error()+": ")
+			reason := nmStopText(ctx, u.Status.CurrentNode, err)
 			if idx, ok := talos.PendingResumeVerificationNode(&u); ok {
 				deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
 				nodeMsg := r.resumeDeadlineFailedMessage(ctx, &u.Status.Nodes[idx], deadline, nil)
@@ -1254,7 +1254,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 				return ctrl.Result{}, nil
 			}
 			if errors.Is(exclErr, errNodeMaintenanceStop) {
-				reason := strings.TrimPrefix(exclErr.Error(), errNodeMaintenanceStop.Error()+": ")
+				reason := nmStopText(ctx, u.Status.CurrentNode, exclErr)
 				if idx, ok := talos.PendingResumeVerificationNode(&u); ok {
 					deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
 					nodeMsg := r.resumeDeadlineFailedMessage(ctx, &u.Status.Nodes[idx], deadline, nil)
@@ -2687,7 +2687,7 @@ func (r *Reconciler) classifyRPCSendErr(grantCtx, rpcCtx context.Context, grantE
 		return err
 	}
 	if errors.Is(rpcCtx.Err(), context.DeadlineExceeded) || !r.now().Before(b.by) {
-		return stopf("%s (dispatch outcome is ambiguous; the dispatch fence is held): %v", b.timeoutMsg, err)
+		return stopf("%s (dispatch outcome is ambiguous; the dispatch fence is held): %w", b.timeoutMsg, err)
 	}
 	return err
 }
@@ -2711,7 +2711,7 @@ func (r *Reconciler) sendErr(b *sendBoundary, err error) error {
 		errors.Is(err, errNodeMaintenanceStop) || errors.Is(err, errRequestCancelled) {
 		return err
 	}
-	return stopf("%s: %v", b.timeoutMsg, err)
+	return stopf("%s: %w", b.timeoutMsg, err)
 }
 
 // atSendBoundary runs b's check on the sending client, then requires b.by
