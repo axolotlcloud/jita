@@ -1083,6 +1083,12 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		return ctrl.Result{}, nil
 	}
 
+	if u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning {
+		if handled, res, err := r.finishFromDurableRecord(ctx, &u); handled {
+			return res, err
+		}
+	}
+
 	var persistedGrantExp, persistedStepExp time.Time
 	var persistedStepTimeoutMsg string
 	if u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning {
@@ -2311,13 +2317,10 @@ func resumeRemaining(now, waitDeadline, grantExpiry time.Time) time.Duration {
 }
 
 // failIfResumeWaitDeadlinePrecededExpiry decides the terminal label when a
-// stored grant expiry is found elapsed. Whichever ended the run first wins,
-// judged from durable state, so a restart can't change the label:
-//   - an explicit release or revocation of the bound AccessRequest: Cancelled
-//     (not handled here);
-//   - a dispatched node whose verification already failed: Failed;
-//   - a dispatched node awaiting verification: Failed if its wait deadline
-//     came before the grant's expiry, otherwise Cancelled.
+// stored grant expiry is found elapsed while a dispatched node awaits
+// verification: Failed if the node's wait deadline came first, otherwise
+// Cancelled (not handled here). Durable records were already applied by
+// finishFromDurableRecord.
 func (r *Reconciler) failIfResumeWaitDeadlinePrecededExpiry(
 	ctx context.Context,
 	u *v1alpha1.TalosUpgrade,
@@ -2327,30 +2330,13 @@ func (r *Reconciler) failIfResumeWaitDeadlinePrecededExpiry(
 		return false, ctrl.Result{}, nil
 	}
 	var expiredErr *grantExpiredError
-	if !errors.As(err, &expiredErr) || !talos.DefersNaturalExpiry(u) {
+	if !errors.As(err, &expiredErr) {
 		return false, ctrl.Result{}, nil
 	}
-	if ended, rErr := r.requestEndedExplicitly(ctx, u); rErr != nil {
-		return true, ctrl.Result{}, rErr
-	} else if ended {
+	idx, ok := talos.PendingResumeVerificationNode(u)
+	if !ok {
 		return false, ctrl.Result{}, nil
 	}
-	if idx, failed := talos.FailedResumeVerificationNode(u); failed {
-		msg := u.Status.Nodes[idx].Message
-		if isNodeMaintenance(u) {
-			msg = formatNodeMaintenanceTerminal(u, msg)
-			nmNode(u).Message = truncateNodeMessage(msg)
-		}
-		log.FromContext(ctx).Info("failing TalosUpgrade: node verification failed before the grant expired", "node", u.Status.Nodes[idx].Name)
-		if fErr := r.finishTerminal(ctx, u, v1alpha1.TalosUpgradePhaseFailed, msg); fErr != nil {
-			if errors.Is(fErr, errStaleStatusWrite) {
-				return true, ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-			}
-			return true, ctrl.Result{}, fErr
-		}
-		return true, ctrl.Result{}, nil
-	}
-	idx, _ := talos.PendingResumeVerificationNode(u)
 	grantExpiry := expiredErr.expiresAt
 	if grantExpiry.IsZero() && u.Status.ExpiresAt != nil {
 		grantExpiry = u.Status.ExpiresAt.Time
@@ -2378,26 +2364,73 @@ func (r *Reconciler) failIfResumeWaitDeadlinePrecededExpiry(
 	return true, ctrl.Result{}, nil
 }
 
-// requestEndedExplicitly reports whether u's bound AccessRequest was durably
-// released or revoked. After a restart the in-memory cancellation is gone,
-// and that request state is what records it.
-func (r *Reconciler) requestEndedExplicitly(ctx context.Context, u *v1alpha1.TalosUpgrade) (bool, error) {
-	if u.Status.AccessRequestName == "" {
-		return false, nil
+// finishFromDurableRecord ends a Running run whose outcome is already
+// recorded, before any clock decides it, so a restart can't change the
+// label. In order:
+//   - a dispatched node whose verification durably failed: Failed, with that
+//     node's message, and the node is never polled again;
+//   - an explicit end recorded on the bound AccessRequest (deleted, revoked,
+//     released, or release requested while still Granted): Cancelled.
+//
+// The fence and the cordon stay either way. Natural expiry and step budgets
+// are left to the clocks: they have timestamps, explicit ends mostly don't.
+func (r *Reconciler) finishFromDurableRecord(ctx context.Context, u *v1alpha1.TalosUpgrade) (bool, ctrl.Result, error) {
+	var phase v1alpha1.TalosUpgradePhase
+	var msg string
+	if idx, failed := talos.FailedResumeVerificationNode(u); failed {
+		phase, msg = v1alpha1.TalosUpgradePhaseFailed, u.Status.Nodes[idx].Message
+	} else if ended, why, err := r.requestEndedExplicitly(ctx, u); err != nil {
+		// Unknown: the clocks decide, and every label keeps the fence and
+		// the cordon. A stuck read must not hold off a budget stop.
+		log.FromContext(ctx).Info("could not read the AccessRequest for a durable end; leaving the outcome to the clocks", "error", err.Error())
+	} else if ended {
+		phase, msg = v1alpha1.TalosUpgradePhaseCancelled, fmt.Sprintf("%v: %s", errRequestCancelled, why)
 	}
+	if phase == "" {
+		return false, ctrl.Result{}, nil
+	}
+	if isNodeMaintenance(u) {
+		nmNode(u).Message = truncateNodeMessage(formatNodeMaintenanceTerminal(u, msg))
+	}
+	log.FromContext(ctx).Info("finishing TalosUpgrade from its durable record", "phase", phase, "reason", msg)
+	if err := r.finishTerminal(ctx, u, phase, msg); err != nil {
+		if errors.Is(err, errStaleStatusWrite) {
+			return true, ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		}
+		return true, ctrl.Result{}, err
+	}
+	return true, ctrl.Result{}, nil
+}
+
+// requestEndedExplicitly reports whether u's bound AccessRequest durably
+// records an explicit end, with what it records. After a restart the
+// in-memory cancellation is gone, and the request is what records it. No
+// code deletes an AccessRequest on its own, so a missing or replaced one was
+// deleted. A release requested after the request left Granted doesn't
+// count, as the AccessRequest controller doesn't honor it either.
+func (r *Reconciler) requestEndedExplicitly(ctx context.Context, u *v1alpha1.TalosUpgrade) (bool, string, error) {
+	if u.Status.AccessRequestName == "" {
+		return false, "", nil
+	}
+	ref := u.Namespace + "/" + u.Status.AccessRequestName
 	readCtx, cancel := context.WithTimeout(reconcileParentCtx(ctx), statusPersistTimeout)
 	defer cancel()
 	var ar v1alpha1.AccessRequest
 	if err := r.reader().Get(readCtx, types.NamespacedName{Namespace: u.Namespace, Name: u.Status.AccessRequestName}, &ar); err != nil {
 		if apierrors.IsNotFound(err) {
-			return false, nil
+			return true, fmt.Sprintf("AccessRequest %s was deleted", ref), nil
 		}
-		return false, fmt.Errorf("read AccessRequest %s/%s: %w", u.Namespace, u.Status.AccessRequestName, err)
+		return false, "", fmt.Errorf("read AccessRequest %s: %w", ref, err)
 	}
-	if ar.UID != u.Status.AccessRequestUID {
-		return false, nil
+	switch {
+	case ar.UID != u.Status.AccessRequestUID || !ar.DeletionTimestamp.IsZero():
+		return true, fmt.Sprintf("AccessRequest %s was deleted", ref), nil
+	case ar.Status.Phase == v1alpha1.PhaseRevoked:
+		return true, fmt.Sprintf("AccessRequest %s was revoked", ref), nil
+	case ar.Status.Phase == v1alpha1.PhaseReleased, ar.Status.Phase == v1alpha1.PhaseGranted && ar.Spec.Released:
+		return true, fmt.Sprintf("AccessRequest %s was released", ref), nil
 	}
-	return ar.Status.Phase == v1alpha1.PhaseReleased || ar.Status.Phase == v1alpha1.PhaseRevoked, nil
+	return false, "", nil
 }
 
 // resumeOrFailDispatchedNode handles a node whose DispatchedAt fence is already
