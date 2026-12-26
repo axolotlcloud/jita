@@ -204,12 +204,16 @@ func (w *nodeDrainWriter) checkAdmissionReady(ctx context.Context) error {
 	if err == nil {
 		return errors.New("node-drain admission is not ready: the dry-run probe was not denied")
 	}
-	return fmt.Errorf("node-drain admission is not ready: %w", err)
+	return fmt.Errorf("node-drain admission is not ready: %w", sourceErrorsFrom(ctx).record(err))
+}
+
+func (w *nodeDrainWriter) apiReader() client.Reader {
+	return recordingReader{inner: w.r.APIReader}
 }
 
 func (w *nodeDrainWriter) liveRun(ctx context.Context) (*v1alpha1.TalosUpgrade, *v1alpha1.TalosNodeMaintenanceNodeStatus, error) {
 	var live v1alpha1.TalosUpgrade
-	if err := w.r.APIReader.Get(ctx, w.run, &live); err != nil {
+	if err := w.apiReader().Get(ctx, w.run, &live); err != nil {
 		return nil, nil, fmt.Errorf("read live node-drain run %s: %w", w.run, err)
 	}
 	if live.UID != w.runUID || live.Status.AccessRequestUID != w.requestUID ||
@@ -316,7 +320,7 @@ func (w *nodeDrainWriter) checkDispatch(d *nodeDrainDispatch) error {
 
 func (w *nodeDrainWriter) readNode(ctx context.Context) (*corev1.Node, error) {
 	var node corev1.Node
-	if err := w.r.APIReader.Get(ctx, client.ObjectKey{Name: w.node}, &node); err != nil {
+	if err := w.apiReader().Get(ctx, client.ObjectKey{Name: w.node}, &node); err != nil {
 		return nil, fmt.Errorf("read node-drain Node %s: %w", w.node, err)
 	}
 	if node.UID != w.nodeUID || node.ResourceVersion == "" || node.DeletionTimestamp != nil {
@@ -387,9 +391,9 @@ func (w *nodeDrainWriter) setCordon(step v1alpha1.TalosNodeMaintenanceStep) erro
 	if err := w.checkDispatch(d); err != nil {
 		return err
 	}
-	return w.core.Patch(types.JSONPatchType).Resource("nodes").Name(w.node).MaxRetries(0).
+	return sourceErrorsFrom(d.ctx).record(w.core.Patch(types.JSONPatchType).Resource("nodes").Name(w.node).MaxRetries(0).
 		VersionedParams(&metav1.PatchOptions{FieldManager: NodeDrainServiceAccountName}, scheme.ParameterCodec).
-		Body(body).Do(d.ctx).Error()
+		Body(body).Do(d.ctx).Error())
 }
 
 func (w *nodeDrainWriter) evict(key client.ObjectKey, uid types.UID) error {
@@ -406,7 +410,7 @@ func (w *nodeDrainWriter) evict(key client.ObjectKey, uid types.UID) error {
 		return fmt.Errorf("cannot evict from Node %s: not cordoned by this run", w.node)
 	}
 	var pod corev1.Pod
-	if err := w.r.APIReader.Get(d.ctx, key, &pod); err != nil {
+	if err := w.apiReader().Get(d.ctx, key, &pod); err != nil {
 		return fmt.Errorf("read eviction Pod %s: %w", key, err)
 	}
 	if uid == "" || pod.UID != uid || pod.Spec.NodeName != w.node {
@@ -415,12 +419,12 @@ func (w *nodeDrainWriter) evict(key client.ObjectKey, uid types.UID) error {
 	if err := w.checkDispatch(d); err != nil {
 		return err
 	}
-	return w.core.Post().Namespace(key.Namespace).Resource("pods").Name(key.Name).SubResource("eviction").MaxRetries(0).
+	return sourceErrorsFrom(d.ctx).record(w.core.Post().Namespace(key.Namespace).Resource("pods").Name(key.Name).SubResource("eviction").MaxRetries(0).
 		Body(&policyv1.Eviction{
 			TypeMeta:      metav1.TypeMeta{APIVersion: policyv1.SchemeGroupVersion.String(), Kind: "Eviction"},
 			ObjectMeta:    metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
 			DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}},
-		}).Do(d.ctx).Error()
+		}).Do(d.ctx).Error())
 }
 
 func (w *nodeDrainWriter) createMigration(key client.ObjectKey, uid types.UID) (*unstructured.Unstructured, error) {
@@ -438,7 +442,7 @@ func (w *nodeDrainWriter) createMigration(key client.ObjectKey, uid types.UID) (
 	}
 	vmi := &unstructured.Unstructured{}
 	vmi.SetGroupVersionKind(nodeDrainKubeVirtVersion.WithKind("VirtualMachineInstance"))
-	if err := w.r.APIReader.Get(d.ctx, key, vmi); err != nil {
+	if err := w.apiReader().Get(d.ctx, key, vmi); err != nil {
 		return nil, fmt.Errorf("read migration VMI %s: %w", key, err)
 	}
 	nodeName, _, _ := unstructured.NestedString(vmi.Object, "status", "nodeName")
@@ -462,8 +466,8 @@ func (w *nodeDrainWriter) createMigration(key client.ObjectKey, uid types.UID) (
 		return nil, err
 	}
 	var created unstructured.Unstructured
-	if err := w.migrations.Post().Namespace(key.Namespace).Resource("virtualmachineinstancemigrations").MaxRetries(0).
-		Body(obj).Do(d.ctx).Into(&created); err != nil {
+	if err := sourceErrorsFrom(d.ctx).record(w.migrations.Post().Namespace(key.Namespace).Resource("virtualmachineinstancemigrations").MaxRetries(0).
+		Body(obj).Do(d.ctx).Into(&created)); err != nil {
 		return nil, err
 	}
 	if err := verifyNodeDrainMigration(&created, key, created.GetName(), created.GetUID(), w.runUID); err != nil {
@@ -485,7 +489,7 @@ func (w *nodeDrainWriter) resumeMigration() (*unstructured.Unstructured, error) 
 	ref := progress.Migration
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(nodeDrainKubeVirtVersion.WithKind("VirtualMachineInstanceMigration"))
-	if err := w.r.APIReader.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, obj); err != nil {
+	if err := w.apiReader().Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, obj); err != nil {
 		return nil, err
 	}
 	if err := verifyNodeDrainMigration(obj, client.ObjectKey{Namespace: ref.Namespace, Name: ref.VMIName}, ref.Name, ref.UID, w.runUID); err != nil {
@@ -554,9 +558,13 @@ func verifyPodBoundCredential(ctx context.Context, providerCfg *rest.Config, nam
 	}
 	review, err := cs.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
 	if err != nil {
-		return fmt.Errorf("SelfSubjectReview for the provider credential: %w", err)
+		return fmt.Errorf("SelfSubjectReview for the provider credential: %w", sourceErrorsFrom(ctx).record(err))
 	}
 	info := review.Status.UserInfo
+	rec := sourceErrorsFrom(ctx)
+	rec.taint(info.Username)
+	rec.taint(info.Extra[podNameExtraKey]...)
+	rec.taint(info.Extra[podUIDExtraKey]...)
 	if !strings.HasPrefix(info.Username, "system:serviceaccount:"+namespace+":") {
 		return fmt.Errorf("the provider credential authenticates as %q, not a ServiceAccount in %s; refusing to act as the node-drain identity", info.Username, namespace)
 	}

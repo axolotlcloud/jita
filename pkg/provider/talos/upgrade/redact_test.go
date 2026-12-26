@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,8 @@ import (
 	talosk8sclient "github.com/siderolabs/talos/pkg/kubernetes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -745,5 +749,141 @@ func TestKubernetesReadErrorsRecordedAtPreflightSinks(t *testing.T) {
 	}
 	if rbPub != "list Kubernetes nodes for rollback health check: "+redact.Withheld {
 		t.Fatalf("rollback preflight status = %q", rbPub)
+	}
+}
+
+type errGetReader struct {
+	client.Reader
+	err error
+}
+
+func (e errGetReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if e.Reader != nil {
+		if _, ok := obj.(*admissionv1.ValidatingAdmissionPolicy); !ok {
+			return e.Reader.Get(ctx, key, obj, opts...)
+		}
+	}
+	return e.err
+}
+
+// TestControllerStoppingLogRedactsExecutionError checks #57's shutdown log path:
+// when ctx ends during execution, execErr's free text must not be logged raw.
+func TestControllerStoppingLogRedactsExecutionError(t *testing.T) {
+	_, tu, _, cluster, rec := rebootFixture(t)
+	ctx, stop := context.WithCancel(context.Background())
+	var logBuf bytes.Buffer
+	ctx = log.IntoContext(ctx, captureLogger(&logBuf))
+
+	cluster.bootProofHook = func(context.Context, string) (NodeBootProof, error) {
+		stop()
+		return NodeBootProof{}, fmt.Errorf("%w: %w", context.Canceled, status.Error(codes.Canceled, "raw talos detail: "+sinkCanary))
+	}
+
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+		t.Fatalf("Reconcile returned unexpected error on shutdown: %v", err)
+	}
+	logged := logBuf.String()
+	if strings.Contains(logged, sinkCanary) {
+		t.Fatalf("shutdown log leaked execution error text: %s", logged)
+	}
+	if !strings.Contains(logged, "controller stopping; leaving TalosUpgrade for the next leader") {
+		t.Fatalf("expected shutdown log line, got: %s", logged)
+	}
+	if !strings.Contains(logged, "grpc Canceled") {
+		t.Fatalf("expected redacted gRPC code in shutdown log, got: %s", logged)
+	}
+}
+
+// TestNodeMaintenanceAdmissionDecodeErrorWithheld checks that a plain decode
+// error from checkNodeMaintenanceAdmission is recorded and withheld in status.
+func TestNodeMaintenanceAdmissionDecodeErrorWithheld(t *testing.T) {
+	fc, tu, _, _, rec := rebootFixture(t)
+	tu.Spec.Operation = v1alpha1.TalosOperationNodeMaintenance
+	tu.Spec.Reboot = nil
+	tu.Spec.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceSpec{Action: v1alpha1.TalosNodeMaintenanceReboot}
+	tu.Status.Phase = ""
+	if err := fc.Update(context.Background(), tu); err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.Status().Update(context.Background(), tu); err != nil {
+		t.Fatal(err)
+	}
+
+	decodeErr := fmt.Errorf("unexpected GroupVersion string: %q", "admission/bad/"+sinkCanary)
+	rec.NodeMaintenance = true
+	rec.APIReader = errGetReader{Reader: fc, err: decodeErr}
+
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+	var got v1alpha1.TalosUpgrade
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(tu), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+		t.Fatalf("phase = %s, want Failed", got.Status.Phase)
+	}
+	if strings.Contains(statusJSON(t, &got), sinkCanary) {
+		t.Fatalf("NodeMaintenance refusal status leaked decode error: %s", statusJSON(t, &got))
+	}
+	want := `node maintenance refused: required ValidatingAdmissionPolicy "jita-talosupgrade" is unavailable: ` + redact.Withheld
+	if got.Status.Message != want {
+		t.Fatalf("status.message = %q, want %q", got.Status.Message, want)
+	}
+}
+
+// TestNodeDrainReaderAndSelfSubjectReviewRedaction checks #56's drain client
+// data-source boundaries and sentinel registrations.
+func TestNodeDrainReaderAndSelfSubjectReviewRedaction(t *testing.T) {
+	if got := redact.Reason(errControllerStopping); got != errControllerStopping.Error() {
+		t.Fatalf("Reason(errControllerStopping) = %q", got)
+	}
+	if got := redact.Reason(errDrainWriterExpired); got != errDrainWriterExpired.Error() {
+		t.Fatalf("Reason(errDrainWriterExpired) = %q", got)
+	}
+
+	decodeErr := fmt.Errorf("unexpected GroupVersion string: %q", "v1/bad/"+sinkCanary)
+	rec := &Reconciler{APIReader: errGetReader{err: decodeErr}}
+	ctx := rec.withSourceErrors(context.Background())
+	w := &nodeDrainWriter{
+		r:    rec,
+		run:  client.ObjectKey{Namespace: "jita-system", Name: "nm-1"},
+		node: "wk-1",
+	}
+
+	_, _, err := w.liveRun(ctx)
+	if err == nil || !strings.Contains(err.Error(), sinkCanary) {
+		t.Fatalf("liveRun error = %v, want original decode error preserved", err)
+	}
+	if pub := failureText(ctx, "NodeMaintenance", "wk-1", err); strings.Contains(pub, sinkCanary) || pub != "read live node-drain run jita-system/nm-1: "+redact.Withheld {
+		t.Fatalf("liveRun published text = %q", pub)
+	}
+
+	_, err = w.readNode(ctx)
+	if err == nil || !strings.Contains(err.Error(), sinkCanary) {
+		t.Fatalf("readNode error = %v, want original decode error preserved", err)
+	}
+	if pub := failureText(ctx, "NodeMaintenance", "wk-1", err); strings.Contains(pub, sinkCanary) || pub != "read node-drain Node wk-1: "+redact.Withheld {
+		t.Fatalf("readNode published text = %q", pub)
+	}
+
+	taintedUser := "bad user " + sinkCanary
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(rw).Encode(&authenticationv1.SelfSubjectReview{
+			TypeMeta: metav1.TypeMeta{APIVersion: "authentication.k8s.io/v1", Kind: "SelfSubjectReview"},
+			Status: authenticationv1.SelfSubjectReviewStatus{
+				UserInfo: authenticationv1.UserInfo{Username: taintedUser},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	ssrErr := verifyPodBoundCredential(ctx, &rest.Config{Host: srv.URL}, "jita-system", "pod-1", "uid-1")
+	if ssrErr == nil || !strings.Contains(ssrErr.Error(), sinkCanary) {
+		t.Fatalf("verifyPodBoundCredential error = %v, want original error preserved", ssrErr)
+	}
+	if pub := failureText(ctx, "NodeMaintenance", "wk-1", ssrErr); strings.Contains(pub, sinkCanary) || !strings.Contains(pub, redact.Withheld) {
+		t.Fatalf("verifyPodBoundCredential published text = %q", pub)
 	}
 }

@@ -38,6 +38,7 @@ func init() {
 	redact.Register(
 		errAlreadyTerminal,
 		errStaleStatusWrite,
+		errControllerStopping,
 		errStatusPersist,
 		errWaitingApproval,
 		errAwaitingValidation,
@@ -46,6 +47,7 @@ func init() {
 		errValidationFailed,
 		errUpgradeReplaced,
 		errMaintenanceCordonHeld,
+		errDrainWriterExpired,
 		errNotDispatched,
 		ErrSnapshotStorage,
 		errConfigNotFound,

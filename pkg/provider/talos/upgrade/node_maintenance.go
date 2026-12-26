@@ -15,7 +15,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
-	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
@@ -128,7 +127,7 @@ func (r *Reconciler) refuseNodeMaintenance(ctx context.Context, u *v1alpha1.Talo
 			if ctx.Err() != nil {
 				return ctrl.Result{}, errControllerStopping
 			}
-			msg = "node maintenance refused: " + redact.Policy("admission check", "", err)
+			msg = "node maintenance refused: " + policyText(ctx, "admission check", err)
 		}
 	}
 	if ctx.Err() != nil {

@@ -1092,7 +1092,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		// manager shutdown or lost leadership, not a revocation (which cancels
 		// only opCtx): write no terminal status and touch no finalizer.
 		if ctx.Err() != nil {
-			logger.Info("controller stopping; leaving TalosUpgrade for the next leader", "reason", execErr.Error())
+			logger.Info("controller stopping; leaving TalosUpgrade for the next leader", "reason", redact.Reason(execErr))
 			return ctrl.Result{}, errControllerStopping
 		}
 		if errors.Is(execErr, errAlreadyTerminal) {
