@@ -237,6 +237,58 @@ func TestSourceErrorRecordFailsClosed(t *testing.T) {
 	}
 }
 
+// TestSourceErrorRecordKeepsRetriesOnce: a retry loop returns a new error
+// with the same text every time. The record keeps it once and still treats
+// every copy as a client error, so a long wait can't overflow it. Tainting
+// goes on after the error record overflows, and scrub fails closed only when
+// the tainted values themselves overflow.
+func TestSourceErrorRecordKeepsRetriesOnce(t *testing.T) {
+	ctx := (&Reconciler{}).withSourceErrors(context.Background())
+	rec := sourceErrorsFrom(ctx)
+	for range 3 * maxSourceErrors {
+		_ = rec.record(fmt.Errorf("throttled by budget"))
+	}
+	if rec.overflow {
+		t.Fatalf("identical retry errors overflowed the record")
+	}
+	if !rec.opaque(fmt.Errorf("throttled by budget")) {
+		t.Fatalf("an unrecorded copy of a recorded error's text must be opaque")
+	}
+	if got := failureText(ctx, "op", "", fmt.Errorf("evict a/b: %w", fmt.Errorf("throttled by budget"))); strings.Contains(got, "throttled") || !strings.Contains(got, "evict a/b") {
+		t.Fatalf("failureText of a wrapped copy = %q", got)
+	}
+	if rec.opaque(errors.New("jita text")) {
+		t.Fatalf("jita's own error reported opaque")
+	}
+	for range 3 * maxSourceErrors {
+		rec.taintAlways("remote value")
+	}
+	if rec.taintOverflow || len(rec.taintedValues()) != 1 {
+		t.Fatalf("repeated taints: overflow=%v values=%d", rec.taintOverflow, len(rec.taintedValues()))
+	}
+
+	for i := 0; i <= maxSourceErrors; i++ {
+		_ = rec.record(fmt.Errorf("e%d", i))
+	}
+	if !rec.overflow || !rec.opaque(errors.New("jita text")) {
+		t.Fatalf("distinct errors past the bound must overflow and fail closed")
+	}
+	rec.taintAlways("late value")
+	if got, ok := rec.scrub("marker late value and remote value"); !ok || strings.Contains(got, "late value") || strings.Contains(got, "remote value") {
+		t.Fatalf("scrub after the error record overflowed = %q, %v", got, ok)
+	}
+
+	for i := 0; i <= maxSourceErrors; i++ {
+		rec.taintAlways(fmt.Sprintf("v%d", i))
+	}
+	if got, ok := rec.scrub("v1 and v2"); ok || got != "" {
+		t.Fatalf("scrub past the tainted bound = %q, %v; want withheld", got, ok)
+	}
+	if _, ok := sourceErrorsFrom(context.Background()).scrub("x"); ok {
+		t.Fatalf("scrub without a record must fail closed")
+	}
+}
+
 // stubClient returns err from every method and fixed values.
 type stubClient struct {
 	err     error

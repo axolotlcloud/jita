@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -282,5 +283,63 @@ func TestNodeMaintenanceTransientEvictionNoteWithheld(t *testing.T) {
 	}
 	if calls < 2 || strings.Contains(note, sinkCanary) || !strings.Contains(note, "apps/web-0 (eviction: kubernetes ServiceUnavailable (503))") {
 		t.Fatalf("calls=%d waiting note = %q", calls, note)
+	}
+}
+
+// TestNodeMaintenanceLongDrainKeepsStopRecovery: a drain blocked by PDBs for
+// a long time records an eviction error for every Pod at every poll, all in
+// one Reconcile. A later stop with its own recovery guidance must still
+// publish that guidance in status.message, and no API text.
+func TestNodeMaintenanceLongDrainKeepsStopRecovery(t *testing.T) {
+	const pods, polls = 25, 170 // 4250 evictions refused, past maxSourceErrors
+	for _, tc := range []struct {
+		name string
+		// text is the 429 message of the i-th refused eviction.
+		text func(i int) string
+	}{
+		{"identical retry errors", func(int) string { return "disruption budget " + sinkCanary }},
+		// Distinct texts still overflow the record: the published stop
+		// message keeps the guidance.
+		{"distinct errors overflow the record", func(i int) string { return fmt.Sprintf("disruption budget %s #%d", sinkCanary, i) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var objs []client.Object
+			for i := range pods {
+				objs = append(objs, ownedPod("apps", fmt.Sprintf("web-%d", i), "cp-1", "ReplicaSet"))
+			}
+			e := newNMEnv(t, nmOpts{extraObjs: objs})
+			var mu sync.Mutex
+			refused := 0
+			e.evict = func(*corev1.Pod) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if refused >= pods*polls {
+					return nil
+				}
+				refused++
+				return apierrors.NewTooManyRequests(tc.text(refused), 0)
+			}
+			e.patch = func(obj client.Object) error {
+				if n := obj.(*corev1.Node); n.Spec.Unschedulable {
+					return apierrors.NewInternalError(errors.New("etcd says " + sinkCanary))
+				}
+				return nil
+			}
+			e.reconcile()
+			u := e.get()
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepUncordon {
+				t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+			}
+			if refused < pods*polls {
+				t.Fatalf("only %d evictions refused", refused)
+			}
+			const guidance = "the node rebooted and the uncordon outcome is unknown"
+			if !strings.Contains(u.Status.Message, guidance) {
+				t.Fatalf("status.message lost the stop's recovery: %q", u.Status.Message)
+			}
+			if js := statusJSON(t, u); strings.Contains(js, sinkCanary) {
+				t.Fatalf("status leaked source text: %s", js)
+			}
+		})
 	}
 }
