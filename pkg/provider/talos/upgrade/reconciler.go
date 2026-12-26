@@ -923,7 +923,7 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 					}
 					deadline := r.resumeWaitDeadline(&u.Status.Nodes[idx])
 					if evaluateResumeCutoff(r.now(), deadline, grantExpiry) == resumeCutoffWaitDeadline {
-						msg := r.resumeDeadlineFailedMessage(&u.Status.Nodes[idx], deadline, nil)
+						msg := r.resumeDeadlineFailedMessage(ctx, &u.Status.Nodes[idx], deadline, nil)
 						u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 						u.Status.Nodes[idx].Message = msg
 						logger.Info("failing TalosUpgrade after verification wait deadline passed before grant expiry",
@@ -2128,21 +2128,22 @@ func (r *Reconciler) resumeOrFailDispatchedNode(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	msg := r.resumeDeadlineFailedMessage(&u.Status.Nodes[idx], deadline, lastErr)
+	msg := r.resumeDeadlineFailedMessage(ctx, &u.Status.Nodes[idx], deadline, lastErr)
 	u.Status.Nodes[idx].Phase = v1alpha1.TalosNodePhaseFailed
 	u.Status.Nodes[idx].Message = msg
 	return r.persistFailure(ctx, u, errors.New(msg))
 }
 
-func (r *Reconciler) resumeDeadlineFailedMessage(n *v1alpha1.TalosUpgradeNodeStatus, deadline time.Time, lastErr error) string {
+func (r *Reconciler) resumeDeadlineFailedMessage(ctx context.Context, n *v1alpha1.TalosUpgradeNodeStatus, deadline time.Time, lastErr error) string {
 	msg := fmt.Sprintf("ambiguous dispatch outcome on node %s (dispatchedAt %s): refusing to replay operation",
 		n.Name, n.DispatchedAt.UTC().Format(time.RFC3339))
 	if lastErr != nil {
-		return truncateMessage(fmt.Sprintf("%s; not verified by %s: %v", msg, deadline.UTC().Format(time.RFC3339), lastErr))
+		detail := failureText(ctx, "post-operation verification", n.Name, lastErr)
+		msg = truncateMessage(fmt.Sprintf("%s; not verified by %s: %s", msg, deadline.UTC().Format(time.RFC3339), detail))
+	} else if n.PreBootID != "" && !r.now().Before(deadline) {
+		msg = truncateMessage(fmt.Sprintf("%s; wait deadline %s passed", msg, deadline.UTC().Format(time.RFC3339)))
 	}
-	if n.PreBootID != "" && !r.now().Before(deadline) {
-		return truncateMessage(fmt.Sprintf("%s; wait deadline %s passed", msg, deadline.UTC().Format(time.RFC3339)))
-	}
+	sourceErrorsFrom(ctx).markPublished(msg)
 	return msg
 }
 

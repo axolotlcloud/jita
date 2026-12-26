@@ -44,6 +44,8 @@ func init() {
 		errAwaitingValidation,
 		errAnotherUpgradeActive,
 		errRequestCancelled,
+		errGrantExpired,
+		errNodeIdentityMismatch,
 		errValidationFailed,
 		errUpgradeReplaced,
 		errMaintenanceCordonHeld,

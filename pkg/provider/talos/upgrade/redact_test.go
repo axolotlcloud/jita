@@ -887,3 +887,59 @@ func TestNodeDrainReaderAndSelfSubjectReviewRedaction(t *testing.T) {
 		t.Fatalf("verifyPodBoundCredential published text = %q", pub)
 	}
 }
+
+// TestResumeDeadlineFailureRedactsLastErrAndTaintedIdentity checks #58's
+// resumeDeadlineFailedMessage sink and sentinel registrations.
+func TestResumeDeadlineFailureRedactsLastErrAndTaintedIdentity(t *testing.T) {
+	if got := redact.Reason(&grantExpiredError{msg: "raw " + sinkCanary}); strings.Contains(got, sinkCanary) || !strings.Contains(got, errGrantExpired.Error()) {
+		t.Fatalf("Reason(grantExpiredError) = %q", got)
+	}
+	if got := redact.Reason(errNodeIdentityMismatch); got != errNodeIdentityMismatch.Error() {
+		t.Fatalf("Reason(errNodeIdentityMismatch) = %q", got)
+	}
+
+	t.Run("raw Talos gRPC error withheld after wait deadline", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		deadline := start.Add(20 * time.Second)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		cluster.bootProofHook = func(context.Context, string) (NodeBootProof, error) {
+			clk.Advance(15 * time.Second)
+			return NodeBootProof{}, status.Error(codes.Unavailable, "secret dial error: "+sinkCanary)
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("phase = %s, want Failed (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if strings.Contains(statusJSON(t, &got), sinkCanary) {
+			t.Fatalf("resume deadline failure leaked Talos RPC error: %s", statusJSON(t, &got))
+		}
+		if !strings.Contains(got.Status.Message, "not verified by 2026-12-12T12:00:20Z") || !strings.Contains(got.Status.Message, "grpc Unavailable") {
+			t.Fatalf("status.message = %q", got.Status.Message)
+		}
+	})
+
+	t.Run("tainted node identity scrubbed on mismatch", func(t *testing.T) {
+		fc, tu, _, cluster, rec, clk := rebootResumeFixture(t)
+		start := clk.Now()
+		deadline := start.Add(10 * time.Minute)
+		seedDispatched(t, fc, tu, v1alpha1.TalosNodePhaseRebooting, start, &deadline)
+
+		cluster.bootProofHook = func(context.Context, string) (NodeBootProof, error) {
+			return NodeBootProof{BootID: "boot-x", Identity: "bad identity " + sinkCanary, HardwareUUID: "uuid-10.0.0.1"}, nil
+		}
+
+		got := reconcileAndGet(t, fc, rec, tu)
+		if got.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
+			t.Fatalf("phase = %s, want Failed (%s)", got.Status.Phase, got.Status.Message)
+		}
+		if strings.Contains(statusJSON(t, &got), sinkCanary) {
+			t.Fatalf("resume identity mismatch leaked tainted node identity: %s", statusJSON(t, &got))
+		}
+		if !strings.Contains(got.Status.Message, "now identifies as") || !strings.Contains(got.Status.Message, redact.Withheld) {
+			t.Fatalf("status.message = %q", got.Status.Message)
+		}
+	})
+}
