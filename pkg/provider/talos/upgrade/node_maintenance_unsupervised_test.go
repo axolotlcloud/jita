@@ -442,15 +442,30 @@ func TestNodeMaintenancePostUncordonHoldEdges(t *testing.T) {
 // Preflight requires Restored as well as PreDisruption: the cluster must
 // have recovered from the last disruption before the next one starts.
 func TestNodeMaintenancePreflightRequiresRestored(t *testing.T) {
-	e := newNMEnv(t, nmOpts{})
-	e.preds[v1alpha1.TalosMaintenanceRestored] = func() *v1alpha1.TalosMaintenancePredicate {
-		return failingPredicate(v1alpha1.TalosMaintenanceRestored, "pending-pods")
-	}
-	e.reconcile()
-	u := e.get()
-	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepPreflight ||
-		!strings.Contains(u.Status.Message, "Restored did not pass before the disruption") || len(e.recorded()) != 0 {
-		t.Fatalf("phase=%s step=%s writes=%v message=%q", u.Status.Phase, nmStep(u), e.recorded(), u.Status.Message)
+	for name, setup := range map[string]func(e *nmEnv){
+		"predicate": func(e *nmEnv) {
+			e.preds[v1alpha1.TalosMaintenanceRestored] = func() *v1alpha1.TalosMaintenancePredicate {
+				return failingPredicate(v1alpha1.TalosMaintenanceRestored, "pending-pods")
+			}
+		},
+		// Restored at preflight is step 8's Restored: peers' Talos services
+		// must be healthy too.
+		"peer services": func(e *nmEnv) {
+			e.cluster.servicesHealthyHook = func(_ context.Context, endpoint string) error {
+				return errors.New("service kubelet is not healthy")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{})
+			setup(e)
+			e.reconcile()
+			u := e.get()
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepPreflight ||
+				!strings.Contains(u.Status.Message, "Restored did not pass before the disruption") || len(e.recorded()) != 0 {
+				t.Fatalf("phase=%s step=%s writes=%v message=%q", u.Status.Phase, nmStep(u), e.recorded(), u.Status.Message)
+			}
+		})
 	}
 }
 

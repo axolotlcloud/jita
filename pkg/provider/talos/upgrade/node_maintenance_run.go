@@ -714,6 +714,9 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 	if !v.passed {
 		return stopf("PreDisruption did not pass: %s", v.detail)
 	}
+	if err := r.withPeerServices(stepCtx, u, auth, &restored); err != nil {
+		return err
+	}
 	if !restored.passed {
 		r.recordGate(st, v1alpha1.TalosMaintenanceRestored, restored)
 		return stopf("Restored did not pass before the disruption: %s", restored.detail)
@@ -1520,17 +1523,10 @@ func (r *Reconciler) nmWaitPredicate(ctx context.Context, u *v1alpha1.TalosUpgra
 			}
 			v = predicateVerdict{failing: []string{"evaluation"}, detail: failureText(stepCtx, "evaluate "+string(name), "", err)}
 		}
-		peers := ""
-		if v.passed && name == v1alpha1.TalosMaintenanceRestored {
-			if err := r.checkPeerServices(stepCtx, u, live); err != nil {
-				if cErr := r.classifyDeadlineErr(u, live.expiresAt, err); errors.Is(cErr, errRequestCancelled) || errors.Is(cErr, context.Canceled) {
-					cancelStep()
-					return cErr
-				}
-				v.passed = false
-				v.failing = append(v.failing, "peer-talos-services")
-				peers = failureText(stepCtx, "peer Talos services check", "", err)
-				v.detail = strings.TrimPrefix(v.detail+"; peer-talos-services: "+peers, "; ")
+		if name == v1alpha1.TalosMaintenanceRestored {
+			if err := r.withPeerServices(stepCtx, u, live, &v); err != nil {
+				cancelStep()
+				return err
 			}
 		}
 		stepTimedOut := errors.Is(stepCtx.Err(), context.DeadlineExceeded)
@@ -1593,6 +1589,26 @@ func (r *Reconciler) nmOSImages(ctx context.Context, u *v1alpha1.TalosUpgrade, s
 
 // checkPeerServices checks Talos services on every other node of the grant
 // (os:reader, one endpoint per client).
+// withPeerServices completes a passing Restored verdict: Restored also
+// requires every peer's Talos services healthy. Preflight and step 8 judge
+// Restored the same way. It returns only a cancellation.
+func (r *Reconciler) withPeerServices(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, v *predicateVerdict) error {
+	if !v.passed {
+		return nil
+	}
+	err := r.checkPeerServices(ctx, u, auth)
+	if err == nil {
+		return nil
+	}
+	if cErr := r.classifyDeadlineErr(u, auth.expiresAt, err); errors.Is(cErr, errRequestCancelled) || errors.Is(cErr, context.Canceled) {
+		return cErr
+	}
+	v.passed = false
+	v.failing = append(v.failing, "peer-talos-services")
+	v.detail = strings.TrimPrefix(v.detail+"; peer-talos-services: "+failureText(ctx, "peer Talos services check", "", err), "; ")
+	return nil
+}
+
 func (r *Reconciler) checkPeerServices(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
 	target := u.Spec.Nodes[0]
 	targetHost := talos.EndpointHost(auth.approvedEndpoints[target])

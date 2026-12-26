@@ -1460,7 +1460,13 @@ func TestNodeMaintenanceBootAloneIsNotDurable(t *testing.T) {
 // A peer node with unhealthy Talos services fails Restored.
 func TestNodeMaintenancePeerUnhealthyFailsRestored(t *testing.T) {
 	e := newNMEnv(t, nmOpts{})
+	calls := 0
 	e.preds[v1alpha1.TalosMaintenanceRestored] = func() *v1alpha1.TalosMaintenancePredicate {
+		// The first evaluation is preflight's; the peer fails after the
+		// disruption.
+		if calls++; calls == 1 {
+			return passingPredicate(v1alpha1.TalosMaintenanceRestored)
+		}
 		e.advance(time.Minute)
 		e.cluster.mu.Lock()
 		e.cluster.serviceErr["10.0.0.2:50000"] = errors.New("service etcd is not healthy")
