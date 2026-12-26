@@ -579,14 +579,19 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 	defer cancelStep()
 	cfg := auth.cfg.NodeMaintenance
 	spec := u.Spec.NodeMaintenance
-	if rem, want := auth.expiresAt.Sub(r.now()), cfg.EffectiveMinGrantRemaining(); rem < want {
-		return stopf("%s of the grant is left, less than minGrantRemaining %s", rem.Truncate(time.Second), want)
-	}
 	if err := r.checkNodeMaintenanceAdmission(stepCtx); err != nil {
 		if err = r.classifyDeadlineErr(u, auth.expiresAt, err); errors.Is(err, errRequestCancelled) {
 			return err
 		}
 		return stopf("%w", err)
+	}
+	// Wait out the previous run's post-uncordon hold before anything else
+	// is read, so every check below observes the cluster after it.
+	if err := r.nmPostUncordonHold(stepCtx, u, auth); err != nil {
+		return r.classifyDeadlineErr(u, auth.expiresAt, err)
+	}
+	if rem, want := auth.expiresAt.Sub(r.now()), cfg.EffectiveMinGrantRemaining(); rem < want {
+		return stopf("%s of the grant is left, less than minGrantRemaining %s", rem.Truncate(time.Second), want)
 	}
 	if err := r.checkMutualExclusion(stepCtx, u); err != nil {
 		return r.classifyDeadlineErr(u, auth.expiresAt, err)
@@ -703,13 +708,26 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 	if spec.Action == v1alpha1.TalosNodeMaintenanceUpgradeOS {
 		osImages = osImagePair(kn.Status.NodeInfo.OSImage, currentVer, targetVer)
 	}
-	v, err := r.evaluateNodeMaintenancePredicate(stepCtx, u, auth, v1alpha1.TalosMaintenancePreDisruption, osImages, false)
+	// The cluster must look restored as well as ready to disrupt: Restored
+	// passing again is the other half of the post-uncordon hold.
+	vs, err := r.evaluateNodeMaintenancePredicates(stepCtx, u, auth,
+		[]v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceRestored}, osImages, false)
 	if err != nil {
 		return r.classifyDeadlineErr(u, auth.expiresAt, err)
 	}
+	v, restored := vs[0], vs[1]
 	r.recordGate(st, v1alpha1.TalosMaintenancePreDisruption, v)
 	if !v.passed {
 		return stopf("PreDisruption did not pass: %s", v.detail)
+	}
+	if !restored.passed {
+		r.recordGate(st, v1alpha1.TalosMaintenanceRestored, restored)
+		return stopf("Restored did not pass before the disruption: %s", restored.detail)
+	}
+	for _, a := range restored.attested {
+		if !slices.Contains(v.attested, a) {
+			v.attested = append(v.attested, a)
+		}
 	}
 
 	msg := fmt.Sprintf("preflight passed for Kubernetes Node %s (%d Pods to drain, %d VMIs to migrate)", kn.Name, len(plan.evict)+len(plan.terminating), len(vmis))

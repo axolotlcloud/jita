@@ -45,6 +45,7 @@ func nmRunGrantCfg() map[string]any {
 			"allowedActions":    []string{"Reboot", "UpgradeOS"},
 			"allowedVMIs":       []map[string]string{{"namespace": "devbox", "name": "devbox"}},
 			"minGrantRemaining": "15m",
+			"postUncordonHold":  "5m",
 		},
 	}
 }
@@ -558,7 +559,8 @@ func TestNodeMaintenanceRebootRunsEverySteps(t *testing.T) {
 			t.Fatal("a Reboot run minted os:admin")
 		}
 	}
-	wantPreds := []v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceSafeToUncordon, v1alpha1.TalosMaintenanceRestored}
+	// Preflight judges Restored too, from the same evaluation.
+	wantPreds := []v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceRestored, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceSafeToUncordon, v1alpha1.TalosMaintenanceRestored}
 	if !slices.Equal(e.predCalls, wantPreds) {
 		t.Fatalf("predicates = %v", e.predCalls)
 	}
@@ -1362,7 +1364,12 @@ func TestNodeMaintenanceRevocationAtEveryStep(t *testing.T) {
 	for _, step := range []v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceSafeToUncordon, v1alpha1.TalosMaintenanceRestored} {
 		t.Run(string(step), func(t *testing.T) {
 			e := newNMEnv(t, nmOpts{})
+			calls := 0
 			e.preds[step] = func() *v1alpha1.TalosMaintenancePredicate {
+				if calls++; step == v1alpha1.TalosMaintenanceRestored && calls == 1 {
+					// Preflight's Restored check, not the Restored step.
+					return passingPredicate(step)
+				}
 				var ar v1alpha1.AccessRequest
 				if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: "jita", Name: "ar-1"}, &ar); err != nil {
 					t.Fatal(err)

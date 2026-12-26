@@ -85,38 +85,55 @@ func judgePredicate(pred *v1alpha1.TalosMaintenancePredicate, expired, bootProve
 // evaluateNodeMaintenancePredicate evaluates one predicate for the run's node
 // with read-only sources and judges it.
 func (r *Reconciler) evaluateNodeMaintenancePredicate(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, name v1alpha1.TalosMaintenancePredicateName, osImages []string, bootProven bool) (predicateVerdict, error) {
-	var (
-		pred       *v1alpha1.TalosMaintenancePredicate
-		expired    bool
-		validUntil time.Time
-	)
-	if r.predicateHook != nil {
-		p, err := r.predicateHook(ctx, u, name)
-		if err != nil {
-			return predicateVerdict{}, err
-		}
-		pred = p
-		if r.predicateValidFor > 0 {
-			validUntil = r.now().Add(r.predicateValidFor)
-		}
-	} else {
-		st, err := r.evaluateMaintenanceTarget(ctx, u, auth, osImages)
-		if err != nil {
-			return predicateVerdict{}, err
-		}
-		expired = st.Expired || st.ValidUntil == nil || !r.now().Before(st.ValidUntil.Time)
-		if st.ValidUntil != nil {
-			validUntil = st.ValidUntil.Time
-		}
-		for i := range st.Predicates {
-			if st.Predicates[i].Name == name {
-				pred = &st.Predicates[i]
-			}
+	vs, err := r.evaluateNodeMaintenancePredicates(ctx, u, auth, []v1alpha1.TalosMaintenancePredicateName{name}, osImages, bootProven)
+	if err != nil {
+		return predicateVerdict{}, err
+	}
+	return vs[0], nil
+}
+
+// evaluateNodeMaintenancePredicates judges several predicates from one
+// evaluation of the cluster.
+func (r *Reconciler) evaluateNodeMaintenancePredicates(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, names []v1alpha1.TalosMaintenancePredicateName, osImages []string, bootProven bool) ([]predicateVerdict, error) {
+	var st *v1alpha1.TalosMaintenanceStatus
+	if r.predicateHook == nil {
+		var err error
+		if st, err = r.evaluateMaintenanceTarget(ctx, u, auth, osImages); err != nil {
+			return nil, err
 		}
 	}
-	v := judgePredicate(pred, expired, bootProven)
-	v.validUntil = validUntil
-	return v, nil
+	out := make([]predicateVerdict, 0, len(names))
+	for _, name := range names {
+		var (
+			pred       *v1alpha1.TalosMaintenancePredicate
+			expired    bool
+			validUntil time.Time
+		)
+		if r.predicateHook != nil {
+			p, err := r.predicateHook(ctx, u, name)
+			if err != nil {
+				return nil, err
+			}
+			pred = p
+			if r.predicateValidFor > 0 {
+				validUntil = r.now().Add(r.predicateValidFor)
+			}
+		} else {
+			expired = st.Expired || st.ValidUntil == nil || !r.now().Before(st.ValidUntil.Time)
+			if st.ValidUntil != nil {
+				validUntil = st.ValidUntil.Time
+			}
+			for i := range st.Predicates {
+				if st.Predicates[i].Name == name {
+					pred = &st.Predicates[i]
+				}
+			}
+		}
+		v := judgePredicate(pred, expired, bootProven)
+		v.validUntil = validUntil
+		out = append(out, v)
+	}
+	return out, nil
 }
 
 // evaluateMaintenanceTarget is evaluateMaintenance with the run's OS image
