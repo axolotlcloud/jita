@@ -1989,13 +1989,11 @@ func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade, a
 		// Read back in case the uncordon committed before the response was lost.
 		var after *corev1.Node
 		if r.nmCall(ctx, deadline, grant, timeoutMsg, readNode(&after)) == nil {
-			afterMarker, afterMarked := cordonMarker(ctx, after)
-			if !afterMarked && !after.Spec.Unschedulable {
+			if _, afterMarked := cordonMarker(ctx, after); !afterMarked && !after.Spec.Unschedulable {
 				return uncordoned()
 			}
-			if afterMarked && afterMarker == st.Marker && after.Spec.Unschedulable {
-				return stopWithRecovery(stillCordoned, "uncordon Node %s: %w", n.Name, err)
-			}
+			// An unchanged read-back doesn't prove the patch can't still
+			// commit.
 		}
 		return stopWithRecovery(ownCordonRecovery("the node rebooted and the uncordon outcome is unknown; verify its health", st.Marker), "uncordon Node %s: %w", n.Name, err)
 	}

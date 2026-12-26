@@ -797,3 +797,22 @@ func TestNodeMaintenanceMigrationCreateTimeoutIsUnknown(t *testing.T) {
 		})
 	}
 }
+
+// An uncordon patch that failed without a timeout, with the Node unchanged
+// on read-back, has an unknown outcome: the patch may still commit.
+func TestNodeMaintenanceUncordonUnknownOutcome(t *testing.T) {
+	e := newNMEnv(t, nmOpts{})
+	e.seed(v1alpha1.TalosNodeMaintenanceStepUncordon, true, func(u *v1alpha1.TalosUpgrade) {
+		at := metav1.NewTime(e.clock())
+		u.Status.Nodes[0].Phase = v1alpha1.TalosNodePhaseSucceeded
+		u.Status.Nodes[0].DispatchedAt = &at
+	})
+	e.patch = func(client.Object) error { return errors.New("connection reset by peer") }
+	e.reconcile()
+	u := e.get()
+	if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepUncordon ||
+		!strings.Contains(u.Status.Message, "uncordon outcome is unknown") || strings.Contains(u.Status.Message, "still cordoned") ||
+		!strings.Contains(u.Status.Message, "only if it carries "+v1alpha1.TalosMaintenanceCordonAnnotation+"="+string(e.tu.UID)) {
+		t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+	}
+}
