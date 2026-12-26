@@ -594,6 +594,29 @@ func TestConfigPatchPreviewFailureIsSanitized(t *testing.T) {
 	}
 }
 
+// TestConfigPatchPreviewFailureNamesTheCatalogNode: the node reports the
+// catalog node name as its hostname, which failureText withholds after the
+// read, yet the failure still names the node by its spec.nodes label.
+func TestConfigPatchPreviewFailureNamesTheCatalogNode(t *testing.T) {
+	ctx := context.Background()
+	raw, _ := generatedMachineConfig(t, machinetype.TypeControlPlane)
+	fc, tu, _, cluster, rec := newConfigPatchFakeEnv(t, raw)
+	cluster.identities = map[string]string{"10.0.0.11:50000": "cp-1"}
+	cluster.configReadHook = func(_ context.Context, endpoint string) {
+		cluster.mu.Lock()
+		defer cluster.mu.Unlock()
+		cluster.bootIDs = map[string]string{endpoint: "boot-2-" + endpoint}
+	}
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
+		t.Fatal(err)
+	}
+	st := getConfigPatchStatus(t, fc, tu)
+	const want = `ConfigPatch preview failed: node "cp-1": changed identity or rebooted while its machine config was read`
+	if st.ConfigPatch != nil || st.Message != want {
+		t.Fatalf("status = %+v, want no preview and %q", st, want)
+	}
+}
+
 func TestValidateMachineConfigCopyDropsMachineryErrors(t *testing.T) {
 	raw, _ := generatedMachineConfig(t, machinetype.TypeControlPlane)
 	if err := validateMachineConfigCopy(raw); err != nil {

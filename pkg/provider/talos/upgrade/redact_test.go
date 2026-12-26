@@ -980,11 +980,53 @@ func TestConfigPatchPreviewSinkRedaction(t *testing.T) {
 	}
 }
 
+// TestConfigPatchPreviewKeepsStepMessages: recordingClient passes the live
+// preview client's errors through unrecorded, so a failed read publishes
+// #44's fixed step and code, or the lost-connection sentinel, word for word,
+// even after an earlier read tainted the node's values.
+func TestConfigPatchPreviewKeepsStepMessages(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"step and gRPC code": {
+			err:  configPatchStepError("reading the Talos version", status.Error(codes.Unavailable, "raw detail "+sinkCanary)),
+			want: `node "cp-1": reading the Talos version failed: Unavailable`,
+		},
+		"lost connection": {
+			err:  fmt.Errorf("%s failed: %w", "reading the node identity again", errTransportLost),
+			want: `node "cp-1": reading the node identity again failed: ` + errTransportLost.Error(),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := (&Reconciler{}).withSourceErrors(context.Background())
+			rec := sourceErrorsFrom(ctx)
+			proof := NodeBootProof{BootID: "boot-1", Identity: "cp-1", HardwareUUID: "hw-1"}
+			ok := recordingClient{inner: &fakePreviewClient{ev: ConfigPatchEvidence{TalosVersion: "v1.11.6", Before: proof, After: proof}}, rec: rec}
+			if _, err := ok.ReadConfigPatchEvidence(ctx, "10.0.0.1:50000", nil); err != nil {
+				t.Fatal(err)
+			}
+			c := recordingClient{inner: &fakePreviewClient{err: tc.err}, rec: rec}
+			_, err := c.ReadConfigPatchEvidence(ctx, "10.0.0.1:50000", nil)
+			if err != tc.err { //nolint:errorlint // the wrap must return the inner error itself
+				t.Fatalf("recordingClient returned %v, want the inner error", err)
+			}
+			if got := configPatchFailureText(ctx, &errConfigPatchNode{"cp-1", err}); got != tc.want {
+				t.Fatalf("published %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 type fakePreviewClient struct {
 	stubClient
-	ev ConfigPatchEvidence
+	ev  ConfigPatchEvidence
+	err error
 }
 
 func (f *fakePreviewClient) ReadConfigPatchEvidence(context.Context, string, func(context.Context) error) (ConfigPatchEvidence, error) {
+	if f.err != nil {
+		return ConfigPatchEvidence{}, f.err
+	}
 	return f.ev, nil
 }

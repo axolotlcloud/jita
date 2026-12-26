@@ -84,6 +84,8 @@ func TestConfigPatchPreviewRequiresLiveAuthorization(t *testing.T) {
 	denied := map[string]struct {
 		mutate func(t *testing.T, fc client.Client, rec *Reconciler)
 		want   string
+		// absent must not appear in the message.
+		absent string
 	}{
 		"subject removed": {
 			mutate: func(t *testing.T, fc client.Client, _ *Reconciler) { removeSubject(t, fc) },
@@ -123,6 +125,8 @@ func TestConfigPatchPreviewRequiresLiveAuthorization(t *testing.T) {
 				}
 			},
 			want: `is not accepted by AccessProvider "talos" (RejectedByTest)`,
+			// The condition Message is never republished.
+			absent: "rejected by test",
 		},
 	}
 	for name, tc := range denied {
@@ -133,6 +137,9 @@ func TestConfigPatchPreviewRequiresLiveAuthorization(t *testing.T) {
 			st := getConfigPatchStatus(t, fc, tu)
 			if st.ConfigPatch != nil || !strings.Contains(st.Message, tc.want) {
 				t.Fatalf("status = %+v, want no preview and %q", st, tc.want)
+			}
+			if tc.absent != "" && strings.Contains(st.Message, tc.absent) {
+				t.Fatalf("message %q contains %q", st.Message, tc.absent)
 			}
 			if n := configReads(cluster); n != 0 || len(cluster.rolesUsed()) != 0 {
 				t.Fatalf("unauthorized request read the machine config (%d reads, %v)", n, cluster.rolesUsed())
@@ -149,6 +156,9 @@ func TestConfigPatchPreviewRequiresLiveAuthorization(t *testing.T) {
 			st := getConfigPatchStatus(t, fc, tu)
 			if st.ConfigPatch != nil || !strings.Contains(st.Message, tc.want) {
 				t.Fatalf("status = %+v, want the preview withdrawn and %q", st, tc.want)
+			}
+			if tc.absent != "" && strings.Contains(st.Message, tc.absent) {
+				t.Fatalf("message %q contains %q", st.Message, tc.absent)
 			}
 			if n := configReads(cluster); n != 1 {
 				t.Fatalf("machine config read %d times, want only the first", n)
