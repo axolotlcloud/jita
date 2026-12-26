@@ -13,6 +13,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
@@ -139,13 +140,13 @@ func (r *AccessRequestReconciler) VerifyLivePendingPreview(
 		return pendingDenied(msg), nil
 	}
 	if _, err := catalog.ValidateRequest(live.Spec, ac, ap); err != nil {
-		return pendingDenied(err.Error()), nil
+		return pendingDenied(redact.Policy("AccessCatalog validation", "", err)), nil
 	}
 	if err := p.Validate(ctx, &live, effective); err != nil {
 		if !errors.Is(err, provider.ErrRejected) {
 			return LivePendingVerification{}, err
 		}
-		return pendingDenied(err.Error()), nil
+		return pendingDenied(providerValidationMessage(p.Name(), err)), nil
 	}
 	// Provider validation can block on its own reads; the policy inputs read
 	// before it must still be current.

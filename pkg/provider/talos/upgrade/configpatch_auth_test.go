@@ -116,12 +116,13 @@ func TestConfigPatchPreviewRequiresLiveAuthorization(t *testing.T) {
 					t.Fatal(err)
 				}
 				ap.Status.Grants[0].Conditions[0].Status = metav1.ConditionFalse
+				ap.Status.Grants[0].Conditions[0].Reason = "RejectedByTest"
 				ap.Status.Grants[0].Conditions[0].Message = "rejected by test"
 				if err := fc.Status().Update(ctx, &ap); err != nil {
 					t.Fatal(err)
 				}
 			},
-			want: "rejected by test",
+			want: `is not accepted by AccessProvider "talos" (RejectedByTest)`,
 		},
 	}
 	for name, tc := range denied {

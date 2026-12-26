@@ -269,6 +269,9 @@ func (s stubClient) Reboot(context.Context, string, v1alpha1.TalosRebootMode) er
 func (s stubClient) EtcdSnapshot(context.Context, string, io.Writer, int64) (int64, error) {
 	return 7, s.err
 }
+func (s stubClient) ReadConfigPatchEvidence(context.Context, string, func(context.Context) error) (ConfigPatchEvidence, error) {
+	return ConfigPatchEvidence{}, s.err
+}
 func (s stubClient) Close() error { return nil }
 
 // TestRecordingLeavesErrorsAndClassificationUnchanged proves the sink-side
@@ -942,4 +945,46 @@ func TestResumeDeadlineFailureRedactsLastErrAndTaintedIdentity(t *testing.T) {
 			t.Fatalf("status.message = %q", got.Status.Message)
 		}
 	})
+}
+
+func TestConfigPatchPreviewSinkRedaction(t *testing.T) {
+	for _, s := range []error{talos.ErrConfigPatchPreviewOnly, errConfigPatchAuthCheck, errSessionChanged, errTransportLost} {
+		if got := redact.Reason(s); got != s.Error() {
+			t.Fatalf("Reason(%v) = %q, want %q", s, got, s.Error())
+		}
+	}
+
+	ctx := (&Reconciler{}).withSourceErrors(context.Background())
+	rec := sourceErrorsFrom(ctx)
+	c := recordingClient{
+		inner: &fakePreviewClient{
+			ev: ConfigPatchEvidence{
+				TalosVersion: "v1.14.8-" + sinkCanary,
+				Before:       NodeBootProof{BootID: "boot-" + sinkCanary, Identity: "id-" + sinkCanary, HardwareUUID: "hw-" + sinkCanary},
+				After:        NodeBootProof{BootID: "boot-" + sinkCanary, Identity: "id-" + sinkCanary, HardwareUUID: "hw-" + sinkCanary},
+			},
+		},
+		rec: rec,
+	}
+	if _, err := c.ReadConfigPatchEvidence(ctx, "10.0.0.1:50000", nil); err != nil {
+		t.Fatal(err)
+	}
+	leaked := fmt.Errorf("version %q id %q hw %q boot %q", "v1.14.8-"+sinkCanary, "id-"+sinkCanary, "hw-"+sinkCanary, "boot-"+sinkCanary)
+	if pub := failureText(ctx, "ConfigPatch preview", "cp-1", leaked); strings.Contains(pub, sinkCanary) || !strings.Contains(pub, redact.Withheld) {
+		t.Fatalf("failureText did not scrub node-reported ConfigPatch evidence strings: %q", pub)
+	}
+
+	rawErr := fmt.Errorf("node %q: %w", "cp-1", status.Error(codes.Unavailable, "raw preview detail "+sinkCanary))
+	if pub := failureText(ctx, "ConfigPatch preview", "", rawErr); strings.Contains(pub, sinkCanary) || pub != `node "cp-1": grpc Unavailable` {
+		t.Fatalf("failureText on raw gRPC preview error = %q", pub)
+	}
+}
+
+type fakePreviewClient struct {
+	stubClient
+	ev ConfigPatchEvidence
+}
+
+func (f *fakePreviewClient) ReadConfigPatchEvidence(context.Context, string, func(context.Context) error) (ConfigPatchEvidence, error) {
+	return f.ev, nil
 }

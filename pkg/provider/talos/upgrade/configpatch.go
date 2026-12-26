@@ -23,6 +23,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
@@ -77,11 +78,13 @@ func (r *Reconciler) reconcileConfigPatch(ctx context.Context, loaded *v1alpha1.
 		case errors.Is(err, errAwaitingValidation):
 			return ctrl.Result{RequeueAfter: validationRetryDelay}, nil
 		case errors.Is(err, errRequestCancelled):
-			log.FromContext(ctx).Info("cancelling TalosUpgrade", "reason", err.Error())
-			return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseCancelled, err.Error())
+			reason := policyText(ctx, "authorization", err)
+			log.FromContext(ctx).Info("cancelling TalosUpgrade", "reason", reason)
+			return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseCancelled, reason)
 		case errors.Is(err, errValidationFailed):
-			log.FromContext(ctx).Info("failing TalosUpgrade authorization", "reason", err.Error())
-			return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseFailed, err.Error())
+			reason := policyText(ctx, "authorization", err)
+			log.FromContext(ctx).Info("failing TalosUpgrade authorization", "reason", reason)
+			return r.finishReadOnly(ctx, u, v1alpha1.TalosUpgradePhaseFailed, reason)
 		default:
 			return ctrl.Result{}, err
 		}
@@ -236,7 +239,7 @@ func (r *Reconciler) authorizeConfigPatchPreview(ctx context.Context, u *v1alpha
 		return nil, configPatchDenial{reason: "the grant is not a ConfigPatch controller grant"}, nil
 	}
 	if err := talos.ValidateUpgradeBinding(u, ar, cfg, r.EtcdSnapshotDir); err != nil {
-		return nil, configPatchDenial{reason: "the TalosUpgrade does not match the grant: " + err.Error()}, nil
+		return nil, configPatchDenial{reason: "the TalosUpgrade does not match the grant: " + redact.Policy("validate TalosUpgrade binding", "", err)}, nil
 	}
 	return &configPatchAuth{ar: ar, ac: v.Catalog, cfg: cfg, deadline: v.PendingDeadline}, configPatchDenial{}, nil
 }
@@ -301,9 +304,12 @@ func (r *Reconciler) reconcileConfigPatchPreview(ctx context.Context, u *v1alpha
 		}
 		// Every error here is a fixed step name plus a gRPC code, or built
 		// from requester input and endpoint names; never from remote messages,
-		// node-reported strings, or machine config contents.
-		log.FromContext(ctx).Info("ConfigPatch preview failed", "reason", err.Error())
-		return r.withdrawConfigPatchPreview(ctx, u, "ConfigPatch preview failed: "+err.Error(), configPatchRetryDelay)
+		// node-reported strings, or machine config contents. Route through
+		// failureText so external errors and tainted node strings are still
+		// redacted at the sink.
+		reason := failureText(ctx, "ConfigPatch preview", "", err)
+		log.FromContext(ctx).Info("ConfigPatch preview failed", "reason", reason)
+		return r.withdrawConfigPatchPreview(ctx, u, "ConfigPatch preview failed: "+reason, configPatchRetryDelay)
 	}
 	if denial.denied() {
 		return r.withdrawForDenial(ctx, u, denial)
@@ -466,6 +472,7 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 	if err != nil {
 		return nil, none, errors.New("could not create the os:admin Talos client")
 	}
+	admin = recordingClient{inner: admin, rec: sourceErrorsFrom(ctx)}
 	// The send-time gate: runs on the guarded connection immediately before
 	// the active machine config Get, after the prelude's session check.
 	gate := func(gctx context.Context) error {
