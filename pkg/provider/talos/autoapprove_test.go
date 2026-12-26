@@ -51,6 +51,7 @@ func TestValidateAutoApprove(t *testing.T) {
 		{name: "controller mode", grant: autoApproveGrant(v1alpha1.TargetRequired, controllerCfg), wantErr: "controller"},
 		{name: "clear fence", grant: autoApproveGrant(v1alpha1.TargetRequired, strings.ReplaceAll(controllerCfg, "Reboot", "ClearFence")), wantErr: "controller"},
 		{name: "rollback", grant: autoApproveGrant(v1alpha1.TargetRequired, strings.ReplaceAll(controllerCfg, "Reboot", "Rollback")), wantErr: "controller"},
+		{name: "node maintenance", grant: autoApproveGrant(v1alpha1.TargetRequired, `{"mode":"controller","operation":"NodeMaintenance","endpoints":{"cp-1":"10.0.0.11"},"maintenance":{"prometheus":{}},"nodeMaintenance":{"allowedActions":["Reboot"]}}`), wantErr: "controller"},
 		{name: "unknown mode", grant: autoApproveGrant(v1alpha1.TargetNone, `{"mode":"shell","roles":["os:reader"],"endpoints":{"cp-1":"10.0.0.11"}}`), wantErr: "unsupported config.mode"},
 		{name: "unknown field", grant: autoApproveGrant(v1alpha1.TargetNone, `{"roles":["os:reader"],"endpoints":{"cp-1":"10.0.0.11"},"extraRoles":["os:admin"]}`), wantErr: "unknown field"},
 		{name: "no config", grant: func() v1alpha1.CatalogGrant { g := autoApproveGrant(v1alpha1.TargetNone, ""); g.Config = nil; return g }(), wantErr: "requires talos config"},
