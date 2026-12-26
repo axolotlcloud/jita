@@ -1485,7 +1485,7 @@ func (r *Reconciler) checkPeerServices(ctx context.Context, u *v1alpha1.TalosUpg
 		if name == target || talos.EndpointHost(ep) == targetHost {
 			continue
 		}
-		cli, cleanup, err := r.ClientFactory.ForRole(opCtx, talos.RoleReader, r.commonName(u, auth.request.UID, "peer-services"), auth.expiresAt, []string{ep}, auth.cfg.ServerCAPEM())
+		cli, cleanup, err := r.talosClients(opCtx).ForRole(opCtx, talos.RoleReader, r.commonName(u, auth.request.UID, "peer-services"), auth.expiresAt, []string{ep}, auth.cfg.ServerCAPEM())
 		if err != nil {
 			return err
 		}
