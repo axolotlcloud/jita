@@ -158,6 +158,7 @@ func TestTalosAutoApproveIntegration(t *testing.T) {
 				grant("talos-auto-controller", `{"mode":"controller","operation":"Reboot",`+ep+`}`, true),
 				grant("talos-auto-clear-fence", `{"mode":"controller","operation":"ClearFence",`+ep+`}`, true),
 				grant("talos-auto-rollback", `{"mode":"controller","operation":"Rollback",`+ep+`}`, true),
+				grant("talos-auto-node-maintenance", `{"mode":"controller","operation":"NodeMaintenance",`+ep+`,"maintenance":{"prometheus":{}},"nodeMaintenance":{"allowedActions":["Reboot"]}}`, true),
 				breakGlass,
 				k8sView,
 			},
@@ -342,6 +343,7 @@ func TestTalosAutoApproveIntegration(t *testing.T) {
 			{name: "os:operator", c: reqClient, requester: testRequester, uid: reqUID, grant: "talos-auto-operator", target: "cp-1"},
 			{name: "os:etcd:backup", c: reqClient, requester: testRequester, uid: reqUID, grant: "talos-auto-backup", target: "cp-1"},
 			{name: "controller mode", c: reqClient, requester: testRequester, uid: reqUID, grant: "talos-auto-controller", target: "tu@0b6f2a1e-8c37-4f43-9d55-0a7b1f2b3c4d"},
+			{name: "node maintenance", c: reqClient, requester: testRequester, uid: reqUID, grant: "talos-auto-node-maintenance", target: "tu@0b6f2a1e-8c37-4f43-9d55-0a7b1f2b3c4d"},
 			{name: "break-glass", c: reqClient, requester: testRequester, uid: reqUID, grant: breakGlass.Name, target: "cp-1"},
 		} {
 			t.Run("provider on "+tc.name, func(t *testing.T) {
@@ -463,15 +465,16 @@ func TestTalosAutoApproveIntegration(t *testing.T) {
 
 	t.Run("AccessProvider status reports the opt-in", func(t *testing.T) {
 		want := map[string]string{
-			"talos-auto-reader":      "",
-			"talos-auto-per-node":    "target: None",
-			"talos-auto-admin":       "os:admin",
-			"talos-auto-operator":    "os:operator",
-			"talos-auto-backup":      "os:etcd:backup",
-			"talos-auto-controller":  `mode "controller"`,
-			"talos-auto-clear-fence": `mode "controller"`,
-			"talos-auto-rollback":    `mode "controller"`,
-			breakGlass.Name:          "BREAK-GLASS",
+			"talos-auto-reader":           "",
+			"talos-auto-per-node":         "target: None",
+			"talos-auto-admin":            "os:admin",
+			"talos-auto-operator":         "os:operator",
+			"talos-auto-backup":           "os:etcd:backup",
+			"talos-auto-controller":       `mode "controller"`,
+			"talos-auto-clear-fence":      `mode "controller"`,
+			"talos-auto-rollback":         `mode "controller"`,
+			"talos-auto-node-maintenance": `mode "controller"`,
+			breakGlass.Name:               "BREAK-GLASS",
 		}
 		for _, invalid := range invalidConfigs {
 			want[invalid.name] = invalid.msg
