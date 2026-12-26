@@ -1721,13 +1721,19 @@ func (r *Reconciler) markDeletingTerminal(ctx context.Context, u *v1alpha1.Talos
 	return nil
 }
 
-func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
-	var list v1alpha1.TalosUpgradeList
+// listUpgrades lists every TalosUpgrade this controller serves: the whole
+// cluster, or UpgradeNamespace when it's set.
+func (r *Reconciler) listUpgrades(ctx context.Context, list *v1alpha1.TalosUpgradeList) error {
 	var listOpts []client.ListOption
 	if r.UpgradeNamespace != "" {
 		listOpts = append(listOpts, client.InNamespace(r.UpgradeNamespace))
 	}
-	if err := r.reader().List(ctx, &list, listOpts...); err != nil {
+	return r.reader().List(ctx, list, listOpts...)
+}
+
+func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	var list v1alpha1.TalosUpgradeList
+	if err := r.listUpgrades(ctx, &list); err != nil {
 		return fmt.Errorf("list TalosUpgrades for mutual exclusion: %w", err)
 	}
 

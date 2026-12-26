@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -266,8 +267,13 @@ func TestNodeMaintenanceClearFenceRestartAfterTargetDeleted(t *testing.T) {
 // cp-2, started an hour ago.
 func (e *nmEnv) previousRun(phase v1alpha1.TalosUpgradePhase, step v1alpha1.TalosNodeMaintenanceStep, uncordonedAt *time.Time) {
 	e.t.Helper()
+	e.previousRunIn(e.tu.Namespace, phase, step, uncordonedAt)
+}
+
+func (e *nmEnv) previousRunIn(ns string, phase v1alpha1.TalosUpgradePhase, step v1alpha1.TalosNodeMaintenanceStep, uncordonedAt *time.Time) {
+	e.t.Helper()
 	prev := &v1alpha1.TalosUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Namespace: e.tu.Namespace, Name: "previous", UID: "previous-uid"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "previous", UID: "previous-uid"},
 		Spec:       *e.tu.Spec.DeepCopy(),
 	}
 	prev.Spec.Nodes = []string{"cp-2"}
@@ -607,5 +613,90 @@ func TestNodeMaintenanceDurableVerificationFailure(t *testing.T) {
 			t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
 		}
 		e.assertHeldUnreplayed(u)
+	})
+}
+
+// Review round 2: the hold can't be skipped by an uncordon during preflight,
+// a deleted cleared run, or a run in another namespace.
+func TestNodeMaintenancePostUncordonHoldRecords(t *testing.T) {
+	t.Run("uncordon during preflight", func(t *testing.T) {
+		// The operator removed the marker, and uncordons right after the
+		// hold's Node read.
+		e := newNMEnv(t, nmOpts{})
+		e.previousRun(v1alpha1.TalosUpgradePhaseFailed, v1alpha1.TalosNodeMaintenanceStepDispatch, nil)
+		n := e.node("cp-2")
+		n.Spec.Unschedulable = true
+		if err := e.fc.Update(context.Background(), n); err != nil {
+			t.Fatal(err)
+		}
+		_, notes := e.onHoldNote(func(int) { e.advance(testHold) })
+		uncordoned := false
+		e.rec.APIReader = interceptor.NewClient(e.fc.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				err := c.List(ctx, list, opts...)
+				if _, ok := list.(*corev1.NodeList); ok && err == nil && !uncordoned &&
+					strings.Contains(string(debug.Stack()), "nmPostUncordonHold") {
+					uncordoned = true
+					{
+						n := e.node("cp-2")
+						n.Spec.Unschedulable = false
+						if uErr := e.fc.Update(ctx, n); uErr != nil {
+							t.Error(uErr)
+						}
+					}
+				}
+				return err
+			},
+		})
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepPreflight ||
+			!strings.Contains(u.Status.Message, "Node cp-2 is cordoned") || len(e.recorded()) != 0 || !uncordoned || *notes != 0 {
+			t.Fatalf("phase=%s step=%s writes=%v uncordoned=%v notes=%d message=%q", u.Status.Phase, nmStep(u), e.recorded(), uncordoned, *notes, u.Status.Message)
+		}
+	})
+	t.Run("cleared run deleted", func(t *testing.T) {
+		// Only the ClearFence of a deleted run is left.
+		e := newNMEnv(t, nmOpts{})
+		cf := &v1alpha1.TalosUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Namespace: e.tu.Namespace, Name: "clear", UID: "clear-uid"},
+			Spec:       v1alpha1.TalosUpgradeSpec{Operation: v1alpha1.TalosOperationClearFence, ClearFence: &v1alpha1.TalosClearFenceSpec{TargetUpgrade: "previous"}},
+		}
+		if err := e.fc.Create(context.Background(), cf); err != nil {
+			t.Fatal(err)
+		}
+		started := metav1.NewTime(e.clock().Add(-time.Hour))
+		cf.Status.Phase = v1alpha1.TalosUpgradePhaseSucceeded
+		cf.Status.StartedAt = &started
+		cf.Status.ClearFence = &v1alpha1.TalosClearFenceEvidence{
+			TargetUpgrade: "previous", TargetUpgradeUID: "previous-uid", TargetOperation: v1alpha1.TalosOperationNodeMaintenance,
+			Nodes: []v1alpha1.TalosFenceNodeEvidence{{Name: "cp-2", KubeNodeName: "cp-2"}},
+		}
+		if err := e.fc.Status().Update(context.Background(), cf); err != nil {
+			t.Fatal(err)
+		}
+		var waitedFrom time.Time
+		firstWrite, notes := e.onHoldNote(func(int) {
+			waitedFrom = e.clock()
+			e.advance(testHold)
+		})
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || *notes != 1 || firstWrite.Before(waitedFrom.Add(testHold)) {
+			t.Fatalf("phase=%s notes=%d waitedFrom=%s firstWrite=%s message=%q", u.Status.Phase, *notes, waitedFrom, firstWrite, u.Status.Message)
+		}
+	})
+	t.Run("other namespace", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{})
+		// A controller that serves every namespace.
+		e.rec.UpgradeNamespace = ""
+		uncordoned := e.clock().Add(-2 * time.Minute)
+		e.previousRunIn("elsewhere", v1alpha1.TalosUpgradePhaseSucceeded, v1alpha1.TalosNodeMaintenanceStepDone, &uncordoned)
+		end := uncordoned.Add(testHold)
+		firstWrite, notes := e.onHoldNote(func(int) { e.advance(end.Sub(e.clock())) })
+		e.reconcile()
+		if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || *notes != 1 || firstWrite.Before(end) {
+			t.Fatalf("phase=%s notes=%d firstWrite=%s message=%q", u.Status.Phase, *notes, firstWrite, u.Status.Message)
+		}
 	})
 }
