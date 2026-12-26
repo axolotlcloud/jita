@@ -2384,13 +2384,17 @@ func (r *Reconciler) finishFromDurableRecord(ctx context.Context, u *v1alpha1.Ta
 	var phase v1alpha1.TalosUpgradePhase
 	var msg string
 	if idx, failed := talos.FailedResumeVerificationNode(u); failed {
-		phase, msg = v1alpha1.TalosUpgradePhaseFailed, u.Status.Nodes[idx].Message
+		// The stored node message stays where it is: a message stored
+		// before this Reconcile is never republished (see
+		// terminalFailureText).
+		phase = v1alpha1.TalosUpgradePhaseFailed
+		msg = fmt.Sprintf("verification of dispatched node %s failed before the run's terminal write; status.nodes keeps its reason; refusing to replay the operation", u.Status.Nodes[idx].Name)
 	} else if ended, why, err := r.requestEndedExplicitly(ctx, u); err != nil {
 		// Unknown: the clocks decide, and every label keeps the fence and
 		// the cordon. A stuck read must not hold off a budget stop.
 		log.FromContext(ctx).Info("could not read the AccessRequest for a durable end; leaving the outcome to the clocks", "error", err.Error())
 	} else if ended {
-		phase, msg = v1alpha1.TalosUpgradePhaseCancelled, fmt.Sprintf("%v: %s", errRequestCancelled, why)
+		phase, msg = v1alpha1.TalosUpgradePhaseCancelled, cancelledText(ctx, u, fmt.Errorf("%w: %s", errRequestCancelled, why))
 	}
 	if phase == "" {
 		return false, ctrl.Result{}, nil

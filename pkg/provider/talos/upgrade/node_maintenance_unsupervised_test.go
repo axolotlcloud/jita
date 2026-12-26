@@ -615,7 +615,8 @@ func TestNodeMaintenanceDurableVerificationFailure(t *testing.T) {
 		e.reconcile()
 		u = e.get()
 		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || u.Status.Nodes[0].Phase != v1alpha1.TalosNodePhaseFailed ||
-			!strings.Contains(u.Status.Message, "different machine identity") || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDispatch {
+			!strings.Contains(u.Status.Message, "verification of dispatched node cp-1 failed") || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDispatch ||
+			u.Status.Nodes[0].Message != "node cp-1 answered with a different machine identity" {
 			t.Fatalf("phase=%s node=%s step=%s message=%q", u.Status.Phase, u.Status.Nodes[0].Phase, nmStep(u), u.Status.Message)
 		}
 		e.assertHeldUnreplayed(u)
@@ -636,7 +637,9 @@ func TestNodeMaintenanceDurableVerificationFailure(t *testing.T) {
 		}
 		e.reconcile()
 		u = e.get()
-		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(u.Status.Message, "not verified") ||
+		// A stored node message isn't republished; the node keeps it.
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(u.Status.Message, "verification of dispatched node cp-1 failed") ||
+			!strings.Contains(u.Status.Nodes[0].Message, "not verified") ||
 			!strings.Contains(u.Status.Message, "ClearFence") {
 			t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
 		}
