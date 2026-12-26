@@ -844,6 +844,16 @@ func (r *Reconciler) nmMigrateIter(ctx, stepCtx context.Context, u *v1alpha1.Tal
 		}
 		switch len(runMigs) {
 		case 0:
+			if req.MigrationStartedAt != nil {
+				// The intent was recorded, so a create was or may have been
+				// sent: it can still land, or it landed and was removed. Never
+				// send a second one.
+				return false, nil, stopWithRecovery(
+					unknownMigrationRecovery(u, req),
+					"a VirtualMachineInstanceMigration for VMI %s/%s was requested at %s, and no migration of this run is visible; refusing to create another",
+					req.Namespace, req.Name, req.MigrationStartedAt.UTC().Format(time.RFC3339),
+				)
+			}
 			return false, nil, r.createMigration(ctx, u, live, req, deadline, timeoutMsg)
 		case 1:
 			m := &runMigs[0]
@@ -938,6 +948,19 @@ func (r *Reconciler) createMigration(ctx context.Context, u *v1alpha1.TalosUpgra
 	if err := call(0, live.expiresAt, check); err != nil {
 		return err
 	}
+	// Record the intent before the create, as DispatchedAt is recorded before
+	// a Talos RPC. The writer refuses to create without it, and a resume that
+	// finds it never creates again: it adopts the run's visible migration or
+	// stops. The status CAS lets only one attempt record it.
+	if err := r.persistStepProgressBounded(ctx, u, deadline, live.expiresAt,
+		fmt.Sprintf("creating a migration for VMI %s/%s", req.Namespace, req.Name), timeoutMsg,
+		func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+			now := metav1.NewTime(r.now())
+			s.MigrateVMIs[0].MigrationStartedAt = &now
+		}); err != nil {
+		return err
+	}
+	req = nmMigrationVMI(nmNode(u))
 	m, err := dw.createMigration(client.ObjectKey{Namespace: req.Namespace, Name: req.Name}, req.UID)
 	switch {
 	case err == nil:
@@ -952,10 +975,17 @@ func (r *Reconciler) createMigration(ctx context.Context, u *v1alpha1.TalosUpgra
 		return stopf("create VirtualMachineInstanceMigration for VMI %s/%s: %w", req.Namespace, req.Name, err)
 	default:
 		return stopWithRecovery(
-			fmt.Sprintf("the node is still uncordoned; the migration may have been created: inspect `kubectl -n %s get vmim -l %s=%s` before retrying", req.Namespace, NodeMaintenanceUIDLabel, u.UID),
+			unknownMigrationRecovery(u, req),
 			"create VirtualMachineInstanceMigration for VMI %s/%s: outcome unknown: %w", req.Namespace, req.Name, err,
 		)
 	}
+}
+
+// unknownMigrationRecovery says what a stop with a migration create of
+// unknown outcome left behind.
+func unknownMigrationRecovery(u *v1alpha1.TalosUpgrade, req *v1alpha1.TalosNodeMaintenanceVMI) string {
+	return fmt.Sprintf("the node is still uncordoned; the migration may have been created: inspect `kubectl -n %s get vmim -l %s=%s` and VMI %s/%s before retrying",
+		req.Namespace, NodeMaintenanceUIDLabel, u.UID, req.Namespace, req.Name)
 }
 
 // trackMigration records m as the run's migration within the step's budget.
@@ -1141,10 +1171,8 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			if afterMarked && afterMarker == st.Marker && after.Spec.Unschedulable {
 				return cordoned()
 			}
-			if !afterMarked && !after.Spec.Unschedulable {
-				return stopWithRecovery(nothing, "cordon Node %s: %w", n.Name, err)
-			}
 		}
+		// An unchanged read-back doesn't prove the patch can't still commit.
 		return stopWithRecovery(ownCordonRecovery("the cordon outcome is unknown", st.Marker), "cordon Node %s: %w", n.Name, err)
 	}
 }
