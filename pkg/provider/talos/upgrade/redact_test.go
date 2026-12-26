@@ -798,23 +798,19 @@ func TestControllerStoppingLogRedactsExecutionError(t *testing.T) {
 }
 
 // TestNodeMaintenanceAdmissionDecodeErrorWithheld checks that a plain decode
-// error from checkNodeMaintenanceAdmission is recorded and withheld in status.
+// error from checkNodeMaintenanceAdmission, which an authorized run checks
+// before its finalizer, is recorded and withheld in status.
 func TestNodeMaintenanceAdmissionDecodeErrorWithheld(t *testing.T) {
-	fc, tu, _, _, rec := rebootFixture(t)
-	tu.Spec.Operation = v1alpha1.TalosOperationNodeMaintenance
-	tu.Spec.Reboot = nil
-	tu.Spec.NodeMaintenance = &v1alpha1.TalosNodeMaintenanceSpec{Action: v1alpha1.TalosNodeMaintenanceReboot}
-	tu.Status.Phase = ""
-	if err := fc.Update(context.Background(), tu); err != nil {
-		t.Fatal(err)
-	}
-	if err := fc.Status().Update(context.Background(), tu); err != nil {
-		t.Fatal(err)
-	}
+	fc, tu, _, _, _, _, rec, _ := setupFixture(t, fixtureOpts{
+		operation:       v1alpha1.TalosOperationNodeMaintenance,
+		nodes:           []string{"cp-1"},
+		nodeMaintenance: &v1alpha1.TalosNodeMaintenanceSpec{Action: v1alpha1.TalosNodeMaintenanceReboot},
+		grantCfg:        nmRunGrantCfg(),
+	})
 
 	decodeErr := fmt.Errorf("unexpected GroupVersion string: %q", "admission/bad/"+sinkCanary)
 	rec.NodeMaintenance = true
-	rec.APIReader = errGetReader{Reader: fc, err: decodeErr}
+	rec.APIReader = errGetReader{Reader: rec.APIReader, err: decodeErr}
 
 	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tu)}); err != nil {
 		t.Fatalf("Reconcile failed: %v", err)
@@ -849,9 +845,10 @@ func TestNodeDrainReaderAndSelfSubjectReviewRedaction(t *testing.T) {
 	rec := &Reconciler{APIReader: errGetReader{err: decodeErr}}
 	ctx := rec.withSourceErrors(context.Background())
 	w := &nodeDrainWriter{
-		r:    rec,
-		run:  client.ObjectKey{Namespace: "jita-system", Name: "nm-1"},
-		node: "wk-1",
+		r:        rec,
+		run:      client.ObjectKey{Namespace: "jita-system", Name: "nm-1"},
+		node:     "wk-1",
+		kubeNode: "wk-1",
 	}
 
 	_, _, err := w.liveRun(ctx)

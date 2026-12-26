@@ -129,7 +129,14 @@ func cancelledText(ctx context.Context, u *v1alpha1.TalosUpgrade, err error) str
 // failed node's message only when that message was sanitized during the current
 // Reconcile attempt; otherwise it renders the current attempt's error at the
 // sink so a legacy stored failed-node message is never republished.
+//
+// A NodeMaintenance run's error is its stop, whose message already leads with
+// the step's recovery guidance and gives the reason, so it is rendered as it
+// is.
 func terminalFailureText(ctx context.Context, u *v1alpha1.TalosUpgrade, err error) string {
+	if isNodeMaintenance(u) {
+		return failureText(ctx, string(u.Spec.Operation), u.Status.CurrentNode, err)
+	}
 	rec := sourceErrorsFrom(ctx)
 	for i := range u.Status.Nodes {
 		if n := &u.Status.Nodes[i]; n.Phase == v1alpha1.TalosNodePhaseFailed && n.Message != "" && rec.wasPublished(n.Message) {
