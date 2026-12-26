@@ -754,3 +754,31 @@ func TestNodeMaintenanceClearFenceRevokedMidWrite(t *testing.T) {
 		t.Fatalf("condition=%+v message=%q", c, cf.Status.Message)
 	}
 }
+
+// A VMIM create that times out (the writer's per-request timeout, or the
+// step budget running out mid-request) has an unknown outcome: the stop says
+// how to find the migration, not that the migration budget passed.
+func TestNodeMaintenanceMigrationCreateTimeoutIsUnknown(t *testing.T) {
+	for name, advance := range map[string]time.Duration{"request timeout": 10 * time.Second, "step budget": 11 * time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			e := newNMEnv(t, nmOpts{extraObjs: []client.Object{vmiObj("devbox", "devbox", "cp-1", nil)}})
+			e.createErr = func(obj client.Object) error {
+				if obj.GetObjectKind().GroupVersionKind().Kind != "VirtualMachineInstanceMigration" {
+					return nil
+				}
+				e.advance(advance)
+				return fmt.Errorf("create: %w", context.DeadlineExceeded)
+			}
+			e.reconcile()
+			u := e.get()
+			if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepMigrateVMIs ||
+				!strings.Contains(u.Status.Message, "outcome unknown") || !strings.Contains(u.Status.Message, "get vmim -l") ||
+				strings.Contains(u.Status.Message, "did not finish within") {
+				t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+			}
+			if e.node("cp-1").Spec.Unschedulable {
+				t.Fatal("cordoned after an unknown migration create")
+			}
+		})
+	}
+}

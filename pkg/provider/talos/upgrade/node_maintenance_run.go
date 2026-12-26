@@ -995,11 +995,13 @@ func (r *Reconciler) createMigration(ctx context.Context, u *v1alpha1.TalosUpgra
 		return ctx.Err()
 	case errors.Is(err, errRequestCancelled):
 		return err
-	case errors.Is(err, context.DeadlineExceeded) || errors.Is(wctx.Err(), context.DeadlineExceeded):
+	case !live.expiresAt.IsZero() && !r.now().Before(live.expiresAt):
 		return r.classifyStepErr(ctx, wctx, deadline, live.expiresAt, err, timeoutMsg)
 	case apierrors.IsForbidden(err) || apierrors.IsInvalid(err):
 		return stopf("create VirtualMachineInstanceMigration for VMI %s/%s: %w", req.Namespace, req.Name, err)
 	default:
+		// The create was sent and not refused: a request timeout or an
+		// elapsed step budget leaves its outcome unknown too.
 		return stopWithRecovery(
 			unknownMigrationRecovery(u, req),
 			"create VirtualMachineInstanceMigration for VMI %s/%s: outcome unknown: %w", req.Namespace, req.Name, err,
