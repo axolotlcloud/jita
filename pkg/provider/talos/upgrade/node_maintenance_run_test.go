@@ -355,6 +355,17 @@ func (w *fakeDrainWriter) createMigration(key client.ObjectKey, uid types.UID) (
 	if err := w.checkStep(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs); err != nil {
 		return nil, err
 	}
+	var live v1alpha1.TalosUpgrade
+	if err := w.e.fc.Get(w.runCtx, client.ObjectKeyFromObject(w.u), &live); err != nil {
+		return nil, err
+	}
+	progress, err := checkNodeDrainRun(&live, w.u.Spec.Nodes[0], v1alpha1.TalosNodeMaintenanceStepMigrateVMIs)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkMigrationIntent(progress, key); err != nil {
+		return nil, err
+	}
 	m := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"vmiName": key.Name}}}
 	m.SetGroupVersionKind(gvkVMIM)
 	m.SetNamespace(key.Namespace)

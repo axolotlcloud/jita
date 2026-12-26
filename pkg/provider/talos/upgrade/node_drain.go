@@ -317,8 +317,8 @@ func (w *nodeDrainWriter) authorizeWrite(step v1alpha1.TalosNodeMaintenanceStep,
 		return nil, err
 	}
 	if vmi != nil {
-		if progress.Migration != nil {
-			return nil, errors.New("the node-drain run already records a migration; resume it before creating another")
+		if err := checkMigrationIntent(progress, *vmi); err != nil {
+			return nil, err
 		}
 		if auth.cfg.NodeMaintenance == nil || !slices.Contains(auth.cfg.NodeMaintenance.AllowedVMIs, talos.NamespacedName(*vmi)) {
 			return nil, fmt.Errorf("VMI %s is not in the approved node-maintenance allowlist", vmi)
@@ -532,6 +532,22 @@ func (w *nodeDrainWriter) resumeMigration() (*unstructured.Unstructured, error) 
 		return nil, err
 	}
 	return obj, nil
+}
+
+// checkMigrationIntent allows a migration create for vmi only when the live
+// run records its intent for that VMI and no migration yet. The executor
+// persists the intent with a status CAS before the create and never creates
+// again once it is set, so this run sends at most one create.
+func checkMigrationIntent(progress *v1alpha1.TalosNodeMaintenanceNodeStatus, vmi client.ObjectKey) error {
+	if progress.Migration != nil {
+		return errors.New("the node-drain run already records a migration; resume it before creating another")
+	}
+	if !slices.ContainsFunc(progress.MigrateVMIs, func(v v1alpha1.TalosNodeMaintenanceVMI) bool {
+		return v.Namespace == vmi.Namespace && v.Name == vmi.Name && v.MigrationStartedAt != nil
+	}) {
+		return fmt.Errorf("the node-drain run records no migration intent for VMI %s; refusing to create a migration", vmi)
+	}
+	return nil
 }
 
 func verifyNodeDrainMigration(obj *unstructured.Unstructured, vmi client.ObjectKey, name string, uid, runUID types.UID) error {

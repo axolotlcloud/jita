@@ -139,9 +139,10 @@ type TalosNodeMaintenanceVMI struct {
 	// UID is the VMI UID observed when the obligation was recorded.
 	// +optional
 	UID types.UID `json:"uid,omitempty"`
-	// MigrationStartedAt is when this run first allocated a migration budget
-	// for this VMI. It is persisted before creating the migration and reused
-	// when that attempt is retried or adopted after a restart.
+	// MigrationStartedAt is the run's intent to migrate this VMI, persisted
+	// before it creates the migration. Once it is set the run never creates
+	// another migration: a resume adopts the run's visible migration or
+	// stops for an operator.
 	// +optional
 	MigrationStartedAt *metav1.Time `json:"migrationStartedAt,omitempty"`
 	// MigratedAt is when this run verified this VMI's migration completed off

@@ -1115,9 +1115,10 @@ spec:
                                 type: string
                               migrationStartedAt:
                                 description: |-
-                                  MigrationStartedAt is when this run first allocated a migration budget
-                                  for this VMI. It is persisted before creating the migration and reused
-                                  when that attempt is retried or adopted after a restart.
+                                  MigrationStartedAt is the run's intent to migrate this VMI, persisted
+                                  before it creates the migration. Once it is set the run never creates
+                                  another migration: a resume adopts the run's visible migration or
+                                  stops for an operator.
                                 format: date-time
                                 type: string
                               name:
