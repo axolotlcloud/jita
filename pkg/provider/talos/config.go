@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 
@@ -869,6 +870,10 @@ func HasDurableSuccess(tu *v1alpha1.TalosUpgrade) bool {
 		return len(tu.Status.Nodes) > 0 &&
 			tu.Status.Nodes[0].Phase == v1alpha1.TalosNodePhaseSucceeded &&
 			tu.Status.EtcdSnapshot != nil
+	case v1alpha1.TalosOperationClearFence:
+		// Persisted once the target's fence is cleared, before its finalizer
+		// is released and the target may be deleted.
+		return meta.IsStatusConditionTrue(tu.Status.Conditions, v1alpha1.ConditionTalosTargetFenceCleared)
 	default:
 		return false
 	}
