@@ -72,7 +72,13 @@ func nodeTarget(nodeName string) string {
 // may be empty). Text jita wrote is kept; recorded Talos client errors and
 // external errors become redact.Reason, and when nothing of err's own text
 // remains, op and the node label say what failed.
+//
+// A NodeMaintenance stop is rendered as its sentinel and its reason (see
+// nmStop), not reduced to the sentinel alone.
 func failureText(ctx context.Context, op, nodeName string, err error) string {
+	if s, ok := err.(*nmStop); ok { //nolint:errorlint // only a stop itself; it never unwraps to its reason
+		err = fmt.Errorf("%w: %w", errNodeMaintenanceStop, s.reason)
+	}
 	rec := sourceErrorsFrom(ctx)
 	msg := truncateMessage(redact.Scrub(redact.Text(op, nodeTarget(nodeName), err, rec.opaque), rec.taintedValues()))
 	rec.markPublished(msg)

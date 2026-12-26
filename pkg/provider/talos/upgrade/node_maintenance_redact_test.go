@@ -3,6 +3,7 @@ package upgrade
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
@@ -87,6 +89,22 @@ func TestNodeMaintenanceSinksWithholdSourceText(t *testing.T) {
 			},
 			step: v1alpha1.TalosNodeMaintenanceStepMigrateVMIs,
 			want: []string{"migration target Pod devbox/virt-launcher-devbox-target has been unschedulable since", redact.Withheld},
+		},
+		{
+			name:  "Preflight VMI with a migration already in flight",
+			opts:  nmOpts{extraObjs: []client.Object{vmiObj("devbox", "devbox", "cp-1", nil), foreignMigration("devbox", "manual-mig", "devbox")}},
+			setup: func(*nmEnv) {},
+			step:  v1alpha1.TalosNodeMaintenanceStepPreflight,
+			want:  []string{"VMI devbox/devbox already has migration manual-mig in flight"},
+		},
+		{
+			name: "Preflight VMI phase reported by KubeVirt",
+			opts: nmOpts{extraObjs: []client.Object{vmiObj("devbox", "devbox", "cp-1", func(o map[string]any) {
+				o["status"].(map[string]any)["phase"] = "Paused by " + sinkCanary
+			})}},
+			setup: func(*nmEnv) {},
+			step:  v1alpha1.TalosNodeMaintenanceStepPreflight,
+			want:  []string{`VMI devbox/devbox is "` + redact.Withheld + `", not Running`},
 		},
 		{
 			name: "cordon patch refused",
@@ -165,7 +183,91 @@ func TestNodeMaintenanceStopKeepsClassification(t *testing.T) {
 	}
 	rewrapped := stopWithRecovery("do X", "outer: %w", stopReason(stopf("inner %w", apierrors.NewInternalError(errors.New(sinkCanary)))))
 	ctx := (&Reconciler{}).withSourceErrors(context.Background())
+	// Any sink renders a stop with its reason, not its sentinel alone.
+	if got := failureText(ctx, "UpgradeOS RPC", "cp-1", stopf("the Window verdict expired before the send")); got != "node maintenance stopped: the Window verdict expired before the send" {
+		t.Fatalf("failureText(stop) = %q", got)
+	}
+	// A stop passed to stopf contributes its reason, not a nested stop.
+	if got := nmStopText(ctx, "cp-1", stopf("%w", stopf("VMI a/b already has migration m in flight"))); got != "VMI a/b already has migration m in flight" {
+		t.Fatalf("nested stop text = %q", got)
+	}
 	if got := nmStopText(ctx, "cp-1", rewrapped); strings.Contains(got, sinkCanary) || got != "outer: inner kubernetes InternalError (500)" {
 		t.Fatalf("rewrapped stop text = %q", got)
+	}
+}
+
+// foreignMigration is a VirtualMachineInstanceMigration of vmi that another
+// actor started; it has no status yet, so it is in flight.
+func foreignMigration(ns, name, vmi string) *unstructured.Unstructured {
+	m := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"vmiName": vmi}}}
+	m.SetGroupVersionKind(gvkVMIM)
+	m.SetNamespace(ns)
+	m.SetName(name)
+	return m
+}
+
+// TestNodeMaintenanceCordonMarkerWithheld: a Node's maintenance cordon
+// marker is whatever the Node carries. A run that meets a foreign marker
+// fails, quoting a UID but never free text, in its reason or its recovery.
+func TestNodeMaintenanceCordonMarkerWithheld(t *testing.T) {
+	marker := "not a uid " + sinkCanary
+	marked := func(name, ip string) *corev1.Node {
+		n := nmNodeObj(name, ip)
+		n.Annotations = map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: marker}
+		return n
+	}
+	t.Run("another Node at preflight", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{nodes: []client.Object{nmNodeObj("cp-1", "10.0.0.1"), marked("cp-2", "10.0.0.2")}})
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || !strings.Contains(u.Status.Message, "carries the maintenance cordon marker") {
+			t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+		}
+		if js := statusJSON(t, u); strings.Contains(js, sinkCanary) {
+			t.Fatalf("status leaked the marker: %s", js)
+		}
+	})
+	t.Run("stop recovery that quotes the marker", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{nodes: []client.Object{marked("cp-1", "10.0.0.1"), nmNodeObj("cp-2", "10.0.0.2")}})
+		e.seed(v1alpha1.TalosNodeMaintenanceStepCordon, false, nil)
+		u := e.get()
+		ctx := e.rec.withSourceErrors(context.Background())
+		got, _ := cordonMarker(ctx, e.node("cp-1"))
+		err := stopWithRecovery(
+			fmt.Sprintf("nothing was cordoned by this run; the node carries TalosUpgrade %q's maintenance cordon marker", got),
+			"Node cp-1 carries the maintenance cordon marker of TalosUpgrade UID %q", got)
+		_ = e.rec.nmStopped(ctx, u, err)
+		u = e.get()
+		step := nmStep(u)
+		if st := u.Status.NodeMaintenance.Nodes[0].Message; strings.Contains(st, sinkCanary) || !strings.Contains(st, "nothing was cordoned by this run") || !strings.Contains(st, redact.Withheld) {
+			t.Fatalf("step %s message = %q", step, st)
+		}
+		if js := statusJSON(t, u); strings.Contains(js, sinkCanary) {
+			t.Fatalf("status leaked the marker: %s", js)
+		}
+	})
+}
+
+// TestNodeMaintenanceTransientEvictionNoteWithheld: a transient eviction
+// error is retried, and the waiting note it leaves in status names the Pod
+// and the error's reason, never the API server's text.
+func TestNodeMaintenanceTransientEvictionNoteWithheld(t *testing.T) {
+	e := newNMEnv(t, nmOpts{extraObjs: []client.Object{ownedPod("apps", "web-0", "cp-1", "ReplicaSet")}})
+	var note string
+	calls := 0
+	e.evict = func(*corev1.Pod) error {
+		calls++
+		if calls == 1 {
+			return apierrors.NewServiceUnavailable("etcd leader changed: " + sinkCanary)
+		}
+		note = e.get().Status.NodeMaintenance.Nodes[0].Message
+		return nil
+	}
+	e.reconcile()
+	if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded {
+		t.Fatalf("phase=%s message=%q", u.Status.Phase, u.Status.Message)
+	}
+	if calls < 2 || strings.Contains(note, sinkCanary) || !strings.Contains(note, "apps/web-0 (eviction: kubernetes ServiceUnavailable (503))") {
+		t.Fatalf("calls=%d waiting note = %q", calls, note)
 	}
 }

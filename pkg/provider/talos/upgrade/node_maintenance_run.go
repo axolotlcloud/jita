@@ -72,13 +72,29 @@ func (e *nmStop) Unwrap() error { return errNodeMaintenanceStop }
 
 // stopf returns a stop whose reason is fmt.Errorf(format, args...). Wrap
 // every error argument with %w, never %v, so nmStopText can tell jita's text
-// from a source error's.
+// from a source error's. A stop passed as an argument contributes its
+// reason, so a stop never nests inside another's reason, where a sink could
+// read only its sentinel.
 func stopf(format string, args ...any) error {
-	return &nmStop{reason: fmt.Errorf(format, args...)}
+	return &nmStop{reason: fmt.Errorf(format, stopReasons(args)...)}
 }
 
 func stopWithRecovery(recovery, format string, args ...any) error {
-	return &nmStop{reason: fmt.Errorf(format, args...), recovery: recovery}
+	return &nmStop{reason: fmt.Errorf(format, stopReasons(args)...), recovery: recovery}
+}
+
+// stopReasons replaces each stop in args with its reason.
+func stopReasons(args []any) []any {
+	out := args
+	for i, a := range args {
+		if s, ok := a.(*nmStop); ok {
+			if &out[0] == &args[0] {
+				out = slices.Clone(args)
+			}
+			out[i] = s.reason
+		}
+	}
+	return out
 }
 
 // stopReason returns err's reason when err is itself a stop, so it can be
@@ -470,6 +486,8 @@ func (r *Reconciler) nmStopped(ctx context.Context, u *v1alpha1.TalosUpgrade, er
 		recovery = se.recovery
 	}
 	reason := nmStopText(ctx, st.Name, err)
+	// Recovery guidance can quote a Node's cordon marker.
+	recovery = redact.Scrub(recovery, sourceErrorsFrom(ctx).taintedValues())
 	// Put recovery guidance first so the 512-byte status summary limit can't
 	// truncate what was left behind.
 	msg := fmt.Sprintf("stopped at step %s: %s; reason: %s", st.Step, recovery, reason)
@@ -614,7 +632,7 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 	}
 	for i := range all {
 		n := &all[i]
-		if owner, ok := cordonMarker(n); ok {
+		if owner, ok := cordonMarker(stepCtx, n); ok {
 			return stopf("Node %s carries the maintenance cordon marker of TalosUpgrade UID %q", n.Name, owner)
 		}
 		if n.Spec.Unschedulable {
@@ -1045,7 +1063,7 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 		}
 		// Inspect the cordon before the pre-cordon checks so a resumed Cordon
 		// whose patch already landed advances to Drain.
-		marker, marked := cordonMarker(n)
+		marker, marked := cordonMarker(ctx, n)
 		switch {
 		case marked && marker == st.Marker && n.Spec.Unschedulable:
 			return cordoned()
@@ -1091,7 +1109,7 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			cancel()
 			return err
 		}
-		if _, m := cordonMarker(n); m || n.Spec.Unschedulable {
+		if _, m := cordonMarker(ctx, n); m || n.Spec.Unschedulable {
 			cancel()
 			continue
 		}
@@ -1119,7 +1137,7 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 		// Read back in case the patch committed before the response was lost.
 		var after *corev1.Node
 		if r.nmCall(ctx, deadline, grant, timeoutMsg, readNode(&after)) == nil {
-			afterMarker, afterMarked := cordonMarker(after)
+			afterMarker, afterMarked := cordonMarker(ctx, after)
 			if afterMarked && afterMarker == st.Marker && after.Spec.Unschedulable {
 				return cordoned()
 			}
@@ -1391,7 +1409,7 @@ func (r *Reconciler) checkOwnCordon(ctx context.Context, st *v1alpha1.TalosNodeM
 	if err != nil {
 		return err
 	}
-	if marker, _ := cordonMarker(n); marker != st.Marker || !n.Spec.Unschedulable {
+	if marker, _ := cordonMarker(ctx, n); marker != st.Marker || !n.Spec.Unschedulable {
 		return stopf("Node %s no longer carries this run's cordon (unschedulable %v, marker %q)", n.Name, n.Spec.Unschedulable, marker)
 	}
 	return nil
@@ -1844,7 +1862,7 @@ func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade, a
 		if err := r.nmCall(ctx, deadline, grant, timeoutMsg, readNode(&n)); err != nil {
 			return err
 		}
-		marker, marked := cordonMarker(n)
+		marker, marked := cordonMarker(ctx, n)
 		switch {
 		case !marked && !n.Spec.Unschedulable:
 			return uncordoned()
@@ -1899,7 +1917,7 @@ func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade, a
 		// Read back in case the uncordon committed before the response was lost.
 		var after *corev1.Node
 		if r.nmCall(ctx, deadline, grant, timeoutMsg, readNode(&after)) == nil {
-			afterMarker, afterMarked := cordonMarker(after)
+			afterMarker, afterMarked := cordonMarker(ctx, after)
 			if !afterMarked && !after.Spec.Unschedulable {
 				return uncordoned()
 			}
@@ -1913,9 +1931,9 @@ func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade, a
 
 // checkCordonMarkers refuses while any Node carries a maintenance cordon
 // marker, except a NodeMaintenance run's own marker on its own Node.
-func checkCordonMarkers(u *v1alpha1.TalosUpgrade, nodes []corev1.Node) error {
+func checkCordonMarkers(ctx context.Context, u *v1alpha1.TalosUpgrade, nodes []corev1.Node) error {
 	for i := range nodes {
-		if owner, ok := cordonMarker(&nodes[i]); ok && !ownsMaintenanceCordon(u, &nodes[i], owner) {
+		if owner, ok := cordonMarker(ctx, &nodes[i]); ok && !ownsMaintenanceCordon(u, &nodes[i], owner) {
 			return fmt.Errorf("%w: kubernetes node %q carries the maintenance cordon marker of TalosUpgrade UID %q", errMaintenanceCordonHeld, nodes[i].Name, owner)
 		}
 	}

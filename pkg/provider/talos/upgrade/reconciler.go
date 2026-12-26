@@ -1782,7 +1782,7 @@ func (r *Reconciler) checkMaintenanceCordons(ctx context.Context, u *v1alpha1.Ta
 		return fmt.Errorf("list Nodes for maintenance cordon markers: %w", err)
 	}
 	for i := range nodes.Items {
-		if owner, ok := nodes.Items[i].Annotations[v1alpha1.TalosMaintenanceCordonAnnotation]; ok && !ownsMaintenanceCordon(u, &nodes.Items[i], owner) {
+		if owner, ok := cordonMarker(ctx, &nodes.Items[i]); ok && !ownsMaintenanceCordon(u, &nodes.Items[i], owner) {
 			return fmt.Errorf("%w: Node %s carries the maintenance cordon marker of TalosUpgrade UID %q; uncordon it, remove %s, and file a new request",
 				errMaintenanceCordonHeld, nodes.Items[i].Name, owner, v1alpha1.TalosMaintenanceCordonAnnotation)
 		}
@@ -4865,7 +4865,7 @@ func (r *Reconciler) checkK8sNodesReady(ctx context.Context, u *v1alpha1.TalosUp
 		return errors.New("kubernetes node readiness check failed: 0 nodes returned")
 	}
 	if u != nil && disruptsNodes(u) {
-		if err := checkCordonMarkers(u, nodes.Items); err != nil {
+		if err := checkCordonMarkers(ctx, u, nodes.Items); err != nil {
 			return err
 		}
 	}

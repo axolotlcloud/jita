@@ -80,8 +80,14 @@ func (r *Reconciler) getBoundNode(ctx context.Context, st *v1alpha1.TalosNodeMai
 	return &n, nil
 }
 
-func cordonMarker(n *corev1.Node) (string, bool) {
+// cordonMarker returns n's maintenance cordon marker. The value is whatever
+// the Node carries, so it is recorded as tainted: a UID stays readable where
+// a stop or its recovery quotes it, and anything else is scrubbed.
+func cordonMarker(ctx context.Context, n *corev1.Node) (string, bool) {
 	v, ok := n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation]
+	if ok {
+		sourceErrorsFrom(ctx).taint(v)
+	}
 	return v, ok
 }
 
@@ -227,7 +233,8 @@ func (r *Reconciler) planDrain(ctx context.Context, nodeName string) (drainPlan,
 			b := &pdbs[p.Namespace][j]
 			sel, err := metav1.LabelSelectorAsSelector(b.Spec.Selector)
 			if err != nil {
-				return drainPlan{}, fmt.Errorf("PodDisruptionBudget %s/%s has an invalid selector: %w", b.Namespace, b.Name, err)
+				// The parser's error quotes the selector: record it opaque.
+				return drainPlan{}, fmt.Errorf("PodDisruptionBudget %s/%s has an invalid selector: %w", b.Namespace, b.Name, sourceErrorsFrom(ctx).record(err))
 			}
 			if b.Spec.Selector != nil && sel.Matches(labels.Set(p.Labels)) {
 				matched = append(matched, b.Name)

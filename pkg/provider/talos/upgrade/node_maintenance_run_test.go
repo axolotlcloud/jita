@@ -1473,17 +1473,17 @@ func TestNodeMaintenanceOwnMarkerOnlyOnTarget(t *testing.T) {
 		n.Annotations = map[string]string{v1alpha1.TalosMaintenanceCordonAnnotation: uid}
 		return *n
 	}
-	if err := checkCordonMarkers(own, []corev1.Node{mark("cp-1", "uid-run")}); err != nil {
+	if err := checkCordonMarkers(context.Background(), own, []corev1.Node{mark("cp-1", "uid-run")}); err != nil {
 		t.Fatalf("own marker on the target: %v", err)
 	}
-	if err := checkCordonMarkers(own, []corev1.Node{mark("cp-2", "uid-run")}); err == nil {
+	if err := checkCordonMarkers(context.Background(), own, []corev1.Node{mark("cp-2", "uid-run")}); err == nil {
 		t.Fatal("own marker on another node passed")
 	}
-	if err := checkCordonMarkers(own, []corev1.Node{mark("cp-1", "uid-other")}); err == nil {
+	if err := checkCordonMarkers(context.Background(), own, []corev1.Node{mark("cp-1", "uid-other")}); err == nil {
 		t.Fatal("a foreign marker on the target passed")
 	}
 	reboot := &v1alpha1.TalosUpgrade{ObjectMeta: metav1.ObjectMeta{UID: "uid-run"}, Spec: v1alpha1.TalosUpgradeSpec{Operation: v1alpha1.TalosOperationReboot}}
-	if err := checkCordonMarkers(reboot, []corev1.Node{mark("cp-1", "uid-run")}); err == nil {
+	if err := checkCordonMarkers(context.Background(), reboot, []corev1.Node{mark("cp-1", "uid-run")}); err == nil {
 		t.Fatal("a Reboot passed a marker")
 	}
 }
