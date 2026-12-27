@@ -1100,6 +1100,10 @@ func (in *TalosMaintenanceStatus) DeepCopy() *TalosMaintenanceStatus {
 func (in *TalosNodeMaintenanceGateSummary) DeepCopyInto(out *TalosNodeMaintenanceGateSummary) {
 	*out = *in
 	in.ObservedAt.DeepCopyInto(&out.ObservedAt)
+	if in.ValidUntil != nil {
+		in, out := &in.ValidUntil, &out.ValidUntil
+		*out = (*in).DeepCopy()
+	}
 	if in.Failing != nil {
 		in, out := &in.Failing, &out.Failing
 		*out = make([]string, len(*in))
@@ -1157,6 +1161,10 @@ func (in *TalosNodeMaintenanceNodeStatus) DeepCopyInto(out *TalosNodeMaintenance
 	}
 	if in.CordonedAt != nil {
 		in, out := &in.CordonedAt, &out.CordonedAt
+		*out = (*in).DeepCopy()
+	}
+	if in.FirstEvictionAt != nil {
+		in, out := &in.FirstEvictionAt, &out.FirstEvictionAt
 		*out = (*in).DeepCopy()
 	}
 	if in.UncordonedAt != nil {

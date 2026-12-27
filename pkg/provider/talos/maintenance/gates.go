@@ -285,7 +285,8 @@ func gateNodes(s *snapshot) outcome {
 	if err != nil {
 		return unknown(err)
 	}
-	if _, err := s.TargetNode(); err != nil {
+	target, err := s.TargetNode()
+	if err != nil {
 		return fail("%v", err)
 	}
 	allowed := s.t.OSImages
@@ -300,13 +301,15 @@ func gateNodes(s *snapshot) outcome {
 	images := map[string]bool{}
 	for i := range nodes {
 		n := &nodes[i]
+		ownCordon := s.t.OwnCordonMarker != "" && n.Name == target.Name &&
+			n.Spec.Unschedulable && n.Annotations[MaintenanceCordonAnnotation] == s.t.OwnCordonMarker
 		if !isNodeReady(n) {
 			bad = append(bad, n.Name+" NotReady")
 		}
-		if n.Spec.Unschedulable {
+		if n.Spec.Unschedulable && !ownCordon {
 			bad = append(bad, n.Name+" cordoned")
 		}
-		if _, ok := n.Annotations[MaintenanceCordonAnnotation]; ok {
+		if _, ok := n.Annotations[MaintenanceCordonAnnotation]; ok && !ownCordon {
 			bad = append(bad, n.Name+" carries the "+MaintenanceCordonAnnotation+" marker")
 		}
 		kubelets[n.Status.NodeInfo.KubeletVersion] = true

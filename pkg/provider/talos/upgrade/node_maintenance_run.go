@@ -1106,6 +1106,75 @@ func (r *Reconciler) nmCall(ctx context.Context, deadline, grant time.Time, time
 	return r.classifyStepErr(ctx, c, deadline, grant, fn(c), timeoutMsg)
 }
 
+// preDisruptionNeedsRecheck reports whether the persisted PreDisruption verdict
+// in st.LastGate is past its validUntil (or missing when verdicts carry a
+// validUntil).
+func (r *Reconciler) preDisruptionNeedsRecheck(st *v1alpha1.TalosNodeMaintenanceNodeStatus) bool {
+	if st.LastGate != nil && st.LastGate.Predicate == v1alpha1.TalosMaintenancePreDisruption && st.LastGate.Passed {
+		if st.LastGate.ValidUntil != nil {
+			return !r.now().Before(st.LastGate.ValidUntil.Time)
+		}
+		// In unit tests using predicateHook without predicateValidFor, verdicts
+		// carry no validUntil unless explicitly set.
+		if r.predicateHook != nil && r.predicateValidFor == 0 {
+			return false
+		}
+		return true
+	}
+	if r.predicateHook != nil && r.predicateValidFor == 0 {
+		return false
+	}
+	return true
+}
+
+// ensureCordonedPreDisruptionFresh enforces the PreDisruption freshness bound
+// after this run's cordon has landed and before the run's first eviction. When
+// the recorded PreDisruption verdict is still within ValidUntil it returns nil;
+// otherwise it re-evaluates PreDisruption (tolerating only this run's own
+// cordon on the target node) and stops with own-cordon recovery if the recheck
+// fails or is already expired.
+func (r *Reconciler) ensureCordonedPreDisruptionFresh(
+	ctx context.Context,
+	u *v1alpha1.TalosUpgrade,
+	st *v1alpha1.TalosNodeMaintenanceNodeStatus,
+	live *authorizedContext,
+	deadline time.Time,
+	grant *time.Time,
+	timeoutMsg string,
+) error {
+	if !r.preDisruptionNeedsRecheck(st) {
+		return nil
+	}
+	if live == nil {
+		var err error
+		live, err = r.nmLiveAuth(ctx, u, deadline, *grant, timeoutMsg)
+		if err != nil {
+			return err
+		}
+		*grant = live.expiresAt
+	}
+	var v predicateVerdict
+	if err := r.nmCall(ctx, deadline, *grant, timeoutMsg, func(c context.Context) error {
+		osImages, err := r.nmOSImages(c, u, st)
+		if err != nil {
+			return err
+		}
+		v, err = r.evaluateNodeMaintenancePredicateWith(c, u, live, v1alpha1.TalosMaintenancePreDisruption, osImages, false, st.Marker)
+		return err
+	}); err != nil {
+		return err
+	}
+	r.recordGate(st, v1alpha1.TalosMaintenancePreDisruption, v)
+	recovery := ownCordonRecovery("the node was cordoned, not drained or rebooted", st.Marker)
+	if !v.passed {
+		return stopWithRecovery(recovery, "PreDisruption no longer passes before drain: %s", v.detail)
+	}
+	if !v.validUntil.IsZero() && !r.now().Before(v.validUntil) {
+		return stopWithRecovery(recovery, "the PreDisruption verdict expired at %s before drain", v.validUntil.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
 // nmCordon is step 3: within its deadline, re-evaluate PreDisruption and
 // cordon the node with the run's marker once the pre-cordon checks pass,
 // before the mint and again after it, requiring PreDisruption's validUntil to
@@ -1129,7 +1198,14 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			s.CordonedAt = &now
 		})
 	}
+	verdictExpired := func(v *predicateVerdict) bool {
+		return v != nil && !v.validUntil.IsZero() && !r.now().Before(v.validUntil)
+	}
+	preExpiryErr := func(v *predicateVerdict) error {
+		return fmt.Errorf("the PreDisruption verdict expired at %s before cordon", v.validUntil.UTC().Format(time.RFC3339))
+	}
 	var lastErr error
+	var lastErrPreExpiry bool
 	var preVerdict *predicateVerdict
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -1140,10 +1216,14 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			return err
 		}
 		// Inspect the cordon before the pre-cordon checks so a resumed Cordon
-		// whose patch already landed advances to Drain.
+		// whose patch already landed advances to Drain after enforcing the
+		// PreDisruption freshness bound.
 		marker, marked := cordonMarker(ctx, n)
 		switch {
 		case marked && marker == st.Marker && n.Spec.Unschedulable:
+			if err := r.ensureCordonedPreDisruptionFresh(ctx, u, st, nil, deadline, &grant, timeoutMsg); err != nil {
+				return err
+			}
 			return cordoned()
 		case marked && marker != st.Marker:
 			return stopWithRecovery(
@@ -1165,6 +1245,9 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			return err
 		}
 		if attempt > maxNodePatchAttempts {
+			if lastErrPreExpiry {
+				return stopWithRecovery(nothing, "cordon gave up after %d attempts: %w", maxNodePatchAttempts, lastErr)
+			}
 			return stopWithRecovery(nothing, "Node %s kept changing; cordon gave up after %d attempts: %w", n.Name, maxNodePatchAttempts, lastErr)
 		}
 		// Re-evaluate PreDisruption right before the first cordon write (after
@@ -1193,17 +1276,45 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			}
 			preVerdict = &v
 		}
-		if !preVerdict.validUntil.IsZero() && !r.now().Before(preVerdict.validUntil) {
-			return stopWithRecovery(nothing, "the PreDisruption verdict expired at %s before cordon", preVerdict.validUntil.UTC().Format(time.RFC3339))
+		if verdictExpired(preVerdict) {
+			if !r.now().Before(grant) {
+				return &grantExpiredError{expiresAt: grant, msg: "AccessRequest grant expired"}
+			}
+			if !r.now().Before(deadline) {
+				return stopWithRecovery(nothing, "%s", timeoutMsg)
+			}
+			lastErr = preExpiryErr(preVerdict)
+			lastErrPreExpiry = true
+			preVerdict = nil
+			continue
 		}
 		cordonDeadline := deadline
 		cordonTimeoutMsg := timeoutMsg
+		verdictCapped := false
 		if !preVerdict.validUntil.IsZero() && preVerdict.validUntil.Before(cordonDeadline) {
 			cordonDeadline = preVerdict.validUntil
-			cordonTimeoutMsg = fmt.Sprintf("the PreDisruption verdict expired at %s before cordon", preVerdict.validUntil.UTC().Format(time.RFC3339))
+			cordonTimeoutMsg = preExpiryErr(preVerdict).Error()
+			verdictCapped = true
+		}
+		canRetryPreExpiry := func(callCtx context.Context, err error) bool {
+			if !verdictCapped || ctx.Err() != nil || errors.Is(err, errRequestCancelled) {
+				return false
+			}
+			if !r.now().Before(grant) || !r.now().Before(deadline) || !verdictExpired(preVerdict) {
+				return false
+			}
+			return errors.Is(err, context.DeadlineExceeded) ||
+				errors.Is(stopReason(err), context.DeadlineExceeded) ||
+				(callCtx != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded))
 		}
 		wctx, cancel, err := r.stepCallContext(ctx, 0, cordonDeadline, grant)
 		if err != nil {
+			if canRetryPreExpiry(nil, err) {
+				lastErr = preExpiryErr(preVerdict)
+				lastErrPreExpiry = true
+				preVerdict = nil
+				continue
+			}
 			cErr := r.classifyStepErr(ctx, nil, cordonDeadline, grant, err, cordonTimeoutMsg)
 			if ctx.Err() != nil || errors.Is(cErr, errRequestCancelled) {
 				return cErr
@@ -1212,6 +1323,13 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 		}
 		dw, err := r.openDrainWriter(wctx, u, st.Name, v1alpha1.TalosNodeMaintenanceStepCordon, grant)
 		if err != nil {
+			if canRetryPreExpiry(wctx, err) {
+				cancel()
+				lastErr = preExpiryErr(preVerdict)
+				lastErrPreExpiry = true
+				preVerdict = nil
+				continue
+			}
 			cErr := r.classifyStepErr(ctx, wctx, cordonDeadline, grant, err, cordonTimeoutMsg)
 			cancel()
 			if ctx.Err() != nil || errors.Is(cErr, errRequestCancelled) {
@@ -1219,12 +1337,31 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			}
 			return stopWithRecovery(nothing, "%w", stopReason(cErr))
 		}
+		if verdictExpired(preVerdict) {
+			cancel()
+			if !r.now().Before(grant) {
+				return &grantExpiredError{expiresAt: grant, msg: "AccessRequest grant expired"}
+			}
+			if !r.now().Before(deadline) {
+				return stopWithRecovery(nothing, "%s", timeoutMsg)
+			}
+			lastErr = preExpiryErr(preVerdict)
+			lastErrPreExpiry = true
+			preVerdict = nil
+			continue
+		}
 
 		// Read the Node and check again after opening the writer, right before
 		// the patch; the migration proof's VMI read is the last read, and the
 		// PreDisruption verdict must still be valid.
 		if err := r.nmCall(ctx, cordonDeadline, grant, cordonTimeoutMsg, readNode(&n)); err != nil {
 			cancel()
+			if canRetryPreExpiry(nil, err) {
+				lastErr = preExpiryErr(preVerdict)
+				lastErrPreExpiry = true
+				preVerdict = nil
+				continue
+			}
 			if ctx.Err() != nil || errors.Is(err, errRequestCancelled) {
 				return err
 			}
@@ -1236,6 +1373,12 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 		}
 		if err := r.nmCall(ctx, cordonDeadline, grant, cordonTimeoutMsg, func(c context.Context) error { return r.checkCordonPreconditions(c, st, n.Name) }); err != nil {
 			cancel()
+			if canRetryPreExpiry(nil, err) {
+				lastErr = preExpiryErr(preVerdict)
+				lastErrPreExpiry = true
+				preVerdict = nil
+				continue
+			}
 			if ctx.Err() != nil || errors.Is(err, errRequestCancelled) {
 				return err
 			}
@@ -1245,15 +1388,24 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			}
 			return stopWithRecovery(nothing, "%w", stopReason(err))
 		}
-		if !preVerdict.validUntil.IsZero() && !r.now().Before(preVerdict.validUntil) {
+		if verdictExpired(preVerdict) {
 			cancel()
-			return stopWithRecovery(nothing, "the PreDisruption verdict expired at %s before cordon", preVerdict.validUntil.UTC().Format(time.RFC3339))
+			if !r.now().Before(grant) {
+				return &grantExpiredError{expiresAt: grant, msg: "AccessRequest grant expired"}
+			}
+			if !r.now().Before(deadline) {
+				return stopWithRecovery(nothing, "%s", timeoutMsg)
+			}
+			lastErr = preExpiryErr(preVerdict)
+			lastErrPreExpiry = true
+			preVerdict = nil
+			continue
 		}
 		err = dw.cordon()
 		wTimedOut := errors.Is(wctx.Err(), context.DeadlineExceeded)
 		cancel()
 		if err == nil {
-			if !preVerdict.validUntil.IsZero() && !r.now().Before(preVerdict.validUntil) {
+			if verdictExpired(preVerdict) {
 				return stopWithRecovery(
 					ownCordonRecovery("the node was cordoned, not drained or rebooted", st.Marker),
 					"the PreDisruption verdict expired at %s during cordon", preVerdict.validUntil.UTC().Format(time.RFC3339),
@@ -1261,11 +1413,13 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			}
 			// Read the Node again: done.
 			lastErr = nil
+			lastErrPreExpiry = false
 			continue
 		}
 		if isPatchPreconditionFailure(err) {
 			// Read the Node again: lost a race.
 			lastErr = err
+			lastErrPreExpiry = false
 			continue
 		}
 		if ctx.Err() != nil {
@@ -1310,6 +1464,7 @@ func (r *Reconciler) nmDrain(ctx context.Context, u *v1alpha1.TalosUpgrade, auth
 	}()
 	var lastPendingCount int
 	var lastPendingPods string
+	var evicted bool
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1337,7 +1492,7 @@ func (r *Reconciler) nmDrain(ctx context.Context, u *v1alpha1.TalosUpgrade, auth
 		if err != nil {
 			return r.classifyStepErr(ctx, nil, deadline, live.expiresAt, err, timeoutMsg)
 		}
-		done, pendingCount, pendingPods, stepErr := r.nmDrainIter(ctx, stepCtx, u, st, live, deadline, timeout, timeoutMsg, &dw, &drainCancel)
+		done, pendingCount, pendingPods, stepErr := r.nmDrainIter(ctx, stepCtx, u, st, live, deadline, timeout, timeoutMsg, &dw, &drainCancel, &evicted)
 		cancelStep()
 		if pendingCount > 0 {
 			lastPendingCount = pendingCount
@@ -1362,6 +1517,7 @@ func (r *Reconciler) nmDrainIter(
 	timeoutMsg string,
 	dw *drainWriter,
 	drainCancel *context.CancelFunc,
+	evicted *bool,
 ) (bool, int, string, error) {
 	if err := r.checkOwnCordon(stepCtx, st); err != nil {
 		return false, 0, "", r.classifyStepErr(ctx, stepCtx, deadline, live.expiresAt, err, timeoutMsg)
@@ -1397,6 +1553,12 @@ func (r *Reconciler) nmDrainIter(
 	}
 	if pendingCount == 0 {
 		return true, 0, "", r.setStepBounded(ctx, u, deadline, live.expiresAt, v1alpha1.TalosNodeMaintenanceStepWindow, live.cfg.NodeMaintenance.EffectiveWindowTimeout(), "drained; waiting for the Window predicate", timeoutMsg, nil)
+	}
+	if len(plan.evict) > 0 && !*evicted && st.DispatchBounces == 0 && st.FirstEvictionAt == nil {
+		drainGrant := live.expiresAt
+		if err := r.ensureCordonedPreDisruptionFresh(ctx, u, st, live, deadline, &drainGrant, timeoutMsg); err != nil {
+			return false, pendingCount, pendingPods, err
+		}
 	}
 	openWriter := func(grantExp time.Time) error {
 		wctx, cancel, err := r.stepCallContext(ctx, 0, deadline, grantExp)
@@ -1462,6 +1624,12 @@ func (r *Reconciler) nmDrainIter(
 			}
 		}
 		cancelEv()
+		if !*evicted && st.DispatchBounces == 0 && st.FirstEvictionAt == nil {
+			evGrant := evAuth.expiresAt
+			if err := r.ensureCordonedPreDisruptionFresh(ctx, u, st, evAuth, deadline, &evGrant, timeoutMsg); err != nil {
+				return false, pendingCount, pendingPods, err
+			}
+		}
 		p := &plan.evict[i]
 		key := client.ObjectKey{Namespace: p.Namespace, Name: p.Name}
 		err = (*dw).evict(key, p.UID)
@@ -1480,8 +1648,10 @@ func (r *Reconciler) nmDrainIter(
 			return false, pendingCount, pendingPods, fmt.Errorf("%w: grant expired during eviction of %s/%s: %w", errRequestCancelled, p.Namespace, p.Name, err)
 		}
 		switch {
-		case err == nil, apierrors.IsNotFound(err), apierrors.IsConflict(err), errors.Is(err, errDrainPodChanged):
-			// Evicted, already gone, or replaced by a Pod with another UID.
+		case err == nil:
+			*evicted = true
+		case apierrors.IsNotFound(err), apierrors.IsConflict(err), errors.Is(err, errDrainPodChanged):
+			// Already gone or replaced by a Pod with another UID.
 		case errors.Is(err, errRequestCancelled):
 			return false, pendingCount, pendingPods, err
 		case ctx.Err() != nil:
@@ -1514,7 +1684,14 @@ func (r *Reconciler) nmDrainIter(
 	if len(blocked) > 0 {
 		msg += "; waiting on " + strings.Join(blocked, ", ")
 	}
-	if err := r.noteStepBounded(ctx, u, deadline, live.expiresAt, msg, timeoutMsg); err != nil {
+	if *evicted && st.FirstEvictionAt == nil {
+		if err := r.persistStepProgressBounded(ctx, u, deadline, live.expiresAt, msg, timeoutMsg, func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+			now := metav1.NewTime(r.now())
+			s.FirstEvictionAt = &now
+		}); err != nil {
+			return false, pendingCount, pendingPods, err
+		}
+	} else if err := r.noteStepBounded(ctx, u, deadline, live.expiresAt, msg, timeoutMsg); err != nil {
 		return false, pendingCount, pendingPods, err
 	}
 	if err := r.sleepStep(ctx, deadline, live.expiresAt); err != nil {

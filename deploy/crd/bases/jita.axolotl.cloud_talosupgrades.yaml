@@ -1048,6 +1048,11 @@ spec:
                           description: DoneAt is when the node reached step Done.
                           format: date-time
                           type: string
+                        firstEvictionAt:
+                          description: FirstEvictionAt is when Drain first evicted
+                            a Pod on the node.
+                          format: date-time
+                          type: string
                         kubeNodeName:
                           description: |-
                             KubeNodeName is the Kubernetes Node that preflight matched to the
@@ -1084,6 +1089,11 @@ spec:
                               - Window
                               - SafeToUncordon
                               - Restored
+                              type: string
+                            validUntil:
+                              description: ValidUntil is when the evaluation's freshest
+                                input goes stale.
+                              format: date-time
                               type: string
                           required:
                           - observedAt

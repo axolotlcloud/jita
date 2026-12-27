@@ -954,9 +954,87 @@ func TestNodeMaintenancePreDisruptionRecheckBeforeCordon(t *testing.T) {
 		}
 	})
 
+	t.Run("ceph-pools Unknown at pre-cordon recheck stops before cordoning", func(t *testing.T) {
+		objs := append(workloadObjs(), vmiObj("devbox", "devbox", "cp-1", nil))
+		e := newNMEnv(t, nmOpts{extraObjs: objs})
+		sim := &kubevirtSim{e: e, stale: 1}
+		sim.install()
+		preCalls := 0
+		e.preds[v1alpha1.TalosMaintenancePreDisruption] = func() *v1alpha1.TalosMaintenancePredicate {
+			preCalls++
+			if preCalls == 1 {
+				return &v1alpha1.TalosMaintenancePredicate{
+					Name:   v1alpha1.TalosMaintenancePreDisruption,
+					Passed: true,
+					Gates: []v1alpha1.TalosMaintenanceGate{
+						{Name: "ceph-pools", Blocking: true, Result: v1alpha1.TalosGatePass},
+						{Name: "ceph-pgs-clean", Blocking: true, Result: v1alpha1.TalosGatePass},
+						{Name: "ceph-osds", Blocking: true, Result: v1alpha1.TalosGatePass},
+					},
+				}
+			}
+			return &v1alpha1.TalosMaintenancePredicate{
+				Name: v1alpha1.TalosMaintenancePreDisruption,
+				Gates: []v1alpha1.TalosMaintenanceGate{
+					{Name: "ceph-pools", Blocking: true, Result: v1alpha1.TalosGateUnknown, Message: "ok-to-stop timed out"},
+				},
+			}
+		}
+		e.reconcile()
+		u := e.get()
+		if preCalls != 2 {
+			t.Fatalf("PreDisruption calls = %d, want 2 (Preflight + before Cordon)", preCalls)
+		}
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepCordon {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if !strings.Contains(u.Status.Message, "PreDisruption no longer passes before cordon") ||
+			!strings.Contains(u.Status.Message, "ceph-pools=Unknown") ||
+			!strings.Contains(u.Status.Message, "nothing was cordoned or drained") {
+			t.Fatalf("message = %q", u.Status.Message)
+		}
+		if n := e.node("cp-1"); n.Spec.Unschedulable || len(n.Annotations) != 0 {
+			t.Fatalf("node was cordoned despite Unknown PreDisruption after MigrateVMIs: %+v", n)
+		}
+		if len(e.recorded()) != 1 || !strings.HasPrefix(e.recorded()[0], "create VirtualMachineInstanceMigration ") {
+			t.Fatalf("writes = %v, want only VMI migration", e.recorded())
+		}
+	})
+
+	t.Run("expired PreDisruption verdict re-evaluates before cordon and succeeds", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{extraObjs: workloadObjs()})
+		e.rec.predicateValidFor = 2 * time.Second
+		preCalls := 0
+		e.preds[v1alpha1.TalosMaintenancePreDisruption] = func() *v1alpha1.TalosMaintenancePredicate {
+			preCalls++
+			return passingPredicate(v1alpha1.TalosMaintenancePreDisruption)
+		}
+		mints := 0
+		e.minter.onMint = func(context.Context, time.Time, time.Time) error {
+			mints++
+			if mints == 1 {
+				e.advance(3 * time.Second)
+			}
+			return nil
+		}
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDone {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if preCalls != 3 {
+			t.Fatalf("PreDisruption calls = %d, want 3 (Preflight + expired Cordon attempt + retry)", preCalls)
+		}
+	})
+
 	t.Run("expired PreDisruption verdict stops before cordoning", func(t *testing.T) {
 		e := newNMEnv(t, nmOpts{extraObjs: workloadObjs()})
 		e.rec.predicateValidFor = 2 * time.Second
+		preCalls := 0
+		e.preds[v1alpha1.TalosMaintenancePreDisruption] = func() *v1alpha1.TalosMaintenancePredicate {
+			preCalls++
+			return passingPredicate(v1alpha1.TalosMaintenancePreDisruption)
+		}
 		e.minter.onMint = func(context.Context, time.Time, time.Time) error {
 			e.advance(3 * time.Second)
 			return nil
@@ -966,7 +1044,38 @@ func TestNodeMaintenancePreDisruptionRecheckBeforeCordon(t *testing.T) {
 		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepCordon {
 			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
 		}
+		if preCalls != 1+maxNodePatchAttempts {
+			t.Fatalf("PreDisruption calls = %d, want %d (1 Preflight + %d Cordon attempts)", preCalls, 1+maxNodePatchAttempts, maxNodePatchAttempts)
+		}
 		if !strings.Contains(u.Status.Message, "PreDisruption verdict expired") || !strings.Contains(u.Status.Message, "nothing was cordoned or drained") {
+			t.Fatalf("message = %q", u.Status.Message)
+		}
+		if n := e.node("cp-1"); n.Spec.Unschedulable || len(e.recorded()) != 0 {
+			t.Fatalf("node=%+v writes=%v", n.Spec, e.recorded())
+		}
+	})
+
+	t.Run("expired PreDisruption verdict stops when Cordon step deadline elapses", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{extraObjs: workloadObjs()})
+		e.rec.predicateValidFor = 2 * time.Second
+		preCalls := 0
+		e.preds[v1alpha1.TalosMaintenancePreDisruption] = func() *v1alpha1.TalosMaintenancePredicate {
+			preCalls++
+			return passingPredicate(v1alpha1.TalosMaintenancePreDisruption)
+		}
+		e.minter.onMint = func(context.Context, time.Time, time.Time) error {
+			e.advance(nodePatchStepTimeout + time.Second)
+			return nil
+		}
+		e.reconcile()
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepCordon {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if preCalls != 2 {
+			t.Fatalf("PreDisruption calls = %d, want 2 (1 Preflight + 1 Cordon before step deadline)", preCalls)
+		}
+		if !strings.Contains(u.Status.Message, "cordon did not finish within") || !strings.Contains(u.Status.Message, "nothing was cordoned or drained") {
 			t.Fatalf("message = %q", u.Status.Message)
 		}
 		if n := e.node("cp-1"); n.Spec.Unschedulable || len(e.recorded()) != 0 {
@@ -991,6 +1100,107 @@ func TestNodeMaintenancePreDisruptionRecheckBeforeCordon(t *testing.T) {
 		}
 		if got := e.recorded(); !slices.Equal(got, []string{"patch cp-1"}) {
 			t.Fatalf("writes = %v, want only the cordon patch (no evictions)", got)
+		}
+	})
+
+	t.Run("resumed Cordon after errStatusPersist re-checks expired PreDisruption before draining", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{extraObjs: workloadObjs()})
+		e.rec.predicateValidFor = 2 * time.Second
+		cephPoolsFail := false
+		e.preds[v1alpha1.TalosMaintenancePreDisruption] = func() *v1alpha1.TalosMaintenancePredicate {
+			if cephPoolsFail {
+				return failingPredicate(v1alpha1.TalosMaintenancePreDisruption, "ceph-pools")
+			}
+			return &v1alpha1.TalosMaintenancePredicate{
+				Name:   v1alpha1.TalosMaintenancePreDisruption,
+				Passed: true,
+				Gates: []v1alpha1.TalosMaintenanceGate{
+					{Name: "ceph-pools", Blocking: true, Result: v1alpha1.TalosGatePass},
+					{Name: "ceph-pgs-clean", Blocking: true, Result: v1alpha1.TalosGatePass},
+					{Name: "ceph-osds", Blocking: true, Result: v1alpha1.TalosGatePass},
+				},
+			}
+		}
+		failedCordonedWrite := false
+		base := e.rec.Client
+		wrapped := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if !failedCordonedWrite {
+					if u, ok := obj.(*v1alpha1.TalosUpgrade); ok && nmStep(u) == v1alpha1.TalosNodeMaintenanceStepDrain {
+						failedCordonedWrite = true
+						return apierrors.NewInternalError(errors.New("transient status write error"))
+					}
+				}
+				return c.Status().Update(ctx, obj, opts...)
+			},
+		})
+		e.rec.Client = wrapped
+		e.rec.APIReader = wrapped
+
+		// First reconcile: cordon patch succeeds, status write after it fails with errStatusPersist.
+		_, err := e.rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(e.tu)})
+		if !errors.Is(err, errStatusPersist) {
+			t.Fatalf("first Reconcile err = %v, want errStatusPersist", err)
+		}
+		if !failedCordonedWrite {
+			t.Fatal("did not intercept the post-cordon status write")
+		}
+		if n := e.node("cp-1"); !n.Spec.Unschedulable || n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != string(e.tu.UID) {
+			t.Fatalf("expected cordon patch to have landed: %+v", n)
+		}
+		if u := e.get(); u.Status.Phase != v1alpha1.TalosUpgradePhaseRunning || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepCordon {
+			t.Fatalf("after errStatusPersist: phase=%s step=%s", u.Status.Phase, nmStep(u))
+		}
+
+		// Clock moves past validUntil with ceph-pools failing; reconcile resumes Cordon.
+		e.advance(3 * time.Second)
+		cephPoolsFail = true
+		e.reconcile()
+
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepCordon {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if !strings.Contains(u.Status.Message, "PreDisruption no longer passes before drain") ||
+			!strings.Contains(u.Status.Message, "ceph-pools") ||
+			!strings.Contains(u.Status.Message, "the node was cordoned, not drained or rebooted") {
+			t.Fatalf("message = %q", u.Status.Message)
+		}
+		if got := e.recorded(); !slices.Equal(got, []string{"patch cp-1"}) {
+			t.Fatalf("writes = %v, want only the cordon patch (no evictions)", got)
+		}
+	})
+
+	t.Run("resumed Drain before first eviction re-checks expired PreDisruption", func(t *testing.T) {
+		e := newNMEnv(t, nmOpts{extraObjs: workloadObjs()})
+		e.rec.predicateValidFor = 2 * time.Second
+		e.seed(v1alpha1.TalosNodeMaintenanceStepDrain, true, func(u *v1alpha1.TalosUpgrade) {
+			obs := metav1.NewTime(e.clock())
+			vu := metav1.NewTime(e.clock().Add(2 * time.Second))
+			u.Status.NodeMaintenance.Nodes[0].LastGate = &v1alpha1.TalosNodeMaintenanceGateSummary{
+				Predicate:  v1alpha1.TalosMaintenancePreDisruption,
+				Passed:     true,
+				ObservedAt: obs,
+				ValidUntil: &vu,
+			}
+		})
+		e.advance(3 * time.Second)
+		e.preds[v1alpha1.TalosMaintenancePreDisruption] = func() *v1alpha1.TalosMaintenancePredicate {
+			return failingPredicate(v1alpha1.TalosMaintenancePreDisruption, "ceph-pools")
+		}
+		e.reconcile()
+
+		u := e.get()
+		if u.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || nmStep(u) != v1alpha1.TalosNodeMaintenanceStepDrain {
+			t.Fatalf("phase=%s step=%s message=%q", u.Status.Phase, nmStep(u), u.Status.Message)
+		}
+		if !strings.Contains(u.Status.Message, "PreDisruption no longer passes before drain") ||
+			!strings.Contains(u.Status.Message, "ceph-pools") ||
+			!strings.Contains(u.Status.Message, "the node was cordoned, not drained or rebooted") {
+			t.Fatalf("message = %q", u.Status.Message)
+		}
+		if got := e.recorded(); len(got) != 0 {
+			t.Fatalf("writes = %v, want no evictions", got)
 		}
 	})
 }

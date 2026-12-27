@@ -541,6 +541,62 @@ func TestNodesAcrossARollingOSPass(t *testing.T) {
 			expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGateUnknown, "one or two distinct")
 		}
 	})
+	t.Run("OwnCordonMarker tolerates only the target node's own cordon", func(t *testing.T) {
+		f := newFixture()
+		f.target.OwnCordonMarker = "tu-uid"
+		eachObj(f, func(n *corev1.Node) {
+			if n.Name == "cp-2" {
+				n.Spec.Unschedulable = true
+				n.Annotations = map[string]string{MaintenanceCordonAnnotation: "tu-uid"}
+			}
+		})
+		expectGate(t, f.run(t), pre, "nodes", v1alpha1.TalosGatePass, "3 nodes Ready")
+
+		// Wrong marker on target still fails.
+		fWrong := newFixture()
+		fWrong.target.OwnCordonMarker = "tu-uid"
+		eachObj(fWrong, func(n *corev1.Node) {
+			if n.Name == "cp-2" {
+				n.Spec.Unschedulable = true
+				n.Annotations = map[string]string{MaintenanceCordonAnnotation: "other-uid"}
+			}
+		})
+		expectGate(t, fWrong.run(t), pre, "nodes", v1alpha1.TalosGateFail, "cp-2 cordoned")
+
+		// Target cordoned without marker still fails.
+		fNoMarker := newFixture()
+		fNoMarker.target.OwnCordonMarker = "tu-uid"
+		eachObj(fNoMarker, func(n *corev1.Node) {
+			if n.Name == "cp-2" {
+				n.Spec.Unschedulable = true
+			}
+		})
+		expectGate(t, fNoMarker.run(t), pre, "nodes", v1alpha1.TalosGateFail, "cp-2 cordoned")
+
+		// Target marked but schedulable still fails.
+		fSched := newFixture()
+		fSched.target.OwnCordonMarker = "tu-uid"
+		eachObj(fSched, func(n *corev1.Node) {
+			if n.Name == "cp-2" {
+				n.Annotations = map[string]string{MaintenanceCordonAnnotation: "tu-uid"}
+			}
+		})
+		expectGate(t, fSched.run(t), pre, "nodes", v1alpha1.TalosGateFail, "maintenance-cordon")
+
+		// Another node cordoned still fails.
+		fOther := newFixture()
+		fOther.target.OwnCordonMarker = "tu-uid"
+		eachObj(fOther, func(n *corev1.Node) {
+			if n.Name == "cp-2" {
+				n.Spec.Unschedulable = true
+				n.Annotations = map[string]string{MaintenanceCordonAnnotation: "tu-uid"}
+			}
+			if n.Name == "cp-3" {
+				n.Spec.Unschedulable = true
+			}
+		})
+		expectGate(t, fOther.run(t), pre, "nodes", v1alpha1.TalosGateFail, "cp-3 cordoned")
+	})
 }
 
 func TestTargetVMIsRefuseUnsettledVMIs(t *testing.T) {

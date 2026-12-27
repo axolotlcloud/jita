@@ -111,6 +111,9 @@ type TalosNodeMaintenanceNodeStatus struct {
 	StepDeadline *metav1.Time `json:"stepDeadline,omitempty"`
 	// +optional
 	CordonedAt *metav1.Time `json:"cordonedAt,omitempty"`
+	// FirstEvictionAt is when Drain first evicted a Pod on the node.
+	// +optional
+	FirstEvictionAt *metav1.Time `json:"firstEvictionAt,omitempty"`
 	// +optional
 	UncordonedAt *metav1.Time `json:"uncordonedAt,omitempty"`
 	// DoneAt is when the node reached step Done.
@@ -168,6 +171,9 @@ type TalosNodeMaintenanceGateSummary struct {
 	Predicate  TalosMaintenancePredicateName `json:"predicate"`
 	Passed     bool                          `json:"passed"`
 	ObservedAt metav1.Time                   `json:"observedAt"`
+	// ValidUntil is when the evaluation's freshest input goes stale.
+	// +optional
+	ValidUntil *metav1.Time `json:"validUntil,omitempty"`
 	// Failing lists the blocking gates that did not pass.
 	// +optional
 	// +kubebuilder:validation:MaxItems=16

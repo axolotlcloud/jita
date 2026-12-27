@@ -42,6 +42,12 @@ type Target struct {
 	// status.nodeInfo.osImage values. If neither is set, all nodes must
 	// run the same OS image.
 	OSImages []string
+	// OwnCordonMarker, when non-empty, lets gateNodes tolerate the target Node
+	// carrying this run's own cordon (Unschedulable with
+	// MaintenanceCordonAnnotation equal to OwnCordonMarker). Any other node
+	// being cordoned or marked, or the target carrying a different marker,
+	// still fails.
+	OwnCordonMarker string
 }
 
 func (t Target) etcdNames() []string {
