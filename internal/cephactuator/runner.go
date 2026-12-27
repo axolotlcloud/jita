@@ -31,6 +31,10 @@ type Runner struct {
 	Keyring string
 	// CommandTimeout bounds connecting and each command.
 	CommandTimeout time.Duration
+	// OKToStopTimeout bounds the per-host osd ok-to-stop loop; remaining
+	// hosts are marked errored instead of failing the whole cycle. Zero uses
+	// observe.py's default (2 * CommandTimeout).
+	OKToStopTimeout time.Duration
 	// CycleTimeout bounds the whole observer process.
 	CycleTimeout time.Duration
 	// MaxOutputBytes bounds the observer's stdout.
@@ -41,20 +45,22 @@ type Runner struct {
 const maxStderrBytes = 8 << 10
 
 type observerInput struct {
-	User    string `json:"user"`
-	Keyring string `json:"keyring"`
-	MonHost string `json:"mon_host"`
-	Timeout int64  `json:"timeout"`
+	User            string `json:"user"`
+	Keyring         string `json:"keyring"`
+	MonHost         string `json:"mon_host"`
+	Timeout         int64  `json:"timeout"`
+	OKToStopTimeout int64  `json:"ok_to_stop_timeout,omitempty"`
 }
 
 // Observe runs the fixed command list against monHost and returns the
 // decoded envelope. stderr holds at most a few KiB of the observer's stderr.
 func (r *Runner) Observe(ctx context.Context, monHost string) (env *envelope, stderr string, err error) {
 	in, err := json.Marshal(observerInput{
-		User:    r.User,
-		Keyring: r.Keyring,
-		MonHost: monHost,
-		Timeout: int64(r.CommandTimeout / time.Second),
+		User:            r.User,
+		Keyring:         r.Keyring,
+		MonHost:         monHost,
+		Timeout:         int64(r.CommandTimeout / time.Second),
+		OKToStopTimeout: int64(r.OKToStopTimeout / time.Second),
 	})
 	if err != nil {
 		return nil, "", err

@@ -88,6 +88,9 @@ func TestDecodeRequiresCompleteComponents(t *testing.T) {
 		"okToStop false no pgs": func(m map[string]any) {
 			obj(m, "okToStop")["hosts"].([]any)[0].(map[string]any)["okToStop"] = false
 		},
+		"okToStop host missing observedAt": func(m map[string]any) {
+			delete(obj(m, "okToStop")["hosts"].([]any)[0].(map[string]any), "observedAt")
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := c.decode(wire(t, twoHosts(), edit)); err == nil {

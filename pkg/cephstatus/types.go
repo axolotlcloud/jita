@@ -239,8 +239,11 @@ type OKToStop struct {
 }
 
 // HostOKToStop is Ceph's `osd ok-to-stop` answer for stopping all OSDs on one
-// CRUSH host bucket simultaneously.
+// CRUSH host bucket simultaneously. It carries its own Observation interval
+// (startedAt, observedAt, error) so freshness checks apply to this host's own
+// answer rather than the end of the whole host loop.
 type HostOKToStop struct {
+	Observation
 	Host string `json:"host"`
 	// OSDs are the sorted non-negative OSD IDs evaluated for Host.
 	OSDs []int64 `json:"osds"`
@@ -253,9 +256,6 @@ type HostOKToStop struct {
 	// when OKToStop is false.
 	AffectedPGs          []string `json:"affectedPGs"`
 	AffectedPGsTruncated bool     `json:"affectedPGsTruncated,omitempty"`
-	// Error is set when ok-to-stop failed, timed out, returned unknown PGs
-	// (-EAGAIN), or produced malformed output for this host.
-	Error string `json:"error,omitempty"`
 }
 
 // Limits on what the actuator serves. Larger inputs fail the component
@@ -271,7 +271,7 @@ const (
 	MaxPGStates     = 256
 	MaxMgrStandbys  = 64
 	MaxMons         = 64
-	MaxHosts        = 256
+	MaxHosts        = 64
 	MaxAffectedPGs  = 32
 )
 

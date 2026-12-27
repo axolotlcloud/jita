@@ -191,6 +191,9 @@ func (o *OKToStop) validate() error {
 			}
 			continue
 		}
+		if h.StartedAt.IsZero() || h.ObservedAt.IsZero() || h.StartedAt.After(h.ObservedAt) {
+			return fmt.Errorf("host %s: missing or invalid observation times", h.Host)
+		}
 		if len(h.OSDs) == 0 {
 			return fmt.Errorf("host %s: no OSDs", h.Host)
 		}

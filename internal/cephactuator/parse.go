@@ -29,6 +29,7 @@ var commandOrder = []string{
 	"mgr-dump-before",
 	"pg-dump",
 	"balancer-status",
+	"osd-dump-after",
 	"mgr-dump-after",
 }
 
@@ -102,6 +103,10 @@ func buildStatus(env *envelope, procStart, procEnd time.Time, wantFSID string) c
 	if dumpErr == nil && dump.FSID != fsid {
 		return failAll(st, fmt.Errorf("osd dump reported fsid %q, not the session's %q", dump.FSID, fsid))
 	}
+	osdAfter, osdAfterErr := decodeResult[rawOSDDumpAfter](results["osd-dump-after"])
+	if osdAfterErr == nil && osdAfter.FSID != fsid {
+		return failAll(st, fmt.Errorf("osd dump after reported fsid %q, not the session's %q", osdAfter.FSID, fsid))
+	}
 	st.FSID = fsid
 
 	st.Monitors = buildMonitors(results["status"], status, statusErr)
@@ -109,7 +114,7 @@ func buildStatus(env *envelope, procStart, procEnd time.Time, wantFSID string) c
 	st.OSDMap = buildOSDMap(results["osd-dump"], dump, dumpErr, results["osd-tree"])
 	st.MgrMap, st.PGs, st.Balancer, st.OKToStop = buildMgrServed(
 		results["mgr-dump-before"], results["pg-dump"], results["balancer-status"], results["mgr-dump-after"],
-		okResults, env.OKToStopError, &st.OSDMap,
+		okResults, env.OKToStopError, &st.OSDMap, osdAfter, osdAfterErr,
 	)
 	// What the provider will check, checked before serving.
 	if err := st.Validate(); err != nil {
@@ -197,6 +202,7 @@ func checkEnvelope(env *envelope, procStart, procEnd time.Time) (map[string]resu
 		out[r.Name] = res
 	}
 	mgrBefore := out["mgr-dump-before"]
+	osdAfter := out["osd-dump-after"]
 	mgrAfter := out["mgr-dump-after"]
 	okOut := make([]hostOKResult, 0, len(env.OKToStop))
 	var prevHost time.Time
@@ -219,6 +225,9 @@ func checkEnvelope(env *envelope, procStart, procEnd time.Time) (map[string]resu
 			}
 			if !mgrBefore.observedAt.IsZero() && s.Before(mgrBefore.observedAt.Add(-clockSlack)) {
 				return nil, nil, fmt.Errorf("osd-ok-to-stop[%d]: ran before mgr-dump-before", i)
+			}
+			if !osdAfter.started.IsZero() && f.After(osdAfter.started.Add(clockSlack)) {
+				return nil, nil, fmt.Errorf("osd-ok-to-stop[%d]: ran after osd-dump-after", i)
 			}
 			if !mgrAfter.started.IsZero() && f.After(mgrAfter.started.Add(clockSlack)) {
 				return nil, nil, fmt.Errorf("osd-ok-to-stop[%d]: ran after mgr-dump-after", i)
@@ -711,11 +720,16 @@ type rawBalancer struct {
 	Plans                *[]string `json:"plans"`
 }
 
+type rawOSDDumpAfter struct {
+	Epoch *uint64 `json:"epoch"`
+	FSID  string  `json:"fsid"`
+}
+
 // buildMgrServed builds the mgr map and the components the monitors proxy to
 // the active mgr (pg dump, balancer status, and per-host osd ok-to-stop).
 // Those components are usable only if the mgr map read before and after them
 // is the same map with the same available active mgr.
-func buildMgrServed(before, pg, bal, after result, okResults []hostOKResult, okErr string, osdMap *cephstatus.OSDMap) (cephstatus.MgrMap, cephstatus.PGs, cephstatus.Balancer, cephstatus.OKToStop) {
+func buildMgrServed(before, pg, bal, after result, okResults []hostOKResult, okErr string, osdMap *cephstatus.OSDMap, osdAfter *rawOSDDumpAfter, osdAfterErr error) (cephstatus.MgrMap, cephstatus.PGs, cephstatus.Balancer, cephstatus.OKToStop) {
 	mgrAfter, errAfter := parseMgrMap(after)
 	mgrMap := mgrAfter
 	if errAfter != nil {
@@ -752,7 +766,7 @@ func buildMgrServed(before, pg, bal, after result, okResults []hostOKResult, okE
 		b = cephstatus.Balancer{Observation: failed(bal, err)}
 	}
 
-	ok := buildOKToStop(before, after, servedBy, servedErr, okResults, okErr, osdMap)
+	ok := buildOKToStop(before, after, servedBy, servedErr, okResults, okErr, osdMap, osdAfter, osdAfterErr)
 	return mgrMap, pgs, b, ok
 }
 
@@ -774,7 +788,7 @@ type rawOKToStop struct {
 	OKBecomeMoreDegraded []string `json:"ok_become_more_degraded"`
 }
 
-func buildOKToStop(before, after result, servedBy *cephstatus.ServedBy, servedErr error, okResults []hostOKResult, okErr string, osdMap *cephstatus.OSDMap) cephstatus.OKToStop {
+func buildOKToStop(before, after result, servedBy *cephstatus.ServedBy, servedErr error, okResults []hostOKResult, okErr string, osdMap *cephstatus.OSDMap, osdAfter *rawOSDDumpAfter, osdAfterErr error) cephstatus.OKToStop {
 	obs := okToStopObservation(before, after, okResults)
 	failComp := func(err error) cephstatus.OKToStop {
 		o := obs
@@ -789,6 +803,15 @@ func buildOKToStop(before, after result, servedBy *cephstatus.ServedBy, servedEr
 	}
 	if osdMap.Error != "" {
 		return failComp(errors.New("osd ok-to-stop: osd map unavailable to verify host OSDs"))
+	}
+	if osdAfterErr != nil {
+		return failComp(fmt.Errorf("osd ok-to-stop: osd map after loop: %w", osdAfterErr))
+	}
+	if osdAfter == nil || osdAfter.Epoch == nil || *osdAfter.Epoch == 0 {
+		return failComp(errors.New("osd ok-to-stop: osd-dump-after missing epoch"))
+	}
+	if *osdAfter.Epoch != osdMap.Epoch {
+		return failComp(fmt.Errorf("osd ok-to-stop: OSD map epoch changed during cycle (%d before, %d after)", osdMap.Epoch, *osdAfter.Epoch))
 	}
 	expectedHosts := hostOSDsFromOSDMap(osdMap)
 	if len(expectedHosts) == 0 {
@@ -814,7 +837,7 @@ func buildOKToStop(before, after result, servedBy *cephstatus.ServedBy, servedEr
 		if !ok {
 			return failComp(fmt.Errorf("osd ok-to-stop: unexpected host %q not in OSD tree", hr.host))
 		}
-		hosts = append(hosts, parseHostOKToStop(hr.host, wantOSDs, hr.osds, hr.raw))
+		hosts = append(hosts, parseHostOKToStop(hr.host, wantOSDs, hr.osds, hr.observation(), hr.raw))
 	}
 	sort.Slice(hosts, func(i, j int) bool { return hosts[i].Host < hosts[j].Host })
 	return cephstatus.OKToStop{
@@ -884,17 +907,19 @@ func hostOSDsFromOSDMap(m *cephstatus.OSDMap) map[string][]int64 {
 	return out
 }
 
-func parseHostOKToStop(host string, wantOSDs, sentOSDs []int64, raw rawResult) cephstatus.HostOKToStop {
+func parseHostOKToStop(host string, wantOSDs, sentOSDs []int64, obs cephstatus.Observation, raw rawResult) cephstatus.HostOKToStop {
 	hostFail := func(err error) cephstatus.HostOKToStop {
 		osds := slices.Clone(wantOSDs)
 		if osds == nil {
 			osds = []int64{}
 		}
+		o := obs
+		o.Error = clean(err.Error())
 		return cephstatus.HostOKToStop{
+			Observation: o,
 			Host:        host,
 			OSDs:        osds,
 			AffectedPGs: []string{},
-			Error:       clean(err.Error()),
 		}
 	}
 	if len(wantOSDs) == 0 {
@@ -917,6 +942,12 @@ func parseHostOKToStop(host string, wantOSDs, sentOSDs []int64, raw rawResult) c
 	}
 	if raw.Out == nil {
 		return hostFail(errors.New("osd ok-to-stop: no output"))
+	}
+	if strings.TrimSpace(*raw.Out) == "" {
+		if ret == cephErrnoEAGAIN {
+			return hostFail(fmt.Errorf("osd ok-to-stop returned -EAGAIN with empty body: %s", clip(raw.Outs, 200)))
+		}
+		return hostFail(errors.New("osd ok-to-stop: empty output"))
 	}
 	dec := json.NewDecoder(strings.NewReader(*raw.Out))
 	var d rawOKToStop
@@ -969,6 +1000,7 @@ func parseHostOKToStop(host string, wantOSDs, sentOSDs []int64, raw rawResult) c
 			return hostFail(errors.New("osd ok-to-stop: return code 0 disagrees with JSON payload"))
 		}
 		return cephstatus.HostOKToStop{
+			Observation: obs,
 			Host:        host,
 			OSDs:        echoed,
 			OKToStop:    true,
@@ -989,6 +1021,7 @@ func parseHostOKToStop(host string, wantOSDs, sentOSDs []int64, raw rawResult) c
 			affected = append(affected, badPGs...)
 		}
 		return cephstatus.HostOKToStop{
+			Observation:          obs,
 			Host:                 host,
 			OSDs:                 echoed,
 			OKToStop:             false,

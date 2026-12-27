@@ -52,6 +52,7 @@ const (
 	interval           = cephactuator.MinPollInterval
 	maxAge             = cephactuator.MaxServedAge
 	commandTimeout     = 10 * time.Second
+	okToStopTimeout    = 2 * commandTimeout
 	audience           = "jita-ceph-actuator"
 	callerNS           = "jita-system"
 	callerSA           = "jita-talos-provider"
@@ -122,9 +123,11 @@ func run() error {
 			Python:         python,
 			User:           cephUser,
 			Keyring:        keyring,
-			CommandTimeout: commandTimeout,
-			// connect + 8 commands, each bounded by commandTimeout.
-			CycleTimeout:   10*commandTimeout + 5*time.Second,
+			CommandTimeout:  commandTimeout,
+			OKToStopTimeout: okToStopTimeout,
+			// connect + 9 fixed commands (each bounded by commandTimeout)
+			// plus the bounded per-host osd ok-to-stop loop.
+			CycleTimeout:   10*commandTimeout + okToStopTimeout + 5*time.Second,
 			MaxOutputBytes: 64 << 20,
 		},
 		Kube:               kube,

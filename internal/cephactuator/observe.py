@@ -28,7 +28,7 @@ ZERO_FSID = "00000000-0000-0000-0000-000000000000"
 # evidence.
 MAX_OUTPUT_BYTES = 32 << 20
 MAX_OUTS_BYTES = 1024
-MAX_OK_TO_STOP_HOSTS = 256
+MAX_OK_TO_STOP_HOSTS = 64
 
 
 def _client_conf(cfg):
@@ -165,11 +165,15 @@ def _host_osds_from_tree(tree_rec):
     return hosts, ""
 
 
-def observe(cluster, timeout):
+def observe(cluster, timeout, ok_to_stop_timeout=None):
     """Runs the fixed read-only command list. The order matters: the OSD tree
-    is read at the osd dump's epoch, and the mgr map is read before and after
-    the mgr-served commands (pg dump, balancer status, and per-host osd
-    ok-to-stop) so a failover in between is visible."""
+    is read at the osd dump's epoch, the mgr map is read before and after the
+    mgr-served commands (pg dump, balancer status, and per-host osd
+    ok-to-stop) so a failover in between is visible, and osd dump is read
+    again after ok-to-stop (keeping only epoch and fsid) so an OSDMap change
+    during the loop is visible."""
+    if ok_to_stop_timeout is None or ok_to_stop_timeout <= 0:
+        ok_to_stop_timeout = max(timeout * 2, 1)
     results = []
     results.append(mon(cluster, "status", {"prefix": "status", "format": "json"}, timeout))
     results.append(mon(cluster, "health", {"prefix": "health", "detail": "detail", "format": "json"}, timeout))
@@ -197,6 +201,7 @@ def observe(cluster, timeout):
     if not ok_to_stop_error and mgr_before.get("ret") != 0:
         ok_to_stop_error = "mgr dump before failed"
     if not ok_to_stop_error:
+        loop_deadline = time.monotonic() + float(ok_to_stop_timeout)
         for host, osd_ids in host_osds:
             if not osd_ids:
                 ok_to_stop.append(
@@ -212,14 +217,55 @@ def observe(cluster, timeout):
             # Strictly validate OSD IDs as non-negative integers so Ceph
             # wildcards ("any", "all", "*") or arbitrary strings can never be sent.
             ids = []
+            valid_ids = True
             for osd_id in osd_ids:
                 if not _is_int(osd_id) or osd_id < 0:
-                    raise ValueError("invalid OSD id")
+                    valid_ids = False
+                    break
                 ids.append(str(osd_id))
-            rec = mon(cluster, "osd-ok-to-stop", {"prefix": "osd ok-to-stop", "ids": ids, "format": "json"}, timeout)
+            if not valid_ids:
+                ok_to_stop.append(
+                    {
+                        "name": "osd-ok-to-stop",
+                        "host": host,
+                        "osds": [],
+                        "ret": -22,
+                        "error": "invalid OSD id",
+                    }
+                )
+                continue
+            remaining = loop_deadline - time.monotonic()
+            if remaining <= 0:
+                ok_to_stop.append(
+                    {
+                        "name": "osd-ok-to-stop",
+                        "host": host,
+                        "osds": osd_ids,
+                        "ret": -110,
+                        "error": "ok-to-stop loop deadline exceeded",
+                    }
+                )
+                continue
+            call_timeout = min(timeout, max(1, int(remaining)))
+            rec = mon(cluster, "osd-ok-to-stop", {"prefix": "osd ok-to-stop", "ids": ids, "format": "json"}, call_timeout)
             rec["host"] = host
             rec["osds"] = osd_ids
             ok_to_stop.append(rec)
+    osd_after = mon(cluster, "osd-dump-after", {"prefix": "osd dump", "format": "json"}, timeout)
+    if osd_after.get("ret") == 0 and "out" in osd_after:
+        try:
+            doc = json.loads(osd_after["out"])
+            e = doc.get("epoch") if isinstance(doc, dict) else None
+            fsid = doc.get("fsid") if isinstance(doc, dict) else None
+            if _is_int(e) and e > 0 and isinstance(fsid, str):
+                osd_after["out"] = json.dumps({"epoch": e, "fsid": fsid})
+            else:
+                osd_after.pop("out", None)
+                osd_after["error"] = "osd-dump-after missing valid epoch or fsid"
+        except ValueError:
+            osd_after.pop("out", None)
+            osd_after["error"] = "malformed osd-dump-after JSON"
+    results.append(osd_after)
     results.append(mon(cluster, "mgr-dump-after", {"prefix": "mgr dump", "format": "json"}, timeout))
     return results, ok_to_stop, ok_to_stop_error
 
@@ -234,7 +280,10 @@ def main():
     try:
         session_fsid = cluster.get_fsid()
         connected = time.time()
-        results, ok_to_stop, ok_to_stop_error = observe(cluster, int(cfg["timeout"]))
+        ok_timeout = cfg.get("ok_to_stop_timeout")
+        if ok_timeout is not None:
+            ok_timeout = int(ok_timeout)
+        results, ok_to_stop, ok_to_stop_error = observe(cluster, int(cfg["timeout"]), ok_timeout)
         end_fsid = cluster.get_fsid()
     finally:
         cluster.shutdown()

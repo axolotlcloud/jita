@@ -56,6 +56,24 @@ func servable(latest *cephstatus.Status, now time.Time, interval, maxAge time.Du
 	}
 	if o, ok := stale(st.OKToStop.Observation); ok {
 		st.OKToStop = cephstatus.OKToStop{Observation: o}
+	} else if st.OKToStop.Error == "" && len(st.OKToStop.Hosts) > 0 {
+		var hosts []cephstatus.HostOKToStop
+		for i, h := range st.OKToStop.Hosts {
+			if o, ok := stale(h.Observation); ok {
+				if hosts == nil {
+					hosts = append([]cephstatus.HostOKToStop(nil), st.OKToStop.Hosts...)
+				}
+				hosts[i] = cephstatus.HostOKToStop{
+					Observation: o,
+					Host:        h.Host,
+					OSDs:        h.OSDs,
+					AffectedPGs: []string{},
+				}
+			}
+		}
+		if hosts != nil {
+			st.OKToStop.Hosts = hosts
+		}
 	}
 	return st
 }
