@@ -191,6 +191,7 @@ type recordingCephStatus struct {
 func (r recordingCephStatus) Fetch(ctx context.Context) (*cephstatus.Status, error) {
 	st, err := r.inner.Fetch(ctx)
 	if st != nil {
+		r.rec.taint(st.FSID)
 		r.rec.taintAlways(
 			st.Cycle.Error,
 			st.Health.Error,

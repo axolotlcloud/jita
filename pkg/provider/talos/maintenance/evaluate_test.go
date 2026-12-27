@@ -208,9 +208,9 @@ func healthyCephStatus() *cephstatus.Status {
 			Observation: obs,
 			ServedBy:    served,
 			Hosts: []cephstatus.HostOKToStop{
-				{Host: "cp-1", OSDs: []int64{0, 1}, OKToStop: true, NumOKPGs: 129, NumNotOKPGs: 0, AffectedPGs: []string{}},
-				{Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: true, NumOKPGs: 129, NumNotOKPGs: 0, AffectedPGs: []string{}},
-				{Host: "cp-3", OSDs: []int64{4, 5}, OKToStop: true, NumOKPGs: 129, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Observation: obs, Host: "cp-1", OSDs: []int64{0, 1}, OKToStop: true, NumOKPGs: 129, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Observation: obs, Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: true, NumOKPGs: 129, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Observation: obs, Host: "cp-3", OSDs: []int64{4, 5}, OKToStop: true, NumOKPGs: 129, NumNotOKPGs: 0, AffectedPGs: []string{}},
 			},
 		},
 	}
@@ -533,6 +533,7 @@ func healthyObjects() []client.Object {
 		func() *unstructured.Unstructured {
 			u := uobj(gvkCephCluster, "rook-ceph", "rook-ceph", map[string]any{"status": map[string]any{"ceph": map[string]any{
 				"health": "HEALTH_OK", "lastChecked": testNow.Add(-time.Minute).Format(time.RFC3339),
+				"fsid": "98a10143-7de9-4cbb-984d-36974683e515",
 			}}})
 			u.SetUID(types.UID("cephcluster-uid"))
 			return u
@@ -560,7 +561,12 @@ func healthyObjects() []client.Object {
 		bgpConfig("cp-1"), bgpConfig("cp-2"), bgpConfig("cp-3"),
 		// A workload on the target with a PDB that allows a disruption.
 		readyPod("app", "web-1", "cp-2", map[string]string{"app": "web"}, ctrlOwner("ReplicaSet", "web-abc")),
-		readyPod("rook-ceph", "rook-ceph-osd-2-x", "cp-2", map[string]string{"app": "rook-ceph-osd"}, ctrlOwner("ReplicaSet", "osd-2")),
+		readyPod("rook-ceph", "rook-ceph-osd-0-x", "cp-1", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "0"}, ctrlOwner("ReplicaSet", "osd-0")),
+		readyPod("rook-ceph", "rook-ceph-osd-1-x", "cp-1", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "1"}, ctrlOwner("ReplicaSet", "osd-1")),
+		readyPod("rook-ceph", "rook-ceph-osd-2-x", "cp-2", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "2"}, ctrlOwner("ReplicaSet", "osd-2")),
+		readyPod("rook-ceph", "rook-ceph-osd-3-x", "cp-2", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "3"}, ctrlOwner("ReplicaSet", "osd-3")),
+		readyPod("rook-ceph", "rook-ceph-osd-4-x", "cp-3", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "4"}, ctrlOwner("ReplicaSet", "osd-4")),
+		readyPod("rook-ceph", "rook-ceph-osd-5-x", "cp-3", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "5"}, ctrlOwner("ReplicaSet", "osd-5")),
 		readyPod("rook-ceph", "rook-ceph-mon-a-x", "cp-1", map[string]string{"app": "rook-ceph-mon", "mon": "a"}, ctrlOwner("ReplicaSet", "mon-a")),
 		readyPod("rook-ceph", "rook-ceph-mon-b-x", "cp-2", map[string]string{"app": "rook-ceph-mon", "mon": "b"}, ctrlOwner("ReplicaSet", "mon-b")),
 		readyPod("rook-ceph", "rook-ceph-mon-c-x", "cp-3", map[string]string{"app": "rook-ceph-mon", "mon": "c"}, ctrlOwner("ReplicaSet", "mon-c")),
@@ -795,8 +801,8 @@ func TestEvaluateHealthyClusterPassesEveryPredicate(t *testing.T) {
 			t.Fatalf("query %d (%s) used time %v, want common evalTime %v", i, f.prom.queries[i], qt, testNow)
 		}
 	}
-	// Workloads on cp-2: coredns-2 + web-1 = 2; Rook: osd-2 + mon-b = 2; DaemonSets: cilium + istio-cni + ztunnel = 3; Mirror: kube-apiserver = 1.
-	if st.Pods == nil || st.Pods.Workloads != 2 || st.Pods.Rook != 2 || st.Pods.DaemonSets != 3 || st.Pods.Mirror != 1 {
+	// Workloads on cp-2: coredns-2 + web-1 = 2; Rook: osd-2 + osd-3 + mon-b = 3; DaemonSets: cilium + istio-cni + ztunnel = 3; Mirror: kube-apiserver = 1.
+	if st.Pods == nil || st.Pods.Workloads != 2 || st.Pods.Rook != 3 || st.Pods.DaemonSets != 3 || st.Pods.Mirror != 1 {
 		t.Fatalf("pod summary = %+v", st.Pods)
 	}
 	expectGate(t, st, pre, "ceph-balancer", v1alpha1.TalosGateUnknown, "manual verification required")

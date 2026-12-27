@@ -1560,15 +1560,38 @@ func gateCephPools(s *snapshot) outcome {
 	if st == nil {
 		return unknown(errors.New("read-only Ceph actuator returned no status"))
 	}
+	cluster, err := liveCephCluster(s)
+	if err != nil {
+		return unknown(fmt.Errorf("cannot verify CephCluster %s/%s FSID: %w", ns, s.cfg.Ceph.Cluster, err))
+	}
+	clusterFSID, _, _ := nestedString(cluster.Object, "status", "ceph", "fsid")
+	clusterFSID = strings.TrimSpace(clusterFSID)
+	if clusterFSID == "" {
+		return unknown(fmt.Errorf("CephCluster %s/%s status.ceph.fsid is empty", ns, s.cfg.Ceph.Cluster))
+	}
+	if st.FSID == "" || st.FSID != clusterFSID {
+		return unknown(fmt.Errorf("read-only Ceph actuator FSID %q disagrees with CephCluster %s/%s status.ceph.fsid %q", st.FSID, ns, s.cfg.Ceph.Cluster, clusterFSID))
+	}
 	cephMaxAge := min(s.cfg.MaxSampleAge.Duration, 30*time.Second)
 	if st.MaxAgeSeconds > 0 {
 		if d := time.Duration(st.MaxAgeSeconds) * time.Second; d < cephMaxAge {
 			cephMaxAge = d
 		}
 	}
-	for _, obs := range []cephstatus.Observation{st.OSDMap.Observation, st.PGs.Observation, st.OKToStop.Observation} {
+	for _, obs := range []cephstatus.Observation{st.OSDMap.Observation, st.PGs.Observation} {
 		if obs.Error == "" && !obs.ObservedAt.IsZero() {
 			s.noteInput(obs.ObservedAt, cephMaxAge)
+		}
+	}
+	if st.OKToStop.Error == "" {
+		if !st.OKToStop.ObservedAt.IsZero() {
+			s.noteInput(st.OKToStop.ObservedAt, cephMaxAge)
+		}
+		for i := range st.OKToStop.Hosts {
+			if h := &st.OKToStop.Hosts[i]; h.Host == target.Name && h.Error == "" && !h.ObservedAt.IsZero() {
+				s.noteInput(h.ObservedAt, cephMaxAge)
+				break
+			}
 		}
 	}
 	if st.OSDMap.Error == "" {
@@ -1601,6 +1624,35 @@ func gateCephPools(s *snapshot) outcome {
 	slices.Sort(wantOSDs)
 	if !slices.Equal(liveHostOSDs, wantOSDs) {
 		return unknown(fmt.Errorf("CRUSH host %s has OSDs %v at epoch %d, but ceph.osds expects %v", target.Name, liveHostOSDs, st.OSDMap.Epoch, wantOSDs))
+	}
+	pods, err := s.Pods()
+	if err != nil {
+		return unknown(err)
+	}
+	var podOSDs []int64
+	podOSDSeen := map[int64]bool{}
+	for i := range pods {
+		p := &pods[i]
+		if p.Namespace != ns || p.Spec.NodeName != target.Name || isTerminated(p) || !p.DeletionTimestamp.IsZero() || p.Labels["app"] != "rook-ceph-osd" {
+			continue
+		}
+		rawID, ok := p.Labels["ceph-osd-id"]
+		if !ok || strings.TrimSpace(rawID) == "" {
+			return unknown(fmt.Errorf("rook-ceph-osd Pod %s/%s on %s is missing ceph-osd-id label", p.Namespace, p.Name, target.Name))
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(rawID), 10, 64)
+		if err != nil || id < 0 {
+			return unknown(fmt.Errorf("rook-ceph-osd Pod %s/%s on %s has invalid ceph-osd-id label %q", p.Namespace, p.Name, target.Name, rawID))
+		}
+		if podOSDSeen[id] {
+			return unknown(fmt.Errorf("duplicate non-terminating rook-ceph-osd Pod for osd.%d on %s", id, target.Name))
+		}
+		podOSDSeen[id] = true
+		podOSDs = append(podOSDs, id)
+	}
+	slices.Sort(podOSDs)
+	if !slices.Equal(liveHostOSDs, podOSDs) {
+		return unknown(fmt.Errorf("CRUSH host %s has OSDs %v at epoch %d, but non-terminating rook-ceph-osd Pods on %s report %v", target.Name, liveHostOSDs, st.OSDMap.Epoch, target.Name, podOSDs))
 	}
 	return pass("%d Rook pools verified replicated size %d / host failure domain; %s", count, size, res.Message)
 }

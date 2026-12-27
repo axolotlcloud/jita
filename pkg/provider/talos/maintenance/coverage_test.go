@@ -365,7 +365,7 @@ func TestRookPDBGateRequiresLiveOwnershipAndOSDSelector(t *testing.T) {
 	t.Run("valid default owned by live CephCluster", func(t *testing.T) {
 		f := newFixture()
 		expectGate(t, f.run(t), pre, "rook-pdbs", v1alpha1.TalosGatePass, "controlled by live CephCluster rook-ceph")
-		expectGate(t, f.run(t), restore, "rook-pdbs", v1alpha1.TalosGatePass, "covers all 1 observed OSD Pods")
+		expectGate(t, f.run(t), restore, "rook-pdbs", v1alpha1.TalosGatePass, "covers all 6 observed OSD Pods")
 	})
 	t.Run("leftover budget from a replaced CephCluster", func(t *testing.T) {
 		f := newFixture()

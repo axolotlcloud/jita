@@ -8,6 +8,10 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/pkg/cephstatus"
 )
@@ -34,7 +38,9 @@ func TestGateCephPoolsWithActuatorOKToStop(t *testing.T) {
 	t.Run("evaluates against the specific target node at PreDisruption time", func(t *testing.T) {
 		// cp-2 fails ok-to-stop, while cp-1 passes.
 		f := newFixture()
+		hostObs := f.cephStatus.st.OKToStop.Observation
 		f.cephStatus.st.OKToStop.Hosts[1] = cephstatus.HostOKToStop{
+			Observation: hostObs,
 			Host:        "cp-2",
 			OSDs:        []int64{2, 3},
 			OKToStop:    false,
@@ -83,10 +89,10 @@ func TestGateCephPoolsWithActuatorOKToStop(t *testing.T) {
 	t.Run("fails closed when ok-to-stop reports host error (e.g. malformed output or EAGAIN) and scrubs remote error text", func(t *testing.T) {
 		f := newFixture()
 		f.cephStatus.st.OKToStop.Hosts[1] = cephstatus.HostOKToStop{
+			Observation: cephstatus.Observation{Error: "osd ok-to-stop: decode: unexpected EOF secret-payload-99"},
 			Host:        "cp-2",
 			OSDs:        []int64{2, 3},
 			AffectedPGs: []string{},
-			Error:       "osd ok-to-stop: decode: unexpected EOF secret-payload-99",
 		}
 		g := gateOf(t, f.run(t), pre, "ceph-pools")
 		if g.Result != v1alpha1.TalosGateUnknown {
@@ -132,6 +138,67 @@ func TestGateCephPoolsWithActuatorOKToStop(t *testing.T) {
 		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateUnknown, "disagrees with")
 	})
 
+	t.Run("fails closed when CRUSH host OSDs disagree with rook-ceph-osd Pods on target node", func(t *testing.T) {
+		f := newFixture()
+		for i, o := range f.objs {
+			if p, ok := o.(*corev1.Pod); ok && p.Namespace == "rook-ceph" && p.Name == "rook-ceph-osd-3-x" {
+				f.objs = append(f.objs[:i], f.objs[i+1:]...)
+				break
+			}
+		}
+		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateUnknown, "non-terminating rook-ceph-osd Pods on cp-2 report [2]")
+	})
+
+	t.Run("ignores terminating rook-ceph-osd Pod when cross-checking target node OSDs", func(t *testing.T) {
+		f := newFixture()
+		term := readyPod("rook-ceph", "rook-ceph-osd-9-old", "cp-2", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "9"}, ctrlOwner("ReplicaSet", "osd-9"))
+		now := metav1.NewTime(testNow.Add(-time.Minute))
+		term.DeletionTimestamp = &now
+		term.Finalizers = []string{"test/terminating"}
+		f.objs = append(f.objs, term)
+		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGatePass, "osd ok-to-stop passed for host cp-2")
+	})
+
+	t.Run("fails closed when a rook-ceph-osd Pod on target node is missing ceph-osd-id", func(t *testing.T) {
+		f := newFixture()
+		for _, o := range f.objs {
+			if p, ok := o.(*corev1.Pod); ok && p.Namespace == "rook-ceph" && p.Name == "rook-ceph-osd-2-x" {
+				delete(p.Labels, "ceph-osd-id")
+			}
+		}
+		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateUnknown, "missing ceph-osd-id label")
+	})
+
+	t.Run("fails closed when actuator FSID disagrees with CephCluster status.ceph.fsid", func(t *testing.T) {
+		f := newFixture()
+		f.cephStatus.st.FSID = "11111111-2222-3333-4444-555555555555"
+		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateUnknown, "disagrees with CephCluster rook-ceph/rook-ceph status.ceph.fsid")
+	})
+
+	t.Run("fails closed when CephCluster status.ceph.fsid is empty", func(t *testing.T) {
+		f := newFixture()
+		for _, o := range f.objs {
+			if u, ok := o.(*unstructured.Unstructured); ok && u.GroupVersionKind() == gvkCephCluster {
+				_ = unstructured.SetNestedField(u.Object, "", "status", "ceph", "fsid")
+			}
+		}
+		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateUnknown, "status.ceph.fsid is empty")
+	})
+
+	t.Run("target host ok-to-stop observation timestamp caps validUntil", func(t *testing.T) {
+		f := newFixture()
+		// Target host cp-2 observed 25s ago with 30s maxAge -> validUntil must be <= testNow + 5s,
+		// even though st.OKToStop.Observation (from a later host in the loop) was 5s ago.
+		hostOld := cephstatus.Observation{StartedAt: testNow.Add(-26 * time.Second), ObservedAt: testNow.Add(-25 * time.Second)}
+		f.cephStatus.st.OKToStop.Hosts[1].Observation = hostOld
+		st := f.run(t)
+		expectGate(t, st, pre, "ceph-pools", v1alpha1.TalosGatePass, "")
+		wantMax := testNow.Add(5 * time.Second)
+		if st.ValidUntil == nil || st.ValidUntil.After(wantMax) {
+			t.Fatalf("ValidUntil = %v, want <= %v", st.ValidUntil, wantMax)
+		}
+	})
+
 	t.Run("actuator observation timestamp caps validUntil", func(t *testing.T) {
 		f := newFixture()
 		// Actuator observed 20s ago with 30s maxAge -> validUntil must be <= testNow + 10s
@@ -141,6 +208,9 @@ func TestGateCephPoolsWithActuatorOKToStop(t *testing.T) {
 		f.cephStatus.st.PGs.Observation = oldObs
 		f.cephStatus.st.PGs.PGMapStamp = oldObs.ObservedAt.Add(-time.Second)
 		f.cephStatus.st.OKToStop.Observation = oldObs
+		for i := range f.cephStatus.st.OKToStop.Hosts {
+			f.cephStatus.st.OKToStop.Hosts[i].Observation = oldObs
+		}
 		st := f.run(t)
 		expectGate(t, st, pre, "ceph-pools", v1alpha1.TalosGatePass, "")
 		wantMax := testNow.Add(10 * time.Second)
