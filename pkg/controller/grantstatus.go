@@ -146,7 +146,7 @@ func (r *GrantStatusReconciler) autoApproveCondition(
 	}
 	if err := validator.ValidateAutoApprove(ctx, g); err != nil {
 		cond.Reason = "AutoApproveRefused"
-		cond.Message = err.Error()
+		cond.Message = redact.Message("autoApprove refused", g.Name, err)
 		return cond
 	}
 	if accepted.Status != metav1.ConditionTrue {

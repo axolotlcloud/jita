@@ -137,8 +137,8 @@ func (p *Provider) ValidateAutoApprove(_ context.Context, grant v1alpha1.Catalog
 	if cfg, err := parseConfig(grant); err == nil {
 		role = cfg.clusterRole
 	}
-	return fmt.Errorf("autoApprove refused: kubernetes grant %q binds ClusterRole %q, whose rules can change after validation and whose read verbs can still run commands (get on pods/exec), so it can't be proven read-only",
-		grant.Name, role)
+	return fmt.Errorf("autoApprove refused: kubernetes grant %q binds ClusterRole %q, whose rules can change after validation and whose read verbs can still run commands (get on pods/exec), so it can't be proven read-only: %w",
+		grant.Name, role, ErrAutoApproveRefused)
 }
 
 func (p *Provider) Validate(ctx context.Context, req *v1alpha1.AccessRequest, grant v1alpha1.CatalogGrant) error {

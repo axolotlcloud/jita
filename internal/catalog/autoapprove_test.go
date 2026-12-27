@@ -93,7 +93,9 @@ func TestAutoApproveAccepted(t *testing.T) {
 	if ok, msg := AutoApproveAccepted(ap("cat", 4, metav1.ConditionTrue), grant, ac); !ok {
 		t.Fatalf("current True condition not accepted: %s", msg)
 	}
-	if ok, msg := AutoApproveAccepted(ap("cat", 4, metav1.ConditionFalse), grant, ac); ok || msg != "refused for a reason" {
+	refused := ap("cat", 4, metav1.ConditionFalse)
+	refused.Status.Grants[0].Conditions[1].Message = "persisted secret-canary"
+	if ok, msg := AutoApproveAccepted(refused, grant, ac); ok || msg != `access provider "talos" refused autoApprove for grant "talos-cluster-reader"` {
 		t.Fatalf("False condition = %v %q", ok, msg)
 	}
 	if ok, _ := AutoApproveAccepted(ap("cat", 3, metav1.ConditionTrue), grant, ac); ok {

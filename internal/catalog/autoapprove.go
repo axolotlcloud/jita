@@ -93,7 +93,7 @@ func AutoApproveAccepted(ap *v1alpha1.AccessProvider, grant v1alpha1.CatalogGran
 				return false, fmt.Sprintf("access provider %q validated autoApprove for catalog generation %d, waiting for generation %d", grant.Provider, c.ObservedGeneration, ac.Generation)
 			}
 			if c.Status != "True" {
-				return false, c.Message
+				return false, fmt.Sprintf("access provider %q refused autoApprove for grant %q", grant.Provider, grant.Name)
 			}
 			return true, ""
 		}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
+	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider"
 )
 
@@ -38,8 +39,12 @@ func (r *AccessRequestReconciler) autoApproval(
 		return nil
 	}
 	logger := log.FromContext(ctx).WithValues("grant", grant.Name)
-	skip := func(why string) *v1alpha1.Approval {
-		logger.V(1).Info("not approving automatically", "why", why)
+	skip := func(reason string) *v1alpha1.Approval {
+		logger.V(1).Info("not approving automatically", "reason", reason)
+		return nil
+	}
+	skipErr := func(reason string, err error) *v1alpha1.Approval {
+		logger.V(1).Info("not approving automatically", "reason", reason, "error", err)
 		return nil
 	}
 	switch {
@@ -53,11 +58,11 @@ func (r *AccessRequestReconciler) autoApproval(
 		return skip("request is break-glass, evidence-bound, or already provisioned")
 	}
 	if err := catalog.CheckAutoApproveLimits(grant, ar.Spec); err != nil {
-		return skip(err.Error())
+		return skipErr("auto-approval limits", err)
 	}
 	validated, err := catalog.ValidateRequest(ar.Spec, ac, ap)
 	if err != nil {
-		return skip(err.Error())
+		return skipErr("AccessCatalog validation", err)
 	}
 	if ok, msg := catalog.AutoApproveAccepted(ap, grant, ac); !ok {
 		return skip(msg)
@@ -67,7 +72,7 @@ func (r *AccessRequestReconciler) autoApproval(
 		return skip("provider can't prove grants read-only")
 	}
 	if err := validator.ValidateAutoApprove(ctx, grant); err != nil {
-		return skip(err.Error())
+		return skipErr("auto-approve validation", err)
 	}
 	now := r.now()
 	if !now.Before(r.pendingDeadline(ar)) {
@@ -75,7 +80,7 @@ func (r *AccessRequestReconciler) autoApproval(
 	}
 	binding, err := bindAutoApproval(ac, ap, ar, validated.Grant, validated.Duration)
 	if err != nil {
-		return skip(err.Error())
+		return skipErr("automatic approval binding", err)
 	}
 	return &v1alpha1.Approval{
 		By:         v1alpha1.AutoApproveBy,
@@ -147,7 +152,7 @@ func (r *AccessRequestReconciler) checkAutoApproval(
 		return false, fmt.Sprintf("grant %q is now fulfilled by provider %q", grant.Name, grant.Provider), nil
 	}
 	if err := catalog.CheckAutoApproveLimits(grant, ar.Spec); err != nil {
-		return false, err.Error(), nil
+		return false, redact.Policy("auto-approval limits", grant.Name, err), nil
 	}
 	if ar.Status.Provider != "" || ar.Status.GrantedAt != nil || ar.Status.ExpiresAt != nil {
 		if msg, ok := r.checkExpiry(ar, grant.AutoApprove.MaxDuration.Duration); !ok {
@@ -180,17 +185,17 @@ func (r *AccessRequestReconciler) checkAutoApproval(
 	}
 	validated, err := catalog.ValidateRequest(ar.Spec, ac, ap)
 	if err != nil {
-		return false, err.Error(), nil
+		return false, redact.Policy("AccessCatalog validation", "", err), nil
 	}
 	binding, err := bindAutoApproval(ac, ap, ar, validated.Grant, validated.Duration)
 	if err != nil {
-		return false, err.Error(), nil
+		return false, redact.Message("automatic approval binding", grant.Name, err), nil
 	}
 	if *rec.Automatic != *binding {
 		return false, "automatic approval's duration, grant configuration or provider registration changed", nil
 	}
 	if err := validator.ValidateAutoApprove(ctx, grant); err != nil {
-		return false, err.Error(), nil
+		return false, redact.Message("autoApprove refused", grant.Name, err), nil
 	}
 	return true, "", nil
 }

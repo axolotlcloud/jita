@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -24,57 +25,71 @@ const (
 	readerProbeVersion = "v1.11.6"
 )
 
+// Refusal sentinels have fixed text, so their text is safe to publish.
+var (
+	ErrAutoApproveNoOptIn    = errors.New("grant does not set autoApprove")
+	ErrAutoApproveConfig     = errors.New("grant configuration is invalid")
+	ErrAutoApproveTarget     = errors.New("grant must explicitly set target: None")
+	ErrAutoApproveMode       = errors.New("grant must use cert mode with the read-only os:reader role")
+	ErrAutoApproveBreakGlass = errors.New("break-glass grants are not read-only")
+	ErrAutoApproveRoles      = errors.New("grant roles must be exactly [os:reader]")
+	ErrAutoApproveConfigKey  = errors.New("grant configuration has an unsupported, null, or duplicate key")
+	ErrAutoApproveNoReader   = errors.New("no Kubernetes reader for the probe signing CA")
+	ErrAutoApproveCA         = errors.New("could not load the probe signing CA")
+	ErrAutoApproveProbe      = errors.New("read-only probe failed")
+)
+
 func (p *Provider) ValidateAutoApprove(ctx context.Context, grant v1alpha1.CatalogGrant) error {
 	cfg, err := autoApproveConfig(grant)
 	if err != nil {
-		return fmt.Errorf("autoApprove refused: %w", err)
+		return err
 	}
 	if p.reader() == nil {
-		return fmt.Errorf("autoApprove refused: no Kubernetes reader for the probe signing CA")
+		return fmt.Errorf("autoApprove refused: no Kubernetes reader for the probe signing CA: %w", ErrAutoApproveNoReader)
 	}
 	ctx, cancel := context.WithTimeout(ctx, readerProbeTimeout)
 	defer cancel()
 	ca, err := p.loadCA(ctx)
 	if err != nil {
-		return fmt.Errorf("autoApprove refused: load probe signing CA: %w", err)
+		return fmt.Errorf("autoApprove refused: load probe signing CA: %w: %w", err, ErrAutoApproveCA)
 	}
 	if err := p.verifyReaderRBAC(ctx, grant, cfg, ca); err != nil {
-		return fmt.Errorf("autoApprove refused: %w", err)
+		return fmt.Errorf("autoApprove refused: %w: %w", err, ErrAutoApproveProbe)
 	}
 	return nil
 }
 
 func autoApproveConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
 	if grant.AutoApprove == nil {
-		return GrantConfig{}, fmt.Errorf("grant %q does not set autoApprove", grant.Name)
+		return GrantConfig{}, fmt.Errorf("autoApprove refused: grant %q does not set autoApprove: %w", grant.Name, ErrAutoApproveNoOptIn)
 	}
 	cfg, err := parseConfig(grant)
 	if err != nil {
-		return GrantConfig{}, err
+		return GrantConfig{}, fmt.Errorf("autoApprove refused: %w: %w", ErrAutoApproveConfig, err)
 	}
 	if err := autoApproveRefusal(grant.Name, cfg); err != nil {
 		return GrantConfig{}, err
 	}
 	if grant.Target != v1alpha1.TargetNone {
-		return GrantConfig{}, fmt.Errorf("grant %q must explicitly set target: None for cluster-wide auto-approval", grant.Name)
+		return GrantConfig{}, fmt.Errorf("autoApprove refused: grant %q must explicitly set target: None for cluster-wide auto-approval: %w", grant.Name, ErrAutoApproveTarget)
 	}
 	var raw map[string]any
 	if strict, err := kjson.UnmarshalStrict(grant.Config.Raw, &raw); err != nil || len(strict) != 0 {
-		return GrantConfig{}, fmt.Errorf("grant %q has invalid or duplicate auto-approval config keys", grant.Name)
+		return GrantConfig{}, fmt.Errorf("autoApprove refused: grant %q has invalid or duplicate auto-approval config keys: %w", grant.Name, ErrAutoApproveConfigKey)
 	}
 	// Keep this exact key set in sync with autoApproveGrantOK in the VAP.
 	for key, val := range raw {
 		switch key {
 		case "mode", "roles", "endpoints", "contextName", "serverCA":
 		default:
-			return GrantConfig{}, fmt.Errorf("grant %q has unsupported auto-approval config key %q", grant.Name, key)
+			return GrantConfig{}, fmt.Errorf("autoApprove refused: grant %q has unsupported auto-approval config key %q: %w", grant.Name, key, ErrAutoApproveConfigKey)
 		}
 		if val == nil {
-			return GrantConfig{}, fmt.Errorf("grant %q has null auto-approval config key %q", grant.Name, key)
+			return GrantConfig{}, fmt.Errorf("autoApprove refused: grant %q has null auto-approval config key %q: %w", grant.Name, key, ErrAutoApproveConfigKey)
 		}
 	}
 	if _, explicit := raw["mode"]; explicit && cfg.Mode != ModeCert {
-		return GrantConfig{}, fmt.Errorf("grant %q must omit config.mode or set it to %q", grant.Name, ModeCert)
+		return GrantConfig{}, fmt.Errorf("autoApprove refused: grant %q must omit config.mode or set it to %q: %w", grant.Name, ModeCert, ErrAutoApproveMode)
 	}
 	return cfg, nil
 }
@@ -83,15 +98,15 @@ func autoApproveConfig(grant v1alpha1.CatalogGrant) (GrantConfig, error) {
 // role rules, so relaxing those rules can't widen auto-approval.
 func autoApproveRefusal(grantName string, cfg GrantConfig) error {
 	if mode := cfg.EffectiveMode(); mode != ModeCert {
-		return fmt.Errorf("autoApprove refused: grant %q uses mode %q; only mode %q grants with roles [%s] are read-only",
-			grantName, mode, ModeCert, RoleReader)
+		return fmt.Errorf("autoApprove refused: grant %q uses mode %q; only mode %q grants with roles [%s] are read-only: %w",
+			grantName, mode, ModeCert, RoleReader, ErrAutoApproveMode)
 	}
 	if cfg.BreakGlass {
-		return fmt.Errorf("autoApprove refused: grant %q is BREAK-GLASS", grantName)
+		return fmt.Errorf("autoApprove refused: grant %q is BREAK-GLASS: %w", grantName, ErrAutoApproveBreakGlass)
 	}
 	if !slices.Equal(cfg.Roles, []string{RoleReader}) {
-		return fmt.Errorf("autoApprove refused: grant %q has roles %v; only exactly [%s] is read-only",
-			grantName, cfg.Roles, RoleReader)
+		return fmt.Errorf("autoApprove refused: grant %q has roles %v; only exactly [%s] is read-only: %w",
+			grantName, cfg.Roles, RoleReader, ErrAutoApproveRoles)
 	}
 	return nil
 }
