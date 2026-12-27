@@ -453,6 +453,8 @@ func (c recordingClient) EtcdSnapshot(ctx context.Context, endpoint string, dst 
 	return n, c.rec.record(err)
 }
 
+// ReadConfigPatchEvidence doesn't record its error: the live client's errors
+// are jita's fixed step and gRPC code, and recording one would withhold it.
 func (c recordingClient) ReadConfigPatchEvidence(ctx context.Context, endpoint string, gate func(context.Context) error) (ConfigPatchEvidence, error) {
 	ev, err := c.inner.ReadConfigPatchEvidence(ctx, endpoint, gate)
 	if err == nil {
