@@ -1083,6 +1083,12 @@ func (r *Reconciler) reconcileWrite(ctx context.Context, loaded *v1alpha1.TalosU
 		return ctrl.Result{}, nil
 	}
 
+	if u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning {
+		if handled, res, err := r.finishFromDurableRecord(ctx, &u); handled {
+			return res, err
+		}
+	}
+
 	var persistedGrantExp, persistedStepExp time.Time
 	var persistedStepTimeoutMsg string
 	if u.Status.Phase == v1alpha1.TalosUpgradePhaseRunning {
@@ -1715,19 +1721,25 @@ func (r *Reconciler) markDeletingTerminal(ctx context.Context, u *v1alpha1.Talos
 	return nil
 }
 
-func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
-	var list v1alpha1.TalosUpgradeList
+// listUpgrades lists every TalosUpgrade this controller serves: the whole
+// cluster, or UpgradeNamespace when it's set.
+func (r *Reconciler) listUpgrades(ctx context.Context, list *v1alpha1.TalosUpgradeList) error {
 	var listOpts []client.ListOption
 	if r.UpgradeNamespace != "" {
 		listOpts = append(listOpts, client.InNamespace(r.UpgradeNamespace))
 	}
-	if err := r.reader().List(ctx, &list, listOpts...); err != nil {
+	return r.reader().List(ctx, list, listOpts...)
+}
+
+func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.TalosUpgrade) error {
+	var list v1alpha1.TalosUpgradeList
+	if err := r.listUpgrades(ctx, &list); err != nil {
 		return fmt.Errorf("list TalosUpgrades for mutual exclusion: %w", err)
 	}
 
 	for i := range list.Items {
 		other := &list.Items[i]
-		if other.UID == u.UID || other.Spec.Operation == v1alpha1.TalosOperationClearFence || isMaintenanceCheck(other) {
+		if other.UID == u.UID || exclusionExempt(other) {
 			continue
 		}
 		if other.Spec.Operation == v1alpha1.TalosOperationEtcdSnapshot && controllerutil.ContainsFinalizer(other, TalosUpgradeFinalizer) {
@@ -1756,6 +1768,15 @@ func (r *Reconciler) checkMutualExclusion(ctx context.Context, u *v1alpha1.Talos
 		return r.checkMaintenanceCordons(ctx, u)
 	}
 	return nil
+}
+
+// exclusionExempt reports whether mutual exclusion lets other run alongside
+// any run, in any phase: a ClearFence never calls a mutating Talos RPC, and a
+// maintenance check only reads. The post-uncordon hold reads exactly the runs
+// mutual exclusion doesn't wait for (see previousCordon), so a run is always
+// seen by one of the two.
+func exclusionExempt(other *v1alpha1.TalosUpgrade) bool {
+	return other.Spec.Operation == v1alpha1.TalosOperationClearFence || isMaintenanceCheck(other)
 }
 
 // disruptsNodes reports whether u reboots, upgrades, or restarts node or
@@ -2310,6 +2331,11 @@ func resumeRemaining(now, waitDeadline, grantExpiry time.Time) time.Duration {
 	return remaining
 }
 
+// failIfResumeWaitDeadlinePrecededExpiry decides the terminal label when a
+// stored grant expiry is found elapsed while a dispatched node awaits
+// verification: Failed if the node's wait deadline came first, otherwise
+// Cancelled (not handled here). Durable records were already applied by
+// finishFromDurableRecord.
 func (r *Reconciler) failIfResumeWaitDeadlinePrecededExpiry(
 	ctx context.Context,
 	u *v1alpha1.TalosUpgrade,
@@ -2351,6 +2377,79 @@ func (r *Reconciler) failIfResumeWaitDeadlinePrecededExpiry(
 		return true, ctrl.Result{}, fErr
 	}
 	return true, ctrl.Result{}, nil
+}
+
+// finishFromDurableRecord ends a Running run whose outcome is already
+// recorded, before any clock decides it, so a restart can't change the
+// label. In order:
+//   - a dispatched node whose verification durably failed: Failed, with that
+//     node's message, and the node is never polled again;
+//   - an explicit end recorded on the bound AccessRequest (deleted, revoked,
+//     released, or release requested while still Granted): Cancelled.
+//
+// The fence and the cordon stay either way. Natural expiry and step budgets
+// are left to the clocks: they have timestamps, explicit ends mostly don't.
+func (r *Reconciler) finishFromDurableRecord(ctx context.Context, u *v1alpha1.TalosUpgrade) (bool, ctrl.Result, error) {
+	var phase v1alpha1.TalosUpgradePhase
+	var msg string
+	if idx, failed := talos.FailedResumeVerificationNode(u); failed {
+		// The stored node message stays where it is: a message stored
+		// before this Reconcile is never republished (see
+		// terminalFailureText).
+		phase = v1alpha1.TalosUpgradePhaseFailed
+		msg = fmt.Sprintf("verification of dispatched node %s failed before the run's terminal write; status.nodes keeps its reason; refusing to replay the operation", u.Status.Nodes[idx].Name)
+	} else if ended, why, err := r.requestEndedExplicitly(ctx, u); err != nil {
+		// Unknown: the clocks decide, and every label keeps the fence and
+		// the cordon. A stuck read must not hold off a budget stop.
+		log.FromContext(ctx).Info("could not read the AccessRequest for a durable end; leaving the outcome to the clocks", "error", err.Error())
+	} else if ended {
+		phase, msg = v1alpha1.TalosUpgradePhaseCancelled, cancelledText(ctx, u, fmt.Errorf("%w: %s", errRequestCancelled, why))
+	}
+	if phase == "" {
+		return false, ctrl.Result{}, nil
+	}
+	if isNodeMaintenance(u) {
+		nmNode(u).Message = truncateNodeMessage(formatNodeMaintenanceTerminal(u, msg))
+	}
+	log.FromContext(ctx).Info("finishing TalosUpgrade from its durable record", "phase", phase, "reason", msg)
+	if err := r.finishTerminal(ctx, u, phase, msg); err != nil {
+		if errors.Is(err, errStaleStatusWrite) {
+			return true, ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		}
+		return true, ctrl.Result{}, err
+	}
+	return true, ctrl.Result{}, nil
+}
+
+// requestEndedExplicitly reports whether u's bound AccessRequest durably
+// records an explicit end, with what it records. After a restart the
+// in-memory cancellation is gone, and the request is what records it. No
+// code deletes an AccessRequest on its own, so a missing or replaced one was
+// deleted. A release requested after the request left Granted doesn't
+// count, as the AccessRequest controller doesn't honor it either.
+func (r *Reconciler) requestEndedExplicitly(ctx context.Context, u *v1alpha1.TalosUpgrade) (bool, string, error) {
+	if u.Status.AccessRequestName == "" {
+		return false, "", nil
+	}
+	ref := u.Namespace + "/" + u.Status.AccessRequestName
+	readCtx, cancel := context.WithTimeout(reconcileParentCtx(ctx), statusPersistTimeout)
+	defer cancel()
+	var ar v1alpha1.AccessRequest
+	if err := r.reader().Get(readCtx, types.NamespacedName{Namespace: u.Namespace, Name: u.Status.AccessRequestName}, &ar); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, fmt.Sprintf("AccessRequest %s was deleted", ref), nil
+		}
+		return false, "", fmt.Errorf("read AccessRequest %s: %w", ref, err)
+	}
+	switch {
+	case ar.UID != u.Status.AccessRequestUID || !ar.DeletionTimestamp.IsZero():
+		return true, fmt.Sprintf("AccessRequest %s was deleted", ref), nil
+	case ar.Status.Phase == v1alpha1.PhaseRevoked:
+		return true, fmt.Sprintf("AccessRequest %s was revoked", ref), nil
+	case ar.Status.Phase == v1alpha1.PhaseReleased, ar.Status.Phase == v1alpha1.PhaseGranted && ar.Spec.Released:
+		return true, fmt.Sprintf("AccessRequest %s was released", ref), nil
+	}
+	return false, "", nil
 }
 
 // resumeOrFailDispatchedNode handles a node whose DispatchedAt fence is already
@@ -3541,16 +3640,27 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 				ClearedAt:         clearedAt,
 			}
 		}
-		if !target.Status.Phase.IsTerminal() {
-			msg := fmt.Sprintf("dispatch fence cleared by ClearFence %s/%s", u.Namespace, u.Name)
-			if isNodeMaintenance(&target) && nodeMaintenanceStarted(&target) {
-				step := v1alpha1.TalosNodeMaintenanceStepPending
-				if nm := target.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 {
-					step = nm.Nodes[0].Step
-				}
-				msg = fmt.Sprintf("stopped at step %s: dispatch fence cleared; the node may still be cordoned; verify its health, uncordon it by hand if still cordoned, and remove annotation %s if present to unlock other disruptions; reason: %s",
-					step, v1alpha1.TalosMaintenanceCordonAnnotation, msg)
+		msg := fmt.Sprintf("dispatch fence cleared by ClearFence %s/%s", u.Namespace, u.Name)
+		if isNodeMaintenance(&target) && nodeMaintenanceStarted(&target) {
+			// The same recovery as on this ClearFence: the operator owns the
+			// node from here, terminal target or not.
+			step := v1alpha1.TalosNodeMaintenanceStepPending
+			if nm := target.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 {
+				step = nm.Nodes[0].Step
 			}
+			// The stop's own text isn't repeated: it says to approve a
+			// ClearFence, and a message stored before this Reconcile is never
+			// republished (see terminalFailureText). status.nodes keeps it.
+			msg = fmt.Sprintf("stopped at step %s: dispatch fence cleared; %s; reason: %s; status.nodes keeps the stop's reason", step, clearedFenceRecovery(&target), msg)
+			// Every copy of the stop's guidance changes, so none still says
+			// to approve a ClearFence.
+			target.Status.Message = truncateMessage(msg)
+			nmNode(&target).Message = truncateNodeMessage(msg)
+			if c := meta.FindStatusCondition(target.Status.Conditions, v1alpha1.ConditionTalosUpgradeComplete); c != nil {
+				c.Message = target.Status.Message
+			}
+		}
+		if !target.Status.Phase.IsTerminal() {
 			target.Status.Phase = v1alpha1.TalosUpgradePhaseCancelled
 			target.Status.CurrentNode = ""
 			target.Status.CompletedAt = &clearedAt
@@ -3598,24 +3708,32 @@ func (r *Reconciler) executeClearFence(ctx context.Context, u *v1alpha1.TalosUpg
 
 	r.CancelActiveOnly(clearedTarget.UID, clearedTarget.Status.AccessRequestUID)
 	r.clearUpgradeState(clearedTarget.UID, clearedTarget.Status.AccessRequestUID)
+
+	msg := fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s", targetKey.Namespace, targetKey.Name)
+	if isNodeMaintenance(clearedTarget) {
+		msg = truncateMessage(fmt.Sprintf("%s; %s", msg, clearedFenceRecovery(clearedTarget)))
+	}
+	// The clear is done: record it, with the recovery an operator now owns,
+	// before releasing the target's finalizer, since the target and its
+	// message may then be deleted. HasDurableSuccess finishes a ClearFence
+	// from this record after a restart without reading the target again;
+	// the target's own reconcile releases its finalizer if this one can't.
+	u.Status.Message = msg
+	meta.SetStatusCondition(&u.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionTalosTargetFenceCleared,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: u.Generation,
+		Reason:             "FenceCleared",
+		Message:            msg,
+	})
+	if err := r.persistStatus(ctx, u); err != nil {
+		return err
+	}
 	// For a NodeMaintenance target this is its own finalizer, which the
 	// jita-talosupgrade policy lets go only now that the fence is cleared. Its
 	// cordon marker, if any, stays until a person uncordons the node.
 	if err := r.removeFinalizer(ctx, clearedTarget); err != nil {
 		return err
-	}
-
-	if isNodeMaintenance(clearedTarget) {
-		node := ""
-		if nm := clearedTarget.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 && nm.Nodes[0].KubeNodeName != "" {
-			node = nm.Nodes[0].KubeNodeName
-		} else if len(clearedTarget.Spec.Nodes) > 0 {
-			node = clearedTarget.Spec.Nodes[0]
-		}
-		u.Status.Message = fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s; verify node %s identity, health, and schedulability, uncordon it by hand if still cordoned, and remove annotation %s only if its value is %s",
-			targetKey.Namespace, targetKey.Name, node, v1alpha1.TalosMaintenanceCordonAnnotation, clearedTarget.UID)
-	} else {
-		u.Status.Message = fmt.Sprintf("cleared dispatch fence on TalosUpgrade %s/%s", targetKey.Namespace, targetKey.Name)
 	}
 	return nil
 }

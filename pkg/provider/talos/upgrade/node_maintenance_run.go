@@ -521,8 +521,22 @@ func formatNodeMaintenanceTerminal(u *v1alpha1.TalosUpgrade, msg string) string 
 // ownCordonRecovery tells an operator to undo only this run's cordon: the
 // marker value is the run's TalosUpgrade UID.
 func ownCordonRecovery(state, marker string) string {
-	return fmt.Sprintf("%s; only if it carries %s=%s, uncordon it by hand and remove that annotation",
+	return fmt.Sprintf("%s; only if it carries %s=%s, uncordon it by hand and remove that annotation (leave any other cordon to its owner)",
 		state, v1alpha1.TalosMaintenanceCordonAnnotation, marker)
+}
+
+// clearedFenceRecovery is what a ClearFence leaves to an operator for a
+// NodeMaintenance target: the node, cordoned with the target's marker, stays
+// as the run left it. jita never uncordons it.
+func clearedFenceRecovery(target *v1alpha1.TalosUpgrade) string {
+	node, nodeUID := "", ""
+	if nm := target.Status.NodeMaintenance; nm != nil && len(nm.Nodes) > 0 {
+		node, nodeUID = nm.Nodes[0].KubeNodeName, string(nm.Nodes[0].KubeNodeUID)
+	}
+	if node == "" && len(target.Spec.Nodes) > 0 {
+		node = target.Spec.Nodes[0]
+	}
+	return ownCordonRecovery(fmt.Sprintf("jita will not touch Node %s (UID %s) again for this run: verify it booted on the same machine and is healthy", node, nodeUID), string(target.UID))
 }
 
 // stopRecovery says what a stop at step left behind (plan r2, stop table).
@@ -565,14 +579,19 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 	defer cancelStep()
 	cfg := auth.cfg.NodeMaintenance
 	spec := u.Spec.NodeMaintenance
-	if rem, want := auth.expiresAt.Sub(r.now()), cfg.EffectiveMinGrantRemaining(); rem < want {
-		return stopf("%s of the grant is left, less than minGrantRemaining %s", rem.Truncate(time.Second), want)
-	}
 	if err := r.checkNodeMaintenanceAdmission(stepCtx); err != nil {
 		if err = r.classifyDeadlineErr(u, auth.expiresAt, err); errors.Is(err, errRequestCancelled) {
 			return err
 		}
 		return stopf("%w", err)
+	}
+	// Wait out the previous run's post-uncordon hold before anything else
+	// is read, so every check below observes the cluster after it.
+	if err := r.nmPostUncordonHold(stepCtx, u, auth); err != nil {
+		return r.classifyDeadlineErr(u, auth.expiresAt, err)
+	}
+	if rem, want := auth.expiresAt.Sub(r.now()), cfg.EffectiveMinGrantRemaining(); rem < want {
+		return stopf("%s of the grant is left, less than minGrantRemaining %s", rem.Truncate(time.Second), want)
 	}
 	if err := r.checkMutualExclusion(stepCtx, u); err != nil {
 		return r.classifyDeadlineErr(u, auth.expiresAt, err)
@@ -630,14 +649,8 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 		}
 		return stopf("%w", err)
 	}
-	for i := range all {
-		n := &all[i]
-		if owner, ok := cordonMarker(stepCtx, n); ok {
-			return stopf("Node %s carries the maintenance cordon marker of TalosUpgrade UID %q", n.Name, owner)
-		}
-		if n.Spec.Unschedulable {
-			return stopf("Node %s is cordoned; NodeMaintenance starts only when every Node is schedulable", n.Name)
-		}
+	if err := requireSchedulableNodes(stepCtx, all); err != nil {
+		return err
 	}
 	if err := r.checkProviderOffNode(stepCtx, kn.Name); err != nil {
 		return r.classifyDeadlineErr(u, auth.expiresAt, err)
@@ -689,13 +702,29 @@ func (r *Reconciler) nmPreflight(ctx context.Context, u *v1alpha1.TalosUpgrade, 
 	if spec.Action == v1alpha1.TalosNodeMaintenanceUpgradeOS {
 		osImages = osImagePair(kn.Status.NodeInfo.OSImage, currentVer, targetVer)
 	}
-	v, err := r.evaluateNodeMaintenancePredicate(stepCtx, u, auth, v1alpha1.TalosMaintenancePreDisruption, osImages, false)
+	// The cluster must look restored as well as ready to disrupt: Restored
+	// passing again is the other half of the post-uncordon hold.
+	vs, err := r.evaluateNodeMaintenancePredicates(stepCtx, u, auth,
+		[]v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceRestored}, osImages, false)
 	if err != nil {
 		return r.classifyDeadlineErr(u, auth.expiresAt, err)
 	}
+	v, restored := vs[0], vs[1]
 	r.recordGate(st, v1alpha1.TalosMaintenancePreDisruption, v)
 	if !v.passed {
 		return stopf("PreDisruption did not pass: %s", v.detail)
+	}
+	if err := r.withPeerServices(stepCtx, u, auth, &restored); err != nil {
+		return err
+	}
+	if !restored.passed {
+		r.recordGate(st, v1alpha1.TalosMaintenanceRestored, restored)
+		return stopf("Restored did not pass before the disruption: %s", restored.detail)
+	}
+	for _, a := range restored.attested {
+		if !slices.Contains(v.attested, a) {
+			v.attested = append(v.attested, a)
+		}
 	}
 
 	msg := fmt.Sprintf("preflight passed for Kubernetes Node %s (%d Pods to drain, %d VMIs to migrate)", kn.Name, len(plan.evict)+len(plan.terminating), len(vmis))
@@ -844,6 +873,16 @@ func (r *Reconciler) nmMigrateIter(ctx, stepCtx context.Context, u *v1alpha1.Tal
 		}
 		switch len(runMigs) {
 		case 0:
+			if req.MigrationStartedAt != nil {
+				// The intent was recorded, so a create was or may have been
+				// sent: it can still land, or it landed and was removed. Never
+				// send a second one.
+				return false, nil, stopWithRecovery(
+					unknownMigrationRecovery(u, req),
+					"a VirtualMachineInstanceMigration for VMI %s/%s was requested at %s, and no migration of this run is visible; refusing to create another",
+					req.Namespace, req.Name, req.MigrationStartedAt.UTC().Format(time.RFC3339),
+				)
+			}
 			return false, nil, r.createMigration(ctx, u, live, req, deadline, timeoutMsg)
 		case 1:
 			m := &runMigs[0]
@@ -938,6 +977,19 @@ func (r *Reconciler) createMigration(ctx context.Context, u *v1alpha1.TalosUpgra
 	if err := call(0, live.expiresAt, check); err != nil {
 		return err
 	}
+	// Record the intent before the create, as DispatchedAt is recorded before
+	// a Talos RPC. The writer refuses to create without it, and a resume that
+	// finds it never creates again: it adopts the run's visible migration or
+	// stops. The status CAS lets only one attempt record it.
+	if err := r.persistStepProgressBounded(ctx, u, deadline, live.expiresAt,
+		fmt.Sprintf("creating a migration for VMI %s/%s", req.Namespace, req.Name), timeoutMsg,
+		func(s *v1alpha1.TalosNodeMaintenanceNodeStatus) {
+			now := metav1.NewTime(r.now())
+			s.MigrateVMIs[0].MigrationStartedAt = &now
+		}); err != nil {
+		return err
+	}
+	req = nmMigrationVMI(nmNode(u))
 	m, err := dw.createMigration(client.ObjectKey{Namespace: req.Namespace, Name: req.Name}, req.UID)
 	switch {
 	case err == nil:
@@ -946,16 +998,25 @@ func (r *Reconciler) createMigration(ctx context.Context, u *v1alpha1.TalosUpgra
 		return ctx.Err()
 	case errors.Is(err, errRequestCancelled):
 		return err
-	case errors.Is(err, context.DeadlineExceeded) || errors.Is(wctx.Err(), context.DeadlineExceeded):
+	case !live.expiresAt.IsZero() && !r.now().Before(live.expiresAt):
 		return r.classifyStepErr(ctx, wctx, deadline, live.expiresAt, err, timeoutMsg)
 	case apierrors.IsForbidden(err) || apierrors.IsInvalid(err):
 		return stopf("create VirtualMachineInstanceMigration for VMI %s/%s: %w", req.Namespace, req.Name, err)
 	default:
+		// The create was sent and not refused: a request timeout or an
+		// elapsed step budget leaves its outcome unknown too.
 		return stopWithRecovery(
-			fmt.Sprintf("the node is still uncordoned; the migration may have been created: inspect `kubectl -n %s get vmim -l %s=%s` before retrying", req.Namespace, NodeMaintenanceUIDLabel, u.UID),
+			unknownMigrationRecovery(u, req),
 			"create VirtualMachineInstanceMigration for VMI %s/%s: outcome unknown: %w", req.Namespace, req.Name, err,
 		)
 	}
+}
+
+// unknownMigrationRecovery says what a stop with a migration create of
+// unknown outcome left behind.
+func unknownMigrationRecovery(u *v1alpha1.TalosUpgrade, req *v1alpha1.TalosNodeMaintenanceVMI) string {
+	return fmt.Sprintf("the node is still uncordoned; the migration may have been created: inspect `kubectl -n %s get vmim -l %s=%s` and VMI %s/%s before retrying",
+		req.Namespace, NodeMaintenanceUIDLabel, u.UID, req.Namespace, req.Name)
 }
 
 // trackMigration records m as the run's migration within the step's budget.
@@ -1141,10 +1202,8 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			if afterMarked && afterMarker == st.Marker && after.Spec.Unschedulable {
 				return cordoned()
 			}
-			if !afterMarked && !after.Spec.Unschedulable {
-				return stopWithRecovery(nothing, "cordon Node %s: %w", n.Name, err)
-			}
 		}
+		// An unchanged read-back doesn't prove the patch can't still commit.
 		return stopWithRecovery(ownCordonRecovery("the cordon outcome is unknown", st.Marker), "cordon Node %s: %w", n.Name, err)
 	}
 }
@@ -1464,17 +1523,10 @@ func (r *Reconciler) nmWaitPredicate(ctx context.Context, u *v1alpha1.TalosUpgra
 			}
 			v = predicateVerdict{failing: []string{"evaluation"}, detail: failureText(stepCtx, "evaluate "+string(name), "", err)}
 		}
-		peers := ""
-		if v.passed && name == v1alpha1.TalosMaintenanceRestored {
-			if err := r.checkPeerServices(stepCtx, u, live); err != nil {
-				if cErr := r.classifyDeadlineErr(u, live.expiresAt, err); errors.Is(cErr, errRequestCancelled) || errors.Is(cErr, context.Canceled) {
-					cancelStep()
-					return cErr
-				}
-				v.passed = false
-				v.failing = append(v.failing, "peer-talos-services")
-				peers = failureText(stepCtx, "peer Talos services check", "", err)
-				v.detail = strings.TrimPrefix(v.detail+"; peer-talos-services: "+peers, "; ")
+		if name == v1alpha1.TalosMaintenanceRestored {
+			if err := r.withPeerServices(stepCtx, u, live, &v); err != nil {
+				cancelStep()
+				return err
 			}
 		}
 		stepTimedOut := errors.Is(stepCtx.Err(), context.DeadlineExceeded)
@@ -1537,6 +1589,26 @@ func (r *Reconciler) nmOSImages(ctx context.Context, u *v1alpha1.TalosUpgrade, s
 
 // checkPeerServices checks Talos services on every other node of the grant
 // (os:reader, one endpoint per client).
+// withPeerServices completes a passing Restored verdict: Restored also
+// requires every peer's Talos services healthy. Preflight and step 8 judge
+// Restored the same way. It returns only a cancellation.
+func (r *Reconciler) withPeerServices(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, v *predicateVerdict) error {
+	if !v.passed {
+		return nil
+	}
+	err := r.checkPeerServices(ctx, u, auth)
+	if err == nil {
+		return nil
+	}
+	if cErr := r.classifyDeadlineErr(u, auth.expiresAt, err); errors.Is(cErr, errRequestCancelled) || errors.Is(cErr, context.Canceled) {
+		return cErr
+	}
+	v.passed = false
+	v.failing = append(v.failing, "peer-talos-services")
+	v.detail = strings.TrimPrefix(v.detail+"; peer-talos-services: "+failureText(ctx, "peer Talos services check", "", err), "; ")
+	return nil
+}
+
 func (r *Reconciler) checkPeerServices(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
 	target := u.Spec.Nodes[0]
 	targetHost := talos.EndpointHost(auth.approvedEndpoints[target])
@@ -1917,13 +1989,11 @@ func (r *Reconciler) nmUncordon(ctx context.Context, u *v1alpha1.TalosUpgrade, a
 		// Read back in case the uncordon committed before the response was lost.
 		var after *corev1.Node
 		if r.nmCall(ctx, deadline, grant, timeoutMsg, readNode(&after)) == nil {
-			afterMarker, afterMarked := cordonMarker(ctx, after)
-			if !afterMarked && !after.Spec.Unschedulable {
+			if _, afterMarked := cordonMarker(ctx, after); !afterMarked && !after.Spec.Unschedulable {
 				return uncordoned()
 			}
-			if afterMarked && afterMarker == st.Marker && after.Spec.Unschedulable {
-				return stopWithRecovery(stillCordoned, "uncordon Node %s: %w", n.Name, err)
-			}
+			// An unchanged read-back doesn't prove the patch can't still
+			// commit.
 		}
 		return stopWithRecovery(ownCordonRecovery("the node rebooted and the uncordon outcome is unknown; verify its health", st.Marker), "uncordon Node %s: %w", n.Name, err)
 	}

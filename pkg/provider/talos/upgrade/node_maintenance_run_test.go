@@ -45,6 +45,7 @@ func nmRunGrantCfg() map[string]any {
 			"allowedActions":    []string{"Reboot", "UpgradeOS"},
 			"allowedVMIs":       []map[string]string{{"namespace": "devbox", "name": "devbox"}},
 			"minGrantRemaining": "15m",
+			"postUncordonHold":  "5m",
 		},
 	}
 }
@@ -355,6 +356,17 @@ func (w *fakeDrainWriter) createMigration(key client.ObjectKey, uid types.UID) (
 	if err := w.checkStep(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs); err != nil {
 		return nil, err
 	}
+	var live v1alpha1.TalosUpgrade
+	if err := w.e.fc.Get(w.runCtx, client.ObjectKeyFromObject(w.u), &live); err != nil {
+		return nil, err
+	}
+	progress, err := checkNodeDrainRun(&live, w.u.Spec.Nodes[0], v1alpha1.TalosNodeMaintenanceStepMigrateVMIs)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkMigrationIntent(progress, key); err != nil {
+		return nil, err
+	}
 	m := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"vmiName": key.Name}}}
 	m.SetGroupVersionKind(gvkVMIM)
 	m.SetNamespace(key.Namespace)
@@ -547,7 +559,8 @@ func TestNodeMaintenanceRebootRunsEverySteps(t *testing.T) {
 			t.Fatal("a Reboot run minted os:admin")
 		}
 	}
-	wantPreds := []v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceSafeToUncordon, v1alpha1.TalosMaintenanceRestored}
+	// Preflight judges Restored too, from the same evaluation.
+	wantPreds := []v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceRestored, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceSafeToUncordon, v1alpha1.TalosMaintenanceRestored}
 	if !slices.Equal(e.predCalls, wantPreds) {
 		t.Fatalf("predicates = %v", e.predCalls)
 	}
@@ -1351,7 +1364,12 @@ func TestNodeMaintenanceRevocationAtEveryStep(t *testing.T) {
 	for _, step := range []v1alpha1.TalosMaintenancePredicateName{v1alpha1.TalosMaintenancePreDisruption, v1alpha1.TalosMaintenanceWindow, v1alpha1.TalosMaintenanceSafeToUncordon, v1alpha1.TalosMaintenanceRestored} {
 		t.Run(string(step), func(t *testing.T) {
 			e := newNMEnv(t, nmOpts{})
+			calls := 0
 			e.preds[step] = func() *v1alpha1.TalosMaintenancePredicate {
+				if calls++; step == v1alpha1.TalosMaintenanceRestored && calls == 1 {
+					// Preflight's Restored check, not the Restored step.
+					return passingPredicate(step)
+				}
 				var ar v1alpha1.AccessRequest
 				if err := e.fc.Get(context.Background(), client.ObjectKey{Namespace: "jita", Name: "ar-1"}, &ar); err != nil {
 					t.Fatal(err)
@@ -1442,7 +1460,13 @@ func TestNodeMaintenanceBootAloneIsNotDurable(t *testing.T) {
 // A peer node with unhealthy Talos services fails Restored.
 func TestNodeMaintenancePeerUnhealthyFailsRestored(t *testing.T) {
 	e := newNMEnv(t, nmOpts{})
+	calls := 0
 	e.preds[v1alpha1.TalosMaintenanceRestored] = func() *v1alpha1.TalosMaintenancePredicate {
+		// The first evaluation is preflight's; the peer fails after the
+		// disruption.
+		if calls++; calls == 1 {
+			return passingPredicate(v1alpha1.TalosMaintenanceRestored)
+		}
 		e.advance(time.Minute)
 		e.cluster.mu.Lock()
 		e.cluster.serviceErr["10.0.0.2:50000"] = errors.New("service etcd is not healthy")

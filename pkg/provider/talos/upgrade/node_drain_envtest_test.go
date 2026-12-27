@@ -845,6 +845,15 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 		}
 		vmi := createVMI("devbox", other.Name)
 		vmiKey := client.ObjectKeyFromObject(vmi)
+		if _, err := writer.createMigration(vmiKey, vmi.GetUID()); err == nil || !strings.Contains(err.Error(), "no migration intent") {
+			t.Fatalf("created a migration without a recorded intent: %v", err)
+		}
+		intent := metav1.NewTime(time.Now())
+		tu.Status.NodeMaintenance.Nodes[0].MigrateVMIs = []v1alpha1.TalosNodeMaintenanceVMI{
+			{Namespace: "devbox", Name: "devbox", MigrationStartedAt: &intent},
+			{Namespace: "devbox", Name: "not-approved", MigrationStartedAt: &intent},
+		}
+		setStep(v1alpha1.TalosNodeMaintenanceStepMigrateVMIs)
 		if _, err := writer.createMigration(vmiKey, vmi.GetUID()); err == nil || !strings.Contains(err.Error(), "not live-migratable on Node cp-1") {
 			t.Fatalf("migrated an approved VMI from another Node: %v", err)
 		}

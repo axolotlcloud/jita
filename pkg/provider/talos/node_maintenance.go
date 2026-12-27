@@ -30,6 +30,11 @@ const (
 	MinMinGrantRemaining = 15 * time.Minute
 	MaxMinGrantRemaining = 2 * time.Hour
 	MaxAllowedVMIs       = 16
+	// DefaultPostUncordonHold is how long after the last run's uncordon the
+	// next run waits before its preflight evaluates the gates.
+	DefaultPostUncordonHold = 15 * time.Minute
+	MinPostUncordonHold     = time.Minute
+	MaxPostUncordonHold     = time.Hour
 )
 
 // NodeMaintenanceConfig is the `config.nodeMaintenance` block of a
@@ -53,6 +58,12 @@ type NodeMaintenanceConfig struct {
 	// MinGrantRemaining is the grant lifetime a run needs left at preflight.
 	// Defaults to 60m; between 15m and 2h.
 	MinGrantRemaining *metav1.Duration `json:"minGrantRemaining,omitempty"`
+	// PostUncordonHold is how long after the previous NodeMaintenance run's
+	// uncordon a run waits in preflight before it evaluates the gates. When
+	// that uncordon wasn't recorded (an operator uncordoned by hand), the
+	// hold counts from when preflight first sees every Node schedulable.
+	// Defaults to 15m; between 1m and 1h.
+	PostUncordonHold *metav1.Duration `json:"postUncordonHold,omitempty"`
 }
 
 // NamespacedName names one namespaced object.
@@ -106,6 +117,14 @@ func (c *NodeMaintenanceConfig) EffectiveMinGrantRemaining() time.Duration {
 		return DefaultMinGrantRemaining
 	}
 	return effectiveDuration(c.MinGrantRemaining, DefaultMinGrantRemaining)
+}
+
+// EffectivePostUncordonHold returns PostUncordonHold or its default.
+func (c *NodeMaintenanceConfig) EffectivePostUncordonHold() time.Duration {
+	if c == nil {
+		return DefaultPostUncordonHold
+	}
+	return effectiveDuration(c.PostUncordonHold, DefaultPostUncordonHold)
 }
 
 // Allows reports whether action is in AllowedActions.
@@ -187,6 +206,9 @@ func validateNodeMaintenanceGrant(grantName string, cfg *GrantConfig) error {
 	if d := nm.MinGrantRemaining; d != nil && (d.Duration < MinMinGrantRemaining || d.Duration > MaxMinGrantRemaining) {
 		return fmt.Errorf("grant %q config.nodeMaintenance.minGrantRemaining must be between %s and %s", grantName, MinMinGrantRemaining, MaxMinGrantRemaining)
 	}
+	if d := nm.PostUncordonHold; d != nil && (d.Duration < MinPostUncordonHold || d.Duration > MaxPostUncordonHold) {
+		return fmt.Errorf("grant %q config.nodeMaintenance.postUncordonHold must be between %s and %s", grantName, MinPostUncordonHold, MaxPostUncordonHold)
+	}
 	return nil
 }
 
@@ -253,6 +275,7 @@ type canonicalNodeMaintenance struct {
 	WindowTimeout       string              `json:"windowTimeout"`
 	RestoreTimeout      string              `json:"restoreTimeout"`
 	MinGrantRemaining   string              `json:"minGrantRemaining"`
+	PostUncordonHold    string              `json:"postUncordonHold"`
 	EtcdEndpoints       []canonicalPlanNode `json:"etcdEndpoints"`
 	// PeerEndpoints are the non-target config.endpoints, which the Restored
 	// step probes for Talos service health, as for Rollback.
@@ -290,6 +313,7 @@ func canonicalizeNodeMaintenance(tu *v1alpha1.TalosUpgrade, cfg GrantConfig, etc
 		WindowTimeout:     cfg.NodeMaintenance.EffectiveWindowTimeout().String(),
 		RestoreTimeout:    cfg.NodeMaintenance.EffectiveRestoreTimeout().String(),
 		MinGrantRemaining: cfg.NodeMaintenance.EffectiveMinGrantRemaining().String(),
+		PostUncordonHold:  cfg.NodeMaintenance.EffectivePostUncordonHold().String(),
 		EtcdEndpoints:     etcdNodes,
 		PeerEndpoints:     peers,
 		Gates:             *cfg.Maintenance,

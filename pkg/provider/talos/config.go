@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 
@@ -869,6 +870,10 @@ func HasDurableSuccess(tu *v1alpha1.TalosUpgrade) bool {
 		return len(tu.Status.Nodes) > 0 &&
 			tu.Status.Nodes[0].Phase == v1alpha1.TalosNodePhaseSucceeded &&
 			tu.Status.EtcdSnapshot != nil
+	case v1alpha1.TalosOperationClearFence:
+		// Persisted once the target's fence is cleared, before its finalizer
+		// is released and the target may be deleted.
+		return meta.IsStatusConditionTrue(tu.Status.Conditions, v1alpha1.ConditionTalosTargetFenceCleared)
 	default:
 		return false
 	}
@@ -897,6 +902,38 @@ func PendingResumeVerificationNode(tu *v1alpha1.TalosUpgrade) (int, bool) {
 		}
 	}
 	return -1, false
+}
+
+// FailedResumeVerificationNode returns the index of a Running per-node
+// operation's dispatched node whose verification has durably failed while
+// the run's terminal status is not yet written, or (-1, false). That failure
+// came first, so a later natural expiry must not relabel it Cancelled.
+func FailedResumeVerificationNode(tu *v1alpha1.TalosUpgrade) (int, bool) {
+	if tu == nil || tu.Status.Phase != v1alpha1.TalosUpgradePhaseRunning {
+		return -1, false
+	}
+	switch tu.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback, v1alpha1.TalosOperationNodeMaintenance:
+	default:
+		return -1, false
+	}
+	for i := range tu.Status.Nodes {
+		if n := &tu.Status.Nodes[i]; n.DispatchedAt != nil && n.Phase == v1alpha1.TalosNodePhaseFailed {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+// DefersNaturalExpiry reports whether natural expiry of tu's grant must leave
+// the terminal outcome to the TalosUpgrade reconciler: a dispatched node is
+// awaiting read-only verification, or its verification already failed.
+func DefersNaturalExpiry(tu *v1alpha1.TalosUpgrade) bool {
+	if _, ok := PendingResumeVerificationNode(tu); ok {
+		return true
+	}
+	_, ok := FailedResumeVerificationNode(tu)
+	return ok
 }
 
 type canonicalPlanNode struct {

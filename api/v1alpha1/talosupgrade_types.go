@@ -90,6 +90,11 @@ const (
 	// ConditionTalosUpgradeComplete is True when the operation succeeded and
 	// False if it failed or was cancelled.
 	ConditionTalosUpgradeComplete = "Complete"
+	// ConditionTalosTargetFenceCleared is True on a ClearFence once it has
+	// cleared its target's dispatch fence. Its message is the recovery the
+	// target's stop left to an operator, kept here because the target may be
+	// deleted once its finalizer is released.
+	ConditionTalosTargetFenceCleared = "TargetFenceCleared"
 )
 
 // TalosUpgradeSpec defines the requested bounded Talos operation. The entire
