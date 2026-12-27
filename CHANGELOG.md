@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/axolotlcloud/jita/compare/v0.6.0...v0.6.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **docker:** copy every embedded admission policy into the build ([#68](https://github.com/axolotlcloud/jita/issues/68)) ([d705a19](https://github.com/axolotlcloud/jita/commit/d705a19f3aca1db352f3336b668c6d921710a4b4))
+
 ## [0.6.0](https://github.com/axolotlcloud/jita/compare/v0.5.1...v0.6.0) (2026-12-27)
 
 
