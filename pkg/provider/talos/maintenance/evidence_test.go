@@ -204,9 +204,9 @@ func TestValidityDeadline(t *testing.T) {
 		f := newFixture()
 		st := f.run(t)
 		// The CephCluster status was checked one minute before evaluation
-		// and may be at most two minutes old; Prometheus samples are 10s old
-		// with a 60s limit, which is earlier.
-		want := testNow.Add(-10 * time.Second).Add(60 * time.Second)
+		// (2m limit), Prometheus samples are 10s old (60s limit), and the Ceph
+		// actuator observation is 5s old with a 30s limit, which is earliest.
+		want := testNow.Add(-5 * time.Second).Add(30 * time.Second)
 		if st.ValidUntil == nil || !st.ValidUntil.Time.Equal(want) {
 			t.Fatalf("validUntil = %v, want %v", st.ValidUntil, want)
 		}

@@ -159,11 +159,13 @@ type Reconciler struct {
 	// CheckK8sNodes controls whether Kubernetes Node Ready checks run during
 	// pre-flight and post-node health gates. Defaults to true when nil.
 	CheckK8sNodes *bool
-	// PromQuerier and LogProber override the read-only sources of maintenance
-	// checks (tests). When nil, the Prometheus and log sources go through the
-	// API server with KubeConfig.
+	// PromQuerier, LogProber, and CephStatus override or supply the read-only
+	// sources of maintenance checks. When PromQuerier or LogProber is nil,
+	// those sources go through the API server with KubeConfig; when CephStatus
+	// is nil, actuator-backed Ceph checks fail closed as Unknown.
 	PromQuerier maintenance.PromQuerier
 	LogProber   maintenance.LogProber
+	CephStatus  maintenance.CephStatusFetcher
 	// ProviderPod is this controller's own Pod (downward API), used by
 	// maintenance checks to verify placement off the target node.
 	ProviderPod *maintenance.PodIdentity

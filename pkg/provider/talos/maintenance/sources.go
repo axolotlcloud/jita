@@ -13,6 +13,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/axolotlcloud/jita/pkg/cephstatus"
 )
 
 // Sample is one instant-vector sample from Prometheus.
@@ -68,13 +70,20 @@ type LogProber interface {
 	Probe(ctx context.Context, namespace, pod, container string) error
 }
 
+// CephStatusFetcher fetches a verified read-only status snapshot from
+// jita-ceph-actuator.
+type CephStatusFetcher interface {
+	Fetch(ctx context.Context) (*cephstatus.Status, error)
+}
+
 // Sources are the read-only data sources a check uses. Kube should be an
 // uncached reader so every check observes live API state.
 type Sources struct {
-	Kube  client.Reader
-	Prom  PromQuerier
-	Talos TalosObserver
-	Logs  LogProber
+	Kube       client.Reader
+	Prom       PromQuerier
+	Talos      TalosObserver
+	Logs       LogProber
+	CephStatus CephStatusFetcher
 	// ProviderPod identifies the Pod running the check (from the downward
 	// API). Without it, provider placement needs manual verification.
 	ProviderPod *PodIdentity

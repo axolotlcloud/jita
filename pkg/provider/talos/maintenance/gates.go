@@ -23,6 +23,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/redact"
+	"github.com/axolotlcloud/jita/pkg/cephstatus"
 )
 
 var (
@@ -1508,47 +1509,25 @@ func gateCephPools(s *snapshot) outcome {
 		return fail("no Rook Ceph pools found in %s", ns)
 	}
 
-	// Cross-check live pool metadata from Prometheus with the exact same
-	// inventory and exporter binding used by the PG gates. When effective size,
-	// min_size, and CRUSH failure_domain are exposed on ceph_pool_metadata,
-	// validate them and fail on drift; otherwise report desired-spec-only with
-	// operational readiness Unknown rather than overclaiming effective state.
+	// Cross-check live pool inventory from Prometheus with the exact same
+	// inventory and exporter binding used by the PG gates. Stock Ceph does not
+	// emit size, min_size, or failure_domain labels on ceph_pool_metadata, so
+	// those live invariants and the target-node ok-to-stop check come from the
+	// read-only Ceph actuator below.
 	metaExpr := cephMetricExpr("ceph_pool_metadata", s.cfg.Ceph)
 	inventory, livePools, err := cephPoolInventorySamples(s)
 	if err != nil {
-		return unknown(fmt.Errorf("desired specs of %d Rook pools match size %d / host failure domain, but live %s inventory is unavailable (operational readiness Unknown): %w",
+		return unknown(fmt.Errorf("desired specs of %d Rook pools match size %d / host failure domain, but live %s inventory is unavailable: %w",
 			count, size, metaExpr, err))
 	}
 	liveNames := make(map[string]struct{}, len(inventory))
 	for _, name := range inventory {
 		liveNames[name] = struct{}{}
 	}
-	effectiveMissing := false
 	for _, smp := range livePools {
 		poolName := strings.TrimSpace(smp.Labels["name"])
 		if pType := strings.TrimSpace(smp.Labels["type"]); pType != "" && pType != "replicated" {
 			bad = append(bad, fmt.Sprintf("live pool %s has type %q, want replicated", poolName, pType))
-		}
-		sizeStr, hasSize := smp.Labels["size"]
-		minSizeStr, hasMinSize := smp.Labels["min_size"]
-		fdStr, hasFD := smp.Labels["failure_domain"]
-		if !hasSize || !hasMinSize || !hasFD || sizeStr == "" || minSizeStr == "" || fdStr == "" {
-			effectiveMissing = true
-			continue
-		}
-		effSize, sErr := strconv.Atoi(sizeStr)
-		effMinSize, mErr := strconv.Atoi(minSizeStr)
-		if sErr != nil || mErr != nil {
-			return unknown(fmt.Errorf("%s pool %s has unparseable size=%q min_size=%q", metaExpr, poolName, sizeStr, minSizeStr))
-		}
-		if effSize != size {
-			bad = append(bad, fmt.Sprintf("live pool %s effective size=%d, want %d", poolName, effSize, size))
-		}
-		if effMinSize < 1 || effMinSize >= effSize || (effSize >= 3 && effMinSize < 2) {
-			bad = append(bad, fmt.Sprintf("live pool %s effective min_size=%d invalid for size=%d", poolName, effMinSize, effSize))
-		}
-		if fdStr != "host" {
-			bad = append(bad, fmt.Sprintf("live pool %s effective CRUSH failure_domain=%q, want host", poolName, fdStr))
 		}
 	}
 	for _, bp := range blockPoolNames {
@@ -1559,10 +1538,71 @@ func gateCephPools(s *snapshot) outcome {
 	if len(bad) > 0 {
 		return fail("%s", summarize(bad))
 	}
-	if effectiveMissing {
-		return unknown(fmt.Errorf("desired specs only: %d Rook pools match size %d / host failure domain, but effective live size, min_size, and CRUSH failure_domain are not exposed by read-only telemetry (operational readiness Unknown)", count, size))
+
+	// Evaluate live osd dump invariants (size and min_size for every pool,
+	// including internal pools like .mgr and default.rgw.* that have no Rook
+	// CR) and Ceph's `osd ok-to-stop` verdict for all OSDs on the specific
+	// target host, via the read-only Ceph actuator. Fail closed on any error,
+	// timeout, missing actuator, unknown host, or zero OSDs on the host.
+	target, err := s.TargetNode()
+	if err != nil {
+		return unknown(err)
 	}
-	return pass("%d Rook pools and %d live Ceph pools verified replicated size %d with valid min_size and host CRUSH failure domain", count, len(livePools), size)
+	cfgOSDs, ok := s.cfg.Ceph.OSDs[target.Name]
+	if !ok || len(cfgOSDs) == 0 {
+		return unknown(fmt.Errorf("target node %s has no configured Ceph OSDs in ceph.osds", target.Name))
+	}
+	st, err := s.CephStatus()
+	if err != nil {
+		return unknown(fmt.Errorf("desired specs of %d Rook pools match size %d / host failure domain, but read-only Ceph actuator status is unavailable: %w",
+			count, size, err))
+	}
+	if st == nil {
+		return unknown(errors.New("read-only Ceph actuator returned no status"))
+	}
+	cephMaxAge := min(s.cfg.MaxSampleAge.Duration, 30*time.Second)
+	if st.MaxAgeSeconds > 0 {
+		if d := time.Duration(st.MaxAgeSeconds) * time.Second; d < cephMaxAge {
+			cephMaxAge = d
+		}
+	}
+	for _, obs := range []cephstatus.Observation{st.OSDMap.Observation, st.PGs.Observation, st.OKToStop.Observation} {
+		if obs.Error == "" && !obs.ObservedAt.IsZero() {
+			s.noteInput(obs.ObservedAt, cephMaxAge)
+		}
+	}
+	if st.OSDMap.Error == "" {
+		if len(st.OSDMap.Pools) != len(inventory) {
+			return unknown(fmt.Errorf("OSD map reports %d pools, but %s reports %d", len(st.OSDMap.Pools), metaExpr, len(inventory)))
+		}
+		for _, p := range st.OSDMap.Pools {
+			promName, ok := inventory[strconv.FormatInt(p.ID, 10)]
+			if !ok || promName != p.Name {
+				return unknown(fmt.Errorf("OSD map pool %s (%d) disagrees with %s (%q)", p.Name, p.ID, metaExpr, promName))
+			}
+		}
+	}
+	lim := cephstatus.Limits{Now: s.evalTime, MaxAge: cephMaxAge, Skew: 2 * time.Second}
+	res := cephstatus.EvaluatePools(st, target.Name, s.cfg.Ceph.Pools, int64(size), lim)
+	switch res.Result {
+	case cephstatus.Fail:
+		return fail("%s", res.Message)
+	case cephstatus.Unknown:
+		return unknown(errors.New(res.Message))
+	}
+	liveHostOSDs, err := cephstatus.HostOSDs(&st.OSDMap, target.Name)
+	if err != nil {
+		return unknown(err)
+	}
+	wantOSDs := make([]int64, len(cfgOSDs))
+	for i, id := range cfgOSDs {
+		wantOSDs[i] = int64(id)
+	}
+	slices.Sort(wantOSDs)
+	if !slices.Equal(liveHostOSDs, wantOSDs) {
+		return unknown(fmt.Errorf("CRUSH host %s has OSDs %v at epoch %d, but ceph.osds expects %v", target.Name, liveHostOSDs, st.OSDMap.Epoch, wantOSDs))
+	}
+	return pass("%d Rook pools verified replicated size %d / host failure domain; %s", count, size, res.Message)
 }
 
 func gateRookPDBs(s *snapshot) outcome {

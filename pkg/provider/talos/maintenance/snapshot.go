@@ -22,6 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/axolotlcloud/jita/pkg/cephstatus"
 )
 
 // Target identifies the node under maintenance.
@@ -128,6 +130,7 @@ type snapshot struct {
 	etcdSurv   loaded[EtcdObservation]
 	placement  loaded[etcdPlacement]
 	alarms     loaded[[]string]
+	cephStatus loaded[*cephstatus.Status]
 	prom       map[string]*loaded[[]Sample]
 	lists      map[string]*loaded[[]unstructured.Unstructured]
 	rsByNS     map[string]*loaded[[]appsv1.ReplicaSet]
@@ -607,6 +610,21 @@ func (s *snapshot) EtcdAlarms() ([]string, error) {
 		}
 		alarms, err := s.src.Talos.EtcdAlarms(s.ctx, s.t.etcdEndpointList())
 		return alarms, s.recordErr(err)
+	})
+}
+
+// CephStatus fetches and memoizes one verified status snapshot from
+// jita-ceph-actuator for this evaluation.
+func (s *snapshot) CephStatus() (*cephstatus.Status, error) {
+	return s.cephStatus.get(func() (*cephstatus.Status, error) {
+		if err := s.ctxErr(); err != nil {
+			return nil, err
+		}
+		if s.src.CephStatus == nil {
+			return nil, errors.New("no Ceph status actuator configured")
+		}
+		st, err := s.src.CephStatus.Fetch(s.ctx)
+		return st, s.recordErr(err)
 	})
 }
 
