@@ -336,6 +336,12 @@ func freshStatus(t *testing.T) cephstatus.Status {
 			env.Results[i].Started, env.Results[i].Finished = &s, &f
 		}
 	}
+	for i := range env.OKToStop {
+		if env.OKToStop[i].Started != nil {
+			s, f := *env.OKToStop[i].Started+shift, *env.OKToStop[i].Finished+shift
+			env.OKToStop[i].Started, env.OKToStop[i].Finished = &s, &f
+		}
+	}
 	start, _ := unixTime(env.Started)
 	end, _ := unixTime(env.Finished)
 	st := buildStatus(env, start, end, fixtureFSID)
@@ -589,6 +595,9 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 		if o := cephstatus.EvaluatePGs(st, true, lim); o.Result != cephstatus.Pass {
 			t.Fatalf("%+v", o)
 		}
+		if o := cephstatus.EvaluatePools(st, "harness-host-0", []string{".mgr", "harness"}, 2, lim); o.Result != cephstatus.Pass {
+			t.Fatalf("%+v", o)
+		}
 	})
 
 	t.Run("TLS: a CA other than the dedicated one", func(t *testing.T) {
@@ -786,6 +795,12 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 			if env.Results[i].Started != nil {
 				a, b := *env.Results[i].Started+shift, *env.Results[i].Finished+shift
 				env.Results[i].Started, env.Results[i].Finished = &a, &b
+			}
+		}
+		for i := range env.OKToStop {
+			if env.OKToStop[i].Started != nil {
+				a, b := *env.OKToStop[i].Started+shift, *env.OKToStop[i].Finished+shift
+				env.OKToStop[i].Started, env.OKToStop[i].Finished = &a, &b
 			}
 		}
 		out := filepath.Join(t.TempDir(), "envelope.json")

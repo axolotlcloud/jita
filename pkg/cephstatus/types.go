@@ -37,6 +37,7 @@ type Status struct {
 	MgrMap   MgrMap   `json:"mgrMap"`
 	PGs      PGs      `json:"pgs"`
 	Balancer Balancer `json:"balancer"`
+	OKToStop OKToStop `json:"okToStop"`
 }
 
 // Cycle is one run of the fixed command list in one CephX session.
@@ -229,6 +230,34 @@ type Balancer struct {
 	Plans                int64     `json:"plans"`
 }
 
+// OKToStop is `ceph osd ok-to-stop` evaluated for each CRUSH host bucket's
+// OSDs in the same observation cycle and mgr-map bracket as PGs.
+type OKToStop struct {
+	Observation
+	ServedBy *ServedBy      `json:"servedBy,omitempty"`
+	Hosts    []HostOKToStop `json:"hosts"`
+}
+
+// HostOKToStop is Ceph's `osd ok-to-stop` answer for stopping all OSDs on one
+// CRUSH host bucket simultaneously.
+type HostOKToStop struct {
+	Host string `json:"host"`
+	// OSDs are the sorted non-negative OSD IDs evaluated for Host.
+	OSDs []int64 `json:"osds"`
+	// OKToStop is true only when Ceph returned 0 with ok_to_stop=true and no
+	// not-ok or unknown PGs.
+	OKToStop    bool  `json:"okToStop"`
+	NumOKPGs    int64 `json:"numOKPGs"`
+	NumNotOKPGs int64 `json:"numNotOKPGs"`
+	// AffectedPGs lists up to MaxAffectedPGs PG IDs from Ceph's bad_* arrays
+	// when OKToStop is false.
+	AffectedPGs          []string `json:"affectedPGs"`
+	AffectedPGsTruncated bool     `json:"affectedPGsTruncated,omitempty"`
+	// Error is set when ok-to-stop failed, timed out, returned unknown PGs
+	// (-EAGAIN), or produced malformed output for this host.
+	Error string `json:"error,omitempty"`
+}
+
 // Limits on what the actuator serves. Larger inputs fail the component
 // instead of being cut.
 const (
@@ -242,6 +271,8 @@ const (
 	MaxPGStates     = 256
 	MaxMgrStandbys  = 64
 	MaxMons         = 64
+	MaxHosts        = 256
+	MaxAffectedPGs  = 32
 )
 
 // Components returns every component's observation by name.
@@ -253,5 +284,6 @@ func (s *Status) Components() map[string]*Observation {
 		"mgrMap":   &s.MgrMap.Observation,
 		"pgs":      &s.PGs.Observation,
 		"balancer": &s.Balancer.Observation,
+		"okToStop": &s.OKToStop.Observation,
 	}
 }

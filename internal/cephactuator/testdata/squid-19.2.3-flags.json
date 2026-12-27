@@ -70,5 +70,43 @@
    "outs": "",
    "out": "{\"epoch\": 5, \"flags\": 0, \"active_gid\": 4104, \"active_name\": \"x\", \"active_addrs\": {\"addrvec\": [{\"type\": \"v2\", \"addr\": \"127.0.0.1:43412\", \"nonce\": 1271047249}]}, \"active_addr\": \"127.0.0.1:43412/1271047249\", \"active_change\": \"2026-12-22T00:09:31.289664-0500\", \"active_mgr_features\": 4540701547738038271, \"available\": true, \"standbys\": [], \"modules\": [\"balancer\"], \"services\": {}, \"always_on_modules\": {\"octopus\": [\"balancer\", \"crash\", \"devicehealth\", \"orchestrator\", \"pg_autoscaler\", \"progress\", \"rbd_support\", \"status\", \"telemetry\", \"volumes\"], \"pacific\": [\"balancer\", \"crash\", \"devicehealth\", \"orchestrator\", \"pg_autoscaler\", \"progress\", \"rbd_support\", \"status\", \"telemetry\", \"volumes\"], \"quincy\": [\"balancer\", \"crash\", \"devicehealth\", \"orchestrator\", \"pg_autoscaler\", \"progress\", \"rbd_support\", \"status\", \"telemetry\", \"volumes\"], \"reef\": [\"balancer\", \"crash\", \"devicehealth\", \"orchestrator\", \"pg_autoscaler\", \"progress\", \"rbd_support\", \"status\", \"telemetry\", \"volumes\"], \"squid\": [\"balancer\", \"crash\", \"devicehealth\", \"orchestrator\", \"pg_autoscaler\", \"progress\", \"rbd_support\", \"status\", \"telemetry\", \"volumes\"]}, \"force_disabled_modules\": {}, \"last_failure_osd_epoch\": 0, \"active_clients\": [{\"name\": \"devicehealth\", \"addrvec\": [{\"type\": \"v2\", \"addr\": \"127.0.0.1:0\", \"nonce\": 151120785}]}, {\"name\": \"libcephsqlite\", \"addrvec\": [{\"type\": \"v2\", \"addr\": \"127.0.0.1:0\", \"nonce\": 989799416}]}, {\"name\": \"rbd_support\", \"addrvec\": [{\"type\": \"v2\", \"addr\": \"127.0.0.1:0\", \"nonce\": 3165447007}]}, {\"name\": \"volumes\", \"addrvec\": [{\"type\": \"v2\", \"addr\": \"127.0.0.1:0\", \"nonce\": 774235201}]}]}"
   }
+ ],
+ "okToStop": [
+  {
+   "name": "osd-ok-to-stop",
+   "host": "harness-host-0",
+   "osds": [
+    0
+   ],
+   "started": 1797916496.8262427,
+   "finished": 1797916496.8262434,
+   "ret": 0,
+   "outs": "",
+   "out": "{\"ok_to_stop\":true,\"osds\":[0],\"num_ok_pgs\":10,\"num_not_ok_pgs\":0,\"ok_become_degraded\":[\"2.1\",\"2.2\",\"2.3\",\"2.4\",\"2.5\",\"2.6\",\"2.9\",\"2.a\",\"2.c\",\"2.e\"]}\n"
+  },
+  {
+   "name": "osd-ok-to-stop",
+   "host": "harness-host-1",
+   "osds": [
+    1
+   ],
+   "started": 1797916496.826244,
+   "finished": 1797916496.8262448,
+   "ret": 0,
+   "outs": "",
+   "out": "{\"ok_to_stop\":true,\"osds\":[1],\"num_ok_pgs\":10,\"num_not_ok_pgs\":0,\"ok_become_degraded\":[\"1.0\",\"2.0\",\"2.2\",\"2.3\",\"2.7\",\"2.8\",\"2.9\",\"2.b\",\"2.d\",\"2.f\"]}\n"
+  },
+  {
+   "name": "osd-ok-to-stop",
+   "host": "harness-host-2",
+   "osds": [
+    2
+   ],
+   "started": 1797916496.8262455,
+   "finished": 1797916496.8262463,
+   "ret": 0,
+   "outs": "",
+   "out": "{\"ok_to_stop\":true,\"osds\":[2],\"num_ok_pgs\":14,\"num_not_ok_pgs\":0,\"ok_become_degraded\":[\"1.0\",\"2.0\",\"2.1\",\"2.4\",\"2.5\",\"2.6\",\"2.7\",\"2.8\",\"2.a\",\"2.b\",\"2.c\",\"2.d\",\"2.e\",\"2.f\"]}\n"
+  }
  ]
 }

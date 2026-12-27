@@ -47,6 +47,14 @@ func twoHosts() *Status {
 		MgrMap:   MgrMap{Observation: obs(t0), Epoch: 9, Available: true, ActiveName: "x", ActiveGID: 4100, Standbys: []MgrDaemon{}},
 		Health:   Health{Observation: obs(t0), Status: "HEALTH_OK", Checks: []HealthCheck{}},
 		Balancer: Balancer{Observation: obs(t0), ServedBy: &ServedBy{MgrEpoch: 9, ActiveGID: 4100}, Mode: "upmap"},
+		OKToStop: OKToStop{
+			Observation: obs(t0),
+			ServedBy:    &ServedBy{MgrEpoch: 9, ActiveGID: 4100},
+			Hosts: []HostOKToStop{
+				{Host: "h0", OSDs: []int64{0}, OKToStop: true, NumOKPGs: 4, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Host: "h1", OSDs: []int64{1}, OKToStop: true, NumOKPGs: 4, NumNotOKPGs: 0, AffectedPGs: []string{}},
+			},
+		},
 	}
 }
 
@@ -270,5 +278,137 @@ func TestEvaluateQuorumAndBalancer(t *testing.T) {
 	s.Balancer.Observation = obs(t0.Add(-time.Hour))
 	if _, err := ObserveBalancer(s, lim()); err == nil {
 		t.Error("stale balancer accepted")
+	}
+}
+
+func threeHostsSize3() *Status {
+	return &Status{
+		FSID:     "6a3d1c9e-0b5f-4e2a-9c7d-1f2e3d4c5b6a",
+		Monitors: Monitors{Observation: obs(t0), NumMons: 3, QuorumNames: []string{"a", "b", "c"}, MonmapEpoch: 3, OSDMapEpoch: 40},
+		OSDMap: OSDMap{
+			Observation: obs(t0), Epoch: 40, Flags: []string{"sortbitwise"},
+			CrushNodeFlags: map[string][]string{}, DeviceClassFlags: map[string][]string{},
+			OSDs: []OSD{
+				{ID: 0, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+				{ID: 1, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+				{ID: 2, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+				{ID: 3, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+				{ID: 4, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+				{ID: 5, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+			},
+			Buckets: []Bucket{
+				{ID: -1, Name: "default", Type: "root", Children: []int64{-4, -3, -2}},
+				{ID: -2, Name: "cp-1", Type: "host", Children: []int64{0, 1}},
+				{ID: -3, Name: "cp-2", Type: "host", Children: []int64{2, 3}},
+				{ID: -4, Name: "cp-3", Type: "host", Children: []int64{4, 5}},
+			},
+			Pools: []Pool{
+				{ID: 1, Name: ".mgr", PGNum: 1, Size: 3, MinSize: 2},
+				{ID: 2, Name: "axolotl-block-pool", PGNum: 4, Size: 3, MinSize: 2},
+				{ID: 3, Name: "default.rgw.log", PGNum: 2, Size: 3, MinSize: 2},
+			},
+		},
+		PGs: PGs{
+			Observation: obs(t0), ServedBy: &ServedBy{MgrEpoch: 9, ActiveGID: 4100},
+			PGMapVersion: 100, PGMapStamp: t0.Add(-2 * time.Second), MinReportedEpoch: 40,
+			Pools: []PoolPGs{
+				{PoolID: 1, Total: 1, States: map[string]int64{"active+clean": 1}, Groups: []PGGroup{
+					{Acting: []int64{0, 2, 4}, Count: 1, MinReportedEpoch: 40, MaxReportedEpoch: 40},
+				}},
+				{PoolID: 2, Total: 4, States: map[string]int64{"active+clean": 4}, Groups: []PGGroup{
+					{Acting: []int64{0, 2, 4}, Count: 2, MinReportedEpoch: 40, MaxReportedEpoch: 40},
+					{Acting: []int64{1, 3, 5}, Count: 2, MinReportedEpoch: 40, MaxReportedEpoch: 40},
+				}},
+				{PoolID: 3, Total: 2, States: map[string]int64{"active+clean": 2}, Groups: []PGGroup{
+					{Acting: []int64{0, 2, 4}, Count: 2, MinReportedEpoch: 40, MaxReportedEpoch: 40},
+				}},
+			},
+		},
+		MgrMap:   MgrMap{Observation: obs(t0), Epoch: 9, Available: true, ActiveName: "x", ActiveGID: 4100, Standbys: []MgrDaemon{}},
+		Health:   Health{Observation: obs(t0), Status: "HEALTH_OK", Checks: []HealthCheck{}},
+		Balancer: Balancer{Observation: obs(t0), ServedBy: &ServedBy{MgrEpoch: 9, ActiveGID: 4100}, Mode: "upmap"},
+		OKToStop: OKToStop{
+			Observation: obs(t0),
+			ServedBy:    &ServedBy{MgrEpoch: 9, ActiveGID: 4100},
+			Hosts: []HostOKToStop{
+				{Host: "cp-1", OSDs: []int64{0, 1}, OKToStop: true, NumOKPGs: 7, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: true, NumOKPGs: 7, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Host: "cp-3", OSDs: []int64{4, 5}, OKToStop: true, NumOKPGs: 7, NumNotOKPGs: 0, AffectedPGs: []string{}},
+			},
+		},
+	}
+}
+
+func TestEvaluatePools(t *testing.T) {
+	pools := []string{".mgr", "axolotl-block-pool", "default.rgw.log"}
+
+	for _, tc := range []struct {
+		name   string
+		target string
+		edit   func(*Status)
+		want   Result
+		msg    string
+	}{
+		{name: "healthy size 3 min_size 2 and ok-to-stop passes", target: "cp-2", want: Pass, msg: "osd ok-to-stop passed for host cp-2"},
+		{name: "ok-to-stop refuses target host with affected PGs", target: "cp-2", edit: func(s *Status) {
+			s.OKToStop.Hosts[1] = HostOKToStop{
+				Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: false,
+				NumOKPGs: 5, NumNotOKPGs: 2, AffectedPGs: []string{"2.1", "3.0"},
+			}
+		}, want: Fail, msg: "2.1, 3.0"},
+		{name: "ok-to-stop refuses another host but target host passes", target: "cp-1", edit: func(s *Status) {
+			s.OKToStop.Hosts[1] = HostOKToStop{
+				Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: false,
+				NumOKPGs: 5, NumNotOKPGs: 2, AffectedPGs: []string{"2.1", "3.0"},
+			}
+		}, want: Pass, msg: "host cp-1"},
+		{name: "internal pool .mgr min_size=1 fails", target: "cp-2", edit: func(s *Status) {
+			s.OSDMap.Pools[0].MinSize = 1
+		}, want: Fail, msg: "live pool .mgr min_size=1 invalid for size=3"},
+		{name: "internal pool default.rgw.log size=2 fails", target: "cp-2", edit: func(s *Status) {
+			s.OSDMap.Pools[2].Size = 2
+			s.OSDMap.Pools[2].MinSize = 1
+		}, want: Fail, msg: "live pool default.rgw.log size=2, want 3"},
+		{name: "pool min_size == size fails", target: "cp-2", edit: func(s *Status) {
+			s.OSDMap.Pools[1].MinSize = 3
+		}, want: Fail, msg: "min_size=3 invalid for size=3"},
+		{name: "unknown host fails closed as Unknown", target: "cp-99", want: Unknown, msg: "is not in the OSD tree"},
+		{name: "zero OSDs on target host fails closed as Unknown", target: "cp-2", edit: func(s *Status) {
+			s.OSDMap.Buckets[2].Children = []int64{}
+		}, want: Unknown, msg: "has zero OSDs"},
+		{name: "ok-to-stop host error fails closed as Unknown", target: "cp-2", edit: func(s *Status) {
+			s.OKToStop.Hosts[1] = HostOKToStop{
+				Host: "cp-2", OSDs: []int64{2, 3}, AffectedPGs: []string{}, Error: "osd ok-to-stop: 1 PGs have unknown state",
+			}
+		}, want: Unknown, msg: "unknown state"},
+		{name: "ok-to-stop OSD list disagrees with CRUSH tree", target: "cp-2", edit: func(s *Status) {
+			s.OKToStop.Hosts[1].OSDs = []int64{2}
+		}, want: Unknown, msg: "checked OSDs [2], but OSD tree"},
+		{name: "pool inventory disagrees with expected pools", target: "cp-2", edit: func(s *Status) {
+			s.OSDMap.Pools = s.OSDMap.Pools[:2]
+		}, want: Unknown, msg: "missing [default.rgw.log]"},
+		{name: "stale PG rows when ok-to-stop reports ok fails closed as Unknown", target: "cp-2", edit: func(s *Status) {
+			s.PGs.Pools[1].Groups[0].MinReportedEpoch = 39
+		}, want: Unknown, msg: "not at the OSD map's epoch 40"},
+		{name: "mgr mismatch between pg dump and ok-to-stop", target: "cp-2", edit: func(s *Status) {
+			s.OKToStop.ServedBy = &ServedBy{MgrEpoch: 10, ActiveGID: 4101}
+		}, want: Unknown, msg: "same active mgr"},
+		{name: "ok-to-stop component errored", target: "cp-2", edit: func(s *Status) {
+			s.OKToStop = OKToStop{Observation: Observation{Error: "no available active mgr"}}
+		}, want: Unknown, msg: "no available active mgr"},
+		{name: "ok-to-stop component stale", target: "cp-2", edit: func(s *Status) {
+			s.OKToStop.Observation = obs(t0.Add(-time.Minute))
+		}, want: Unknown, msg: "older than"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := threeHostsSize3()
+			if tc.edit != nil {
+				tc.edit(s)
+			}
+			o := EvaluatePools(s, tc.target, pools, 3, lim())
+			if o.Result != tc.want || (tc.msg != "" && !strings.Contains(o.Message, tc.msg)) {
+				t.Errorf("got %+v, want %s containing %q", o, tc.want, tc.msg)
+			}
+		})
 	}
 }

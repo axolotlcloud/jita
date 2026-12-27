@@ -345,3 +345,193 @@ func ObserveBalancer(st *Status, l Limits) (*Balancer, error) {
 	b := st.Balancer
 	return &b, nil
 }
+
+// HostOSDs returns the sorted OSD IDs beneath CRUSH host bucket targetHost in
+// m, or an error if targetHost is absent, is not a host bucket, references an
+// unknown OSD, or has zero OSDs.
+func HostOSDs(m *OSDMap, targetHost string) ([]int64, error) {
+	if targetHost == "" {
+		return nil, fmt.Errorf("no target CRUSH host")
+	}
+	byID := make(map[int64]Bucket, len(m.Buckets))
+	var target *Bucket
+	for i := range m.Buckets {
+		b := &m.Buckets[i]
+		byID[b.ID] = *b
+		if b.Name == targetHost && b.Type == "host" {
+			target = b
+		}
+	}
+	if target == nil {
+		return nil, fmt.Errorf("CRUSH host %q is not in the OSD tree at epoch %d", targetHost, m.Epoch)
+	}
+	knownOSDs := make(map[int64]bool, len(m.OSDs))
+	for _, o := range m.OSDs {
+		knownOSDs[o.ID] = true
+	}
+	var out []int64
+	seen := map[int64]bool{}
+	var collect func(id int64) error
+	collect = func(id int64) error {
+		if seen[id] {
+			return nil
+		}
+		seen[id] = true
+		b, ok := byID[id]
+		if !ok {
+			return fmt.Errorf("CRUSH bucket %d under host %q is missing at epoch %d", id, targetHost, m.Epoch)
+		}
+		for _, c := range b.Children {
+			if c >= 0 {
+				if !knownOSDs[c] {
+					return fmt.Errorf("CRUSH host %q lists osd.%d, which is not in the OSD map at epoch %d", targetHost, c, m.Epoch)
+				}
+				if !slices.Contains(out, c) {
+					out = append(out, c)
+				}
+			} else {
+				if err := collect(c); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := collect(target.ID); err != nil {
+		return nil, err
+	}
+	slices.Sort(out)
+	if len(out) == 0 {
+		return nil, fmt.Errorf("CRUSH host %q has zero OSDs in the OSD tree at epoch %d", targetHost, m.Epoch)
+	}
+	return out, nil
+}
+
+// EvaluatePools verifies live pool redundancy invariants from `osd dump`
+// (size == poolSize, 2 <= min_size < size when size >= 3, or 1 <= min_size < size
+// when size == 2, for every pool including internal pools such as .mgr and
+// default.rgw.*) and Ceph's `osd ok-to-stop` answer for all OSDs on targetHost.
+//
+// It fails closed (Unknown) on any missing, stale, or invalid component,
+// unknown host, zero OSDs on the host, OSD-set mismatch, or stale PG rows when
+// ok-to-stop reports ok.
+func EvaluatePools(st *Status, targetHost string, expectedPools []string, poolSize int64, l Limits) Outcome {
+	if st == nil {
+		return unknown("no Ceph status")
+	}
+	if targetHost == "" {
+		return unknown("no target CRUSH host")
+	}
+	if poolSize < 2 {
+		return unknown("invalid expected pool size %d", poolSize)
+	}
+	if err := l.fresh("osd map", st.OSDMap.Observation); err != nil {
+		return unknown("%v", err)
+	}
+	if err := st.OSDMap.validate(); err != nil {
+		return unknown("osd map: %v", err)
+	}
+	if err := l.fresh("ok-to-stop", st.OKToStop.Observation); err != nil {
+		return unknown("%v", err)
+	}
+	if err := st.OKToStop.validate(); err != nil {
+		return unknown("ok-to-stop: %v", err)
+	}
+
+	if len(expectedPools) > 0 {
+		liveNames := make(map[string]bool, len(st.OSDMap.Pools))
+		for _, p := range st.OSDMap.Pools {
+			liveNames[p.Name] = true
+		}
+		var missing, extra []string
+		for _, want := range expectedPools {
+			if !liveNames[want] {
+				missing = append(missing, want)
+			}
+		}
+		for name := range liveNames {
+			if !slices.Contains(expectedPools, name) {
+				extra = append(extra, name)
+			}
+		}
+		sort.Strings(missing)
+		sort.Strings(extra)
+		if len(missing) > 0 || len(extra) > 0 {
+			return unknown("OSD map at epoch %d does not cover exactly the expected pools: missing %v, unexpected %v", st.OSDMap.Epoch, missing, extra)
+		}
+	}
+
+	var bad []string
+	for _, p := range st.OSDMap.Pools {
+		if p.Size != poolSize {
+			bad = append(bad, fmt.Sprintf("live pool %s size=%d, want %d", p.Name, p.Size, poolSize))
+		}
+		if p.MinSize < 1 || p.MinSize >= p.Size || (p.Size >= 3 && p.MinSize < 2) {
+			bad = append(bad, fmt.Sprintf("live pool %s min_size=%d invalid for size=%d", p.Name, p.MinSize, p.Size))
+		}
+	}
+
+	hostOSDs, err := HostOSDs(&st.OSDMap, targetHost)
+	if err != nil {
+		return unknown("%v", err)
+	}
+	var hostEntry *HostOKToStop
+	for i := range st.OKToStop.Hosts {
+		if st.OKToStop.Hosts[i].Host == targetHost {
+			hostEntry = &st.OKToStop.Hosts[i]
+			break
+		}
+	}
+	if hostEntry == nil {
+		return unknown("ok-to-stop has no entry for host %q", targetHost)
+	}
+	if hostEntry.Error != "" {
+		return unknown("ok-to-stop for host %s: %s", targetHost, hostEntry.Error)
+	}
+	if !slices.Equal(hostEntry.OSDs, hostOSDs) {
+		return unknown("ok-to-stop for host %s checked OSDs %v, but OSD tree at epoch %d has %v", targetHost, hostEntry.OSDs, st.OSDMap.Epoch, hostOSDs)
+	}
+
+	if !hostEntry.OKToStop {
+		detail := fmt.Sprintf("ceph osd ok-to-stop refused host %s (osds %v): %d PG(s) not ok", targetHost, hostOSDs, hostEntry.NumNotOKPGs)
+		if len(hostEntry.AffectedPGs) > 0 {
+			pgs := strings.Join(hostEntry.AffectedPGs, ", ")
+			if hostEntry.AffectedPGsTruncated {
+				pgs += ", ..."
+			}
+			detail += fmt.Sprintf(" (%s)", pgs)
+		}
+		bad = append(bad, detail)
+	}
+	if len(bad) > 0 {
+		if len(bad) > 8 {
+			bad = append(bad[:8], fmt.Sprintf("and %d more", len(bad)-8))
+		}
+		return fail("%s", strings.Join(bad, "; "))
+	}
+
+	// Verify the active mgr's PG map was fresh and caught up to the OSD map
+	// when it answered ok-to-stop.
+	if err := l.fresh("pg dump", st.PGs.Observation); err != nil {
+		return unknown("%v", err)
+	}
+	if err := st.PGs.validate(); err != nil {
+		return unknown("pg dump: %v", err)
+	}
+	if st.PGs.ServedBy == nil || *st.PGs.ServedBy != *st.OKToStop.ServedBy {
+		return unknown("pg dump and ok-to-stop were not served by the same active mgr")
+	}
+	lag := l.MaxPGMapLag
+	if lag == 0 {
+		lag = 30 * time.Second
+	}
+	if st.PGs.ObservedAt.Sub(st.PGs.PGMapStamp) > lag || st.PGs.PGMapStamp.After(st.PGs.ObservedAt.Add(l.Skew)) {
+		return unknown("the mgr's PG map was last updated at %s, not within %s of the pg dump at %s",
+			st.PGs.PGMapStamp.UTC().Format(time.RFC3339), lag, st.PGs.ObservedAt.UTC().Format(time.RFC3339))
+	}
+	if err := pgRowsMatchOSDMap(st); err != nil {
+		return unknown("%v", err)
+	}
+	return pass("all %d live pools match size %d with valid min_size and osd ok-to-stop passed for host %s (osds %v, %d PGs checked, epoch %d)",
+		len(st.OSDMap.Pools), poolSize, targetHost, hostOSDs, hostEntry.NumOKPGs, st.OSDMap.Epoch)
+}

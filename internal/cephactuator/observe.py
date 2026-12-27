@@ -9,8 +9,8 @@ once per observation cycle. It reads one JSON object on stdin:
 and writes one JSON object on stdout. It takes no command input: the commands
 below are the only ones it sends, all in one authenticated librados session
 and all to a monitor. The monitor checks this user's exact command caps and
-proxies `pg dump` and `balancer status` to the active mgr itself, so the user
-needs no mgr caps and never opens an mgr session. (Sending them directly to
+proxies `pg dump`, `balancer status`, and `osd ok-to-stop` to the active mgr
+itself, so the user needs no mgr caps and never opens an mgr session. (Sending them directly to
 the mgr would need the mgrmap subscription, which Squid grants only with
 `allow service mon r`, and that also allows `config dump` and `log last`.)
 The CephX user's caps, not this file, are what keep the session read-only.
@@ -28,6 +28,7 @@ ZERO_FSID = "00000000-0000-0000-0000-000000000000"
 # evidence.
 MAX_OUTPUT_BYTES = 32 << 20
 MAX_OUTS_BYTES = 1024
+MAX_OK_TO_STOP_HOSTS = 256
 
 
 def _client_conf(cfg):
@@ -99,10 +100,76 @@ def mon(cluster, name, cmd, timeout):
     return rec
 
 
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _host_osds_from_tree(tree_rec):
+    """Returns ([(host_name, sorted_osd_ids), ...], error_str) from osd-tree."""
+    if tree_rec.get("ret") != 0 or "out" not in tree_rec:
+        return None, "no osd tree to determine host OSDs"
+    try:
+        doc = json.loads(tree_rec["out"])
+    except ValueError:
+        return None, "malformed osd tree JSON"
+    if not isinstance(doc, dict) or not isinstance(doc.get("nodes"), list):
+        return None, "osd tree missing nodes"
+    by_id = {}
+    for n in doc["nodes"]:
+        if not isinstance(n, dict) or not _is_int(n.get("id")):
+            return None, "osd tree has malformed node"
+        by_id[n["id"]] = n
+
+    def collect_osds(bucket_id, seen):
+        if bucket_id in seen:
+            return []
+        seen.add(bucket_id)
+        node = by_id.get(bucket_id)
+        if not isinstance(node, dict):
+            return []
+        children = node.get("children")
+        if not isinstance(children, list):
+            return []
+        out = []
+        for c in children:
+            if not _is_int(c):
+                raise ValueError("non-integer child id in osd tree")
+            if c >= 0:
+                out.append(c)
+            else:
+                out.extend(collect_osds(c, seen))
+        return out
+
+    hosts = []
+    seen_names = set()
+    try:
+        for n in doc["nodes"]:
+            if n.get("type") != "host":
+                continue
+            name = n.get("name")
+            if not isinstance(name, str) or not name or name in seen_names:
+                return None, "malformed or duplicate host bucket in osd tree"
+            seen_names.add(name)
+            osd_ids = sorted(set(collect_osds(n["id"], set())))
+            for osd_id in osd_ids:
+                if not _is_int(osd_id) or osd_id < 0:
+                    return None, "invalid OSD id in osd tree"
+            hosts.append((name, osd_ids))
+    except ValueError as e:
+        return None, str(e)
+    if not hosts:
+        return None, "no host buckets in osd tree"
+    if len(hosts) > MAX_OK_TO_STOP_HOSTS:
+        return None, "more than %d CRUSH hosts" % MAX_OK_TO_STOP_HOSTS
+    hosts.sort(key=lambda pair: pair[0])
+    return hosts, ""
+
+
 def observe(cluster, timeout):
     """Runs the fixed read-only command list. The order matters: the OSD tree
     is read at the osd dump's epoch, and the mgr map is read before and after
-    the two mgr-served commands so a failover in between is visible."""
+    the mgr-served commands (pg dump, balancer status, and per-host osd
+    ok-to-stop) so a failover in between is visible."""
     results = []
     results.append(mon(cluster, "status", {"prefix": "status", "format": "json"}, timeout))
     results.append(mon(cluster, "health", {"prefix": "health", "detail": "detail", "format": "json"}, timeout))
@@ -112,19 +179,49 @@ def observe(cluster, timeout):
     if dump.get("ret") == 0 and "out" in dump:
         try:
             e = json.loads(dump["out"]).get("epoch")
-            if isinstance(e, int) and not isinstance(e, bool) and e > 0:
+            if _is_int(e) and e > 0:
                 epoch = e
         except ValueError:
             pass
     if epoch is None:
-        results.append({"name": "osd-tree", "ret": -22, "error": "no osd dump epoch to read the tree at"})
+        tree = {"name": "osd-tree", "ret": -22, "error": "no osd dump epoch to read the tree at"}
     else:
-        results.append(mon(cluster, "osd-tree", {"prefix": "osd tree", "epoch": epoch, "format": "json"}, timeout))
+        tree = mon(cluster, "osd-tree", {"prefix": "osd tree", "epoch": epoch, "format": "json"}, timeout)
+    results.append(tree)
+    host_osds, ok_to_stop_error = _host_osds_from_tree(tree)
     results.append(mon(cluster, "mgr-dump-before", {"prefix": "mgr dump", "format": "json"}, timeout))
+    mgr_before = results[-1]
     results.append(mon(cluster, "pg-dump", {"prefix": "pg dump", "format": "json"}, timeout))
     results.append(mon(cluster, "balancer-status", {"prefix": "balancer status", "format": "json"}, timeout))
+    ok_to_stop = []
+    if not ok_to_stop_error and mgr_before.get("ret") != 0:
+        ok_to_stop_error = "mgr dump before failed"
+    if not ok_to_stop_error:
+        for host, osd_ids in host_osds:
+            if not osd_ids:
+                ok_to_stop.append(
+                    {
+                        "name": "osd-ok-to-stop",
+                        "host": host,
+                        "osds": [],
+                        "ret": -22,
+                        "error": "host has no OSDs",
+                    }
+                )
+                continue
+            # Strictly validate OSD IDs as non-negative integers so Ceph
+            # wildcards ("any", "all", "*") or arbitrary strings can never be sent.
+            ids = []
+            for osd_id in osd_ids:
+                if not _is_int(osd_id) or osd_id < 0:
+                    raise ValueError("invalid OSD id")
+                ids.append(str(osd_id))
+            rec = mon(cluster, "osd-ok-to-stop", {"prefix": "osd ok-to-stop", "ids": ids, "format": "json"}, timeout)
+            rec["host"] = host
+            rec["osds"] = osd_ids
+            ok_to_stop.append(rec)
     results.append(mon(cluster, "mgr-dump-after", {"prefix": "mgr dump", "format": "json"}, timeout))
-    return results
+    return results, ok_to_stop, ok_to_stop_error
 
 
 def main():
@@ -137,22 +234,23 @@ def main():
     try:
         session_fsid = cluster.get_fsid()
         connected = time.time()
-        results = observe(cluster, int(cfg["timeout"]))
+        results, ok_to_stop, ok_to_stop_error = observe(cluster, int(cfg["timeout"]))
         end_fsid = cluster.get_fsid()
     finally:
         cluster.shutdown()
-    json.dump(
-        {
-            "version": 1,
-            "started": started,
-            "connected": connected,
-            "finished": time.time(),
-            "sessionFSID": session_fsid,
-            "endFSID": end_fsid,
-            "results": results,
-        },
-        sys.stdout,
-    )
+    out = {
+        "version": 1,
+        "started": started,
+        "connected": connected,
+        "finished": time.time(),
+        "sessionFSID": session_fsid,
+        "endFSID": end_fsid,
+        "results": results,
+        "okToStop": ok_to_stop,
+    }
+    if ok_to_stop_error:
+        out["okToStopError"] = ok_to_stop_error
+    json.dump(out, sys.stdout)
 
 
 if __name__ == "__main__":

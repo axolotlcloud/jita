@@ -77,6 +77,17 @@ func TestDecodeRequiresCompleteComponents(t *testing.T) {
 		"a longer maximum age":    func(m map[string]any) { m["maxAgeSeconds"] = 300 },
 		"no OSD map epoch":        func(m map[string]any) { delete(obj(m, "osdMap"), "epoch") },
 		"a balancer without mode": func(m map[string]any) { delete(obj(m, "balancer"), "mode") },
+		"omitted okToStop hosts":  func(m map[string]any) { delete(obj(m, "okToStop"), "hosts") },
+		"empty okToStop hosts":    func(m map[string]any) { obj(m, "okToStop")["hosts"] = []any{} },
+		"omitted okToStop mgr":    func(m map[string]any) { delete(obj(m, "okToStop"), "servedBy") },
+		"omitted host osds":       func(m map[string]any) { delete(obj(m, "okToStop")["hosts"].([]any)[0].(map[string]any), "osds") },
+		"omitted affectedPGs":     func(m map[string]any) { delete(obj(m, "okToStop")["hosts"].([]any)[0].(map[string]any), "affectedPGs") },
+		"okToStop true with err": func(m map[string]any) {
+			obj(m, "okToStop")["hosts"].([]any)[0].(map[string]any)["error"] = "timeout"
+		},
+		"okToStop false no pgs": func(m map[string]any) {
+			obj(m, "okToStop")["hosts"].([]any)[0].(map[string]any)["okToStop"] = false
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := c.decode(wire(t, twoHosts(), edit)); err == nil {

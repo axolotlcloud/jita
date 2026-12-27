@@ -236,6 +236,14 @@ func TestRealCeph(t *testing.T) {
 			if _, err := cephstatus.ObserveBalancer(&st, lim); err != nil {
 				t.Fatalf("run %d: balancer: %v", run, err)
 			}
+			for _, host := range []string{"harness-host-0", "harness-host-1", "harness-host-2"} {
+				if o := cephstatus.EvaluatePools(&st, host, []string{".mgr", "harness"}, 2, lim); o.Result != cephstatus.Pass {
+					t.Fatalf("run %d: pools/ok-to-stop for %s: %+v", run, host, o)
+				}
+			}
+			if o := cephstatus.EvaluatePools(&st, "no-such-host", []string{".mgr", "harness"}, 2, lim); o.Result != cephstatus.Unknown {
+				t.Fatalf("run %d: unknown host must be Unknown, got %+v", run, o)
+			}
 			time.Sleep(time.Second)
 		}
 	})
@@ -404,7 +412,7 @@ func TestRealCeph(t *testing.T) {
 			if st.Cycle.Error != "" {
 				t.Fatalf("cycle failed: %s", st.Cycle.Error)
 			}
-			for _, sb := range []*cephstatus.ServedBy{st.PGs.ServedBy, st.Balancer.ServedBy} {
+			for _, sb := range []*cephstatus.ServedBy{st.PGs.ServedBy, st.Balancer.ServedBy, st.OKToStop.ServedBy} {
 				if sb != nil && (st.MgrMap.Error != "" || sb.ActiveGID != st.MgrMap.ActiveGID || sb.MgrEpoch != st.MgrMap.Epoch) {
 					t.Fatalf("mgr-served data from gid %d epoch %d, mgr map gid %d epoch %d", sb.ActiveGID, sb.MgrEpoch, st.MgrMap.ActiveGID, st.MgrMap.Epoch)
 				}
@@ -416,7 +424,7 @@ func TestRealCeph(t *testing.T) {
 					t.Fatalf("PGs unavailable (%s) but the gate is %s", st.PGs.Error, o.Result)
 				}
 			}
-			if st.MgrMap.Error == "" && st.MgrMap.ActiveGID != before.MgrMap.ActiveGID && st.PGs.Error == "" && st.Balancer.Error == "" {
+			if st.MgrMap.Error == "" && st.MgrMap.ActiveGID != before.MgrMap.ActiveGID && st.PGs.Error == "" && st.Balancer.Error == "" && st.OKToStop.Error == "" {
 				t.Logf("mgr gid %d -> %d; saw a gap without PG data: %t", before.MgrMap.ActiveGID, st.MgrMap.ActiveGID, sawGap)
 				break
 			}
@@ -454,8 +462,8 @@ func TestRealCeph(t *testing.T) {
 			t.Fatal(err)
 		}
 		st := buildStatus(&env, start, time.Now().UTC(), h.fsid)
-		if st.PGs.Error == "" || st.Balancer.Error == "" {
-			t.Fatalf("mgr-served data survived a failover inside the bracket: pgs %+v balancer %+v", st.PGs.ServedBy, st.Balancer.ServedBy)
+		if st.PGs.Error == "" || st.Balancer.Error == "" || st.OKToStop.Error == "" {
+			t.Fatalf("mgr-served data survived a failover inside the bracket: pgs %+v balancer %+v okToStop %+v", st.PGs.ServedBy, st.Balancer.ServedBy, st.OKToStop.ServedBy)
 		}
 		t.Logf("pgs: %s", st.PGs.Error)
 		deadline := time.Now().Add(90 * time.Second)
@@ -546,10 +554,19 @@ func TestRealCeph(t *testing.T) {
 			if clean.Result == cephstatus.Unknown || active.Result == cephstatus.Unknown {
 				sawUnknown = true
 			}
-			if st.OSDMap.Error == "" && st.PGs.Error == "" {
+			if st.OSDMap.Error == "" && st.PGs.Error == "" && st.OKToStop.Error == "" {
 				i := slices.IndexFunc(st.OSDMap.OSDs, func(o cephstatus.OSD) bool { return o.ID == 2 })
 				if i >= 0 && !st.OSDMap.OSDs[i].Up && clean.Result == cephstatus.Fail {
-					t.Logf("clean gate: %s (saw rows predating the change: %t)", clean.Message, sawUnknown)
+					// With osd.2 down on a size=2, min_size=1 pool, stopping
+					// harness-host-0 or harness-host-1 would take the surviving
+					// replica of PGs that shared osd.2 offline, so ok-to-stop
+					// must return EBUSY / Fail for at least one surviving host.
+					o0 := cephstatus.EvaluatePools(&st, "harness-host-0", []string{".mgr", "harness"}, 2, lim)
+					o1 := cephstatus.EvaluatePools(&st, "harness-host-1", []string{".mgr", "harness"}, 2, lim)
+					if o0.Result != cephstatus.Fail && o1.Result != cephstatus.Fail {
+						t.Fatalf("expected ok-to-stop Fail for a surviving host with osd.2 down: host-0=%+v host-1=%+v", o0, o1)
+					}
+					t.Logf("clean gate: %s (saw rows predating the change: %t); ok-to-stop host-0=%s host-1=%s", clean.Message, sawUnknown, o0.Result, o1.Result)
 					return
 				}
 			}
@@ -672,6 +689,9 @@ func deniedCommands() []map[string]any {
 		{"prefix": "mon dump"},
 		{"prefix": "report"},
 		{"prefix": "osd crush dump"},
+		{"prefix": "osd safe-to-destroy", "ids": []string{"0"}},
+		{"prefix": "mon ok-to-stop", "ids": []string{"a"}},
+		{"prefix": "mds ok-to-stop", "ids": []string{"0"}},
 	}
 }
 

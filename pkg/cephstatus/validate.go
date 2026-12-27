@@ -24,6 +24,7 @@ func (s *Status) Validate() error {
 		{"mgrMap", s.MgrMap.validate()},
 		{"pgs", s.PGs.validate()},
 		{"balancer", s.Balancer.validate()},
+		{"okToStop", s.OKToStop.validate()},
 	} {
 		if c.err != nil {
 			return fmt.Errorf("%s: %w", c.name, c.err)
@@ -158,6 +159,57 @@ func (b *Balancer) validate() error {
 	}
 	if b.ServedBy == nil || b.ServedBy.MgrEpoch == 0 || b.ServedBy.ActiveGID == 0 || b.Mode == "" {
 		return errors.New("missing balancer data")
+	}
+	return nil
+}
+
+func (o *OKToStop) validate() error {
+	if !o.hasData() {
+		return nil
+	}
+	if o.ServedBy == nil || o.ServedBy.MgrEpoch == 0 || o.ServedBy.ActiveGID == 0 {
+		return errors.New("no stable serving mgr")
+	}
+	if len(o.Hosts) == 0 || len(o.Hosts) > MaxHosts {
+		return errors.New("no hosts or too many hosts")
+	}
+	seen := make(map[string]bool, len(o.Hosts))
+	for _, h := range o.Hosts {
+		if h.Host == "" || seen[h.Host] {
+			return fmt.Errorf("malformed or repeated host %q", h.Host)
+		}
+		seen[h.Host] = true
+		if h.OSDs == nil || h.AffectedPGs == nil {
+			return fmt.Errorf("host %s: omitted osds or affectedPGs", h.Host)
+		}
+		if len(h.AffectedPGs) > MaxAffectedPGs {
+			return fmt.Errorf("host %s: too many affected PGs", h.Host)
+		}
+		if h.Error != "" {
+			if h.OKToStop {
+				return fmt.Errorf("host %s: okToStop is true despite error", h.Host)
+			}
+			continue
+		}
+		if len(h.OSDs) == 0 {
+			return fmt.Errorf("host %s: no OSDs", h.Host)
+		}
+		osdSeen := make(map[int64]bool, len(h.OSDs))
+		for _, id := range h.OSDs {
+			if id < 0 || osdSeen[id] {
+				return fmt.Errorf("host %s: malformed or repeated osd.%d", h.Host, id)
+			}
+			osdSeen[id] = true
+		}
+		if h.NumOKPGs < 0 || h.NumNotOKPGs < 0 {
+			return fmt.Errorf("host %s: negative PG count", h.Host)
+		}
+		if h.OKToStop && (h.NumNotOKPGs != 0 || len(h.AffectedPGs) != 0) {
+			return fmt.Errorf("host %s: okToStop is true with %d not-ok PGs", h.Host, h.NumNotOKPGs)
+		}
+		if !h.OKToStop && h.NumNotOKPGs == 0 && len(h.AffectedPGs) == 0 {
+			return fmt.Errorf("host %s: okToStop is false with no not-ok PGs", h.Host)
+		}
 	}
 	return nil
 }

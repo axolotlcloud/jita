@@ -54,6 +54,9 @@ func servable(latest *cephstatus.Status, now time.Time, interval, maxAge time.Du
 	if o, ok := stale(st.Balancer.Observation); ok {
 		st.Balancer = cephstatus.Balancer{Observation: o}
 	}
+	if o, ok := stale(st.OKToStop.Observation); ok {
+		st.OKToStop = cephstatus.OKToStop{Observation: o}
+	}
 	return st
 }
 
