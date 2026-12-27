@@ -168,6 +168,7 @@ jobs:
       - checks
       - envtest
       - ceph-harness
+      - image
     if: always()
     runs-on: ubuntu-latest
     permissions: {}
@@ -183,11 +184,12 @@ jobs:
           CHECKS: ${{ needs.checks.result }}
           ENVTEST: ${{ needs.envtest.result }}
           CEPH_HARNESS: ${{ needs.ceph-harness.result }}
+          IMAGE: ${{ needs.image.result }}
           # Must match the envtest job's if condition.
           SKIP_ENVTEST: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-please--') && github.event.pull_request.user.login == 'axolotl-release-agent[bot]' }}
         run: |
-          echo "checks: $CHECKS, envtest: $ENVTEST, ceph harness: $CEPH_HARNESS"
-          [ "$CHECKS" = success ] && [ "$CEPH_HARNESS" = success ] || exit 1
+          echo "checks: $CHECKS, envtest: $ENVTEST, ceph harness: $CEPH_HARNESS, image: $IMAGE"
+          [ "$CHECKS" = success ] && [ "$CEPH_HARNESS" = success ] && [ "$IMAGE" = success ] || exit 1
           [ "$ENVTEST" = success ] && exit 0
           [ "$SKIP_ENVTEST" = true ] && [ "$ENVTEST" = skipped ]
 
@@ -208,6 +210,36 @@ jobs:
       # Fails when go.mod changes without updating the flake's vendorHash.
       - name: Build the CLI
         run: nix build .#jita
+
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Buildx needs sudo and containers, so leave them enabled.
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the container image
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with:
+          source: .
+          files: docker-bake.hcl
+          targets: default,ceph-actuator
+          push: false
+          set: |
+            *.platform=linux/amd64
 
   request-release:
     name: Request release
