@@ -1106,8 +1106,10 @@ func (r *Reconciler) nmCall(ctx context.Context, deadline, grant time.Time, time
 	return r.classifyStepErr(ctx, c, deadline, grant, fn(c), timeoutMsg)
 }
 
-// nmCordon is step 3: within its deadline, cordon the node with the run's
-// marker once the pre-cordon checks pass, before the mint and again after it.
+// nmCordon is step 3: within its deadline, re-evaluate PreDisruption and
+// cordon the node with the run's marker once the pre-cordon checks pass,
+// before the mint and again after it, requiring PreDisruption's validUntil to
+// hold through the cordon write.
 func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext) error {
 	st := nmNode(u)
 	deadline := r.stepDeadline(st, nodePatchStepTimeout)
@@ -1128,6 +1130,7 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 		})
 	}
 	var lastErr error
+	var preVerdict *predicateVerdict
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1164,13 +1167,52 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 		if attempt > maxNodePatchAttempts {
 			return stopWithRecovery(nothing, "Node %s kept changing; cordon gave up after %d attempts: %w", n.Name, maxNodePatchAttempts, lastErr)
 		}
-		wctx, cancel, err := r.stepCallContext(ctx, 0, deadline, grant)
+		// Re-evaluate PreDisruption right before the first cordon write (after
+		// MigrateVMIs, which may take up to migrationTimeout) so freshness
+		// bounds hold when the node is actually disrupted.
+		if preVerdict == nil {
+			live, err := r.nmLiveAuth(ctx, u, deadline, grant, timeoutMsg)
+			if err != nil {
+				return err
+			}
+			grant = live.expiresAt
+			var v predicateVerdict
+			if err := r.nmCall(ctx, deadline, grant, timeoutMsg, func(c context.Context) error {
+				osImages, err := r.nmOSImages(c, u, st)
+				if err != nil {
+					return err
+				}
+				v, err = r.evaluateNodeMaintenancePredicate(c, u, live, v1alpha1.TalosMaintenancePreDisruption, osImages, false)
+				return err
+			}); err != nil {
+				return err
+			}
+			r.recordGate(st, v1alpha1.TalosMaintenancePreDisruption, v)
+			if !v.passed {
+				return stopWithRecovery(nothing, "PreDisruption no longer passes before cordon: %s", v.detail)
+			}
+			preVerdict = &v
+		}
+		if !preVerdict.validUntil.IsZero() && !r.now().Before(preVerdict.validUntil) {
+			return stopWithRecovery(nothing, "the PreDisruption verdict expired at %s before cordon", preVerdict.validUntil.UTC().Format(time.RFC3339))
+		}
+		cordonDeadline := deadline
+		cordonTimeoutMsg := timeoutMsg
+		if !preVerdict.validUntil.IsZero() && preVerdict.validUntil.Before(cordonDeadline) {
+			cordonDeadline = preVerdict.validUntil
+			cordonTimeoutMsg = fmt.Sprintf("the PreDisruption verdict expired at %s before cordon", preVerdict.validUntil.UTC().Format(time.RFC3339))
+		}
+		wctx, cancel, err := r.stepCallContext(ctx, 0, cordonDeadline, grant)
 		if err != nil {
-			return r.classifyStepErr(ctx, nil, deadline, grant, err, timeoutMsg)
+			cErr := r.classifyStepErr(ctx, nil, cordonDeadline, grant, err, cordonTimeoutMsg)
+			if ctx.Err() != nil || errors.Is(cErr, errRequestCancelled) {
+				return cErr
+			}
+			return stopWithRecovery(nothing, "%w", stopReason(cErr))
 		}
 		dw, err := r.openDrainWriter(wctx, u, st.Name, v1alpha1.TalosNodeMaintenanceStepCordon, grant)
 		if err != nil {
-			cErr := r.classifyStepErr(ctx, wctx, deadline, grant, err, timeoutMsg)
+			cErr := r.classifyStepErr(ctx, wctx, cordonDeadline, grant, err, cordonTimeoutMsg)
 			cancel()
 			if ctx.Err() != nil || errors.Is(cErr, errRequestCancelled) {
 				return cErr
@@ -1179,24 +1221,50 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 		}
 
 		// Read the Node and check again after opening the writer, right before
-		// the patch; the migration proof's VMI read is the last read.
-		if err := r.nmCall(ctx, deadline, grant, timeoutMsg, readNode(&n)); err != nil {
+		// the patch; the migration proof's VMI read is the last read, and the
+		// PreDisruption verdict must still be valid.
+		if err := r.nmCall(ctx, cordonDeadline, grant, cordonTimeoutMsg, readNode(&n)); err != nil {
 			cancel()
-			return err
+			if ctx.Err() != nil || errors.Is(err, errRequestCancelled) {
+				return err
+			}
+			return stopWithRecovery(nothing, "%w", stopReason(err))
 		}
 		if _, m := cordonMarker(ctx, n); m || n.Spec.Unschedulable {
 			cancel()
 			continue
 		}
-		if err := r.nmCall(ctx, deadline, grant, timeoutMsg, func(c context.Context) error { return r.checkCordonPreconditions(c, st, n.Name) }); err != nil {
+		if err := r.nmCall(ctx, cordonDeadline, grant, cordonTimeoutMsg, func(c context.Context) error { return r.checkCordonPreconditions(c, st, n.Name) }); err != nil {
 			cancel()
-			return err
+			if ctx.Err() != nil || errors.Is(err, errRequestCancelled) {
+				return err
+			}
+			var se *nmStop
+			if errors.As(err, &se) && se.recovery != "" {
+				return err
+			}
+			return stopWithRecovery(nothing, "%w", stopReason(err))
+		}
+		if !preVerdict.validUntil.IsZero() && !r.now().Before(preVerdict.validUntil) {
+			cancel()
+			return stopWithRecovery(nothing, "the PreDisruption verdict expired at %s before cordon", preVerdict.validUntil.UTC().Format(time.RFC3339))
 		}
 		err = dw.cordon()
 		wTimedOut := errors.Is(wctx.Err(), context.DeadlineExceeded)
 		cancel()
-		if err == nil || isPatchPreconditionFailure(err) {
-			// Read the Node again: done, or lost a race.
+		if err == nil {
+			if !preVerdict.validUntil.IsZero() && !r.now().Before(preVerdict.validUntil) {
+				return stopWithRecovery(
+					ownCordonRecovery("the node was cordoned, not drained or rebooted", st.Marker),
+					"the PreDisruption verdict expired at %s during cordon", preVerdict.validUntil.UTC().Format(time.RFC3339),
+				)
+			}
+			// Read the Node again: done.
+			lastErr = nil
+			continue
+		}
+		if isPatchPreconditionFailure(err) {
+			// Read the Node again: lost a race.
 			lastErr = err
 			continue
 		}
@@ -1207,13 +1275,19 @@ func (r *Reconciler) nmCordon(ctx context.Context, u *v1alpha1.TalosUpgrade, aut
 			return err
 		}
 		if wTimedOut {
-			return r.classifyStepErr(ctx, wctx, deadline, grant, err, timeoutMsg)
+			return r.classifyStepErr(ctx, wctx, cordonDeadline, grant, err, cordonTimeoutMsg)
 		}
 		// Read back in case the patch committed before the response was lost.
 		var after *corev1.Node
 		if r.nmCall(ctx, deadline, grant, timeoutMsg, readNode(&after)) == nil {
 			afterMarker, afterMarked := cordonMarker(ctx, after)
 			if afterMarked && afterMarker == st.Marker && after.Spec.Unschedulable {
+				if !preVerdict.validUntil.IsZero() && !r.now().Before(preVerdict.validUntil) {
+					return stopWithRecovery(
+						ownCordonRecovery("the node was cordoned, not drained or rebooted", st.Marker),
+						"the PreDisruption verdict expired at %s during cordon", preVerdict.validUntil.UTC().Format(time.RFC3339),
+					)
+				}
 				return cordoned()
 			}
 		}
