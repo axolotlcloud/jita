@@ -336,11 +336,12 @@ func (r *Reconciler) evaluateMaintenanceWith(ctx context.Context, u *v1alpha1.Ta
 
 func (r *Reconciler) maintenanceSources(cfg maintenance.Config, targetReader, etcdReader Client) (maintenance.Sources, error) {
 	src := maintenance.Sources{
-		Kube:  r.reader(),
-		Talos: talosObserver{targetCli: targetReader, etcdCli: etcdReader},
-		Prom:  r.PromQuerier,
-		Logs:  r.LogProber,
-		Now:   r.now,
+		Kube:       r.reader(),
+		Talos:      talosObserver{targetCli: targetReader, etcdCli: etcdReader},
+		Prom:       r.PromQuerier,
+		Logs:       r.LogProber,
+		CephStatus: r.CephStatus,
+		Now:        r.now,
 	}
 	if r.ProviderPod != nil {
 		id := *r.ProviderPod

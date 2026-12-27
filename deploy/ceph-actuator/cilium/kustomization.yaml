@@ -1,0 +1,6 @@
+# Lets the actuator reach the API server on Cilium clusters. Add it to an
+# overlay of deploy/ceph-actuator under components:.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - ciliumnetworkpolicy.yaml

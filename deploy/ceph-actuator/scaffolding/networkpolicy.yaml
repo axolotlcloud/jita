@@ -1,0 +1,41 @@
+# Ingress only from the provider's Pods on the TLS port; egress only to the
+# Ceph monitors on msgr2. The user never talks to an mgr (the monitors proxy
+# its two mgr commands), so mgr Pods are not reachable. Egress to the API
+# server depends on the CNI: with Cilium add the cilium/ component, otherwise
+# add an equivalent rule for your API server addresses. Without one the
+# actuator can't review tokens and refuses every request.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jita-ceph-actuator
+  namespace: jita-ceph-actuator
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: jita-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: jita-talos-provider
+      ports:
+        - port: 8443
+          protocol: TCP
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: rook-ceph
+          podSelector:
+            matchLabels:
+              app: rook-ceph-mon
+      ports:
+        - port: 3300
+          protocol: TCP

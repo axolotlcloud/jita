@@ -1,0 +1,138 @@
+# What the provider reads before trusting a response, and again after it:
+# the actuator Deployment, its ReplicaSets and Pods (to find the one Ready
+# Pod of the current ReplicaSet and dial it), the Service's EndpointSlices
+# (which must name exactly that Pod), the admission policies and bindings
+# and the CephClient (the guard check), and Rook's disruption state map by
+# name. Pod specs here hold no secret material; the provider gets no Secret
+# access.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-provider-ceph-status
+  namespace: jita-ceph-actuator
+  labels:
+    app.kubernetes.io/name: jita-talos-provider
+    app.kubernetes.io/part-of: jita
+rules:
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - jita-ceph-actuator
+    verbs:
+      - get
+  - apiGroups:
+      - apps
+    resources:
+      - replicasets
+    verbs:
+      - list
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - list
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-talos-provider-ceph-status
+  namespace: jita-ceph-actuator
+  labels:
+    app.kubernetes.io/name: jita-talos-provider
+    app.kubernetes.io/part-of: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-talos-provider-ceph-status
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jita-talos-provider-ceph-status-guards
+  labels:
+    app.kubernetes.io/name: jita-talos-provider
+    app.kubernetes.io/part-of: jita
+rules:
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    resourceNames:
+      - jita-ceph-actuator-writers
+      - jita-ceph-actuator-template
+      - jita-ceph-actuator-certificates
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jita-talos-provider-ceph-status-guards
+  labels:
+    app.kubernetes.io/name: jita-talos-provider
+    app.kubernetes.io/part-of: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jita-talos-provider-ceph-status-guards
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jita-talos-provider-rook-pdbstatemap
+  namespace: rook-ceph
+  labels:
+    app.kubernetes.io/name: jita-talos-provider
+    app.kubernetes.io/part-of: jita
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - rook-ceph-pdbstatemap
+    verbs:
+      - get
+  - apiGroups:
+      - ceph.rook.io
+    resources:
+      - cephclients
+    resourceNames:
+      - jita-observe
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jita-talos-provider-rook-pdbstatemap
+  namespace: rook-ceph
+  labels:
+    app.kubernetes.io/name: jita-talos-provider
+    app.kubernetes.io/part-of: jita
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jita-talos-provider-rook-pdbstatemap
+subjects:
+  - kind: ServiceAccount
+    name: jita-talos-provider
+    namespace: jita-system

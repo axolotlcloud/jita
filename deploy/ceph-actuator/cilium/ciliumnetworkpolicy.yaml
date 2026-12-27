@@ -1,0 +1,21 @@
+# Egress from the actuator to the Kubernetes API server, for clusters running
+# Cilium. Cilium allows the union of this rule and the NetworkPolicy's.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: jita-ceph-actuator-apiserver
+  namespace: jita-ceph-actuator
+  labels:
+    app.kubernetes.io/name: jita-ceph-actuator
+    app.kubernetes.io/part-of: jita
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: jita-ceph-actuator
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "6443"
+              protocol: TCP

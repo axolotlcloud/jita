@@ -10,8 +10,10 @@ import (
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -25,6 +27,7 @@ import (
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/redact"
+	"github.com/axolotlcloud/jita/pkg/cephstatus"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
@@ -93,6 +96,10 @@ func main() {
 		talosCredCleanupNamespaces string
 		talosEtcdSnapshotDir       string
 		talosNodeMaintenance       bool
+		cephActuatorFSID           string
+		cephActuatorDeploymentUID  string
+		cephActuatorImage          string
+		cephActuatorUser           string
 		leaderElect                bool
 		leaderElectionID           string
 		leaderElectionNamespace    string
@@ -109,6 +116,10 @@ func main() {
 	flag.StringVar(&talosCredCleanupNamespaces, "talos-credential-cleanup-namespaces", "", "Optional comma-separated list of retired requester namespaces kept in watch and orphan-cleanup scope until drained (jita-system is forbidden).")
 	flag.BoolVar(&talosNodeMaintenance, "talos-node-maintenance", false, "Kill switch for Tier 2 Talos NodeMaintenance operations (off by default). While off, each NodeMaintenance TalosUpgrade, including one under way, ends Failed with a status-only write. While on, a run still stops before its first Kubernetes write until the node drain identity is configured.")
 	flag.StringVar(&talosEtcdSnapshotDir, "talos-etcd-snapshot-dir", "", "Optional absolute directory path where the Tier 2 Talos controller stores approved etcd snapshots. Empty disables EtcdSnapshot operations.")
+	flag.StringVar(&cephActuatorFSID, "ceph-actuator-fsid", "", "Optional pinned Ceph cluster FSID for jita-ceph-actuator (requires --ceph-actuator-deployment-uid and --ceph-actuator-image).")
+	flag.StringVar(&cephActuatorDeploymentUID, "ceph-actuator-deployment-uid", "", "Optional pinned Deployment UID of jita-ceph-actuator.")
+	flag.StringVar(&cephActuatorImage, "ceph-actuator-image", "", "Optional digest-pinned image reference of jita-ceph-actuator.")
+	flag.StringVar(&cephActuatorUser, "ceph-actuator-user", cephstatus.DefaultCephUser, "CephX user of jita-ceph-actuator (jita-observe or jita-observe-N).")
 	flag.BoolVar(&leaderElect, "leader-elect", true, "Enable Lease leader election for the controller manager.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "", "Lease name for leader election (defaults to jita-controller-<providers>).")
 	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", "jita-system", "Namespace for the leader-election Lease.")
@@ -165,8 +176,16 @@ func main() {
 		setupLog.Error(err, "add admissionregistration v1 to scheme")
 		os.Exit(1)
 	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		setupLog.Error(err, "add apps v1 to scheme")
+		os.Exit(1)
+	}
 	if err := corev1.AddToScheme(scheme); err != nil {
 		setupLog.Error(err, "add corev1 to scheme")
+		os.Exit(1)
+	}
+	if err := discoveryv1.AddToScheme(scheme); err != nil {
+		setupLog.Error(err, "add discovery v1 to scheme")
 		os.Exit(1)
 	}
 	if err := coordinationv1.AddToScheme(scheme); err != nil {
@@ -222,6 +241,20 @@ func main() {
 				setupLog.Error(err, "harden the Talos provider process")
 				os.Exit(1)
 			}
+			var cephStatusClient maintenance.CephStatusFetcher
+			if cephActuatorFSID != "" || cephActuatorDeploymentUID != "" || cephActuatorImage != "" {
+				c, err := cephstatus.NewClient(cephstatus.ClientConfig{
+					FSID:          cephActuatorFSID,
+					DeploymentUID: types.UID(cephActuatorDeploymentUID),
+					Image:         cephActuatorImage,
+					CephUser:      cephActuatorUser,
+				}, mgr.GetAPIReader())
+				if err != nil {
+					setupLog.Error(err, "configure jita-ceph-actuator client")
+					os.Exit(1)
+				}
+				cephStatusClient = c
+			}
 			upgradeReconciler := &talosupgrade.Reconciler{
 				Client:           mgr.GetClient(),
 				APIReader:        mgr.GetAPIReader(),
@@ -232,6 +265,7 @@ func main() {
 				TalosProvider:    tp,
 				ProviderPod:      providerPodIdentity(),
 				NodeMaintenance:  talosNodeMaintenance,
+				CephStatus:       cephStatusClient,
 				ClientFactory: &talosupgrade.LiveClientFactory{
 					APIReader:  mgr.GetAPIReader(),
 					CASecret:   tp.CASecret,

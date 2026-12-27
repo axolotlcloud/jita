@@ -1,0 +1,13 @@
+# The actuator's namespace. jita.axolotl.cloud/protected keeps every
+# namespaced jita catalog grant out of it; the admission policies in
+# validatingadmissionpolicy.yaml decide who may write here.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jita-ceph-actuator
+  labels:
+    jita.axolotl.cloud/protected: "true"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.33
+  annotations:
+    argocd.argoproj.io/sync-wave: "-10"

@@ -934,13 +934,16 @@ func TestNodeDrainIdentityEnvtest(t *testing.T) {
 			return pod
 		}
 		offNode, onNode := createPod("off-node", other.Name), createPod("on-node", node.Name)
-		if err := writer.evict(client.ObjectKeyFromObject(offNode), offNode.UID); err == nil || !strings.Contains(err.Error(), "placement on Node cp-1") {
+		if err := writer.evict(client.ObjectKeyFromObject(offNode), offNode.UID, time.Time{}); err == nil || !strings.Contains(err.Error(), "placement on Node cp-1") {
 			t.Fatalf("Drain writer accepted a Pod on another Node: %v", err)
 		}
-		if err := writer.evict(client.ObjectKeyFromObject(onNode), offNode.UID); err == nil || !strings.Contains(err.Error(), "requested UID") {
+		if err := writer.evict(client.ObjectKeyFromObject(onNode), offNode.UID, time.Time{}); err == nil || !strings.Contains(err.Error(), "requested UID") {
 			t.Fatalf("Drain writer accepted a different Pod UID: %v", err)
 		}
-		if err := writer.evict(client.ObjectKeyFromObject(onNode), onNode.UID); err != nil {
+		if err := writer.evict(client.ObjectKeyFromObject(onNode), onNode.UID, time.Now().Add(-time.Second)); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Drain writer accepted an expired validUntil cap: %v", err)
+		}
+		if err := writer.evict(client.ObjectKeyFromObject(onNode), onNode.UID, time.Now().Add(time.Minute)); err != nil {
 			t.Fatalf("evict on the target Node: %v", err)
 		}
 		if got, err := adminCS.CoreV1().Pods(onNode.Namespace).Get(ctx, onNode.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) && (err != nil || got.DeletionTimestamp == nil) {

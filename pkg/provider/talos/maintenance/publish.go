@@ -12,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/internal/redact"
+	"github.com/axolotlcloud/jita/pkg/cephstatus"
 )
 
 // Gate messages are published in TalosUpgrade status. Their text is jita's
@@ -108,6 +109,9 @@ func recordingSources(src Sources, rec *sourceErrors) Sources {
 	if src.Logs != nil {
 		src.Logs = recordingLogs{inner: src.Logs, rec: rec}
 	}
+	if src.CephStatus != nil {
+		src.CephStatus = recordingCephStatus{inner: src.CephStatus, rec: rec}
+	}
 	return src
 }
 
@@ -177,6 +181,36 @@ type recordingLogs struct {
 
 func (r recordingLogs) Probe(ctx context.Context, namespace, pod, container string) error {
 	return r.rec.record(r.inner.Probe(ctx, namespace, pod, container))
+}
+
+type recordingCephStatus struct {
+	inner CephStatusFetcher
+	rec   *sourceErrors
+}
+
+func (r recordingCephStatus) Fetch(ctx context.Context) (*cephstatus.Status, error) {
+	st, err := r.inner.Fetch(ctx)
+	if st != nil {
+		r.rec.taint(st.FSID)
+		r.rec.taintAlways(
+			st.Cycle.Error,
+			st.Health.Error,
+			st.Monitors.Error,
+			st.OSDMap.Error,
+			st.MgrMap.Error,
+			st.PGs.Error,
+			st.Balancer.Error,
+			st.OKToStop.Error,
+		)
+		for _, p := range st.OSDMap.Pools {
+			r.rec.taint(p.Name)
+		}
+		for _, h := range st.OKToStop.Hosts {
+			r.rec.taint(h.Host)
+			r.rec.taintAlways(h.Error)
+		}
+	}
+	return st, r.rec.record(err)
 }
 
 // errText is the published form of err in a gate message.

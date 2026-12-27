@@ -85,7 +85,14 @@ func judgePredicate(pred *v1alpha1.TalosMaintenancePredicate, expired, bootProve
 // evaluateNodeMaintenancePredicate evaluates one predicate for the run's node
 // with read-only sources and judges it.
 func (r *Reconciler) evaluateNodeMaintenancePredicate(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, name v1alpha1.TalosMaintenancePredicateName, osImages []string, bootProven bool) (predicateVerdict, error) {
-	vs, err := r.evaluateNodeMaintenancePredicates(ctx, u, auth, []v1alpha1.TalosMaintenancePredicateName{name}, osImages, bootProven)
+	return r.evaluateNodeMaintenancePredicateWith(ctx, u, auth, name, osImages, bootProven, "")
+}
+
+// evaluateNodeMaintenancePredicateWith is evaluateNodeMaintenancePredicate with
+// an optional ownCordonMarker that lets gateNodes tolerate the target carrying
+// this run's own cordon.
+func (r *Reconciler) evaluateNodeMaintenancePredicateWith(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, name v1alpha1.TalosMaintenancePredicateName, osImages []string, bootProven bool, ownCordonMarker string) (predicateVerdict, error) {
+	vs, err := r.evaluateNodeMaintenancePredicatesWith(ctx, u, auth, []v1alpha1.TalosMaintenancePredicateName{name}, osImages, bootProven, ownCordonMarker)
 	if err != nil {
 		return predicateVerdict{}, err
 	}
@@ -95,10 +102,17 @@ func (r *Reconciler) evaluateNodeMaintenancePredicate(ctx context.Context, u *v1
 // evaluateNodeMaintenancePredicates judges several predicates from one
 // evaluation of the cluster.
 func (r *Reconciler) evaluateNodeMaintenancePredicates(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, names []v1alpha1.TalosMaintenancePredicateName, osImages []string, bootProven bool) ([]predicateVerdict, error) {
+	return r.evaluateNodeMaintenancePredicatesWith(ctx, u, auth, names, osImages, bootProven, "")
+}
+
+// evaluateNodeMaintenancePredicatesWith is evaluateNodeMaintenancePredicates
+// with an optional ownCordonMarker that lets gateNodes tolerate the target
+// carrying this run's own cordon.
+func (r *Reconciler) evaluateNodeMaintenancePredicatesWith(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, names []v1alpha1.TalosMaintenancePredicateName, osImages []string, bootProven bool, ownCordonMarker string) ([]predicateVerdict, error) {
 	var st *v1alpha1.TalosMaintenanceStatus
 	if r.predicateHook == nil {
 		var err error
-		if st, err = r.evaluateMaintenanceTarget(ctx, u, auth, osImages); err != nil {
+		if st, err = r.evaluateMaintenanceTarget(ctx, u, auth, osImages, ownCordonMarker); err != nil {
 			return nil, err
 		}
 	}
@@ -137,12 +151,15 @@ func (r *Reconciler) evaluateNodeMaintenancePredicates(ctx context.Context, u *v
 }
 
 // evaluateMaintenanceTarget is evaluateMaintenance with the run's OS image
-// pair.
-func (r *Reconciler) evaluateMaintenanceTarget(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, osImages []string) (*v1alpha1.TalosMaintenanceStatus, error) {
+// pair and optional own-cordon marker.
+func (r *Reconciler) evaluateMaintenanceTarget(ctx context.Context, u *v1alpha1.TalosUpgrade, auth *authorizedContext, osImages []string, ownCordonMarker string) (*v1alpha1.TalosMaintenanceStatus, error) {
 	if auth.cfg.Maintenance == nil {
 		return nil, fmt.Errorf("%w: grant has no config.maintenance", errValidationFailed)
 	}
-	return r.evaluateMaintenanceWith(ctx, u, auth, func(t *maintenance.Target) { t.OSImages = osImages })
+	return r.evaluateMaintenanceWith(ctx, u, auth, func(t *maintenance.Target) {
+		t.OSImages = osImages
+		t.OwnCordonMarker = ownCordonMarker
+	})
 }
 
 // recordGate stores a bounded summary of verdict on the run's node status.
@@ -156,10 +173,16 @@ func (r *Reconciler) recordGate(st *v1alpha1.TalosNodeMaintenanceNodeStatus, nam
 			failing[i] = failing[i][:63]
 		}
 	}
+	var validUntil *metav1.Time
+	if !v.validUntil.IsZero() {
+		vu := metav1.NewTime(v.validUntil)
+		validUntil = &vu
+	}
 	st.LastGate = &v1alpha1.TalosNodeMaintenanceGateSummary{
 		Predicate:  name,
 		Passed:     v.passed,
 		ObservedAt: metav1.NewTime(r.now()),
+		ValidUntil: validUntil,
 		Failing:    slices.Clone(failing),
 	}
 }

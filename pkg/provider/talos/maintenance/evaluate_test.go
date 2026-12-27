@@ -30,6 +30,7 @@ import (
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
 	"github.com/axolotlcloud/jita/internal/redact"
+	"github.com/axolotlcloud/jita/pkg/cephstatus"
 )
 
 var testNow = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
@@ -133,6 +134,86 @@ func (f *fakeLogs) Probe(ctx context.Context, _, _, _ string) error {
 		return err
 	}
 	return f.err
+}
+
+type fakeCephStatus struct {
+	st      *cephstatus.Status
+	err     error
+	fetches int
+}
+
+func (f *fakeCephStatus) Fetch(ctx context.Context) (*cephstatus.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.fetches++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.st, nil
+}
+
+func healthyCephStatus() *cephstatus.Status {
+	obs := cephstatus.Observation{StartedAt: testNow.Add(-6 * time.Second), ObservedAt: testNow.Add(-5 * time.Second)}
+	served := &cephstatus.ServedBy{MgrEpoch: 9, ActiveGID: 4100}
+	return &cephstatus.Status{
+		Schema:              cephstatus.Schema,
+		FSID:                "98a10143-7de9-4cbb-984d-36974683e515",
+		ServedAt:            testNow.Add(-2 * time.Second),
+		PollIntervalSeconds: 5,
+		MaxAgeSeconds:       30,
+		Health:              cephstatus.Health{Observation: obs, Status: "HEALTH_OK", Checks: []cephstatus.HealthCheck{}},
+		Monitors:            cephstatus.Monitors{Observation: obs, MonmapEpoch: 3, ElectionEpoch: 4, NumMons: 3, QuorumNames: []string{"a", "b", "c"}, OSDMapEpoch: 40},
+		OSDMap: cephstatus.OSDMap{
+			Observation:      obs,
+			Epoch:            40,
+			Flags:            []string{"sortbitwise"},
+			CrushNodeFlags:   map[string][]string{},
+			DeviceClassFlags: map[string][]string{},
+			OSDs: []cephstatus.OSD{
+				{ID: 0, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+				{ID: 1, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+				{ID: 2, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+				{ID: 3, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+				{ID: 4, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+				{ID: 5, Up: true, In: true, State: []string{"exists", "up"}, DeviceClass: "nvme", InTree: true, UpFrom: 30},
+			},
+			Buckets: []cephstatus.Bucket{
+				{ID: -1, Name: "default", Type: "root", Children: []int64{-4, -3, -2}},
+				{ID: -2, Name: "cp-1", Type: "host", Children: []int64{0, 1}},
+				{ID: -3, Name: "cp-2", Type: "host", Children: []int64{2, 3}},
+				{ID: -4, Name: "cp-3", Type: "host", Children: []int64{4, 5}},
+			},
+			Pools: []cephstatus.Pool{
+				{ID: 1, Name: "replicapool", PGNum: 64, Size: 3, MinSize: 2},
+				{ID: 2, Name: "pool2", PGNum: 65, Size: 3, MinSize: 2},
+			},
+		},
+		MgrMap: cephstatus.MgrMap{Observation: obs, Epoch: 9, Available: true, ActiveName: "a", ActiveGID: 4100, Standbys: []cephstatus.MgrDaemon{}},
+		PGs: cephstatus.PGs{
+			Observation: obs, ServedBy: served, PGMapVersion: 100, PGMapStamp: obs.ObservedAt.Add(-time.Second), MinReportedEpoch: 40,
+			Pools: []cephstatus.PoolPGs{
+				{PoolID: 1, Total: 64, States: map[string]int64{"active+clean": 64}, Groups: []cephstatus.PGGroup{
+					{Acting: []int64{0, 2, 4}, Count: 32, MinReportedEpoch: 40, MaxReportedEpoch: 40},
+					{Acting: []int64{1, 3, 5}, Count: 32, MinReportedEpoch: 40, MaxReportedEpoch: 40},
+				}},
+				{PoolID: 2, Total: 65, States: map[string]int64{"active+clean": 65}, Groups: []cephstatus.PGGroup{
+					{Acting: []int64{0, 2, 4}, Count: 33, MinReportedEpoch: 40, MaxReportedEpoch: 40},
+					{Acting: []int64{1, 3, 5}, Count: 32, MinReportedEpoch: 40, MaxReportedEpoch: 40},
+				}},
+			},
+		},
+		Balancer: cephstatus.Balancer{Observation: obs, ServedBy: served, Mode: "upmap"},
+		OKToStop: cephstatus.OKToStop{
+			Observation: obs,
+			ServedBy:    served,
+			Hosts: []cephstatus.HostOKToStop{
+				{Observation: obs, Host: "cp-1", OSDs: []int64{0, 1}, OKToStop: true, NumOKPGs: 129, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Observation: obs, Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: true, NumOKPGs: 129, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Observation: obs, Host: "cp-3", OSDs: []int64{4, 5}, OKToStop: true, NumOKPGs: 129, NumNotOKPGs: 0, AffectedPGs: []string{}},
+			},
+		},
+	}
 }
 
 var crdKinds = []schema.GroupVersionKind{
@@ -240,8 +321,8 @@ func healthyProm() *fakeProm {
 				{Labels: cephSrcLabels("pool_id", "2"), Value: 65},
 			},
 			cq("ceph_pool_metadata"): {
-				{Labels: cephSrcLabels("pool_id", "1", "name", "replicapool", "type", "replicated", "size", "3", "min_size", "2", "failure_domain", "host"), Value: 1},
-				{Labels: cephSrcLabels("pool_id", "2", "name", "pool2", "type", "replicated", "size", "3", "min_size", "2", "failure_domain", "host"), Value: 1},
+				{Labels: cephSrcLabels("pool_id", "1", "name", "replicapool", "type", "replicated", "description", "replica:3", "compression_mode", "none"), Value: 1},
+				{Labels: cephSrcLabels("pool_id", "2", "name", "pool2", "type", "replicated", "description", "replica:3", "compression_mode", "none"), Value: 1},
 			},
 			cq("ceph_cluster_total_used_bytes"): {{Labels: cephSrcLabels(), Value: 410}},
 			cq("ceph_cluster_total_bytes"):      {{Labels: cephSrcLabels(), Value: 1000}},
@@ -452,6 +533,7 @@ func healthyObjects() []client.Object {
 		func() *unstructured.Unstructured {
 			u := uobj(gvkCephCluster, "rook-ceph", "rook-ceph", map[string]any{"status": map[string]any{"ceph": map[string]any{
 				"health": "HEALTH_OK", "lastChecked": testNow.Add(-time.Minute).Format(time.RFC3339),
+				"fsid": "98a10143-7de9-4cbb-984d-36974683e515",
 			}}})
 			u.SetUID(types.UID("cephcluster-uid"))
 			return u
@@ -479,7 +561,12 @@ func healthyObjects() []client.Object {
 		bgpConfig("cp-1"), bgpConfig("cp-2"), bgpConfig("cp-3"),
 		// A workload on the target with a PDB that allows a disruption.
 		readyPod("app", "web-1", "cp-2", map[string]string{"app": "web"}, ctrlOwner("ReplicaSet", "web-abc")),
-		readyPod("rook-ceph", "rook-ceph-osd-2-x", "cp-2", map[string]string{"app": "rook-ceph-osd"}, ctrlOwner("ReplicaSet", "osd-2")),
+		readyPod("rook-ceph", "rook-ceph-osd-0-x", "cp-1", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "0"}, ctrlOwner("ReplicaSet", "osd-0")),
+		readyPod("rook-ceph", "rook-ceph-osd-1-x", "cp-1", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "1"}, ctrlOwner("ReplicaSet", "osd-1")),
+		readyPod("rook-ceph", "rook-ceph-osd-2-x", "cp-2", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "2"}, ctrlOwner("ReplicaSet", "osd-2")),
+		readyPod("rook-ceph", "rook-ceph-osd-3-x", "cp-2", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "3"}, ctrlOwner("ReplicaSet", "osd-3")),
+		readyPod("rook-ceph", "rook-ceph-osd-4-x", "cp-3", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "4"}, ctrlOwner("ReplicaSet", "osd-4")),
+		readyPod("rook-ceph", "rook-ceph-osd-5-x", "cp-3", map[string]string{"app": "rook-ceph-osd", "ceph-osd-id": "5"}, ctrlOwner("ReplicaSet", "osd-5")),
 		readyPod("rook-ceph", "rook-ceph-mon-a-x", "cp-1", map[string]string{"app": "rook-ceph-mon", "mon": "a"}, ctrlOwner("ReplicaSet", "mon-a")),
 		readyPod("rook-ceph", "rook-ceph-mon-b-x", "cp-2", map[string]string{"app": "rook-ceph-mon", "mon": "b"}, ctrlOwner("ReplicaSet", "mon-b")),
 		readyPod("rook-ceph", "rook-ceph-mon-c-x", "cp-3", map[string]string{"app": "rook-ceph-mon", "mon": "c"}, ctrlOwner("ReplicaSet", "mon-c")),
@@ -534,23 +621,25 @@ func healthyEtcdSurvivors() EtcdObservation {
 }
 
 type fixture struct {
-	cfg      Config
-	objs     []client.Object
-	prom     *fakeProm
-	talos    *fakeTalos
-	logs     *fakeLogs
-	provider *PodIdentity
-	now      func() time.Time
-	target   Target
-	listErr  map[string]error // by unstructured list kind
+	cfg        Config
+	objs       []client.Object
+	prom       *fakeProm
+	talos      *fakeTalos
+	logs       *fakeLogs
+	cephStatus *fakeCephStatus
+	provider   *PodIdentity
+	now        func() time.Time
+	target     Target
+	listErr    map[string]error // by unstructured list kind
 }
 
 func newFixture() *fixture {
 	return &fixture{
-		cfg:      testConfig(),
-		objs:     healthyObjects(),
-		provider: &PodIdentity{Namespace: "jita-system", Name: "jita-talos-provider-0", UID: "pod-uid-jita-system-jita-talos-provider-0"},
-		prom:     healthyProm(),
+		cfg:        testConfig(),
+		objs:       healthyObjects(),
+		provider:   &PodIdentity{Namespace: "jita-system", Name: "jita-talos-provider-0", UID: "pod-uid-jita-system-jita-talos-provider-0"},
+		prom:       healthyProm(),
+		cephStatus: &fakeCephStatus{st: healthyCephStatus()},
 		talos: &fakeTalos{
 			all:       healthyEtcdAll(),
 			survivors: healthyEtcdSurvivors(),
@@ -586,8 +675,12 @@ func (f *fixture) sources(t *testing.T) Sources {
 				return c.List(ctx, list, opts...)
 			},
 		}).Build()
+	var cephSrc CephStatusFetcher
+	if f.cephStatus != nil {
+		cephSrc = f.cephStatus
+	}
 	return Sources{
-		Kube: kube, Prom: f.prom, Talos: f.talos, Logs: f.logs, ProviderPod: f.provider, Now: now,
+		Kube: kube, Prom: f.prom, Talos: f.talos, Logs: f.logs, CephStatus: cephSrc, ProviderPod: f.provider, Now: now,
 	}
 }
 
@@ -708,8 +801,8 @@ func TestEvaluateHealthyClusterPassesEveryPredicate(t *testing.T) {
 			t.Fatalf("query %d (%s) used time %v, want common evalTime %v", i, f.prom.queries[i], qt, testNow)
 		}
 	}
-	// Workloads on cp-2: coredns-2 + web-1 = 2; Rook: osd-2 + mon-b = 2; DaemonSets: cilium + istio-cni + ztunnel = 3; Mirror: kube-apiserver = 1.
-	if st.Pods == nil || st.Pods.Workloads != 2 || st.Pods.Rook != 2 || st.Pods.DaemonSets != 3 || st.Pods.Mirror != 1 {
+	// Workloads on cp-2: coredns-2 + web-1 = 2; Rook: osd-2 + osd-3 + mon-b = 3; DaemonSets: cilium + istio-cni + ztunnel = 3; Mirror: kube-apiserver = 1.
+	if st.Pods == nil || st.Pods.Workloads != 2 || st.Pods.Rook != 3 || st.Pods.DaemonSets != 3 || st.Pods.Mirror != 1 {
 		t.Fatalf("pod summary = %+v", st.Pods)
 	}
 	expectGate(t, st, pre, "ceph-balancer", v1alpha1.TalosGateUnknown, "manual verification required")
@@ -1062,21 +1155,16 @@ func TestEvaluateCephTopologyAndPools(t *testing.T) {
 		setCephClusterHealth(f, "HEALTH_WARN", "OSDMAP_FLAGS")
 		expectGate(t, f.run(t), window, "ceph-health-checks", v1alpha1.TalosGateFail, "OSDMAP_FLAGS")
 	})
-	t.Run("ceph-pools desired-spec-only when effective labels absent is Unknown", func(t *testing.T) {
+	t.Run("ceph-pools without actuator configured is Unknown", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples[cq("ceph_pool_metadata")] = []Sample{
-			{Labels: cephSrcLabels("pool_id", "1", "name", "replicapool", "type", "replicated"), Value: 1},
-			{Labels: cephSrcLabels("pool_id", "2", "name", "pool2", "type", "replicated"), Value: 1},
-		}
-		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateUnknown, "desired specs only")
+		f.cephStatus = nil
+		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateUnknown, "read-only Ceph actuator status is unavailable")
 	})
-	t.Run("ceph-pools live drift fails", func(t *testing.T) {
+	t.Run("ceph-pools live osd dump drift fails", func(t *testing.T) {
 		f := newFixture()
-		f.prom.samples[cq("ceph_pool_metadata")] = []Sample{
-			{Labels: cephSrcLabels("pool_id", "1", "name", "replicapool", "type", "replicated", "size", "2", "min_size", "1", "failure_domain", "osd"), Value: 1},
-			{Labels: cephSrcLabels("pool_id", "2", "name", "pool2", "type", "replicated", "size", "3", "min_size", "2", "failure_domain", "host"), Value: 1},
-		}
-		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateFail, "effective size=2")
+		f.cephStatus.st.OSDMap.Pools[0].Size = 2
+		f.cephStatus.st.OSDMap.Pools[0].MinSize = 1
+		expectGate(t, f.run(t), pre, "ceph-pools", v1alpha1.TalosGateFail, "live pool replicapool size=2, want 3")
 	})
 }
 
@@ -1425,7 +1513,7 @@ func TestEvaluateClusterGates(t *testing.T) {
 		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
 		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{
 			Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}}
-		created := testNow.Add(-pendingGracePeriod + 30*time.Second)
+		created := testNow.Add(-pendingGracePeriod + 15*time.Second)
 		p.CreationTimestamp = metav1.NewTime(created)
 		f.objs = append(f.objs, p)
 		st := f.run(t)

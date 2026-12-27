@@ -241,7 +241,7 @@ func TestOmittedBlocksAreManual(t *testing.T) {
 // A backup close to its age limit ends the result's validity.
 func TestBackupAgeBoundsValidity(t *testing.T) {
 	f := newFixture()
-	last := testNow.Add(-26*time.Hour + 30*time.Second)
+	last := testNow.Add(-26*time.Hour + 15*time.Second)
 	eachObj(f, func(u *unstructured.Unstructured) {
 		if u.GroupVersionKind() == gvkCNPGCluster {
 			_ = unstructured.SetNestedField(u.Object, last.Format(time.RFC3339), "status", "lastSuccessfulBackup")
@@ -249,7 +249,7 @@ func TestBackupAgeBoundsValidity(t *testing.T) {
 	})
 	st := f.run(t)
 	expectGate(t, st, pre, "cnpg-backups", v1alpha1.TalosGatePass, "")
-	if want := testNow.Add(30 * time.Second); st.ValidUntil == nil || !st.ValidUntil.Time.Equal(want) {
+	if want := testNow.Add(15 * time.Second); st.ValidUntil == nil || !st.ValidUntil.Time.Equal(want) {
 		t.Fatalf("validUntil = %v, want %v (when the backup ages out)", st.ValidUntil, want)
 	}
 }
@@ -365,7 +365,7 @@ func TestRookPDBGateRequiresLiveOwnershipAndOSDSelector(t *testing.T) {
 	t.Run("valid default owned by live CephCluster", func(t *testing.T) {
 		f := newFixture()
 		expectGate(t, f.run(t), pre, "rook-pdbs", v1alpha1.TalosGatePass, "controlled by live CephCluster rook-ceph")
-		expectGate(t, f.run(t), restore, "rook-pdbs", v1alpha1.TalosGatePass, "covers all 1 observed OSD Pods")
+		expectGate(t, f.run(t), restore, "rook-pdbs", v1alpha1.TalosGatePass, "covers all 6 observed OSD Pods")
 	})
 	t.Run("leftover budget from a replaced CephCluster", func(t *testing.T) {
 		f := newFixture()
