@@ -79,7 +79,7 @@ var nodeDrainKubeVirtVersion = schema.GroupVersion{Group: "kubevirt.io", Version
 type drainWriter interface {
 	cordon() error
 	uncordon() error
-	evict(key client.ObjectKey, uid types.UID) error
+	evict(key client.ObjectKey, uid types.UID, validUntil time.Time) error
 	createMigration(key client.ObjectKey, uid types.UID) (*unstructured.Unstructured, error)
 	resumeMigration() (*unstructured.Unstructured, error)
 }
@@ -267,6 +267,10 @@ func (w *nodeDrainWriter) liveRun(ctx context.Context) (*v1alpha1.TalosUpgrade, 
 }
 
 func (w *nodeDrainWriter) writeContext(step v1alpha1.TalosNodeMaintenanceStep) (context.Context, context.CancelFunc, error) {
+	return w.writeContextWithCap(step, time.Time{})
+}
+
+func (w *nodeDrainWriter) writeContextWithCap(step v1alpha1.TalosNodeMaintenanceStep, capAt time.Time) (context.Context, context.CancelFunc, error) {
 	if step != w.step {
 		return nil, nil, fmt.Errorf("node-drain writer is bound to %s, not %s", w.step, step)
 	}
@@ -276,11 +280,20 @@ func (w *nodeDrainWriter) writeContext(step v1alpha1.TalosNodeMaintenanceStep) (
 	if err := w.runCtx.Err(); err != nil {
 		return nil, nil, err
 	}
-	remaining := w.cutoff.Sub(w.r.now())
+	now := w.r.now()
+	remaining := w.cutoff.Sub(now)
 	if remaining <= 0 {
 		return nil, nil, errDrainWriterExpired
 	}
-	ctx, cancel := context.WithTimeout(w.runCtx, min(remaining, nodeDrainRequestTimeout))
+	timeout := min(remaining, nodeDrainRequestTimeout)
+	if !capAt.IsZero() {
+		left := capAt.Sub(now)
+		if left <= 0 {
+			return nil, nil, context.DeadlineExceeded
+		}
+		timeout = min(timeout, left)
+	}
+	ctx, cancel := context.WithTimeout(w.runCtx, timeout)
 	return ctx, cancel, nil
 }
 
@@ -291,7 +304,11 @@ type nodeDrainDispatch struct {
 }
 
 func (w *nodeDrainWriter) authorizeWrite(step v1alpha1.TalosNodeMaintenanceStep, vmi *client.ObjectKey) (*nodeDrainDispatch, error) {
-	ctx, cancel, err := w.writeContext(step)
+	return w.authorizeWriteWithCap(step, vmi, time.Time{})
+}
+
+func (w *nodeDrainWriter) authorizeWriteWithCap(step v1alpha1.TalosNodeMaintenanceStep, vmi *client.ObjectKey, capAt time.Time) (*nodeDrainDispatch, error) {
+	ctx, cancel, err := w.writeContextWithCap(step, capAt)
 	if err != nil {
 		return nil, err
 	}
@@ -432,8 +449,8 @@ func (w *nodeDrainWriter) setCordon(step v1alpha1.TalosNodeMaintenanceStep) erro
 		Body(body).Do(d.ctx).Error())
 }
 
-func (w *nodeDrainWriter) evict(key client.ObjectKey, uid types.UID) error {
-	d, err := w.authorizeWrite(v1alpha1.TalosNodeMaintenanceStepDrain, nil)
+func (w *nodeDrainWriter) evict(key client.ObjectKey, uid types.UID, validUntil time.Time) error {
+	d, err := w.authorizeWriteWithCap(v1alpha1.TalosNodeMaintenanceStepDrain, nil, validUntil)
 	if err != nil {
 		return err
 	}
@@ -454,6 +471,9 @@ func (w *nodeDrainWriter) evict(key client.ObjectKey, uid types.UID) error {
 	}
 	if err := w.checkDispatch(d); err != nil {
 		return err
+	}
+	if !validUntil.IsZero() && !w.r.now().Before(validUntil) {
+		return context.DeadlineExceeded
 	}
 	return sourceErrorsFrom(d.ctx).record(w.core.Post().Namespace(key.Namespace).Resource("pods").Name(key.Name).SubResource("eviction").MaxRetries(0).
 		Body(&policyv1.Eviction{

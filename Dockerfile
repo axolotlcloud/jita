@@ -14,7 +14,6 @@ COPY deploy/embed.go deploy/embed.go
 COPY deploy/policy/validatingadmissionpolicy.yaml deploy/policy/validatingadmissionpolicy.yaml
 COPY deploy/providers/talos/validatingadmissionpolicy.yaml deploy/providers/talos/validatingadmissionpolicy.yaml
 COPY deploy/providers/talos/node-maintenance/validatingadmissionpolicy.yaml deploy/providers/talos/node-maintenance/validatingadmissionpolicy.yaml
-COPY deploy/ceph-actuator/validatingadmissionpolicy.yaml deploy/ceph-actuator/validatingadmissionpolicy.yaml
 COPY deploy/ceph-actuator/scaffolding/validatingadmissionpolicy.yaml deploy/ceph-actuator/scaffolding/validatingadmissionpolicy.yaml
 COPY deploy/ceph-actuator/cephclient/cephclient.yaml deploy/ceph-actuator/cephclient/cephclient.yaml
 COPY internal/ internal/

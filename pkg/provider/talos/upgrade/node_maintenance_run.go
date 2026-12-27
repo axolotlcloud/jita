@@ -1165,7 +1165,11 @@ func (r *Reconciler) ensureCordonedPreDisruptionFresh(
 		return err
 	}
 	r.recordGate(st, v1alpha1.TalosMaintenancePreDisruption, v)
-	recovery := ownCordonRecovery("the node was cordoned, not drained or rebooted", st.Marker)
+	state := "the node was cordoned, not drained or rebooted"
+	if st.Step == v1alpha1.TalosNodeMaintenanceStepDrain {
+		state = "the node was cordoned, maybe partly drained, not rebooted"
+	}
+	recovery := ownCordonRecovery(state, st.Marker)
 	if !v.passed {
 		return stopWithRecovery(recovery, "PreDisruption no longer passes before drain: %s", v.detail)
 	}
@@ -1578,6 +1582,14 @@ func (r *Reconciler) nmDrainIter(
 		*dw = w
 		return nil
 	}
+	evictCap := func() time.Time {
+		if !*evicted && st.DispatchBounces == 0 && st.FirstEvictionAt == nil &&
+			st.LastGate != nil && st.LastGate.Predicate == v1alpha1.TalosMaintenancePreDisruption &&
+			st.LastGate.Passed && st.LastGate.ValidUntil != nil {
+			return st.LastGate.ValidUntil.Time
+		}
+		return time.Time{}
+	}
 	var blocked []string
 	timedOut := false
 	for i := range plan.evict {
@@ -1632,7 +1644,7 @@ func (r *Reconciler) nmDrainIter(
 		}
 		p := &plan.evict[i]
 		key := client.ObjectKey{Namespace: p.Namespace, Name: p.Name}
-		err = (*dw).evict(key, p.UID)
+		err = (*dw).evict(key, p.UID, evictCap())
 		if errors.Is(err, errDrainWriterExpired) {
 			*dw = nil
 			if openErr := openWriter(evAuth.expiresAt); openErr != nil {
@@ -1642,7 +1654,13 @@ func (r *Reconciler) nmDrainIter(
 				}
 				return false, pendingCount, pendingPods, openErr
 			}
-			err = (*dw).evict(key, p.UID)
+			if !*evicted && st.DispatchBounces == 0 && st.FirstEvictionAt == nil {
+				evGrant := evAuth.expiresAt
+				if freshErr := r.ensureCordonedPreDisruptionFresh(ctx, u, st, nil, deadline, &evGrant, timeoutMsg); freshErr != nil {
+					return false, pendingCount, pendingPods, freshErr
+				}
+			}
+			err = (*dw).evict(key, p.UID, evictCap())
 		}
 		if err != nil && !r.now().Before(evAuth.expiresAt) && errors.Is(err, context.DeadlineExceeded) {
 			return false, pendingCount, pendingPods, fmt.Errorf("%w: grant expired during eviction of %s/%s: %w", errRequestCancelled, p.Namespace, p.Name, err)
