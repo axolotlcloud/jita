@@ -80,7 +80,14 @@ func failureText(ctx context.Context, op, nodeName string, err error) string {
 		err = fmt.Errorf("%w: %w", errNodeMaintenanceStop, s.reason)
 	}
 	rec := sourceErrorsFrom(ctx)
-	msg := truncateMessage(redact.Scrub(redact.Text(op, nodeTarget(nodeName), err, rec.opaque), rec.taintedValues()))
+	text := redact.Text(op, nodeTarget(nodeName), err, rec.opaque)
+	clean, ok := rec.scrub(text)
+	if !ok && err != nil {
+		// The tainted values overflowed, possibly after Text kept jita's own
+		// text: keep only the fixed operation, target, and reason.
+		clean = redact.Message(op, nodeTarget(nodeName), err)
+	}
+	msg := truncateMessage(clean)
 	rec.markPublished(msg)
 	return msg
 }
@@ -139,11 +146,18 @@ func cancelledText(ctx context.Context, u *v1alpha1.TalosUpgrade, err error) str
 // A NodeMaintenance run's error is its stop, whose message already leads with
 // the step's recovery guidance and gives the reason, so it is rendered as it
 // is.
+//
+// nmStopped builds that message from sanitized parts and marks it published,
+// so it is kept as it is even if the record overflowed after the stop's
+// reason was rendered.
 func terminalFailureText(ctx context.Context, u *v1alpha1.TalosUpgrade, err error) string {
+	rec := sourceErrorsFrom(ctx)
 	if isNodeMaintenance(u) {
+		if err != nil && rec.wasPublished(err.Error()) {
+			return truncateMessage(err.Error())
+		}
 		return failureText(ctx, string(u.Spec.Operation), u.Status.CurrentNode, err)
 	}
-	rec := sourceErrorsFrom(ctx)
 	for i := range u.Status.Nodes {
 		if n := &u.Status.Nodes[i]; n.Phase == v1alpha1.TalosNodePhaseFailed && n.Message != "" && rec.wasPublished(n.Message) {
 			return truncateMessage(n.Message)
@@ -167,16 +181,27 @@ func (r recordingReader) List(ctx context.Context, list client.ObjectList, opts 
 	return sourceErrorsFrom(ctx).record(r.inner.List(ctx, list, opts...))
 }
 
-// maxSourceErrors bounds one Reconcile's record of Talos client errors. Past
-// it the record fails closed: every error is treated as a client error.
+// maxSourceErrors bounds one Reconcile's record of distinct client error
+// texts, and separately of distinct tainted values. Past either bound the
+// record fails closed: every error is treated as a client error. Past the
+// tainted bound, text that only scrub could clean is withheld too.
 const maxSourceErrors = 4096
 
-// sourceErrors records the errors Talos clients returned during one
-// Reconcile, by identity, so sinks can tell them from errors jita built.
+// sourceErrors records the errors Talos and Kubernetes clients returned
+// during one Reconcile, by identity and by text, so sinks can tell them from
+// errors jita built.
 type sourceErrors struct {
-	mu       sync.Mutex
-	errs     []error
+	mu   sync.Mutex
+	errs []error
+	// texts holds the text of every recorded error. A retry loop returns a
+	// new error with the same text each time; it is recorded once, and
+	// opaque matches it by text, so a long wait cannot fill the record.
+	texts    map[string]struct{}
 	overflow bool
+	// taintOverflow is set past the bound on tainted values: tainted no
+	// longer holds every remote value, so scrub withholds whole texts.
+	taintOverflow bool
+	taintSet      map[string]struct{}
 	// tainted holds remote values the clients returned that are not plain
 	// names, such as a version string that does not parse or an etcd error
 	// string. jita formats some into its own errors, which Describe keeps,
@@ -211,16 +236,25 @@ func (r *sourceErrors) record(err error) error {
 	if r.hook != nil {
 		r.hook(err)
 	}
+	text := err.Error()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.overflow {
 		return err
 	}
-	if len(r.errs) >= maxSourceErrors {
-		r.overflow = true
-		r.errs = nil
+	if _, seen := r.texts[text]; seen {
+		// opaque matches err by its text.
 		return err
 	}
+	if len(r.errs) >= maxSourceErrors {
+		r.overflow = true
+		r.errs, r.texts = nil, nil
+		return err
+	}
+	if r.texts == nil {
+		r.texts = make(map[string]struct{})
+	}
+	r.texts[text] = struct{}{}
 	r.errs = append(r.errs, err)
 	return err
 }
@@ -249,8 +283,8 @@ func (r *sourceErrors) wasPublished(msg string) bool {
 	return ok
 }
 
-// opaque reports whether e is a recorded client error. Without a record, or
-// past its bound, every error is opaque.
+// opaque reports whether e is a recorded client error, or has the text of
+// one. Without a record, or past either bound, every error is opaque.
 func (r *sourceErrors) opaque(e error) bool {
 	if r == nil {
 		return true
@@ -258,9 +292,13 @@ func (r *sourceErrors) opaque(e error) bool {
 	if !isComparable(e) {
 		return true
 	}
+	text := e.Error()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.overflow {
+	if r.overflow || r.taintOverflow {
+		return true
+	}
+	if _, ok := r.texts[text]; ok {
 		return true
 	}
 	for _, s := range r.errs {
@@ -281,8 +319,9 @@ func (r *sourceErrors) taint(values ...string) {
 }
 
 // taintAlways records remote values whatever their form, for a value that
-// failed jita's own stricter parse, such as a version. Past the bound the
-// record overflows, and every error is then opaque.
+// failed jita's own stricter parse, such as a version. Each value is kept
+// once. Tainting goes on after the error record overflows, since scrub still
+// relies on it; past its own bound every error is opaque and scrub withholds.
 func (r *sourceErrors) taintAlways(values ...string) {
 	if r == nil {
 		return
@@ -290,14 +329,21 @@ func (r *sourceErrors) taintAlways(values ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, v := range values {
-		if r.overflow || v == "" {
+		if r.taintOverflow || v == "" {
+			continue
+		}
+		if _, seen := r.taintSet[v]; seen {
 			continue
 		}
 		if len(r.tainted) >= maxSourceErrors {
-			r.overflow = true
-			r.errs, r.tainted = nil, nil
+			r.taintOverflow = true
+			r.tainted, r.taintSet = nil, nil
 			return
 		}
+		if r.taintSet == nil {
+			r.taintSet = make(map[string]struct{})
+		}
+		r.taintSet[v] = struct{}{}
 		r.tainted = append(r.tainted, v)
 	}
 }
@@ -309,6 +355,25 @@ func (r *sourceErrors) taintedValues() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.tainted)
+}
+
+// scrub removes every tainted value from msg, text jita built that can quote
+// one. It reports false, and returns "", when it cannot: without a record, or
+// past the tainted bound, where a remote value may be missing from the list.
+// A caller then publishes fixed text instead. It reads the bound and the
+// values under one lock, so a concurrent overflow can't leave it scrubbing
+// with an emptied list. Every sink reads tainted values through it.
+func (r *sourceErrors) scrub(msg string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	r.mu.Lock()
+	over, values := r.taintOverflow, slices.Clone(r.tainted)
+	r.mu.Unlock()
+	if over {
+		return "", false
+	}
+	return redact.Scrub(msg, values), true
 }
 
 // taintEtcdHealth records the remote strings in h. Error fields are always

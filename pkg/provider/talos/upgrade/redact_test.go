@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -234,6 +236,139 @@ func TestSourceErrorRecordFailsClosed(t *testing.T) {
 	}
 	if !rec.opaque(jita) {
 		t.Fatalf("an overflowed record must treat every error as opaque")
+	}
+}
+
+// TestSourceErrorRecordKeepsRetriesOnce: a retry loop returns a new error
+// with the same text every time. The record keeps it once and still treats
+// every copy as a client error, so a long wait can't overflow it. Tainting
+// goes on after the error record overflows, and scrub fails closed only when
+// the tainted values themselves overflow.
+func TestSourceErrorRecordKeepsRetriesOnce(t *testing.T) {
+	ctx := (&Reconciler{}).withSourceErrors(context.Background())
+	rec := sourceErrorsFrom(ctx)
+	for range 3 * maxSourceErrors {
+		_ = rec.record(fmt.Errorf("throttled by budget"))
+	}
+	if rec.overflow {
+		t.Fatalf("identical retry errors overflowed the record")
+	}
+	if !rec.opaque(fmt.Errorf("throttled by budget")) {
+		t.Fatalf("an unrecorded copy of a recorded error's text must be opaque")
+	}
+	if got := failureText(ctx, "op", "", fmt.Errorf("evict a/b: %w", fmt.Errorf("throttled by budget"))); strings.Contains(got, "throttled") || !strings.Contains(got, "evict a/b") {
+		t.Fatalf("failureText of a wrapped copy = %q", got)
+	}
+	if rec.opaque(errors.New("jita text")) {
+		t.Fatalf("jita's own error reported opaque")
+	}
+	for range 3 * maxSourceErrors {
+		rec.taintAlways("remote value")
+	}
+	if rec.taintOverflow || len(rec.taintedValues()) != 1 {
+		t.Fatalf("repeated taints: overflow=%v values=%d", rec.taintOverflow, len(rec.taintedValues()))
+	}
+
+	for i := 0; i <= maxSourceErrors; i++ {
+		_ = rec.record(fmt.Errorf("e%d", i))
+	}
+	if !rec.overflow || !rec.opaque(errors.New("jita text")) {
+		t.Fatalf("distinct errors past the bound must overflow and fail closed")
+	}
+	rec.taintAlways("late value")
+	if got, ok := rec.scrub("marker late value and remote value"); !ok || strings.Contains(got, "late value") || strings.Contains(got, "remote value") {
+		t.Fatalf("scrub after the error record overflowed = %q, %v", got, ok)
+	}
+
+	for i := 0; i <= maxSourceErrors; i++ {
+		rec.taintAlways(fmt.Sprintf("v%d", i))
+	}
+	if got, ok := rec.scrub("v1 and v2"); ok || got != "" {
+		t.Fatalf("scrub past the tainted bound = %q, %v; want withheld", got, ok)
+	}
+	if _, ok := sourceErrorsFrom(context.Background()).scrub("x"); ok {
+		t.Fatalf("scrub without a record must fail closed")
+	}
+}
+
+// TestSourceErrorTaintOverflowAloneFailsClosed: past the bound on tainted
+// values alone, with the error record intact, every error is opaque and
+// failureText keeps only the fixed operation, target, and reason.
+func TestSourceErrorTaintOverflowAloneFailsClosed(t *testing.T) {
+	ctx := (&Reconciler{}).withSourceErrors(context.Background())
+	rec := sourceErrorsFrom(ctx)
+	rec.taintAlways("remote v1")
+	jita := fmt.Errorf("node reported %q", "remote v1")
+	if rec.opaque(jita) {
+		t.Fatalf("jita's own error reported opaque before any overflow")
+	}
+	for i := 0; i <= maxSourceErrors; i++ {
+		rec.taintAlways(fmt.Sprintf("v%d", i))
+	}
+	if !rec.taintOverflow || rec.overflow {
+		t.Fatalf("taintOverflow=%v overflow=%v", rec.taintOverflow, rec.overflow)
+	}
+	if !rec.opaque(jita) {
+		t.Fatalf("past the tainted bound every error must be opaque")
+	}
+	got := failureText(ctx, "op", "cp-1", jita)
+	if want := redact.Message("op", nodeTarget("cp-1"), jita); got != want || strings.Contains(got, "remote v1") {
+		t.Fatalf("failureText = %q, want %q", got, want)
+	}
+}
+
+// TestSourceErrorRecordConcurrent runs every record operation at once, for
+// -race, and checks that scrub never returns a value tainted before it was
+// called, even while the tainted values overflow.
+func TestSourceErrorRecordConcurrent(t *testing.T) {
+	ctx := (&Reconciler{}).withSourceErrors(context.Background())
+	rec := sourceErrorsFrom(ctx)
+	var done atomic.Int64 // values "secret-0" up to done-1 are tainted
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i <= maxSourceErrors+256; i++ {
+			rec.taintAlways(fmt.Sprintf("secret-%d", i))
+			done.Store(int64(i + 1))
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i <= maxSourceErrors+256; i++ {
+			err := rec.record(fmt.Errorf("source %d", i%(maxSourceErrors/2)))
+			_ = rec.opaque(err)
+		}
+	}()
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 2000 {
+				k := done.Load() - 1
+				if k < 0 {
+					continue
+				}
+				v := fmt.Sprintf("secret-%d", k)
+				if got, ok := rec.scrub("note " + v + " end"); ok && strings.Contains(got, v) {
+					errs <- fmt.Errorf("scrub kept %q: %q", v, got)
+					return
+				}
+				msg := failureText(ctx, "op", "", fmt.Errorf("quoting %s", v))
+				if strings.Contains(msg, v) {
+					errs <- fmt.Errorf("failureText kept %q: %q", v, msg)
+					return
+				}
+				_ = rec.wasPublished(msg)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }
 

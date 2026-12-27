@@ -114,9 +114,14 @@ func nmStopText(ctx context.Context, nodeName string, err error) string {
 }
 
 // nmNoteText is the publishable form of a step message jita built, with the
-// remote values this Reconcile recorded as tainted removed.
+// remote values this Reconcile recorded as tainted removed. When the record
+// can't vouch for that (see sourceErrors.scrub), the note is withheld.
 func nmNoteText(ctx context.Context, msg string) string {
-	return truncateNodeMessage(redact.Scrub(msg, sourceErrorsFrom(ctx).taintedValues()))
+	clean, ok := sourceErrorsFrom(ctx).scrub(msg)
+	if !ok {
+		clean = redact.Withheld
+	}
+	return truncateNodeMessage(clean)
 }
 
 // stepCallContext bounds an in-flight call by the earliest of callCap (if > 0),
@@ -486,8 +491,14 @@ func (r *Reconciler) nmStopped(ctx context.Context, u *v1alpha1.TalosUpgrade, er
 		recovery = se.recovery
 	}
 	reason := nmStopText(ctx, st.Name, err)
-	// Recovery guidance can quote a Node's cordon marker.
-	recovery = redact.Scrub(recovery, sourceErrorsFrom(ctx).taintedValues())
+	// Recovery guidance can quote a Node's cordon marker. If the record can't
+	// scrub it, give the step's own guidance, which quotes only this run's UID.
+	rec := sourceErrorsFrom(ctx)
+	if clean, ok := rec.scrub(recovery); ok {
+		recovery = clean
+	} else {
+		recovery = stopRecovery(st.Step, string(u.UID))
+	}
 	// Put recovery guidance first so the 512-byte status summary limit can't
 	// truncate what was left behind.
 	msg := fmt.Sprintf("stopped at step %s: %s; reason: %s", st.Step, recovery, reason)
@@ -497,6 +508,9 @@ func (r *Reconciler) nmStopped(ctx context.Context, u *v1alpha1.TalosUpgrade, er
 		return fmt.Errorf("stopped at step %s: %s; %w", st.Step, recovery, err)
 	}
 	st.Message = truncateNodeMessage(msg)
+	// msg is built from sanitized parts: terminalFailureText keeps it as it
+	// is, even if the record overflows before the run finishes.
+	rec.markPublished(msg)
 	return r.persistFailure(ctx, u, errors.New(msg))
 }
 

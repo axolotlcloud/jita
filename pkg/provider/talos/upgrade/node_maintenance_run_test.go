@@ -286,7 +286,8 @@ func (w *fakeDrainWriter) cordon() error {
 	w.e.record("patch " + n.Name)
 	if w.e.patch != nil {
 		if err := w.e.patch(&n); err != nil {
-			return err
+			// The real writer records every API outcome.
+			return sourceErrorsFrom(w.runCtx).record(err)
 		}
 	}
 	if n.Spec.Unschedulable || n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != "" {
@@ -314,7 +315,8 @@ func (w *fakeDrainWriter) uncordon() error {
 	w.e.record("patch " + n.Name)
 	if w.e.patch != nil {
 		if err := w.e.patch(&n); err != nil {
-			return err
+			// The real writer records every API outcome.
+			return sourceErrorsFrom(w.runCtx).record(err)
 		}
 	}
 	if !n.Spec.Unschedulable || n.Annotations[v1alpha1.TalosMaintenanceCordonAnnotation] != string(w.runUID) {
@@ -346,7 +348,7 @@ func (w *fakeDrainWriter) evict(key client.ObjectKey, uid types.UID) error {
 	w.e.record("evict " + key.Namespace + "/" + key.Name)
 	if w.e.evict != nil {
 		if err := w.e.evict(&p); err != nil {
-			return err
+			return sourceErrorsFrom(w.runCtx).record(err)
 		}
 	}
 	return w.e.fc.Delete(w.runCtx, &p)
@@ -381,7 +383,7 @@ func (w *fakeDrainWriter) createMigration(key client.ObjectKey, uid types.UID) (
 		w.e.onCreate(m)
 	}
 	if w.e.createErr != nil {
-		return nil, w.e.createErr(m)
+		return nil, sourceErrorsFrom(w.runCtx).record(w.e.createErr(m))
 	}
 	return m, nil
 }
