@@ -305,9 +305,9 @@ func (r *Reconciler) reconcileConfigPatchPreview(ctx context.Context, u *v1alpha
 		// Every error here is a fixed step name plus a gRPC code, or built
 		// from requester input and endpoint names; never from remote messages,
 		// node-reported strings, or machine config contents. Route through
-		// failureText so external errors and tainted node strings are still
-		// redacted at the sink.
-		reason := failureText(ctx, "ConfigPatch preview", "", err)
+		// configPatchFailureText, which redacts external errors and tainted
+		// node strings at the sink.
+		reason := configPatchFailureText(ctx, err)
 		log.FromContext(ctx).Info("ConfigPatch preview failed", "reason", reason)
 		return r.withdrawConfigPatchPreview(ctx, u, "ConfigPatch preview failed: "+reason, configPatchRetryDelay)
 	}
@@ -318,6 +318,27 @@ func (r *Reconciler) reconcileConfigPatchPreview(ctx context.Context, u *v1alpha
 	u.Status.ConfigPatch = preview
 	u.Status.Message = "ConfigPatch preview ready for review; jita cannot apply ConfigPatch in this release"
 	return r.publishConfigPatchStatus(ctx, u, max(time.Millisecond, preview.ValidUntil.Sub(r.now())))
+}
+
+// errConfigPatchNode is a preview failure on the node spec.nodes names.
+type errConfigPatchNode struct {
+	node string
+	err  error
+}
+
+func (e *errConfigPatchNode) Error() string { return fmt.Sprintf("node %q: %v", e.node, e.err) }
+func (e *errConfigPatchNode) Unwrap() error { return e.err }
+
+// configPatchFailureText is the status form of a preview failure. A node
+// failure is named by its spec.nodes label, added outside failureText: after
+// a read, failureText withholds every value the node reported about itself,
+// and the reported hostname usually equals that label.
+func configPatchFailureText(ctx context.Context, err error) string {
+	var nodeErr *errConfigPatchNode
+	if errors.As(err, &nodeErr) {
+		return fmt.Sprintf("node %q: %s", nodeErr.node, failureText(ctx, "", "", nodeErr.err))
+	}
+	return failureText(ctx, "ConfigPatch preview", "", err)
 }
 
 // publishConfigPatchStatus writes a new preview with one compare-and-swap
@@ -451,10 +472,10 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 	node := u.Spec.Nodes[0]
 	endpoint, ok := auth.cfg.Endpoints[node]
 	if !ok {
-		return nil, none, fmt.Errorf("node %q is not in the grant's endpoints", node)
+		return nil, none, &errConfigPatchNode{node, errors.New("not in the grant's endpoints")}
 	}
 	if _, err := talos.ConfigPatchEndpoint(endpoint); err != nil {
-		return nil, none, fmt.Errorf("node %q: %w", node, err)
+		return nil, none, &errConfigPatchNode{node, err}
 	}
 	// Charge the read to the endpoint this authorization pins; the gate
 	// below refuses any later change to it before the config Get. The
@@ -499,19 +520,19 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 		if errors.Is(err, errConfigPatchAuthCheck) {
 			return nil, none, errConfigPatchAuthCheck
 		}
-		return nil, none, fmt.Errorf("node %q: %w", node, err)
+		return nil, none, &errConfigPatchNode{node, err}
 	}
 	defer clear(ev.Config)
 	// The reported version, hostname, hardware UUID, and boot proof are
 	// compared and committed to, never published or logged.
 	if ev.Before != ev.After || ev.Before.HardwareUUID == "" || ev.Before.Identity == "" {
-		return nil, none, fmt.Errorf("node %q changed identity or rebooted while its machine config was read", node)
+		return nil, none, &errConfigPatchNode{node, errors.New("changed identity or rebooted while its machine config was read")}
 	}
 	// Only the provider-owned release-line literal is published; the full
 	// reported version goes into the evidence commitment.
 	releaseLine, err := talos.ConfigPatchTalosReleaseLine(ev.TalosVersion)
 	if err != nil {
-		return nil, none, fmt.Errorf("node %q: %w", node, err)
+		return nil, none, &errConfigPatchNode{node, err}
 	}
 
 	result, err := talos.PreviewConfigPatch(ev.Config, u.Spec.ConfigPatch, auth.cfg)
@@ -520,10 +541,10 @@ func (r *Reconciler) gatherConfigPatchPreview(ctx context.Context, u *v1alpha1.T
 	}
 	defer clear(result.Candidate)
 	if err := validateMachineConfigCopy(ev.Config); err != nil {
-		return nil, none, fmt.Errorf("the current machine config on node %q %w", node, err)
+		return nil, none, &errConfigPatchNode{node, fmt.Errorf("the current machine config %w", err)}
 	}
 	if err := validateMachineConfigCopy(result.Candidate); err != nil {
-		return nil, none, fmt.Errorf("the patched machine config for node %q %w", node, err)
+		return nil, none, &errConfigPatchNode{node, fmt.Errorf("the patched machine config %w", err)}
 	}
 
 	gatheredAt := r.now().UTC().Truncate(time.Second)
