@@ -51,8 +51,8 @@ func twoHosts() *Status {
 			Observation: obs(t0),
 			ServedBy:    &ServedBy{MgrEpoch: 9, ActiveGID: 4100},
 			Hosts: []HostOKToStop{
-				{Host: "h0", OSDs: []int64{0}, OKToStop: true, NumOKPGs: 4, NumNotOKPGs: 0, AffectedPGs: []string{}},
-				{Host: "h1", OSDs: []int64{1}, OKToStop: true, NumOKPGs: 4, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Observation: obs(t0), Host: "h0", OSDs: []int64{0}, OKToStop: true, NumOKPGs: 4, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Observation: obs(t0), Host: "h1", OSDs: []int64{1}, OKToStop: true, NumOKPGs: 4, NumNotOKPGs: 0, AffectedPGs: []string{}},
 			},
 		},
 	}
@@ -331,9 +331,9 @@ func threeHostsSize3() *Status {
 			Observation: obs(t0),
 			ServedBy:    &ServedBy{MgrEpoch: 9, ActiveGID: 4100},
 			Hosts: []HostOKToStop{
-				{Host: "cp-1", OSDs: []int64{0, 1}, OKToStop: true, NumOKPGs: 7, NumNotOKPGs: 0, AffectedPGs: []string{}},
-				{Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: true, NumOKPGs: 7, NumNotOKPGs: 0, AffectedPGs: []string{}},
-				{Host: "cp-3", OSDs: []int64{4, 5}, OKToStop: true, NumOKPGs: 7, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Observation: obs(t0), Host: "cp-1", OSDs: []int64{0, 1}, OKToStop: true, NumOKPGs: 7, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Observation: obs(t0), Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: true, NumOKPGs: 7, NumNotOKPGs: 0, AffectedPGs: []string{}},
+				{Observation: obs(t0), Host: "cp-3", OSDs: []int64{4, 5}, OKToStop: true, NumOKPGs: 7, NumNotOKPGs: 0, AffectedPGs: []string{}},
 			},
 		},
 	}
@@ -345,20 +345,22 @@ func TestEvaluatePools(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		target string
+		pools  []string
 		edit   func(*Status)
 		want   Result
 		msg    string
 	}{
 		{name: "healthy size 3 min_size 2 and ok-to-stop passes", target: "cp-2", want: Pass, msg: "osd ok-to-stop passed for host cp-2"},
+		{name: "empty expectedPools fails closed as Unknown", target: "cp-2", pools: []string{}, want: Unknown, msg: "no expected pools"},
 		{name: "ok-to-stop refuses target host with affected PGs", target: "cp-2", edit: func(s *Status) {
 			s.OKToStop.Hosts[1] = HostOKToStop{
-				Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: false,
+				Observation: obs(t0), Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: false,
 				NumOKPGs: 5, NumNotOKPGs: 2, AffectedPGs: []string{"2.1", "3.0"},
 			}
 		}, want: Fail, msg: "2.1, 3.0"},
 		{name: "ok-to-stop refuses another host but target host passes", target: "cp-1", edit: func(s *Status) {
 			s.OKToStop.Hosts[1] = HostOKToStop{
-				Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: false,
+				Observation: obs(t0), Host: "cp-2", OSDs: []int64{2, 3}, OKToStop: false,
 				NumOKPGs: 5, NumNotOKPGs: 2, AffectedPGs: []string{"2.1", "3.0"},
 			}
 		}, want: Pass, msg: "host cp-1"},
@@ -378,15 +380,34 @@ func TestEvaluatePools(t *testing.T) {
 		}, want: Unknown, msg: "has zero OSDs"},
 		{name: "ok-to-stop host error fails closed as Unknown", target: "cp-2", edit: func(s *Status) {
 			s.OKToStop.Hosts[1] = HostOKToStop{
-				Host: "cp-2", OSDs: []int64{2, 3}, AffectedPGs: []string{}, Error: "osd ok-to-stop: 1 PGs have unknown state",
+				Observation: Observation{Error: "osd ok-to-stop: 1 PGs have unknown state"},
+				Host:        "cp-2", OSDs: []int64{2, 3}, AffectedPGs: []string{},
 			}
 		}, want: Unknown, msg: "unknown state"},
+		{name: "stale target host observation fails closed even when component observation is fresh", target: "cp-2", edit: func(s *Status) {
+			s.OKToStop.Hosts[1].Observation = obs(t0.Add(-time.Minute))
+		}, want: Unknown, msg: "older than"},
 		{name: "ok-to-stop OSD list disagrees with CRUSH tree", target: "cp-2", edit: func(s *Status) {
 			s.OKToStop.Hosts[1].OSDs = []int64{2}
 		}, want: Unknown, msg: "checked OSDs [2], but OSD tree"},
 		{name: "pool inventory disagrees with expected pools", target: "cp-2", edit: func(s *Status) {
 			s.OSDMap.Pools = s.OSDMap.Pools[:2]
 		}, want: Unknown, msg: "missing [default.rgw.log]"},
+		{name: "PG map missing a pool fails closed as Unknown", target: "cp-2", edit: func(s *Status) {
+			s.PGs.Pools = s.PGs.Pools[:2]
+		}, want: Unknown, msg: "the PG map has 2 pools, the OSD map at epoch 40 has 3"},
+		{name: "PG map fewer PGs than pg_num fails closed as Unknown", target: "cp-2", edit: func(s *Status) {
+			s.PGs.Pools[1].Total = 3
+			s.PGs.Pools[1].States = map[string]int64{"active+clean": 3}
+			s.PGs.Pools[1].Groups[1].Count = 1
+			s.OKToStop.Hosts[1].NumOKPGs = 6
+		}, want: Unknown, msg: "pg_num at OSD map epoch 40 is 4"},
+		{name: "PG count cross-check mismatch fails closed as Unknown", target: "cp-2", edit: func(s *Status) {
+			s.OKToStop.Hosts[1].NumOKPGs = 0
+		}, want: Unknown, msg: "checked 0 PGs, but PG map at epoch 40 has 7 PGs"},
+		{name: "non-clean PG prevents count cross-check and returns Unknown", target: "cp-2", edit: func(s *Status) {
+			s.PGs.Pools[1].States = map[string]int64{"active+clean": 3, "active+undersized+degraded": 1}
+		}, want: Unknown, msg: "non-clean PGs"},
 		{name: "stale PG rows when ok-to-stop reports ok fails closed as Unknown", target: "cp-2", edit: func(s *Status) {
 			s.PGs.Pools[1].Groups[0].MinReportedEpoch = 39
 		}, want: Unknown, msg: "not at the OSD map's epoch 40"},
@@ -405,7 +426,11 @@ func TestEvaluatePools(t *testing.T) {
 			if tc.edit != nil {
 				tc.edit(s)
 			}
-			o := EvaluatePools(s, tc.target, pools, 3, lim())
+			wantPools := pools
+			if tc.pools != nil {
+				wantPools = tc.pools
+			}
+			o := EvaluatePools(s, tc.target, wantPools, 3, lim())
 			if o.Result != tc.want || (tc.msg != "" && !strings.Contains(o.Message, tc.msg)) {
 				t.Errorf("got %+v, want %s containing %q", o, tc.want, tc.msg)
 			}

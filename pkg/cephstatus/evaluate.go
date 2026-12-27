@@ -208,38 +208,14 @@ func EvaluatePGs(st *Status, wantClean bool, l Limits) Outcome {
 	if err := p.validate(); err != nil {
 		return unknown("pg dump: %v", err)
 	}
-	lag := l.MaxPGMapLag
-	if lag == 0 {
-		lag = 30 * time.Second
-	}
-	if p.ObservedAt.Sub(p.PGMapStamp) > lag || p.PGMapStamp.After(p.ObservedAt.Add(l.Skew)) {
-		return unknown("the mgr's PG map was last updated at %s, not within %s of the pg dump at %s",
-			p.PGMapStamp.UTC().Format(time.RFC3339), lag, p.ObservedAt.UTC().Format(time.RFC3339))
-	}
-	if err := pgRowsMatchOSDMap(st); err != nil {
+	byPool, err := pgMapCoversOSDMap(st, l)
+	if err != nil {
 		return unknown("%v", err)
-	}
-	byPool := map[int64]PoolPGs{}
-	for _, pp := range p.Pools {
-		byPool[pp.PoolID] = pp
-	}
-	if len(byPool) != len(st.OSDMap.Pools) {
-		return unknown("the PG map has %d pools, the OSD map at epoch %d has %d", len(byPool), st.OSDMap.Epoch, len(st.OSDMap.Pools))
 	}
 	var bad []string
 	var total int64
 	for _, pool := range st.OSDMap.Pools {
-		pp, ok := byPool[pool.ID]
-		if !ok {
-			return unknown("pool %s (%d) has no PGs in the PG map", pool.Name, pool.ID)
-		}
-		var sum int64
-		for _, n := range pp.States {
-			sum += n
-		}
-		if sum != pp.Total || pp.Total != pool.PGNum {
-			return unknown("pool %s (%d): the PG map has %d PGs, pg_num at OSD map epoch %d is %d", pool.Name, pool.ID, pp.Total, st.OSDMap.Epoch, pool.PGNum)
-		}
+		pp := byPool[pool.ID]
 		total += pp.Total
 		states := make([]string, 0, len(pp.States))
 		for s := range pp.States {
@@ -267,6 +243,45 @@ func EvaluatePGs(st *Status, wantClean bool, l Limits) Outcome {
 		return fail("PGs not %s: %s", want, strings.Join(bad, "; "))
 	}
 	return pass("all %d PGs in %d pools are %s (PG map v%d, mgr gid %d)", total, len(st.OSDMap.Pools), want, p.PGMapVersion, p.ServedBy.ActiveGID)
+}
+
+// pgMapCoversOSDMap checks that st.PGs has a fresh PG map stamp, every PG row
+// matches st.OSDMap at its exact epoch, the PG map covers the exact pool set
+// of st.OSDMap, and each pool's PG count equals its pg_num.
+func pgMapCoversOSDMap(st *Status, l Limits) (map[int64]PoolPGs, error) {
+	p := &st.PGs
+	lag := l.MaxPGMapLag
+	if lag == 0 {
+		lag = 30 * time.Second
+	}
+	if p.ObservedAt.Sub(p.PGMapStamp) > lag || p.PGMapStamp.After(p.ObservedAt.Add(l.Skew)) {
+		return nil, fmt.Errorf("the mgr's PG map was last updated at %s, not within %s of the pg dump at %s",
+			p.PGMapStamp.UTC().Format(time.RFC3339), lag, p.ObservedAt.UTC().Format(time.RFC3339))
+	}
+	if err := pgRowsMatchOSDMap(st); err != nil {
+		return nil, err
+	}
+	byPool := make(map[int64]PoolPGs, len(p.Pools))
+	for _, pp := range p.Pools {
+		byPool[pp.PoolID] = pp
+	}
+	if len(byPool) != len(st.OSDMap.Pools) {
+		return nil, fmt.Errorf("the PG map has %d pools, the OSD map at epoch %d has %d", len(byPool), st.OSDMap.Epoch, len(st.OSDMap.Pools))
+	}
+	for _, pool := range st.OSDMap.Pools {
+		pp, ok := byPool[pool.ID]
+		if !ok {
+			return nil, fmt.Errorf("pool %s (%d) has no PGs in the PG map", pool.Name, pool.ID)
+		}
+		var sum int64
+		for _, n := range pp.States {
+			sum += n
+		}
+		if sum != pp.Total || pp.Total != pool.PGNum {
+			return nil, fmt.Errorf("pool %s (%d): the PG map has %d PGs, pg_num at OSD map epoch %d is %d", pool.Name, pool.ID, pp.Total, st.OSDMap.Epoch, pool.PGNum)
+		}
+	}
+	return byPool, nil
 }
 
 // crushItemNone is CRUSH_ITEM_NONE, a missing shard in an erasure-coded
@@ -412,15 +427,25 @@ func HostOSDs(m *OSDMap, targetHost string) ([]int64, error) {
 // when size == 2, for every pool including internal pools such as .mgr and
 // default.rgw.*) and Ceph's `osd ok-to-stop` answer for all OSDs on targetHost.
 //
+// Before returning Pass, it ties ok-to-stop to the validated `pg dump` from the
+// same active-mgr and OSDMap-epoch bracket: exact pool coverage (`Total == pg_num`
+// for every pool in `osd dump`), every PG row reported at `osd dump`'s epoch,
+// every PG clean, and `NumOKPGs + NumNotOKPGs` equal to the number of PGs whose
+// acting set intersects targetHost's OSDs.
+//
 // It fails closed (Unknown) on any missing, stale, or invalid component,
-// unknown host, zero OSDs on the host, OSD-set mismatch, or stale PG rows when
-// ok-to-stop reports ok.
+// empty expectedPools, unknown host, zero OSDs on the host, OSD-set mismatch,
+// non-clean PGs, PG coverage/count mismatch, or stale PG rows when ok-to-stop
+// reports ok.
 func EvaluatePools(st *Status, targetHost string, expectedPools []string, poolSize int64, l Limits) Outcome {
 	if st == nil {
 		return unknown("no Ceph status")
 	}
 	if targetHost == "" {
 		return unknown("no target CRUSH host")
+	}
+	if len(expectedPools) == 0 {
+		return unknown("no expected pools configured")
 	}
 	if poolSize < 2 {
 		return unknown("invalid expected pool size %d", poolSize)
@@ -438,27 +463,25 @@ func EvaluatePools(st *Status, targetHost string, expectedPools []string, poolSi
 		return unknown("ok-to-stop: %v", err)
 	}
 
-	if len(expectedPools) > 0 {
-		liveNames := make(map[string]bool, len(st.OSDMap.Pools))
-		for _, p := range st.OSDMap.Pools {
-			liveNames[p.Name] = true
+	liveNames := make(map[string]bool, len(st.OSDMap.Pools))
+	for _, p := range st.OSDMap.Pools {
+		liveNames[p.Name] = true
+	}
+	var missing, extra []string
+	for _, want := range expectedPools {
+		if !liveNames[want] {
+			missing = append(missing, want)
 		}
-		var missing, extra []string
-		for _, want := range expectedPools {
-			if !liveNames[want] {
-				missing = append(missing, want)
-			}
+	}
+	for name := range liveNames {
+		if !slices.Contains(expectedPools, name) {
+			extra = append(extra, name)
 		}
-		for name := range liveNames {
-			if !slices.Contains(expectedPools, name) {
-				extra = append(extra, name)
-			}
-		}
-		sort.Strings(missing)
-		sort.Strings(extra)
-		if len(missing) > 0 || len(extra) > 0 {
-			return unknown("OSD map at epoch %d does not cover exactly the expected pools: missing %v, unexpected %v", st.OSDMap.Epoch, missing, extra)
-		}
+	}
+	sort.Strings(missing)
+	sort.Strings(extra)
+	if len(missing) > 0 || len(extra) > 0 {
+		return unknown("OSD map at epoch %d does not cover exactly the expected pools: missing %v, unexpected %v", st.OSDMap.Epoch, missing, extra)
 	}
 
 	var bad []string
@@ -485,8 +508,8 @@ func EvaluatePools(st *Status, targetHost string, expectedPools []string, poolSi
 	if hostEntry == nil {
 		return unknown("ok-to-stop has no entry for host %q", targetHost)
 	}
-	if hostEntry.Error != "" {
-		return unknown("ok-to-stop for host %s: %s", targetHost, hostEntry.Error)
+	if err := l.fresh("ok-to-stop for host "+targetHost, hostEntry.Observation); err != nil {
+		return unknown("%v", err)
 	}
 	if !slices.Equal(hostEntry.OSDs, hostOSDs) {
 		return unknown("ok-to-stop for host %s checked OSDs %v, but OSD tree at epoch %d has %v", targetHost, hostEntry.OSDs, st.OSDMap.Epoch, hostOSDs)
@@ -510,8 +533,11 @@ func EvaluatePools(st *Status, targetHost string, expectedPools []string, poolSi
 		return fail("%s", strings.Join(bad, "; "))
 	}
 
-	// Verify the active mgr's PG map was fresh and caught up to the OSD map
-	// when it answered ok-to-stop.
+	// Tie ok-to-stop's answer to the `pg dump` taken in the same active-mgr
+	// and OSDMap-epoch bracket: verify `pg dump` is fresh, covers every pool
+	// in `osd dump` with Total == pg_num and exact epoch, has only clean PGs
+	// (so Ceph's avail_no_missing matches acting), and has the same number of
+	// PGs acting on targetHost's OSDs as ok-to-stop checked.
 	if err := l.fresh("pg dump", st.PGs.Observation); err != nil {
 		return unknown("%v", err)
 	}
@@ -521,16 +547,36 @@ func EvaluatePools(st *Status, targetHost string, expectedPools []string, poolSi
 	if st.PGs.ServedBy == nil || *st.PGs.ServedBy != *st.OKToStop.ServedBy {
 		return unknown("pg dump and ok-to-stop were not served by the same active mgr")
 	}
-	lag := l.MaxPGMapLag
-	if lag == 0 {
-		lag = 30 * time.Second
-	}
-	if st.PGs.ObservedAt.Sub(st.PGs.PGMapStamp) > lag || st.PGs.PGMapStamp.After(st.PGs.ObservedAt.Add(l.Skew)) {
-		return unknown("the mgr's PG map was last updated at %s, not within %s of the pg dump at %s",
-			st.PGs.PGMapStamp.UTC().Format(time.RFC3339), lag, st.PGs.ObservedAt.UTC().Format(time.RFC3339))
-	}
-	if err := pgRowsMatchOSDMap(st); err != nil {
+	byPool, err := pgMapCoversOSDMap(st, l)
+	if err != nil {
 		return unknown("%v", err)
+	}
+	hostOSDSet := make(map[int64]bool, len(hostOSDs))
+	for _, id := range hostOSDs {
+		hostOSDSet[id] = true
+	}
+	var actingPGs int64
+	for _, pool := range st.OSDMap.Pools {
+		pp := byPool[pool.ID]
+		states := make([]string, 0, len(pp.States))
+		for s := range pp.States {
+			states = append(states, s)
+		}
+		sort.Strings(states)
+		for _, s := range states {
+			if !PGStateClean(s) {
+				return unknown("pool %s (%d) has non-clean PGs (%s); cannot cross-check ok-to-stop PG count against acting sets", pool.Name, pool.ID, s)
+			}
+		}
+		for _, g := range pp.Groups {
+			if slices.ContainsFunc(g.Acting, func(id int64) bool { return hostOSDSet[id] }) {
+				actingPGs += g.Count
+			}
+		}
+	}
+	if checked := hostEntry.NumOKPGs + hostEntry.NumNotOKPGs; checked != actingPGs {
+		return unknown("ok-to-stop for host %s checked %d PGs, but PG map at epoch %d has %d PGs acting on %v",
+			targetHost, checked, st.OSDMap.Epoch, actingPGs, hostOSDs)
 	}
 	return pass("all %d live pools match size %d with valid min_size and osd ok-to-stop passed for host %s (osds %v, %d PGs checked, epoch %d)",
 		len(st.OSDMap.Pools), poolSize, targetHost, hostOSDs, hostEntry.NumOKPGs, st.OSDMap.Epoch)
