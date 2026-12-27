@@ -55,6 +55,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/admissiontest"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
@@ -2808,6 +2809,12 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		},
 	}
 	if err := jitaCtrlClient.Status().Update(ctx, &acCur); err != nil {
+		t.Fatal(err)
+	}
+	// Every AccessRequest write below is decided by jita-accessrequest against
+	// this catalog: its grant for the requester, and status.providers for the
+	// talos provider's status writes.
+	if err := admissiontest.WaitForAccessCatalogParam(ctx, admin, acCur.ResourceVersion, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
 
