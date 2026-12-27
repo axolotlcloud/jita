@@ -2,9 +2,11 @@ package cephactuator
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,7 +80,7 @@ func TestRunnerBoundsTheObserver(t *testing.T) {
 			t.Fatalf("%v %+v", err, env)
 		}
 		args, _ := os.ReadFile(filepath.Join(dir, "args"))
-		if !strings.HasPrefix(string(args), "-I\n-c\n") || !strings.Contains(string(args), "def observe(cluster, timeout)") {
+		if !strings.HasPrefix(string(args), "-I\n-c\n") || !strings.Contains(string(args), "def observe(cluster, timeout, ok_to_stop_timeout=None)") {
 			t.Errorf("args %q", string(args)[:40])
 		}
 		envOut, _ := os.ReadFile(filepath.Join(filepath.Dir(py), "env"))
@@ -134,6 +136,70 @@ func TestRunnerBoundsTheObserver(t *testing.T) {
 		r.CycleTimeout = r.CommandTimeout
 		if _, _, err := r.Observe(ctx, "x"); err == nil {
 			t.Fatal("ran without a cycle timeout above the command timeout")
+		}
+	})
+
+	t.Run("ok-to-stop loop deadline marks remaining hosts errored without failing the cycle", func(t *testing.T) {
+		python, err := exec.LookPath("python3")
+		if err != nil {
+			t.Skip("python3 not on PATH")
+		}
+		srcJSON, err := json.Marshal(observeSource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog := `
+import json, sys, time
+ns = {"__name__": "jita_observe"}
+exec(compile(` + string(srcJSON) + `, "observe.py", "exec"), ns)
+class FakeCluster:
+    def mon_command(self, cmd_s, inbuf, timeout=10):
+        cmd = json.loads(cmd_s)
+        p = cmd["prefix"]
+        if p == "osd dump":
+            return 0, json.dumps({"epoch": 7, "fsid": "9ff474da-2627-4e1c-87b7-fbbc2f53d953"}).encode(), ""
+        if p == "osd tree":
+            return 0, json.dumps({"nodes": [
+                {"id": -1, "type": "root", "name": "default", "children": [-2, -3]},
+                {"id": -2, "type": "host", "name": "h0", "children": [0]},
+                {"id": -3, "type": "host", "name": "h1", "children": [1]},
+                {"id": 0, "type": "osd", "name": "osd.0"},
+                {"id": 1, "type": "osd", "name": "osd.1"},
+            ], "stray": []}).encode(), ""
+        if p == "osd ok-to-stop":
+            time.sleep(0.15)
+            return 0, json.dumps({"ok_to_stop": True, "osds": [int(x) for x in cmd["ids"]], "num_ok_pgs": 1, "num_not_ok_pgs": 0}).encode(), ""
+        return 0, b"{}", ""
+results, ok_to_stop, ok_err = ns["observe"](FakeCluster(), 5, 0.05)
+json.dump({"results": results, "okToStop": ok_to_stop, "okToStopError": ok_err}, sys.stdout)
+`
+		out, err := exec.CommandContext(ctx, python, "-I", "-c", prog).CombinedOutput()
+		if err != nil {
+			t.Fatalf("python observe failed: %v: %s", err, out)
+		}
+		var res struct {
+			Results       []rawResult       `json:"results"`
+			OKToStop      []rawHostOKToStop `json:"okToStop"`
+			OKToStopError string            `json:"okToStopError"`
+		}
+		if err := json.Unmarshal(out, &res); err != nil {
+			t.Fatalf("decode: %v: %s", err, out)
+		}
+		if res.OKToStopError != "" {
+			t.Fatalf("unexpected okToStopError: %q", res.OKToStopError)
+		}
+		if len(res.OKToStop) != 2 {
+			t.Fatalf("got %d host results, want 2", len(res.OKToStop))
+		}
+		if res.OKToStop[0].Error != "" || res.OKToStop[0].Ret == nil || *res.OKToStop[0].Ret != 0 {
+			t.Fatalf("first host should have completed before deadline: %+v", res.OKToStop[0])
+		}
+		if !strings.Contains(res.OKToStop[1].Error, "ok-to-stop loop deadline exceeded") {
+			t.Fatalf("second host should have deadline error, got %+v", res.OKToStop[1])
+		}
+		// osd-dump-after and mgr-dump-after must still have run after the loop.
+		if len(res.Results) != len(commandOrder) || res.Results[len(res.Results)-2].Name != "osd-dump-after" || res.Results[len(res.Results)-1].Name != "mgr-dump-after" {
+			t.Fatalf("results order unexpected: %d results", len(res.Results))
 		}
 	})
 }

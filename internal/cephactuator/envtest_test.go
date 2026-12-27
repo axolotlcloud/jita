@@ -595,7 +595,7 @@ func TestStatusOverAuthenticatedTLS(t *testing.T) {
 		if o := cephstatus.EvaluatePGs(st, true, lim); o.Result != cephstatus.Pass {
 			t.Fatalf("%+v", o)
 		}
-		if o := cephstatus.EvaluatePools(st, "harness-host-0", []string{".mgr", "harness"}, 2, lim); o.Result != cephstatus.Pass {
+		if o := cephstatus.EvaluatePools(st, "harness-host-0", []string{".mgr", "harness"}, 3, lim); o.Result != cephstatus.Pass {
 			t.Fatalf("%+v", o)
 		}
 	})

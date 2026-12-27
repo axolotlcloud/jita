@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,6 +25,8 @@ import (
 
 	"github.com/axolotlcloud/jita/pkg/cephstatus"
 )
+
+var updateFixtures = flag.Bool("update-fixtures", os.Getenv("JITA_CEPH_UPDATE_FIXTURES") == "1", "record real Ceph v19.2.3 envelopes into testdata/")
 
 // The caps harness runs against a real Ceph v19.2.3 cluster started by
 // hack/ceph-harness/run.sh, which sets these variables. Without them the
@@ -94,14 +97,63 @@ func (h *harness) adminJSON(v any, args ...string) {
 }
 
 func (h *harness) runner(commandTimeout time.Duration) *Runner {
+	okTimeout := 2 * commandTimeout
 	return &Runner{
-		Python:         h.python,
-		User:           "jita-observe",
-		Keyring:        h.keyring,
-		CommandTimeout: commandTimeout,
-		CycleTimeout:   10*commandTimeout + 5*time.Second,
-		MaxOutputBytes: 64 << 20,
+		Python:          h.python,
+		User:            "jita-observe",
+		Keyring:         h.keyring,
+		CommandTimeout:  commandTimeout,
+		OKToStopTimeout: okTimeout,
+		CycleTimeout:    10*commandTimeout + okTimeout + 5*time.Second,
+		MaxOutputBytes:  64 << 20,
 	}
+}
+
+func (h *harness) observeRaw() (*envelope, cephstatus.Status) {
+	h.t.Helper()
+	monHost := "[v2:127.0.0.1:" + strconv.Itoa(h.port) + "]"
+	start := time.Now().UTC()
+	env, stderr, err := h.runner(10*time.Second).Observe(context.Background(), monHost)
+	end := time.Now().UTC()
+	if err != nil {
+		h.t.Fatalf("observe: %v: %s", err, stderr)
+	}
+	return env, buildStatus(env, start, end, h.fsid)
+}
+
+func writeRecordedFixture(t *testing.T, name string, src *envelope) {
+	t.Helper()
+	raw, err := json.Marshal(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	// Drop available_modules from mgr dump outputs to keep fixtures compact;
+	// the parser ignores that field.
+	for i := range env.Results {
+		if (env.Results[i].Name == "mgr-dump-before" || env.Results[i].Name == "mgr-dump-after") && env.Results[i].Out != nil {
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(*env.Results[i].Out), &doc); err == nil {
+				delete(doc, "available_modules")
+				if b, err := json.Marshal(doc); err == nil {
+					s := string(b)
+					env.Results[i].Out = &s
+				}
+			}
+		}
+	}
+	pretty, err := json.MarshalIndent(&env, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pretty = append(pretty, '\n')
+	if err := os.WriteFile(filepath.Join("testdata", name), pretty, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("wrote recorded fixture testdata/%s (%d bytes)", name, len(pretty))
 }
 
 func (h *harness) poller(fsid string, commandTimeout time.Duration) *Poller {
@@ -211,11 +263,20 @@ func TestRealCeph(t *testing.T) {
 			// An OSDMap change (the mgr creating its pool, the balancer)
 			// leaves rows at the old epoch for a few seconds, which is
 			// Unknown by design; let them catch up, then require Pass.
+			var env *envelope
 			var st cephstatus.Status
 			var o cephstatus.Outcome
 			deadline := time.Now().Add(30 * time.Second)
 			for {
-				st = h.cleanCycle()
+				env, st = h.observeRaw()
+				if st.Cycle.Error != "" {
+					t.Fatalf("cycle failed: %s", st.Cycle.Error)
+				}
+				for name, c := range st.Components() {
+					if c.Error != "" {
+						t.Fatalf("component %s failed: %s", name, c.Error)
+					}
+				}
 				lim := cephstatus.Limits{Now: time.Now(), MaxAge: 30 * time.Second, Skew: 2 * time.Second}
 				if o = cephstatus.EvaluatePGs(&st, true, lim); o.Result != cephstatus.Unknown || time.Now().After(deadline) {
 					break
@@ -224,6 +285,9 @@ func TestRealCeph(t *testing.T) {
 			}
 			if o.Result != cephstatus.Pass {
 				t.Fatalf("run %d: PGs: %+v", run, o)
+			}
+			if run == 1 && *updateFixtures {
+				writeRecordedFixture(t, "squid-19.2.3-base.json", env)
 			}
 			checkAgainstAdmin(t, h, &st)
 			lim := cephstatus.Limits{Now: time.Now(), MaxAge: 30 * time.Second, Skew: 2 * time.Second}
@@ -237,14 +301,31 @@ func TestRealCeph(t *testing.T) {
 				t.Fatalf("run %d: balancer: %v", run, err)
 			}
 			for _, host := range []string{"harness-host-0", "harness-host-1", "harness-host-2"} {
-				if o := cephstatus.EvaluatePools(&st, host, []string{".mgr", "harness"}, 2, lim); o.Result != cephstatus.Pass {
+				if o := cephstatus.EvaluatePools(&st, host, []string{".mgr", "harness"}, 3, lim); o.Result != cephstatus.Pass {
 					t.Fatalf("run %d: pools/ok-to-stop for %s: %+v", run, host, o)
 				}
 			}
-			if o := cephstatus.EvaluatePools(&st, "no-such-host", []string{".mgr", "harness"}, 2, lim); o.Result != cephstatus.Unknown {
+			if o := cephstatus.EvaluatePools(&st, "no-such-host", []string{".mgr", "harness"}, 3, lim); o.Result != cephstatus.Unknown {
 				t.Fatalf("run %d: unknown host must be Unknown, got %+v", run, o)
 			}
 			time.Sleep(time.Second)
+		}
+		// On a size=3, min_size=2 cluster, stopping one host passes (verified above),
+		// while stopping two OSDs from different hosts must be refused with -EBUSY
+		// and non-empty bad_become_inactive.
+		twoRes := h.probe(t, []map[string]any{
+			{"prefix": "osd ok-to-stop", "ids": []string{"0", "1"}, "format": "json"},
+		})
+		r := twoRes[0]
+		if r.Ret == nil || *r.Ret != cephErrnoEBUSY || r.Out == nil {
+			t.Fatalf("stopping osd.0 and osd.1 together: want -EBUSY (%d) with JSON, got ret=%v outs=%q err=%q", cephErrnoEBUSY, r.Ret, r.Outs, r.Error)
+		}
+		var body rawOKToStop
+		if err := json.Unmarshal([]byte(*r.Out), &body); err != nil {
+			t.Fatalf("decode two-OSD ok-to-stop: %v (%s)", err, *r.Out)
+		}
+		if body.OKToStop == nil || *body.OKToStop || body.NumNotOKPGs == nil || *body.NumNotOKPGs == 0 || len(body.BadBecomeInactive) == 0 {
+			t.Fatalf("stopping osd.0 and osd.1 together: unexpected body %+v", body)
 		}
 	})
 
@@ -360,6 +441,24 @@ func TestRealCeph(t *testing.T) {
 
 		h.mustAdmin("osd", "unset-group", "noout", "harness-host-1")
 		check("harness-host-1", false, cephstatus.NooutNone, cephstatus.Pass)
+
+		if *updateFixtures {
+			// Capture the multi-scope flags fixture right after mutating the
+			// OSDMap so PG rows still carry the prior epoch.
+			h.mustAdmin("osd", "set", "nodown")
+			h.mustAdmin("osd", "set-group", "noout", "harness-host-1")
+			h.mustAdmin("osd", "set-group", "noout", "hdd")
+			h.mustAdmin("osd", "add-noout", "osd.2")
+			env, st := h.observeRaw()
+			if st.Cycle.Error != "" || st.OSDMap.Error != "" || st.OKToStop.Error != "" {
+				t.Fatalf("flags fixture capture failed: cycle=%q osdMap=%q okToStop=%q", st.Cycle.Error, st.OSDMap.Error, st.OKToStop.Error)
+			}
+			writeRecordedFixture(t, "squid-19.2.3-flags.json", env)
+			h.mustAdmin("osd", "rm-noout", "osd.2")
+			h.mustAdmin("osd", "unset-group", "noout", "hdd")
+			h.mustAdmin("osd", "unset-group", "noout", "harness-host-1")
+			h.mustAdmin("osd", "unset", "nodown")
+		}
 	})
 
 	t.Run("PG rows from before a placement change never pass, with every OSD up", func(t *testing.T) {
@@ -543,7 +642,7 @@ func TestRealCeph(t *testing.T) {
 		deadline := time.Now().Add(60 * time.Second)
 		sawUnknown := false
 		for {
-			st := h.cycle()
+			env, st := h.observeRaw()
 			lim := cephstatus.Limits{Now: time.Now(), MaxAge: 30 * time.Second, Skew: 2 * time.Second}
 			// With osd.2 gone, no cycle may pass either PG gate, whatever
 			// the mgr's rows still say.
@@ -557,16 +656,51 @@ func TestRealCeph(t *testing.T) {
 			if st.OSDMap.Error == "" && st.PGs.Error == "" && st.OKToStop.Error == "" {
 				i := slices.IndexFunc(st.OSDMap.OSDs, func(o cephstatus.OSD) bool { return o.ID == 2 })
 				if i >= 0 && !st.OSDMap.OSDs[i].Up && clean.Result == cephstatus.Fail {
-					// With osd.2 down on a size=2, min_size=1 pool, stopping
-					// harness-host-0 or harness-host-1 would take the surviving
-					// replica of PGs that shared osd.2 offline, so ok-to-stop
-					// must return EBUSY / Fail for at least one surviving host.
-					o0 := cephstatus.EvaluatePools(&st, "harness-host-0", []string{".mgr", "harness"}, 2, lim)
-					o1 := cephstatus.EvaluatePools(&st, "harness-host-1", []string{".mgr", "harness"}, 2, lim)
-					if o0.Result != cephstatus.Fail && o1.Result != cephstatus.Fail {
-						t.Fatalf("expected ok-to-stop Fail for a surviving host with osd.2 down: host-0=%+v host-1=%+v", o0, o1)
+					// With osd.2 down on size=3, min_size=2 pools across 3 hosts,
+					// every PG has only 2 surviving copies (on osd.0 and osd.1).
+					// Stopping either surviving host would leave 1 < min_size, so
+					// BOTH harness-host-0 and harness-host-1 must return -EBUSY
+					// with non-empty bad_become_inactive, while the down host
+					// harness-host-2 still evaluates cleanly.
+					rawByHost := map[string]rawHostOKToStop{}
+					for _, hr := range env.OKToStop {
+						rawByHost[hr.Host] = hr
 					}
-					t.Logf("clean gate: %s (saw rows predating the change: %t); ok-to-stop host-0=%s host-1=%s", clean.Message, sawUnknown, o0.Result, o1.Result)
+					parsedByHost := map[string]cephstatus.HostOKToStop{}
+					for _, h := range st.OKToStop.Hosts {
+						parsedByHost[h.Host] = h
+					}
+					for _, host := range []string{"harness-host-0", "harness-host-1"} {
+						hr, ok := rawByHost[host]
+						if !ok || hr.Ret == nil || *hr.Ret != cephErrnoEBUSY || hr.Out == nil {
+							t.Fatalf("%s: want raw -EBUSY (%d) with JSON, got %+v", host, cephErrnoEBUSY, hr)
+						}
+						var body rawOKToStop
+						if err := json.Unmarshal([]byte(*hr.Out), &body); err != nil {
+							t.Fatalf("%s: decode raw ok-to-stop: %v", host, err)
+						}
+						if len(body.BadBecomeInactive) == 0 {
+							t.Fatalf("%s: expected non-empty bad_become_inactive, got %s", host, *hr.Out)
+						}
+						ph := parsedByHost[host]
+						if ph.Error != "" || ph.OKToStop || ph.NumNotOKPGs == 0 || len(ph.AffectedPGs) == 0 {
+							t.Fatalf("%s: unexpected parsed HostOKToStop %+v", host, ph)
+						}
+						if o := cephstatus.EvaluatePools(&st, host, []string{".mgr", "harness"}, 3, lim); o.Result != cephstatus.Fail {
+							t.Fatalf("%s: EvaluatePools = %+v, want Fail", host, o)
+						}
+					}
+					downHost := parsedByHost["harness-host-2"]
+					if downHost.Error != "" || !downHost.OKToStop || downHost.NumOKPGs != 0 || downHost.NumNotOKPGs != 0 {
+						t.Fatalf("down host harness-host-2: unexpected parsed HostOKToStop %+v", downHost)
+					}
+					if o := cephstatus.EvaluatePools(&st, "harness-host-2", []string{".mgr", "harness"}, 3, lim); o.Result != cephstatus.Unknown {
+						t.Fatalf("down host harness-host-2 on degraded cluster: EvaluatePools = %+v, want Unknown", o)
+					}
+					if *updateFixtures {
+						writeRecordedFixture(t, "squid-19.2.3-oktostop-ebusy.json", env)
+					}
+					t.Logf("clean gate: %s (saw rows predating the change: %t); ok-to-stop refused both surviving hosts with -EBUSY", clean.Message, sawUnknown)
 					return
 				}
 			}

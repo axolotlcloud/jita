@@ -16,7 +16,7 @@ import (
 	"github.com/axolotlcloud/jita/pkg/cephstatus"
 )
 
-const fixtureFSID = "9ff474da-2627-4e1c-87b7-fbbc2f53d953"
+const fixtureFSID = "c2a456d9-75b3-40c0-a3f2-9c0ea9072624"
 
 func loadFixture(t *testing.T, name string) (*envelope, time.Time, time.Time) {
 	t.Helper()
@@ -104,10 +104,42 @@ func TestBuildStatusFromSquidOutput(t *testing.T) {
 	if len(st.OKToStop.Hosts) != 3 || st.OKToStop.ServedBy == nil || st.OKToStop.ServedBy.ActiveGID != st.MgrMap.ActiveGID {
 		t.Errorf("okToStop %+v", st.OKToStop)
 	}
+	for _, h := range st.OKToStop.Hosts {
+		if h.StartedAt.IsZero() || h.ObservedAt.IsZero() || h.StartedAt.After(h.ObservedAt) {
+			t.Errorf("host %s missing observation interval: %+v", h.Host, h.Observation)
+		}
+	}
 	for _, host := range []string{"harness-host-0", "harness-host-1", "harness-host-2"} {
-		if o := cephstatus.EvaluatePools(&st, host, []string{".mgr", "harness"}, 2, lim); o.Result != cephstatus.Pass {
+		if o := cephstatus.EvaluatePools(&st, host, []string{".mgr", "harness"}, 3, lim); o.Result != cephstatus.Pass {
 			t.Errorf("pools/ok-to-stop for %s: %+v", host, o)
 		}
+	}
+}
+
+func TestBuildStatusRecordedEBUSYFixture(t *testing.T) {
+	env, start, end := loadFixture(t, "squid-19.2.3-oktostop-ebusy.json")
+	st := buildStatus(env, start, end, fixtureFSID)
+	mustClean(t, st)
+	lim := cephstatus.Limits{Now: st.OSDMap.ObservedAt.Add(time.Second), MaxAge: 30 * time.Second, Skew: time.Second}
+	byHost := map[string]cephstatus.HostOKToStop{}
+	for _, h := range st.OKToStop.Hosts {
+		byHost[h.Host] = h
+	}
+	for _, host := range []string{"harness-host-0", "harness-host-1"} {
+		h, ok := byHost[host]
+		if !ok || h.Error != "" || h.OKToStop || h.NumNotOKPGs == 0 || len(h.AffectedPGs) == 0 {
+			t.Fatalf("%s: unexpected recorded EBUSY entry: %+v", host, h)
+		}
+		if o := cephstatus.EvaluatePools(&st, host, []string{".mgr", "harness"}, 3, lim); o.Result != cephstatus.Fail {
+			t.Errorf("%s: EvaluatePools = %+v, want Fail", host, o)
+		}
+	}
+	down, ok := byHost["harness-host-2"]
+	if !ok || down.Error != "" || !down.OKToStop || down.NumOKPGs != 0 || down.NumNotOKPGs != 0 {
+		t.Fatalf("harness-host-2: unexpected recorded down-host entry: %+v", down)
+	}
+	if o := cephstatus.EvaluatePools(&st, "harness-host-2", []string{".mgr", "harness"}, 3, lim); o.Result != cephstatus.Unknown {
+		t.Errorf("harness-host-2 on degraded cluster: EvaluatePools = %+v, want Unknown", o)
 	}
 }
 
@@ -127,9 +159,9 @@ func TestBuildStatusFlagsAtEveryScope(t *testing.T) {
 		t.Errorf("osd.2 state %v", m.OSDs[i].State)
 	}
 	lim := cephstatus.Limits{Now: m.ObservedAt.Add(time.Second), MaxAge: 30 * time.Second, Skew: time.Second}
-	// Captured two seconds after the flag changes: the OSD map is at epoch
-	// 19, the PG rows still at 15 and 16.
-	if o := cephstatus.EvaluatePGs(&st, false, lim); o.Result != cephstatus.Unknown || !strings.Contains(o.Message, "not at the OSD map's epoch 19") {
+	// Captured right after the flag changes: the OSD map epoch advanced ahead
+	// of the PG rows' reported epochs.
+	if o := cephstatus.EvaluatePGs(&st, false, lim); o.Result != cephstatus.Unknown || !strings.Contains(o.Message, "not at the OSD map's epoch") {
 		t.Errorf("PGs against a newer OSD map: %+v", o)
 	}
 	scope, o := cephstatus.EvaluateNoout(&st, "harness-host-1", true, lim)
@@ -262,10 +294,43 @@ func TestBuildStatusFailsClosed(t *testing.T) {
 		{name: "ok-to-stop unexpected host", edit: func(e *envelope) {
 			e.OKToStop[0].Host = "rogue-host"
 		}, check: func(t *testing.T, st cephstatus.Status) { only(t, st, "unexpected host", "okToStop") }},
-		{name: "ok-to-stop ran after mgr-dump-after", edit: func(e *envelope) {
-			f := *resultNamed(e, "mgr-dump-after").Started + 10
+		{name: "ok-to-stop observer error", edit: func(e *envelope) {
+			e.OKToStop = nil
+			e.OKToStopError = "more than 64 CRUSH hosts"
+		}, check: func(t *testing.T, st cephstatus.Status) { only(t, st, "more than 64 CRUSH hosts", "okToStop") }},
+		{name: "osd-dump-after epoch changed during cycle", edit: func(e *envelope) {
+			mutate(t, e, "osd-dump-after", func(v map[string]any) {
+				v["epoch"] = v["epoch"].(float64) + 1
+			})
+		}, check: func(t *testing.T, st cephstatus.Status) { only(t, st, "OSD map epoch changed during cycle", "okToStop") }},
+		{name: "osd-dump-after failed", edit: func(e *envelope) {
+			r := resultNamed(e, "osd-dump-after")
+			ret := -110
+			r.Ret, r.Out, r.Error = &ret, nil, "TimedOut: timed out"
+		}, check: func(t *testing.T, st cephstatus.Status) { only(t, st, "osd map after loop", "okToStop") }},
+		{name: "osd-dump-after reports another fsid", edit: func(e *envelope) {
+			mutate(t, e, "osd-dump-after", func(v map[string]any) { v["fsid"] = "6a3d1c9e-0b5f-4e2a-9c7d-1f2e3d4c5b6a" })
+		}, check: func(t *testing.T, st cephstatus.Status) { allFail(t, st, "osd dump after reported fsid") }},
+		{name: "ok-to-stop ran after osd-dump-after", edit: func(e *envelope) {
+			f := *resultNamed(e, "osd-dump-after").Started + 10
 			e.OKToStop[0].Finished = &f
 		}, check: func(t *testing.T, st cephstatus.Status) { allFail(t, st, "implausible") }},
+		{name: "ok-to-stop loop deadline marks remaining host errored without failing cycle", edit: func(e *envelope) {
+			ret := -110
+			e.OKToStop[2].Started = nil
+			e.OKToStop[2].Finished = nil
+			e.OKToStop[2].Ret = &ret
+			e.OKToStop[2].Out = nil
+			e.OKToStop[2].Error = "ok-to-stop loop deadline exceeded"
+		}, check: func(t *testing.T, st cephstatus.Status) {
+			mustClean(t, st)
+			if st.OKToStop.Hosts[0].Error != "" || st.OKToStop.Hosts[1].Error != "" {
+				t.Errorf("earlier hosts should stay clean: %+v", st.OKToStop.Hosts)
+			}
+			if !strings.Contains(st.OKToStop.Hosts[2].Error, "loop deadline exceeded") || st.OKToStop.Hosts[2].OKToStop {
+				t.Errorf("third host should carry deadline error: %+v", st.OKToStop.Hosts[2])
+			}
+		}},
 		{name: "trailing data after a document", edit: func(e *envelope) {
 			r := resultNamed(e, "balancer-status")
 			s := *r.Out + " {}"
@@ -358,6 +423,23 @@ func TestServableDropsStaleComponents(t *testing.T) {
 			t.Errorf("%s served without any observation", name)
 		}
 	}
+
+	// Individual host ok-to-stop entries older than maxAge lose their data
+	// even if later hosts in the same loop are still fresh.
+	perHost := st
+	perHost.OKToStop.Hosts = slices.Clone(st.OKToStop.Hosts)
+	perHost.OKToStop.Hosts[0].StartedAt = observed.Add(-35 * time.Second)
+	perHost.OKToStop.Hosts[0].ObservedAt = observed.Add(-32 * time.Second)
+	mixed := servable(&perHost, observed.Add(time.Second), 5*time.Second, 30*time.Second)
+	if mixed.OKToStop.Error != "" {
+		t.Fatalf("component error %q, want per-host staleness only", mixed.OKToStop.Error)
+	}
+	if !strings.Contains(mixed.OKToStop.Hosts[0].Error, "older than 30s") || mixed.OKToStop.Hosts[0].OKToStop {
+		t.Errorf("stale host-0 not dropped: %+v", mixed.OKToStop.Hosts[0])
+	}
+	if mixed.OKToStop.Hosts[1].Error != "" || !mixed.OKToStop.Hosts[1].OKToStop {
+		t.Errorf("fresh host-1 should remain usable: %+v", mixed.OKToStop.Hosts[1])
+	}
 }
 
 // TestObserverCommandsMatchTheCaps keeps observe.py, the CephClient caps,
@@ -412,11 +494,16 @@ func TestObserverCommandsMatchTheCaps(t *testing.T) {
 	}
 }
 
-func TestParseHostOKToStopRecordedJSON(t *testing.T) {
+func TestParseHostOKToStopSyntheticJSON(t *testing.T) {
 	intPtr := func(v int) *int { return &v }
 	strPtr := func(s string) *string { return &s }
+	obs := cephstatus.Observation{
+		StartedAt:  time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC),
+		ObservedAt: time.Date(2026, 12, 26, 12, 0, 1, 0, time.UTC),
+	}
 
-	// Recorded Ceph v19.2.3 JSON outputs (matching src/mgr/DaemonServer.h:offline_pg_report::dump).
+	// Synthetic JSON fixtures matching Ceph v19.2.3 src/mgr/DaemonServer.h:offline_pg_report::dump.
+	// Real recorded Ceph v19.2.3 payloads live in testdata/squid-19.2.3-{base,oktostop-ebusy}.json.
 	const (
 		okJSON     = `{"ok_to_stop":true,"osds":[2,3],"num_ok_pgs":64,"num_not_ok_pgs":0,"ok_become_degraded":["1.0","2.3"]}` + "\n"
 		notOKJSON  = `{"ok_to_stop":false,"osds":[2,3],"num_ok_pgs":60,"num_not_ok_pgs":4,"bad_become_inactive":["1.3f","2.12","2.18","3.5a"],"ok_become_degraded":["1.0"]}` + "\n"
@@ -424,20 +511,20 @@ func TestParseHostOKToStopRecordedJSON(t *testing.T) {
 	)
 
 	t.Run("ok (ret 0)", func(t *testing.T) {
-		got := parseHostOKToStop("cp-2", []int64{2, 3}, []int64{2, 3}, rawResult{Name: "osd-ok-to-stop", Ret: intPtr(0), Out: strPtr(okJSON)})
-		if got.Error != "" || !got.OKToStop || got.NumOKPGs != 64 || got.NumNotOKPGs != 0 || !slices.Equal(got.OSDs, []int64{2, 3}) || len(got.AffectedPGs) != 0 {
+		got := parseHostOKToStop("cp-2", []int64{2, 3}, []int64{2, 3}, obs, rawResult{Name: "osd-ok-to-stop", Ret: intPtr(0), Out: strPtr(okJSON)})
+		if got.Error != "" || !got.OKToStop || got.NumOKPGs != 64 || got.NumNotOKPGs != 0 || !slices.Equal(got.OSDs, []int64{2, 3}) || len(got.AffectedPGs) != 0 || got.Observation != obs {
 			t.Fatalf("unexpected result: %+v", got)
 		}
 	})
 
 	t.Run("not ok (ret -EBUSY)", func(t *testing.T) {
-		got := parseHostOKToStop("cp-2", []int64{2, 3}, []int64{2, 3}, rawResult{
+		got := parseHostOKToStop("cp-2", []int64{2, 3}, []int64{2, 3}, obs, rawResult{
 			Name: "osd-ok-to-stop",
 			Ret:  intPtr(cephErrnoEBUSY),
 			Outs: "unsafe to stop osd(s) at this time (4 PGs are or would become offline)",
 			Out:  strPtr(notOKJSON),
 		})
-		if got.Error != "" || got.OKToStop || got.NumOKPGs != 60 || got.NumNotOKPGs != 4 {
+		if got.Error != "" || got.OKToStop || got.NumOKPGs != 60 || got.NumNotOKPGs != 4 || got.Observation != obs {
 			t.Fatalf("unexpected result: %+v", got)
 		}
 		if !slices.Equal(got.AffectedPGs, []string{"1.3f", "2.12", "2.18", "3.5a"}) {
@@ -446,7 +533,7 @@ func TestParseHostOKToStopRecordedJSON(t *testing.T) {
 	})
 
 	t.Run("unknown PGs (ret -EAGAIN) fails closed as error", func(t *testing.T) {
-		got := parseHostOKToStop("cp-2", []int64{2, 3}, []int64{2, 3}, rawResult{
+		got := parseHostOKToStop("cp-2", []int64{2, 3}, []int64{2, 3}, obs, rawResult{
 			Name: "osd-ok-to-stop",
 			Ret:  intPtr(cephErrnoEAGAIN),
 			Outs: "1 pgs have unknown state; cannot draw any conclusions",
@@ -471,13 +558,15 @@ func TestParseHostOKToStopRecordedJSON(t *testing.T) {
 		{name: "trailing JSON", wantOSDs: []int64{2, 3}, sentOSDs: []int64{2, 3}, raw: rawResult{Name: "osd-ok-to-stop", Ret: intPtr(0), Out: strPtr(okJSON + "{}")}, wantErr: "trailing"},
 		{name: "missing required fields", wantOSDs: []int64{2, 3}, sentOSDs: []int64{2, 3}, raw: rawResult{Name: "osd-ok-to-stop", Ret: intPtr(0), Out: strPtr(`{"ok_to_stop":true}`)}, wantErr: "missing required"},
 		{name: "ret 0 disagrees with ok_to_stop false", wantOSDs: []int64{2, 3}, sentOSDs: []int64{2, 3}, raw: rawResult{Name: "osd-ok-to-stop", Ret: intPtr(0), Out: strPtr(notOKJSON)}, wantErr: "disagrees"},
+		{name: "ret 0 together with unknown_pgs", wantOSDs: []int64{2, 3}, sentOSDs: []int64{2, 3}, raw: rawResult{Name: "osd-ok-to-stop", Ret: intPtr(0), Out: strPtr(`{"ok_to_stop":true,"osds":[2,3],"num_ok_pgs":60,"num_not_ok_pgs":0,"unknown_pgs":["1.a"]}`)}, wantErr: "unknown state"},
+		{name: "monitor empty-body -EAGAIN", wantOSDs: []int64{2, 3}, sentOSDs: []int64{2, 3}, raw: rawResult{Name: "osd-ok-to-stop", Ret: intPtr(cephErrnoEAGAIN), Outs: "hit limit on proxied mgr commands", Out: strPtr("")}, wantErr: "-EAGAIN with empty body"},
 		{name: "ret EBUSY disagrees with ok_to_stop true", wantOSDs: []int64{2, 3}, sentOSDs: []int64{2, 3}, raw: rawResult{Name: "osd-ok-to-stop", Ret: intPtr(cephErrnoEBUSY), Out: strPtr(okJSON)}, wantErr: "disagrees"},
 		{name: "malformed pgid in bad_become_inactive", wantOSDs: []int64{2, 3}, sentOSDs: []int64{2, 3}, raw: rawResult{Name: "osd-ok-to-stop", Ret: intPtr(cephErrnoEBUSY), Out: strPtr(`{"ok_to_stop":false,"osds":[2,3],"num_ok_pgs":1,"num_not_ok_pgs":1,"bad_become_inactive":["not-a-pg"]}`)}, wantErr: "malformed pgid"},
 		{name: "access denied", wantOSDs: []int64{2, 3}, sentOSDs: []int64{2, 3}, raw: rawResult{Name: "osd-ok-to-stop", Ret: intPtr(-13), Outs: "access denied"}, wantErr: "returned -13"},
 		{name: "timeout error", wantOSDs: []int64{2, 3}, sentOSDs: []int64{2, 3}, raw: rawResult{Name: "osd-ok-to-stop", Ret: intPtr(-110), Error: "TimedOut: timed out"}, wantErr: "timed out"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := parseHostOKToStop("cp-2", tc.wantOSDs, tc.sentOSDs, tc.raw)
+			got := parseHostOKToStop("cp-2", tc.wantOSDs, tc.sentOSDs, obs, tc.raw)
 			if got.OKToStop || !strings.Contains(got.Error, tc.wantErr) {
 				t.Fatalf("got %+v, want error containing %q", got, tc.wantErr)
 			}
