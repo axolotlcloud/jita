@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -24,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/catalog"
 	"github.com/axolotlcloud/jita/internal/redact"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/credential"
@@ -613,4 +616,307 @@ func TestRollbackLineageProviderValidationWithheldAcrossPhases(t *testing.T) {
 			}
 		})
 	}
+}
+
+type failingAutoApproveValidator struct {
+	provider.Provider
+	err error
+}
+
+func (f failingAutoApproveValidator) ValidateAutoApprove(context.Context, v1alpha1.CatalogGrant) error {
+	return f.err
+}
+
+// TestAutoApproveErrorsWithheldFromStatusAndLogs covers that both the
+// AccessProvider AutoApprove condition and AccessRequest automatic-approval
+// status and logs use redact.Message and error-typed log values: a validator
+// error carrying a secret-looking config value or a raw API/TLS error never
+// reaches either status or the controller logs, and persisted AccessProvider
+// condition text is never echoed.
+func TestAutoApproveErrorsWithheldFromStatusAndLogs(t *testing.T) {
+	created := time.Now().UTC().Truncate(time.Second)
+	now := created.Add(10 * time.Minute)
+	grantCfg := &apiextensionsv1.JSON{Raw: []byte(`{"roles":["os:reader"],"token":"` + admissionCanary + `"}`)}
+	autoApprove := &v1alpha1.AutoApprovePolicy{MaxDuration: metav1.Duration{Duration: 30 * time.Minute}}
+	makeObjects := func(autoStatus metav1.ConditionStatus, autoMsg string) (*v1alpha1.AccessCatalog, *v1alpha1.AccessProvider, *v1alpha1.AccessRequest) {
+		ac := &v1alpha1.AccessCatalog{
+			ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.DefaultAccessCatalogName, UID: "auto-cat", Generation: 1},
+			Spec: v1alpha1.AccessCatalogSpec{
+				Subjects:  []v1alpha1.Subject{saSubjectEntry("jita-requester", testRequester)},
+				Approvers: testApprovers(),
+				Grants: []v1alpha1.CatalogGrant{{
+					Name:            "auto-grant",
+					Provider:        "auto-test",
+					Target:          v1alpha1.TargetNone,
+					DefaultDuration: metav1.Duration{Duration: 15 * time.Minute},
+					MaxDuration:     metav1.Duration{Duration: time.Hour},
+					AutoApprove:     autoApprove.DeepCopy(),
+					Config:          grantCfg.DeepCopy(),
+				}},
+			},
+		}
+		ap := &v1alpha1.AccessProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "auto-test", UID: "auto-provider"},
+			Spec: v1alpha1.AccessProviderSpec{
+				ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "jita-system", Name: "jita-controller"},
+				Target:         v1alpha1.AccessProviderTarget{Modes: []v1alpha1.TargetMode{v1alpha1.TargetNone}},
+			},
+			Status: v1alpha1.AccessProviderStatus{
+				ObservedCatalogUID:        "auto-cat",
+				ObservedCatalogGeneration: 1,
+				Grants: []v1alpha1.GrantValidationStatus{{
+					Name:               "auto-grant",
+					ObservedCatalogUID: "auto-cat",
+					Conditions: []metav1.Condition{
+						{
+							Type:               v1alpha1.ConditionAccepted,
+							Status:             metav1.ConditionTrue,
+							ObservedGeneration: 1,
+							Reason:             "Accepted",
+						},
+						{
+							Type:               v1alpha1.ConditionAutoApprove,
+							Status:             autoStatus,
+							ObservedGeneration: 1,
+							Reason:             "AutoApproveAccepted",
+							Message:            autoMsg,
+						},
+					},
+				}},
+			},
+		}
+		ar := &v1alpha1.AccessRequest{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "auto-req",
+				Namespace:         "jita",
+				UID:               "auto-req-uid",
+				CreationTimestamp: metav1.NewTime(created),
+			},
+			Spec: v1alpha1.AccessRequestSpec{
+				Requester:    testRequester,
+				RequesterUID: testRequesterUID,
+				Subject:      testRequesterSubject(),
+				Grant:        "auto-grant",
+				Reason:       "test",
+			},
+			Status: v1alpha1.AccessRequestStatus{Phase: v1alpha1.PhasePending},
+		}
+		return ac, ap, ar
+	}
+
+	validatorErrs := []struct {
+		name       string
+		err        error
+		wantReason string
+	}{
+		{name: "config value", err: errors.New(`invalid config value "` + admissionCanary + `"`), wantReason: redact.Withheld},
+		{name: "raw api error", err: fmt.Errorf("load probe signing CA: %w", apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "jita-talos-ca", errors.New("admission denied "+admissionCanary))), wantReason: "kubernetes Forbidden (403)"},
+		{name: "raw tls error", err: fmt.Errorf("probe endpoint: %w", &tls.CertificateVerificationError{Err: errors.New("certificate contains " + admissionCanary)}), wantReason: "TLS certificate error"},
+	}
+
+	for _, tc := range validatorErrs {
+		t.Run("AccessProvider status with "+tc.name, func(t *testing.T) {
+			ac, ap, _ := makeObjects(metav1.ConditionTrue, "")
+			c := fake.NewClientBuilder().
+				WithScheme(testScheme(t)).
+				WithObjects(ac, ap, testRequesterSA()).
+				WithStatusSubresource(&v1alpha1.AccessProvider{}).
+				Build()
+			p := &fakeCredProvider{name: "auto-test", store: credential.SecretStore{ProviderName: "auto-test", Client: c, APIReader: c}}
+			r := &GrantStatusReconciler{
+				Client:   c,
+				Provider: failingAutoApproveValidator{Provider: p, err: tc.err},
+			}
+			var logs bytes.Buffer
+			ctx := log.IntoContext(context.Background(), redact.Logger(funcr.New(func(prefix, args string) {
+				logs.WriteString(prefix + " " + args + "\n")
+			}, funcr.Options{Verbosity: 10})))
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ap)}); err != nil {
+				t.Fatal(err)
+			}
+			var gotAP v1alpha1.AccessProvider
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(ap), &gotAP); err != nil {
+				t.Fatal(err)
+			}
+			if len(gotAP.Status.Grants) != 1 {
+				t.Fatalf("unexpected grant validation status: %+v", gotAP.Status.Grants)
+			}
+			cond := meta.FindStatusCondition(gotAP.Status.Grants[0].Conditions, v1alpha1.ConditionAutoApprove)
+			if cond == nil || cond.Reason != "AutoApproveRefused" {
+				t.Fatalf("AutoApprove condition = %+v, want AutoApproveRefused", cond)
+			}
+			if !strings.Contains(cond.Message, "autoApprove refused") || !strings.Contains(cond.Message, tc.wantReason) {
+				t.Fatalf("AutoApprove message = %q, want redacted reason %q", cond.Message, tc.wantReason)
+			}
+			if strings.Contains(cond.Message, admissionCanary) {
+				t.Fatalf("AccessProvider condition leaked validator error: %q", cond.Message)
+			}
+			status, err := json.Marshal(gotAP.Status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(status), admissionCanary) {
+				t.Fatalf("AccessProvider status leaked validator error: %s", status)
+			}
+			if strings.Contains(logs.String(), admissionCanary) {
+				t.Fatalf("controller logs leaked validator error:\n%s", logs.String())
+			}
+		})
+
+		t.Run("AccessRequest autoApproval skip log with "+tc.name, func(t *testing.T) {
+			ac, ap, ar := makeObjects(metav1.ConditionTrue, "")
+			c := fake.NewClientBuilder().
+				WithScheme(testScheme(t)).
+				WithObjects(ac, ap, testRequesterSA(), ar).
+				WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+				Build()
+			p := &fakeCredProvider{name: "auto-test", store: credential.SecretStore{ProviderName: "auto-test", Client: c, APIReader: c}}
+			r := &AccessRequestReconciler{
+				Client:         c,
+				APIReader:      c,
+				Providers:      []provider.Provider{failingAutoApproveValidator{Provider: p, err: tc.err}},
+				Namespace:      "jita",
+				PendingTimeout: time.Hour,
+				Clock:          func() time.Time { return now },
+			}
+			var logs bytes.Buffer
+			ctx := log.IntoContext(context.Background(), redact.Logger(funcr.New(func(prefix, args string) {
+				logs.WriteString(prefix + " " + args + "\n")
+			}, funcr.Options{Verbosity: 10})))
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+				t.Fatal(err)
+			}
+			var gotAR v1alpha1.AccessRequest
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &gotAR); err != nil {
+				t.Fatal(err)
+			}
+			if gotAR.Status.Phase != v1alpha1.PhasePending || len(gotAR.Status.Approvals) != 0 {
+				t.Fatalf("request status = %+v, want Pending without approvals", gotAR.Status)
+			}
+			arStatus, err := json.Marshal(gotAR.Status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(arStatus), admissionCanary) {
+				t.Fatalf("AccessRequest status leaked validator error: %s", arStatus)
+			}
+			if !strings.Contains(logs.String(), "not approving automatically") || !strings.Contains(logs.String(), tc.wantReason) {
+				t.Fatalf("controller logs lack redacted validator reason %q:\n%s", tc.wantReason, logs.String())
+			}
+			if strings.Contains(logs.String(), admissionCanary) {
+				t.Fatalf("controller logs leaked validator error:\n%s", logs.String())
+			}
+		})
+
+		t.Run("AccessRequest autoApproval recheck condition with "+tc.name, func(t *testing.T) {
+			ac, ap, ar := makeObjects(metav1.ConditionTrue, "read-only grant")
+			binding, err := bindAutoApproval(ac, ap, ar, ac.Spec.Grants[0], ac.Spec.Grants[0].DefaultDuration.Duration)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ar.Status.Approvals = []v1alpha1.Approval{{
+				By:         v1alpha1.AutoApproveBy,
+				At:         metav1.NewTime(now.Add(-time.Minute)),
+				Entry:      v1alpha1.AutoApproveEntry,
+				RecordedBy: catalog.ServiceAccountUsername(ap.Spec.ServiceAccount),
+				Reason:     "read-only grant opts in to autoApprove",
+				Automatic:  binding,
+				Claims: map[string]v1alpha1.ClaimRecord{
+					catalog.AutoApproveClaimGrant:   {Matched: ar.Spec.Grant},
+					catalog.AutoApproveClaimSubject: {Matched: ar.Spec.Subject.Entry},
+				},
+			}}
+			c := fake.NewClientBuilder().
+				WithScheme(testScheme(t)).
+				WithObjects(ac, ap, testRequesterSA(), ar).
+				WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+				Build()
+			p := &fakeCredProvider{name: "auto-test", store: credential.SecretStore{ProviderName: "auto-test", Client: c, APIReader: c}}
+			r := &AccessRequestReconciler{
+				Client:         c,
+				APIReader:      c,
+				Providers:      []provider.Provider{failingAutoApproveValidator{Provider: p, err: tc.err}},
+				Namespace:      "jita",
+				PendingTimeout: time.Hour,
+				Clock:          func() time.Time { return now },
+			}
+			var logs bytes.Buffer
+			ctx := log.IntoContext(context.Background(), redact.Logger(funcr.New(func(prefix, args string) {
+				logs.WriteString(prefix + " " + args + "\n")
+			}, funcr.Options{Verbosity: 10})))
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+				t.Fatal(err)
+			}
+			var gotAR v1alpha1.AccessRequest
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &gotAR); err != nil {
+				t.Fatal(err)
+			}
+			if gotAR.Status.Phase != v1alpha1.PhaseDenied {
+				t.Fatalf("phase = %s, want Denied", gotAR.Status.Phase)
+			}
+			cond := meta.FindStatusCondition(gotAR.Status.Conditions, v1alpha1.ConditionGranted)
+			if cond == nil || cond.Reason != ReasonAutoApprovalInvalid {
+				t.Fatalf("Granted condition = %+v, want %s", cond, ReasonAutoApprovalInvalid)
+			}
+			if !strings.Contains(cond.Message, "autoApprove refused") || !strings.Contains(cond.Message, tc.wantReason) {
+				t.Fatalf("Granted message = %q, want redacted reason %q", cond.Message, tc.wantReason)
+			}
+			if strings.Contains(cond.Message, admissionCanary) {
+				t.Fatalf("AccessRequest condition leaked validator error: %q", cond.Message)
+			}
+			arStatus, err := json.Marshal(gotAR.Status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(arStatus), admissionCanary) {
+				t.Fatalf("AccessRequest status leaked validator error: %s", arStatus)
+			}
+			if strings.Contains(logs.String(), admissionCanary) {
+				t.Fatalf("controller logs leaked validator error:\n%s", logs.String())
+			}
+		})
+	}
+
+	t.Run("persisted AccessProvider condition text is not echoed", func(t *testing.T) {
+		ac, ap, ar := makeObjects(metav1.ConditionFalse, "persisted "+admissionCanary)
+		ap.Status.Grants[0].Conditions[1].Reason = "AutoApproveRefused"
+		c := fake.NewClientBuilder().
+			WithScheme(testScheme(t)).
+			WithObjects(ac, ap, testRequesterSA(), ar).
+			WithStatusSubresource(&v1alpha1.AccessRequest{}, &v1alpha1.AccessProvider{}).
+			Build()
+		p := &fakeCredProvider{name: "auto-test", store: credential.SecretStore{ProviderName: "auto-test", Client: c, APIReader: c}}
+		r := &AccessRequestReconciler{
+			Client:         c,
+			APIReader:      c,
+			Providers:      []provider.Provider{failingAutoApproveValidator{Provider: p}},
+			Namespace:      "jita",
+			PendingTimeout: time.Hour,
+			Clock:          func() time.Time { return now },
+		}
+		var logs bytes.Buffer
+		ctx := log.IntoContext(context.Background(), redact.Logger(funcr.New(func(prefix, args string) {
+			logs.WriteString(prefix + " " + args + "\n")
+		}, funcr.Options{Verbosity: 10})))
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ar)}); err != nil {
+			t.Fatal(err)
+		}
+		var gotAR v1alpha1.AccessRequest
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(ar), &gotAR); err != nil {
+			t.Fatal(err)
+		}
+		arStatus, err := json.Marshal(gotAR.Status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(arStatus), admissionCanary) {
+			t.Fatalf("AccessRequest status echoed persisted condition text: %s", arStatus)
+		}
+		if !strings.Contains(logs.String(), "not approving automatically") {
+			t.Fatalf("controller logs lack skip reason:\n%s", logs.String())
+		}
+		if strings.Contains(logs.String(), admissionCanary) {
+			t.Fatalf("controller logs echoed persisted condition text:\n%s", logs.String())
+		}
+	})
 }

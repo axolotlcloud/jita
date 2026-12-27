@@ -10,5 +10,15 @@ func init() {
 		ErrClearFenceEvidencePending,
 		ErrRollbackEvidencePending,
 		ErrConfigPatchPreviewOnly,
+		ErrAutoApproveNoOptIn,
+		ErrAutoApproveConfig,
+		ErrAutoApproveTarget,
+		ErrAutoApproveMode,
+		ErrAutoApproveBreakGlass,
+		ErrAutoApproveRoles,
+		ErrAutoApproveConfigKey,
+		ErrAutoApproveNoReader,
+		ErrAutoApproveCA,
+		ErrAutoApproveProbe,
 	)
 }

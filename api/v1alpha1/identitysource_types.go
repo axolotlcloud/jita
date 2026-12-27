@@ -23,7 +23,7 @@ type IdentitySourceSpec struct {
 // +kubebuilder:printcolumn:name="ServiceAccount",type=string,JSONPath=`.spec.serviceAccount.name`
 // +kubebuilder:printcolumn:name="Namespace",type=string,JSONPath=`.spec.serviceAccount.namespace`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-// +kubebuilder:validation:XValidation:rule="self.metadata.name != 'kubernetes'",message="kubernetes is a built-in identity source and cannot be registered as an IdentitySource"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name != 'kubernetes' && self.metadata.name != 'system'",message="kubernetes and system are reserved source names and cannot be registered as an IdentitySource"
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63 && self.metadata.name.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')",message="source name must be 1-63 characters matching ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
 type IdentitySource struct {
 	metav1.TypeMeta   `json:",inline"`

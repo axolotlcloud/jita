@@ -178,6 +178,8 @@ spec:
                   - when
                   type: object
                   x-kubernetes-validations:
+                  - message: system is reserved for automatic controller approvals
+                    rule: self.source != 'system'
                   - message: kubernetes approver claims must be username, uid, groups,
                       or extra.<key>
                     rule: self.source != 'kubernetes' || self.when.all(w, w.claim
@@ -197,6 +199,41 @@ spec:
                   description: CatalogGrant defines a grantable capability backed
                     by a provider.
                   properties:
+                    autoApprove:
+                      description: |-
+                        AutoApprove optionally opts a provably read-only grant into automatic
+                        approval by its provider controller. Off by default; provider validation
+                        refuses any grant that is not provably read-only.
+                      properties:
+                        maxDuration:
+                          description: |-
+                            MaxDuration is the longest effective request duration eligible for
+                            automatic approval. Must be positive, at most 1h, and at most the
+                            grant's maxDuration. Requests exceeding this duration (up to the grant's
+                            maxDuration) remain Pending for human approval.
+                          type: string
+                        subjects:
+                          description: |-
+                            Subjects optionally restricts automatic approval to the listed
+                            AccessCatalog subject entry names. When omitted or empty, any subject
+                            entry authorized to request this grant qualifies. Entries referencing an
+                            unknown subject match nothing.
+                          items:
+                            maxLength: 40
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          maxItems: 64
+                          type: array
+                          x-kubernetes-list-type: set
+                      required:
+                      - maxDuration
+                      type: object
+                      x-kubernetes-validations:
+                      - message: autoApprove.maxDuration must be positive and at most
+                          1h
+                        rule: duration(self.maxDuration) > duration('0s') && duration(self.maxDuration)
+                          <= duration('1h')
                     config:
                       description: Config holds opaque provider-specific configuration
                         validated by the provider.
@@ -244,6 +281,9 @@ spec:
                       <= duration(self.maxDuration)
                   - message: maxDuration must be at most 24h
                     rule: duration(self.maxDuration) <= duration('24h')
+                  - message: autoApprove.maxDuration must be at most maxDuration
+                    rule: '!has(self.autoApprove) || duration(self.autoApprove.maxDuration)
+                      <= duration(self.maxDuration)'
                 maxItems: 32
                 type: array
                 x-kubernetes-list-map-keys:

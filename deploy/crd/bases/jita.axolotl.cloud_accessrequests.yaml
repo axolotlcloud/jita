@@ -225,11 +225,35 @@ spec:
                       description: At is when the request was approved.
                       format: date-time
                       type: string
+                    automatic:
+                      description: |-
+                        Automatic binds an automatic decision to one request and the lease and
+                        configuration approved for it. Human approvals must not set it.
+                      properties:
+                        duration:
+                          type: string
+                          x-kubernetes-validations:
+                          - message: automatic approval duration must be positive
+                              and at most 1h
+                            rule: duration(self) > duration('0s') && duration(self)
+                              <= duration('1h')
+                        grantDigest:
+                          pattern: ^sha256:[0-9a-f]{64}$
+                          type: string
+                        requestUID:
+                          maxLength: 64
+                          minLength: 1
+                          type: string
+                      required:
+                      - duration
+                      - grantDigest
+                      - requestUID
+                      type: object
                     by:
                       description: |-
                         By identifies the approver as <source>:<identity>, such as
-                        kubernetes:<username> for CLI approvals or sso:<subject> for web
-                        approvals.
+                        kubernetes:<username> for CLI approvals, sso:<subject> for web
+                        approvals, or system:jita:auto for automatic approvals.
                       maxLength: 320
                       minLength: 3
                       type: string
@@ -302,6 +326,12 @@ spec:
                       description: PlanRevision identifies the exact published evidence
                         snapshot confirmed by the approver.
                       maxLength: 64
+                      type: string
+                    reason:
+                      description: |-
+                        Reason explains an automatic approval (by system:jita:auto). The
+                        admission policy refuses it on any other approval.
+                      maxLength: 256
                       type: string
                     recordedBy:
                       description: |-
