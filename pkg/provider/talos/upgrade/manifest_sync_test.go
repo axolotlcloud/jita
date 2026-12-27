@@ -2353,6 +2353,25 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		filepath.Join(deployRoot, "rbac", "approver_rbac.yaml"),
 		filepath.Join(deployRoot, "providers", "talos", "rbac.yaml"),
 	)
+	// WaitForAccessCatalogParam below only waits for the catalog to reach
+	// admission; it relies on jita-accessrequest being enforced already. No
+	// catalog exists yet, so the policy denies any AccessRequest.
+	if err := admissiontest.WaitForPolicyEnforced(ctx, admin, "jita-accessrequest", &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "vap-probe-", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "talos-upgrade-k8s",
+			Target:       "probe",
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: "00000000-0000-0000-0000-000000000000",
+			Subject: v1alpha1.SubjectDetails{
+				Entry:  "upgrader-sub",
+				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+			},
+			Reason: "probe",
+		},
+	}, 15*time.Second); err != nil {
+		t.Fatal(err)
+	}
 
 	agentSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "upgrader", Namespace: "agents"}}
 	jitaCtrlSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-controller", Namespace: "jita-system"}}
