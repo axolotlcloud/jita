@@ -1,10 +1,10 @@
 # jita-ceph-actuator: read-only Ceph status
 
-`jita-ceph-actuator` gives jita's Talos provider an authoritative, read-only view of Ceph for node maintenance gates: health checks, flags at every scope, OSD state and CRUSH topology, monitor quorum, the mgr map, per-pool PG states, and the balancer's runtime state. It replaces Prometheus-only views of those facts. It is phase 1b-ceph (Part A) of the node maintenance design.
+`jita-ceph-actuator` gives jita's Talos provider an authoritative, read-only view of Ceph for node maintenance gates: health checks, flags at every scope, OSD state and CRUSH topology, monitor quorum, the mgr map, per-pool PG states, per-host `osd ok-to-stop` availability, and the balancer's runtime state. It replaces Prometheus-only views of those facts. It is phase 1b-ceph (Part A) of the node maintenance design.
 
 > **Not deployable to production yet.** Design requirement A2 doesn't hold on the cluster today: subjects outside the trust list can read Secrets in the actuator's namespace, which hold both the CephX key and the TLS CA and serving keys. Until A2 holds, or the maintainer explicitly revises it, keep the live overlay unarmed and every gate fed by the actuator Unknown. Running it is also gated on the [rollout gates](#rollout-gates) below.
 
-It is read-only by construction. Its CephX user has command caps for seven read commands on the monitors and nothing else, it has no route to an mgr, and nothing in it can send a Ceph write: no `noout`, no balancer change, no `mgr fail`. It never execs into Pods and never falls back to the toolbox.
+It is read-only by construction. Its CephX user has command caps for eight read commands on the monitors and nothing else, it has no route to an mgr, and nothing in it can send a Ceph write: no `noout`, no balancer change, no `mgr fail`. It never execs into Pods and never falls back to the toolbox.
 
 - [What it serves](#what-it-serves)
 - [The CephX user](#the-cephx-user)
@@ -31,6 +31,7 @@ One polling loop runs the fixed command list at most every 5 seconds, in one aut
 | `mgrMap` | `mgr dump` | Epoch, availability, active name and GID, standbys. No addresses, modules, or services | |
 | `pgs` | `pg dump` | PG map version and stamp; per pool, PG counts by state string and by acting set, with each acting set's oldest reported epoch | Served only if `pg_ready` is true and the mgr map read just before and just after is the same map with the same available active mgr. Consumers tie each row to the OSDMap (below) |
 | `balancer` | `balancer status` | `active`, mode, last optimize start and duration (as Ceph reports them), plan count | Same mgr-map bracket as `pgs`. An observation only |
+| `okToStop` | `osd ok-to-stop <host osds>` for each CRUSH host bucket | Per host: evaluated OSD IDs, Ceph's `ok_to_stop` verdict, OK and not-OK PG counts, up to 32 affected PG IDs, or a per-host error | Same mgr-map bracket as `pgs`; OSD IDs come from `osd tree` at `osd dump`'s epoch and are strictly validated as non-negative integers; Ceph's echoed OSD list must match exactly |
 
 Every component carries its own `startedAt` and `observedAt` (when its command returned). A component either parsed and validated completely or carries an `error` and no data: missing fields, inconsistent state (an OSD whose `up` disagrees with its state set, a tree that names an unknown child, quorum names that exceed the monmap), duplicate entries, malformed names, output over the size limits, and trailing data all fail the component. There is no fallback to older data or to another source. Components older than 30 seconds lose their data at serving time.
 
@@ -57,12 +58,13 @@ mon: allow command "status",
      allow command "osd tree",
      allow command "mgr dump",
      allow command "pg dump",
-     allow command "balancer status"
+     allow command "balancer status",
+     allow command "osd ok-to-stop"
 ```
 
-- **Command caps only, monitors only.** No `mgr` or `osd` caps. `MonCap` matches the command prefix exactly, so `balancer status detail`, `osd tree-from`, and every write are refused.
+- **Command caps only, monitors only.** No `mgr` or `osd` caps. `MonCap` matches the command prefix exactly, so `balancer status detail`, `osd tree-from`, `osd safe-to-destroy`, `mon ok-to-stop`, `mds ok-to-stop`, and every write are refused.
 - **`health` is the prefix.** Squid's `MonCommands.h` declares `health` with `detail` as a typed argument; a cap for `"health detail"` would match nothing. The grant requires `detail=detail`, so even plain `health` is refused.
-- **No mgr session.** The monitors check the caller's caps on `pg dump` and `balancer status` and proxy them to the active mgr themselves. Sending them to the mgr directly would need the `mgrmap` subscription, which Squid's `Monitor::handle_subscribe` grants only with `mon` service read (`allow service mon r`), and that also allows `config dump`, `log last`, `report`, and `sessions`. So the user never connects to an mgr, the Pod needs no egress to mgr Pods, and the mgr's session-cap residual doesn't apply to it.
+- **No mgr session.** The monitors check the caller's caps on `pg dump`, `balancer status`, and `osd ok-to-stop` and proxy them to the active mgr themselves. Sending them to the mgr directly would need the `mgrmap` subscription, which Squid's `Monitor::handle_subscribe` grants only with `mon` service read (`allow service mon r`), and that also allows `config dump`, `log last`, `report`, and `sessions`. So the user never connects to an mgr, the Pod needs no egress to mgr Pods, and the mgr's session-cap residual doesn't apply to it.
 - **No `config get`.** Nothing in the read-only service uses the balancer's sleep interval.
 - **Rook keeps the caps exact.** On every reconcile Rook runs `ceph auth caps` with the declared caps, which replaces all of the user's caps.
 - **No key in `rook-ceph`.** `removeSecret: true` keeps Rook from ever writing the key to a Secret. The key is read once by a supervised `client.admin` step and sealed into the actuator's namespace (see [Deploying](#deploying)).
@@ -122,10 +124,11 @@ A Pod can be replaced without any Deployment change (deletion, eviction, a node 
 
 ## How the maintenance check uses it
 
-Nothing here feeds a gate yet. The read-only maintenance check from #41 is not on `main`; wiring it is a separate change, and until it lands no gate is green because of the actuator. When it is wired, the check fetches once per snapshot through an uncached reader, carries the oldest `observedAt` it used into its own expiry, and treats a missing source, a failed fetch, or disagreement between sources as Unknown. The evaluations in [`pkg/cephstatus/evaluate.go`](../pkg/cephstatus/evaluate.go) add evidence to #41's gates; none replaces them:
+`ceph-pools` (`PreDisruption`) is wired to the actuator through `maintenance.Sources.CephStatus` (configured via `--ceph-actuator-fsid`, `--ceph-actuator-deployment-uid`, and `--ceph-actuator-image` on `jita-controller`; left unarmed by default until A2 holds). The other evaluations in [`pkg/cephstatus/evaluate.go`](../pkg/cephstatus/evaluate.go) remain ready to wire into their gates; none replaces #41's checks. The check fetches once per snapshot through an uncached reader, carries the oldest `observedAt` it used into its own expiry, and treats a missing source, a failed fetch, or disagreement between sources as Unknown:
 
 | #41 gate | Evaluation | Rule |
 | --- | --- | --- |
+| `ceph-pools` (pre-disruption) | `EvaluatePools(st, targetHost, pools, poolSize, lim)` | Runs after Rook desired-spec validation and Prometheus `ceph_pool_metadata` inventory cross-check (without requiring `size`, `min_size`, or `failure_domain` labels on `ceph_pool_metadata`). Requires `osd dump`'s pool inventory to match `ceph.pools` and `ceph_pool_metadata` (id and name), every pool (including `.mgr` and `default.rgw.*` which have no Rook CR) to satisfy `size == poolSize` and `2 <= min_size < size` (or `1 <= min_size < size` when `size == 2`), `targetHost` to be a CRUSH host bucket with non-empty OSDs matching `ceph.osds[targetHost]`, Ceph's `osd ok-to-stop` to return `ok_to_stop: true` for all OSDs on `targetHost`, and `pg dump` rows to be fresh and caught up to `osd dump`'s epoch. Fails on any pool invariant violation or `ok-to-stop` refusal (`-EBUSY`); fails closed (`Unknown`) on any error, timeout, missing actuator, unknown host, zero OSDs, `-EAGAIN` (`unknown_pgs`), or stale PG rows |
 | `ceph-noout-scope` (window) | `EvaluateNoout(st, targetHost, true, lim)` | Passes for no `noout`, or `noout` only on the target's CRUSH host bucket. Checks all four places Squid keeps `noout`: cluster flags, every bucket, every device class, and each OSD's state. Fails on any other scope, including a parent bucket of the target or one of the target's own OSDs. Unknown if the target isn't a host bucket in the tree at that epoch, flags name a bucket or class the tree doesn't have, or any flag data is missing |
 | `ceph-flags` (pre-disruption, restored) | `EvaluateNoout(st, targetHost, false, lim)` as an extra condition | Only `None` passes. #41's broader flag checks stay: `noout` scope alone doesn't exclude other unsafe flags |
 | `ceph-pgs-active`, `ceph-pgs-clean` | `EvaluatePGs(st, wantClean, lim)` | Pools in the PG map must be exactly the pools in the OSD map (an empty inventory is Unknown), each with exactly `pg_num` PGs, and every row tied to the OSDMap as above; otherwise Unknown. A PG counts as active or clean only if every token in its state is on an allowlist, so `stale`, `laggy`, `inconsistent`, and any state a later Ceph adds fail closed. Unknown if the mgr's PG map stamp lags the dump by more than 30 seconds. Requires fresh, agreeing Prometheus evidence as well; absence or disagreement is Unknown, never the older Prometheus-only path |
@@ -287,7 +290,7 @@ Envtest shows these writers' requests are admitted and everyone else's refused; 
 
 ## Residual risks
 
-- **Read access to the keys (A2).** Anyone who can read Secrets in `jita-ceph-actuator`, or run code on the actuator's node with kubelet credentials or Talos `os:admin`, can read the CephX key (and with it the raw output of the seven commands: topology, addresses, pool and PG metadata, health) and the TLS CA and serving keys (and with those, impersonate the actuator to a provider on a network path they control). That is why A2 must hold before production.
+- **Read access to the keys (A2).** Anyone who can read Secrets in `jita-ceph-actuator`, or run code on the actuator's node with kubelet credentials or Talos `os:admin`, can read the CephX key (and with it the raw output of the eight commands: topology, addresses, pool and PG metadata, ok-to-stop status, health) and the TLS CA and serving keys (and with those, impersonate the actuator to a provider on a network path they control). That is why A2 must hold before production.
 - **Sessions outlive rotation.** A session opened with an old key keeps its caps until it reconnects. Accepted for a read-only user.
 - **Central config.** librados applies this user's options from the monitors' config database. Every option the observer depends on is set at override level, so central config can't replace it; only `client.admin` can write central config.
 - **Kubernetes state used for identity is a snapshot.** The provider identifies the Pod before and after the request and refuses a change, but neither read is atomic with the request. Combined with the TLS key, that leaves the A2 exposure above; without the key, a peer can't answer as the actuator.
