@@ -136,6 +136,7 @@ func TestTalosAutoApproveIntegration(t *testing.T) {
 	}
 	breakGlass := grant("talos-auto-break-glass", `{"breakGlass":true,"roles":["os:admin"],`+ep+`}`, true)
 	breakGlass.MaxDuration.Duration = 30 * time.Minute
+	configPatchCfg := `{"mode":"controller","operation":"ConfigPatch",` + ep + `,"configPatch":{"allowedEdits":[{"path":"/cluster/scheduler/extraArgs/v","valuePattern":"^[0-4]$"}]}}`
 	k8sView := v1alpha1.CatalogGrant{
 		Name:            "k8s-auto-view",
 		Provider:        k8sprovider.ProviderName,
@@ -159,6 +160,7 @@ func TestTalosAutoApproveIntegration(t *testing.T) {
 				grant("talos-auto-clear-fence", `{"mode":"controller","operation":"ClearFence",`+ep+`}`, true),
 				grant("talos-auto-rollback", `{"mode":"controller","operation":"Rollback",`+ep+`}`, true),
 				grant("talos-auto-node-maintenance", `{"mode":"controller","operation":"NodeMaintenance",`+ep+`,"maintenance":{"prometheus":{}},"nodeMaintenance":{"allowedActions":["Reboot"]}}`, true),
+				grant("talos-auto-config-patch", configPatchCfg, true),
 				breakGlass,
 				k8sView,
 			},
@@ -169,12 +171,15 @@ func TestTalosAutoApproveIntegration(t *testing.T) {
 			Approvers: testApprovers(),
 		},
 	}
-	invalidConfigs := []struct{ name, raw, msg string }{
-		{"empty-mode", `{"mode":"","roles":["os:reader"],` + probeEndpoints + `}`, "omit config.mode"},
-		{"mode-alias", `{"Mode":"cert","roles":["os:reader"],` + probeEndpoints + `}`, `key "Mode"`},
-		{"role-alias", `{"Roles":["os:reader"],` + probeEndpoints + `}`, `key "Roles"`},
-		{"conflicting-mode", `{"Mode":"controller","mode":"cert","roles":["os:reader"],` + probeEndpoints + `}`, `key "Mode"`},
-		{"unknown-field", `{"roles":["os:reader"],"extra":false,` + probeEndpoints + `}`, "unknown field"},
+	invalidConfigs := []struct {
+		name, raw, msg string
+		accepted       metav1.ConditionStatus
+	}{
+		{"empty-mode", `{"mode":"","roles":["os:reader"],` + probeEndpoints + `}`, "grant must use cert mode", metav1.ConditionTrue},
+		{"mode-alias", `{"Mode":"cert","roles":["os:reader"],` + probeEndpoints + `}`, "unsupported, null, or duplicate key", metav1.ConditionTrue},
+		{"role-alias", `{"Roles":["os:reader"],` + probeEndpoints + `}`, "unsupported, null, or duplicate key", metav1.ConditionTrue},
+		{"conflicting-mode", `{"Mode":"controller","mode":"cert","roles":["os:reader"],` + probeEndpoints + `}`, "unsupported, null, or duplicate key", metav1.ConditionTrue},
+		{"unknown-field", `{"roles":["os:reader"],"extra":false,` + probeEndpoints + `}`, "grant configuration is invalid", metav1.ConditionFalse},
 	}
 	for _, invalid := range invalidConfigs {
 		ac.Spec.Grants = append(ac.Spec.Grants, clusterGrant(invalid.name, invalid.raw))
@@ -344,6 +349,7 @@ func TestTalosAutoApproveIntegration(t *testing.T) {
 			{name: "os:etcd:backup", c: reqClient, requester: testRequester, uid: reqUID, grant: "talos-auto-backup", target: "cp-1"},
 			{name: "controller mode", c: reqClient, requester: testRequester, uid: reqUID, grant: "talos-auto-controller", target: "tu@0b6f2a1e-8c37-4f43-9d55-0a7b1f2b3c4d"},
 			{name: "node maintenance", c: reqClient, requester: testRequester, uid: reqUID, grant: "talos-auto-node-maintenance", target: "tu@0b6f2a1e-8c37-4f43-9d55-0a7b1f2b3c4d"},
+			{name: "config patch", c: reqClient, requester: testRequester, uid: reqUID, grant: "talos-auto-config-patch", target: "tu@0b6f2a1e-8c37-4f43-9d55-0a7b1f2b3c4d"},
 			{name: "break-glass", c: reqClient, requester: testRequester, uid: reqUID, grant: breakGlass.Name, target: "cp-1"},
 		} {
 			t.Run("provider on "+tc.name, func(t *testing.T) {
@@ -464,20 +470,27 @@ func TestTalosAutoApproveIntegration(t *testing.T) {
 	}
 
 	t.Run("AccessProvider status reports the opt-in", func(t *testing.T) {
-		want := map[string]string{
-			"talos-auto-reader":           "",
-			"talos-auto-per-node":         "target: None",
-			"talos-auto-admin":            "os:admin",
-			"talos-auto-operator":         "os:operator",
-			"talos-auto-backup":           "os:etcd:backup",
-			"talos-auto-controller":       `mode "controller"`,
-			"talos-auto-clear-fence":      `mode "controller"`,
-			"talos-auto-rollback":         `mode "controller"`,
-			"talos-auto-node-maintenance": `mode "controller"`,
-			breakGlass.Name:               "BREAK-GLASS",
+		type statusWant struct {
+			accepted   metav1.ConditionStatus
+			autoStatus metav1.ConditionStatus
+			autoMsg    string
+		}
+		want := map[string]statusWant{
+			"talos-auto-reader":           {metav1.ConditionTrue, metav1.ConditionTrue, ""},
+			"talos-reader-manual":         {metav1.ConditionTrue, "", ""},
+			"talos-auto-per-node":         {metav1.ConditionTrue, metav1.ConditionFalse, "target: None"},
+			"talos-auto-admin":            {metav1.ConditionFalse, metav1.ConditionFalse, "grant configuration is invalid"},
+			"talos-auto-operator":         {metav1.ConditionFalse, metav1.ConditionFalse, "grant configuration is invalid"},
+			"talos-auto-backup":           {metav1.ConditionFalse, metav1.ConditionFalse, "grant configuration is invalid"},
+			"talos-auto-controller":       {metav1.ConditionTrue, metav1.ConditionFalse, "grant must use cert mode"},
+			"talos-auto-clear-fence":      {metav1.ConditionTrue, metav1.ConditionFalse, "grant must use cert mode"},
+			"talos-auto-rollback":         {metav1.ConditionTrue, metav1.ConditionFalse, "grant must use cert mode"},
+			"talos-auto-node-maintenance": {metav1.ConditionTrue, metav1.ConditionFalse, "grant must use cert mode"},
+			"talos-auto-config-patch":     {metav1.ConditionTrue, metav1.ConditionFalse, "grant must use cert mode"},
+			breakGlass.Name:               {metav1.ConditionTrue, metav1.ConditionFalse, "break-glass grants are not read-only"},
 		}
 		for _, invalid := range invalidConfigs {
-			want[invalid.name] = invalid.msg
+			want[invalid.name] = statusWant{invalid.accepted, metav1.ConditionFalse, invalid.msg}
 		}
 		var last []v1alpha1.GrantValidationStatus
 		deadline := time.Now().Add(15 * time.Second)
@@ -489,16 +502,22 @@ func TestTalosAutoApproveIntegration(t *testing.T) {
 			last = got.Status.Grants
 			ok := len(last) == len(ac.Spec.Grants)-1
 			for _, g := range last {
+				w, known := want[g.Name]
+				if !known {
+					ok = false
+					continue
+				}
+				accepted := meta.FindStatusCondition(g.Conditions, v1alpha1.ConditionAccepted)
+				ok = ok && accepted != nil && accepted.Status == w.accepted
 				cond := meta.FindStatusCondition(g.Conditions, v1alpha1.ConditionAutoApprove)
-				msg, opted := want[g.Name]
-				switch {
-				case !opted:
+				switch w.autoStatus {
+				case "":
 					ok = ok && cond == nil
-				case msg == "":
+				case metav1.ConditionTrue:
 					ok = ok && cond != nil && cond.Status == metav1.ConditionTrue && cond.Reason == "AutoApproveAccepted"
 				default:
 					ok = ok && cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "AutoApproveRefused" &&
-						strings.Contains(cond.Message, "autoApprove refused") && strings.Contains(cond.Message, msg)
+						strings.Contains(cond.Message, "autoApprove refused") && strings.Contains(cond.Message, w.autoMsg)
 				}
 			}
 			if ok {
@@ -641,6 +660,11 @@ func TestTalosAutoApproveIntegration(t *testing.T) {
 			if len(ar.Status.Approvals) != 0 || ar.Status.Credential != nil {
 				t.Fatalf("%s: status = %+v, want denied without approvals", g, ar.Status)
 			}
+		}
+		ar := newRequest(reqClient, testRequester, reqUID, "talos-auto-per-node", "cp-1", nil)
+		stillPending(ar)
+		if len(ar.Status.Approvals) != 0 || ar.Status.Credential != nil {
+			t.Fatalf("talos-auto-per-node: status = %+v, want pending without approvals", ar.Status)
 		}
 	})
 

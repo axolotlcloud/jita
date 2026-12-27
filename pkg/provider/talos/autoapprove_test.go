@@ -35,23 +35,25 @@ func TestValidateAutoApprove(t *testing.T) {
 	var _ provider.AutoApproveValidator = (*Provider)(nil)
 	const controllerCfg = `{"mode":"controller","operation":"Reboot","endpoints":{"cp-1":"10.0.0.11"}}`
 	for _, tc := range []struct {
-		name    string
-		grant   v1alpha1.CatalogGrant
-		wantErr string
+		name        string
+		grant       v1alpha1.CatalogGrant
+		validConfig bool
+		wantErr     string
 	}{
-		{name: "reader cluster-wide", grant: autoApproveGrant(v1alpha1.TargetNone, `{"roles":["os:reader"],"endpoints":{"cp-1":"10.0.0.11","cp-2":"10.0.0.12"}}`)},
-		{name: "reader per node", grant: autoApproveGrant(v1alpha1.TargetRequired, `{"mode":"cert","roles":["os:reader"],"endpoints":{"cp-1":"10.0.0.11"}}`), wantErr: "target: None"},
+		{name: "reader cluster-wide", grant: autoApproveGrant(v1alpha1.TargetNone, `{"roles":["os:reader"],"endpoints":{"cp-1":"10.0.0.11","cp-2":"10.0.0.12"}}`), validConfig: true, wantErr: "no Kubernetes reader"},
+		{name: "reader per node", grant: autoApproveGrant(v1alpha1.TargetRequired, `{"mode":"cert","roles":["os:reader"],"endpoints":{"cp-1":"10.0.0.11"}}`), validConfig: true, wantErr: "target: None"},
 		{name: "admin", grant: autoApproveGrant(v1alpha1.TargetNone, `{"roles":["os:admin"],"endpoints":{"cp-1":"10.0.0.11"}}`), wantErr: "os:admin"},
 		{name: "operator", grant: autoApproveGrant(v1alpha1.TargetNone, `{"roles":["os:operator"],"endpoints":{"cp-1":"10.0.0.11"}}`), wantErr: "os:operator"},
 		{name: "etcd backup", grant: autoApproveGrant(v1alpha1.TargetNone, `{"roles":["os:etcd:backup"],"endpoints":{"cp-1":"10.0.0.11"}}`), wantErr: "os:etcd:backup"},
 		{name: "reader plus operator", grant: autoApproveGrant(v1alpha1.TargetNone, `{"roles":["os:reader","os:operator"],"endpoints":{"cp-1":"10.0.0.11"}}`), wantErr: "os:operator"},
 		{name: "impersonator", grant: autoApproveGrant(v1alpha1.TargetNone, `{"roles":["os:impersonator"],"endpoints":{"cp-1":"10.0.0.11"}}`), wantErr: "os:impersonator"},
 		{name: "unknown role", grant: autoApproveGrant(v1alpha1.TargetNone, `{"roles":["os:future"],"endpoints":{"cp-1":"10.0.0.11"}}`), wantErr: "os:future"},
-		{name: "break-glass", grant: autoApproveGrant(v1alpha1.TargetNone, `{"breakGlass":true,"roles":["os:admin"],"endpoints":{"cp-1":"10.0.0.11"}}`), wantErr: "BREAK-GLASS"},
-		{name: "controller mode", grant: autoApproveGrant(v1alpha1.TargetRequired, controllerCfg), wantErr: "controller"},
-		{name: "clear fence", grant: autoApproveGrant(v1alpha1.TargetRequired, strings.ReplaceAll(controllerCfg, "Reboot", "ClearFence")), wantErr: "controller"},
-		{name: "rollback", grant: autoApproveGrant(v1alpha1.TargetRequired, strings.ReplaceAll(controllerCfg, "Reboot", "Rollback")), wantErr: "controller"},
-		{name: "node maintenance", grant: autoApproveGrant(v1alpha1.TargetRequired, `{"mode":"controller","operation":"NodeMaintenance","endpoints":{"cp-1":"10.0.0.11"},"maintenance":{"prometheus":{}},"nodeMaintenance":{"allowedActions":["Reboot"]}}`), wantErr: "controller"},
+		{name: "break-glass", grant: autoApproveGrant(v1alpha1.TargetNone, `{"breakGlass":true,"roles":["os:admin"],"endpoints":{"cp-1":"10.0.0.11"}}`), validConfig: true, wantErr: "BREAK-GLASS"},
+		{name: "controller mode", grant: autoApproveGrant(v1alpha1.TargetRequired, controllerCfg), validConfig: true, wantErr: "controller"},
+		{name: "clear fence", grant: autoApproveGrant(v1alpha1.TargetRequired, strings.ReplaceAll(controllerCfg, "Reboot", "ClearFence")), validConfig: true, wantErr: "controller"},
+		{name: "rollback", grant: autoApproveGrant(v1alpha1.TargetRequired, strings.ReplaceAll(controllerCfg, "Reboot", "Rollback")), validConfig: true, wantErr: "controller"},
+		{name: "node maintenance", grant: autoApproveGrant(v1alpha1.TargetRequired, `{"mode":"controller","operation":"NodeMaintenance","endpoints":{"cp-1":"10.0.0.11"},"maintenance":{"prometheus":{}},"nodeMaintenance":{"allowedActions":["Reboot"]}}`), validConfig: true, wantErr: "controller"},
+		{name: "config patch", grant: autoApproveGrant(v1alpha1.TargetRequired, `{"mode":"controller","operation":"ConfigPatch","endpoints":{"cp-1":"10.0.0.11"},"configPatch":{"allowedEdits":[{"path":"/cluster/scheduler/extraArgs/v","valuePattern":"^[0-4]$"}]}}`), validConfig: true, wantErr: "controller"},
 		{name: "unknown mode", grant: autoApproveGrant(v1alpha1.TargetNone, `{"mode":"shell","roles":["os:reader"],"endpoints":{"cp-1":"10.0.0.11"}}`), wantErr: "unsupported config.mode"},
 		{name: "unknown field", grant: autoApproveGrant(v1alpha1.TargetNone, `{"roles":["os:reader"],"endpoints":{"cp-1":"10.0.0.11"},"extraRoles":["os:admin"]}`), wantErr: "unknown field"},
 		{name: "no config", grant: func() v1alpha1.CatalogGrant { g := autoApproveGrant(v1alpha1.TargetNone, ""); g.Config = nil; return g }(), wantErr: "requires talos config"},
@@ -71,13 +73,12 @@ func TestValidateAutoApprove(t *testing.T) {
 		}(), wantErr: "does not set autoApprove"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := autoApproveConfig(tc.grant)
-			if tc.wantErr == "" {
-				if err != nil {
-					t.Fatalf("ValidateAutoApprove = %v, want nil", err)
+			if tc.validConfig {
+				if _, err := ParseConfig(tc.grant); err != nil {
+					t.Fatalf("fixture should pass ParseConfig: %v", err)
 				}
-				return
 			}
+			err := (&Provider{}).ValidateAutoApprove(context.Background(), tc.grant)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("ValidateAutoApprove = %v, want an autoApprove refusal containing %q", err, tc.wantErr)
 			}

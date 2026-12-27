@@ -126,11 +126,14 @@ func TestGrantStatusReportsAutoApprove(t *testing.T) {
 		Spec: v1alpha1.AccessCatalogSpec{Grants: []v1alpha1.CatalogGrant{
 			optIn(talosGrant("reader", `{"roles":["os:reader"],`+ep+`}`)),
 			talosGrant("reader-manual", `{"roles":["os:reader"],`+ep+`}`),
+			optIn(talosGrant("reader-per-node", `{"roles":["os:reader"],`+ep+`}`)),
 			optIn(talosGrant("admin", `{"roles":["os:admin"],`+ep+`}`)),
 			optIn(talosGrant("operator", `{"roles":["os:operator"],`+ep+`}`)),
 			optIn(talosGrant("backup", `{"roles":["os:etcd:backup"],`+ep+`}`)),
 			optIn(talosGrant("break-glass", `{"breakGlass":true,"roles":["os:admin"],`+ep+`}`)),
 			optIn(talosGrant("controller", `{"mode":"controller","operation":"Reboot",`+ep+`}`)),
+			optIn(talosGrant("node-maintenance", `{"mode":"controller","operation":"NodeMaintenance",`+ep+`,"maintenance":{"prometheus":{}},"nodeMaintenance":{"allowedActions":["Reboot"]}}`)),
+			optIn(talosGrant("config-patch", `{"mode":"controller","operation":"ConfigPatch",`+ep+`,"configPatch":{"allowedEdits":[{"path":"/cluster/scheduler/extraArgs/v","valuePattern":"^[0-4]$"}]}}`)),
 			optIn(v1alpha1.CatalogGrant{Name: "k8s-view", Provider: k8sprovider.ProviderName, Target: v1alpha1.TargetNone,
 				DefaultDuration: metav1.Duration{Duration: 15 * time.Minute}, MaxDuration: metav1.Duration{Duration: time.Hour},
 				Config: &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"view"}`)}}),
@@ -160,9 +163,10 @@ func TestGrantStatusReportsAutoApprove(t *testing.T) {
 		Build()
 
 	type want struct {
-		status  metav1.ConditionStatus
-		reason  string
-		message string
+		status       metav1.ConditionStatus
+		reason       string
+		message      string
+		acceptedTrue bool
 	}
 	check := func(p provider.Provider, wants map[string]*want) {
 		t.Helper()
@@ -192,6 +196,11 @@ func TestGrantStatusReportsAutoApprove(t *testing.T) {
 				!strings.Contains(cond.Message, w.message) || cond.ObservedGeneration != ac.Generation {
 				t.Errorf("grant %s: AutoApprove condition = %+v, want %+v", g.Name, cond, *w)
 			}
+			if w.acceptedTrue {
+				if accepted := meta.FindStatusCondition(g.Conditions, v1alpha1.ConditionAccepted); accepted == nil || accepted.Status != metav1.ConditionTrue {
+					t.Errorf("grant %s: Accepted condition = %+v, want True alongside AutoApproveRefused", g.Name, accepted)
+				}
+			}
 		}
 		if seen != len(wants) {
 			t.Fatalf("provider %s reported %d of %d grants: %+v", p.Name(), seen, len(wants), got.Status.Grants)
@@ -199,23 +208,31 @@ func TestGrantStatusReportsAutoApprove(t *testing.T) {
 	}
 
 	refused := func(msg string) *want {
-		return &want{metav1.ConditionFalse, "AutoApproveRefused", msg}
+		return &want{status: metav1.ConditionFalse, reason: "AutoApproveRefused", message: msg}
+	}
+	refusedValid := func(msg string) *want {
+		w := refused(msg)
+		w.acceptedTrue = true
+		return w
 	}
 	check(talosprovider.New(talosprovider.Options{}), map[string]*want{
-		"reader":        refused("no Kubernetes reader"),
-		"reader-manual": nil,
-		"admin":         refused("os:admin"),
-		"operator":      refused("os:operator"),
-		"backup":        refused("os:etcd:backup"),
-		"break-glass":   refused("BREAK-GLASS"),
-		"controller":    refused(`mode "controller"`),
+		"reader":           refused("no Kubernetes reader"),
+		"reader-manual":    nil,
+		"reader-per-node":  refusedValid("target: None"),
+		"admin":            refused("grant configuration is invalid"),
+		"operator":         refused("grant configuration is invalid"),
+		"backup":           refused("grant configuration is invalid"),
+		"break-glass":      refusedValid("break-glass grants are not read-only"),
+		"controller":       refusedValid("grant must use cert mode"),
+		"node-maintenance": refusedValid("grant must use cert mode"),
+		"config-patch":     refusedValid("grant must use cert mode"),
 	})
 	check(k8sprovider.New(), map[string]*want{
-		"k8s-view": refused(`ClusterRole "view"`),
-		"k8s-edit": refused(`ClusterRole "edit"`),
+		"k8s-view": refused("kubernetes grants cannot be proven read-only"),
+		"k8s-edit": refused("kubernetes grants cannot be proven read-only"),
 	})
 	check(newMockProvider("mock"), map[string]*want{
-		"mock-grant": {metav1.ConditionFalse, "AutoApproveUnsupported", "can't prove grants read-only"},
+		"mock-grant": {status: metav1.ConditionFalse, reason: "AutoApproveUnsupported", message: "can't prove grants read-only"},
 	})
 
 	// Removing the opt-in removes the condition.
