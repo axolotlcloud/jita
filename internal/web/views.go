@@ -571,9 +571,9 @@ func (s *Server) populateTalosUpgradeDetails(ctx context.Context, ar *v1alpha1.A
 		if err := s.store.API.Get(ctx, types.NamespacedName{Namespace: ar.Namespace, Name: tu.Spec.Rollback.TargetUpgrade}, &targetTU); err != nil {
 			rv.GrantUnavailable = true
 			if apierrors.IsNotFound(err) {
-				rv.GrantUnavailableReason = fmt.Sprintf("Target UpgradeOS %q no longer exists.", notify.Clean(tu.Spec.Rollback.TargetUpgrade, 64))
+				rv.GrantUnavailableReason = fmt.Sprintf("Target TalosUpgrade %q no longer exists.", notify.Clean(tu.Spec.Rollback.TargetUpgrade, 64))
 			} else {
-				rv.GrantUnavailableReason = "Could not load the target UpgradeOS from the cluster."
+				rv.GrantUnavailableReason = "Could not load the target TalosUpgrade from the cluster."
 			}
 		} else if _, vErr := talos.ValidateRollbackTarget(&tu, &targetTU, cfg); vErr != nil {
 			rv.GrantUnavailable = true
@@ -933,7 +933,7 @@ func formatRollbackFacts(tu *v1alpha1.TalosUpgrade, plan *talos.UpgradePlan) []d
 	if ev == nil {
 		return nil
 	}
-	targetSummary := fmt.Sprintf("%s (UID %s, UpgradeOS, phase %s)",
+	targetSummary := fmt.Sprintf("%s (UID %s, OS upgrade, phase %s)",
 		notify.Clean(ev.TargetUpgrade, 253),
 		notify.Clean(string(ev.TargetUpgradeUID), 64),
 		notify.Clean(string(ev.TargetPhase), 32),

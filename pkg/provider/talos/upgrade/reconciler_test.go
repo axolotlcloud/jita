@@ -20,6 +20,7 @@ import (
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -61,18 +62,19 @@ type fakeTalosCluster struct {
 	serviceErr     map[string]error
 	skipBootRotate map[string]bool
 
-	nodeVersionHook func(ctx context.Context, endpoint string) (string, error)
-	bootIDHook      func(ctx context.Context, endpoint string) (string, error)
-	bootProofHook   func(ctx context.Context, endpoint string) (NodeBootProof, error)
-	etcdHealthHook  func(ctx context.Context, endpoints []string) (EtcdHealth, error)
-	upgradeOSHook   func(ctx context.Context, endpoint, image string, mode v1alpha1.TalosRebootMode) error
-	rollbackHook    func(ctx context.Context, endpoint string) error
-	rebootHook      func(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
-	k8sHook         func(ctx context.Context, req UpgradeK8sRequest) (string, string, error)
-	rollbackVersion map[string]string
-	snapshotHook    func()
-	snapshotData    []byte
-	machineConfigs  map[string][]byte
+	nodeVersionHook     func(ctx context.Context, endpoint string) (string, error)
+	bootIDHook          func(ctx context.Context, endpoint string) (string, error)
+	bootProofHook       func(ctx context.Context, endpoint string) (NodeBootProof, error)
+	etcdHealthHook      func(ctx context.Context, endpoints []string) (EtcdHealth, error)
+	servicesHealthyHook func(ctx context.Context, endpoint string) error
+	upgradeOSHook       func(ctx context.Context, endpoint, image string, mode v1alpha1.TalosRebootMode) error
+	rollbackHook        func(ctx context.Context, endpoint string) error
+	rebootHook          func(ctx context.Context, endpoint string, mode v1alpha1.TalosRebootMode) error
+	k8sHook             func(ctx context.Context, req UpgradeK8sRequest) (string, string, error)
+	rollbackVersion     map[string]string
+	snapshotHook        func()
+	snapshotData        []byte
+	machineConfigs      map[string][]byte
 	// configReadHook runs while a ConfigPatch preview reads a machine config.
 	configReadHook func(ctx context.Context, endpoint string)
 }
@@ -180,7 +182,12 @@ func (c *fakeTalosClient) EtcdAlarms(_ context.Context, endpoints []string) ([]s
 	return slices.Clone(c.cluster.etcdAlarms), nil
 }
 
-func (c *fakeTalosClient) ServicesHealthy(_ context.Context, endpoint string) error {
+func (c *fakeTalosClient) ServicesHealthy(ctx context.Context, endpoint string) error {
+	if c.cluster.servicesHealthyHook != nil {
+		if err := c.cluster.servicesHealthyHook(ctx, endpoint); err != nil {
+			return err
+		}
+	}
 	c.cluster.mu.Lock()
 	defer c.cluster.mu.Unlock()
 	if err := c.cluster.serviceErr[endpoint]; err != nil {
@@ -335,7 +342,7 @@ func makeRawJSON(t *testing.T, v any) *apiextensionsv1.JSON {
 func newTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, admissionv1.AddToScheme, v1alpha1.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, policyv1.AddToScheme, admissionv1.AddToScheme, v1alpha1.AddToScheme} {
 		if err := add(s); err != nil {
 			t.Fatal(err)
 		}
@@ -373,6 +380,9 @@ type fixtureOpts struct {
 	grantCfg        map[string]any
 	k8sNodes        []client.Object
 	etcdSnapshotDir string
+	nodeMaintenance *v1alpha1.TalosNodeMaintenanceSpec
+	// extraObjs are added to the fake cluster as they are.
+	extraObjs []client.Object
 }
 
 func setupFixture(t *testing.T, opts fixtureOpts) (client.Client, *v1alpha1.TalosUpgrade, *v1alpha1.AccessRequest, *v1alpha1.AccessCatalog, *corev1.ServiceAccount, *fakeTalosCluster, *Reconciler, time.Time) {
@@ -458,6 +468,8 @@ func setupFixture(t *testing.T, opts fixtureOpts) (client.Client, *v1alpha1.Talo
 			Reboot:       opts.reboot,
 			EtcdSnapshot: opts.snapshot,
 			Maintenance:  opts.maintenance,
+
+			NodeMaintenance: opts.nodeMaintenance,
 		},
 		Status: v1alpha1.TalosUpgradeStatus{
 			Phase:             v1alpha1.TalosUpgradePhaseAuthorized,
@@ -532,7 +544,10 @@ func setupFixture(t *testing.T, opts fixtureOpts) (client.Client, *v1alpha1.Talo
 		objs = append(objs, opts.k8sNodes...)
 	}
 
-	fc := buildEvidenceTestClient(t, fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tu, ar, ap).WithObjects(objs...), ac, baseTime)
+	objs = append(objs, opts.extraObjs...)
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tu, ar, ap).WithObjects(objs...).
+		WithIndex(&corev1.Pod{}, "spec.nodeName", func(o client.Object) []string { return []string{o.(*corev1.Pod).Spec.NodeName} })
+	fc := buildEvidenceTestClient(t, builder, ac, baseTime)
 	cluster := &fakeTalosCluster{
 		versions: map[string]string{
 			"10.0.0.1:50000": "v1.11.5",

@@ -524,19 +524,13 @@ func TestShutdownStopsMidWriteSequence(t *testing.T) {
 	})
 
 	t.Run("cancel during NodeMaintenance admission read does not record Failed", func(t *testing.T) {
-		fc, tu, _, _, rec := rebootFixture(t)
-		rec.NodeMaintenance = true
-		live := getTU(t, fc, tu)
-		live.Spec.Operation = v1alpha1.TalosOperationNodeMaintenance
-		if err := fc.Update(context.Background(), live); err != nil {
-			t.Fatal(err)
-		}
-		live = getTU(t, fc, tu)
+		e := newNMEnv(t, nmOpts{})
+		live := e.get()
 		origPhase := live.Status.Phase
 
 		ctx, stop := context.WithCancel(context.Background())
 		hc := &hookClient{
-			Client: fc,
+			Client: e.fc,
 			onGet: func(_ context.Context, _ client.ObjectKey, obj client.Object) error {
 				if _, ok := obj.(*admissionv1.ValidatingAdmissionPolicy); ok {
 					stop()
@@ -545,17 +539,17 @@ func TestShutdownStopsMidWriteSequence(t *testing.T) {
 				return nil
 			},
 		}
-		rec.Client = hc
-		rec.APIReader = hc
+		e.rec.Client = hc
+		e.rec.APIReader = hc
 
-		_, err := rec.refuseNodeMaintenance(ctx, live.DeepCopy())
+		_, err := e.rec.reconcileWrite(ctx, live.DeepCopy())
 		if !errors.Is(err, errControllerStopping) {
 			t.Fatalf("expected errControllerStopping, got %v", err)
 		}
 		if hc.statusUpdates != 0 {
 			t.Fatalf("expected no status writes after cancellation, got %d", hc.statusUpdates)
 		}
-		got := getTU(t, fc, tu)
+		got := getTU(t, e.fc, e.tu)
 		if got.Status.Phase != origPhase {
 			t.Fatalf("expected phase unchanged (%s), got %s (%s)", origPhase, got.Status.Phase, got.Status.Message)
 		}

@@ -72,7 +72,9 @@ func ValidateBootLineageEntry(entry BootLineageEntry) error {
 	if entry.TalosUpgradeUID == "" {
 		return errors.New("boot lineage entry is missing talosUpgradeUID")
 	}
-	if entry.Operation != v1alpha1.TalosOperationUpgradeOS && entry.Operation != v1alpha1.TalosOperationRollback {
+	switch entry.Operation {
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationRollback, v1alpha1.TalosOperationNodeMaintenance:
+	default:
 		return fmt.Errorf("boot lineage entry has unsupported operation %q", entry.Operation)
 	}
 	if entry.DispatchedAt.IsZero() {
@@ -135,8 +137,8 @@ func GetBootLineageEntry(cm *corev1.ConfigMap, hardwareUUID string) (BootLineage
 // address).
 //
 // Before tu has recorded its own dispatch fence, the lineage entry for the
-// verified hardware UUID must exist and match either target.UID (with
-// operation UpgradeOS) or tu.UID (with operation Rollback, so live
+// verified hardware UUID must exist and match either target.UID (with the
+// target's operation, UpgradeOS or NodeMaintenance) or tu.UID (with operation Rollback, so live
 // authorization does not revoke tu while its own lineage write is in flight
 // before status.nodes[0].dispatchedAt is persisted). Any other Rollback UID or
 // later UpgradeOS UID is rejected, and missing lineage objects or missing
@@ -208,8 +210,10 @@ func ValidateRollbackBootLineage(tu, target *v1alpha1.TalosUpgrade, cm *corev1.C
 		return nil
 	}
 
-	if entry.TalosUpgradeUID == target.UID && entry.Operation == v1alpha1.TalosOperationUpgradeOS {
-		return nil
+	if entry.TalosUpgradeUID == target.UID && entry.Operation == target.Spec.Operation {
+		if _, ok := RollbackTargetImage(target); ok {
+			return nil
+		}
 	}
 	if tu.UID != "" && entry.TalosUpgradeUID == tu.UID && entry.Operation == v1alpha1.TalosOperationRollback {
 		return nil

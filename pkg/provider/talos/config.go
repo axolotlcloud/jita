@@ -599,6 +599,22 @@ type RollbackTargetVersions struct {
 // upgrade's recorded fromVersion for that node, and that endpoints, node
 // identity, and any already-gathered status.rollback evidence agree with
 // target and cfg.
+// RollbackTargetImage returns the installer image of an operation Rollback
+// can undo: UpgradeOS, or NodeMaintenance with action UpgradeOS.
+func RollbackTargetImage(target *v1alpha1.TalosUpgrade) (string, bool) {
+	switch target.Spec.Operation {
+	case v1alpha1.TalosOperationUpgradeOS:
+		if target.Spec.UpgradeOS != nil {
+			return target.Spec.UpgradeOS.Image, true
+		}
+	case v1alpha1.TalosOperationNodeMaintenance:
+		if nm := target.Spec.NodeMaintenance; nm != nil && nm.Action == v1alpha1.TalosNodeMaintenanceUpgradeOS && nm.UpgradeOS != nil {
+			return nm.UpgradeOS.Image, true
+		}
+	}
+	return "", false
+}
+
 func ValidateRollbackTarget(tu, target *v1alpha1.TalosUpgrade, cfg GrantConfig) (RollbackTargetVersions, error) {
 	if tu == nil || tu.Spec.Operation != v1alpha1.TalosOperationRollback || tu.Spec.Rollback == nil {
 		return RollbackTargetVersions{}, errors.New("TalosUpgrade is not a Rollback operation")
@@ -619,8 +635,9 @@ func ValidateRollbackTarget(tu, target *v1alpha1.TalosUpgrade, cfg GrantConfig) 
 	if tu.UID != "" && target.UID == tu.UID {
 		return RollbackTargetVersions{}, errors.New("rollback cannot target itself")
 	}
-	if target.Spec.Operation != v1alpha1.TalosOperationUpgradeOS || target.Spec.UpgradeOS == nil {
-		return RollbackTargetVersions{}, fmt.Errorf("rollback target %s/%s has operation %q; only UpgradeOS can be rolled back (Kubernetes rollbacks are not supported)",
+	targetImage, ok := RollbackTargetImage(target)
+	if !ok {
+		return RollbackTargetVersions{}, fmt.Errorf("rollback target %s/%s has operation %q; only UpgradeOS and NodeMaintenance with action UpgradeOS can be rolled back (Kubernetes rollbacks are not supported)",
 			target.Namespace, target.Name, target.Spec.Operation)
 	}
 	if target.Status.Phase != v1alpha1.TalosUpgradePhaseSucceeded && target.Status.Phase != v1alpha1.TalosUpgradePhaseFailed {
@@ -632,7 +649,7 @@ func ValidateRollbackTarget(tu, target *v1alpha1.TalosUpgrade, cfg GrantConfig) 
 			target.Namespace, target.Name, target.UID, tu.Status.Rollback.TargetUpgradeUID)
 	}
 
-	upgradeTargetVer, err := ExtractInstallerImageVersion(target.Spec.UpgradeOS.Image)
+	upgradeTargetVer, err := ExtractInstallerImageVersion(targetImage)
 	if err != nil {
 		return RollbackTargetVersions{}, fmt.Errorf("extract target version from UpgradeOS %s/%s: %w", target.Namespace, target.Name, err)
 	}
@@ -865,7 +882,7 @@ func PendingResumeVerificationNode(tu *v1alpha1.TalosUpgrade) (int, bool) {
 		return -1, false
 	}
 	switch tu.Spec.Operation {
-	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback:
+	case v1alpha1.TalosOperationUpgradeOS, v1alpha1.TalosOperationReboot, v1alpha1.TalosOperationRollback, v1alpha1.TalosOperationNodeMaintenance:
 	default:
 		return -1, false
 	}

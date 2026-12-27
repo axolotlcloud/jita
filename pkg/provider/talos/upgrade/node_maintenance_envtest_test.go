@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/pkg/provider/talos"
 )
 
 var nmDeployRoot = filepath.Join("..", "..", "..", "..", "deploy")
@@ -423,8 +424,14 @@ func TestNodeMaintenanceEnvtest(t *testing.T) {
 			if err := admin.Get(ctx, client.ObjectKeyFromObject(fenced), &after); err != nil {
 				t.Fatalf("enabled=%v: fenced run removed: %v", enabled, err)
 			}
-			if after.ResourceVersion != fenced.ResourceVersion || !slices.Contains(after.Finalizers, MaintenanceFinalizer) {
-				t.Errorf("enabled=%v: fenced run written: phase %s, finalizers %v", enabled, after.Status.Phase, after.Finalizers)
+			// Both with the flag off and on, the deleting fenced run ends
+			// Cancelled with recovery instructions while keeping its fence and
+			// finalizer for ClearFence.
+			if !slices.Contains(after.Finalizers, MaintenanceFinalizer) || !talos.IsFenceTargetEligible(&after) {
+				t.Errorf("enabled=%v: fenced run lost its fence: phase %s, finalizers %v", enabled, after.Status.Phase, after.Finalizers)
+			}
+			if after.Status.Phase != v1alpha1.TalosUpgradePhaseCancelled {
+				t.Errorf("enabled=%v: fenced run phase %s, want Cancelled", enabled, after.Status.Phase)
 			}
 		}
 
@@ -442,10 +449,12 @@ func TestNodeMaintenanceEnvtest(t *testing.T) {
 		if err := requester.Create(ctx, u); err != nil {
 			t.Fatal(err)
 		}
+		// With the flag on, the request waits for approval like any other.
 		for _, tc := range []struct {
 			enabled bool
+			phase   v1alpha1.TalosUpgradePhase
 			want    string
-		}{{false, msgNodeMaintenanceDisabled}, {true, msgNodeMaintenanceNotImplemented}} {
+		}{{false, v1alpha1.TalosUpgradePhaseFailed, msgNodeMaintenanceDisabled}, {true, v1alpha1.TalosUpgradePhaseWaitingForApproval, ""}} {
 			cur := u.DeepCopy()
 			if err := admin.Get(ctx, client.ObjectKeyFromObject(u), cur); err != nil {
 				t.Fatal(err)
@@ -461,7 +470,7 @@ func TestNodeMaintenanceEnvtest(t *testing.T) {
 			if err := admin.Get(ctx, client.ObjectKeyFromObject(u), cur); err != nil {
 				t.Fatal(err)
 			}
-			if cur.Status.Phase != v1alpha1.TalosUpgradePhaseFailed || cur.Status.Message != tc.want || len(cur.Finalizers) != 0 {
+			if cur.Status.Phase != tc.phase || (tc.want != "" && cur.Status.Message != tc.want) || len(cur.Finalizers) != 0 {
 				t.Errorf("enabled=%v: phase=%s message=%q finalizers=%v", tc.enabled, cur.Status.Phase, cur.Status.Message, cur.Finalizers)
 			}
 		}
