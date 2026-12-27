@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.6.0](https://github.com/axolotlcloud/jita/compare/v0.5.1...v0.6.0) (2026-12-27)
+
+
+### Features
+
+* freeze talos rollback and clearfence approvals ([#43](https://github.com/axolotlcloud/jita/issues/43)) ([b01f9ee](https://github.com/axolotlcloud/jita/commit/b01f9ee288016a3cce01b6546b3b3be7de72a0f2))
+* **talos/maintenance:** accept pass-wide noout, mixed os versions, and post-[#180](https://github.com/axolotlcloud/jita/issues/180) cnpg ([#53](https://github.com/axolotlcloud/jita/issues/53)) ([2d2779d](https://github.com/axolotlcloud/jita/commit/2d2779d39159a6533dfc1121b626650f607389a9))
+* **talos/maintenance:** close the windows before unsupervised node maintenance ([#63](https://github.com/axolotlcloud/jita/issues/63)) ([b9f7272](https://github.com/axolotlcloud/jita/commit/b9f7272213067a9039110c6a7fa8874c3cfe7fb0))
+* **talos/maintenance:** run nodemaintenance from preflight to restored ([#60](https://github.com/axolotlcloud/jita/issues/60)) ([1da9034](https://github.com/axolotlcloud/jita/commit/1da9034d9e8d76de1b41a7de609dcf11d7afe032))
+* **talos:** node-drain identity, admission policy, and a gated drain client ([#56](https://github.com/axolotlcloud/jita/issues/56)) ([2e1967f](https://github.com/axolotlcloud/jita/commit/2e1967fc44e15084cb4a3030a849388cf79585f3))
+* **talos:** NodeMaintenance API, grant, digest, and a refusing executor ([#55](https://github.com/axolotlcloud/jita/issues/55)) ([7c81702](https://github.com/axolotlcloud/jita/commit/7c81702db053f299b101d2e7c19d8624d5e4a85b))
+* **talos:** preview allowlisted machine config patches ([#44](https://github.com/axolotlcloud/jita/issues/44)) ([f1922c2](https://github.com/axolotlcloud/jita/commit/f1922c220ac6a2ecb82b22396d4cf7035b93751b))
+
+
+### Bug Fixes
+
+* sanitize error text at the sink, not the source ([#61](https://github.com/axolotlcloud/jita/issues/61)) ([607e779](https://github.com/axolotlcloud/jita/commit/607e779caf8bb0799e7c5fbad610d26c07806506))
+* **talos/maintenance:** keep a stop's recovery when a long reconcile fills the source-error record ([#65](https://github.com/axolotlcloud/jita/issues/65)) ([d689a94](https://github.com/axolotlcloud/jita/commit/d689a945ca5c871180d586a19d0b0eb85c3a4ec6))
+* **talos:** don't cancel on shutdown and stop deposed-leader terminal status rebasing ([#57](https://github.com/axolotlcloud/jita/issues/57)) ([0670035](https://github.com/axolotlcloud/jita/commit/067003541c5848cd79c9908243e88e71d04aa22d))
+* **talos:** name the catalog node in ConfigPatch preview failures ([#64](https://github.com/axolotlcloud/jita/issues/64)) ([da30f20](https://github.com/axolotlcloud/jita/commit/da30f209fa6e0b5908b465b65106e690a56222d9))
+* **talos:** verify a dispatched node read-only until its deadline ([#58](https://github.com/axolotlcloud/jita/issues/58)) ([02e225d](https://github.com/axolotlcloud/jita/commit/02e225d6e95382e143e10e1b64d22fbfe9ac07cc))
+
+
+### Refactoring
+
+* **talos:** extract per-node reboot and upgradeos dispatch ([#59](https://github.com/axolotlcloud/jita/issues/59)) ([edb7f1a](https://github.com/axolotlcloud/jita/commit/edb7f1aac10db4df34152b4635ab2840bf69abbe))
+
 ## [0.5.1](https://github.com/axolotlcloud/jita/compare/v0.5.0...v0.5.1) (2026-12-24)
 
 
