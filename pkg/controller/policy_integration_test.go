@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/admissiontest"
 	"github.com/axolotlcloud/jita/internal/catalog"
 	k8sprovider "github.com/axolotlcloud/jita/pkg/provider/kubernetes"
 )
@@ -598,6 +599,7 @@ func TestStatusIntegrity(t *testing.T) {
 
 		// Add a disposable grant to the catalog so we can create requests and then remove it.
 		const tempGrant = "temp-cleanup-grant"
+		var catalogRV string
 		addGrant := func() {
 			err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				var ac v1alpha1.AccessCatalog
@@ -612,10 +614,19 @@ func TestStatusIntegrity(t *testing.T) {
 					Target:          v1alpha1.TargetRequired,
 					Config:          &apiextensionsv1.JSON{Raw: []byte(`{"clusterRole":"jita-pod-exec"}`)},
 				})
-				return e.admin.Update(e.ctx, &ac)
+				if err := e.admin.Update(e.ctx, &ac); err != nil {
+					return err
+				}
+				catalogRV = ac.ResourceVersion
+				return nil
 			})
 			if err != nil {
 				t.Fatalf("add temp grant: %v", err)
+			}
+			// The requester can only create requests for the grant once
+			// jita-accessrequest evaluates the catalog that has it.
+			if err := admissiontest.WaitForAccessCatalogParam(e.ctx, e.admin, catalogRV, 10*time.Second); err != nil {
+				t.Fatal(err)
 			}
 			waitUntil(t, 10*time.Second, "temp grant accepted", func() bool {
 				var ac v1alpha1.AccessCatalog
@@ -644,7 +655,11 @@ func TestStatusIntegrity(t *testing.T) {
 					}
 				}
 				ac.Spec.Grants = filtered
-				return e.admin.Update(e.ctx, &ac)
+				if err := e.admin.Update(e.ctx, &ac); err != nil {
+					return err
+				}
+				catalogRV = ac.ResourceVersion
+				return nil
 			})
 			if err != nil {
 				t.Fatalf("remove temp grant: %v", err)
@@ -668,14 +683,17 @@ func TestStatusIntegrity(t *testing.T) {
 		// and their grant no longer exists in the catalog.
 		removeGrant()
 
-		// Wait until the VAP observes the removed grant (other-provider and
-		// jita-controller cannot move keyGuard to Approved).
-		waitUntil(t, 10*time.Second, "VAP observes removed grant", func() bool {
-			err := e.writeStatus(t, e.controller, keyGuard, func(ar *v1alpha1.AccessRequest) {
-				ar.Status.Phase = v1alpha1.PhaseApproved
-			})
-			return err != nil
-		})
+		// Wait until jita-accessrequest evaluates the catalog without the
+		// grant. Probing with a real write here would race: while admission
+		// still sees the grant, jita-controller is keyGuard's provider and may
+		// approve it, and the running controller then denies the grant-less
+		// request, so the writes below would no longer be decisions.
+		if err := admissiontest.WaitForAccessCatalogParam(e.ctx, e.admin, catalogRV, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if ar := e.get(t, keyGuard); ar.Status.Phase != v1alpha1.PhasePending || ar.Status.Provider != "" {
+			t.Fatalf("keyGuard must still be an ownerless Pending request, got phase=%q provider=%q", ar.Status.Phase, ar.Status.Provider)
+		}
 
 		// Another registered provider cannot end the ownerless request.
 		wantRejected(t, e.writeStatus(t, otherCtrl, keyGuard, func(ar *v1alpha1.AccessRequest) {

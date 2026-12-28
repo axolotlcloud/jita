@@ -55,6 +55,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/axolotlcloud/jita/api/v1alpha1"
+	"github.com/axolotlcloud/jita/internal/admissiontest"
 	"github.com/axolotlcloud/jita/pkg/controller"
 	"github.com/axolotlcloud/jita/pkg/provider"
 	"github.com/axolotlcloud/jita/pkg/provider/talos"
@@ -2352,6 +2353,25 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		filepath.Join(deployRoot, "rbac", "approver_rbac.yaml"),
 		filepath.Join(deployRoot, "providers", "talos", "rbac.yaml"),
 	)
+	// WaitForAccessCatalogParam below only waits for the catalog to reach
+	// admission; it relies on jita-accessrequest being enforced already. No
+	// catalog exists yet, so the policy denies any AccessRequest.
+	if err := admissiontest.WaitForPolicyEnforced(ctx, admin, "jita-accessrequest", &v1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "vap-probe-", Namespace: "jita"},
+		Spec: v1alpha1.AccessRequestSpec{
+			Grant:        "talos-upgrade-k8s",
+			Target:       "probe",
+			Requester:    v1alpha1.ServiceAccountReference{Namespace: "agents", Name: "upgrader"},
+			RequesterUID: "00000000-0000-0000-0000-000000000000",
+			Subject: v1alpha1.SubjectDetails{
+				Entry:  "upgrader-sub",
+				Claims: map[string]v1alpha1.ClaimRecord{"username": {Matched: "system:serviceaccount:agents:upgrader"}},
+			},
+			Reason: "probe",
+		},
+	}, 15*time.Second); err != nil {
+		t.Fatal(err)
+	}
 
 	agentSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "upgrader", Namespace: "agents"}}
 	jitaCtrlSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "jita-controller", Namespace: "jita-system"}}
@@ -2808,6 +2828,12 @@ func TestTalosUpgradeK8sManifestSyncEndToEndEnvtest(t *testing.T) {
 		},
 	}
 	if err := jitaCtrlClient.Status().Update(ctx, &acCur); err != nil {
+		t.Fatal(err)
+	}
+	// Every AccessRequest write below is decided by jita-accessrequest against
+	// this catalog: its grant for the requester, and status.providers for the
+	// talos provider's status writes.
+	if err := admissiontest.WaitForAccessCatalogParam(ctx, admin, acCur.ResourceVersion, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
 
