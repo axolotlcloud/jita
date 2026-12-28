@@ -52,7 +52,10 @@ type EtcdSnapshotResult struct {
 // WriteEtcdSnapshot streams an etcd snapshot into a controller-generated file
 // inside dir using os.OpenRoot (preventing path traversal and symlink escapes).
 // Files are written to a 0600 temporary file, hashed with SHA-256 while
-// enforcing maxBytes, fsynced, and atomically renamed into place.
+// enforcing maxBytes, fsynced, and atomically renamed into place. Every
+// snapshotCacheFlushInterval bytes, and once more before close, the written
+// range is fsynced and dropped from the page cache so a large snapshot does not
+// fill the controller's cgroup memory with dirty and cached pages.
 func WriteEtcdSnapshot(
 	dir string,
 	node string,
@@ -101,7 +104,7 @@ func WriteEtcdSnapshot(
 
 	hasher := sha256.New()
 	lw := &limitedWriter{
-		w:   io.MultiWriter(f, hasher),
+		w:   io.MultiWriter(newCacheDroppingWriter(f), hasher),
 		max: maxBytes,
 	}
 
@@ -118,6 +121,7 @@ func WriteEtcdSnapshot(
 	if err := f.Sync(); err != nil {
 		return EtcdSnapshotResult{}, fmt.Errorf("%w: sync snapshot file: %w", ErrSnapshotStorage, err)
 	}
+	fadviseDontNeed(f, 0, 0)
 	if err := f.Close(); err != nil {
 		return EtcdSnapshotResult{}, fmt.Errorf("%w: close snapshot file: %w", ErrSnapshotStorage, err)
 	}
@@ -167,4 +171,50 @@ func sanitizeFilenameToken(raw string) string {
 		out = out[:64]
 	}
 	return out
+}
+
+// snapshotCacheFlushInterval bounds how much dirty and cached page cache a
+// snapshot write accumulates before it calls Sync and FADV_DONTNEED. Dirty
+// pages count against the container's cgroup memory until writeback finishes,
+// and writeback to network block storage (such as Ceph RBD) is slow, so an
+// unbounded write of a 100+ MiB snapshot can OOM-kill the controller. 16 MiB
+// keeps that bounded without an fsync per small write.
+const snapshotCacheFlushInterval int64 = 16 << 20
+
+// fadviseDontNeed is fadviseDontNeedFile, kept in a variable so tests can
+// record the ranges a snapshot write drops. Tests that replace it must not run
+// in parallel.
+var fadviseDontNeed = fadviseDontNeedFile
+
+// cacheDroppingWriter writes sequentially to f from offset 0. Every
+// snapshotCacheFlushInterval bytes it fsyncs f and drops the range written
+// since the last flush from the page cache. It must wrap a fresh file opened
+// for writing at offset 0; callers still Sync and drop the tail before close.
+type cacheDroppingWriter struct {
+	f       *os.File
+	written int64
+	flushed int64
+}
+
+func newCacheDroppingWriter(f *os.File) *cacheDroppingWriter {
+	return &cacheDroppingWriter{f: f}
+}
+
+// Write writes p to f. If the periodic Sync fails, Write returns the number of
+// bytes that reached the file together with the Sync error, so the stream
+// stops.
+func (w *cacheDroppingWriter) Write(p []byte) (int, error) {
+	n, err := w.f.Write(p)
+	w.written += int64(n)
+	if err != nil {
+		return n, err
+	}
+	if pending := w.written - w.flushed; pending >= snapshotCacheFlushInterval {
+		if syncErr := w.f.Sync(); syncErr != nil {
+			return n, syncErr
+		}
+		fadviseDontNeed(w.f, w.flushed, pending)
+		w.flushed = w.written
+	}
+	return n, nil
 }
