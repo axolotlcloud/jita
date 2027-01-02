@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.7.0](https://github.com/axolotlcloud/jita/compare/v0.6.1...v0.7.0) (2027-01-02)
+
+
+### Features
+
+* **talos/maintenance:** back ceph-pools gate with actuator osd ok-to-stop ([#66](https://github.com/axolotlcloud/jita/issues/66)) ([911f9d2](https://github.com/axolotlcloud/jita/commit/911f9d223b110dcefdaf86f101078c5d5750e752))
+
+
+### Bug Fixes
+
+* **talos:** keep etcd snapshot writes from filling the page cache ([#74](https://github.com/axolotlcloud/jita/issues/74)) ([b84fd29](https://github.com/axolotlcloud/jita/commit/b84fd29544dddf8004d5ab5b5c951f827d6b9d87))
+* **talos:** raise the talos provider's shipped memory default ([#75](https://github.com/axolotlcloud/jita/issues/75)) ([f844148](https://github.com/axolotlcloud/jita/commit/f8441484106729a40f0b6e5929c00ad2a2e513ac))
+
 ## [0.6.1](https://github.com/axolotlcloud/jita/compare/v0.6.0...v0.6.1) (2026-12-27)
 
 
